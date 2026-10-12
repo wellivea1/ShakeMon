@@ -226,6 +226,23 @@ impl State {
         self.selected_site_id.as_ref()
     }
 
+    /// Presentation-only selection for bounded native screenshot review. The
+    /// site must already be in the original backend cut; this never saves a
+    /// draft, changes a site revision, or creates a scientific reference.
+    pub(crate) fn select_for_capture(&mut self, projected: &Projected, id: &str, tab: &str) {
+        self.selected_site_id = projected
+            .sites()
+            .iter()
+            .find(|site| site.payload.site_id.as_str() == id)
+            .map(|site| site.payload.site_id.clone());
+        if let Some(tab) = detail::Tab::all()
+            .into_iter()
+            .find(|t| t.label().eq_ignore_ascii_case(tab))
+        {
+            self.detail_tab = tab;
+        }
+    }
+
     /// Whether the next eligible map click should fill the local draft.
     #[must_use]
     pub const fn map_pick_armed(&self) -> bool {
@@ -476,7 +493,66 @@ pub fn panel(
     backend: &BackendView,
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
-    let backend_current = backend.connection.is_current();
+    private_header(ui, state);
+    let outbound = site_list(ui, state, projected, backend.connection.is_current());
+    selected_detail(ui, state, projected, backend, now).or(outbound)
+}
+
+/// Dedicated Sites workspace: the same workflow, with a bounded catalogue and
+/// a readable detail width. The narrow map inspector retains its stacked view.
+pub fn workspace(
+    ui: &mut Ui,
+    state: &mut State,
+    projected: &Projected,
+    backend: &BackendView,
+    now: Result<ProtocolTimestamp, String>,
+) -> Option<Outbound> {
+    private_header(ui, state);
+    if ui.available_width() < 760.0 {
+        let outbound = site_list(ui, state, projected, backend.connection.is_current());
+        return selected_detail(ui, state, projected, backend, now).or(outbound);
+    }
+    let height = (ui.clip_rect().bottom() - ui.cursor().top()).max(120.0);
+    let detail_width = (ui.available_width() - 300.0).min(680.0);
+    let mut outbound = None;
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(280.0, height),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(280.0);
+                egui::Frame::new()
+                    .fill(paint(neutral::SURFACE_1))
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("workspace_site_catalogue")
+                            .max_height(height - 24.0)
+                            .show(ui, |ui| {
+                                outbound = site_list(
+                                    ui,
+                                    state,
+                                    projected,
+                                    backend.connection.is_current(),
+                                );
+                            });
+                    });
+            },
+        );
+        ui.add_space(8.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(detail_width, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(detail_width);
+                outbound = selected_detail(ui, state, projected, backend, now).or(outbound.take());
+            },
+        );
+    });
+    outbound
+}
+
+fn private_header(ui: &mut Ui, state: &State) {
     heading(ui, "Private monitored sites");
     ui.label(
         RichText::new("LOCAL EXACT LOCATION — do not include this view in reports")
@@ -505,7 +581,14 @@ pub fn panel(
         chip(ui, "site command pending", Tone::Warn);
         ui.add_space(5.0);
     }
+}
 
+fn site_list(
+    ui: &mut Ui,
+    state: &mut State,
+    projected: &Projected,
+    backend_current: bool,
+) -> Option<Outbound> {
     let mut outbound = None;
     ui.horizontal(|ui| {
         ui.label(
@@ -562,10 +645,29 @@ pub fn panel(
         }
     }
 
+    outbound
+}
+
+fn selected_detail(
+    ui: &mut Ui,
+    state: &mut State,
+    projected: &Projected,
+    backend: &BackendView,
+    now: Result<ProtocolTimestamp, String>,
+) -> Option<Outbound> {
+    let backend_current = backend.connection.is_current();
+    let mut outbound = None;
+
     let selected = state
         .selected_site_id
         .as_ref()
         .and_then(|site_id| projected.site(site_id));
+    if selected.is_none() && state.editor.is_none() {
+        small(
+            ui,
+            "Select a saved site, or choose New site to start a local draft.",
+        );
+    }
     if let Some(site) = selected {
         ui.add_space(8.0);
         heading(ui, &site.payload.label);

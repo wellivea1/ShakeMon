@@ -162,6 +162,12 @@ The native wgpu viewport is saved as PNG and the console closes. Existing files
 are refused; capture times out after 30 seconds. Omit the field/cell options for
 the overview. These screenshots are inspection/demo evidence.
 
+To review the Sites workspace, add `--screenshot-view sites`, select an existing
+backend-published site with `--screenshot-site SITE_ID`, and choose
+`--screenshot-site-tab overview|arrivals|motion|policy|review|details`.
+Capture selection does not edit the site registry. Details screenshots include
+exact private coordinates; use authored site fixtures for shareable UI reviews.
+
 Historical sessions require locally available, permitted waveform data and the
 matching metadata/provenance. The repository contains no general provider
 waveform corpus. A station candidate or phase pick is not an associated event.

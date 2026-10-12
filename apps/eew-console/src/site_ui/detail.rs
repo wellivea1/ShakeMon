@@ -28,7 +28,7 @@ impl Tab {
         ]
     }
 
-    const fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Arrivals => "Arrivals",
@@ -133,6 +133,95 @@ mod tests {
     use crate::client::Connection;
 
     #[test]
+    fn two_site_catalogue_labels_are_visible_in_the_workspace() {
+        let fixture = crate::projection::bundled_with_site_for_tests();
+        let template = crate::projection::bundled_envelopes_for_tests(40_000_000_000).remove(0);
+        let envelopes: Vec<_> = ["First saved site", "Second saved site"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let mut site = fixture.sites()[0].payload.clone();
+                site.site_id = eew_protocol::OpaqueId::new("site", format!("site.local.{}", i + 1))
+                    .expect("id");
+                site.label = label.to_owned();
+                let mut e = template.clone();
+                e.product_id = eew_protocol::OpaqueId::new(
+                    "product",
+                    format!("authored.site.state.{}", i + 1),
+                )
+                .expect("id");
+                e.product_kind = eew_protocol::ProductKind::MonitoredSiteState;
+                e.payload_schema_version = eew_protocol::MONITORED_SITE_STATE_SCHEMA.to_owned();
+                e.revision = site.revision;
+                e.created_utc = site.updated_utc;
+                e.effective_utc = site.updated_utc;
+                e.expiry_utc = None;
+                e.payload = serde_json::to_value(site).expect("site");
+                e
+            })
+            .collect();
+        let projected = Projected::from_envelopes(&envelopes);
+        assert_eq!(projected.sites().len(), 2);
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        let mut state = super::super::State::default();
+        let backend = BackendView {
+            connection: Connection::Compatible,
+            ..BackendView::default()
+        };
+        let now = eew_protocol::ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("time");
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = ctx
+                .run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1000.0, 700.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            assert!(
+                                super::super::workspace(
+                                    ui,
+                                    &mut state,
+                                    &projected,
+                                    &backend,
+                                    Ok(now)
+                                )
+                                .is_none()
+                            );
+                        });
+                    },
+                )
+                .shapes;
+        }
+        for label in ["First saved site", "Second saved site"] {
+            let painted = shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape {
+                        text.galley
+                            .job
+                            .text
+                            .contains(label)
+                            .then_some((shape.clip_rect, text.visual_bounding_rect()))
+                    } else {
+                        None
+                    }
+                })
+                .expect("catalogue label must be painted");
+            assert!(
+                painted.0.contains_rect(painted.1),
+                "{label} clipped: {painted:?}"
+            );
+        }
+    }
+
+    #[test]
     fn selected_site_tabs_keep_actions_reachable_and_exact_location_in_details() {
         let projected = crate::projection::bundled_with_site_for_tests();
         let site_id = projected.sites()[0].payload.site_id.clone();
@@ -141,16 +230,22 @@ mod tests {
             ..BackendView::default()
         };
         let now = eew_protocol::ProtocolTimestamp::parse("2026-08-24T12:00:00Z").expect("time");
-        for tab in Tab::all() {
+        for (tab, dedicated) in Tab::all()
+            .into_iter()
+            .flat_map(|tab| [(tab, false), (tab, true)])
+        {
             let mut state = super::super::State {
                 selected_site_id: Some(site_id.clone()),
                 detail_tab: tab,
                 ..super::super::State::default()
             };
             let tree = crate::a11y::tree_of(|ui| {
-                assert!(
-                    super::super::panel(ui, &mut state, &projected, &backend, Ok(now)).is_none()
-                );
+                let outbound = if dedicated {
+                    super::super::workspace(ui, &mut state, &projected, &backend, Ok(now))
+                } else {
+                    super::super::panel(ui, &mut state, &projected, &backend, Ok(now))
+                };
+                assert!(outbound.is_none());
             });
             let text = tree
                 .nodes
