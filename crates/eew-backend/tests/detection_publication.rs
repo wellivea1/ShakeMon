@@ -767,6 +767,164 @@ fn a_verified_session_runs_the_detector_and_says_what_it_found() -> Result<(), B
     Ok(())
 }
 
+fn deadline_station_products(
+    records: &[std::sync::Arc<eew_core::NormalizedWaveformRecord>],
+    processor: &mut eew_backend::live_station::DevelopmentStationProcessor,
+    origin: i64,
+    backlogged_ingress: bool,
+) -> Result<Vec<eew_protocol::ProductEnvelope>, Box<dyn Error>> {
+    let mut ordered = records.to_vec();
+    ordered.sort_by_cached_key(|r| {
+        (
+            r.summary().record_end_exclusive_utc,
+            r.summary().canonical_source,
+        )
+    });
+    let mut products = Vec::new();
+    let mut last = origin;
+    let batch_ready = ordered
+        .last()
+        .map(|r| r.summary().record_end_exclusive_utc.unix_nanos() + 5_000_000_000)
+        .unwrap_or(origin);
+    let total_records = ordered.len();
+    for (record_index, record) in ordered.into_iter().enumerate() {
+        if let Ok(output) = std::env::var("EEW_DEADLINE_STATION_RESULT") {
+            fs::write(
+                format!("{output}.record-progress"),
+                format!("ingesting {record_index} of {total_records}"),
+            )?;
+        }
+        last = if backlogged_ingress {
+            batch_ready
+        } else {
+            record.summary().record_end_exclusive_utc.unix_nanos() + 5_000_000_000
+        };
+        let clock = eew_core::ManualClock::new(
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(last)?),
+            eew_domain::MonotonicTimestamp::from_nanos(u64::try_from(last - origin)?),
+        );
+        products.extend(processor.ingest(&record, &clock)?);
+    }
+    if let Ok(output) = std::env::var("EEW_DEADLINE_STATION_RESULT") {
+        fs::write(
+            format!("{output}.record-progress"),
+            "advancing final deadlines",
+        )?;
+    }
+    let clock = eew_core::ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(last + 5_000_000_000)?),
+        eew_domain::MonotonicTimestamp::from_nanos(u64::try_from(last + 5_000_000_000 - origin)?),
+    );
+    products.extend(processor.advance(&clock)?);
+    products.extend(processor.finish(&clock)?);
+    Ok(products)
+}
+
+#[test]
+fn development_deadline_station_produces_native_products_and_refuses_bad_clocks()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-backend-deadline-station")?;
+    let path = write_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let archive = eew_backend::read_session(&mut session)?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    let products =
+        deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
+    assert!(!products.is_empty());
+    assert!(processor.summary().frames_available > 0);
+    for product in &products {
+        product.validate()?;
+        assert_eq!(product.payload["warning_capability"], false);
+        assert_eq!(product.payload["experimental"], true);
+        assert_eq!(
+            product.producer.configuration_sha256.to_hex(),
+            processor.summary().configuration_sha256
+        );
+        assert!(matches!(
+            product.product_kind,
+            ProductKind::DetectionObservation | ProductKind::PhasePick
+        ));
+    }
+    processor.invalidate()?;
+    let repeated =
+        deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
+    assert_eq!(products, repeated);
+    let backwards = eew_core::ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?),
+        eew_domain::MonotonicTimestamp::from_nanos(0),
+    );
+    assert!(processor.advance(&backwards).is_err());
+    let failed_summary = processor.summary().clone();
+    assert!(
+        processor
+            .ingest(&archive.normalized()[0], &backwards)
+            .is_err()
+    );
+    assert_eq!(processor.summary(), &failed_summary);
+    assert!(failed_summary.failure.is_some());
+    Ok(())
+}
+
+#[test]
+#[ignore = "retained development records; set EEW_DEADLINE_STATION_SESSION"]
+fn development_deadline_station_consumes_retained_natural_records() -> Result<(), Box<dyn Error>> {
+    let progress = |stage: &str| -> Result<(), Box<dyn Error>> {
+        if let Ok(output) = std::env::var("EEW_DEADLINE_STATION_RESULT") {
+            fs::write(format!("{output}.progress"), stage)?;
+        }
+        Ok(())
+    };
+    progress("verifying retained session")?;
+    let path = std::env::var("EEW_DEADLINE_STATION_SESSION")?;
+    let mut session = eew_backend::historical::verify_file_path(Path::new(&path))?;
+    progress("admitting archive records")?;
+    let origin = session.descriptor().start_unix_nanos;
+    assert_ne!(
+        session.descriptor().evidence_class,
+        "synthetic_fault_injection"
+    );
+    let archive = eew_backend::read_session(&mut session)?;
+    progress("selecting complete-record prefix")?;
+    assert!(archive.records_not_normalized() == 0 && !archive.normalized().is_empty());
+    let through = UtcTimestamp::from_unix_nanos(origin + 120_000_000_000)?;
+    let selected: Vec<_> = archive
+        .normalized()
+        .iter()
+        .filter(|record| {
+            let summary = record.summary();
+            summary.record_start_utc.unix_nanos() >= origin
+                && summary.record_end_exclusive_utc <= through
+        })
+        .cloned()
+        .collect();
+    assert!(!selected.is_empty());
+    progress("processing prefix")?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    let first = deadline_station_products(&selected, &mut processor, origin, true)?;
+    let summary = processor.summary().clone();
+    progress("repeating prefix after invalidation")?;
+    assert!(summary.frames_available > 0 && summary.failure.is_none());
+    processor.invalidate()?;
+    let second = deadline_station_products(&selected, &mut processor, origin, true)?;
+    assert_eq!(first, second);
+    progress("prefix passed")?;
+    if let Ok(output) = std::env::var("EEW_DEADLINE_STATION_RESULT") {
+        fs::write(
+            output,
+            serde_json::to_vec_pretty(&serde_json::json!({
+            "evidence": "retained natural complete-record prefix; authored backlogged ingress/processing clock, original archive receipt lineage; engineering check only, no live availability or latency claim",
+            "records_available": archive.normalized().len(), "records_selected": selected.len(),
+            "sample_start_unix_nanos": origin, "sample_end_limit_unix_nanos": through.unix_nanos(),
+                "summary": summary, "products": first.len(), "repeat_exact": true,
+                "warning_capability": false,
+            }))?,
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn explicit_compensated_processing_reaches_actual_products_and_repeats()
 -> Result<(), Box<dyn Error>> {

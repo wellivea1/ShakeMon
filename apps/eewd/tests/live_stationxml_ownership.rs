@@ -959,10 +959,27 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
         capture(&pipeline.client(), 52).await?,
     ];
     let clock = clock()?;
-    let mut owner = LiveStationXmlDaemonOwner::start_injected(
+    clock.advance(DurationNanos::from_nanos(20000))?;
+    let producer = eew_protocol::ProducerIdentity {
+        component: "eewd".to_owned(),
+        build: eew_protocol::BuildIdentity {
+            build_id: eew_protocol::OpaqueId::new("build_id", "build.fixture")?,
+            commit_sha: "0".repeat(40),
+            version: "0.1.0".to_owned(),
+            target: "test".to_owned(),
+            dirty: true,
+        },
+        configuration_sha256: eew_protocol::Sha256Hex::parse(&"0".repeat(64))?,
+    };
+    let station = Arc::new(Mutex::new(eewd::development_station::Owner::new(
+        producer,
+        Arc::new(clock.clone()),
+    )?));
+    let mut owner = LiveStationXmlDaemonOwner::start_injected_with_station_processing(
         LiveStationXmlDaemonConfig::new(SeedLinkProtocol::V4, 2)?,
         controller(metadata_directory.path(), "registry-session-continuity")?,
         storage.clone(),
+        Arc::clone(&station),
     );
     let mut transport =
         LocalTransport::new(clock.clone(), [ScriptedAttempt::StationXml("2".to_owned())]);
@@ -1014,6 +1031,15 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
     assert_eq!(barrier_summary.current_continuity_generation, 1);
     assert_eq!(barrier_summary.continuity_invalidated_jobs, 2);
     assert_eq!(barrier_summary.normalized_records, 0);
+    assert_eq!(
+        station
+            .lock()
+            .map_err(|_| "station lock")?
+            .summary()
+            .processing
+            .records_consumed,
+        0
+    );
     assert!(barrier_summary.last_dispatch.is_none());
     assert!(matches!(
         barrier_summary.last_processing,
@@ -1052,6 +1078,10 @@ async fn continuity_barrier_invalidates_active_and_queued_work_before_acknowledg
     assert_eq!(summary.continuity_invalidations_applied, 1);
     assert_eq!(summary.continuity_invalidated_jobs, 2);
     assert_eq!(summary.normalized_records, 1);
+    let station_summary = station.lock().map_err(|_| "station lock")?.summary();
+    assert_eq!(station_summary.processing.records_consumed, 1);
+    assert!(station_summary.processing.continuity_resets > 0);
+    assert_eq!(station_summary.failure_category, None);
     assert_eq!(summary.last_invalidation, Some(invalidation));
     assert!(matches!(
         summary.last_processing,

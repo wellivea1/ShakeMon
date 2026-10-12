@@ -699,7 +699,7 @@ pub fn miniseed_limits() -> MiniSeedLimits {
     MiniSeedLimits::default()
 }
 
-fn build_detector(rate_hz: f64) -> Result<StaLtaDetector, StationError> {
+pub(crate) fn build_detector(rate_hz: f64) -> Result<StaLtaDetector, StationError> {
     StaLtaDetector::new(StaLtaConfig::unselected(), rate_hz).map_err(|error| {
         StationError::UnusableDetector {
             rate_hz,
@@ -736,7 +736,7 @@ fn summary_schema(
     }
 }
 
-fn detector_input_config(
+pub(crate) fn detector_input_config(
     selection: Option<crate::historical::HistoricalStationProcessing>,
 ) -> Result<eew_core::DetectorInputPipelineConfig, BackendError> {
     let invalid = |error: &dyn std::fmt::Display| BackendError::HistoricalSessionInvalid {

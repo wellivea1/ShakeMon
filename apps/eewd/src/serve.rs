@@ -266,8 +266,27 @@ fn build_service(
     stream_epoch: &str,
     site_registry_path: Option<PathBuf>,
 ) -> Result<BackendService> {
+    let producer = development_producer()?;
+    let origin = ProtocolTimestamp::parse("2026-08-20T00:00:00Z")
+        .context("the demo origin instant is not a protocol timestamp")?;
+    let sites = site_registry_path.map_or_else(
+        || eew_backend::SiteRegistry::ephemeral(LIMITS.maximum_monitored_sites),
+        |path| eew_backend::SiteRegistry::load_local_file(path, LIMITS.maximum_monitored_sites),
+    )?;
+    BackendService::new_with_site_registry(
+        service_instance_id,
+        stream_epoch,
+        producer,
+        origin,
+        LIMITS,
+        sites,
+    )
+    .context("building the backend service")
+}
+
+pub(crate) fn development_producer() -> Result<ProducerIdentity> {
     let (commit_sha, dirty) = build_commit_identity();
-    let producer = ProducerIdentity {
+    Ok(ProducerIdentity {
         component: "eewd".to_owned(),
         build: BuildIdentity {
             build_id: OpaqueId::new("build_id", format!("build.{}", env!("CARGO_PKG_VERSION")))
@@ -285,22 +304,7 @@ fn build_service(
         configuration_sha256: Sha256Hex::parse(&"0".repeat(64)).map_err(|reason| {
             anyhow::anyhow!("the empty configuration digest is not a digest: {reason}")
         })?,
-    };
-    let origin = ProtocolTimestamp::parse("2026-08-20T00:00:00Z")
-        .context("the demo origin instant is not a protocol timestamp")?;
-    let sites = site_registry_path.map_or_else(
-        || eew_backend::SiteRegistry::ephemeral(LIMITS.maximum_monitored_sites),
-        |path| eew_backend::SiteRegistry::load_local_file(path, LIMITS.maximum_monitored_sites),
-    )?;
-    BackendService::new_with_site_registry(
-        service_instance_id,
-        stream_epoch,
-        producer,
-        origin,
-        LIMITS,
-        sites,
-    )
-    .context("building the backend service")
+    })
 }
 
 fn content_hash(bytes: &[u8]) -> eew_domain::ContentHash {

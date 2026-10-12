@@ -3,6 +3,7 @@ use eew_ingest::{
     BoundedHttpsAttempt, BoundedHttpsEvidence, BoundedHttpsFailure, BoundedHttpsPhaseTimings,
     BoundedHttpsRequest,
 };
+use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use tokio::{
@@ -142,6 +143,7 @@ async fn metadata_transport_failure_preserves_a_real_socket_raw_capture() -> Res
         Ok(FailedTransport {
             calls: Arc::clone(&calls),
         }),
+        None,
     )
     .await?;
     server.await??;
@@ -178,10 +180,38 @@ async fn operator_stop_prevents_both_provider_contacts() -> Result<()> {
         Ok(FailedTransport {
             calls: Arc::clone(&calls),
         }),
+        Some(eew_protocol::ProducerIdentity {
+            component: "eewd".to_owned(),
+            build: eew_protocol::BuildIdentity {
+                build_id: eew_protocol::OpaqueId::new("build_id", "build.test")?,
+                commit_sha: "0".repeat(40),
+                version: "0.1.0".to_owned(),
+                target: "test".to_owned(),
+                dirty: true,
+            },
+            configuration_sha256: eew_protocol::Sha256Hex::parse(&"0".repeat(64))
+                .map_err(anyhow::Error::msg)?,
+        }),
     )
     .await?;
     assert!(!result.capture.provider_contact_attempted);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        result
+            .station_processing
+            .as_ref()
+            .context("station summary")?
+            .retained_products,
+        0
+    );
+    assert_eq!(
+        fs::read(
+            directory
+                .path()
+                .join("run/station-processing/products.json")
+        )?,
+        b"[]"
+    );
     assert_eq!(
         result
             .metadata

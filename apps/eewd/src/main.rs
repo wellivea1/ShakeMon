@@ -38,6 +38,11 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
     development_capture: bool,
 
+    /// Process pinned records with unselected /5 DSP and retain native products.
+    /// No source, alert delivery or live-clock qualification.
+    #[arg(long, requires = "development_capture")]
+    development_station_processing: bool,
+
     /// Serve the local console backend instead of running the capture pipeline.
     ///
     /// One daemon, two jobs, chosen explicitly. `eewd` remains the project's
@@ -177,10 +182,15 @@ async fn run(cli: Cli) -> Result<()> {
             let _signal = tokio::signal::ctrl_c().await;
             let _stop = stop.send(true);
         });
-        let result = eewd::development_capture::run(
+        let producer = cli
+            .development_station_processing
+            .then(serve::development_producer)
+            .transpose()?;
+        let result = eewd::development_capture::run_with_station_processing(
             &config,
             Arc::new(eew_core::SystemClock::new()),
             receiver,
+            producer,
         )
         .await;
         signal.abort();
@@ -201,6 +211,13 @@ async fn run(cli: Cli) -> Result<()> {
                 .as_ref()
                 .is_none_or(|metadata| metadata.failure_category.is_none()),
             "development metadata did not finalize cleanly; inspect metadata-result.json"
+        );
+        anyhow::ensure!(
+            result
+                .station_processing
+                .as_ref()
+                .is_none_or(|s| s.failure_category.is_none()),
+            "development station processing failed; inspect station-processing-result.json"
         );
         return Ok(());
     }
@@ -333,6 +350,28 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn development_station_processing_requires_explicit_capture() {
+        assert!(Cli::try_parse_from(["eewd", "--development-station-processing"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--development-capture",
+                "--development-station-processing"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-capture",
+                "--development-station-processing"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn replay_reconstruction_requires_private_sites_and_separates_host_ledgers() {

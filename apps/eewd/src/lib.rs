@@ -5,5 +5,6 @@
 //! operational qualification retain their separate gates.
 
 pub mod development_capture;
+pub mod development_station;
 pub mod live_stationxml;
 pub mod rt0_logging;

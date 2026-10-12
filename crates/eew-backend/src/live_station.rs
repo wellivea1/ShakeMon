@@ -1,0 +1,195 @@
+//! Development station processing at the actual receipt-clock boundary.
+//!
+//! Uses the historical consumer's explicit /5 configuration and the same
+//! scientific kernels, with component deadlines rather than an archive
+//! watermark. This is an unselected development consumer, not a live source,
+//! alert producer, or qualification of another region/instrument.
+
+use std::sync::Arc;
+
+use eew_core::{Clock, DetectorInputFrame, DetectorInputPipeline, NormalizedWaveformRecord};
+use eew_detect::recursive_sta_lta::Detector;
+use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
+use eew_station::{StationError, StationProcessor, StationProcessorConfig};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+type Processor = StationProcessor<Detector, fn(f64) -> Result<Detector, StationError>>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Summary {
+    pub configuration_sha256: String,
+    pub records_consumed: u64,
+    pub frames_consumed: u64,
+    pub frames_available: u64,
+    pub candidates: u64,
+    pub picks: u64,
+    pub continuity_resets: u64,
+    pub failure: Option<String>,
+    pub warning_capability: bool,
+}
+
+/// A hard failure stops processing until explicit continuity invalidation.
+/// No failed frame is skipped while preserving downstream state.
+pub struct DevelopmentStationProcessor {
+    pipeline: DetectorInputPipeline,
+    processor: Processor,
+    producer: ProducerIdentity,
+    summary: Summary,
+}
+
+impl DevelopmentStationProcessor {
+    pub fn new(mut producer: ProducerIdentity) -> Result<Self, crate::BackendError> {
+        let config = configuration()?;
+        let bytes = serde_json::to_vec(&(
+            "eew-backend/development-station-deadline/1",
+            config,
+            "component_release_policy:deadline",
+            StationProcessorConfig::unselected(),
+            eew_detect::recursive_sta_lta::Config::unselected(),
+        ))
+        .map_err(|error| failed(error.to_string()))?;
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        producer.configuration_sha256 =
+            Sha256Hex::parse(&digest).map_err(|error| failed(error.to_string()))?;
+        Ok(Self {
+            pipeline: DetectorInputPipeline::new(config),
+            processor: station_processor()?,
+            producer,
+            summary: Summary {
+                configuration_sha256: digest,
+                records_consumed: 0,
+                frames_consumed: 0,
+                frames_available: 0,
+                candidates: 0,
+                picks: 0,
+                continuity_resets: 0,
+                failure: None,
+                warning_capability: false,
+            },
+        })
+    }
+
+    pub fn summary(&self) -> &Summary {
+        &self.summary
+    }
+
+    pub fn ingest(
+        &mut self,
+        record: &Arc<NormalizedWaveformRecord>,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.ensure_running()?;
+        let result = self.pipeline.ingest(record, clock);
+        let frames = self.admit(result.map(|result| result.into_frames()))?;
+        self.summary.records_consumed = self.summary.records_consumed.saturating_add(1);
+        self.observe(frames, clock)
+    }
+
+    pub fn advance(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.ensure_running()?;
+        let result = self.pipeline.advance(clock);
+        let frames = self.admit(result)?;
+        self.observe(frames, clock)
+    }
+
+    pub fn finish(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.ensure_running()?;
+        let result = self.pipeline.finish(clock);
+        let frames = self.admit(result)?;
+        self.observe(frames, clock)
+    }
+
+    /// Discards pending component and detector/refinement state together.
+    /// Original returned products remain immutable caller-owned records.
+    pub fn invalidate(&mut self) -> Result<(), crate::BackendError> {
+        self.pipeline = DetectorInputPipeline::new(configuration()?);
+        self.processor = station_processor()?;
+        self.summary.failure = None;
+        self.summary.continuity_resets = self.summary.continuity_resets.saturating_add(1);
+        Ok(())
+    }
+
+    fn ensure_running(&self) -> Result<(), crate::BackendError> {
+        match &self.summary.failure {
+            Some(reason) => Err(failed(reason.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn admit<T, E: std::fmt::Display>(
+        &mut self,
+        result: Result<T, E>,
+    ) -> Result<T, crate::BackendError> {
+        result.map_err(|error| {
+            let reason = error.to_string();
+            self.summary.failure = Some(reason.clone());
+            failed(reason)
+        })
+    }
+
+    fn observe(
+        &mut self,
+        frames: Vec<DetectorInputFrame>,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        let mut products = Vec::new();
+        for frame in frames {
+            let result = self.processor.observe(&frame, clock);
+            let outcome = self.admit(result)?;
+            self.summary.frames_consumed = self.summary.frames_consumed.saturating_add(1);
+            if frame.canonical().is_some() {
+                self.summary.frames_available = self.summary.frames_available.saturating_add(1);
+            }
+            for candidate in outcome.candidates() {
+                let result = eew_station::envelope::candidate_envelope(
+                    &self.producer,
+                    ProtocolTimestamp::from_utc(candidate.created_at_utc),
+                    Revision::FIRST,
+                    candidate,
+                );
+                products.push(self.admit(result)?);
+                self.summary.candidates = self.summary.candidates.saturating_add(1);
+            }
+            for pick in outcome.picks() {
+                let Some(timing) = &pick.timing else {
+                    self.summary.failure = Some("native pick has no processing timing".to_owned());
+                    return Err(failed("native pick has no processing timing".to_owned()));
+                };
+                let result = eew_station::envelope::pick_envelope(
+                    &self.producer,
+                    ProtocolTimestamp::from_utc(timing.station_processing.utc.product_created_at),
+                    Revision::FIRST,
+                    pick,
+                );
+                products.push(self.admit(result)?);
+                self.summary.picks = self.summary.picks.saturating_add(1);
+            }
+        }
+        Ok(products)
+    }
+}
+
+fn configuration() -> Result<eew_core::DetectorInputPipelineConfig, crate::BackendError> {
+    crate::detection::detector_input_config(Some(
+        crate::HistoricalStationProcessing::CompensatedAnchorV5Development,
+    ))
+}
+
+fn station_processor() -> Result<Processor, crate::BackendError> {
+    StationProcessor::new(
+        StationProcessorConfig::unselected(),
+        crate::detection::build_detector as fn(f64) -> Result<Detector, StationError>,
+    )
+    .map_err(|error| failed(error.to_string()))
+}
+
+fn failed(reason: String) -> crate::BackendError {
+    crate::BackendError::DevelopmentStation { reason }
+}

@@ -336,6 +336,24 @@ impl LiveStationXmlDaemonOwner {
             capture_storage,
             LiveStationXmlDaemonMode::InjectedLocalFixture,
             None,
+            None,
+        )
+    }
+
+    /// Network-locked tests exercise the same optional scientific consumer.
+    pub fn start_injected_with_station_processing(
+        config: LiveStationXmlDaemonConfig,
+        controller: LiveStationXmlRefreshController,
+        capture_storage: Arc<dyn CaptureStorage>,
+        station: Arc<Mutex<crate::development_station::Owner>>,
+    ) -> Self {
+        Self::start(
+            config,
+            PinController::Injected(Box::new(controller)),
+            capture_storage,
+            LiveStationXmlDaemonMode::InjectedLocalFixture,
+            None,
+            Some(station),
         )
     }
 
@@ -346,6 +364,22 @@ impl LiveStationXmlDaemonOwner {
         view: watch::Receiver<eew_core::LiveStationXmlRegistry>,
         capture_storage: Arc<dyn CaptureStorage>,
         diagnostic_storage: Arc<FilesystemCaptureStorage>,
+    ) -> Result<Self, LiveStationXmlDaemonError> {
+        Self::start_development_with_station_processing(
+            config,
+            view,
+            capture_storage,
+            diagnostic_storage,
+            None,
+        )
+    }
+
+    pub fn start_development_with_station_processing(
+        config: &eew_core::ValidatedConfig,
+        view: watch::Receiver<eew_core::LiveStationXmlRegistry>,
+        capture_storage: Arc<dyn CaptureStorage>,
+        diagnostic_storage: Arc<FilesystemCaptureStorage>,
+        station: Option<Arc<Mutex<crate::development_station::Owner>>>,
     ) -> Result<Self, LiveStationXmlDaemonError> {
         if !config.provider_execution_ready() || !config.live_stationxml().is_enabled() {
             return Err(LiveStationXmlDaemonError::ProviderContactForbidden);
@@ -379,6 +413,7 @@ impl LiveStationXmlDaemonOwner {
             capture_storage,
             LiveStationXmlDaemonMode::DevelopmentProvider,
             Some((diagnostic_storage, stop_free_bytes)),
+            station,
         ))
     }
 
@@ -388,6 +423,7 @@ impl LiveStationXmlDaemonOwner {
         capture_storage: Arc<dyn CaptureStorage>,
         mode: LiveStationXmlDaemonMode,
         diagnostics: Option<(Arc<FilesystemCaptureStorage>, u64)>,
+        station: Option<Arc<Mutex<crate::development_station::Owner>>>,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(config.normalization_queue_capacity());
         let mut initial =
@@ -405,6 +441,7 @@ impl LiveStationXmlDaemonOwner {
             config.protocol(),
             worker_summary,
             diagnostics,
+            station,
         ));
         Self {
             mode: OwnerMode::Injected {
@@ -721,8 +758,24 @@ async fn run_worker(
     protocol: SeedLinkProtocol,
     summary: Arc<Mutex<LiveStationXmlDaemonSummary>>,
     diagnostics: Option<(Arc<FilesystemCaptureStorage>, u64)>,
+    station: Option<Arc<Mutex<crate::development_station::Owner>>>,
 ) -> Result<(), LiveStationXmlDaemonError> {
-    while let Some(message) = receiver.recv().await {
+    loop {
+        let message = if station.is_some() {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), receiver.recv()).await
+            {
+                Ok(message) => message,
+                Err(_) => {
+                    station_tick(&station, &summary, false).await?;
+                    continue;
+                }
+            }
+        } else {
+            receiver.recv().await
+        };
+        let Some(message) = message else {
+            break;
+        };
         match message {
             WorkerMessage::Normalize {
                 capture,
@@ -742,25 +795,51 @@ async fn run_worker(
                 }
                 let storage = Arc::clone(&storage);
                 let diagnostics = diagnostics.clone();
+                let station = station.clone();
+                let worker_summary = Arc::clone(&summary);
                 let processing = tokio::task::spawn_blocking(move || {
+                    let mut normalized = None;
                     let processing = process_capture(
                         storage.as_ref(),
                         protocol,
                         *capture,
                         pin,
                         continuity_generation,
+                        &mut normalized,
                     );
                     if let Some((storage, stop_free_bytes)) = diagnostics
                         && persist_processing(&storage, stop_free_bytes, &processing).is_err()
                     {
-                        return diagnostic_failure(processing);
+                        station_reset(&station)?;
+                        return Ok(diagnostic_failure(processing));
                     }
-                    processing
+                    if let Some(station) = station {
+                        let mut station = station
+                            .lock()
+                            .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)?;
+                        if continuity_generation != current_continuity_generation(&worker_summary)?
+                        {
+                            station.discard();
+                        } else if let Some(record) = normalized {
+                            let products = station.ingest(&Arc::new(record));
+                            let current = worker_summary
+                                .lock()
+                                .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)?;
+                            if continuity_generation == current.current_continuity_generation {
+                                station.admit(products);
+                            } else {
+                                station.discard();
+                            }
+                        } else {
+                            station.invalidate();
+                        }
+                    }
+                    Ok::<_, LiveStationXmlDaemonError>(processing)
                 })
                 .await
                 .map_err(|error| LiveStationXmlDaemonError::WorkerJoin {
                     message: error.to_string(),
-                })?;
+                })??;
                 record_processing(&summary, processing)?;
             }
             WorkerMessage::Invalidate {
@@ -768,11 +847,13 @@ async fn run_worker(
                 acknowledgement,
             } => {
                 confirm_continuity_invalidation(&summary, &invalidation)?;
+                station_reset(&station)?;
                 acknowledgement
                     .send(())
                     .map_err(|()| LiveStationXmlDaemonError::ContinuityAcknowledgementClosed)?;
             }
             WorkerMessage::Shutdown { acknowledgement } => {
+                station_tick(&station, &summary, true).await?;
                 acknowledgement
                     .send(())
                     .map_err(|()| LiveStationXmlDaemonError::ShutdownAcknowledgementClosed)?;
@@ -781,6 +862,49 @@ async fn run_worker(
         }
     }
     Err(LiveStationXmlDaemonError::WorkerClosed)
+}
+
+fn station_reset(
+    station: &Option<Arc<Mutex<crate::development_station::Owner>>>,
+) -> Result<(), LiveStationXmlDaemonError> {
+    if let Some(station) = station {
+        station
+            .lock()
+            .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)?
+            .invalidate();
+    }
+    Ok(())
+}
+
+async fn station_tick(
+    station: &Option<Arc<Mutex<crate::development_station::Owner>>>,
+    summary: &Arc<Mutex<LiveStationXmlDaemonSummary>>,
+    finish: bool,
+) -> Result<(), LiveStationXmlDaemonError> {
+    let Some(station) = station.clone() else {
+        return Ok(());
+    };
+    let summary = Arc::clone(summary);
+    tokio::task::spawn_blocking(move || {
+        let generation = current_continuity_generation(&summary)?;
+        let mut station = station
+            .lock()
+            .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)?;
+        let products = station.advance(finish);
+        let current = summary
+            .lock()
+            .map_err(|_| LiveStationXmlDaemonError::SummaryPoisoned)?;
+        if generation == current.current_continuity_generation {
+            station.admit(products);
+        } else {
+            station.discard();
+        }
+        Ok::<_, LiveStationXmlDaemonError>(())
+    })
+    .await
+    .map_err(|error| LiveStationXmlDaemonError::WorkerJoin {
+        message: error.to_string(),
+    })?
 }
 
 /// Independent, per-record normalization evidence ceiling for development runs.
@@ -850,6 +974,7 @@ fn process_capture(
     capture: CaptureReceipt,
     pin: eew_core::LiveStationXmlPin,
     continuity_generation: u64,
+    normalized_out: &mut Option<eew_core::NormalizedWaveformRecord>,
 ) -> LiveStationXmlProcessingSummary {
     let pin_summary = pin.summary();
     let verified = match verify_manifest_file(storage, &capture.manifest_file) {
@@ -887,6 +1012,7 @@ fn process_capture(
                     category: "normalized_lineage_mismatch",
                 };
             }
+            *normalized_out = Some(normalized);
             LiveStationXmlProcessingSummary::Normalized {
                 capture_record_id: capture.record_id,
                 continuity_generation,

@@ -1,9 +1,12 @@
 //! Bounded development capture with an independent HTTPS refresh worker.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
-use eew_capture::{CaptureStorageMonitor, FilesystemCaptureStorage};
+use eew_capture::{CaptureStorage, CaptureStorageMonitor, FilesystemCaptureStorage};
 use eew_core::{
     Clock, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureResult, DevelopmentCaptureRun,
     FilesystemStationXmlStore, LiveStationXmlAttemptTransport, LiveStationXmlRefreshController,
@@ -27,6 +30,8 @@ pub struct DevelopmentDaemonResult {
     pub schema_version: &'static str,
     pub capture: DevelopmentCaptureResult,
     pub metadata: Option<DevelopmentMetadataResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_processing: Option<crate::development_station::Summary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +75,25 @@ pub async fn run(
         clock,
         shutdown,
         BoundedHttpsClient::new().map_err(|_| "https_client_initialization"),
+        None,
+    )
+    .await
+}
+
+/// Explicit optional scientific consumer; capture/provider authorization is
+/// still entirely controlled by the validated finite development profile.
+pub async fn run_with_station_processing(
+    config: &ValidatedConfig,
+    clock: Arc<eew_core::SystemClock>,
+    shutdown: watch::Receiver<bool>,
+    producer: Option<eew_protocol::ProducerIdentity>,
+) -> Result<DevelopmentDaemonResult> {
+    run_with_transport(
+        config,
+        clock,
+        shutdown,
+        BoundedHttpsClient::new().map_err(|_| "https_client_initialization"),
+        producer,
     )
     .await
 }
@@ -82,7 +106,19 @@ async fn run_with_transport<
     clock: Arc<C>,
     shutdown: watch::Receiver<bool>,
     transport: Result<T, &'static str>,
+    station_producer: Option<eew_protocol::ProducerIdentity>,
 ) -> Result<DevelopmentDaemonResult> {
+    anyhow::ensure!(
+        station_producer.is_none() || config.live_stationxml().is_enabled(),
+        "development station processing requires enabled development StationXML"
+    );
+    let station = station_producer
+        .map(|producer| {
+            let dynamic_clock: Arc<dyn Clock> = clock.clone();
+            crate::development_station::Owner::new(producer, dynamic_clock)
+                .map(|owner| Arc::new(Mutex::new(owner)))
+        })
+        .transpose()?;
     let mut raw = DevelopmentCaptureRun::prepare(config, clock.as_ref())?;
     let mut metadata = None;
     let mut metadata_failure = None;
@@ -99,6 +135,7 @@ async fn run_with_transport<
                 Arc::clone(&clock),
                 shutdown.clone(),
                 transport,
+                station.clone(),
             ) {
                 Ok(started) => metadata = Some(started),
                 Err(_) => metadata_failure = Some("metadata_initialization"),
@@ -108,8 +145,26 @@ async fn run_with_transport<
     }
     let mut admission_rejections = 0;
     let mut dispatch_errors = 0;
+    let loss = station
+        .as_ref()
+        .map(|station| {
+            station
+                .lock()
+                .map(|station| station.loss_signal())
+                .map_err(|_| anyhow::anyhow!("station state poisoned"))
+        })
+        .transpose()?;
     let capture = raw
         .run(clock.as_ref(), shutdown, |event| {
+            if matches!(
+                event,
+                SeedLinkCaptureEvent::TransportFailure { .. }
+                    | SeedLinkCaptureEvent::ExposureExcluded { .. }
+                    | SeedLinkCaptureEvent::StorageProbeFailure { .. }
+            ) && let Some(loss) = &loss
+            {
+                loss.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             if let (
                 Some(metadata),
                 SeedLinkCaptureEvent::Captured {
@@ -119,12 +174,24 @@ async fn run_with_transport<
             {
                 if matches!(waveform, WaveformObservation::Unavailable { .. }) {
                     admission_rejections += 1;
-                } else if metadata
-                    .owner
-                    .observe_durable_capture(capture, clock.as_ref())
-                    .is_err()
-                {
-                    dispatch_errors += 1;
+                    if let Some(loss) = &loss {
+                        loss.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
+                } else {
+                    let dispatch = metadata
+                        .owner
+                        .observe_durable_capture(capture, clock.as_ref());
+                    if !matches!(
+                        dispatch,
+                        Ok(crate::live_stationxml::LiveStationXmlRecordDispatch::Queued { .. })
+                    ) {
+                        if let Some(loss) = &loss {
+                            loss.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        }
+                        if dispatch.is_err() {
+                            dispatch_errors += 1;
+                        }
+                    }
                 }
             }
         })
@@ -186,13 +253,51 @@ async fn run_with_transport<
     if let Some(metadata) = &metadata {
         raw.persist_diagnostic("metadata-result.json", metadata)?;
     }
+    let station_processing = if let Some(station) = station {
+        anyhow::ensure!(
+            metadata_failure != Some("normalization_shutdown_outcome_unknown"),
+            "station processing worker outcome unknown; native output withheld"
+        );
+        let mut station = station
+            .lock()
+            .map_err(|_| anyhow::anyhow!("station state poisoned"))?;
+        let bytes = serde_json::to_vec(station.products())?;
+        let output = FilesystemCaptureStorage::new(
+            config
+                .development_capture()
+                .context("development profile")?
+                .run_directory()
+                .join("station-processing"),
+        )?;
+        let stop_free = config
+            .capture_run_policy()
+            .context("development capture policy")?
+            .stop_free_bytes();
+        let available = output.snapshot()?.available_bytes();
+        let persisted = (available > stop_free.saturating_add((2 * bytes.len() + 65536) as u64))
+            .then(|| {
+                output
+                    .write_immutable("products.json", &bytes)
+                    .and_then(|()| output.read("products.json"))
+            });
+        if !matches!(persisted, Some(Ok(ref read)) if read == &bytes) {
+            station.output_failed();
+        }
+        let summary = station.summary();
+        raw.persist_diagnostic("station-processing-result.json", &summary)?;
+        Some(summary)
+    } else {
+        None
+    };
     Ok(DevelopmentDaemonResult {
         schema_version: "eew.development-daemon.result/1",
         capture: capture?,
         metadata,
+        station_processing,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send + 'static>(
     config: &ValidatedConfig,
     profile: &ValidatedDevelopmentStationXml,
@@ -200,6 +305,7 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
     clock: Arc<C>,
     shutdown: watch::Receiver<bool>,
     transport: T,
+    station: Option<Arc<Mutex<crate::development_station::Owner>>>,
 ) -> Result<MetadataRun> {
     let policy = *config
         .capture_run_policy()
@@ -216,7 +322,12 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
             >= policy.required_start_available_bytes()
                 + metadata_budget
                 + diagnostic_budget
-                + 131072,
+                + 131072
+                + if station.is_some() {
+                    2 * crate::development_station::MAX_PRODUCT_BYTES as u64 + 65536
+                } else {
+                    0
+                },
         "insufficient capacity for development metadata and normalization receipts"
     );
     let root = config
@@ -232,6 +343,7 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
             "request_timeout_millis": profile.request_timeout().as_millis(), "retrieval_limits": profile.profile().limits(),
             "response_media_policy": "application/xml; repeated identical UTF-8 charset declarations accepted; other parameters/encodings rejected",
         "metadata_finalized_budget_bytes": metadata_budget, "normalization_budget_bytes": diagnostic_budget,
+        "station_processing_enabled": station.is_some(),
         "receipt_clock_quality": "unqualified_host_utc", "waveform_data_age_qualified": false,
         "retention": "inherits containing development run; operator managed; no automatic deletion",
         "restart": "fresh retrieval required; retained snapshots never restore freshness", "warning_capability": false,
@@ -245,8 +357,13 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
     )?;
     let (views, receiver) = watch::channel(controller.pinning_view());
     let diagnostics = Arc::new(FilesystemCaptureStorage::new(root.join("normalization"))?);
-    let owner =
-        LiveStationXmlDaemonOwner::start_development(config, receiver, raw.storage(), diagnostics)?;
+    let owner = LiveStationXmlDaemonOwner::start_development_with_station_processing(
+        config,
+        receiver,
+        raw.storage(),
+        diagnostics,
+        station,
+    )?;
     let (stop, stopped) = watch::channel(false);
     let profile = profile.clone();
     let storage = raw.storage();

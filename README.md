@@ -662,6 +662,23 @@ queue. They keep that snapshot across refreshes; failed retrieval never extends
 its monotonic freshness deadline. Missing or stale metadata leaves raw capture
 intact and normalization explicitly unavailable.
 
+An explicit `--development-station-processing` option, together with
+`--development-capture` and enabled development StationXML, feeds verified pinned
+records into the shared /5 causal DSP and unselected station detector/picker.
+Component deadlines advance while input is idle. Known input loss and continuity
+invalidation reset pending DSP and detector state; hard processing or output
+failure stops this consumer while raw capture continues. Native envelopes are
+retained in `station-processing/products.json`, bounded to 128 products / 1 MiB,
+and read back before the separate `station-processing-result.json` is finalized.
+Capacity refusal is explicit and preserves the already retained prefix.
+This option is disabled by default. It supplies development station products;
+live backend/client integration, source/motion producers, clock qualification and
+scientific selection remain open. It does not extend the exact regional/instrument
+scope of existing DSP evidence or authorize warnings or protective action.
+Mixed recordization can yield no complete frames under the fixed 250 ms component
+deadline; frame support counts retain this limitation. Backlogged archive checks
+do not establish timely live three-component coverage.
+
 Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
 per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the
 refresh interval to 600 seconds. Metadata and per-record normalization receipts
