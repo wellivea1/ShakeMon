@@ -206,7 +206,11 @@ pub fn inspect(
         hypocenter: projected.hypocenter(),
         patches: projected.patches(),
         clock_s,
-        scenario: REPLAY_LABEL,
+        scenario: if projected.is_live_shadow() {
+            "Development live shadow"
+        } else {
+            REPLAY_LABEL
+        },
     };
     let mut inspection = probe(&subject, &projection, focus.point, focus.hold)?;
     let clock_s = clock_s.unwrap_or(f64::NAN);

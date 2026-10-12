@@ -3890,6 +3890,20 @@ mod tests {
         let live_camera = crate::scene::fitted_camera(&visible, viewport, 1.0)
             .unwrap()
             .unwrap();
+        let transform = crate::scene::map_projection(&visible, Some(&live_camera)).unwrap();
+        let focus = crate::scene::Focus {
+            point: transform.project_point(&visible.grid().unwrap().cell_center(0, 0).unwrap()),
+            hold: eew_viz::inspect::Hold::Pinned,
+        };
+        let live_inspection =
+            crate::scene::inspect(&visible, Some(&live_camera), None, &focus, Measure::Pga)
+                .unwrap();
+        assert!(
+            live_inspection
+                .provenance
+                .iter()
+                .any(|entry| entry.name == "Scenario" && entry.value == "Development live shadow")
+        );
         let live_scene =
             crate::scene::build(&visible, Some(&live_camera), viewport, 1_000_000.0, options);
         assert!(
