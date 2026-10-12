@@ -1716,7 +1716,7 @@ fn station_motion_observations(ui: &mut Ui, projected: &Projected, clock_s: f64)
     }
 }
 
-fn motion_value(value: &eew_products::ground_motion_v2::MotionMeasurement) -> String {
+pub(crate) fn motion_value(value: &eew_products::ground_motion_v2::MotionMeasurement) -> String {
     value.peaks.as_ref().map_or_else(
         || {
             value
@@ -1854,7 +1854,7 @@ fn mmi_value(value: &eew_products::station_intensity::StationMmiMeasure) -> Stri
     )
 }
 
-fn motion_utc(value: eew_domain::UtcTimestamp) -> String {
+pub(crate) fn motion_utc(value: eew_domain::UtcTimestamp) -> String {
     eew_protocol::ProtocolTimestamp::from_utc(value)
         .render()
         .unwrap_or_else(|_| "Unavailable UTC".to_owned())

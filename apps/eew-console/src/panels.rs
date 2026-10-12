@@ -739,33 +739,74 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
         ui.add_space(rhythm::LABEL_GAP);
         field(
             ui,
-            "Service",
-            backend
-                .service_instance_id
-                .as_deref()
-                .unwrap_or(format::UNAVAILABLE),
+            "Products / observations",
+            &format!(
+                "{} / {}",
+                backend.products.len(),
+                projected.observation_count()
+            ),
         );
-        field(ui, "Sequence", &backend.sequence.to_string());
-        if let Some(key) = backend.authentication_sha256 {
-            field(ui, "Verified development sender", &key.to_hex());
+        if let Some(feed) = projected.feed() {
+            field(ui, "Input", &format!("{:?}", feed.link_state));
+            field(
+                ui,
+                "Data age",
+                &feed_age(feed.newest_data_utc.as_deref(), feed.clock_quality, backend),
+            );
         }
-        field(ui, "Products", &backend.products.len().to_string());
-        field(
-            ui,
-            "Observations",
-            &projected.observation_count().to_string(),
-        );
-        field(
-            ui,
-            "Stream",
-            backend
-                .stream_epoch
-                .as_deref()
-                .unwrap_or(format::UNAVAILABLE),
-        );
-        if backend.pending_commands > 0 {
-            field(ui, "Pending", &backend.pending_commands.to_string());
+        if let Some(health) = projected.development_station_health() {
+            field(ui, "Capture link", &format!("{:?}", health.transport_link));
+            field(
+                ui,
+                "Capture",
+                if health.finished {
+                    "Finite capture finished"
+                } else {
+                    "Development shadow"
+                },
+            );
+            field(
+                ui,
+                "Known loss / discarded batches",
+                &format!(
+                    "{} / {}",
+                    health.known_loss_events, health.discarded_batches
+                ),
+            );
+            if let Some(reason) = &health.failure_category {
+                note(ui, reason);
+            }
         }
+        if projected.is_live_shadow() {
+            field(ui, "Clocks", "Host UTC / source accuracy unqualified");
+        }
+        egui::CollapsingHeader::new("Connection identities")
+            .id_salt("run-identities")
+            .show(ui, |ui| {
+                field(
+                    ui,
+                    "Service",
+                    backend
+                        .service_instance_id
+                        .as_deref()
+                        .unwrap_or(format::UNAVAILABLE),
+                );
+                field(ui, "Sequence", &backend.sequence.to_string());
+                if let Some(key) = backend.authentication_sha256 {
+                    field(ui, "Verified development sender", &key.to_hex());
+                }
+                field(
+                    ui,
+                    "Stream",
+                    backend
+                        .stream_epoch
+                        .as_deref()
+                        .unwrap_or(format::UNAVAILABLE),
+                );
+                if backend.pending_commands > 0 {
+                    field(ui, "Pending", &backend.pending_commands.to_string());
+                }
+            });
     });
     if let Some(error) = &backend.last_command_error {
         note(ui, error);
@@ -781,6 +822,69 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             ),
         );
     }
+    track_summary(ui, projected);
+    egui::CollapsingHeader::new("Processing and product details")
+        .id_salt("status-processing-details")
+        .show(ui, |ui| {
+            status_details(ui, backend, projected);
+        });
+}
+
+/// Compact original-track inventory. Counts describe published product windows,
+/// never station coverage, source agreement or calibrated availability.
+pub(crate) fn track_summary(ui: &mut Ui, projected: &Projected) {
+    section(ui, "Independent tracks");
+    theme::card(ui, |ui| {
+        for (label, count) in [
+            ("Station observations", projected.observation_count()),
+            ("Source estimates", projected.source_estimates().len()),
+            ("Conditional P / S fields", projected.arrival_fields().len()),
+            (
+                "Direct motion fields",
+                projected.direct_nowcasts().len()
+                    + projected
+                        .motions()
+                        .iter()
+                        .filter(|m| m.product_kind == ProductKind::DirectObservedNowcast)
+                        .count(),
+            ),
+            (
+                "Source prediction fields",
+                projected.source_predictions().len()
+                    + projected
+                        .motions()
+                        .iter()
+                        .filter(|m| m.product_kind == ProductKind::SourcePrediction)
+                        .count(),
+            ),
+            (
+                "Saved-site arrival references",
+                projected.site_arrival_count(),
+            ),
+        ] {
+            field(
+                ui,
+                label,
+                &if count == 0 {
+                    "None displayed".to_owned()
+                } else {
+                    format!("{count} displayed")
+                },
+            );
+        }
+        field(
+            ui,
+            "Withheld live products",
+            &projected.display_withheld_count().to_string(),
+        );
+        note(
+            ui,
+            "Independent original products; counts are not coverage. Live display leases withhold values; uncertainty remains in each track.",
+        );
+    });
+}
+
+pub(crate) fn status_details(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
     live_shadow(ui, projected, backend);
     if let Some(summary) = projected
         .session()

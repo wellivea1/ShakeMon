@@ -49,6 +49,7 @@ pub struct SceneOptions<'a> {
     pub layers: &'a LayerSet,
     pub pinned: Option<(u32, u32)>,
     pub selected_site_id: Option<&'a str>,
+    pub selected_motion_id: Option<&'a str>,
 }
 
 /// Scientific geometry split around the cartographic-detail paint pass.
@@ -468,6 +469,23 @@ pub fn build_layers(
             projected.stations(),
             Some(options.measure),
         );
+        let selected =
+            |motion: &&crate::projection::StationProduct<
+                eew_products::ground_motion_v2::StationMotionObservation,
+            >| { options.selected_motion_id == Some(motion.product_id.as_str()) };
+        for motion in projected
+            .station_motion()
+            .iter()
+            .filter(|m| !selected(m))
+            .chain(projected.station_motion().iter().filter(selected))
+        {
+            crate::motion_ui::push_marker(
+                &mut marks,
+                &projection,
+                motion,
+                options.selected_motion_id == Some(motion.product_id.as_str()),
+            );
+        }
     }
     for site in projected.sites() {
         push_site_marker(
@@ -616,6 +634,43 @@ pub fn scale_bar(projected: &Projected, camera: Option<&MapCameraState>) -> Opti
     push_scale_bar(&mut discard, &map_projection(projected, camera)?)
 }
 
+/// Hit-test the exact original motion observation, using its admitted location
+/// and the same camera transform as its marker. Ties retain stable product IDs.
+pub(crate) fn motion_at(
+    projected: &Projected,
+    camera: Option<&MapCameraState>,
+    point: Point,
+) -> Option<eew_protocol::OpaqueId> {
+    let projection = map_projection(projected, camera)?;
+    let content = projection.content();
+    if point.x < content.x
+        || point.x > content.right()
+        || point.y < content.y
+        || point.y > content.bottom()
+    {
+        return None;
+    }
+    projected
+        .station_motion()
+        .iter()
+        .filter_map(|item| {
+            let marker = projection.project_point(&item.payload.location?);
+            if marker.x < content.x
+                || marker.x > content.right()
+                || marker.y < content.y
+                || marker.y > content.bottom()
+            {
+                return None;
+            }
+            let dx = marker.x - point.x;
+            let dy = marker.y - point.y;
+            let distance = dx.mul_add(dx, dy * dy);
+            (distance <= 100.0).then_some((distance, item.product_id.clone()))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, id)| id)
+}
+
 /// Scientific and selection geometry that deterministic context labels yield to.
 ///
 /// These rectangles are presentation-only. They are derived from geometry the
@@ -639,6 +694,11 @@ pub fn context_label_avoidance(
     };
     for station in projected.stations() {
         reserve(projection.project_point(&station.location), 15.0);
+    }
+    for motion in projected.station_motion() {
+        if let Some(location) = motion.payload.location {
+            reserve(projection.project_point(&location), 15.0);
+        }
     }
     for site in projected.sites() {
         reserve(
@@ -690,6 +750,7 @@ mod tests {
             layers: &enabled,
             pinned: None,
             selected_site_id: None,
+            selected_motion_id: None,
         };
         let live = build_layers(&projected, Some(&camera), viewport, None, options).into_scene();
         let mut disabled = enabled;
@@ -751,6 +812,7 @@ mod tests {
                 layers: &LayerSet::default(),
                 pinned: None,
                 selected_site_id: None,
+                selected_motion_id: None,
             },
         );
         // Sized, and empty. A placeholder map would be an extent nobody
@@ -787,6 +849,7 @@ mod tests {
                 layers: &LayerSet::default(),
                 pinned: None,
                 selected_site_id: None,
+                selected_motion_id: None,
             },
         );
         let first_graticule = scene
@@ -834,6 +897,7 @@ mod tests {
             layers: &layers,
             pinned: None,
             selected_site_id: None,
+            selected_motion_id: None,
         };
         let split = build_layers(&projected, Some(&camera), viewport, Some(40.0), options);
 
@@ -992,6 +1056,7 @@ mod tests {
                 layers: &layers,
                 pinned: None,
                 selected_site_id: None,
+                selected_motion_id: None,
             },
         );
         assert!(

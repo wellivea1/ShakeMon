@@ -18,6 +18,7 @@ mod client;
 mod context;
 mod glyphs;
 mod map_interaction;
+mod motion_ui;
 mod paint;
 mod panels;
 mod projection;
@@ -744,6 +745,8 @@ struct Console {
     /// selection that meant something different depending on where it was made
     /// is a selection a user cannot rely on.
     selected_channel: Option<String>,
+    /// Exact original window identity; expiry does not leave its values visible.
+    selected_motion: Option<eew_protocol::OpaqueId>,
     /// The window and resolution the last viewport request asked for.
     ///
     /// Kept so a resize or a redraw does not re-ask for what is already on
@@ -813,6 +816,7 @@ impl Console {
             presentations: Vec::new(),
             pending_session: session_argument(),
             selected_channel: None,
+            selected_motion: None,
             requested_window: None,
             recovery_requested: false,
             view: View::Map,
@@ -1809,6 +1813,9 @@ impl Console {
                                 let selected = self.tab == tab;
                                 if ui.selectable_label(selected, caption).clicked() {
                                     self.tab = tab;
+                                    if tab == SideTab::Sites {
+                                        self.selected_motion = None;
+                                    }
                                 }
                             }
                             ui.with_layout(
@@ -1851,8 +1858,11 @@ impl Console {
                                             panels::legend(ui, &legend);
                                         }
                                         None => {
-                                            ui.label("No product is being drawn.");
+                                            ui.label("No scalar-field legend is available.");
                                         }
+                                    }
+                                    if !self.projected.station_motion().is_empty() {
+                                        theme::note(ui, "Motion observations: neutral circular markers use original receiver positions. Hollow means both measures unavailable; a notch means detected clipping. Selection adds an outer ring. Inspect the original window for units, uncertainty and clock limits.");
                                     }
                                 }
                                 SideTab::Sites => {
@@ -1883,8 +1893,19 @@ impl Console {
                             .id_salt("inspector_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let inspection = self.inspection();
-                                panels::inspector(ui, inspection.as_ref(), self.measure);
+                                if let Some(selected) = &self.selected_motion {
+                                    if ui.button("Clear motion selection").clicked() {
+                                        self.selected_motion = None;
+                                    } else if let Some(channel) =
+                                        motion_ui::inspector(ui, &self.projected, selected)
+                                    {
+                                        self.selected_channel = Some(channel);
+                                        self.view = View::Waveforms;
+                                    }
+                                } else {
+                                    let inspection = self.inspection();
+                                    panels::inspector(ui, inspection.as_ref(), self.measure);
+                                }
                             });
                     });
             });
@@ -1907,6 +1928,15 @@ impl Console {
                 }),
                 View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
                     let clock_s = console.clock_s();
+                    if let Some(selected) = motion_ui::selector(
+                        ui,
+                        &console.projected,
+                        console.selected_motion.as_ref(),
+                    ) {
+                        console.selected_motion = Some(selected);
+                        console.inspector_visible = true;
+                        console.pinned = None;
+                    }
                     views::stations(ui, &console.projected, clock_s);
                 }),
                 View::Waveforms => self.waveforms(ui),
@@ -2257,12 +2287,14 @@ impl Console {
                     .accept_map_pick(latitude, longitude, client::now_timestamp())
             });
             if captured {
+                self.selected_motion = None;
                 self.tab = SideTab::Sites;
                 self.inspector_visible = true;
                 self.pinned = None;
             } else if let Some(site_id) =
                 scene::site_at(&self.projected, self.map_camera.as_ref(), point)
             {
+                self.selected_motion = None;
                 self.site_ui.select_from_map(
                     site_id,
                     self.backend.connection.is_current(),
@@ -2271,7 +2303,15 @@ impl Console {
                 self.tab = SideTab::Sites;
                 self.inspector_visible = true;
                 self.pinned = None;
+            } else if !self.site_ui.map_pick_armed()
+                && self.layers.is_on(Layer::Stations)
+                && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
+            {
+                self.selected_motion = Some(id);
+                self.inspector_visible = true;
+                self.pinned = None;
             } else if !self.site_ui.map_pick_armed() {
+                self.selected_motion = None;
                 // A click off the grid clears the pin rather than holding a
                 // cell the reader did not choose. Armed site capture is kept
                 // until an eligible click or explicit cancellation.
@@ -2298,6 +2338,10 @@ impl Console {
                     .site_ui
                     .selected_site_id()
                     .map(eew_protocol::OpaqueId::as_str),
+                selected_motion_id: self
+                    .selected_motion
+                    .as_ref()
+                    .map(eew_protocol::OpaqueId::as_str),
             },
         );
         let rendered_context = self.rendered_context(
@@ -2312,9 +2356,10 @@ impl Console {
         );
         let (camera_note, camera_limited) = self.camera_map_note();
         let accessible_map = format!(
-            "{camera_text} {camera_note}. {} {}",
+            "{camera_text} {camera_note}. {} {} {}",
             self.context_accessibility_text(rendered_context.as_deref()),
-            site_ui::map_accessibility_text(&self.projected, self.site_ui.selected_site_id(),)
+            site_ui::map_accessibility_text(&self.projected, self.site_ui.selected_site_id(),),
+            motion_ui::accessibility_text(&self.projected, self.selected_motion.as_ref())
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
@@ -2339,6 +2384,12 @@ impl Console {
                 egui::Align2::CENTER_CENTER,
                 self.map_camera_error.map_or_else(
                     || match self.backend.connection {
+                        client::Connection::Compatible
+                            if !self.projected.station_motion().is_empty() =>
+                        {
+                            "No field extent for this map. Inspect motion observations in Stations."
+                                .to_owned()
+                        }
                         client::Connection::Compatible => {
                             "No geographic product has been published yet.".to_owned()
                         }

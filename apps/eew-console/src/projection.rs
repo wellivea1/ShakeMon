@@ -289,6 +289,21 @@ impl Projected {
             }
             current
         });
+        projected.station_motion.retain(|product| {
+            let current = backend.connection == crate::client::Connection::Compatible
+                && backend
+                    .products
+                    .iter()
+                    .find(|original| original.product_id == product.product_id)
+                    .and_then(live::motion_lease)
+                    .is_some_and(|(published, expiry)| {
+                        source_now.is_some_and(|now| now >= published && now < expiry)
+                    });
+            if !current {
+                withheld.insert(product.product_id.clone());
+            }
+            current
+        });
         projected.site_arrivals.retain(|product| {
             use eew_products::site_arrival::SiteReferenceClock;
             let valid = product.payload.sources.iter().all(|s| {
@@ -1319,7 +1334,12 @@ impl Projected {
     pub fn undrawn(&self) -> Vec<&HeldProduct> {
         self.ledger
             .iter()
-            .filter(|held| held.lifecycle.is_current() && !held.drawn && !held.decode_failed)
+            .filter(|held| {
+                held.lifecycle.is_current()
+                    && !held.drawn
+                    && !held.decode_failed
+                    && held.display_withheld_reason.is_none()
+            })
             .collect()
     }
 
@@ -1374,6 +1394,10 @@ impl Projected {
     #[must_use]
     pub fn station_motion(&self) -> &[StationProduct<StationMotionObservation>] {
         &self.station_motion
+    }
+
+    pub(crate) fn site_arrival_count(&self) -> usize {
+        self.site_arrivals.len()
     }
 
     #[must_use]
@@ -3742,6 +3766,7 @@ mod tests {
             layers: &layers,
             pinned: None,
             selected_site_id: None,
+            selected_motion_id: None,
         };
         let scene = crate::scene::build(&projected, Some(&camera), viewport, 0.0, options);
         assert_eq!(
@@ -3943,6 +3968,238 @@ mod tests {
             Projected::from_envelopes(&[item])
                 .direct_nowcasts()
                 .is_empty()
+        );
+    }
+
+    fn live_motion_fixture() -> ProductEnvelope {
+        let mut item = motion_fixture();
+        let completed = eew_core::ClockReading {
+            utc: eew_domain::ServerReceiptTimestamp::new(item.created_utc.utc()),
+            monotonic: eew_domain::MonotonicTimestamp::from_nanos(1_000_000_000),
+        };
+        let mut started = completed;
+        // UTC moved backwards during processing; monotonic is authoritative.
+        started.utc = eew_domain::ServerReceiptTimestamp::new(
+            eew_domain::UtcTimestamp::from_unix_nanos(
+                item.created_utc.unix_nanos() + 1_000_000_000,
+            )
+            .unwrap(),
+        );
+        started.monotonic = eew_domain::MonotonicTimestamp::from_nanos(900_000_000);
+        item.payload["motion_processing_started"] = serde_json::to_value(started).unwrap();
+        item.payload["motion_processing_completed"] = serde_json::to_value(completed).unwrap();
+        item.payload["lease_clock_basis"] =
+            serde_json::json!("same-process monotonic; host UTC presentation unqualified");
+        item.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            eew_domain::UtcTimestamp::from_unix_nanos(
+                item.created_utc.unix_nanos() + 30_000_000_000,
+            )
+            .unwrap(),
+        ));
+        item
+    }
+
+    #[test]
+    fn live_motion_lease_withholds_all_values_at_original_boundary_without_mutating_body() {
+        let item = live_motion_fixture();
+        let received = std::time::Instant::now();
+        let mut backend = crate::client::BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: crate::client::Connection::Compatible,
+            products: vec![item.clone()],
+            latest_publication_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(
+                1_000_000_000,
+            )),
+            publication_received_at: received,
+            ..Default::default()
+        };
+        let visible = Projected::from_backend(&backend, received);
+        assert_eq!(visible.station_motion().len(), 1);
+        assert_eq!(
+            super::live::next_repaint_after(&backend, received),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            super::live::next_repaint_after(
+                &backend,
+                received + std::time::Duration::from_secs(29)
+            ),
+            Some(std::time::Duration::from_secs(1))
+        );
+        for elapsed in [30, 31] {
+            let hidden = Projected::from_backend(
+                &backend,
+                received + std::time::Duration::from_secs(elapsed),
+            );
+            assert!(hidden.station_motion().is_empty());
+            assert_eq!(hidden.display_withheld_count(), 1);
+            assert!(
+                hidden.undrawn().is_empty(),
+                "withheld is distinct from an unimplemented view"
+            );
+            assert!(!hidden.ledger[0].drawn);
+            let text = motion_selection_text(&hidden, &item.product_id);
+            assert!(text.contains("lease elapsed"));
+            assert!(!text.contains("0.000000e0"));
+        }
+        assert_eq!(backend.products, vec![item.clone()]);
+        for boundary in [
+            None,
+            Some(eew_domain::MonotonicTimestamp::from_nanos(999_999_999)),
+        ] {
+            backend.latest_publication_monotonic = boundary;
+            assert!(
+                Projected::from_backend(&backend, received)
+                    .station_motion()
+                    .is_empty()
+            );
+        }
+        backend.latest_publication_monotonic =
+            Some(eew_domain::MonotonicTimestamp::from_nanos(1_000_000_000));
+        backend.connection = crate::client::Connection::Disconnected { since: received };
+        assert!(
+            Projected::from_backend(&backend, received)
+                .station_motion()
+                .is_empty()
+        );
+        backend.connection = crate::client::Connection::Compatible;
+        for field in [
+            "motion_processing_completed",
+            "motion_processing_started",
+            "lease_clock_basis",
+        ] {
+            backend.products = vec![item.clone()];
+            backend.products[0]
+                .payload
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                Projected::from_backend(&backend, received)
+                    .station_motion()
+                    .is_empty(),
+                "{field}"
+            );
+        }
+        let mut corrupt = item.clone();
+        corrupt.payload["motion_processing_completed"]["utc"] =
+            serde_json::json!(item.created_utc.unix_nanos() + 1);
+        assert!(super::live::motion_lease(&corrupt).is_none());
+        corrupt = item.clone();
+        corrupt.payload["motion_processing_started"]["monotonic"] =
+            serde_json::json!(1_000_000_001_u64);
+        assert!(super::live::motion_lease(&corrupt).is_none());
+        corrupt = item.clone();
+        corrupt.expiry_utc = Some(item.created_utc);
+        assert!(super::live::motion_lease(&corrupt).is_none());
+        // Historical /2 reading remains supported without live timing extensions.
+        assert_eq!(
+            Projected::from_envelopes(&[motion_fixture()])
+                .station_motion()
+                .len(),
+            1
+        );
+    }
+
+    fn motion_selection_text(view: &Projected, selected: &OpaqueId) -> String {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut readable = String::new();
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(1200.0, 800.0));
+                    crate::motion_ui::inspector(ui, view, selected);
+                    crate::motion_ui::selector(ui, view, Some(selected));
+                    crate::panels::track_summary(ui, view);
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                readable = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, n)| [n.label(), n.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+            }
+        }
+        readable
+    }
+
+    #[test]
+    fn original_motion_map_selection_keeps_identity_location_missing_values_and_unknowns() {
+        use eew_viz::{
+            layout::Rect,
+            raster::{Command, Point},
+        };
+        let mut envelopes = super::bundled_envelopes_for_tests(eew_backend::DURATION_NS);
+        let base = Projected::from_envelopes(&envelopes);
+        let location = base.grid().unwrap().cell_center(1, 1).unwrap();
+        let mut item = motion_fixture();
+        item.payload["location"] = serde_json::to_value(location).unwrap();
+        envelopes.push(item.clone());
+        let view = Projected::from_envelopes(&envelopes);
+        let camera = crate::scene::fitted_camera(&view, Rect::new(0.0, 0.0, 800.0, 600.0), 1.0)
+            .unwrap()
+            .unwrap();
+        let transform = crate::scene::map_projection(&view, Some(&camera)).unwrap();
+        let point = transform.project_point(&location);
+        assert_eq!(
+            crate::scene::motion_at(&view, Some(&camera), point),
+            Some(item.product_id.clone())
+        );
+        let resized = camera
+            .resized_preserving_target(Rect::new(40.0, 20.0, 1100.0, 700.0), 1.5)
+            .unwrap();
+        let moved = crate::scene::map_projection(&view, Some(&resized))
+            .unwrap()
+            .project_point(&location);
+        assert_ne!(point, moved);
+        assert_eq!(
+            crate::scene::motion_at(&view, Some(&resized), moved),
+            Some(item.product_id.clone())
+        );
+        assert!(crate::scene::motion_at(&view, Some(&camera), Point::new(-1.0, -1.0)).is_none());
+        let typed = view.station_motion().first().unwrap();
+        let mut scene = eew_viz::raster::Scene::new(800, 600, eew_viz::tokens::neutral::CANVAS);
+        crate::motion_ui::push_marker(&mut scene, &transform, typed, true);
+        assert!(scene.commands().iter().any(|command| matches!(command, Command::Disc { centre, radius, .. } if *centre == point && *radius == 10.5)));
+        let text = motion_selection_text(&view, &item.product_id);
+        for expected in [
+            "motion.1",
+            "pga",
+            "0.000000e0 m/s^2",
+            "conversion_warmup",
+            "unknown calibrated uncertainty",
+            "source independent",
+            "source-clock accuracy",
+            "independent tracks",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("sigma ln 0"));
+        assert_eq!(
+            view.station_motion()[0].payload.inputs[0].metadata_epoch_sha256,
+            "b".repeat(64)
+        );
+        // No fallback to other observation or current receiver-health positions.
+        envelopes.last_mut().unwrap().payload["location"] = serde_json::Value::Null;
+        let unlocated = Projected::from_envelopes(&envelopes);
+        assert!(crate::scene::motion_at(&unlocated, Some(&camera), point).is_none());
+        assert!(
+            crate::motion_ui::accessibility_text(&unlocated, None)
+                .contains("1 motion windows without a position")
+        );
+        assert!(
+            motion_selection_text(&unlocated, &item.product_id).contains("position unavailable")
+        );
+        assert_eq!(
+            envelopes.last().unwrap().payload["pga"],
+            item.payload["pga"]
         );
     }
 

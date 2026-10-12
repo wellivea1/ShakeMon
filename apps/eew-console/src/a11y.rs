@@ -59,6 +59,36 @@ const HARNESS_SIZE: egui::Vec2 = egui::vec2(1200.0, 800.0);
 #[cfg(test)]
 mod tests {
     #[test]
+    fn compact_rail_retains_failures_and_track_absence_without_expanding_hashes() {
+        let health = crate::projection::development_station_health_for_tests();
+        let backend = crate::client::BackendView {
+            connection: crate::client::Connection::Compatible,
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            products: vec![health],
+            authentication_sha256: Some(eew_protocol::Sha256Hex::parse(&"a".repeat(64)).unwrap()),
+            ..Default::default()
+        };
+        let projected =
+            crate::projection::Projected::from_backend(&backend, std::time::Instant::now());
+        let text = readable(&super::tree_of(|ui| {
+            crate::panels::status_rail(ui, &backend, &projected)
+        }));
+        for expected in [
+            "independent tracks",
+            "none displayed",
+            "display leases",
+            "station_output_capacity",
+            "unqualified",
+            "connection identities",
+            "processing and product details",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains(&"a".repeat(64)));
+        assert!(!text.contains("science pipeline"));
+    }
+
+    #[test]
     fn live_lineage_and_pipeline_cannot_claim_a_bundled_replay() {
         let backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
@@ -109,7 +139,7 @@ mod tests {
         .expect("feed");
         let projected = crate::projection::Projected::from_envelopes(&[health, feed]);
         let update = tree_of(|ui| {
-            crate::panels::status_rail(ui, &crate::client::BackendView::default(), &projected)
+            crate::panels::status_details(ui, &crate::client::BackendView::default(), &projected)
         });
         let text = readable(&update);
         for expected in [
@@ -145,7 +175,7 @@ mod tests {
         .expect("feed");
         let projected = crate::projection::Projected::from_envelopes(&[health, feed]);
         let text = readable(&tree_of(|ui| {
-            crate::panels::status_rail(ui, &crate::client::BackendView::default(), &projected)
+            crate::panels::status_details(ui, &crate::client::BackendView::default(), &projected)
         }));
         for expected in [
             "independent motion windows",
