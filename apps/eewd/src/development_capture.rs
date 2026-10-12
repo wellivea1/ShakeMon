@@ -370,7 +370,7 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
                         .lock()
                         .map_err(|_| anyhow::anyhow!("station lock"))?
                         .maximum_product_bytes() as u64
-                        + 3 * 65536
+                        + 5 * 65536
                 } else {
                     0
                 },
@@ -396,6 +396,19 @@ fn start_metadata<C: Clock + 'static, T: LiveStationXmlAttemptTransport + Send +
     }))?;
     let store = FilesystemStationXmlStore::new(root.join("stationxml"), profile.store_limits())?;
     if let Some(station) = &station {
+        let bytes = station
+            .lock()
+            .map_err(|_| anyhow::anyhow!("station lock"))?
+            .source_configuration()
+            .map(<[u8]>::to_vec);
+        if let Some(bytes) = bytes {
+            let output = FilesystemCaptureStorage::new(root.join("station-processing"))?;
+            output.write_immutable("source-config.json", &bytes)?;
+            anyhow::ensure!(
+                output.read("source-config.json")? == bytes,
+                "source original configuration read-back mismatch"
+            );
+        }
         let bytes = station
             .lock()
             .map_err(|_| anyhow::anyhow!("station lock"))?

@@ -30,6 +30,8 @@ pub struct Summary {
     pub motion: Option<eew_backend::live_station::motion::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nowcast: Option<eew_backend::live_station::nowcast::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<eew_backend::source::live::Summary>,
 }
 
 pub struct Owner {
@@ -87,6 +89,7 @@ impl Owner {
             warning_capability: false,
             motion,
             nowcast: self.nowcast_summary(),
+            source: self.source_summary(),
         }
     }
 
@@ -136,8 +139,36 @@ impl Owner {
         self.processor.nowcast_configuration()
     }
 
+    pub fn enable_source(
+        &mut self,
+        bytes: &[u8],
+        authority: &str,
+    ) -> Result<(), eew_backend::BackendError> {
+        if self.live.is_some() {
+            return Err(eew_backend::BackendError::DevelopmentStation {
+                reason: "source must be enabled before attaching the live view".to_owned(),
+            });
+        }
+        self.processor
+            .enable_source(bytes, authority, self.clock.now()?.utc.utc())
+    }
+    pub fn source_configuration(&self) -> Option<&[u8]> {
+        self.processor.source_configuration()
+    }
+    fn source_summary(&self) -> Option<eew_backend::source::live::Summary> {
+        let mut summary = self.processor.source_summary()?.clone();
+        summary.withdrawn_products = self
+            .products
+            .iter()
+            .filter(|p| source_kind(p) && !p.lifecycle.is_current())
+            .count() as u64;
+        Some(summary)
+    }
+
     fn maximum_products(&self) -> usize {
-        if self.processor.nowcast_summary().is_some() {
+        if self.processor.source_summary().is_some() {
+            eew_backend::source::live::MAX_PRODUCTS
+        } else if self.processor.nowcast_summary().is_some() {
             eew_backend::live_station::nowcast::MAX_PRODUCTS
         } else if self.processor.motion_summary().is_some() {
             eew_backend::live_station::motion::MAX_PRODUCTS
@@ -157,7 +188,7 @@ impl Owner {
     }
 
     pub fn maximum_product_bytes(&self) -> usize {
-        if self.processor.motion_summary().is_some() {
+        if self.processor.motion_summary().is_some() || self.processor.source_summary().is_some() {
             eew_backend::live_station::motion::MAX_PRODUCT_BYTES
         } else {
             MAX_PRODUCT_BYTES
@@ -213,7 +244,9 @@ impl Owner {
             products,
             health: eew_backend::live_station::view::Health {
                 observed: self.clock.now()?,
-                schema_version: if self.processor.nowcast_summary().is_some() {
+                schema_version: if self.processor.source_summary().is_some() {
+                    eew_backend::live_station::view::SOURCE_SCHEMA
+                } else if self.processor.nowcast_summary().is_some() {
                     eew_backend::live_station::view::NOWCAST_SCHEMA
                 } else if self.processor.motion_summary().is_some() {
                     eew_backend::live_station::view::MOTION_SCHEMA
@@ -225,6 +258,7 @@ impl Owner {
                 processing: self.processor.summary().clone(),
                 motion: self.motion_summary(),
                 nowcast: self.nowcast_summary(),
+                source: self.source_summary(),
                 channels: self.channels.values().cloned().collect(),
                 configured_sources: sources,
                 receipt_stale_after_nanos: stale,
@@ -325,7 +359,7 @@ impl Owner {
                     view.version = version;
                     view.health.failure_category = Some("station_capture_failed".to_owned());
                     view.health.finished = true;
-                    if view.health.motion.is_some()
+                    if (view.health.motion.is_some() || view.health.source.is_some())
                         && let Ok(now) = clock.now()
                         && let Ok(changes) = eew_backend::live_station::motion::withdrawals(
                             &view.products,
@@ -339,7 +373,8 @@ impl Owner {
                                 p.product_kind == eew_protocol::ProductKind::StationGroundMotion
                             })
                             .count();
-                        let direct_count = changes.len() - count;
+                        let source_count = changes.iter().filter(|p| source_kind(p)).count();
+                        let direct_count = changes.len() - count - source_count;
                         let mut history = view.products.to_vec();
                         history.extend(changes);
                         view.products = Arc::from(history);
@@ -351,6 +386,10 @@ impl Owner {
                         }
                         if let Some(nowcast) = view.health.nowcast.as_mut() {
                             nowcast.expiry_products += direct_count as u64;
+                        }
+                        if let Some(source) = view.health.source.as_mut() {
+                            source.withdrawn_products += source_count as u64;
+                            source.active_hypotheses = 0;
                         }
                     }
                     true
@@ -450,6 +489,7 @@ impl Owner {
             .into_iter()
             .filter(|p| {
                 (p.product_kind == eew_protocol::ProductKind::StationGroundMotion
+                    || source_kind(p)
                     || (p.product_kind == eew_protocol::ProductKind::GroundMotionGrid
                         && p.payload_schema_version == eew_backend::live_station::nowcast::SCHEMA))
                     && p.lifecycle == eew_protocol::Lifecycle::Active
@@ -491,7 +531,7 @@ impl Owner {
     }
 
     fn withdraw_motion(&mut self, reason: &str) {
-        if self.processor.motion_summary().is_none() {
+        if self.processor.motion_summary().is_none() && self.processor.source_summary().is_none() {
             return;
         }
         let result = self
@@ -518,6 +558,15 @@ impl Owner {
         self.discarded_batches = self.discarded_batches.saturating_add(1);
         self.invalidate();
     }
+}
+
+fn source_kind(p: &ProductEnvelope) -> bool {
+    matches!(
+        p.product_kind,
+        eew_protocol::ProductKind::EventHypothesis
+            | eew_protocol::ProductKind::SourceRevision
+            | eew_protocol::ProductKind::ArrivalField
+    )
 }
 
 fn staging_store(products: &[ProductEnvelope]) -> Result<ProductStore, eew_backend::BackendError> {
@@ -648,6 +697,141 @@ mod tests {
         assert_eq!(view.borrow().version, cut.version);
         fail_again();
         assert_eq!(view.borrow().products.len(), 4);
+        Ok(())
+    }
+
+    fn enable_source(owner: &mut Owner) -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "source": {"ground_motion":null,"intensity":null,"fitting":{
+                "model":{"model_id":"authored.store","p_velocity_km_s":6.0,"s_velocity_km_s":3.5,"fractional_uncertainty":0.1},
+                "grid":{"grid_id":"authored.store","crs":"EPSG:4326","min_latitude_deg":33.5,"max_latitude_deg":34.5,"min_longitude_deg":-118.5,"max_longitude_deg":-117.5,"rows":2,"columns":2},
+                "fixed_depth_km":10.0,"residual_tolerance_s":0.3,"minimum_stations":4,
+                "maximum_hypotheses":4,"maximum_observations":64,"maximum_distance_km":200.0,
+                "refinement_rounds":1,"maximum_evaluations":2_000_000},
+                "availability_delay_nanos":0,"observation_window_nanos":30_000_000_000_u64,
+                "event_lease_nanos":15_000_000_000_u64,"maximum_updates":64,"maximum_total_evaluations":20_000_000},
+            "indeterminate_phase":"exclude"
+        }))?;
+        owner.enable_source(&bytes, "authored.source.store")?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_source_capture_failure_withdraws_originals_without_worker_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for mixed in [false, true] {
+            let mut owner = owner()?;
+            enable_source(&mut owner)?;
+            if mixed {
+                owner.enable_motion("authored.source.mixed")?;
+                enable_nowcast(&mut owner)?;
+            }
+            let mut originals = Vec::new();
+            for (index, kind) in [
+                eew_protocol::ProductKind::EventHypothesis,
+                eew_protocol::ProductKind::SourceRevision,
+                eew_protocol::ProductKind::ArrivalField,
+                eew_protocol::ProductKind::StationGroundMotion,
+                eew_protocol::ProductKind::GroundMotionGrid,
+            ]
+            .into_iter()
+            .take(if mixed { 5 } else { 3 })
+            .enumerate()
+            {
+                let mut product = envelope(&owner)?;
+                product.product_id =
+                    OpaqueId::new("product_id", format!("authored.source.{index}"))?;
+                product.product_kind = kind;
+                product.payload_schema_version = match kind {
+                    eew_protocol::ProductKind::StationGroundMotion => {
+                        "eew.product.station-observation/2"
+                    }
+                    eew_protocol::ProductKind::GroundMotionGrid => {
+                        eew_backend::live_station::nowcast::SCHEMA
+                    }
+                    eew_protocol::ProductKind::EventHypothesis => "eew.product.event-hypothesis/1",
+                    eew_protocol::ProductKind::SourceRevision => "eew.product.source-revision/3",
+                    _ => "eew.product.arrival-field/1",
+                }
+                .to_owned();
+                product.payload = serde_json::json!({"opaque_native_store_fault":index});
+                originals.push(product);
+            }
+            owner.admit(originals.clone());
+            let view = owner.connect_live_view(
+                eew_backend::live_station::view::InputMode::InjectedFixture,
+                vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
+                5_000_000_000,
+            )?;
+            let fail = owner.capture_failure_notifier();
+            let fail_again = owner.capture_failure_notifier();
+            let owner = Arc::new(std::sync::Mutex::new(owner));
+            let mut held = owner.lock().map_err(|_| "worker lock")?;
+            fail();
+            let cut = Arc::clone(&view.borrow());
+            assert_eq!(cut.products.len(), originals.len() * 2);
+            assert_eq!(
+                cut.health.schema_version,
+                eew_backend::live_station::view::SOURCE_SCHEMA
+            );
+            assert_eq!(
+                cut.health
+                    .source
+                    .as_ref()
+                    .ok_or("source")?
+                    .withdrawn_products,
+                3
+            );
+            for original in originals {
+                let withdrawn = cut
+                    .products
+                    .iter()
+                    .rev()
+                    .find(|p| p.product_id == original.product_id)
+                    .ok_or("withdrawal")?;
+                assert_eq!(withdrawn.lifecycle, eew_protocol::Lifecycle::Expired);
+                assert_eq!(withdrawn.payload, original.payload);
+                assert_eq!(
+                    withdrawn.revision,
+                    original.revision.next().ok_or("revision")?
+                );
+            }
+            held.publish_live_view(false);
+            fail_again();
+            assert_eq!(view.borrow().version, cut.version);
+            assert_eq!(view.borrow().products, cut.products);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_source_capacity_reserves_original_withdrawal() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut owner = owner()?;
+        enable_source(&mut owner)?;
+        let mut product = envelope(&owner)?;
+        product.product_kind = eew_protocol::ProductKind::SourceRevision;
+        product.payload = serde_json::json!({"opaque_native_store_fault":true});
+        let count = eew_backend::source::live::MAX_PRODUCTS - 1;
+        let mut prefix = Vec::new();
+        for _ in 0..count {
+            prefix.push(product.clone());
+            product.revision = product.revision.next().ok_or("revision")?;
+        }
+        owner.admit(prefix);
+        assert_eq!(owner.products().len(), count);
+        owner.admit(vec![product]);
+        assert_eq!(owner.products().len(), count);
+        assert_eq!(
+            owner.summary().failure_category,
+            Some("station_output_capacity")
+        );
+        owner.withdraw_motion("authored source capacity refusal");
+        assert_eq!(owner.products().len(), count + 1);
+        let last = owner.products().last().ok_or("withdrawal")?;
+        assert_eq!(last.lifecycle, eew_protocol::Lifecycle::Expired);
+        assert_eq!(last.payload, owner.products()[count - 1].payload);
+        assert!(serde_json::to_vec(owner.products())?.len() <= owner.maximum_product_bytes());
         Ok(())
     }
 

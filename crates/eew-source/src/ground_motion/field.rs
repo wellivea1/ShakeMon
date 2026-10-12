@@ -147,6 +147,7 @@ mod tests {
                 selected_sa_periods_s: vec![0.2, 1.0, 3.0],
             },
             SourceRevisionV2 {
+                live_timing: None,
                 schema_version: SourceRevisionV2::SCHEMA.to_owned(),
                 product_id: "event.authored.source".to_owned(),
                 revision: 1,

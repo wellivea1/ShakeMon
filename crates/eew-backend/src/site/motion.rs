@@ -473,6 +473,7 @@ pub(crate) mod tests {
             selected_sa_periods_s: vec![],
         };
         let source = SourceRevisionV2 {
+            live_timing: None,
             schema_version: SourceRevisionV2::SCHEMA.to_owned(),
             product_id: "source.authored".to_owned(),
             revision: 1,

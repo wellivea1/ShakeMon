@@ -238,6 +238,40 @@ impl Projected {
             start.nanos().checked_add(elapsed)
         });
         let mut withheld = std::collections::BTreeSet::new();
+        for product in &backend.products {
+            if product.lifecycle.is_current()
+                && matches!(
+                    product.product_kind,
+                    eew_protocol::ProductKind::SourceRevision
+                        | eew_protocol::ProductKind::EventHypothesis
+                        | eew_protocol::ProductKind::ArrivalField
+                )
+                && !product.payload["live_timing"].is_null()
+            {
+                let timing = serde_json::from_value::<eew_products::source_v2::LiveSourceTiming>(
+                    product.payload["live_timing"].clone(),
+                );
+                let current = backend.connection == crate::client::Connection::Compatible
+                    && timing.ok().is_some_and(|timing| {
+                        timing.validate().is_ok()
+                            && source_now.is_some_and(|mono| mono < timing.expiry_monotonic.nanos())
+                    });
+                if !current {
+                    withheld.insert(product.product_id.clone());
+                }
+            }
+        }
+        if !withheld.is_empty() {
+            let ledger = projected.ledger;
+            let visible: Vec<_> = backend
+                .products
+                .iter()
+                .filter(|p| !withheld.contains(&p.product_id))
+                .cloned()
+                .collect();
+            projected = Self::from_envelopes(&visible);
+            projected.ledger = ledger;
+        }
         projected.direct_nowcasts.retain(|product| {
             let Some(timing) = &product.payload.live_timing else {
                 return true;
@@ -513,9 +547,11 @@ impl Projected {
                     .push(StationProduct::of(envelope, magnitude));
             }
             EnvelopeKind::SourceRevision => {
-                if envelope.payload_schema_version
-                    == eew_products::source_v2::SourceRevisionV2::SCHEMA
-                {
+                if matches!(
+                    envelope.payload_schema_version.as_str(),
+                    eew_products::source_v2::SourceRevisionV2::SCHEMA
+                        | eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA
+                ) {
                     let source = decode!(eew_products::source_v2::SourceRevisionV2);
                     if source.validate().is_err() {
                         self.undecodable.push(envelope.product_kind);
@@ -560,6 +596,7 @@ impl Projected {
                     eew_backend::live_station::view::SCHEMA
                         | eew_backend::live_station::view::MOTION_SCHEMA
                         | eew_backend::live_station::view::NOWCAST_SCHEMA
+                        | eew_backend::live_station::view::SOURCE_SCHEMA
                 ) =>
             {
                 let health = decode!(eew_backend::live_station::view::Health);
@@ -1792,6 +1829,7 @@ pub(crate) fn development_station_health_for_tests() -> eew_protocol::ProductEnv
             .clone(),
         motion: None,
         nowcast: None,
+        source: None,
         channels: Vec::new(),
         configured_sources: vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
         receipt_stale_after_nanos: 5_000_000_000,
@@ -2013,6 +2051,64 @@ mod tests {
         assert_eq!(projected.source_estimates().len(), 1);
         assert_eq!(projected.ledger.len(), 2);
         assert!(!projected.ledger[0].drawn);
+    }
+
+    #[test]
+    fn live_source_display_lease_withholds_without_mutating_original_products() {
+        let mut original = development_source("live.source");
+        let published = original.created_utc.utc();
+        let start = UtcTimestamp::from_unix_nanos(published.unix_nanos() - 4_000_000_000).unwrap();
+        let timing = eew_products::source_v2::LiveSourceTiming {
+            fitting_performed: true,
+            session_start_utc: start,
+            fitting_started_utc: published,
+            fitting_started_monotonic: eew_domain::MonotonicTimestamp::from_nanos(8),
+            fitting_completed_utc: published,
+            fitting_completed_monotonic: eew_domain::MonotonicTimestamp::from_nanos(9),
+            published_utc: published,
+            published_monotonic: eew_domain::MonotonicTimestamp::from_nanos(10),
+            expiry_monotonic: eew_domain::MonotonicTimestamp::from_nanos(11_000_000_010),
+            clock_basis: eew_products::source_v2::LIVE_CLOCK_BASIS.to_owned(),
+            data_age_qualified: false,
+        };
+        original.payload_schema_version =
+            eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned();
+        original.payload["schema_version"] = serde_json::json!(original.payload_schema_version);
+        original.payload["live_timing"] = serde_json::to_value(timing).unwrap();
+        let received = std::time::Instant::now();
+        let mut backend = crate::client::BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: crate::client::Connection::Compatible,
+            products: vec![original.clone()],
+            publication_received_at: received,
+            latest_publication_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(10)),
+            ..Default::default()
+        };
+        assert_eq!(
+            Projected::from_backend(&backend, received)
+                .source_estimates()
+                .len(),
+            1
+        );
+        let expired =
+            Projected::from_backend(&backend, received + std::time::Duration::from_secs(11));
+        assert!(expired.source_estimates().is_empty());
+        assert!(expired.ledger[0].display_withheld_reason.is_some());
+        assert!(!expired.ledger[0].drawn);
+        backend.connection = crate::client::Connection::Disconnected { since: received };
+        assert!(
+            Projected::from_backend(&backend, received)
+                .source_estimates()
+                .is_empty()
+        );
+        backend.connection = crate::client::Connection::Compatible;
+        backend.latest_publication_monotonic = None;
+        assert!(
+            Projected::from_backend(&backend, received)
+                .source_estimates()
+                .is_empty()
+        );
+        assert_eq!(backend.products, vec![original]);
     }
 
     #[test]
@@ -2335,6 +2431,7 @@ mod tests {
             selected_sa_periods_s: vec![0.2, 1.0, 3.0],
         };
         let source = SourceRevisionV2 {
+            live_timing: None,
             schema_version: SourceRevisionV2::SCHEMA.to_owned(),
             product_id: "event.authored.source".to_owned(),
             revision: 1,

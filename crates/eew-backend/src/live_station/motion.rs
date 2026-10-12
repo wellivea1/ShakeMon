@@ -303,6 +303,12 @@ pub fn withdrawals(
     for product in latest.into_values().filter(|p| {
         ((p.product_kind == eew_protocol::ProductKind::StationGroundMotion
             && p.payload_schema_version == eew_products::ground_motion_v2::STATION_MOTION_SCHEMA)
+            || matches!(
+                p.product_kind,
+                eew_protocol::ProductKind::EventHypothesis
+                    | eew_protocol::ProductKind::SourceRevision
+                    | eew_protocol::ProductKind::ArrivalField
+            )
             || (p.product_kind == eew_protocol::ProductKind::GroundMotionGrid
                 && p.payload_schema_version == eew_products::direct_motion::LIVE_SCHEMA))
             && p.lifecycle == Lifecycle::Active

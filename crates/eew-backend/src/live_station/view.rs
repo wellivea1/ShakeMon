@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub const SCHEMA: &str = "eew.product.development-station-health/1";
 pub const MOTION_SCHEMA: &str = "eew.product.development-station-health/2";
 pub const NOWCAST_SCHEMA: &str = "eew.product.development-station-health/3";
+pub const SOURCE_SCHEMA: &str = "eew.product.development-station-health/4";
 pub const MAX_CHANNELS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -77,6 +78,8 @@ pub struct Health {
     pub motion: Option<super::motion::Summary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nowcast: Option<super::nowcast::Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::source::live::Summary>,
     pub channels: Vec<Channel>,
     pub configured_sources: Vec<String>,
     pub receipt_stale_after_nanos: u64,
@@ -96,22 +99,25 @@ impl Health {
         let bad = || crate::BackendError::DevelopmentStation {
             reason: "invalid development station health".to_owned(),
         };
-        let motion = matches!(self.schema_version.as_str(), MOTION_SCHEMA | NOWCAST_SCHEMA)
-            && self.motion.is_some();
-        let nowcast = self.schema_version == NOWCAST_SCHEMA && self.nowcast.is_some();
+        let motion = self.motion.is_some();
+        let nowcast = self.nowcast.is_some();
+        let source = self.source.is_some();
         if !matches!(
             self.schema_version.as_str(),
-            SCHEMA | MOTION_SCHEMA | NOWCAST_SCHEMA
-        ) || (self.schema_version == SCHEMA && self.motion.is_some())
-            || (self.schema_version != SCHEMA && !motion)
-            || (self.schema_version == NOWCAST_SCHEMA) != nowcast
-            || (self.schema_version != NOWCAST_SCHEMA && self.nowcast.is_some())
+            SCHEMA | MOTION_SCHEMA | NOWCAST_SCHEMA | SOURCE_SCHEMA
+        ) || (self.schema_version == SCHEMA && (motion || nowcast || source))
+            || (self.schema_version == MOTION_SCHEMA && (!motion || nowcast || source))
+            || (self.schema_version == NOWCAST_SCHEMA && (!motion || !nowcast || source))
+            || (self.schema_version == SOURCE_SCHEMA && !source)
+            || (nowcast && !motion)
             || self.channels.len() > MAX_CHANNELS
             || self.configured_sources.len() > MAX_CHANNELS
             || self.configured_sources.is_empty()
             || self.receipt_stale_after_nanos == 0
             || self.retained_products
-                > if nowcast {
+                > if source {
+                    crate::source::live::MAX_PRODUCTS
+                } else if nowcast {
                     super::nowcast::MAX_PRODUCTS
                 } else if motion {
                     super::motion::MAX_PRODUCTS
@@ -143,6 +149,19 @@ impl Health {
                     || n.pgv_supported_cells
                         > n.window_products
                             .saturating_mul(u64::from(eew_products::direct_motion::MAX_CELLS))
+            })
+            || self.source.as_ref().is_some_and(|s| {
+                s.config.validate().is_err()
+                    || s.config.source.ground_motion.is_some()
+                    || s.config.source.intensity.is_some()
+                    || eew_protocol::Sha256Hex::parse(&s.configuration_sha256).is_err()
+                    || eew_protocol::Sha256Hex::parse(&s.original_config_sha256).is_err()
+                    || s.source.configuration_sha256.as_ref() != Some(&s.configuration_sha256)
+                    || s.registered_epochs > 256
+                    || s.active_hypotheses > s.config.source.fitting.maximum_hypotheses
+                    || s.source.updates > s.config.source.maximum_updates
+                    || s.source.evaluations > s.config.source.maximum_total_evaluations
+                    || s.source.admitted_observations > 512
             })
         {
             return Err(bad());

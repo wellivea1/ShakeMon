@@ -65,6 +65,31 @@ fn observations(
 const ORIGIN: i64 = 1_600_000_000_000_000_000;
 
 #[test]
+fn live_source_deadline_preserves_the_operator_and_refuses_without_partial_result()
+-> Result<(), Box<dyn Error>> {
+    let config = config()?;
+    let data = observations(
+        &config,
+        GeoPoint::new(35.013, -118.027, 10.0)?,
+        ORIGIN,
+        "deadline",
+    )?;
+    assert_eq!(
+        associate(&data, &config)?,
+        eew_source::associate_with_deadline(
+            &data,
+            &config,
+            std::time::Instant::now() + std::time::Duration::from_secs(30)
+        )?
+    );
+    assert_eq!(
+        eew_source::associate_with_deadline(&data, &config, std::time::Instant::now()),
+        Err(SourceError::DeadlineExceeded)
+    );
+    Ok(())
+}
+
+#[test]
 fn fit_derives_origin_and_location_and_is_permutation_invariant() -> Result<(), Box<dyn Error>> {
     let config = config()?;
     let point = GeoPoint::new(35.013, -118.027, 10.0)?;

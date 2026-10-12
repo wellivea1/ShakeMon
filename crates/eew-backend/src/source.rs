@@ -1,6 +1,7 @@
 //! Historical development source products from explicit references or system picks.
 //! Both retain their original evidence basis and availability clock. Provider
 //! header grouping/geometry never enters the fit; neither path qualifies warnings.
+pub mod live;
 mod magnitude;
 mod prediction;
 mod system;
@@ -12,7 +13,7 @@ use crate::{
     scenario::ScheduledProduct,
 };
 use eew_core::{
-    EventBirth, EventLifecycleCommand, EventLifecycleLimits, EventLifecycleOwner,
+    ClockReading, EventBirth, EventLifecycleCommand, EventLifecycleLimits, EventLifecycleOwner,
     EventLifecycleRecord, EventLifecycleRef, EventLifecycleState, EventReplacementKind,
     ManualClock,
 };
@@ -90,7 +91,7 @@ impl HistoricalSourceConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SourceRunSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_onsets: Option<SystemOnsetSummary>,
@@ -214,13 +215,16 @@ struct Track {
 enum SourceBasis {
     ExternalReferences,
     SystemOnsets { assume_indeterminate_p: bool },
+    LiveSystemOnsets { assume_indeterminate_p: bool },
 }
 
 impl SourceBasis {
     const fn label(self) -> &'static str {
         match self {
             Self::ExternalReferences => "external_uncertain_phase_reference",
-            Self::SystemOnsets { .. } => "unselected_system_phase_pick",
+            Self::SystemOnsets { .. } | Self::LiveSystemOnsets { .. } => {
+                "unselected_system_phase_pick"
+            }
         }
     }
 
@@ -237,6 +241,16 @@ impl SourceBasis {
             } => {
                 "uncalibrated development constant-velocity fit from unselected system assessments; conditional P interpretation of indeterminate onsets, original assessments retained; S remains S; fixed depth assumed; calibrated origin/location uncertainty and clock accuracy unknown; modeled complete-record availability; no picking accuracy, H2, warning or captured-latency qualification"
             }
+            Self::LiveSystemOnsets {
+                assume_indeterminate_p: false,
+            } => {
+                "uncalibrated development constant-velocity fit from original unselected system P/S assessments; indeterminate onsets excluded; fixed depth assumed; calibrated uncertainty and source/host UTC accuracy unknown; actual same-process fit/publication clocks and monotonic leases; no picking accuracy, H2, warning or qualified latency"
+            }
+            Self::LiveSystemOnsets {
+                assume_indeterminate_p: true,
+            } => {
+                "uncalibrated development constant-velocity fit from original unselected system assessments; explicit conditional P interpretation of indeterminate onsets retained, S remains S; fixed depth assumed; calibrated uncertainty and source/host UTC accuracy unknown; actual same-process fit/publication clocks and monotonic leases; no picking accuracy, H2, warning or qualified latency"
+            }
         }
     }
 }
@@ -245,6 +259,7 @@ struct InputProvenance {
     original_id: String,
     lineage: Vec<eew_protocol::LineageReference>,
     payload: serde_json::Value,
+    expires_monotonic: Option<MonotonicTimestamp>,
 }
 
 impl InputProvenance {
@@ -258,6 +273,7 @@ impl InputProvenance {
             return Err(error("assigned phase lost metadata support"));
         };
         Ok(Self {
+            expires_monotonic: None,
             original_id: input.observation.reference_id.to_hex(),
             lineage: [
                 ("phase-file", input.raw_file_sha256),
@@ -289,9 +305,11 @@ struct Run<'a> {
     magnitude_records: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
     pending_magnitudes: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
     magnitude_revisions: usize,
-    config: &'a HistoricalSourceConfig,
-    descriptor: &'a HistoricalSession,
-    producer: &'a ProducerIdentity,
+    config: HistoricalSourceConfig,
+    descriptor: Option<&'a HistoricalSession>,
+    producer: ProducerIdentity,
+    evidence_class: String,
+    actual_clock: Option<ClockReading>,
     config_hash: ContentHash,
     origin: UtcTimestamp,
     owner: EventLifecycleOwner,
@@ -359,18 +377,47 @@ impl<'a> Run<'a> {
             "synthetic_fault_injection" => EvidenceClass::SyntheticFaultInjection,
             _ => EvidenceClass::HistoricalScientificReplay,
         };
+        let mut run = Self::new_base(
+            config,
+            producer,
+            authority,
+            config_hash,
+            basis,
+            UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos).map_err(error)?,
+            evidence_class,
+        )?;
+        run.descriptor = Some(descriptor);
+        run.evidence_class = descriptor.evidence_class.clone();
+        Ok(run)
+    }
+
+    fn new_base(
+        config: &HistoricalSourceConfig,
+        producer: &ProducerIdentity,
+        authority: ContentHash,
+        config_hash: ContentHash,
+        basis: SourceBasis,
+        origin: UtcTimestamp,
+        evidence_class: EvidenceClass,
+    ) -> Result<Self, BackendError> {
         Ok(Self {
             magnitude: None,
             magnitude_windows: &[],
             magnitude_records: BTreeMap::new(),
             pending_magnitudes: BTreeMap::new(),
             magnitude_revisions: 0,
-            config,
-            descriptor,
-            producer,
+            config: config.clone(),
+            descriptor: None,
+            producer: producer.clone(),
+            evidence_class: serde_json::to_value(evidence_class)
+                .map_err(error)?
+                .as_str()
+                .ok_or_else(|| error("source evidence class"))?
+                .to_owned(),
+            actual_clock: None,
             config_hash,
             basis,
-            origin: UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos).map_err(error)?,
+            origin,
             owner: EventLifecycleOwner::new(
                 authority,
                 config_hash,
@@ -409,7 +456,9 @@ impl<'a> Run<'a> {
             );
             let revision = u32::try_from(track.record.identity.revision).map_err(error)?;
             let candidate = inputs.estimate(magnitude::Request {
-                descriptor: self.descriptor,
+                descriptor: self
+                    .descriptor
+                    .ok_or_else(|| error("magnitude requires a historical descriptor"))?,
                 fit: &track.fit,
                 observations: &self.observations,
                 geometry_supported: track.fit.azimuthal_gap_degrees < 270.0
@@ -467,10 +516,48 @@ impl<'a> Run<'a> {
         Ok(())
     }
     fn clock(&self, at: u64) -> Result<ManualClock, BackendError> {
+        if let Some(actual) = self.actual_clock {
+            return Ok(ManualClock::new(actual.utc, actual.monotonic));
+        }
         Ok(ManualClock::new(
             ServerReceiptTimestamp::new(utc_at(self.origin, at)?),
             MonotonicTimestamp::from_nanos(at),
         ))
+    }
+
+    fn publication_time(&self, at: u64) -> Result<UtcTimestamp, BackendError> {
+        self.actual_clock
+            .map_or_else(|| utc_at(self.origin, at), |actual| Ok(actual.utc.utc()))
+    }
+
+    fn publication_expiry(
+        &self,
+        record: &EventLifecycleRecord,
+        fit: &LocatedHypothesis,
+    ) -> Result<UtcTimestamp, BackendError> {
+        let Some(actual) = self.actual_clock else {
+            return utc_at(self.origin, record.expires_at_monotonic.nanos());
+        };
+        let remaining = if record.state.is_terminal() {
+            0
+        } else {
+            fit.observation_ids
+                .iter()
+                .filter_map(|id| self.inputs.get(id)?.expires_monotonic)
+                .fold(record.expires_at_monotonic, MonotonicTimestamp::min)
+                .nanos()
+                .checked_sub(actual.monotonic.nanos())
+                .ok_or_else(|| error("live source lease already elapsed"))?
+        };
+        UtcTimestamp::from_unix_nanos(
+            actual
+                .utc
+                .utc()
+                .unix_nanos()
+                .checked_add(i64::try_from(remaining).map_err(error)?)
+                .ok_or_else(|| error("source presentation expiry overflow"))?,
+        )
+        .map_err(error)
     }
 
     fn publish(
@@ -480,15 +567,15 @@ impl<'a> Run<'a> {
         created_s: f64,
         at: u64,
     ) -> Result<(), BackendError> {
+        let output_start = self.output.scheduled.len();
         let revision = u32::try_from(record.identity.revision).map_err(error)?;
         let id = format!(
             "event.{}.{}",
             record.identity.event_id.authority_sha256.to_hex(),
             record.identity.event_id.sequence
         );
-        let time = ProtocolTimestamp::from_utc(utc_at(self.origin, at)?);
-        let expiry =
-            ProtocolTimestamp::from_utc(utc_at(self.origin, record.expires_at_monotonic.nanos())?);
+        let time = ProtocolTimestamp::from_utc(self.publication_time(at)?);
+        let expiry = ProtocolTimestamp::from_utc(self.publication_expiry(&record, &fit)?);
         let lifecycle = match record.state {
             EventLifecycleState::Expired => LifecycleState::Expired,
             EventLifecycleState::Cancelled
@@ -583,7 +670,7 @@ impl<'a> Run<'a> {
             "probability": null, "qualification": self.basis.qualification()
         });
         let mut hypothesis = crate::scenario::envelope(
-            self.producer,
+            &self.producer,
             time,
             &format!("{id}.hypothesis"),
             ProductKind::EventHypothesis,
@@ -615,7 +702,9 @@ impl<'a> Run<'a> {
                 value
             } else {
                 inputs.estimate(magnitude::Request {
-                    descriptor: self.descriptor,
+                    descriptor: self
+                        .descriptor
+                        .ok_or_else(|| error("magnitude requires a historical descriptor"))?,
                     fit: &fit,
                     observations: &self.observations,
                     geometry_supported,
@@ -633,6 +722,7 @@ impl<'a> Run<'a> {
             None
         };
         let source = SourceRevisionV2 {
+            live_timing: None,
             schema_version: SourceRevisionV2::SCHEMA.to_owned(),
             product_id: format!("{id}.source"),
             revision,
@@ -643,8 +733,16 @@ impl<'a> Run<'a> {
             } else {
                 SourceGeometry::UnknownTentative
             },
-            effective_time_s: seconds(at),
-            generated_time_s: seconds(at),
+            effective_time_s: if self.actual_clock.is_some() {
+                relative_origin(time.utc(), self.origin)
+            } else {
+                seconds(at)
+            },
+            generated_time_s: if self.actual_clock.is_some() {
+                relative_origin(time.utc(), self.origin)
+            } else {
+                seconds(at)
+            },
             origin_time: OriginTimeEstimate {
                 nominal_s: relative_origin(fit.origin_utc, self.origin),
                 earliest_s: None,
@@ -657,13 +755,17 @@ impl<'a> Run<'a> {
                 .map(|m| m.estimate.clone())
                 .unwrap_or(MagnitudeEstimate::Unavailable),
             lifecycle,
-            evidence_class: self.descriptor.evidence_class.clone(),
+            evidence_class: self.evidence_class.clone(),
             supersedes_revision: record
                 .supersedes_revision
                 .map(u32::try_from)
                 .transpose()
                 .map_err(error)?,
-            expiry_time_s: Some(seconds(record.expires_at_monotonic.nanos())),
+            expiry_time_s: Some(if self.actual_clock.is_some() {
+                relative_origin(expiry.utc(), self.origin)
+            } else {
+                seconds(record.expires_at_monotonic.nanos())
+            }),
             model_hashes: {
                 let mut models = vec![(
                     "development-consumed-config/1".to_owned(),
@@ -701,7 +803,7 @@ impl<'a> Run<'a> {
             Sha256::digest(serde_json::to_vec(&payload).map_err(error)?).into(),
         );
         let mut envelope = crate::scenario::envelope(
-            self.producer,
+            &self.producer,
             time,
             &source.product_id,
             ProductKind::SourceRevision,
@@ -809,7 +911,7 @@ impl<'a> Run<'a> {
                         origin_time_s: source.origin_time.nominal_s,
                         model: &self.config.fitting.model,
                         grid: &self.config.fitting.grid,
-                        evidence_class: self.descriptor.evidence_class.clone(),
+                        evidence_class: self.evidence_class.clone(),
                     },
                     &fit.hypocenter,
                 )
@@ -817,7 +919,7 @@ impl<'a> Run<'a> {
                 let mut payload = serde_json::to_value(field).map_err(error)?;
                 payload["qualification"]=serde_json::Value::String("conditional on the development point estimate; declared velocity sensitivity only; source/clock uncertainty excluded; no calibrated arrival coverage or warning countdown".to_owned());
                 let mut envelope = crate::scenario::envelope(
-                    self.producer,
+                    &self.producer,
                     time,
                     &product_id,
                     ProductKind::ArrivalField,
@@ -846,10 +948,11 @@ impl<'a> Run<'a> {
                 });
             }
         }
-        if magnitude::enabled(self.descriptor)
+        if self.descriptor.is_some_and(magnitude::enabled)
             && self.output.scheduled.len()
                 > self
                     .descriptor
+                    .ok_or_else(|| error("magnitude configuration missing"))?
                     .station_motion_development
                     .as_ref()
                     .ok_or_else(|| error("magnitude configuration missing"))?
@@ -874,6 +977,12 @@ impl<'a> Run<'a> {
                 },
             );
         }
+        if let Some(clock) = self.actual_clock {
+            for product in &mut self.output.scheduled[output_start..] {
+                product.envelope.payload["live_publication_started"] =
+                    serde_json::to_value(clock).map_err(error)?;
+            }
+        }
         Ok(())
     }
 
@@ -883,7 +992,12 @@ impl<'a> Run<'a> {
             .values()
             .map(|track| track.record.expires_at_monotonic.nanos())
             .min()
-            .filter(|deadline| *deadline <= at)
+            .filter(|deadline| {
+                *deadline
+                    <= self
+                        .actual_clock
+                        .map_or(at, |reading| reading.monotonic.nanos())
+            })
         {
             let records = self
                 .owner
@@ -1214,7 +1328,7 @@ fn execute_timeline(
     timeline: BTreeMap<u64, Vec<Observation>>,
     started: Instant,
 ) -> Result<SourceRun, BackendError> {
-    let config = state.config;
+    let config = state.config.clone();
     let origin = state.origin;
     if timeline.len() > config.maximum_updates {
         return Err(error("historical update capacity exceeded"));
@@ -1222,12 +1336,17 @@ fn execute_timeline(
     let mut timeline = timeline;
     if state.magnitude.is_some() {
         let end = u64::try_from(
-            state.descriptor.end_exclusive_unix_nanos - state.descriptor.start_unix_nanos,
+            state
+                .descriptor
+                .ok_or_else(|| error("historical descriptor missing"))?
+                .end_exclusive_unix_nanos
+                - state.origin.unix_nanos(),
         )
         .map_err(error)?;
         let expiry = u64::try_from(
             state
                 .descriptor
+                .ok_or_else(|| error("magnitude descriptor missing"))?
                 .station_motion_development
                 .as_ref()
                 .ok_or_else(|| error("magnitude missing configuration"))?
@@ -1282,7 +1401,11 @@ fn execute_timeline(
         state.output.summary.updates += 1;
     }
     let end = u64::try_from(
-        state.descriptor.end_exclusive_unix_nanos - state.descriptor.start_unix_nanos,
+        state
+            .descriptor
+            .ok_or_else(|| error("historical descriptor missing"))?
+            .end_exclusive_unix_nanos
+            - state.origin.unix_nanos(),
     )
     .map_err(error)?;
     state.expire_through(end)?;

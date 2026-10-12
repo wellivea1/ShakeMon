@@ -539,6 +539,7 @@ impl BackendService {
                 crate::live_station::view::SCHEMA.to_owned(),
                 crate::live_station::view::MOTION_SCHEMA.to_owned(),
                 crate::live_station::view::NOWCAST_SCHEMA.to_owned(),
+                crate::live_station::view::SOURCE_SCHEMA.to_owned(),
                 crate::FEED_HEALTH_SCHEMA.to_owned(),
                 eew_products::detection::DETECTION_CANDIDATE_SCHEMA.to_owned(),
                 eew_products::phase_pick::PHASE_PICK_SCHEMA.to_owned(),
@@ -552,6 +553,17 @@ impl BackendService {
                 capabilities
                     .product_schema_versions
                     .push(eew_products::direct_motion::LIVE_SCHEMA.to_owned());
+            }
+            if self
+                .live_station
+                .as_ref()
+                .is_some_and(|s| s.latest.health.source.is_some())
+            {
+                capabilities.product_schema_versions.extend([
+                    "eew.product.event-hypothesis/1".to_owned(),
+                    eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned(),
+                    "eew.product.arrival-field/1".to_owned(),
+                ]);
             }
         }
         if self.mode == BackendMode::ArchiveReplay {

@@ -55,6 +55,9 @@ struct Cli {
     /// Project independent live motion with an explicit bounded NowcastConfig JSON file.
     #[arg(long, requires_all = ["serve", "development_live_shadow", "development_station_motion"])]
     development_direct_nowcast: Option<PathBuf>,
+    /// Associate original unselected live picks using an explicit SystemSourceConfig JSON file.
+    #[arg(long, requires_all = ["serve", "development_live_shadow"])]
+    development_source: Option<PathBuf>,
 
     /// Serve the local console backend. Optional development live shadow attaches
     /// finite station processing to this same background daemon.
@@ -195,6 +198,7 @@ async fn run(cli: Cli) -> Result<()> {
             live_config,
             cli.development_station_motion,
             cli.development_direct_nowcast,
+            cli.development_source,
         )
         .await;
     }
@@ -475,6 +479,25 @@ mod tests {
                 "--development-station-motion",
                 "--development-direct-nowcast",
                 "grid.json"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn live_source_requires_explicit_finite_live_shadow_and_configuration() {
+        assert!(Cli::try_parse_from(["eewd", "--development-source", "source.json"]).is_err());
+        assert!(
+            Cli::try_parse_from(["eewd", "--serve", "--development-source", "source.json"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--serve",
+                "--development-live-shadow",
+                "--development-source",
+                "source.json"
             ])
             .is_ok()
         );

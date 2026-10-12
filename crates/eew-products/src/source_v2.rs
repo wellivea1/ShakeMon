@@ -57,12 +57,59 @@ pub struct SourceRevisionV2 {
     pub input_observation_ids: Vec<String>,
     /// Meaning of unavailable uncertainty, fixed depth and input assumptions.
     pub qualification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_timing: Option<LiveSourceTiming>,
+}
+
+/// Actual fit computation and publication clocks for the live /3 consumer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveSourceTiming {
+    pub fitting_performed: bool,
+    pub session_start_utc: eew_domain::UtcTimestamp,
+    pub fitting_started_utc: eew_domain::UtcTimestamp,
+    pub fitting_started_monotonic: eew_domain::MonotonicTimestamp,
+    pub fitting_completed_utc: eew_domain::UtcTimestamp,
+    pub fitting_completed_monotonic: eew_domain::MonotonicTimestamp,
+    pub published_utc: eew_domain::UtcTimestamp,
+    pub published_monotonic: eew_domain::MonotonicTimestamp,
+    pub expiry_monotonic: eew_domain::MonotonicTimestamp,
+    pub clock_basis: String,
+    pub data_age_qualified: bool,
+}
+
+pub const LIVE_CLOCK_BASIS: &str = "unqualified host/source UTC for conditional source and arrival times; same-process fit computation, publication and expiry";
+
+impl LiveSourceTiming {
+    pub fn validate(&self) -> Result<(), ProductError> {
+        if self.clock_basis != LIVE_CLOCK_BASIS
+            || self.data_age_qualified
+            || self.fitting_completed_monotonic < self.fitting_started_monotonic
+            || self.published_monotonic < self.fitting_completed_monotonic
+            || self.expiry_monotonic < self.published_monotonic
+            || self.published_utc < self.session_start_utc
+        {
+            return Err(ProductError::invalid(
+                "live source timing",
+                "clock boundary or qualification",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl SourceRevisionV2 {
     pub const SCHEMA: &'static str = "eew.product.source-revision/2";
+    pub const LIVE_SCHEMA: &'static str = "eew.product.source-revision/3";
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "explicit relative UTC presentation seconds; clock accuracy remains unqualified"
+    )]
     pub fn validate(&self) -> Result<(), ProductError> {
-        if self.schema_version != Self::SCHEMA
+        if !matches!(
+            self.schema_version.as_str(),
+            Self::SCHEMA | Self::LIVE_SCHEMA
+        ) || (self.schema_version == Self::LIVE_SCHEMA) != self.live_timing.is_some()
             || self.revision == 0
             || self.product_id.is_empty()
             || !self.effective_time_s.is_finite()
@@ -91,7 +138,37 @@ impl SourceRevisionV2 {
             )?;
         }
         self.magnitude.validate()?;
-        self.origin_time.validate()
+        self.origin_time.validate()?;
+        if let Some(timing) = &self.live_timing {
+            timing.validate()?;
+            let delta = timing
+                .published_utc
+                .unix_nanos()
+                .checked_sub(timing.session_start_utc.unix_nanos())
+                .ok_or_else(|| {
+                    ProductError::invalid("source publication", "UTC relative time overflow")
+                })?;
+            let remaining =
+                i64::try_from(timing.expiry_monotonic.nanos() - timing.published_monotonic.nanos())
+                    .map_err(|_| {
+                        ProductError::invalid("source expiry", "monotonic duration overflow")
+                    })?;
+            let expiry = delta
+                .checked_add(remaining)
+                .ok_or_else(|| ProductError::invalid("source expiry", "relative time overflow"))?;
+            if (self.generated_time_s - delta as f64 / 1e9).abs() > 1e-9
+                || (self.effective_time_s - self.generated_time_s).abs() > 1e-9
+                || self
+                    .expiry_time_s
+                    .is_none_or(|s| (s - expiry as f64 / 1e9).abs() > 1e-9)
+            {
+                return Err(ProductError::invalid(
+                    "live source time",
+                    "presentation must match original publication and lease clocks",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

@@ -739,6 +739,25 @@ elapsed display lease. Its local elapsed-time projection has unqualified deliver
 accuracy; host/source UTC sample age remains conditional. Existing /1 direct and
 /1–2 health readers remain supported.
 
+Add `--development-source SOURCE_CONFIG_JSON` to the finite live-shadow service
+to associate original unselected station picks through the existing deterministic
+source fitter and lifecycle owner. It is default-off and uses the existing
+`SystemSourceConfig` JSON object, at most 65,536 bytes. Exact configuration bytes
+are retained as `station-processing/source-config.json` before provider contact.
+The source consumer is independent of station motion and direct grids. Original
+P/S assessments remain; indeterminate exclusion is default and any conditional P
+assumption is explicit. Four distinct stations are still required.
+
+[Source /3](schemas/source-revision/v3/README.md) and
+[health /4](schemas/development-station-health/v4/README.md) carry actual fit,
+publication and monotonic lease boundaries, original inputs/metadata and support.
+Loss, failure, expiry and finite completion withdraw products. The console retains
+originals and withholds disconnected or display-expired sources and arrivals.
+This mode adds conditional source/arrival inspection, with unknown calibrated
+uncertainty and clock accuracy; live magnitude and prediction/intensity children
+remain unavailable. Its 500 ms computation refusal is not a performance claim.
+Warnings and protective action remain disabled.
+
 Metadata profiles allow 1–4 requests, at most 1 MiB per document and 1–20 seconds
 per request. Refresh intervals are 10–300 seconds; stale cutoffs range from the
 refresh interval to 600 seconds. Metadata and per-record normalization receipts

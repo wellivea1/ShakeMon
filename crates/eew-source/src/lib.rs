@@ -11,6 +11,7 @@ pub mod motion_envelope;
 pub mod site_policy;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use eew_domain::UtcTimestamp;
 use eew_products::{
@@ -130,6 +131,8 @@ pub enum SourceError {
     InvalidObservation(&'static str),
     #[error("source observation/work capacity exceeded")]
     CapacityExceeded,
+    #[error("source computation deadline exceeded; no partial result")]
+    DeadlineExceeded,
     #[error("source time calculation is outside the supported range")]
     TimeRange,
 }
@@ -264,12 +267,16 @@ fn search(
     anchor: UtcTimestamp,
     config: &SourceConfig,
     evaluations: &mut u64,
+    deadline: Option<Instant>,
 ) -> Result<Option<Candidate>, SourceError> {
     let mut best = None;
     for point in grid
         .cell_centers()
         .map_err(|_| SourceError::InvalidConfig("grid centers"))?
     {
+        if deadline.is_some_and(|cut| Instant::now() >= cut) {
+            return Err(SourceError::DeadlineExceeded);
+        }
         let position = GeoPoint::new(
             point.latitude_deg(),
             point.longitude_deg(),
@@ -338,7 +345,27 @@ pub fn associate(
     observations: &[Observation],
     config: &SourceConfig,
 ) -> Result<AssociationResult, SourceError> {
+    associate_impl(observations, config, None)
+}
+
+/// Same scientific operator, with cooperative grid/refinement deadline refusal.
+pub fn associate_with_deadline(
+    observations: &[Observation],
+    config: &SourceConfig,
+    deadline: Instant,
+) -> Result<AssociationResult, SourceError> {
+    associate_impl(observations, config, Some(deadline))
+}
+
+fn associate_impl(
+    observations: &[Observation],
+    config: &SourceConfig,
+    deadline: Option<Instant>,
+) -> Result<AssociationResult, SourceError> {
     config.validate()?;
+    if deadline.is_some_and(|cut| Instant::now() >= cut) {
+        return Err(SourceError::DeadlineExceeded);
+    }
     if observations.len() > config.maximum_observations {
         return Err(SourceError::CapacityExceeded);
     }
@@ -396,6 +423,7 @@ pub fn associate(
             anchor,
             config,
             &mut result.evaluations,
+            deadline,
         )?
         else {
             break;
@@ -415,9 +443,14 @@ pub fn associate(
                 11,
             )
             .map_err(|_| SourceError::InvalidConfig("refinement grid"))?;
-            if let Some(refined) =
-                search(&grid, &available, anchor, config, &mut result.evaluations)?
-                && better(&refined, &best)
+            if let Some(refined) = search(
+                &grid,
+                &available,
+                anchor,
+                config,
+                &mut result.evaluations,
+                deadline,
+            )? && better(&refined, &best)
             {
                 best = refined;
             }

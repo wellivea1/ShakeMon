@@ -169,6 +169,19 @@ impl BackendService {
                         &n.config,
                     )
                 })
+                || latest.health.source.as_ref().map(|s| {
+                    (
+                        &s.configuration_sha256,
+                        &s.original_config_sha256,
+                        &s.config,
+                    )
+                }) != source.latest.health.source.as_ref().map(|s| {
+                    (
+                        &s.configuration_sha256,
+                        &s.original_config_sha256,
+                        &s.config,
+                    )
+                })
             {
                 return Err(invalid("live view changed its authority or clock epoch"));
             }
@@ -349,10 +362,26 @@ fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
                 | eew_protocol::ProductKind::PhasePick
                 | eew_protocol::ProductKind::StationGroundMotion
                 | eew_protocol::ProductKind::GroundMotionGrid
-        ) || product.payload["warning_capability"] != false
-            || product.payload["experimental"] != true
+                | eew_protocol::ProductKind::EventHypothesis
+                | eew_protocol::ProductKind::SourceRevision
+                | eew_protocol::ProductKind::ArrivalField
+        ) || (product.product_kind != eew_protocol::ProductKind::SourceRevision
+            && (product.payload["warning_capability"] != false
+                || product.payload["experimental"] != true))
             || product.producer.configuration_sha256.to_hex()
-                != if product.product_kind == eew_protocol::ProductKind::GroundMotionGrid {
+                != if matches!(
+                    product.product_kind,
+                    eew_protocol::ProductKind::EventHypothesis
+                        | eew_protocol::ProductKind::SourceRevision
+                        | eew_protocol::ProductKind::ArrivalField
+                ) {
+                    view.health
+                        .source
+                        .as_ref()
+                        .ok_or_else(|| invalid("source product without enabled consumer"))?
+                        .configuration_sha256
+                        .clone()
+                } else if product.product_kind == eew_protocol::ProductKind::GroundMotionGrid {
                     view.health
                         .nowcast
                         .as_ref()
@@ -373,6 +402,11 @@ fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
             return Err(invalid("live native product authority mismatch"));
         }
         match product.product_kind {
+            eew_protocol::ProductKind::EventHypothesis
+            | eew_protocol::ProductKind::SourceRevision
+            | eew_protocol::ProductKind::ArrivalField => {
+                validate_source(product, view)?;
+            }
             eew_protocol::ProductKind::DetectionObservation => {
                 let candidate: eew_products::detection::DetectionCandidate =
                     serde_json::from_value(product.payload.clone())
@@ -548,6 +582,280 @@ fn invalid(reason: &str) -> BackendError {
     BackendError::DevelopmentStation {
         reason: reason.to_owned(),
     }
+}
+
+fn validate_source(
+    product: &eew_protocol::ProductEnvelope,
+    view: &View,
+) -> Result<(), BackendError> {
+    use eew_products::source_v2::{LiveSourceTiming, SourceRevisionV2};
+    use eew_protocol::{Lifecycle, ProductKind};
+    let config = &view
+        .health
+        .source
+        .as_ref()
+        .ok_or_else(|| invalid("missing source configuration"))?
+        .config
+        .source;
+    if product.producer.component != "eew-backend/live-system-source" {
+        return Err(invalid("live source producer mismatch"));
+    }
+    let timing: LiveSourceTiming = serde_json::from_value(product.payload["live_timing"].clone())
+        .map_err(|_| invalid("source clocks missing"))?;
+    timing
+        .validate()
+        .map_err(|_| invalid("invalid source clock boundary"))?;
+    if timing.published_monotonic > view.health.observed.monotonic {
+        return Err(invalid("source publication is in the future"));
+    }
+    let retained_body = product.lifecycle == Lifecycle::Expired
+        && view.products.iter().any(|old| {
+            old.product_id == product.product_id
+                && old.lifecycle == Lifecycle::Active
+                && old.revision.next() == Some(product.revision)
+                && old.payload == product.payload
+        });
+    if !retained_body {
+        let remaining =
+            i64::try_from(timing.expiry_monotonic.nanos() - timing.published_monotonic.nanos())
+                .map_err(|_| invalid("source lease overflow"))?;
+        if product.created_utc.utc() != timing.published_utc
+            || product.expiry_utc.map(|t| t.unix_nanos())
+                != timing.published_utc.unix_nanos().checked_add(remaining)
+        {
+            return Err(invalid("source original publication/expiry mismatch"));
+        }
+    }
+    match product.product_kind {
+        ProductKind::EventHypothesis => {
+            if product.payload_schema_version != "eew.product.event-hypothesis/1"
+                || product.payload["probability"] != serde_json::Value::Null
+            {
+                return Err(invalid("source hypothesis schema or probability mismatch"));
+            }
+            let hypothesis: eew_products::source::EventHypothesis =
+                serde_json::from_value(product.payload.clone())
+                    .map_err(|_| invalid("source hypothesis body invalid"))?;
+            if format!("{}.hypothesis", hypothesis.hypothesis_id) != product.product_id.as_str()
+                || product.payload["observation_basis"] != "unselected_system_phase_pick"
+            {
+                return Err(invalid("source hypothesis identity/basis mismatch"));
+            }
+            let inputs = product.payload["input_provenance"]
+                .as_array()
+                .ok_or_else(|| invalid("source original inputs absent"))?;
+            let mut assigned = Vec::new();
+            let mut stations = std::collections::BTreeSet::new();
+            for input in inputs {
+                let pick_id = input["pick_product_id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("source pick identity missing"))?;
+                let candidate_id = input["candidate_product_id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("source candidate identity missing"))?;
+                let pick = view
+                    .products
+                    .iter()
+                    .find(|p| {
+                        p.product_id.as_str() == pick_id && p.product_kind == ProductKind::PhasePick
+                    })
+                    .ok_or_else(|| invalid("source original native pick absent"))?;
+                let candidate = view
+                    .products
+                    .iter()
+                    .find(|p| {
+                        p.product_id.as_str() == candidate_id
+                            && p.product_kind == ProductKind::DetectionObservation
+                    })
+                    .ok_or_else(|| invalid("source original native candidate absent"))?;
+                let hash = |p: &eew_protocol::ProductEnvelope| -> Result<String, BackendError> {
+                    use sha2::{Digest, Sha256};
+                    Ok(format!(
+                        "{:x}",
+                        Sha256::digest(
+                            serde_json::to_vec(p)
+                                .map_err(|_| invalid("native input hash encoding"))?
+                        )
+                    ))
+                };
+                let native_pick: eew_products::phase_pick::PhasePick =
+                    serde_json::from_value(pick.payload.clone())
+                        .map_err(|_| invalid("native pick body"))?;
+                let native_candidate: eew_products::detection::DetectionCandidate =
+                    serde_json::from_value(candidate.payload.clone())
+                        .map_err(|_| invalid("native candidate body"))?;
+                if input["original_pick"] != pick.payload {
+                    return Err(invalid("source original pick payload mismatch"));
+                }
+                if input["original_candidate"] != candidate.payload {
+                    return Err(invalid("source original candidate payload mismatch"));
+                }
+                if input["pick_product_sha256"] != hash(pick)? {
+                    return Err(invalid("source original pick envelope hash mismatch"));
+                }
+                if input["candidate_product_sha256"] != hash(candidate)? {
+                    return Err(invalid("source original candidate envelope hash mismatch"));
+                }
+                if native_pick.candidate_id != native_candidate.candidate_id {
+                    return Err(invalid("source pick/candidate association mismatch"));
+                }
+                let available = native_pick
+                    .timing
+                    .as_ref()
+                    .ok_or_else(|| invalid("source original pick availability absent"))?
+                    .station_processing
+                    .adapter_compute
+                    .completed_at;
+                if available > timing.fitting_started_monotonic {
+                    return Err(invalid("source pick available after fitting start"));
+                }
+                let assumed = input["phase_assumed"]
+                    .as_bool()
+                    .ok_or_else(|| invalid("source phase assumption absent"))?;
+                let family = native_pick.family;
+                let policy = view
+                    .health
+                    .source
+                    .as_ref()
+                    .ok_or_else(|| invalid("source configuration"))?
+                    .config
+                    .indeterminate_phase;
+                let expected = match family {
+                    eew_products::phase_pick::PhaseFamily::P if !assumed => {
+                        eew_products::arrival::Phase::P
+                    }
+                    eew_products::phase_pick::PhaseFamily::S if !assumed => {
+                        eew_products::arrival::Phase::S
+                    }
+                    eew_products::phase_pick::PhaseFamily::Indeterminate
+                        if assumed
+                            && policy == crate::source::IndeterminatePhasePolicy::AssumeP =>
+                    {
+                        eew_products::arrival::Phase::P
+                    }
+                    _ => return Err(invalid("source phase reassessment or hidden assumption")),
+                };
+                if input["phase_used"]
+                    != serde_json::to_value(expected).map_err(|_| invalid("phase encoding"))?
+                    || input["original_phase_assessment"]
+                        != serde_json::to_value(family).map_err(|_| invalid("phase encoding"))?
+                {
+                    return Err(invalid("source original phase basis mismatch"));
+                }
+                assigned.push(native_pick.pick_id);
+                stations.insert((
+                    native_candidate.stream.network,
+                    native_candidate.stream.station,
+                ));
+            }
+            if assigned != hypothesis.assigned_pick_ids
+                || stations.len() < config.fitting.minimum_stations
+                || product.payload["distinct_stations"].as_u64() != Some(stations.len() as u64)
+            {
+                return Err(invalid("source original distinct-station support mismatch"));
+            }
+        }
+        ProductKind::SourceRevision => {
+            let source: SourceRevisionV2 = serde_json::from_value(product.payload.clone())
+                .map_err(|_| invalid("live source body invalid"))?;
+            source
+                .validate()
+                .map_err(|_| invalid("live source clock/body invalid"))?;
+            if product.payload_schema_version != SourceRevisionV2::LIVE_SCHEMA
+                || source.schema_version != product.payload_schema_version
+                || source.product_id != product.product_id.as_str()
+                || u64::from(source.revision) + u64::from(retained_body) != product.revision.get()
+                || source.horizontal_uncertainty_km.is_some()
+                || source.depth_uncertainty_km.is_some()
+                || source.origin_time.earliest_s.is_some()
+                || source.origin_time.latest_s.is_some()
+                || source.magnitude != eew_products::source::MagnitudeEstimate::Unavailable
+            {
+                return Err(invalid("live source identity or invented qualification"));
+            }
+            let hypothesis_id = source
+                .product_id
+                .strip_suffix(".source")
+                .ok_or_else(|| invalid("source identity"))?
+                .to_owned()
+                + ".hypothesis";
+            let hypothesis = view
+                .products
+                .iter()
+                .find(|p| {
+                    p.product_id.as_str() == hypothesis_id
+                        && p.revision.get() == u64::from(source.revision)
+                })
+                .ok_or_else(|| invalid("source original hypothesis missing"))?;
+            if hypothesis.payload["assigned_pick_ids"]
+                != serde_json::to_value(&source.input_observation_ids)
+                    .map_err(|_| invalid("source input encoding"))?
+            {
+                return Err(invalid("source assigned input mismatch"));
+            }
+        }
+        ProductKind::ArrivalField => {
+            let field: eew_products::arrival::ArrivalField =
+                serde_json::from_value(product.payload.clone())
+                    .map_err(|_| invalid("arrival body invalid"))?;
+            field
+                .validate()
+                .map_err(|_| invalid("arrival values invalid"))?;
+            if product.payload_schema_version != "eew.product.arrival-field/1"
+                || field.product_id != product.product_id.as_str()
+            {
+                return Err(invalid("arrival identity/schema mismatch"));
+            }
+            let (id, revision) = field
+                .source_revision_id
+                .rsplit_once(':')
+                .ok_or_else(|| invalid("arrival parent identity"))?;
+            let revision: u64 = revision
+                .parse()
+                .map_err(|_| invalid("arrival parent revision"))?;
+            let original = view
+                .products
+                .iter()
+                .find(|p| {
+                    p.product_id.as_str() == id
+                        && p.revision.get() == revision
+                        && p.lifecycle == Lifecycle::Active
+                })
+                .ok_or_else(|| invalid("arrival original source absent"))?;
+            let source: SourceRevisionV2 = serde_json::from_value(original.payload.clone())
+                .map_err(|_| invalid("arrival source body"))?;
+            let point = source
+                .geometry
+                .hypocenter()
+                .ok_or_else(|| invalid("arrival tentative source"))?;
+            let expected = eew_products::arrival::point_source_arrival_field(
+                eew_products::arrival::ArrivalFieldRequest {
+                    product_id: field.product_id.clone(),
+                    source_revision_id: field.source_revision_id.clone(),
+                    phase: field.phase,
+                    origin_time_s: source.origin_time.nominal_s,
+                    model: &config.fitting.model,
+                    grid: &config.fitting.grid,
+                    evidence_class: source.evidence_class.clone(),
+                },
+                point,
+            )
+            .map_err(|_| invalid("arrival reference computation refused"))?;
+            if field != expected
+                || (product.lifecycle.is_current()
+                    && timing.expiry_monotonic
+                        > source
+                            .live_timing
+                            .as_ref()
+                            .ok_or_else(|| invalid("arrival parent clocks"))?
+                            .expiry_monotonic)
+            {
+                return Err(invalid("arrival original model, values or lease mismatch"));
+            }
+        }
+        _ => return Err(invalid("unexpected source product")),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

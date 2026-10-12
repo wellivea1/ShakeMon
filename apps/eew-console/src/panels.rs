@@ -1000,6 +1000,28 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
             theme::card(ui, |ui| {
                 field(ui, "Source", &source.product_id);
                 field(ui, "Revision", &source.revision.to_string());
+                if let Some(timing) = &source.live_timing {
+                    field(ui, "Clock basis", &timing.clock_basis);
+                    field(
+                        ui,
+                        "Source publication UTC",
+                        &eew_protocol::ProtocolTimestamp::from_utc(timing.published_utc)
+                            .to_string(),
+                    );
+                    field(
+                        ui,
+                        "Fit calculation",
+                        if timing.fitting_performed {
+                            "Computed from original unselected inputs"
+                        } else {
+                            "Retained fit; lifecycle bookkeeping"
+                        },
+                    );
+                    note(
+                        ui,
+                        "Source/host UTC and delivery accuracy remain unqualified; display lease is not calibrated warning timing.",
+                    );
+                }
                 field(
                     ui,
                     "Origin relative to session",
@@ -1407,6 +1429,38 @@ fn live_shadow(ui: &mut Ui, projected: &Projected, backend: &BackendView) {
                 note(
                     ui,
                     "Source-independent authored spatial envelope; conditional age, unknown spatial applicability and total uncertainty. Warning delivery remains disabled.",
+                );
+            }
+            if let Some(source) = &health.source {
+                field(
+                    ui,
+                    "Source hypotheses / updates",
+                    &format!("{} / {}", source.active_hypotheses, source.source.updates),
+                );
+                field(
+                    ui,
+                    "Original P / S assessments",
+                    &format!(
+                        "{} / {}",
+                        source.onsets.p_assessments, source.onsets.s_assessments
+                    ),
+                );
+                field(
+                    ui,
+                    "Indeterminate excluded / assumed P",
+                    &format!(
+                        "{} / {}",
+                        source.onsets.indeterminate_excluded, source.onsets.indeterminate_assumed_p
+                    ),
+                );
+                field(
+                    ui,
+                    "Original source config SHA-256",
+                    &source.original_config_sha256,
+                );
+                note(
+                    ui,
+                    "Unselected development fit; original phase assessments retained. Calibrated location, timing and magnitude remain unavailable.",
                 );
             }
             field(

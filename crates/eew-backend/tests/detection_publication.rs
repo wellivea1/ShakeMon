@@ -839,6 +839,7 @@ fn development_deadline_station_produces_native_products_and_refuses_bad_clocks(
         &products,
         None,
         None,
+        None,
     )?;
     for product in &products {
         product.validate()?;
@@ -879,6 +880,7 @@ fn exercise_live_station_bridge(
     products: &[eew_protocol::ProductEnvelope],
     motion: Option<&eew_backend::live_station::motion::Summary>,
     nowcast: Option<&eew_backend::live_station::nowcast::Summary>,
+    source: Option<&eew_backend::source::live::Summary>,
 ) -> Result<(), Box<dyn Error>> {
     use eew_backend::live_station::view::{Channel, Health, InputMode, SCHEMA, View};
     use eew_core::Clock;
@@ -918,7 +920,9 @@ fn exercise_live_station_bridge(
         products: Arc::from([]),
         health: Health {
             observed: clock.now()?,
-            schema_version: if nowcast.is_some() {
+            schema_version: if source.is_some() {
+                eew_backend::live_station::view::SOURCE_SCHEMA
+            } else if nowcast.is_some() {
                 eew_backend::live_station::view::NOWCAST_SCHEMA
             } else if motion.is_some() {
                 eew_backend::live_station::view::MOTION_SCHEMA
@@ -930,6 +934,7 @@ fn exercise_live_station_bridge(
             processing: processing.clone(),
             motion: motion.cloned(),
             nowcast: nowcast.cloned(),
+            source: source.cloned(),
             configured_sources: channels
                 .iter()
                 .map(|c| c.canonical_source.clone())
@@ -949,6 +954,56 @@ fn exercise_live_station_bridge(
     };
     let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
     backend.attach_development_live_station(receiver)?;
+    if source.is_some() {
+        let accepted = backend.snapshot();
+        for fault in ["pick_hash", "phase", "clock", "coverage", "arrival"] {
+            let kind = match fault {
+                "pick_hash" | "phase" | "clock" => ProductKind::EventHypothesis,
+                "coverage" => ProductKind::SourceRevision,
+                _ => ProductKind::ArrivalField,
+            };
+            let Some(index) = products.iter().position(|p| {
+                p.product_kind == kind && p.lifecycle == eew_protocol::Lifecycle::Active
+            }) else {
+                // Negative natural prefixes legitimately publish no fitted source.
+                continue;
+            };
+            let mut prefix = products[..=index].to_vec();
+            let payload = &mut prefix[index].payload;
+            match fault {
+                "pick_hash" => {
+                    payload["input_provenance"][0]["pick_product_sha256"] =
+                        serde_json::json!("f".repeat(64))
+                }
+                "phase" => {
+                    payload["input_provenance"][0]["phase_used"] = serde_json::json!("invented")
+                }
+                "clock" => {
+                    payload["live_timing"]["fitting_started_monotonic"] =
+                        serde_json::json!(u64::MAX)
+                }
+                "coverage" => payload["horizontal_uncertainty_km"] = serde_json::json!(1.0),
+                _ => {
+                    // Keep a valid ordered surface while changing the declared operator result.
+                    for field in ["earliest_s", "nominal_s", "latest_s"] {
+                        let value = payload[field][0].as_f64().ok_or("arrival value")?;
+                        payload[field][0] = serde_json::json!(value + 1.0);
+                    }
+                }
+            }
+            let mut invalid = view.clone();
+            invalid.version = 1;
+            invalid.products = Arc::from(prefix);
+            invalid.health.retained_products = invalid.products.len();
+            sender.send_replace(Arc::new(invalid));
+            assert!(
+                backend.poll_development_live_station().is_err(),
+                "source {fault}"
+            );
+            assert_eq!(backend.snapshot().products, accepted.products);
+            assert_eq!(backend.snapshot().sequence, accepted.sequence);
+        }
+    }
     if let Some(index) = products.iter().position(|p| {
         p.product_kind == ProductKind::GroundMotionGrid
             && p.lifecycle == eew_protocol::Lifecycle::Active
@@ -1041,8 +1096,9 @@ fn exercise_live_station_bridge(
     backend
         .poll_development_live_station()?
         .ok_or("missing final status")?;
-    assert!(backend.snapshot().products.iter().all(|p| p.product_kind
+    assert!(backend.snapshot().products.iter().all(|p| (p.product_kind
         != ProductKind::SourceRevision
+        || source.is_some())
         && (p.product_kind != ProductKind::GroundMotionGrid
             || (nowcast.is_some()
                 && p.payload_schema_version == eew_products::direct_motion::LIVE_SCHEMA))));
@@ -1106,6 +1162,7 @@ fn live_motion_reuses_causal_observer_and_retains_revisioned_native_history()
         processor.summary(),
         &products,
         processor.motion_summary(),
+        None,
         None,
     )?;
     // A fresh processor under the same authored authority repeats the original
@@ -1324,6 +1381,7 @@ fn live_nowcast_projects_actual_motion_with_original_inputs_and_finite_withdrawa
         &products,
         processor.motion_summary(),
         processor.nowcast_summary(),
+        None,
     )?;
     let mut repeat =
         eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
@@ -1380,6 +1438,10 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
         .ok()
         .map(fs::read)
         .transpose()?;
+    let source_config = std::env::var("EEW_LIVE_SOURCE_CONFIG")
+        .ok()
+        .map(fs::read)
+        .transpose()?;
     if live_motion {
         processor.enable_motion(
             "retained.development.live-motion",
@@ -1389,29 +1451,47 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
     if let Some(bytes) = &nowcast_config {
         processor.enable_direct_nowcast(bytes)?;
     }
+    if let Some(bytes) = &source_config {
+        processor.enable_source(
+            bytes,
+            "retained.development.live-source",
+            UtcTimestamp::from_unix_nanos(origin)?,
+        )?;
+    }
     let first = deadline_station_products(&selected, &mut processor, origin, true)?;
     let summary = processor.summary().clone();
     let motion_summary = processor.motion_summary().cloned();
     let nowcast_summary = processor.nowcast_summary().cloned();
+    let source_summary = processor.source_summary().cloned();
     exercise_live_station_bridge(
         &selected,
         &summary,
         &first,
         motion_summary.as_ref(),
         nowcast_summary.as_ref(),
+        source_summary.as_ref(),
     )?;
     progress("repeating prefix after invalidation")?;
     assert!(summary.frames_available > 0 && summary.failure.is_none());
-    if live_motion {
+    if live_motion || source_config.is_some() {
         processor = eew_backend::live_station::DevelopmentStationProcessor::new(
             service()?.producer().clone(),
         )?;
-        processor.enable_motion(
-            "retained.development.live-motion",
-            UtcTimestamp::from_unix_nanos(origin)?,
-        )?;
+        if live_motion {
+            processor.enable_motion(
+                "retained.development.live-motion",
+                UtcTimestamp::from_unix_nanos(origin)?,
+            )?;
+        }
         if let Some(bytes) = &nowcast_config {
             processor.enable_direct_nowcast(bytes)?;
+        }
+        if let Some(bytes) = &source_config {
+            processor.enable_source(
+                bytes,
+                "retained.development.live-source",
+                UtcTimestamp::from_unix_nanos(origin)?,
+            )?;
         }
     } else {
         processor.invalidate()?;
@@ -1448,6 +1528,24 @@ fn development_deadline_station_consumes_retained_natural_records() -> Result<()
             )?;
             result["live_bridge"]["schema"] =
                 serde_json::json!(eew_backend::live_station::view::NOWCAST_SCHEMA);
+        }
+        if source_summary.is_some() {
+            result["source_summary"] = serde_json::to_value(source_summary)?;
+            result["source_products"] = serde_json::to_value(
+                first
+                    .iter()
+                    .filter(|p| {
+                        matches!(
+                            p.product_kind,
+                            ProductKind::EventHypothesis
+                                | ProductKind::SourceRevision
+                                | ProductKind::ArrivalField
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+            result["live_bridge"]["schema"] =
+                serde_json::json!(eew_backend::live_station::view::SOURCE_SCHEMA);
         }
         fs::write(output, serde_json::to_vec_pretty(&result)?)?;
     }
@@ -2190,6 +2288,187 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
         output.join("results.json"),
         serde_json::to_vec_pretty(&results)?,
     )?;
+    Ok(())
+}
+
+#[test]
+fn live_source_consumes_actual_station_picks_metadata_and_finite_withdrawals()
+-> Result<(), Box<dyn Error>> {
+    use eew_products::source_v2::SourceRevisionV2;
+    for indeterminate in [false, true] {
+        let scratch = Scratch::new("live-source-station-picks")?;
+        let path = write_system_source_session(&scratch, indeterminate)?;
+        let mut session = eew_backend::historical::verify_file_path(&path)?;
+        let config = session
+            .descriptor()
+            .system_source_development
+            .as_ref()
+            .ok_or("source config")?
+            .clone();
+        let bytes = serde_json::to_vec_pretty(&config)?;
+        let archive = eew_backend::read_session(&mut session)?;
+        let run=||->Result<(Vec<eew_protocol::ProductEnvelope>,eew_backend::live_station::DevelopmentStationProcessor),Box<dyn Error>> {
+            let mut processor=eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+            processor.enable_source(&bytes,"authored.live-source",UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?)?;
+            assert_eq!(processor.source_configuration(),Some(bytes.as_slice()));
+            let products=deadline_station_products(archive.normalized(),&mut processor,ORIGIN_NANOS,false)?;
+            Ok((products,processor))
+        };
+        let (products, processor) = run()?;
+        let summary = processor.source_summary().ok_or("source summary")?;
+        assert!(summary.source.admitted_observations >= 4, "{summary:?}");
+        assert!(summary.source.births > 0, "{summary:?}");
+        if !indeterminate {
+            assert!(summary.onsets.s_assessments >= 4);
+            assert_eq!(summary.onsets.indeterminate_assumed_p, 0);
+        } else {
+            assert!(summary.onsets.indeterminate_assumed_p >= 4);
+        }
+        let mut latest = std::collections::BTreeMap::new();
+        let mut points = 0;
+        for product in &products {
+            if product.product_kind == ProductKind::SourceRevision {
+                let source: SourceRevisionV2 = serde_json::from_value(product.payload.clone())?;
+                source.validate()?;
+                assert_eq!(source.schema_version, SourceRevisionV2::LIVE_SCHEMA);
+                assert!(
+                    source
+                        .live_timing
+                        .as_ref()
+                        .is_some_and(|t| !t.data_age_qualified)
+                );
+                assert!(
+                    source.horizontal_uncertainty_km.is_none()
+                        && source.depth_uncertainty_km.is_none()
+                );
+                points += usize::from(
+                    product.lifecycle == eew_protocol::Lifecycle::Active
+                        && source.geometry.hypocenter().is_some(),
+                );
+            }
+            if matches!(
+                product.product_kind,
+                ProductKind::EventHypothesis
+                    | ProductKind::SourceRevision
+                    | ProductKind::ArrivalField
+            ) {
+                latest.insert(product.product_id.clone(), product);
+            }
+        }
+        assert!(points > 0, "{summary:?}");
+        assert!(
+            products
+                .iter()
+                .any(|p| p.product_kind == ProductKind::ArrivalField
+                    && p.lifecycle == eew_protocol::Lifecycle::Active)
+        );
+        assert!(latest.values().all(|p| !p.lifecycle.is_current()));
+        exercise_live_station_bridge(
+            archive.normalized(),
+            processor.summary(),
+            &products,
+            None,
+            None,
+            Some(summary),
+        )?;
+        let (repeat, _) = run()?;
+        assert_eq!(
+            products, repeat,
+            "actual clock-authored outputs repeat exactly"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn live_source_expiry_uses_monotonic_time_across_backwards_utc() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("live-source-backwards-utc")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let config = session
+        .descriptor()
+        .system_source_development
+        .as_ref()
+        .ok_or("source config")?
+        .clone();
+    let archive = eew_backend::read_session(&mut session)?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    processor.enable_source(
+        &serde_json::to_vec(&config)?,
+        "authored.source.backwards-utc",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    let mut ordered = archive.normalized().to_vec();
+    ordered.sort_by_cached_key(|r| {
+        (
+            r.summary().record_end_exclusive_utc,
+            r.summary().canonical_source,
+        )
+    });
+    let mut products = Vec::new();
+    for record in ordered {
+        let now = record.summary().record_end_exclusive_utc.unix_nanos() + 5_000_000_000;
+        let clock = eew_core::ManualClock::new(
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(now)?),
+            eew_domain::MonotonicTimestamp::from_nanos(u64::try_from(now - ORIGIN_NANOS)?),
+        );
+        products.extend(processor.ingest(&record, &clock)?);
+        if products
+            .iter()
+            .any(|p| p.product_kind == ProductKind::SourceRevision && p.lifecycle.is_current())
+        {
+            break;
+        }
+    }
+    let active = products
+        .iter()
+        .rev()
+        .find(|p| p.product_kind == ProductKind::SourceRevision && p.lifecycle.is_current())
+        .ok_or("active source")?;
+    let source: eew_products::source_v2::SourceRevisionV2 =
+        serde_json::from_value(active.payload.clone())?;
+    let deadline = source
+        .live_timing
+        .as_ref()
+        .ok_or("source clocks")?
+        .expiry_monotonic;
+    let births = processor
+        .source_summary()
+        .ok_or("source summary")?
+        .source
+        .births;
+    let clock = eew_core::ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(ORIGIN_NANOS + 1_000_000_000)?),
+        deadline,
+    );
+    let expired = processor.advance(&clock)?;
+    assert!(
+        expired
+            .iter()
+            .any(|p| p.product_kind == ProductKind::SourceRevision && !p.lifecycle.is_current())
+    );
+    assert_eq!(
+        processor
+            .source_summary()
+            .ok_or("source summary")?
+            .source
+            .births,
+        births
+    );
+    products.extend(expired);
+    exercise_live_station_bridge(
+        archive.normalized(),
+        processor.summary(),
+        &products,
+        None,
+        None,
+        processor.source_summary(),
+    )?;
+    assert!(processor.advance(&clock)?.iter().all(|p| !matches!(
+        p.product_kind,
+        ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
+    )));
     Ok(())
 }
 

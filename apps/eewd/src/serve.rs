@@ -68,6 +68,7 @@ pub async fn run(
     development_live_shadow: Option<eew_core::ValidatedConfig>,
     development_station_motion: bool,
     development_direct_nowcast: Option<PathBuf>,
+    development_source: Option<PathBuf>,
 ) -> Result<()> {
     anyhow::ensure!(
         !development_station_motion || development_live_shadow.is_some(),
@@ -80,7 +81,15 @@ pub async fn run(
     );
     let nowcast_bytes = development_direct_nowcast
         .as_deref()
-        .map(load_live_nowcast_config)
+        .map(load_live_consumer_config)
+        .transpose()?;
+    anyhow::ensure!(
+        development_source.is_none() || development_live_shadow.is_some(),
+        "development source requires the explicit finite live-shadow owner"
+    );
+    let source_bytes = development_source
+        .as_deref()
+        .map(load_live_consumer_config)
         .transpose()?;
     anyhow::ensure!(
         development_live_shadow.is_none()
@@ -235,6 +244,9 @@ pub async fn run(
         if let Some(bytes) = &nowcast_bytes {
             station.enable_direct_nowcast(bytes)?;
         }
+        if let Some(bytes) = &source_bytes {
+            station.enable_source(bytes, &runtime_identity("live-source"))?;
+        }
         let receiver = station.connect_live_view(
             eew_backend::live_station::view::InputMode::DevelopmentProvider,
             profile.registry().required_sources().to_vec(),
@@ -352,15 +364,15 @@ async fn serve_clients(
     }
 }
 
-fn load_live_nowcast_config(path: &std::path::Path) -> Result<Vec<u8>> {
+fn load_live_consumer_config(path: &std::path::Path) -> Result<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path).context("open direct nowcast configuration")?;
+    let file = std::fs::File::open(path).context("open live scientific consumer configuration")?;
     let mut bytes = Vec::new();
     file.take(eew_backend::live_station::nowcast::MAX_CONFIG_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     anyhow::ensure!(
         bytes.len() <= eew_backend::live_station::nowcast::MAX_CONFIG_BYTES,
-        "direct nowcast configuration exceeds byte capacity"
+        "live scientific consumer configuration exceeds byte capacity"
     );
     Ok(bytes)
 }

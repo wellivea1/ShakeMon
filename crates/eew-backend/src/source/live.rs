@@ -1,0 +1,638 @@
+//! Bounded live consumer of original unselected station candidates and picks.
+//! Reuses the historical fitter, lifecycle owner and native source/arrival publisher.
+use super::{
+    InputProvenance, Run, SourceBasis, SourceRunSummary, SystemOnsetSummary, SystemSourceConfig,
+    error,
+};
+use crate::scenario::ScheduledProduct;
+use eew_core::{Clock, ClockReading, NormalizedWaveformRecord};
+use eew_domain::{ContentHash, EvidenceClass, MonotonicTimestamp, UtcTimestamp};
+use eew_ingest::AdmittedChannelEpoch;
+use eew_products::{
+    arrival::Phase,
+    detection::DetectionCandidate,
+    geometry::GeoPoint,
+    phase_pick::{PhaseFamily, PhasePick, PickState},
+    source_v2::{LiveSourceTiming, SourceRevisionV2},
+};
+use eew_protocol::{
+    Lifecycle, LineageKind, Operation, ProducerIdentity, ProductEnvelope, ProductKind,
+    ProtocolTimestamp, Sha256Hex,
+};
+use eew_source::Observation;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+pub const MAX_CONFIG_BYTES: usize = 65_536;
+pub const MAX_PRODUCTS: usize = 2_000;
+const MAX_EPOCHS: usize = 256;
+const MAX_CANDIDATES: usize = 512;
+const MAX_PICKS: usize = 512;
+const COMPUTE_BUDGET: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Summary {
+    pub configuration_sha256: String,
+    pub original_config_sha256: String,
+    pub config: SystemSourceConfig,
+    pub onsets: SystemOnsetSummary,
+    pub source: SourceRunSummary,
+    pub registered_epochs: usize,
+    pub active_hypotheses: usize,
+    pub published_products: u64,
+    pub withdrawn_products: u64,
+}
+
+struct Epoch {
+    admitted: AdmittedChannelEpoch,
+    registered: ClockReading,
+    normalization: serde_json::Value,
+}
+struct Candidate {
+    product: ProductEnvelope,
+    payload: DetectionCandidate,
+    deadline: MonotonicTimestamp,
+}
+
+pub(crate) struct Publisher {
+    state: Run<'static>,
+    bytes: Vec<u8>,
+    pipeline: String,
+    candidates: BTreeMap<String, Candidate>,
+    picks: BTreeMap<String, ContentHash>,
+    epochs: BTreeMap<(String, ContentHash), Epoch>,
+    last_monotonic: Option<MonotonicTimestamp>,
+    invalidated: bool,
+    withdrawal_already_published: bool,
+    pub summary: Summary,
+}
+
+fn digest(product: &ProductEnvelope) -> Result<ContentHash, crate::BackendError> {
+    Ok(ContentHash::from_bytes(
+        Sha256::digest(serde_json::to_vec(product).map_err(error)?).into(),
+    ))
+}
+fn pin(product: &ProductEnvelope) -> Result<eew_protocol::LineageReference, crate::BackendError> {
+    let mut pin = crate::scenario::lineage(LineageKind::Product, product.product_id.as_str())?;
+    pin.sha256 = Some(Sha256Hex::parse(&digest(product)?.to_hex()).map_err(error)?);
+    Ok(pin)
+}
+
+impl Publisher {
+    pub fn new(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: &str,
+        start: UtcTimestamp,
+    ) -> Result<Self, crate::BackendError> {
+        if bytes.len() > MAX_CONFIG_BYTES || authority.is_empty() || authority.len() > 256 {
+            return Err(error("live source configuration/authority capacity"));
+        }
+        let config: SystemSourceConfig = serde_json::from_slice(bytes).map_err(error)?;
+        config.validate().map_err(error)?;
+        if config.source.ground_motion.is_some() || config.source.intensity.is_some() {
+            return Err(error(
+                "live source prediction/intensity requires its live consumer contract",
+            ));
+        }
+        let original_config_sha256 = format!("{:x}", Sha256::digest(bytes));
+        let hash = ContentHash::from_bytes(
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    "eew-backend/live-system-source/1",
+                    &original_config_sha256,
+                    super::configuration_hash(&config.source),
+                    config.indeterminate_phase,
+                    &producer.configuration_sha256,
+                    COMPUTE_BUDGET.as_nanos(),
+                    MAX_EPOCHS,
+                    MAX_CANDIDATES,
+                    MAX_PICKS,
+                ))
+                .map_err(error)?,
+            )
+            .into(),
+        );
+        let namespace = ContentHash::from_bytes(
+            Sha256::digest(
+                serde_json::to_vec(&("eew-live-source-authority/1", authority, start, hash))
+                    .map_err(error)?,
+            )
+            .into(),
+        );
+        let pipeline = producer.configuration_sha256.to_hex();
+        let mut producer = producer.clone();
+        producer.component = "eew-backend/live-system-source".to_owned();
+        producer.configuration_sha256 = Sha256Hex::parse(&hash.to_hex()).map_err(error)?;
+        let state = Run::new_base(
+            &config.source,
+            &producer,
+            namespace,
+            hash,
+            SourceBasis::LiveSystemOnsets {
+                assume_indeterminate_p: config.indeterminate_phase
+                    == super::IndeterminatePhasePolicy::AssumeP,
+            },
+            start,
+            EvidenceClass::ComponentOnly,
+        )?;
+        let summary = Summary {
+            configuration_sha256: hash.to_hex(),
+            original_config_sha256,
+            config: config.clone(),
+            onsets: SystemOnsetSummary {
+                scientific_path_available: true,
+                indeterminate_phase: config.indeterminate_phase,
+                ..Default::default()
+            },
+            source: state.output.summary.clone(),
+            registered_epochs: 0,
+            active_hypotheses: 0,
+            published_products: 0,
+            withdrawn_products: 0,
+        };
+        Ok(Self {
+            state,
+            bytes: bytes.to_vec(),
+            pipeline,
+            candidates: BTreeMap::new(),
+            picks: BTreeMap::new(),
+            epochs: BTreeMap::new(),
+            last_monotonic: None,
+            invalidated: false,
+            withdrawal_already_published: false,
+            summary,
+        })
+    }
+
+    pub fn original_config(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn register(
+        &mut self,
+        record: &NormalizedWaveformRecord,
+        clock: &dyn Clock,
+    ) -> Result<(), crate::BackendError> {
+        let epoch = record.metadata().epoch();
+        let key = (epoch.source().canonical().to_owned(), epoch.epoch_sha256());
+        if let Some(existing) = self.epochs.get(&key) {
+            if existing.admitted != *epoch {
+                return Err(error("live source metadata epoch rewrite"));
+            }
+            return Ok(());
+        }
+        if self.epochs.len() >= MAX_EPOCHS {
+            return Err(error("live source metadata capacity"));
+        }
+        self.epochs.insert(
+            key,
+            Epoch {
+                admitted: epoch.clone(),
+                registered: clock.now()?,
+                normalization: serde_json::to_value(record.summary()).map_err(error)?,
+            },
+        );
+        self.summary.registered_epochs = self.epochs.len();
+        Ok(())
+    }
+
+    fn admit_pick(
+        &mut self,
+        product: &ProductEnvelope,
+        now: ClockReading,
+    ) -> Result<Option<Observation>, crate::BackendError> {
+        self.summary.onsets.picks_observed += 1;
+        let hash = digest(product)?;
+        if let Some(previous) = self.picks.get(product.product_id.as_str()) {
+            if *previous != hash {
+                return Err(error("live source original pick rewrite"));
+            }
+            self.state.output.summary.duplicate_references += 1;
+            return Ok(None);
+        }
+        if self.picks.len() >= MAX_PICKS {
+            return Err(error("live source original pick capacity"));
+        }
+        self.picks
+            .insert(product.product_id.as_str().to_owned(), hash);
+        let pick: PhasePick = serde_json::from_value(product.payload.clone()).map_err(error)?;
+        pick.validate().map_err(error)?;
+        if pick.state != PickState::Refined {
+            self.summary.onsets.non_refined_picks += 1;
+            return Ok(None);
+        }
+        let Some(candidate) = self.candidates.get(&pick.candidate_id) else {
+            self.summary.onsets.missing_candidate += 1;
+            return Ok(None);
+        };
+        let timing = pick
+            .timing
+            .as_ref()
+            .ok_or_else(|| error("live pick availability missing"))?;
+        if product.payload_schema_version != eew_products::phase_pick::PHASE_PICK_SCHEMA
+            || product.product_id.as_str() != eew_station::envelope::pick_product_id(&pick)
+            || product.lifecycle != Lifecycle::Active
+            || product.revision != eew_protocol::Revision::FIRST
+            || product.producer.configuration_sha256.to_hex() != self.pipeline
+            || pick.picker.threshold_basis
+                != Some(eew_products::detection::ThresholdBasis::Unselected)
+            || pick.picker.refiner.as_ref().is_none_or(|r| {
+                r.threshold_basis != Some(eew_products::detection::ThresholdBasis::Unselected)
+            })
+            || !pick.experimental
+            || pick.warning_capability
+            || product.created_utc.utc() != timing.station_processing.utc.product_created_at
+            || product.effective_utc.utc() != pick.onset_utc
+            || candidate.payload.created_at_utc > product.created_utc.utc()
+            || candidate.payload.created_at_monotonic > now.monotonic
+            || timing.station_processing.adapter_compute.completed_at > now.monotonic
+            || timing.station_processing.adapter_compute.completed_at
+                < candidate.payload.created_at_monotonic
+            || product.created_utc.utc() > now.utc.utc()
+        {
+            return Err(error(
+                "live pick original authority or availability mismatch",
+            ));
+        }
+        let conditional_age = now
+            .utc
+            .utc()
+            .unix_nanos()
+            .checked_sub(pick.onset_utc.unix_nanos())
+            .ok_or_else(|| error("source conditional input age overflow"))?;
+        if conditional_age < 0
+            || u64::try_from(conditional_age).map_err(error)?
+                >= self.summary.config.source.observation_window_nanos
+        {
+            self.state.output.summary.availability_outside_session += 1;
+            return Ok(None);
+        }
+        let (phase, assumed) = match pick.family {
+            PhaseFamily::P => {
+                self.summary.onsets.p_assessments += 1;
+                (Phase::P, false)
+            }
+            PhaseFamily::S => {
+                self.summary.onsets.s_assessments += 1;
+                (Phase::S, false)
+            }
+            PhaseFamily::Indeterminate
+                if self.summary.config.indeterminate_phase
+                    == super::IndeterminatePhasePolicy::AssumeP =>
+            {
+                self.summary.onsets.indeterminate_assumed_p += 1;
+                (Phase::P, true)
+            }
+            PhaseFamily::Indeterminate => {
+                self.summary.onsets.indeterminate_excluded += 1;
+                self.state.output.summary.unsupported_phase += 1;
+                return Ok(None);
+            }
+        };
+        let mut epochs = BTreeMap::new();
+        for ((source, hash), epoch) in &self.epochs {
+            epochs
+                .entry(source.clone())
+                .or_insert_with(BTreeMap::new)
+                .insert(*hash, &epoch.admitted);
+        }
+        let Some(metadata) = super::system::metadata(&candidate.payload, pick.onset_utc, &epochs)
+        else {
+            self.state.output.summary.metadata_unavailable += 1;
+            return Ok(None);
+        };
+        let anchor = metadata
+            .iter()
+            .find(|epoch| epoch.source().canonical() == candidate.payload.stream.canonical_source)
+            .ok_or_else(|| error("live source metadata anchor missing"))?;
+        let Ok(receiver) = GeoPoint::new(
+            anchor.latitude_degrees(),
+            anchor.longitude_degrees(),
+            (anchor.depth_meters() - anchor.elevation_meters()) / 1000.,
+        ) else {
+            self.state.output.summary.metadata_unavailable += 1;
+            return Ok(None);
+        };
+        let mut lineage = vec![pin(product)?, pin(&candidate.product)?];
+        let mut pins = Vec::new();
+        for epoch in metadata {
+            let ingress =
+                &self.epochs[&(epoch.source().canonical().to_owned(), epoch.epoch_sha256())];
+            if ingress.registered.monotonic > now.monotonic {
+                return Err(error("future metadata admission"));
+            }
+            for (prefix, hash) in [
+                ("stationxml", epoch.snapshot_sha256()),
+                ("metadata-epoch", epoch.epoch_sha256()),
+            ] {
+                lineage.push(super::pinned_lineage(
+                    LineageKind::ProviderObject,
+                    prefix,
+                    hash,
+                )?);
+            }
+            pins.push(serde_json::json!({"source":epoch.source().canonical(),"metadata_snapshot_sha256":epoch.snapshot_sha256(),
+                "metadata_epoch_sha256":epoch.epoch_sha256(),"registered":ingress.registered,
+                "metadata_admission_normalization":ingress.normalization}));
+        }
+        let deadline = MonotonicTimestamp::from_nanos(
+            timing
+                .station_processing
+                .adapter_compute
+                .completed_at
+                .nanos()
+                .checked_add(self.summary.config.source.observation_window_nanos)
+                .ok_or_else(|| error("live observation lease overflow"))?,
+        );
+        if now.monotonic >= deadline {
+            self.state.output.summary.availability_outside_session += 1;
+            return Ok(None);
+        }
+        let id = hash.to_hex();
+        self.state.inputs.insert(id.clone(),InputProvenance {original_id:pick.pick_id.clone(),lineage,
+            expires_monotonic:Some(deadline),payload:serde_json::json!({"reference_id":id,
+                "pick_product_id":product.product_id,"candidate_product_id":candidate.product.product_id,
+                "source":candidate.payload.stream.canonical_source,"stream":candidate.payload.stream,
+                "arrival_utc":pick.onset_utc,"availability_utc":product.created_utc.utc(),"phase_used":phase,
+                "original_phase_assessment":pick.family,"phase_assumed":assumed,"original_pick":product.payload,
+                "original_candidate":candidate.product.payload,"pick_product_sha256":hash.to_hex(),
+                "candidate_product_sha256":digest(&candidate.product)?.to_hex(),"metadata":pins,
+                "observation_expiry_monotonic":deadline,
+                "product_digest_representation":"original producer ProductEnvelope serialized with serde_json::to_vec; not protocol canonical content"})});
+        self.state.output.summary.admitted_observations += 1;
+        Ok(Some(Observation {
+            id,
+            station_id: format!(
+                "{}.{}",
+                candidate.payload.stream.network, candidate.payload.stream.station
+            ),
+            onset_utc: pick.onset_utc,
+            phase,
+            receiver,
+        }))
+    }
+
+    pub fn update(
+        &mut self,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        let began = Instant::now();
+        let started = clock.now()?;
+        if self
+            .last_monotonic
+            .is_some_and(|last| started.monotonic < last)
+        {
+            return Err(error("live source processing clock regressed"));
+        }
+        self.state.actual_clock = Some(started);
+        let at = u64::try_from(
+            started
+                .utc
+                .utc()
+                .unix_nanos()
+                .checked_sub(self.state.origin.unix_nanos())
+                .ok_or_else(|| error("live source UTC overflow"))?,
+        )
+        .map_err(error)?;
+        if self.invalidated {
+            self.state.revise(Vec::new(), at)?;
+            self.state.observations.clear();
+            self.state.inputs.clear();
+            self.candidates.clear();
+            self.invalidated = false;
+            if self.withdrawal_already_published {
+                self.state.output.scheduled.clear();
+                self.withdrawal_already_published = false;
+            }
+        }
+        self.state.expire_through(at)?;
+        let before = self.state.observations.len();
+        let inputs = &self.state.inputs;
+        self.state.observations.retain(|obs| {
+            inputs
+                .get(&obs.id)
+                .and_then(|i| i.expires_monotonic)
+                .is_some_and(|d| started.monotonic < d)
+        });
+        let mut changed = before != self.state.observations.len();
+        self.state.output.summary.observations_evicted += before - self.state.observations.len();
+        self.candidates
+            .retain(|_, c| started.monotonic < c.deadline);
+        for product in parents {
+            match product.product_kind {
+                ProductKind::DetectionObservation => {
+                    let scheduled = ScheduledProduct {
+                        at_ns: at,
+                        operation: Operation::Upsert,
+                        envelope: product.clone(),
+                    };
+                    let candidate = super::system::candidate_payload(&scheduled)?;
+                    if product.producer.configuration_sha256.to_hex() != self.pipeline
+                        || candidate.created_at_monotonic > started.monotonic
+                    {
+                        return Err(error("live source candidate authority or clock mismatch"));
+                    }
+                    if let Some(old) = self.candidates.get(&candidate.candidate_id) {
+                        if old.product != *product {
+                            return Err(error("live candidate rewrite"));
+                        }
+                        continue;
+                    }
+                    if self.candidates.len() >= MAX_CANDIDATES {
+                        return Err(error("live candidate capacity"));
+                    }
+                    let deadline = MonotonicTimestamp::from_nanos(
+                        candidate
+                            .created_at_monotonic
+                            .nanos()
+                            .checked_add(self.summary.config.source.observation_window_nanos)
+                            .ok_or_else(|| error("candidate lease overflow"))?,
+                    );
+                    if started.monotonic < deadline {
+                        self.candidates.insert(
+                            candidate.candidate_id.clone(),
+                            Candidate {
+                                product: product.clone(),
+                                payload: candidate,
+                                deadline,
+                            },
+                        );
+                    }
+                }
+                ProductKind::PhasePick => {
+                    if let Some(observation) = self.admit_pick(product, started)? {
+                        self.state.observations.push(observation);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.state.observations.len() > self.summary.config.source.fitting.maximum_observations {
+            return Err(error("live source observation capacity"));
+        }
+        let valid: std::collections::BTreeSet<_> = self
+            .state
+            .observations
+            .iter()
+            .map(|o| o.id.clone())
+            .collect();
+        if changed {
+            if self.state.output.summary.updates >= self.summary.config.source.maximum_updates {
+                return Err(error("live source update capacity"));
+            }
+            let result = eew_source::associate_with_deadline(
+                &self.state.observations,
+                &self.summary.config.source.fitting,
+                began
+                    .checked_add(COMPUTE_BUDGET)
+                    .ok_or_else(|| error("source deadline overflow"))?,
+            )
+            .map_err(error)?;
+            self.state.output.summary.evaluations = self
+                .state
+                .output
+                .summary
+                .evaluations
+                .checked_add(result.evaluations)
+                .ok_or_else(|| error("source work overflow"))?;
+            if self.state.output.summary.evaluations
+                > self.summary.config.source.maximum_total_evaluations
+            {
+                return Err(error("live source total work capacity"));
+            }
+            self.state.output.summary.out_of_scope_observations = result.out_of_scope_ids.len();
+            self.state.actual_clock = Some(clock.now()?);
+            self.state.revise(result.hypotheses, at)?;
+            self.state.output.summary.updates += 1;
+        }
+        let completed = clock.now()?;
+        if completed.monotonic < started.monotonic
+            || began.elapsed() > COMPUTE_BUDGET
+            || completed.monotonic.nanos() - started.monotonic.nanos()
+                > u64::try_from(COMPUTE_BUDGET.as_nanos()).map_err(error)?
+        {
+            return Err(error(
+                "live source computation/publication clock or budget refused",
+            ));
+        }
+        let scheduled = std::mem::take(&mut self.state.output.scheduled);
+        self.state.inputs.retain(|id, _| {
+            valid.contains(id)
+                || self
+                    .state
+                    .active
+                    .values()
+                    .any(|track| track.fit.observation_ids.contains(id))
+        });
+        let mut output = Vec::new();
+        for mut scheduled in scheduled {
+            let original_expiry = scheduled
+                .envelope
+                .expiry_utc
+                .ok_or_else(|| error("source expiry missing"))?
+                .unix_nanos();
+            let original_created = scheduled.envelope.created_utc.unix_nanos();
+            let remaining = u64::try_from(
+                original_expiry
+                    .checked_sub(original_created)
+                    .ok_or_else(|| error("source expiry overflow"))?,
+            )
+            .map_err(error)?;
+            let base: ClockReading = serde_json::from_value(
+                scheduled
+                    .envelope
+                    .payload
+                    .as_object_mut()
+                    .and_then(|payload| payload.remove("live_publication_started"))
+                    .ok_or_else(|| error("source publication clock absent"))?,
+            )
+            .map_err(error)?;
+            let deadline = if scheduled.envelope.lifecycle.is_current() {
+                MonotonicTimestamp::from_nanos(
+                    base.monotonic
+                        .nanos()
+                        .checked_add(remaining)
+                        .ok_or_else(|| error("source lease overflow"))?,
+                )
+            } else {
+                completed.monotonic
+            };
+            if deadline < completed.monotonic {
+                return Err(error("live source lease elapsed before publication"));
+            }
+            let expiry = UtcTimestamp::from_unix_nanos(
+                completed
+                    .utc
+                    .utc()
+                    .unix_nanos()
+                    .checked_add(
+                        i64::try_from(deadline.nanos() - completed.monotonic.nanos())
+                            .map_err(error)?,
+                    )
+                    .ok_or_else(|| error("source expiry UTC overflow"))?,
+            )
+            .map_err(error)?;
+            let timing = LiveSourceTiming {
+                fitting_performed: changed && scheduled.envelope.lifecycle.is_current(),
+                session_start_utc: self.state.origin,
+                fitting_started_utc: started.utc.utc(),
+                fitting_started_monotonic: started.monotonic,
+                fitting_completed_utc: base.utc.utc(),
+                fitting_completed_monotonic: base.monotonic,
+                published_utc: completed.utc.utc(),
+                published_monotonic: completed.monotonic,
+                expiry_monotonic: deadline,
+                clock_basis: eew_products::source_v2::LIVE_CLOCK_BASIS.to_owned(),
+                data_age_qualified: false,
+            };
+            timing.validate().map_err(error)?;
+            scheduled.envelope.created_utc = ProtocolTimestamp::from_utc(completed.utc.utc());
+            scheduled.envelope.effective_utc = scheduled.envelope.created_utc;
+            scheduled.envelope.expiry_utc = Some(ProtocolTimestamp::from_utc(expiry));
+            if scheduled.envelope.product_kind == ProductKind::SourceRevision {
+                let mut source: SourceRevisionV2 =
+                    serde_json::from_value(scheduled.envelope.payload).map_err(error)?;
+                source.schema_version = SourceRevisionV2::LIVE_SCHEMA.to_owned();
+                source.generated_time_s =
+                    super::relative_origin(completed.utc.utc(), self.state.origin);
+                source.effective_time_s = source.generated_time_s;
+                source.expiry_time_s = Some(super::relative_origin(expiry, self.state.origin));
+                source.live_timing = Some(timing);
+                source.validate().map_err(error)?;
+                scheduled.envelope.payload = serde_json::to_value(source).map_err(error)?;
+                scheduled.envelope.payload_schema_version =
+                    SourceRevisionV2::LIVE_SCHEMA.to_owned();
+            } else {
+                scheduled.envelope.payload["live_timing"] =
+                    serde_json::to_value(timing).map_err(error)?;
+                scheduled.envelope.payload["experimental"] = serde_json::json!(true);
+                scheduled.envelope.payload["warning_capability"] = serde_json::json!(false);
+            }
+            scheduled.envelope.validate().map_err(error)?;
+            self.summary.withdrawn_products +=
+                u64::from(!scheduled.envelope.lifecycle.is_current());
+            output.push(scheduled.envelope);
+        }
+        self.last_monotonic = Some(completed.monotonic);
+        self.summary.source = self.state.output.summary.clone();
+        self.summary.active_hypotheses = self.state.active.len();
+        self.summary.published_products += output.len() as u64;
+        Ok(output)
+    }
+
+    pub fn invalidate(&mut self) {
+        self.invalidated = true;
+    }
+    pub fn retire_withdrawn(&mut self) {
+        self.invalidated = true;
+        self.withdrawal_already_published = true;
+    }
+}

@@ -52,6 +52,7 @@ fn fixture() -> Result<(super::BackendService, ManualClock, View), Box<dyn Error
             processing,
             motion: None,
             nowcast: None,
+            source: None,
             channels: vec![Channel {
                 canonical_source: "FDSN:XF_DIF01_00_H_H_Z".to_owned(),
                 provider: "fixture".to_owned(),

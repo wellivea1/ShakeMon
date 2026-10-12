@@ -23,6 +23,8 @@ pub mod view;
 pub fn native_operation(product: &ProductEnvelope) -> eew_protocol::Operation {
     if product.lifecycle == eew_protocol::Lifecycle::Expired {
         eew_protocol::Operation::Expire
+    } else if product.lifecycle == eew_protocol::Lifecycle::Cancelled {
+        eew_protocol::Operation::Cancel
     } else {
         eew_protocol::Operation::Upsert
     }
@@ -51,6 +53,7 @@ pub struct DevelopmentStationProcessor {
     summary: Summary,
     motion: Option<motion::Publisher>,
     nowcast: Option<nowcast::Publisher>,
+    source: Option<crate::source::live::Publisher>,
 }
 
 impl DevelopmentStationProcessor {
@@ -73,6 +76,7 @@ impl DevelopmentStationProcessor {
             producer,
             motion: None,
             nowcast: None,
+            source: None,
             summary: Summary {
                 configuration_sha256: digest,
                 records_consumed: 0,
@@ -142,12 +146,42 @@ impl DevelopmentStationProcessor {
         &self.summary
     }
 
+    pub fn enable_source(
+        &mut self,
+        bytes: &[u8],
+        authority: &str,
+        start: eew_domain::UtcTimestamp,
+    ) -> Result<(), crate::BackendError> {
+        if self.source.is_some() || self.summary.records_consumed != 0 {
+            return Err(failed(
+                "source requires a fresh station processor".to_owned(),
+            ));
+        }
+        self.source = Some(crate::source::live::Publisher::new(
+            &self.producer,
+            bytes,
+            authority,
+            start,
+        )?);
+        Ok(())
+    }
+    pub fn source_summary(&self) -> Option<&crate::source::live::Summary> {
+        self.source.as_ref().map(|source| &source.summary)
+    }
+    pub fn source_configuration(&self) -> Option<&[u8]> {
+        self.source.as_ref().map(|source| source.original_config())
+    }
+
     pub fn ingest(
         &mut self,
         record: &Arc<NormalizedWaveformRecord>,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         self.ensure_running()?;
+        if let Some(source) = self.source.as_mut() {
+            let result = source.register(record, clock);
+            self.admit(result)?;
+        }
         if let Some(motion) = self.motion.as_mut() {
             let result = motion.register(record);
             self.admit(result)?;
@@ -186,6 +220,11 @@ impl DevelopmentStationProcessor {
             products.extend(self.admit(result)?.into_iter().flatten());
         }
         self.project_direct_nowcast(&mut products, clock)?;
+        if let Some(source) = self.source.as_mut() {
+            source.invalidate();
+            let result = source.update(&[], clock);
+            products.extend(self.admit(result)?);
+        }
         Ok(products)
     }
 
@@ -199,6 +238,9 @@ impl DevelopmentStationProcessor {
         }
         if let Some(nowcast) = self.nowcast.as_mut() {
             nowcast.invalidate();
+        }
+        if let Some(source) = self.source.as_mut() {
+            source.invalidate();
         }
         self.summary.failure = None;
         self.summary.continuity_resets = self.summary.continuity_resets.saturating_add(1);
@@ -215,6 +257,9 @@ impl DevelopmentStationProcessor {
         }
         if let Some(nowcast) = self.nowcast.as_mut() {
             nowcast.retire_withdrawn()?;
+        }
+        if let Some(source) = self.source.as_mut() {
+            source.retire_withdrawn();
         }
         Ok(())
     }
@@ -289,6 +334,10 @@ impl DevelopmentStationProcessor {
             products.extend(self.admit(result)?.into_iter().flatten());
         }
         self.project_direct_nowcast(&mut products, clock)?;
+        if let Some(source) = self.source.as_mut() {
+            let result = source.update(&products, clock);
+            products.extend(self.admit(result)?);
+        }
         Ok(products)
     }
 

@@ -55,7 +55,7 @@ impl SystemSourceConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SystemOnsetSummary {
     pub scientific_path_available: bool,
     pub scientific_path_unavailable_reason: Option<String>,
@@ -76,7 +76,7 @@ struct Candidate<'a> {
 
 type Epochs<'a> = BTreeMap<String, BTreeMap<ContentHash, &'a AdmittedChannelEpoch>>;
 
-fn metadata<'a>(
+pub(super) fn metadata<'a>(
     candidate: &DetectionCandidate,
     onset: eew_domain::UtcTimestamp,
     epochs: &'a Epochs<'_>,
@@ -130,7 +130,9 @@ fn product_lineage(
     Ok(reference)
 }
 
-fn candidate_payload(product: &ScheduledProduct) -> Result<DetectionCandidate, BackendError> {
+pub(super) fn candidate_payload(
+    product: &ScheduledProduct,
+) -> Result<DetectionCandidate, BackendError> {
     let candidate: DetectionCandidate =
         serde_json::from_value(product.envelope.payload.clone()).map_err(error)?;
     candidate.validate().map_err(error)?;
@@ -380,6 +382,7 @@ pub fn run_system(
             epoch_pins.push(serde_json::json!({"source":epoch.source().canonical(),"metadata_snapshot_sha256":epoch.snapshot_sha256(),"metadata_epoch_sha256":epoch.epoch_sha256()}));
         }
         state.inputs.insert(id.clone(), InputProvenance {
+            expires_monotonic: None,
             original_id: pick.pick_id.clone(), lineage,
             payload: serde_json::json!({
                 "reference_id": id,

@@ -305,6 +305,7 @@ async fn live_station_signed_idle_update_and_reconnect_preserve_background_state
             processing,
             motion: None,
             nowcast: None,
+            source: None,
             channels: Vec::new(),
             configured_sources: vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
             receipt_stale_after_nanos: 5_000_000_000,
