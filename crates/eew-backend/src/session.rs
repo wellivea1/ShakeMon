@@ -22,6 +22,9 @@ use eew_protocol::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
+mod owned;
+pub use owned::serve_owned;
+
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub const LIFECYCLE_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -33,6 +36,12 @@ use crate::{
 /// Why a session could not continue.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
+    #[error("backend execution owner unavailable")]
+    ExecutionUnavailable,
+    #[error("client output exceeded its bounded backlog; reconnect for a fresh snapshot")]
+    OutputLagged,
+    #[error("backend execution: {reason}")]
+    Execution { reason: String },
     #[error("the client offered no protocol version this backend speaks")]
     NoCommonProtocolVersion,
     #[error("signed local transport: {0}")]
@@ -526,7 +535,7 @@ where
     Ok(())
 }
 
-fn protocol_error(
+pub(crate) fn protocol_error(
     service: &mut BackendService,
     category: ErrorCategory,
     message: &str,

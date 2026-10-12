@@ -1,0 +1,426 @@
+//! Daemon execution ownership and bounded per-connection output.
+//!
+//! No socket or checkpoint acknowledgement is awaited by this owner. Historical
+//! preparation is still synchronous; its worker/activation split is separate.
+
+use std::{io, sync::Arc};
+
+use eew_protocol::{
+    ClientHello, Command, CommandType, HelloDirection, LogicalMessage, OpaqueId, PROTOCOL_VERSION,
+    SERVER_HELLO_SCHEMA, ServerHello,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+
+use crate::{BackendService, SessionError, identity, session};
+
+const REQUEST_CAPACITY: usize = 8;
+pub(crate) const OUTPUT_CAPACITY: usize = 16;
+// Admit a maximum-size snapshot together with its private checkpoint; their
+// existing ceilings are 16 MiB and 17 MiB respectively.
+pub(crate) const OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+// Writer-time publication metadata has bounded fields. Reserve bytes rather
+// than charging only the unstamped draft. This is encoded-payload accounting,
+// not a measurement of allocator overhead or process memory.
+const PUBLICATION_RESERVE: usize = 1024;
+
+#[derive(Clone)]
+pub struct ExecutionHandle {
+    requests: mpsc::Sender<Request>,
+}
+
+enum Request {
+    Connect {
+        hello: Box<ClientHello>,
+        reply: oneshot::Sender<Result<Connection, SessionError>>,
+    },
+    Command {
+        generation: u64,
+        command: Box<Command>,
+    },
+    Malformed {
+        generation: u64,
+    },
+}
+
+pub(crate) struct Connection {
+    pub(crate) generation: u64,
+    pub(crate) maximum: u32,
+    pub(crate) limits: eew_protocol::Limits,
+    pub(crate) gate: Arc<crate::publication::PublicationGate>,
+    pub(crate) output: mpsc::Receiver<Emission>,
+    pub(crate) failure: watch::Receiver<Option<Failure>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum Failure {
+    Lagged,
+    Backend(String),
+}
+
+pub(crate) struct Emission {
+    pub(crate) messages: Vec<LogicalMessage>,
+    pub(crate) checkpoint: Option<Checkpoint>,
+    pub(crate) finish: bool,
+    // Includes the currently writing emission, not just queued emissions.
+    _bytes: OwnedSemaphorePermit,
+    // Keep the failure watch open until the final response is written.
+    _finish: Option<watch::Sender<Option<Failure>>>,
+}
+
+pub(crate) struct Checkpoint {
+    pub(crate) file: Arc<crate::reconstruction::ReconstructionFile>,
+    pub(crate) record: crate::reconstruction::ReconstructionCheckpoint,
+}
+
+struct Outbox {
+    generation: u64,
+    client: OpaqueId,
+    output: mpsc::Sender<Emission>,
+    failure: watch::Sender<Option<Failure>>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Outbox {
+    fn fail(&self, failure: Failure) {
+        self.failure.send_replace(Some(failure));
+    }
+
+    fn enqueue(
+        &self,
+        service: &mut BackendService,
+        messages: Vec<LogicalMessage>,
+        finish: bool,
+    ) -> Result<bool, SessionError> {
+        let has_state = messages.iter().any(|message| {
+            matches!(
+                message,
+                LogicalMessage::Snapshot(_) | LogicalMessage::Delta(_)
+            )
+        });
+        let checkpoint = if has_state {
+            match (
+                service.reconstruction_file(),
+                service.reconstruction_checkpoint()?,
+            ) {
+                (Some(file), Some(record)) => Some(Checkpoint { file, record }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut size = EncodedSize(0);
+        for message in &messages {
+            serde_json::to_writer(&mut size, message).map_err(json_error)?;
+            if matches!(
+                message,
+                LogicalMessage::Snapshot(_) | LogicalMessage::Delta(_)
+            ) {
+                size.charge(PUBLICATION_RESERVE)
+                    .map_err(|_| SessionError::OutputLagged)?;
+            }
+        }
+        if let Some(checkpoint) = &checkpoint {
+            serde_json::to_writer(&mut size, &checkpoint.record).map_err(json_error)?;
+        }
+        let Ok(bytes) = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(size.0).unwrap_or(u32::MAX))
+        else {
+            self.fail(Failure::Lagged);
+            return Ok(false);
+        };
+        let emission = Emission {
+            messages,
+            checkpoint,
+            finish,
+            _bytes: bytes,
+            _finish: finish.then(|| self.failure.clone()),
+        };
+        if self.output.try_send(emission).is_err() {
+            self.fail(Failure::Lagged);
+            return Ok(false);
+        }
+        Ok(!finish)
+    }
+}
+
+struct EncodedSize(usize);
+impl EncodedSize {
+    fn charge(&mut self, bytes: usize) -> io::Result<()> {
+        self.0 = self
+            .0
+            .checked_add(bytes)
+            .filter(|n| *n <= OUTPUT_BYTES)
+            .ok_or_else(|| io::Error::other("client output batch exceeds encoded byte budget"))?;
+        Ok(())
+    }
+}
+impl io::Write for EncodedSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.charge(bytes.len())?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn json_error(error: serde_json::Error) -> SessionError {
+    if error.is_io() {
+        return SessionError::OutputLagged;
+    }
+    crate::FrameError::NotJson {
+        reason: error.to_string(),
+    }
+    .into()
+}
+
+impl ExecutionHandle {
+    /// Move the configured service into its daemon execution task. Dropping all
+    /// handles ends the task and returns the service for orderly teardown.
+    pub fn spawn(service: BackendService) -> (Self, tokio::task::JoinHandle<BackendService>) {
+        let (requests, receiver) = mpsc::channel(REQUEST_CAPACITY);
+        let task = tokio::spawn(run(service, receiver));
+        (Self { requests }, task)
+    }
+
+    pub(crate) async fn connect(&self, hello: ClientHello) -> Result<Connection, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.requests
+            .send(Request::Connect {
+                hello: Box::new(hello),
+                reply,
+            })
+            .await
+            .map_err(|_| SessionError::ExecutionUnavailable)?;
+        receive
+            .await
+            .map_err(|_| SessionError::ExecutionUnavailable)?
+    }
+
+    pub(crate) async fn command(
+        &self,
+        generation: u64,
+        command: Command,
+    ) -> Result<(), SessionError> {
+        self.requests
+            .send(Request::Command {
+                generation,
+                command: Box::new(command),
+            })
+            .await
+            .map_err(|_| SessionError::ExecutionUnavailable)
+    }
+
+    pub(crate) async fn malformed(&self, generation: u64) -> Result<(), SessionError> {
+        self.requests
+            .send(Request::Malformed { generation })
+            .await
+            .map_err(|_| SessionError::ExecutionUnavailable)
+    }
+}
+
+async fn run(mut service: BackendService, mut requests: mpsc::Receiver<Request>) -> BackendService {
+    let mut active: Option<Outbox> = None;
+    let mut generation = 0_u64;
+    let mut tick = tokio::time::interval(session::LIFECYCLE_TICK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            request = requests.recv() => {
+                let Some(request) = request else { break; };
+                match request {
+                    Request::Connect { hello, reply } => {
+                        if let Some(previous) = active.take() { previous.fail(Failure::Lagged); }
+                        generation = match generation.checked_add(1) {
+                            Some(next) => next,
+                            None => { drop(reply.send(Err(SessionError::ExecutionUnavailable))); continue; }
+                        };
+                        let result = connect(&mut service, *hello, generation);
+                        match result {
+                            Ok((connection, outbox)) => {
+                                if reply.send(Ok(connection)).is_ok() { active = outbox; }
+                            }
+                            Err(error) => { drop(reply.send(Err(error))); }
+                        }
+                    }
+                    Request::Command { generation, command } => {
+                        deliver(&mut active, &mut service, generation, |service, outbox| {
+                            let (messages, finish) = answer(service, &outbox.client, &command)?;
+                            outbox.enqueue(service, messages, finish)
+                        });
+                    }
+                    Request::Malformed { generation } => {
+                        deliver(&mut active, &mut service, generation, |service, outbox| {
+                            let error = session::protocol_error(service, eew_protocol::ErrorCategory::MalformedMessage,
+                                "only valid commands may be sent to the backend", eew_protocol::Recoverability::RetrySameConnection)?;
+                            outbox.enqueue(service, vec![LogicalMessage::ProtocolError(Box::new(error))], false)
+                        });
+                    }
+                }
+            }
+            _ = tick.tick(), if service.execution_tick_needed() => {
+                match service.drive_execution() {
+                    Ok(deltas) => {
+                        if !deltas.is_empty() {
+                            let messages = deltas.into_iter().map(|delta| LogicalMessage::Delta(Box::new(delta))).collect();
+                            if let Some(outbox) = &active {
+                                match outbox.enqueue(&mut service, messages, false) {
+                                    Ok(true) => {},
+                                    Ok(false) => active = None,
+                                    Err(error) => { outbox.fail(failure(error)); active = None; }
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "backend execution could not advance");
+                        if let Some(outbox) = active.take() { outbox.fail(Failure::Backend(error.to_string())); }
+                    }
+                }
+            }
+        }
+    }
+    service
+}
+
+fn deliver(
+    active: &mut Option<Outbox>,
+    service: &mut BackendService,
+    generation: u64,
+    operation: impl FnOnce(&mut BackendService, &Outbox) -> Result<bool, SessionError>,
+) {
+    let Some(outbox) = active
+        .as_ref()
+        .filter(|outbox| outbox.generation == generation)
+    else {
+        return;
+    };
+    match operation(service, outbox) {
+        Ok(true) => {}
+        Ok(false) => *active = None,
+        Err(error) => {
+            outbox.fail(failure(error));
+            *active = None;
+        }
+    }
+}
+
+fn failure(error: SessionError) -> Failure {
+    match error {
+        SessionError::OutputLagged => Failure::Lagged,
+        _ => Failure::Backend(error.to_string()),
+    }
+}
+
+fn connect(
+    service: &mut BackendService,
+    hello: ClientHello,
+    generation: u64,
+) -> Result<(Connection, Option<Outbox>), SessionError> {
+    service.drive_execution()?;
+    let (output, receive) = mpsc::channel(OUTPUT_CAPACITY);
+    let (failure, failed) = watch::channel(None);
+    let maximum = u32::try_from(hello.maximum_message_bytes)
+        .unwrap_or(crate::DEFAULT_MAX_FRAME_BYTES)
+        .min(crate::DEFAULT_MAX_FRAME_BYTES);
+    let outbox = Outbox {
+        generation,
+        client: hello.client_instance_id,
+        output,
+        failure,
+        bytes: Arc::new(Semaphore::new(OUTPUT_BYTES)),
+    };
+    let (messages, finish) = if hello
+        .supported_protocol_versions
+        .iter()
+        .any(|v| v == PROTOCOL_VERSION)
+    {
+        let greeting = ServerHello {
+            schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            direction: HelloDirection::ServerToClient,
+            message_id: identity("message.server-hello")?,
+            generated_utc: service.clock().observed_at_utc,
+            service_instance_id: service.service_instance_id().clone(),
+            stream_epoch: service.stream_epoch().clone(),
+            mode: service.mode(),
+            build: service.producer().build.clone(),
+            selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+            capabilities: service.capabilities(),
+            resnapshot_required: true,
+        };
+        (
+            vec![
+                LogicalMessage::ServerHello(Box::new(greeting)),
+                LogicalMessage::Snapshot(Box::new(service.snapshot())),
+            ],
+            false,
+        )
+    } else {
+        let error = session::protocol_error(
+            service,
+            eew_protocol::ErrorCategory::UnsupportedProtocol,
+            "this backend speaks no version the client offered",
+            eew_protocol::Recoverability::Fatal,
+        )?;
+        (vec![LogicalMessage::ProtocolError(Box::new(error))], true)
+    };
+    outbox.enqueue(service, messages, finish)?;
+    Ok((
+        Connection {
+            generation,
+            maximum,
+            limits: service.capabilities().limits,
+            gate: service.publication_gate.clone(),
+            output: receive,
+            failure: failed,
+        },
+        (!finish).then_some(outbox),
+    ))
+}
+
+fn answer(
+    service: &mut BackendService,
+    client: &OpaqueId,
+    command: &Command,
+) -> Result<(Vec<LogicalMessage>, bool), SessionError> {
+    if let Err(reason) = command.validate(service.capabilities().limits) {
+        let error = session::protocol_error(
+            service,
+            eew_protocol::ErrorCategory::MalformedMessage,
+            &reason.to_string(),
+            eew_protocol::Recoverability::RetrySameConnection,
+        )?;
+        return Ok((vec![LogicalMessage::ProtocolError(Box::new(error))], false));
+    }
+    if command.client_instance_id != *client {
+        let error = session::protocol_error(
+            service,
+            eew_protocol::ErrorCategory::MalformedMessage,
+            "the command client identity differs from the handshake",
+            eew_protocol::Recoverability::Fatal,
+        )?;
+        return Ok((vec![LogicalMessage::ProtocolError(Box::new(error))], true));
+    }
+    let mut messages: Vec<_> = service
+        .drive_execution()?
+        .into_iter()
+        .map(|d| LogicalMessage::Delta(Box::new(d)))
+        .collect();
+    let outcome = service.handle(command)?;
+    if let Some(delta) = outcome.delta {
+        messages.push(LogicalMessage::Delta(Box::new(delta)));
+    }
+    if let Some(snapshot) = outcome.snapshot {
+        messages.push(LogicalMessage::Snapshot(Box::new(snapshot)));
+    }
+    messages.push(LogicalMessage::CommandResult(Box::new(outcome.result)));
+    if command.command_type == CommandType::RequestResnapshot {
+        messages.push(LogicalMessage::Snapshot(Box::new(service.snapshot())));
+    }
+    Ok((messages, command.command_type == CommandType::Disconnect))
+}
+
+#[cfg(test)]
+mod tests;
