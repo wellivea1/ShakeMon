@@ -536,6 +536,179 @@ fn scientific(service: &BackendService) -> Vec<eew_protocol::ProductEnvelope> {
 }
 
 #[test]
+fn historical_steps_and_forward_seeks_release_the_same_native_source_products()
+-> Result<(), Box<dyn Error>> {
+    let (_dir, path, _) = fixture(false)?;
+    let open = |backend: &mut BackendService| -> Result<(), Box<dyn Error>> {
+        let outcome = backend.handle(&command(
+            backend,
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some(path.display().to_string()),
+                ..Default::default()
+            },
+            "open",
+        )?)?;
+        assert_eq!(outcome.result.status, CommandStatus::Completed);
+        Ok(())
+    };
+    let mut direct = service()?;
+    open(&mut direct)?;
+    seek(&mut direct, 9_000_000_000, "direct")?;
+    let expected = scientific(&direct);
+    assert!(
+        expected
+            .iter()
+            .any(|p| p.product_kind == ProductKind::SourceRevision)
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|p| p.product_kind == ProductKind::EventHypothesis)
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|p| p.product_kind == ProductKind::ArrivalField)
+    );
+    seek(&mut direct, 29_000_000_000, "expired")?;
+    let expired = scientific(&direct);
+    assert!(expired.iter().all(|p| !p.lifecycle.is_current()));
+
+    for (label, steps, seek_after) in [
+        ("small", vec![1_000_000_000; 9], false),
+        ("large", vec![3_000_000_000; 3], false),
+        ("single", vec![9_000_000_000], false),
+        ("step_then_seek", vec![7_000_000_000], true),
+    ] {
+        let mut stepped = service()?;
+        open(&mut stepped)?;
+        let playing = stepped.handle(&command(
+            &stepped,
+            CommandType::Play,
+            CommandArguments::default(),
+            "play",
+        )?)?;
+        assert_eq!(playing.result.status, CommandStatus::Completed);
+        for (index, duration) in steps.into_iter().enumerate() {
+            let outcome = stepped.handle(&command(
+                &stepped,
+                CommandType::Step,
+                CommandArguments {
+                    step_duration_ns: Some(duration),
+                    ..Default::default()
+                },
+                &format!("step.{index}"),
+            )?)?;
+            assert_eq!(outcome.result.status, CommandStatus::Completed);
+        }
+        if seek_after {
+            seek(&mut stepped, 9_000_000_000, "forward")?;
+        }
+        assert_eq!(stepped.clock().replay_position_ns, Some(9_000_000_000));
+        assert!(
+            scientific(&stepped) == expected,
+            "{label} release differs from seek"
+        );
+        let outcome = stepped.handle(&command(
+            &stepped,
+            CommandType::Step,
+            CommandArguments {
+                step_duration_ns: Some(20_000_000_000),
+                ..Default::default()
+            },
+            "expire",
+        )?)?;
+        assert_eq!(outcome.result.status, CommandStatus::Completed);
+        assert!(
+            scientific(&stepped) == expired,
+            "{label} expiry differs from seek"
+        );
+        seek(&mut stepped, 0, "backward")?;
+        assert!(scientific(&stepped).is_empty());
+        seek(&mut stepped, 9_000_000_000, "rebuild")?;
+        assert!(scientific(&stepped) == expected, "{label} rebuild differs");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a permitted retained development descriptor in EEW_REPLAY_RELEASE_SESSION"]
+fn retained_development_products_match_step_seek_and_rebuild() -> Result<(), Box<dyn Error>> {
+    let path = std::path::PathBuf::from(std::env::var("EEW_REPLAY_RELEASE_SESSION")?);
+    let mut backend = service()?;
+    let opened = backend.handle(&command(
+        &backend,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "natural.open",
+    )?)?;
+    assert_eq!(opened.result.status, CommandStatus::Completed);
+    let native = |backend: &BackendService| {
+        backend
+            .store()
+            .products()
+            .into_iter()
+            .filter(|p| {
+                !matches!(
+                    p.product_kind,
+                    ProductKind::ServiceHealth
+                        | ProductKind::FeedHealth
+                        | ProductKind::HistoricalSession
+                        | ProductKind::DiagnosticEvent
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    seek(&mut backend, u64::MAX, "natural.direct")?;
+    let target = backend.clock().replay_position_ns.expect("archive cursor");
+    assert!(target > 0);
+    let expected = native(&backend);
+    assert!(expected.iter().any(|p| matches!(
+        p.product_kind,
+        ProductKind::DetectionObservation
+            | ProductKind::PhasePick
+            | ProductKind::StationGroundMotion
+    )));
+    for (label, quantum) in [("small", 1_000_000_000_u64), ("large", 137_000_000_000)] {
+        seek(&mut backend, 0, &format!("natural.{label}.reset"))?;
+        let mut position = 0;
+        let mut index = 0;
+        while position < target {
+            let duration = quantum.min(target - position);
+            let stepped = backend.handle(&command(
+                &backend,
+                CommandType::Step,
+                CommandArguments {
+                    step_duration_ns: Some(duration),
+                    ..Default::default()
+                },
+                &format!("natural.{label}.{index}"),
+            )?)?;
+            assert_eq!(stepped.result.status, CommandStatus::Completed);
+            position += duration;
+            index += 1;
+        }
+        assert_eq!(backend.clock().replay_position_ns, Some(target));
+        assert!(
+            native(&backend) == expected,
+            "{label} retained native state differs"
+        );
+    }
+    seek(&mut backend, 0, "natural.rebuild.reset")?;
+    seek(&mut backend, target, "natural.rebuild")?;
+    assert!(
+        native(&backend) == expected,
+        "retained backward rebuild differs"
+    );
+    Ok(())
+}
+
+#[test]
 fn revisions_repeat_backwards_seek_and_snapshots_preserve_computed_products()
 -> Result<(), Box<dyn Error>> {
     let (_dir, path, _) = fixture(false)?;

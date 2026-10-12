@@ -3971,32 +3971,42 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             use eew_protocol::signed::{
                 ReceiveClock, SignedMessage, VerifiedMessage, signed_frame_limit,
             };
-            let delta = backend
-                .advance_to(70_000_000_001)?
-                .ok_or("signed expiry delta")?;
-            let reader = async {
-                let signed: SignedMessage =
-                    read_frame(&mut stream, signed_frame_limit(1 << 20)?).await?;
-                let at = clock.now()?;
-                let VerifiedMessage::New(message) = receiver.verify(
-                    &signed,
-                    ReceiveClock {
-                        utc: ProtocolTimestamp::from_utc(at.utc.utc()),
-                        monotonic: at.monotonic,
+            // Archive advancement releases intervening scientific products, too.
+            // This 1 MiB peer receives one-second intervals through expiry.
+            for second in 50_u64..=70 {
+                let Some(delta) = backend.advance_to(second * 1_000_000_000 + 1)? else {
+                    continue;
+                };
+                let reader = async {
+                    let signed: SignedMessage =
+                        read_frame(&mut stream, signed_frame_limit(1 << 20)?).await?;
+                    let at = clock.now()?;
+                    let VerifiedMessage::New(message) = receiver.verify(
+                        &signed,
+                        ReceiveClock {
+                            utc: ProtocolTimestamp::from_utc(at.utc.utc()),
+                            monotonic: at.monotonic,
+                        },
+                    )?
+                    else {
+                        return Err::<_, Box<dyn Error>>("new signed delta".into());
+                    };
+                    let LogicalMessage::Delta(delta) = *message else {
+                        return Err("signed delta type".into());
+                    };
+                    Ok::<_, Box<dyn Error>>(delta)
+                };
+                let ((), received) = tokio::try_join!(
+                    async {
+                        connection
+                            .send_delta(&mut backend, &delta)
+                            .await
+                            .map_err(Box::<dyn Error>::from)
                     },
-                )?
-                else {
-                    return Err::<_, Box<dyn Error>>("new signed delta".into());
-                };
-                let LogicalMessage::Delta(delta) = *message else {
-                    return Err("signed delta type".into());
-                };
-                Ok::<_, Box<dyn Error>>(delta)
-            };
-            let (sent, received) =
-                tokio::join!(connection.send_delta(&mut backend, &delta), reader);
-            sent?;
-            reducer.apply_delta(received?.as_ref())?;
+                    reader
+                )?;
+                reducer.apply_delta(received.as_ref())?;
+            }
             let product = reducer
                 .current_of_kind(ProductKind::ExperimentalDecision)
                 .into_iter()
