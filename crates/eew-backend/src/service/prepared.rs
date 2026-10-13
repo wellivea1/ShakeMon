@@ -293,7 +293,7 @@ impl BackendService {
             self.mode = BackendMode::ArchiveReplay;
             self.session = Some(prepared.session);
             self.archive_baseline = prepared.baseline;
-            self.archive_detections = prepared.scheduled;
+            self.archive_detections = prepared.scheduled.into();
             self.detection_summary = Some(prepared.summary);
             self.origin = prepared.origin;
             self.rate = Rate::ORIGINAL;

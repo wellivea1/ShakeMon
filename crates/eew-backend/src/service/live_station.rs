@@ -154,7 +154,7 @@ impl BackendService {
         let feed_envelope = initial[1].1.clone();
         self.mode = BackendMode::LiveShadow;
         self.archive_baseline.clear();
-        self.archive_detections.clear();
+        self.archive_detections = std::sync::Arc::from(Vec::new());
         self.detection_summary = None;
         self.live_station = Some(Source {
             receiver,

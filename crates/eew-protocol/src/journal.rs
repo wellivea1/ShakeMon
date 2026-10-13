@@ -22,6 +22,13 @@ pub struct JournalEntry {
     pub product: ProductEnvelope,
 }
 
+/// Already validated bytes and sequence for one staged store mutation.
+#[derive(Debug)]
+pub(crate) struct PreparedJournalEntry {
+    pub(crate) entry: JournalEntry,
+    pub(crate) bytes: usize,
+}
+
 /// Why a journal append or read was refused.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum JournalError {
@@ -141,6 +148,57 @@ impl RevisionJournal {
     #[must_use]
     pub const fn retained_bytes(&self) -> usize {
         self.retained_bytes
+    }
+
+    pub(crate) fn prepare_append(
+        &self,
+        previous: Sequence,
+        operation: Operation,
+        product: ProductEnvelope,
+    ) -> Result<PreparedJournalEntry, JournalError> {
+        let sequence = previous.next().ok_or(JournalError::SequenceExhausted)?;
+        let bytes = serde_json::to_vec(&product)
+            .map_err(|_| JournalError::EntryEncoding)?
+            .len();
+        if let Some(maximum) = self.byte_limit
+            && bytes > maximum
+        {
+            return Err(JournalError::EntryByteLimit { maximum });
+        }
+        Ok(PreparedJournalEntry {
+            entry: JournalEntry {
+                sequence,
+                previous_sequence: previous,
+                operation,
+                product,
+            },
+            bytes,
+        })
+    }
+
+    /// Only the store calls this after validating the whole append's byte sum.
+    pub(crate) fn commit_prepared(&mut self, prepared: PreparedJournalEntry) {
+        debug_assert_eq!(prepared.entry.previous_sequence, self.last_sequence);
+        self.last_sequence = prepared.entry.sequence;
+        if self.entries.is_empty() {
+            self.earliest_retained = self.last_sequence;
+        }
+        self.entries.push_back(prepared.entry);
+        self.entry_bytes.push_back(prepared.bytes);
+        self.retained_bytes += prepared.bytes;
+        self.evict_over_budget();
+    }
+
+    /// A bounded staged append can have retired its own oldest entries. The
+    /// skipped prefix makes earlier catch-up unavailable, never a partial log.
+    pub(crate) fn retire_prepared_prefix(&mut self, previous: Sequence) {
+        if previous > self.last_sequence {
+            self.entries.clear();
+            self.entry_bytes.clear();
+            self.retained_bytes = 0;
+            self.last_sequence = previous;
+            self.earliest_retained = previous;
+        }
     }
 
     fn evict_over_budget(&mut self) {

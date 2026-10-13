@@ -786,3 +786,67 @@ async fn admitted_open_survives_connection_change_and_new_client_receives_only_n
         &written.descriptor
     );
 }
+
+#[tokio::test]
+async fn oversized_timed_replay_cut_delivers_snapshot_and_keeps_running() {
+    let mut limits = crate::test_support::limits();
+    limits.maximum_delta_changes = 1;
+    let mut backend = BackendService::new(
+        "service.demo.1",
+        "epoch.demo.1",
+        crate::test_support::producer(),
+        crate::test_support::origin(),
+        limits,
+    )
+    .unwrap();
+    let clock = manual();
+    backend
+        .enable_backend_replay(Arc::new(clock.clone()))
+        .unwrap();
+    let epoch = backend.stream_epoch().clone();
+    let (owner, task) = ExecutionHandle::spawn(backend);
+    let mut connection = owner.connect(hello()).await.unwrap();
+    drop(next(&mut connection).await);
+    owner
+        .command(
+            connection.generation,
+            command("play-large-cut", CommandType::Play),
+        )
+        .await
+        .unwrap();
+    drop(next(&mut connection).await);
+    clock
+        .advance(DurationNanos::from_nanos(7_000_000_000))
+        .unwrap();
+    let mut ready = None;
+    for _ in 0..=OUTPUT_CAPACITY {
+        let emission = next(&mut connection).await;
+        if emission
+            .messages
+            .iter()
+            .any(|message| matches!(message, LogicalMessage::Snapshot(_)))
+        {
+            ready = Some(emission);
+            break;
+        }
+        // An already queued zero-time heartbeat may precede the advanced cut.
+        // Accept no scientific changes or nonzero-position delta in its place.
+        assert_eq!(emission.messages.len(), 1);
+        assert!(matches!(&emission.messages[0], LogicalMessage::Delta(delta)
+            if delta.changes.is_empty() && delta.sequence == delta.previous_sequence
+            && delta.clock.replay_position_ns == Some(0)));
+    }
+    let cut = ready.expect("complete replay cut required within the bounded mailbox");
+    assert_eq!(cut.messages.len(), 1);
+    let LogicalMessage::Snapshot(snapshot) = &cut.messages[0] else {
+        unreachable!("checked snapshot");
+    };
+    snapshot.validate_publication_draft(limits).unwrap();
+    assert_eq!(snapshot.stream_epoch, epoch);
+    assert_eq!(snapshot.clock.replay_position_ns, Some(7_000_000_000));
+    assert_eq!(snapshot.clock.state, eew_protocol::ClockRunState::Running);
+    drop(cut);
+    drop(connection);
+    drop(owner);
+    assert_eq!(task.await.unwrap().position_ns(), 7_000_000_000);
+}

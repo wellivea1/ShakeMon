@@ -6,17 +6,27 @@
 //! revived. There is no second store for the UI — a view that could disagree
 //! with the backend about what is current would eventually be believed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::{
     envelope::{EnvelopeError, Lifecycle, Operation, ProductEnvelope, ProductKind},
     identity::{OpaqueId, Revision, Sequence},
-    journal::{JournalError, RevisionJournal},
+    journal::{JournalError, PreparedJournalEntry, RevisionJournal},
 };
 
 /// Why a mutation was refused.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum StoreError {
+    #[error("a staged store batch is already open")]
+    BatchAlreadyOpen,
+    #[error("no staged store batch is open")]
+    BatchNotOpen,
+    #[error("staged store batch failed and must be aborted")]
+    BatchFailed,
+    #[error("staged store batch exceeds its {maximum} mutation limit")]
+    BatchMutationLimit { maximum: usize },
+    #[error("staged store batch exceeds its {maximum} serialized product byte limit")]
+    BatchByteLimit { maximum: usize },
     #[error("initial products require an empty journal")]
     InitialJournalNotEmpty,
     #[error("initial products repeat identity {product_id}")]
@@ -89,6 +99,21 @@ struct CurrentProduct {
 pub struct ProductStore {
     current: BTreeMap<OpaqueId, CurrentProduct>,
     journal: RevisionJournal,
+    batch: Option<Batch>,
+}
+
+#[derive(Debug)]
+struct Batch {
+    updates: BTreeMap<OpaqueId, CurrentProduct>,
+    entries: VecDeque<PreparedJournalEntry>,
+    update_bytes: BTreeMap<OpaqueId, usize>,
+    journal_bytes: usize,
+    mutations: usize,
+    bytes: usize,
+    maximum_mutations: usize,
+    maximum_bytes: usize,
+    sequence: Sequence,
+    failed: bool,
 }
 
 impl ProductStore {
@@ -125,6 +150,7 @@ impl ProductStore {
         Self {
             current: BTreeMap::new(),
             journal,
+            batch: None,
         }
     }
 
@@ -134,6 +160,9 @@ impl ProductStore {
     }
 
     pub fn limit_retained_journal_bytes(&mut self, maximum: usize) -> Result<(), StoreError> {
+        if self.batch.is_some() {
+            return Err(StoreError::BatchAlreadyOpen);
+        }
         self.journal.limit_retained_bytes(maximum)?;
         Ok(())
     }
@@ -141,24 +170,38 @@ impl ProductStore {
     /// The sequence the store is currently coherent at.
     #[must_use]
     pub const fn sequence(&self) -> Sequence {
-        self.journal.last_sequence()
+        match &self.batch {
+            Some(batch) => batch.sequence,
+            None => self.journal.last_sequence(),
+        }
     }
 
     /// How many product identities the store knows, current or terminal.
     #[must_use]
     pub fn len(&self) -> usize {
         self.current.len()
+            + self.batch.as_ref().map_or(0, |batch| {
+                batch
+                    .updates
+                    .keys()
+                    .filter(|id| !self.current.contains_key(*id))
+                    .count()
+            })
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.current.is_empty()
+        self.len() == 0
     }
 
     /// One product's current envelope, whatever its lifecycle.
     #[must_use]
     pub fn get(&self, product_id: &OpaqueId) -> Option<&ProductEnvelope> {
-        self.current.get(product_id).map(|held| &held.envelope)
+        self.batch
+            .as_ref()
+            .and_then(|batch| batch.updates.get(product_id))
+            .or_else(|| self.current.get(product_id))
+            .map(|held| &held.envelope)
     }
 
     /// Every product the store holds, in identity order.
@@ -168,15 +211,37 @@ impl ProductStore {
     /// disappeared.
     #[must_use]
     pub fn products(&self) -> Vec<&ProductEnvelope> {
-        self.current.values().map(|held| &held.envelope).collect()
+        let Some(batch) = &self.batch else {
+            return self.current.values().map(|held| &held.envelope).collect();
+        };
+        // Merge two ordered views; original envelopes remain borrowed.
+        let mut original = self.current.iter().peekable();
+        let mut proposed = batch.updates.iter().peekable();
+        let mut products = Vec::with_capacity(self.len());
+        while let (Some((old_id, _)), Some((new_id, _))) = (original.peek(), proposed.peek()) {
+            match old_id.cmp(new_id) {
+                std::cmp::Ordering::Less => {
+                    products.extend(original.next().map(|(_, p)| &p.envelope))
+                }
+                std::cmp::Ordering::Equal => {
+                    original.next();
+                    products.extend(proposed.next().map(|(_, p)| &p.envelope));
+                }
+                std::cmp::Ordering::Greater => {
+                    products.extend(proposed.next().map(|(_, p)| &p.envelope))
+                }
+            }
+        }
+        products.extend(original.map(|(_, p)| &p.envelope));
+        products.extend(proposed.map(|(_, p)| &p.envelope));
+        products
     }
 
     /// Every product still presented as current.
     #[must_use]
     pub fn current_products(&self) -> Vec<&ProductEnvelope> {
-        self.current
-            .values()
-            .map(|held| &held.envelope)
+        self.products()
+            .into_iter()
             .filter(|envelope| envelope.lifecycle.is_current())
             .collect()
     }
@@ -191,6 +256,23 @@ impl ProductStore {
         operation: Operation,
         envelope: ProductEnvelope,
     ) -> Result<Applied, StoreError> {
+        let result = self.prepare_mutation(operation, envelope);
+        if result.is_err()
+            && let Some(batch) = &mut self.batch
+        {
+            batch.failed = true;
+        }
+        result
+    }
+
+    fn prepare_mutation(
+        &mut self,
+        operation: Operation,
+        envelope: ProductEnvelope,
+    ) -> Result<Applied, StoreError> {
+        if self.batch.as_ref().is_some_and(|batch| batch.failed) {
+            return Err(StoreError::BatchFailed);
+        }
         envelope.validate()?;
 
         if !operation.permits_lifecycle(envelope.lifecycle) {
@@ -200,30 +282,30 @@ impl ProductStore {
             });
         }
 
-        if let Some(held) = self.current.get(&envelope.product_id) {
+        if let Some(held) = self.get(&envelope.product_id) {
             // A product identity that changes kind is not one product with a
             // new shape, it is two products sharing a name, and every consumer
             // keyed on that name would be silently wrong.
-            if held.envelope.product_kind != envelope.product_kind {
+            if held.product_kind != envelope.product_kind {
                 return Err(StoreError::ProductKindChanged {
                     product_id: envelope.product_id.clone(),
-                    current: held.envelope.product_kind,
+                    current: held.product_kind,
                     observed: envelope.product_kind,
                 });
             }
-            if held.envelope.payload_schema_version != envelope.payload_schema_version {
+            if held.payload_schema_version != envelope.payload_schema_version {
                 return Err(StoreError::PayloadSchemaChanged {
                     product_id: envelope.product_id.clone(),
-                    current: held.envelope.payload_schema_version.clone(),
+                    current: held.payload_schema_version.clone(),
                     observed: envelope.payload_schema_version.clone(),
                 });
             }
-            if envelope.revision == held.envelope.revision {
+            if envelope.revision == held.revision {
                 // The same revision twice. Identical content is the retry case
                 // and is harmless; different content means two producers
                 // disagree about what revision N was, and that must not be
                 // resolved by whichever arrived second.
-                return if held.envelope == envelope {
+                return if *held == envelope {
                     Ok(Applied::AlreadyPresent)
                 } else {
                     Err(StoreError::ConflictingDuplicate {
@@ -231,17 +313,17 @@ impl ProductStore {
                     })
                 };
             }
-            if envelope.revision < held.envelope.revision {
+            if envelope.revision < held.revision {
                 return Err(StoreError::RevisionNotAdvancing {
                     product_id: envelope.product_id.clone(),
-                    current: held.envelope.revision,
+                    current: held.revision,
                     observed: envelope.revision,
                 });
             }
-            if !held.envelope.lifecycle.accepts_revision() {
+            if !held.lifecycle.accepts_revision() {
                 return Err(StoreError::TerminalProduct {
                     product_id: envelope.product_id.clone(),
-                    current: held.envelope.lifecycle,
+                    current: held.lifecycle,
                 });
             }
             if operation == Operation::Upsert && envelope.lifecycle == Lifecycle::Final {
@@ -257,12 +339,114 @@ impl ProductStore {
             });
         }
 
+        if let Some(batch) = &mut self.batch {
+            if batch.mutations >= batch.maximum_mutations {
+                return Err(StoreError::BatchMutationLimit {
+                    maximum: batch.maximum_mutations,
+                });
+            }
+            let prepared =
+                self.journal
+                    .prepare_append(batch.sequence, operation, envelope.clone())?;
+            let bytes = batch
+                .bytes
+                .saturating_sub(*batch.update_bytes.get(&envelope.product_id).unwrap_or(&0))
+                .checked_add(prepared.bytes)
+                .filter(|bytes| *bytes <= batch.maximum_bytes)
+                .ok_or(StoreError::BatchByteLimit {
+                    maximum: batch.maximum_bytes,
+                })?;
+            if prepared.bytes > batch.maximum_bytes {
+                return Err(StoreError::BatchByteLimit {
+                    maximum: batch.maximum_bytes,
+                });
+            }
+            let journal_bytes = batch
+                .journal_bytes
+                .checked_add(prepared.bytes)
+                .ok_or(JournalError::EntryEncoding)?;
+            // The committed journal may temporarily contain its old tail and
+            // this bounded append; validate their worst-case addition now.
+            self.journal
+                .retained_bytes()
+                .checked_add(journal_bytes)
+                .ok_or(JournalError::EntryEncoding)?;
+            let sequence = prepared.entry.sequence;
+            batch
+                .update_bytes
+                .insert(envelope.product_id.clone(), prepared.bytes);
+            batch.updates.insert(
+                envelope.product_id.clone(),
+                CurrentProduct { envelope, sequence },
+            );
+            batch.entries.push_back(prepared);
+            batch.journal_bytes = journal_bytes;
+            batch.mutations += 1;
+            while batch.journal_bytes > batch.maximum_bytes {
+                if let Some(retired) = batch.entries.pop_front() {
+                    batch.journal_bytes -= retired.bytes;
+                }
+            }
+            batch.bytes = bytes;
+            batch.sequence = sequence;
+            return Ok(Applied::Recorded(sequence));
+        }
         let sequence = self.journal.append(operation, envelope.clone())?;
         self.current.insert(
             envelope.product_id.clone(),
             CurrentProduct { envelope, sequence },
         );
         Ok(Applied::Recorded(sequence))
+    }
+
+    /// Stage a bounded write set while getters expose the prospective products.
+    /// The retained journal remains unchanged until commit. On a preparation
+    /// error the caller must abort; no fallible work belongs after commit.
+    pub fn begin_batch(
+        &mut self,
+        maximum_mutations: usize,
+        maximum_bytes: usize,
+    ) -> Result<(), StoreError> {
+        if self.batch.is_some() {
+            return Err(StoreError::BatchAlreadyOpen);
+        }
+        self.batch = Some(Batch {
+            updates: BTreeMap::new(),
+            entries: VecDeque::new(),
+            update_bytes: BTreeMap::new(),
+            journal_bytes: 0,
+            mutations: 0,
+            bytes: 0,
+            maximum_mutations,
+            maximum_bytes,
+            sequence: self.journal.last_sequence(),
+            failed: false,
+        });
+        Ok(())
+    }
+
+    /// Commit only the staged identities and prevalidated journal entries.
+    pub fn commit_batch(&mut self) -> Result<(), StoreError> {
+        if self.batch.as_ref().is_some_and(|batch| batch.failed) {
+            return Err(StoreError::BatchFailed);
+        }
+        let batch = self.batch.take().ok_or(StoreError::BatchNotOpen)?;
+        for (id, product) in batch.updates {
+            self.current.insert(id, product);
+        }
+        if let Some(first) = batch.entries.front() {
+            self.journal
+                .retire_prepared_prefix(first.entry.previous_sequence);
+        }
+        for entry in batch.entries {
+            self.journal.commit_prepared(entry);
+        }
+        Ok(())
+    }
+
+    /// Discard a prospective write set without changing the retained state.
+    pub fn abort_batch(&mut self) {
+        self.batch = None;
     }
 }
 
@@ -281,6 +465,171 @@ mod tests {
 
     fn id(value: &str) -> OpaqueId {
         OpaqueId::new("test", value).expect("valid identifier")
+    }
+
+    #[test]
+    fn staged_view_borrows_unchanged_products_and_commits_only_accepted_revisions() {
+        let mut store = store();
+        let a = envelope("a", 1, Lifecycle::Active);
+        let c = envelope("c", 1, Lifecycle::Active);
+        store.apply(Operation::Upsert, a).expect("a");
+        store.apply(Operation::Upsert, c).expect("c");
+        let original_sequence = store.sequence();
+        let original_c = std::ptr::from_ref(store.get(&id("c")).expect("c"));
+        let original_component = store.get(&id("c")).expect("c").producer.component.as_ptr();
+        store.begin_batch(2, 100_000).expect("batch");
+        let revised = envelope("a", 2, Lifecycle::Active);
+        let b = envelope("b", 1, Lifecycle::Active);
+        store
+            .apply(Operation::Upsert, revised.clone())
+            .expect("revision");
+        assert_eq!(
+            store
+                .apply(Operation::Upsert, revised.clone())
+                .expect("retry"),
+            Applied::AlreadyPresent
+        );
+        store.apply(Operation::Upsert, b).expect("new product");
+        assert_eq!(store.journal().last_sequence(), original_sequence);
+        assert_eq!(store.sequence().get(), original_sequence.get() + 2);
+        assert_eq!(store.get(&id("a")), Some(&revised));
+        assert_eq!(
+            std::ptr::from_ref(store.get(&id("c")).expect("borrowed c")),
+            original_c
+        );
+        assert_eq!(
+            store
+                .products()
+                .iter()
+                .map(|p| p.product_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert!(matches!(
+            store.limit_retained_journal_bytes(1),
+            Err(StoreError::BatchAlreadyOpen)
+        ));
+        store.commit_batch().expect("commit");
+        assert_eq!(store.journal().last_sequence(), store.sequence());
+        assert_eq!(
+            store
+                .journal()
+                .entries_after(original_sequence)
+                .expect("entries")
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .get(&id("c"))
+                .expect("unchanged c")
+                .producer
+                .component
+                .as_ptr(),
+            original_component
+        );
+    }
+
+    #[test]
+    fn mutation_error_latches_batch_and_abort_restores_original_store() {
+        let mut store = store();
+        store.begin_batch(2, 100_000).expect("batch");
+        store
+            .apply(Operation::Upsert, envelope("a", 2, Lifecycle::Active))
+            .expect("stage");
+        assert!(matches!(
+            store.apply(Operation::Upsert, envelope("a", 1, Lifecycle::Active)),
+            Err(StoreError::RevisionNotAdvancing { .. })
+        ));
+        assert!(matches!(store.commit_batch(), Err(StoreError::BatchFailed)));
+        assert!(matches!(
+            store.apply(Operation::Upsert, envelope("b", 1, Lifecycle::Active)),
+            Err(StoreError::BatchFailed)
+        ));
+        assert!(store.journal().is_empty());
+        store.abort_batch();
+        assert!(store.is_empty());
+        assert_eq!(store.sequence(), crate::Sequence::ORIGIN);
+    }
+
+    #[test]
+    fn staged_count_and_byte_limits_refuse_before_journal_commit() {
+        for (count, bytes, expected_count_failure) in [(1, 100_000, true), (2, 1, false)] {
+            let mut store = store();
+            store.begin_batch(count, bytes).expect("batch");
+            let first = store.apply(Operation::Upsert, envelope("a", 1, Lifecycle::Active));
+            let failure = if expected_count_failure {
+                first.expect("first stage");
+                store.apply(Operation::Upsert, envelope("b", 1, Lifecycle::Active))
+            } else {
+                first
+            };
+            assert!(matches!(
+                failure,
+                Err(StoreError::BatchMutationLimit { .. }) | Err(StoreError::BatchByteLimit { .. })
+            ));
+            assert!(matches!(store.commit_batch(), Err(StoreError::BatchFailed)));
+            store.abort_batch();
+            assert!(store.is_empty());
+            assert_eq!(store.journal().retained_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn bounded_staged_history_retires_whole_prefix_only_on_commit() {
+        let mut store = store();
+        let first = envelope("a", 1, Lifecycle::Active);
+        let size = serde_json::to_vec(&first).expect("bytes").len();
+        store.apply(Operation::Upsert, first).expect("original");
+        let original = store
+            .journal()
+            .entries_after(crate::Sequence::ORIGIN)
+            .expect("history")
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        for commit in [false, true] {
+            store.begin_batch(3, size).expect("batch");
+            for revision in 2..=4 {
+                store
+                    .apply(
+                        Operation::Upsert,
+                        envelope("a", revision, Lifecycle::Active),
+                    )
+                    .expect("bounded stage");
+            }
+            assert_eq!(
+                store
+                    .journal()
+                    .entries_after(crate::Sequence::ORIGIN)
+                    .expect("unchanged history")
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                original
+            );
+            if commit {
+                store.commit_batch().expect("commit");
+            } else {
+                store.abort_batch();
+            }
+        }
+        assert_eq!(store.sequence().get(), 4);
+        assert_eq!(store.journal().len(), 1);
+        assert!(matches!(
+            store.journal().entries_after(crate::Sequence::new(2)),
+            Err(crate::JournalError::BeyondRetention { .. })
+        ));
+        assert_eq!(
+            store
+                .journal()
+                .entries_after(crate::Sequence::new(3))
+                .expect("last entry")[0]
+                .product
+                .revision
+                .get(),
+            4
+        );
     }
 
     #[test]

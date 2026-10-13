@@ -238,7 +238,9 @@ where
     ) -> Result<(), SessionError> {
         // Adopt any receipt already available before taking the reconnect cut.
         service.drive_execution()?;
-        let snapshot = service.snapshot();
+        let snapshot = service
+            .take_execution_snapshot()
+            .unwrap_or_else(|| service.snapshot());
         self.send_snapshot_message(service, &snapshot).await
     }
 
@@ -297,9 +299,15 @@ where
     ) -> Result<Served, SessionError> {
         // Ready commands must not repeatedly cancel the idle tick and starve
         // owner adoption or expiry processing.
-        for delta in service.drive_execution()? {
-            self.send_delta(service, &delta).await?;
-        }
+        let deltas = service.drive_execution()?;
+        send_execution_to(
+            &mut self.stream,
+            self.maximum_frame_bytes,
+            service,
+            deltas,
+            &mut self.signing,
+        )
+        .await?;
         let received = {
             let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
             let reading = read_frame(&mut reader, self.maximum_frame_bytes);
@@ -308,9 +316,8 @@ where
                 tokio::select! {
                     result = &mut reading => break result,
                     () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.execution_tick_needed() => {
-                        for delta in service.drive_execution()? {
-                            send_delta_to(&mut writer, self.maximum_frame_bytes, service, &delta, &mut self.signing).await?;
-                        }
+                        let deltas = service.drive_execution()?;
+                        send_execution_to(&mut writer, self.maximum_frame_bytes, service, deltas, &mut self.signing).await?;
                     }
                 }
             }
@@ -476,6 +483,33 @@ async fn persist_reconstruction(service: &mut BackendService) -> Result<(), Sess
             Err(crate::reconstruction::ReconstructionError::Timeout.into())
         }
     }
+}
+
+async fn send_execution_to<S: AsyncWrite + Unpin>(
+    writer: &mut S,
+    maximum_frame_bytes: u32,
+    service: &mut BackendService,
+    deltas: Vec<Delta>,
+    signing: &mut Option<SignedSender>,
+) -> Result<(), SessionError> {
+    if let Some(mut snapshot) = service.take_execution_snapshot() {
+        persist_reconstruction(service).await?;
+        snapshot.validate_publication_draft(service.capabilities().limits)?;
+        snapshot.backend_publication = Some(service.begin_state_message_publication()?);
+        snapshot.validate(service.capabilities().limits)?;
+        write_bounded(
+            writer,
+            &LogicalMessage::Snapshot(Box::new(snapshot)),
+            maximum_frame_bytes,
+            signing,
+        )
+        .await?;
+    } else {
+        for delta in deltas {
+            send_delta_to(writer, maximum_frame_bytes, service, &delta, signing).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn send_delta_to<S: AsyncWrite + Unpin>(
