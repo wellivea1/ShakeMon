@@ -226,6 +226,32 @@ impl State {
         self.selected_site_id.as_ref()
     }
 
+    fn select_site(&mut self, site_id: OpaqueId) {
+        if self.selected_site_id.as_ref() != Some(&site_id)
+            && self.detail_tab == detail::Tab::Details
+        {
+            self.detail_tab = detail::Tab::Overview;
+        }
+        self.selected_site_id = Some(site_id);
+    }
+
+    /// Presentation-only selection for bounded native screenshot review. The
+    /// site must already be in the original backend cut; this never saves a
+    /// draft, changes a site revision, or creates a scientific reference.
+    pub(crate) fn select_for_capture(&mut self, projected: &Projected, id: &str, tab: &str) {
+        self.selected_site_id = projected
+            .sites()
+            .iter()
+            .find(|site| site.payload.site_id.as_str() == id)
+            .map(|site| site.payload.site_id.clone());
+        if let Some(tab) = detail::Tab::all()
+            .into_iter()
+            .find(|t| t.label().eq_ignore_ascii_case(tab))
+        {
+            self.detail_tab = tab;
+        }
+    }
+
     /// Whether the next eligible map click should fill the local draft.
     #[must_use]
     pub const fn map_pick_armed(&self) -> bool {
@@ -271,7 +297,7 @@ impl State {
         backend_current: bool,
         client: &BackendClient,
     ) {
-        self.selected_site_id = Some(site_id.clone());
+        self.select_site(site_id.clone());
         if !backend_current {
             self.notice = Some(Notice {
                 text: "The frozen site is selected locally; backend verification waits for a coherent connection."
@@ -476,7 +502,66 @@ pub fn panel(
     backend: &BackendView,
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
-    let backend_current = backend.connection.is_current();
+    private_header(ui, state);
+    let outbound = site_list(ui, state, projected, backend.connection.is_current());
+    selected_detail(ui, state, projected, backend, now).or(outbound)
+}
+
+/// Dedicated Sites workspace: the same workflow, with a bounded catalogue and
+/// a readable detail width. The narrow map inspector retains its stacked view.
+pub fn workspace(
+    ui: &mut Ui,
+    state: &mut State,
+    projected: &Projected,
+    backend: &BackendView,
+    now: Result<ProtocolTimestamp, String>,
+) -> Option<Outbound> {
+    private_header(ui, state);
+    if ui.available_width() < 760.0 {
+        let outbound = site_list(ui, state, projected, backend.connection.is_current());
+        return selected_detail(ui, state, projected, backend, now).or(outbound);
+    }
+    let height = (ui.clip_rect().bottom() - ui.cursor().top()).max(120.0);
+    let detail_width = (ui.available_width() - 300.0).min(680.0);
+    let mut outbound = None;
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(280.0, height),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(280.0);
+                egui::Frame::new()
+                    .fill(paint(neutral::SURFACE_1))
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("workspace_site_catalogue")
+                            .max_height(height - 24.0)
+                            .show(ui, |ui| {
+                                outbound = site_list(
+                                    ui,
+                                    state,
+                                    projected,
+                                    backend.connection.is_current(),
+                                );
+                            });
+                    });
+            },
+        );
+        ui.add_space(8.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(detail_width, 0.0),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                ui.set_width(detail_width);
+                outbound = selected_detail(ui, state, projected, backend, now).or(outbound.take());
+            },
+        );
+    });
+    outbound
+}
+
+fn private_header(ui: &mut Ui, state: &State) {
     heading(ui, "Private monitored sites");
     ui.label(
         RichText::new("LOCAL EXACT LOCATION — do not include this view in reports")
@@ -505,7 +590,14 @@ pub fn panel(
         chip(ui, "site command pending", Tone::Warn);
         ui.add_space(5.0);
     }
+}
 
+fn site_list(
+    ui: &mut Ui,
+    state: &mut State,
+    projected: &Projected,
+    backend_current: bool,
+) -> Option<Outbound> {
     let mut outbound = None;
     ui.horizontal(|ui| {
         ui.label(
@@ -540,18 +632,18 @@ pub fn panel(
         for site in projected.sites() {
             let selected = state.selected_site_id.as_ref() == Some(&site.payload.site_id);
             let caption = format!(
-                "{}  ·  r{}{}",
+                "{}\nr{} · {}",
                 site.payload.label,
                 site.payload.revision.get(),
                 if site.payload.active {
-                    ""
+                    "active"
                 } else {
-                    "  · inactive"
+                    "inactive"
                 }
             );
             if ui.selectable_label(selected, caption).clicked() && state.pending.is_none() {
                 let site_id = site.payload.site_id.clone();
-                state.selected_site_id = Some(site_id.clone());
+                state.select_site(site_id.clone());
                 if backend_current {
                     outbound = Some(Outbound {
                         request: Request::SelectSite(site_id.clone()),
@@ -562,13 +654,40 @@ pub fn panel(
         }
     }
 
+    outbound
+}
+
+fn selected_detail(
+    ui: &mut Ui,
+    state: &mut State,
+    projected: &Projected,
+    backend: &BackendView,
+    now: Result<ProtocolTimestamp, String>,
+) -> Option<Outbound> {
+    let backend_current = backend.connection.is_current();
+    let mut outbound = None;
+
+    if !backend_current {
+        small(
+            ui,
+            "Site mutations are unavailable until a coherent backend snapshot is current.",
+        );
+        ui.add_space(6.0);
+    }
+
     let selected = state
         .selected_site_id
         .as_ref()
         .and_then(|site_id| projected.site(site_id));
+    if selected.is_none() && state.editor.is_none() {
+        small(
+            ui,
+            "Select a saved site, or choose New site to start a local draft.",
+        );
+    }
     if let Some(site) = selected {
         ui.add_space(8.0);
-        heading(ui, &site.payload.label);
+        ui.label(RichText::new(&site.payload.label).size(16.0));
         small(
             ui,
             &format!(
@@ -599,7 +718,9 @@ pub fn panel(
                 if ui
                     .add_enabled(
                         state.pending.is_none() && backend_current,
-                        egui::Button::new("Confirm delete"),
+                        egui::Button::new(
+                            RichText::new("Confirm delete").color(paint(status::FAIL)),
+                        ),
                     )
                     .on_hover_text("Delete local configuration and rotate the private stream")
                     .clicked()
@@ -633,13 +754,6 @@ pub fn panel(
         outbound = editor(ui, state, projected, now, backend_current).or(outbound);
     }
 
-    if !backend.connection.is_current() {
-        ui.add_space(6.0);
-        small(
-            ui,
-            "Site mutations are unavailable until a coherent backend snapshot is current.",
-        );
-    }
     outbound
 }
 
@@ -1499,6 +1613,13 @@ pub(crate) fn site_policy_preview(
     backend: &BackendView,
 ) {
     use eew_backend::site::policy::{PolicyRule, PreviewScope};
+    if projected.site_policy_previews().is_empty() {
+        small(
+            ui,
+            "No recorded development policy preview is available at this cut; no policy result is inferred.",
+        );
+        return;
+    }
     for view in projected.site_policy_previews() {
         let p = &view.product.payload;
         heading(ui, "Recorded development policy preview");
@@ -1890,19 +2011,31 @@ fn small(ui: &mut Ui, text: &str) {
 }
 
 fn exact_field(ui: &mut Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .size(10.0)
-                .color(paint(neutral::TEXT_TERTIARY)),
+    ui.horizontal_top(|ui| {
+        let label_width = (ui.available_width() * 0.4).min(180.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(label_width);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(label)
+                            .size(10.0)
+                            .color(paint(neutral::TEXT_TERTIARY)),
+                    )
+                    .wrap(),
+                );
+            },
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
+        ui.add(
+            egui::Label::new(
                 RichText::new(value)
                     .font(FontId::new(10.0, FontFamily::Monospace))
                     .color(paint(neutral::TEXT_PRIMARY)),
-            );
-        });
+            )
+            .wrap(),
+        );
     });
 }
 
@@ -2109,5 +2242,74 @@ mod tests {
         assert!(state.editor.is_none());
         assert!(!state.map_pick_armed());
         assert!(state.delete_confirmation.is_none());
+    }
+
+    #[test]
+    fn changing_sites_requires_a_fresh_details_choice() {
+        let first = OpaqueId::new("site", "site.local.1").expect("id");
+        let second = OpaqueId::new("site", "site.local.2").expect("id");
+        let mut state = State {
+            selected_site_id: Some(first.clone()),
+            detail_tab: detail::Tab::Details,
+            ..State::default()
+        };
+        state.select_site(first.clone());
+        assert_eq!(state.detail_tab, detail::Tab::Details);
+        state.select_site(second.clone());
+        assert_eq!(state.selected_site_id(), Some(&second));
+        assert_eq!(state.detail_tab, detail::Tab::Overview);
+        state.detail_tab = detail::Tab::Arrivals;
+        state.select_site(first);
+        assert_eq!(state.detail_tab, detail::Tab::Arrivals);
+    }
+
+    #[test]
+    fn long_original_identity_values_wrap_without_overlapping_labels() {
+        let label = "Original source / revision / hash";
+        let value = format!("authored.source.point / 17 / {}", "a".repeat(64));
+        for width in [360.0, 680.0] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            let mut shapes = Vec::new();
+            for _ in 0..3 {
+                shapes = ctx
+                    .run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 200.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                exact_field(ui, label, &value);
+                            });
+                        },
+                    )
+                    .shapes;
+            }
+            let painted = |wanted: &str| {
+                shapes
+                    .iter()
+                    .find_map(|shape| {
+                        if let egui::epaint::Shape::Text(text) = &shape.shape {
+                            (text.galley.job.text == wanted)
+                                .then_some((shape.clip_rect, text.visual_bounding_rect()))
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("field text must be painted")
+            };
+            let (_, label_bounds) = painted(label);
+            let (clip, value_bounds) = painted(&value);
+            assert!(
+                value_bounds.left() > label_bounds.right(),
+                "value overlaps label at width {width}: {label_bounds:?} / {value_bounds:?}"
+            );
+            assert!(clip.contains_rect(value_bounds), "value clipped at {width}");
+        }
     }
 }

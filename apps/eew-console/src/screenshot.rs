@@ -23,6 +23,7 @@ pub(crate) struct Capture {
     started: Instant,
     settled: u32,
     requested: bool,
+    configured: bool,
 }
 
 impl Capture {
@@ -32,7 +33,18 @@ impl Capture {
             started: Instant::now(),
             settled: 0,
             requested: false,
+            configured: false,
         })
+    }
+
+    /// Apply presentation-only capture selections once the real backend cut
+    /// and context are ready, before spending the settled-frame budget.
+    pub(crate) fn take_setup(&mut self, ready: bool) -> bool {
+        if !ready || self.configured {
+            return false;
+        }
+        self.configured = true;
+        true
     }
 
     pub(crate) fn update(&mut self, ctx: &egui::Context, ready: bool) {
