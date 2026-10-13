@@ -726,9 +726,10 @@ struct Console {
     /// The connection to the backend.
     client: client::BackendClient,
     /// What the backend last said, as of this frame.
-    backend: client::BackendView,
+    backend: std::sync::Arc<client::BackendView>,
     /// That state, projected into the products the scene builder draws.
     projected: projection::Projected,
+    projection_cache: projection::cache::ProjectionCache,
     /// Frame CPU times, when the console was asked to measure itself.
     ///
     /// `None` in an ordinary run: a console that always accumulated a vector of
@@ -825,8 +826,9 @@ impl Console {
                 client::Wake::new(context.clone()),
                 backend_trust_arguments(std::env::args().skip(1)),
             ),
-            backend: client::BackendView::default(),
+            backend: std::sync::Arc::new(client::BackendView::default()),
             projected: projection::Projected::default(),
+            projection_cache: projection::cache::ProjectionCache::default(),
             frame_report: frame_report_argument().map(FrameReport::new),
             screenshot: screenshot::Capture::from_arguments(),
             alerts: alerts::Router::new(alerts::Preferences::default()),
@@ -1336,8 +1338,9 @@ impl eframe::App for Console {
         // a map that disagree by one delta.
         self.backend = self.client.view();
         let display_now = std::time::Instant::now();
-        self.projected = projection::Projected::from_backend(&self.backend, display_now);
-        if let Some(delay) = projection::live::next_repaint_after(&self.backend, display_now) {
+        self.projection_cache
+            .refresh(&self.backend, display_now, &mut self.projected);
+        if let Some(delay) = self.projection_cache.repaint_after(display_now) {
             ctx.request_repaint_after(delay);
         }
         self.site_ui.reconcile(&self.projected, &self.backend);

@@ -1082,6 +1082,7 @@ name = "eew-console"
 version = "0.1.0"
 dependencies = [
  "accesskit",
+ "allocation-counter",
  "eew-backend",
  "eew-core",
  "eew-domain",

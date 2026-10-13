@@ -53,6 +53,9 @@ pub(crate) fn next_repaint_after(backend: &BackendView, now: Instant) -> Option<
     {
         return None;
     }
+    if now < backend.publication_received_at {
+        return backend.publication_received_at.checked_duration_since(now);
+    }
     let elapsed = u64::try_from(
         now.checked_duration_since(backend.publication_received_at)?
             .as_nanos(),
@@ -67,31 +70,45 @@ pub(crate) fn next_repaint_after(backend: &BackendView, now: Instant) -> Option<
         .iter()
         .filter(|product| product.lifecycle.is_current())
         .filter_map(|product| {
-            let expiry = match product.product_kind {
+            let (published, expiry) = match product.product_kind {
                 ProductKind::SourceRevision
                 | ProductKind::EventHypothesis
                 | ProductKind::ArrivalField
-                | ProductKind::GroundMotionGrid => product
-                    .payload
-                    .get("live_timing")?
-                    .get("expiry_monotonic")?
-                    .as_u64()?,
+                | ProductKind::GroundMotionGrid => (
+                    None,
+                    product
+                        .payload
+                        .get("live_timing")?
+                        .get("expiry_monotonic")?
+                        .as_u64()?,
+                ),
                 ProductKind::SiteImpact
                     if product.payload_schema_version == eew_products::site_arrival::SCHEMA =>
                 {
-                    product
-                        .payload
-                        .get("clock")?
-                        .get("expiry_monotonic")?
-                        .as_u64()?
+                    let clock = product.payload.get("clock")?;
+                    (
+                        clock
+                            .get("published_monotonic")
+                            .and_then(serde_json::Value::as_u64),
+                        clock
+                            .get("expiry_monotonic")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(u64::MAX),
+                    )
                 }
-                ProductKind::StationGroundMotion => motion_lease(product)?.1,
+                ProductKind::StationGroundMotion => {
+                    let (published, expiry) = motion_lease(product)?;
+                    (Some(published), expiry)
+                }
                 _ => return None,
             };
-            expiry
-                .checked_sub(current)
+            published
+                .into_iter()
+                .chain([expiry])
+                .filter_map(|boundary| boundary.checked_sub(current))
                 .filter(|remaining| *remaining > 0)
                 .map(Duration::from_nanos)
+                .min()
         })
         .min()
 }
