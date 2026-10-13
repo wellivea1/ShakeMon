@@ -8,11 +8,7 @@
 //! seek; it may not tell the service what time it is. That asymmetry is the
 //! reason a console cannot drift from the backend it is drawing.
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use eew_core::{Clock, SystemClock};
 use eew_domain::MonotonicTimestamp;
@@ -37,6 +33,8 @@ mod replay;
 #[cfg(test)]
 mod replay_tests;
 mod reset;
+#[cfg(test)]
+mod retention_tests;
 mod site_commands;
 #[cfg(test)]
 mod site_transition_tests;
@@ -81,14 +79,9 @@ pub struct CommandOutcome {
     pub snapshot: Option<Snapshot>,
 }
 
-#[derive(Clone, Debug)]
-struct CompletedCommand {
-    command: Command,
-    outcome: CommandOutcome,
-}
-
-/// Completed command identities retained for idempotent retries.
-const MAX_COMPLETED_COMMANDS: usize = 4_096;
+#[cfg(test)]
+use receipts::MAX_COMPLETED_COMMANDS;
+mod receipts;
 
 /// The authoritative backend.
 pub struct BackendService {
@@ -133,8 +126,7 @@ pub struct BackendService {
     feed: eew_protocol::ProductEnvelope,
     feed_revision: Revision,
     /// Command results by command id, so a retry is answered rather than rerun.
-    completed: BTreeMap<eew_protocol::OpaqueId, CompletedCommand>,
-    completed_order: VecDeque<eew_protocol::OpaqueId>,
+    completed: receipts::Receipts,
     /// Commands superseded before they ran, kept so the client can be told.
     message_counter: u64,
     pending_resnapshot: bool,
@@ -438,8 +430,7 @@ impl BackendService {
                 &crate::feed::FeedHealth::bundled(),
             )?,
             feed_revision: Revision::FIRST,
-            completed: BTreeMap::new(),
-            completed_order: VecDeque::new(),
+            completed: receipts::Receipts::default(),
             message_counter: 0,
             pending_resnapshot: false,
             sites,
@@ -838,28 +829,19 @@ impl BackendService {
     }
 
     pub(crate) fn preflight_command(&mut self, command: &Command) -> Option<CommandOutcome> {
+        if let Some(outcome) = self.retry_command(command) {
+            return Some(outcome);
+        }
         if let Err(reason) = command.validate(self.limits) {
-            return Some(self.reject(
+            return Some(self.reject_unadmitted(
                 command,
                 ErrorCategory::MalformedMessage,
                 &reason.to_string(),
                 Recoverability::RetrySameConnection,
             ));
         }
-        if let Some(previous) = self.completed.get(&command.command_id) {
-            return Some(if same_command(&previous.command, command) {
-                previous.outcome.clone()
-            } else {
-                self.rejection(
-                    command,
-                    ErrorCategory::MalformedMessage,
-                    "the command identity was already used for different content",
-                    Recoverability::Fatal,
-                )
-            });
-        }
         if command.expected_service_instance_id != self.service_instance_id {
-            return Some(self.reject(
+            return Some(self.reject_unadmitted(
                 command,
                 ErrorCategory::ServiceInstanceMismatch,
                 "this is a different backend process",
@@ -867,12 +849,31 @@ impl BackendService {
             ));
         }
         if command.expected_stream_epoch != self.stream_epoch {
-            return Some(self.reject(
+            return Some(self.reject_unadmitted(
                 command,
                 ErrorCategory::StreamEpochMismatch,
                 "the stream epoch has changed",
                 Recoverability::RequestResnapshot,
             ));
+        }
+        if self.completed.full() {
+            if let Err(error) = self.retire_receipt_window() {
+                return Some(self.rejection(
+                    command,
+                    ErrorCategory::ResourceExhausted,
+                    &format!("receipt window cannot rotate: {error}"),
+                    Recoverability::Fatal,
+                ));
+            }
+            let mut outcome = self.rejection(
+                command,
+                ErrorCategory::StreamEpochMismatch,
+                "command receipt window retired; use the fresh snapshot and a new command identity",
+                Recoverability::RequestResnapshot,
+            );
+            outcome.snapshot = self.take_execution_snapshot();
+            self.remember(command, &outcome);
+            return Some(outcome);
         }
         if self.sites.recovery_required() && site_commands::mutation(command.command_type) {
             return Some(self.reject(
@@ -1857,7 +1858,14 @@ impl BackendService {
             resulting_sequence: None,
             error: Some(TypedError {
                 category,
-                message: message.to_owned(),
+                message: if message.chars().count() > 2048 {
+                    format!(
+                        "{} [truncated]",
+                        message.chars().take(2048).collect::<String>()
+                    )
+                } else {
+                    message.to_owned()
+                },
                 recoverability,
                 details: None,
             }),
@@ -1871,19 +1879,7 @@ impl BackendService {
     }
 
     fn remember(&mut self, command: &Command, outcome: &CommandOutcome) {
-        self.completed_order.push_back(command.command_id.clone());
-        self.completed.insert(
-            command.command_id.clone(),
-            CompletedCommand {
-                command: command.clone(),
-                outcome: outcome.clone(),
-            },
-        );
-        while self.completed_order.len() > MAX_COMPLETED_COMMANDS {
-            if let Some(expired) = self.completed_order.pop_front() {
-                self.completed.remove(&expired);
-            }
-        }
+        self.completed.remember(command, outcome);
     }
 
     fn completed_result(&mut self, command: &Command, sequence: Option<Sequence>) -> CommandResult {
@@ -2394,8 +2390,8 @@ mod tests {
             );
             service.handle(&command).expect("handled");
         }
-        assert_eq!(service.completed.len(), MAX_COMPLETED_COMMANDS);
-        assert_eq!(service.completed_order.len(), MAX_COMPLETED_COMMANDS);
+        assert!(service.completed.len() <= MAX_COMPLETED_COMMANDS);
+        assert_ne!(service.stream_epoch.as_str(), "epoch.demo.1");
         assert!(
             !service
                 .completed
