@@ -12,6 +12,19 @@ use eew_protocol::ProductEnvelope;
 use std::sync::Arc;
 
 impl BackendService {
+    pub(super) fn validate_reconstruction_draft(&mut self) -> Result<(), BackendError> {
+        if let (Some(file), Some(checkpoint)) = (
+            self.reconstruction_file(),
+            self.reconstruction_checkpoint()?,
+        ) {
+            let bytes =
+                serde_json::to_vec(&checkpoint).map_err(|error| failure(&error.to_string()))?;
+            ReconstructionCheckpoint::decode(&bytes, file.software())
+                .map_err(|error| failure(&error.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub fn attach_reconstruction_file(
         &mut self,
         file: Arc<ReconstructionFile>,

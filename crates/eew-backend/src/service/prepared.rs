@@ -305,20 +305,7 @@ impl BackendService {
                 .map_err(|error| BackendError::HistoricalSessionInvalid {
                     reason: error.to_string(),
                 })?;
-            if let (Some(file), Some(checkpoint)) = (
-                self.reconstruction_file(),
-                self.reconstruction_checkpoint()?,
-            ) {
-                let bytes = serde_json::to_vec(&checkpoint).map_err(|error| {
-                    BackendError::Reconstruction {
-                        reason: error.to_string(),
-                    }
-                })?;
-                crate::reconstruction::ReconstructionCheckpoint::decode(&bytes, file.software())
-                    .map_err(|error| BackendError::Reconstruction {
-                        reason: error.to_string(),
-                    })?;
-            }
+            self.validate_reconstruction_draft()?;
             Ok(())
         })();
         if result.is_err() {
