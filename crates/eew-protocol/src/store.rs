@@ -436,10 +436,24 @@ impl ProductStore {
 
     /// Commit only the staged identities and prevalidated journal entries.
     pub fn commit_batch(&mut self) -> Result<(), StoreError> {
+        self.commit_batch_cut(false)
+    }
+
+    /// Deliver a presentation cut directly, without retaining its display
+    /// bodies in general catch-up. Earlier history becomes unavailable whole.
+    pub fn commit_batch_retiring_history(&mut self) -> Result<(), StoreError> {
+        self.commit_batch_cut(true)
+    }
+
+    fn commit_batch_cut(&mut self, retire_history: bool) -> Result<(), StoreError> {
         self.validate_batch_commit()?;
         let batch = self.batch.take().ok_or(StoreError::BatchNotOpen)?;
         for (id, product) in batch.updates {
             self.current.insert(id, product);
+        }
+        if retire_history {
+            self.journal.retire_presentation_cut(batch.sequence);
+            return Ok(());
         }
         if let Some(first) = batch.entries.front() {
             self.journal

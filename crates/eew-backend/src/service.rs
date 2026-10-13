@@ -79,6 +79,17 @@ pub struct CommandOutcome {
     pub snapshot: Option<Snapshot>,
 }
 
+/// Encoded-product/response accounting; allocator and process memory are separate.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct RetentionStats {
+    pub journal_product_bytes: usize,
+    pub receipt_metadata_bytes: usize,
+    pub reply_data_bytes: usize,
+    pub viewport_reply_bytes: usize,
+    pub viewport_reply_count: usize,
+    pub current_viewport_product_bytes: usize,
+}
+
 #[cfg(test)]
 use receipts::MAX_COMPLETED_COMMANDS;
 mod receipts;
@@ -1726,11 +1737,10 @@ impl BackendService {
 
     /// Publishes one viewport as a product of its channel.
     ///
-    /// One product per channel, revised as a client pans, rather than one per
-    /// request. A viewport *is* a product -- the protocol has a kind for it --
-    /// and keying it by channel is what keeps the journal bounded while a user
-    /// drags a scrubber: the tenth request for a channel is its tenth revision,
-    /// not its tenth product.
+    /// Keep one current product per channel. Deliver each presentation cut
+    /// directly; its bodies live in the separate bounded viewport reply cache.
+    /// Retire preceding general catch-up whole, requiring a complete snapshot
+    /// for a client that missed the cut. Scientific ledgers remain separate.
     fn publish_viewport(
         &mut self,
         request: &eew_protocol::WaveformViewportRequest,
@@ -1766,7 +1776,7 @@ impl BackendService {
             &viewport,
         )
         .map_err(|error| error.to_string())?;
-        self.publish(vec![(Operation::Upsert, envelope)])
+        self.publish_viewport_cut(vec![(Operation::Upsert, envelope)])
             .map_err(|error| error.to_string())
     }
 

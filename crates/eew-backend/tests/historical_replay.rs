@@ -459,6 +459,92 @@ fn a_viewport_for_a_channel_the_session_does_not_carry_is_refused() -> Result<()
 }
 
 #[test]
+fn viewport_replies_expire_separately_and_general_catchup_requires_complete_state()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("viewport-retention-cut")?;
+    let path = write_session(&scratch)?;
+    let mut service = service()?;
+    let opening = service.handle(&command(
+        "viewport.cache.open",
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )?)?;
+    let epoch = epoch_after_open(&opening)?;
+    let prior_sequence = service.sequence();
+    let original: Vec<_> = service.store().products().into_iter().cloned().collect();
+    let mut first = None;
+    let mut latest = None;
+    for index in 0..24 {
+        let request = command_in(
+            &epoch,
+            &format!("viewport.cache.{index}"),
+            CommandType::RequestWaveformViewport,
+            CommandArguments {
+                viewport: Some(WaveformViewportRequest {
+                    request_id: id(&format!("viewport.request.{index}"))?,
+                    canonical_source: "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+                    representation: WaveformRepresentation::RawCounts,
+                    start_utc: ProtocolTimestamp::parse("2017-01-10T00:00:00Z")?,
+                    end_utc: ProtocolTimestamp::parse("2017-01-10T00:00:06Z")?,
+                    maximum_points: 128,
+                }),
+                ..Default::default()
+            },
+        )?;
+        let outcome = service.handle(&request)?;
+        assert_eq!(outcome.result.status, CommandStatus::Completed);
+        assert!(outcome.delta.is_some());
+        if index == 0 {
+            first = Some((request.clone(), outcome.clone()));
+        }
+        latest = Some((request, outcome));
+    }
+    let stats = service.retention_stats();
+    assert_eq!(stats.journal_product_bytes, 0);
+    assert!(stats.viewport_reply_bytes <= 16 * 1024 * 1024);
+    assert_eq!(stats.viewport_reply_count, 16);
+    assert!(
+        service
+            .store()
+            .journal()
+            .entries_after(prior_sequence)
+            .is_err()
+    );
+    assert_eq!(
+        service
+            .store()
+            .products()
+            .into_iter()
+            .filter(|p| p.product_kind != ProductKind::WaveformViewport)
+            .cloned()
+            .collect::<Vec<_>>(),
+        original
+    );
+    let (last_request, last_outcome) = latest.ok_or("latest request missing")?;
+    assert_eq!(service.handle(&last_request)?, last_outcome);
+    let (first_request, first_outcome) = first.ok_or("first request missing")?;
+    let sequence = service.sequence();
+    let recovered = service.handle(&first_request)?;
+    assert_eq!(recovered.result, first_outcome.result);
+    assert!(recovered.snapshot.is_some());
+    assert!(recovered.delta.is_none());
+    assert_eq!(service.sequence(), sequence);
+    let loaded = service.handle(&command_in(
+        &epoch,
+        "viewport.cache.bundled",
+        CommandType::LoadBundledScenario,
+        Default::default(),
+    )?)?;
+    assert_eq!(loaded.result.status, CommandStatus::Completed);
+    assert_eq!(service.retention_stats().viewport_reply_bytes, 0);
+    assert_eq!(service.retention_stats().viewport_reply_count, 0);
+    Ok(())
+}
+
+#[test]
 fn a_session_whose_file_changed_is_refused_before_anything_is_drawn() -> Result<(), Box<dyn Error>>
 {
     let scratch = Scratch::new("changed")?;
