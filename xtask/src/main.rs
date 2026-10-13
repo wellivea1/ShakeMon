@@ -60,9 +60,10 @@ fn run() -> Result<(), TaskError> {
         "check" if arguments.next().is_none() => run_check(&root),
         "python" if arguments.next().is_none() => run_python_quality(&root),
         "ci" if arguments.next().is_none() => {
+            // Reject cheap spelling/workflow/TOML failures before expensive suites.
+            run_repository_lints(&root)?;
             run_check(&root)?;
-            run_python_quality(&root)?;
-            run_repository_lints(&root)
+            run_python_quality(&root)
         }
         "alpha" => alpha::run(&root, arguments),
         "provider-audit" => provider_audit::run(&root, arguments),
