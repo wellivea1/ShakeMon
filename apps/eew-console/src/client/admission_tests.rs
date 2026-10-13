@@ -1,0 +1,312 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use crate::requests::UiRequests;
+
+fn client() -> (BackendClient, queue::Receiver) {
+    let view = Arc::new(Mutex::new(Arc::new(BackendView {
+        connection: Connection::Compatible,
+        ..Default::default()
+    })));
+    let (requests, incoming) = queue::channel(Arc::clone(&view));
+    (
+        BackendClient {
+            view,
+            requests,
+            issued: AtomicU64::new(0),
+        },
+        incoming,
+    )
+}
+fn viewport(source: &str, start: i64) -> Request {
+    Request::Viewport {
+        canonical_source: source.to_owned(),
+        start_unix_nanos: start,
+        end_exclusive_unix_nanos: start + 100,
+        maximum_points: 128,
+    }
+}
+fn fill_controls(client: &BackendClient) {
+    for _ in 0..REQUEST_CAPACITY {
+        assert!(client.request(Request::Pause).is_some());
+    }
+}
+
+#[test]
+fn full_control_queue_preserves_session_intent_until_actual_admission() {
+    let (client, incoming) = client();
+    fill_controls(&client);
+    let mut intents = UiRequests::new(Some("authored-session.json".to_owned()));
+    assert!(intents.service(&client, &client.view()));
+    incoming.try_recv().unwrap().unwrap();
+    assert!(!intents.service(&client, &client.view()));
+    // Repeated frames must not enqueue the admitted session again.
+    assert!(!intents.service(&client, &client.view()));
+    let mut opened = Vec::new();
+    while let Some(queued) = incoming.try_recv().unwrap() {
+        if let Request::OpenSession(path) = queued.request {
+            opened.push(path);
+        }
+    }
+    assert_eq!(opened, ["authored-session.json"]);
+}
+
+#[test]
+fn full_queue_preserves_recovery_until_drain_and_does_not_duplicate_it() {
+    let (client, incoming) = client();
+    fill_controls(&client);
+    Arc::make_mut(&mut client.view.lock().unwrap()).connection = Connection::CatchingUp;
+    let mut intents = UiRequests::default();
+    assert!(intents.service(&client, &client.view()));
+    incoming.try_recv().unwrap().unwrap();
+    assert!(!intents.service(&client, &client.view()));
+    assert!(!intents.service(&client, &client.view()));
+    let mut recovered = 0;
+    while let Some(queued) = incoming.try_recv().unwrap() {
+        if matches!(queued.request, Request::CatchUp(0)) {
+            recovered += 1;
+        }
+    }
+    assert_eq!(recovered, 1);
+}
+
+#[test]
+fn partial_viewport_admission_retries_only_missing_channels() {
+    let (client, incoming) = client();
+    for n in 0..47 {
+        assert!(client.request(viewport(&format!("old.{n}"), 0)).is_some());
+    }
+    let channels = [
+        "desired.A".to_owned(),
+        "desired.B".to_owned(),
+        "desired.C".to_owned(),
+    ];
+    let mut intents = UiRequests::default();
+    assert!(intents.viewports(&client, &client.view(), &channels, (100, 200), 128));
+    incoming.try_recv().unwrap().unwrap();
+    incoming.try_recv().unwrap().unwrap();
+    assert!(!intents.viewports(&client, &client.view(), &channels, (100, 200), 128));
+    assert!(!intents.viewports(&client, &client.view(), &channels, (100, 200), 128));
+    let mut desired = Vec::new();
+    while let Some(queued) = incoming.try_recv().unwrap() {
+        if let Request::Viewport {
+            canonical_source, ..
+        } = queued.request
+            && canonical_source.starts_with("desired.")
+        {
+            desired.push(canonical_source);
+        }
+    }
+    desired.sort();
+    assert_eq!(desired, channels);
+}
+
+#[test]
+fn viewport_storm_coalesces_with_explicit_supersession_and_protects_controls() {
+    let (client, incoming) = client();
+    let first = client.request(viewport("same", 0)).unwrap();
+    let latest = client.request(viewport("same", 500)).unwrap();
+    assert_eq!(
+        client.view().delivery(&first),
+        Some(&delivery::Phase::Superseded)
+    );
+    for n in 0..47 {
+        assert!(client.request(viewport(&format!("other.{n}"), 0)).is_some());
+    }
+    assert!(client.request(viewport("overflow", 0)).is_none());
+    for _ in 0..16 {
+        assert!(client.request(Request::Pause).is_some());
+    }
+    for _ in 0..15 {
+        assert!(matches!(
+            incoming.try_recv().unwrap().unwrap().request,
+            Request::Pause
+        ));
+    }
+    let queued = incoming.try_recv().unwrap().unwrap();
+    assert_eq!(command_identity(queued.id).unwrap(), latest);
+    assert!(matches!(
+        queued.request,
+        Request::Viewport {
+            start_unix_nanos: 500,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn closing_worker_fails_admitted_requests_instead_of_leaving_requested_flags() {
+    let (client, incoming) = client();
+    let id = client
+        .request(Request::OpenSession("fixture.json".to_owned()))
+        .unwrap();
+    assert_eq!(client.view().delivery(&id), Some(&delivery::Phase::Queued));
+    drop(incoming);
+    assert_eq!(client.view().delivery(&id), Some(&delivery::Phase::Failed));
+    assert!(client.request(Request::Resnapshot).is_none());
+}
+
+#[test]
+fn transport_loss_fails_sent_and_accepted_but_retains_unsent_intent() {
+    let (client, _incoming) = client();
+    let queued = client.request(Request::Pause).unwrap();
+    let sent = command_identity(100).unwrap();
+    let accepted = command_identity(101).unwrap();
+    {
+        let mut guard = client.view.lock().unwrap();
+        let view = Arc::make_mut(&mut guard);
+        delivery::record(view, 100, delivery::Phase::Sent);
+        delivery::record(
+            view,
+            101,
+            delivery::Phase::Acknowledged(CommandStatus::Accepted),
+        );
+    }
+    record_session_loss(
+        &client.view,
+        "test loss: transmitted outcome uncertain".to_owned(),
+    );
+    assert_eq!(
+        client.view().delivery(&queued),
+        Some(&delivery::Phase::Queued)
+    );
+    assert_eq!(
+        client.view().delivery(&sent),
+        Some(&delivery::Phase::Failed)
+    );
+    assert_eq!(
+        client.view().delivery(&accepted),
+        Some(&delivery::Phase::Failed)
+    );
+}
+
+#[tokio::test]
+async fn canceled_receive_does_not_lose_a_wakeup_or_queued_control() {
+    let (client, incoming) = client();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), incoming.recv())
+            .await
+            .is_err()
+    );
+    client.request(Request::Pause).unwrap();
+    let queued = tokio::time::timeout(Duration::from_secs(1), incoming.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(queued.request, Request::Pause));
+    drop(client);
+    assert!(incoming.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn ui_close_wakes_a_worker_even_when_dispatch_is_full_and_queue_nonempty() {
+    let (client, incoming) = client();
+    fill_controls(&client);
+    assert!(!incoming.is_closed());
+    let closed = incoming.closed();
+    tokio::pin!(closed);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), closed.as_mut())
+            .await
+            .is_err()
+    );
+    drop(client);
+    assert!(incoming.is_closed());
+    tokio::time::timeout(Duration::from_secs(1), closed)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn connection_worker_exits_when_console_has_closed_instead_of_reconnecting() {
+    let (client, mut incoming) = client();
+    fill_controls(&client);
+    let view = Arc::clone(&client.view);
+    drop(client);
+    let (finished, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        run_worker(
+            "unused-closed-console-endpoint",
+            &view,
+            &mut incoming,
+            "closed-console",
+            &Wake(egui::Context::default()),
+            None,
+        );
+        finished.send(()).unwrap();
+    });
+    result.recv_timeout(Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn sustained_controls_allow_a_viewport_within_one_bounded_burst() {
+    let (client, incoming) = client();
+    let display = client.request(viewport("desired", 0)).unwrap();
+    for _ in 0..32 {
+        client.request(Request::Pause).unwrap();
+    }
+    for _ in 0..15 {
+        assert!(matches!(
+            incoming.try_recv().unwrap().unwrap().request,
+            Request::Pause
+        ));
+        client.request(Request::Pause).unwrap();
+    }
+    assert_eq!(
+        command_identity(incoming.try_recv().unwrap().unwrap().id).unwrap(),
+        display
+    );
+}
+
+#[test]
+fn recent_delivery_history_is_bounded_without_retiring_queued_intent() {
+    let (client, _incoming) = client();
+    let pending = client.request(Request::Pause).unwrap();
+    let mut guard = client.view.lock().unwrap();
+    let view = Arc::make_mut(&mut guard);
+    for id in 100..1100 {
+        delivery::record(view, id, delivery::Phase::Superseded);
+    }
+    assert_eq!(view.deliveries.len(), 65);
+    assert_eq!(view.delivery(&pending), Some(&delivery::Phase::Queued));
+}
+
+#[test]
+fn session_completion_survives_snapshot_reconnect_and_is_not_reopened() {
+    let (client, incoming) = client();
+    let mut intents = UiRequests::new(Some("fixture.json".to_owned()));
+    assert!(!intents.service(&client, &client.view()));
+    let queued = incoming.try_recv().unwrap().unwrap();
+    {
+        let mut guard = client.view.lock().unwrap();
+        let view = Arc::make_mut(&mut guard);
+        delivery::record(
+            view,
+            queued.id,
+            delivery::Phase::Acknowledged(CommandStatus::Completed),
+        );
+        mark_snapshot_compatible(view);
+    }
+    assert!(!intents.service(&client, &client.view()));
+    assert!(incoming.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn failed_session_is_explicit_and_not_reexecuted_after_transport_loss() {
+    let (client, incoming) = client();
+    let mut intents = UiRequests::new(Some("fixture.json".to_owned()));
+    assert!(!intents.service(&client, &client.view()));
+    let queued = incoming.try_recv().unwrap().unwrap();
+    delivery::record(
+        Arc::make_mut(&mut client.view.lock().unwrap()),
+        queued.id,
+        delivery::Phase::Sent,
+    );
+    record_session_loss(&client.view, "outcome uncertain".to_owned());
+    assert!(!intents.service(&client, &client.view()));
+    assert!(intents.failure.is_some());
+    mark_snapshot_compatible(Arc::make_mut(&mut client.view.lock().unwrap()));
+    assert!(!intents.service(&client, &client.view()));
+    assert!(incoming.try_recv().unwrap().is_none());
+}

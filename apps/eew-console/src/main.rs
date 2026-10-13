@@ -23,6 +23,7 @@ mod motion_ui;
 mod paint;
 mod panels;
 mod projection;
+mod requests;
 mod scene;
 mod screenshot;
 mod site_fields;
@@ -750,7 +751,7 @@ struct Console {
     /// Taken once and cleared, so a reconnect does not reopen it: the backend
     /// keeps the session across a console restart, and asking again would
     /// re-verify material that is already open.
-    pending_session: Option<String>,
+    requests: requests::UiRequests,
     /// The channel selected in the waveform view.
     ///
     /// Shared with the map and the table rather than local to one surface: a
@@ -764,17 +765,6 @@ struct Console {
     selected_field: Option<String>,
     field_pinned: Option<eew_products::geometry::GeoPoint>,
     field_map_controls: bool,
-    /// The window and resolution the last viewport request asked for.
-    ///
-    /// Kept so a resize or a redraw does not re-ask for what is already on
-    /// screen: a request per frame would turn dragging a window edge into a
-    /// request storm the backend has to answer.
-    requested_window: Option<((i64, i64), u32)>,
-    /// Whether a recovery has already been asked for on this interruption.
-    ///
-    /// One request per interruption, not one per frame: a console that asked
-    /// sixty times a second would turn a recoverable gap into a flood.
-    recovery_requested: bool,
     /// Which destination the rail has selected.
     view: View,
     /// Which side pane is showing.
@@ -833,14 +823,13 @@ impl Console {
             screenshot: screenshot::Capture::from_arguments(),
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
-            pending_session: session_argument(),
+            requests: requests::UiRequests::new(session_argument()),
             selected_channel: None,
             selected_motion: None,
             selected_field: None,
             field_pinned: None,
             field_map_controls: false,
-            requested_window: None,
-            recovery_requested: false,
+
             view: if screenshot::argument("--screenshot-view").as_deref() == Some("waveforms") {
                 View::Waveforms
             } else {
@@ -1466,34 +1455,13 @@ impl eframe::App for Console {
             }
         }
 
-        // A session named on the command line is opened once, as soon as there
-        // is a backend to ask. Doing it here rather than at construction is
-        // what makes it survive the backend not being up yet.
-        if self.backend.connection.is_current()
-            && let Some(session) = self.pending_session.take()
-        {
-            self.client.request(client::Request::OpenSession(session));
+        if self.requests.service(&self.client, &self.backend) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-
-        // The reducer refused a delta and said what it needed. Acting on that
-        // is the console's half of the recovery: asking is how it gets told,
-        // and the alternative is sitting in "catching up" for ever.
-        if matches!(
-            self.backend.connection,
-            client::Connection::CatchingUp | client::Connection::Resnapshotting
-        ) && !self.recovery_requested
-        {
-            let request = if matches!(self.backend.connection, client::Connection::CatchingUp) {
-                client::Request::CatchUp(self.backend.sequence)
-            } else {
-                client::Request::Resnapshot
-            };
-            self.client.request(request);
-            self.recovery_requested = true;
-            ctx.request_repaint();
-        }
-        if self.backend.connection.is_current() {
-            self.recovery_requested = false;
+        if let Some(failure) = self.requests.failure {
+            egui::TopBottomPanel::top("request_delivery_failure").show(ctx, |ui| {
+                ui.label(egui::RichText::new(failure).color(paint(status::WARN)));
+            });
         }
 
         // The backend's monotonic replay motor advances science. Rendering
@@ -2086,7 +2054,7 @@ impl Console {
 
         // One request per channel per window, and only when the window changed.
         // Asking every frame would turn a resize into a request storm.
-        self.request_viewports(&channels, ui.available_width());
+        self.request_viewports(&channels, ui.available_width(), ui.ctx());
 
         let traces: Vec<waveform_view::Trace<'_>> = channels
             .iter()
@@ -2269,21 +2237,16 @@ impl Console {
         }
     }
 
-    /// Asks the backend for a viewport per channel, once per window.
-    fn request_viewports(&mut self, channels: &[String], width: f32) {
-        let points = nanos_points(width);
-        let window = self.waveform_window();
-        if self.requested_window == Some((window, points)) {
-            return;
-        }
-        self.requested_window = Some((window, points));
-        for source in channels {
-            self.client.request(client::Request::Viewport {
-                canonical_source: source.clone(),
-                start_unix_nanos: window.0,
-                end_exclusive_unix_nanos: window.1,
-                maximum_points: points,
-            });
+    /// Admit each channel independently and retain unqueued display intent.
+    fn request_viewports(&mut self, channels: &[String], width: f32, ctx: &egui::Context) {
+        if self.requests.viewports(
+            &self.client,
+            &self.backend,
+            channels,
+            self.waveform_window(),
+            nanos_points(width),
+        ) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 

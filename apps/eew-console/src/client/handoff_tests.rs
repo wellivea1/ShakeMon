@@ -47,9 +47,10 @@ fn populated() -> BackendView {
 }
 
 fn client(view: BackendView) -> BackendClient {
-    let (requests, _receiver) = tokio::sync::mpsc::channel(REQUEST_CAPACITY);
+    let view = Arc::new(Mutex::new(Arc::new(view)));
+    let (requests, _receiver) = queue::channel(Arc::clone(&view));
     BackendClient {
-        view: Arc::new(Mutex::new(Arc::new(view))),
+        view,
         requests,
         issued: AtomicU64::new(0),
     }
