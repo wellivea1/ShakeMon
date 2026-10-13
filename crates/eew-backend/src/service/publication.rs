@@ -121,13 +121,16 @@ impl BackendService {
             if presentation {
                 // Include every current envelope, with conservative existing
                 // header/publication reserve, without cloning a whole snapshot.
-                let bytes = self.store.products().into_iter().fold(
-                    8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES,
-                    |sum, p| {
-                        sum.saturating_add(super::receipts::size(p))
-                            .saturating_add(1)
-                    },
-                );
+                let bytes =
+                    tracing::debug_span!("viewport_complete_state_preflight").in_scope(|| {
+                        self.store.products().into_iter().fold(
+                            8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES,
+                            |sum, p| {
+                                sum.saturating_add(super::receipts::size(p))
+                                    .saturating_add(1)
+                            },
+                        )
+                    });
                 if bytes as u64 > self.limits.maximum_message_bytes {
                     return Err(error(
                         "current viewport state exceeds complete snapshot capacity",
