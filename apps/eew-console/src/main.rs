@@ -1388,7 +1388,7 @@ impl eframe::App for Console {
                 session["channels"].as_array().is_some_and(|channels| {
                     !channels.is_empty()
                         && channels.iter().all(|channel| {
-                            channel["canonical_source"]
+                            channel
                                 .as_str()
                                 .is_some_and(|source| self.projected.viewport(source).is_some())
                         })
