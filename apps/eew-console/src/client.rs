@@ -299,6 +299,7 @@ mod handoff_tests;
 pub struct BackendClient {
     view: SharedView,
     requests: queue::Sender,
+    client_instance_id: String,
     /// Counts requests, so each command carries a distinct identity.
     issued: AtomicU64,
 }
@@ -320,6 +321,7 @@ impl BackendClient {
         let issued = AtomicU64::new(0);
         let worker_view = Arc::clone(&view);
         let client_instance_id = new_client_instance_id();
+        let worker_client_instance_id = client_instance_id.clone();
         thread::Builder::new()
             .name("eew-console-backend".to_owned())
             .spawn(move || {
@@ -336,7 +338,7 @@ impl BackendClient {
                     &endpoint,
                     &worker_view,
                     &mut incoming,
-                    &client_instance_id,
+                    &worker_client_instance_id,
                     &wake,
                     keys,
                 );
@@ -353,6 +355,7 @@ impl BackendClient {
         Self {
             view,
             requests,
+            client_instance_id,
             issued,
         }
     }
@@ -375,7 +378,7 @@ impl BackendClient {
             .issued
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        let command_id = match command_identity(id) {
+        let command_id = match command_identity(&self.client_instance_id, id) {
             Ok(command_id) => command_id,
             Err(error) => {
                 if let Ok(mut view) = self.view.lock() {
@@ -991,6 +994,7 @@ fn retain_command_result(view: &mut BackendView, result: CommandResult) {
         .command_id
         .as_str()
         .strip_prefix("command.console.")
+        .and_then(|id| id.rsplit('.').next())
         .and_then(|id| id.parse().ok())
     {
         delivery::record(view, id, delivery::Phase::Acknowledged(result.status));
@@ -1140,7 +1144,7 @@ fn build_command(
         schema_version: COMMAND_SCHEMA.to_owned(),
         protocol_version: PROTOCOL_VERSION.to_owned(),
         message_id: identity(format!("message.console.{counter}"))?,
-        command_id: command_identity(counter)?,
+        command_id: command_identity(client_instance_id, counter)?,
         generated_utc: now_timestamp()?,
         client_instance_id: identity(client_instance_id.to_owned())?,
         expected_service_instance_id: service_instance_id.clone(),
@@ -1159,10 +1163,10 @@ pub(crate) fn now_timestamp() -> Result<ProtocolTimestamp, String> {
     timestamp(nanos)
 }
 
-fn command_identity(counter: u64) -> Result<OpaqueId, String> {
+fn command_identity(client_instance_id: &str, counter: u64) -> Result<OpaqueId, String> {
     OpaqueId::new(
         "console command identifier",
-        format!("command.console.{counter}"),
+        format!("command.console.{client_instance_id}.{counter}"),
     )
     .map_err(|error| error.to_string())
 }
@@ -1624,6 +1628,7 @@ mod tests {
         let client = BackendClient {
             view: Arc::clone(&view),
             requests,
+            client_instance_id: "console.test".to_owned(),
             issued: AtomicU64::new(0),
         };
         for _ in 0..super::REQUEST_CAPACITY {

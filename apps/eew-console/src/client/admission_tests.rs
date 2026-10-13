@@ -13,6 +13,7 @@ fn client() -> (BackendClient, queue::Receiver) {
         BackendClient {
             view,
             requests,
+            client_instance_id: "console.test".to_owned(),
             issued: AtomicU64::new(0),
         },
         incoming,
@@ -25,6 +26,15 @@ fn viewport(source: &str, start: i64) -> Request {
         end_exclusive_unix_nanos: start + 100,
         maximum_points: 128,
     }
+}
+
+#[test]
+fn console_restarts_use_distinct_command_ids_for_the_same_local_counter() {
+    let service = OpaqueId::new("service", "service.test").unwrap();
+    let epoch = OpaqueId::new("epoch", "epoch.test").unwrap();
+    let first = build_command(Request::Pause, 1, &service, &epoch, "console.first").unwrap();
+    let restarted = build_command(Request::Pause, 1, &service, &epoch, "console.second").unwrap();
+    assert_ne!(first.command_id, restarted.command_id);
 }
 fn fill_controls(client: &BackendClient) {
     for _ in 0..REQUEST_CAPACITY {
@@ -124,7 +134,10 @@ fn viewport_storm_coalesces_with_explicit_supersession_and_protects_controls() {
         ));
     }
     let queued = incoming.try_recv().unwrap().unwrap();
-    assert_eq!(command_identity(queued.id).unwrap(), latest);
+    assert_eq!(
+        command_identity(&client.client_instance_id, queued.id).unwrap(),
+        latest
+    );
     assert!(matches!(
         queued.request,
         Request::Viewport {
@@ -150,8 +163,8 @@ fn closing_worker_fails_admitted_requests_instead_of_leaving_requested_flags() {
 fn transport_loss_fails_sent_and_accepted_but_retains_unsent_intent() {
     let (client, _incoming) = client();
     let queued = client.request(Request::Pause).unwrap();
-    let sent = command_identity(100).unwrap();
-    let accepted = command_identity(101).unwrap();
+    let sent = command_identity(&client.client_instance_id, 100).unwrap();
+    let accepted = command_identity(&client.client_instance_id, 101).unwrap();
     {
         let mut guard = client.view.lock().unwrap();
         let view = Arc::make_mut(&mut guard);
@@ -254,7 +267,11 @@ fn sustained_controls_allow_a_viewport_within_one_bounded_burst() {
         client.request(Request::Pause).unwrap();
     }
     assert_eq!(
-        command_identity(incoming.try_recv().unwrap().unwrap().id).unwrap(),
+        command_identity(
+            &client.client_instance_id,
+            incoming.try_recv().unwrap().unwrap().id
+        )
+        .unwrap(),
         display
     );
 }

@@ -52,6 +52,7 @@ fn client(view: BackendView) -> BackendClient {
     BackendClient {
         view,
         requests,
+        client_instance_id: "console.test".to_owned(),
         issued: AtomicU64::new(0),
     }
 }

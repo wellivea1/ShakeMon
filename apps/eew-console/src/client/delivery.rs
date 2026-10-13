@@ -44,6 +44,8 @@ impl BackendView {
         let numeric = id
             .as_str()
             .strip_prefix("command.console.")?
+            .rsplit('.')
+            .next()?
             .parse::<u64>()
             .ok()?;
         self.deliveries

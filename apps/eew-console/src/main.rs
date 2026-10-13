@@ -748,9 +748,8 @@ struct Console {
     presentations: Vec<alerts::Presentation>,
     /// A session descriptor to open once the backend is reachable.
     ///
-    /// Taken once and cleared, so a reconnect does not reopen it: the backend
-    /// keeps the session across a console restart, and asking again would
-    /// re-verify material that is already open.
+    /// Retain unadmitted intents and track replies without repeating a session
+    /// open whose outcome became uncertain after transmission.
     requests: requests::UiRequests,
     /// The channel selected in the waveform view.
     ///
@@ -829,7 +828,6 @@ impl Console {
             selected_field: None,
             field_pinned: None,
             field_map_controls: false,
-
             view: if screenshot::argument("--screenshot-view").as_deref() == Some("waveforms") {
                 View::Waveforms
             } else {
