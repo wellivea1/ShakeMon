@@ -123,14 +123,16 @@ impl BackendService {
                 // header/publication reserve, without cloning a whole snapshot.
                 let bytes =
                     tracing::debug_span!("viewport_complete_state_preflight").in_scope(|| {
-                        self.store.products().into_iter().fold(
-                            8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES,
-                            |sum, p| {
-                                sum.saturating_add(super::receipts::size(p))
-                                    .saturating_add(1)
-                            },
-                        )
-                    });
+                        self.store
+                            .encoded_product_bytes()
+                            .checked_add(self.store.len())
+                            .and_then(|bytes| {
+                                bytes.checked_add(
+                                    8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES,
+                                )
+                            })
+                            .ok_or_else(|| error("complete snapshot capacity count overflow"))
+                    })?;
                 if bytes as u64 > self.limits.maximum_message_bytes {
                     return Err(error(
                         "current viewport state exceeds complete snapshot capacity",
