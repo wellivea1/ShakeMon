@@ -841,7 +841,11 @@ impl Console {
             field_map_controls: false,
             requested_window: None,
             recovery_requested: false,
-            view: View::Map,
+            view: if screenshot::argument("--screenshot-view").as_deref() == Some("waveforms") {
+                View::Waveforms
+            } else {
+                View::Map
+            },
             tab: SideTab::Layers,
             // Start with supporting detail collapsed so the scientific map
             // owns the first frame. The labelled edge tab and keyboard binding
@@ -1378,8 +1382,21 @@ impl eframe::App for Console {
             ctx.request_repaint();
         }
         self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
+        let waveform_capture_ready = self.view == View::Waveforms
+            && self.backend.connection.is_current()
+            && self.projected.session().is_some_and(|session| {
+                session["channels"].as_array().is_some_and(|channels| {
+                    !channels.is_empty()
+                        && channels.iter().all(|channel| {
+                            channel["canonical_source"]
+                                .as_str()
+                                .is_some_and(|source| self.projected.viewport(source).is_some())
+                        })
+                })
+            });
+        let capture_ready = report_representative_ready || waveform_capture_ready;
         if let Some(capture) = self.screenshot.as_mut() {
-            if capture.take_setup(report_representative_ready) {
+            if capture.take_setup(capture_ready) {
                 let capture_view = screenshot::argument("--screenshot-view");
                 let map_sites = capture_view.as_deref() == Some("map-sites");
                 if capture_view.as_deref() == Some("sites") || map_sites {
@@ -1414,7 +1431,7 @@ impl eframe::App for Console {
                     });
                 }
             }
-            capture.update(ctx, report_representative_ready);
+            capture.update(ctx, capture_ready);
         }
 
         // The router sees the same coherent state everything else does. A feed

@@ -51,12 +51,12 @@ impl ProjectionCache {
         {
             let delay = std::time::Duration::from_nanos(u64::MAX - start.nanos())
                 + std::time::Duration::from_nanos(1);
-            let overflow = backend
-                .publication_received_at
-                .checked_add(delay)
-                .unwrap_or(now);
-            if overflow > now {
-                self.refresh_at = self.refresh_at.into_iter().chain([overflow]).min();
+            match backend.publication_received_at.checked_add(delay) {
+                Some(overflow) if overflow > now => {
+                    self.refresh_at = self.refresh_at.into_iter().chain([overflow]).min();
+                }
+                None => self.refresh_at = Some(now),
+                _ => {}
             }
         }
         true

@@ -76,35 +76,34 @@ pub(crate) fn next_repaint_after(backend: &BackendView, now: Instant) -> Option<
                 | ProductKind::ArrivalField
                 | ProductKind::GroundMotionGrid => (
                     None,
-                    product
-                        .payload
-                        .get("live_timing")?
-                        .get("expiry_monotonic")?
-                        .as_u64()?,
+                    Some(
+                        product
+                            .payload
+                            .get("live_timing")?
+                            .get("expiry_monotonic")?
+                            .as_u64()?,
+                    ),
                 ),
                 ProductKind::SiteImpact
                     if product.payload_schema_version == eew_products::site_arrival::SCHEMA =>
                 {
                     let clock = product.payload.get("clock")?;
                     (
-                        clock
-                            .get("published_monotonic")
-                            .and_then(serde_json::Value::as_u64),
+                        Some(clock.get("published_monotonic")?.as_u64()?),
                         clock
                             .get("expiry_monotonic")
-                            .and_then(serde_json::Value::as_u64)
-                            .unwrap_or(u64::MAX),
+                            .and_then(serde_json::Value::as_u64),
                     )
                 }
                 ProductKind::StationGroundMotion => {
                     let (published, expiry) = motion_lease(product)?;
-                    (Some(published), expiry)
+                    (Some(published), Some(expiry))
                 }
                 _ => return None,
             };
             published
                 .into_iter()
-                .chain([expiry])
+                .chain(expiry)
                 .filter_map(|boundary| boundary.checked_sub(current))
                 .filter(|remaining| *remaining > 0)
                 .map(Duration::from_nanos)
