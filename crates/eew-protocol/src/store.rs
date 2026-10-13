@@ -425,11 +425,18 @@ impl ProductStore {
         Ok(())
     }
 
-    /// Commit only the staged identities and prevalidated journal entries.
-    pub fn commit_batch(&mut self) -> Result<(), StoreError> {
-        if self.batch.as_ref().is_some_and(|batch| batch.failed) {
+    /// Verify that a prepared cut can commit before an external persistence effect.
+    pub fn validate_batch_commit(&self) -> Result<(), StoreError> {
+        let batch = self.batch.as_ref().ok_or(StoreError::BatchNotOpen)?;
+        if batch.failed {
             return Err(StoreError::BatchFailed);
         }
+        Ok(())
+    }
+
+    /// Commit only the staged identities and prevalidated journal entries.
+    pub fn commit_batch(&mut self) -> Result<(), StoreError> {
+        self.validate_batch_commit()?;
         let batch = self.batch.take().ok_or(StoreError::BatchNotOpen)?;
         for (id, product) in batch.updates {
             self.current.insert(id, product);

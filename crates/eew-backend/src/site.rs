@@ -46,6 +46,10 @@ const FIRST_SITE_NUMBER: u64 = 1;
 pub enum SiteRegistryError {
     #[error("the monitored-site capacity must be positive")]
     ZeroCapacity,
+    #[error(
+        "monitored-site persistence outcome is uncertain; restart and reload the registry before further changes"
+    )]
+    RecoveryRequired,
     #[error("the monitored-site capacity {observed} exceeds protocol maximum {maximum}")]
     CapacityAboveProtocolMaximum { observed: u32, maximum: u32 },
     #[error(
@@ -93,6 +97,9 @@ pub struct SiteRegistry {
     next_site_number: u64,
     sites: BTreeMap<OpaqueId, MonitoredSite>,
     persistence_path: Option<PathBuf>,
+    recovery_required: bool,
+    #[cfg(test)]
+    pub(crate) fail_after_replacement: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,6 +131,9 @@ impl SiteRegistry {
             next_site_number: FIRST_SITE_NUMBER,
             sites: BTreeMap::new(),
             persistence_path: None,
+            recovery_required: false,
+            #[cfg(test)]
+            fail_after_replacement: false,
         })
     }
 
@@ -213,6 +223,17 @@ impl SiteRegistry {
         draft: MonitoredSiteDraft,
         now: ProtocolTimestamp,
     ) -> Result<MonitoredSite, SiteRegistryError> {
+        let (candidate, site) = self.prepare_create(draft, now)?;
+        self.adopt(candidate)?;
+        Ok(site)
+    }
+
+    pub(crate) fn prepare_create(
+        &self,
+        draft: MonitoredSiteDraft,
+        now: ProtocolTimestamp,
+    ) -> Result<(Self, MonitoredSite), SiteRegistryError> {
+        self.require_ready()?;
         draft.validate_current_command()?;
         if self.sites.len()
             >= usize::try_from(self.maximum_sites).map_err(|_| {
@@ -244,9 +265,7 @@ impl SiteRegistry {
         if candidate.sites.insert(site_id, site.clone()).is_some() {
             return Err(SiteRegistryError::IdentityExhausted);
         }
-        candidate.persist()?;
-        *self = candidate;
-        Ok(site)
+        Ok((candidate, site))
     }
 
     /// Replaces every editable field at an expected revision.
@@ -260,6 +279,17 @@ impl SiteRegistry {
         request: ReplaceMonitoredSite,
         now: ProtocolTimestamp,
     ) -> Result<MonitoredSite, SiteRegistryError> {
+        let (candidate, site) = self.prepare_replace(request, now)?;
+        self.adopt(candidate)?;
+        Ok(site)
+    }
+
+    pub(crate) fn prepare_replace(
+        &self,
+        request: ReplaceMonitoredSite,
+        now: ProtocolTimestamp,
+    ) -> Result<(Self, MonitoredSite), SiteRegistryError> {
+        self.require_ready()?;
         request.replacement.validate_current_command()?;
         require_persistence_if_requested(&request.replacement, self.persistence_path.as_deref())?;
         let current =
@@ -292,9 +322,7 @@ impl SiteRegistry {
         candidate
             .sites
             .insert(replacement.site_id.clone(), replacement.clone());
-        candidate.persist()?;
-        *self = candidate;
-        Ok(replacement)
+        Ok((candidate, replacement))
     }
 
     /// Removes one site at an expected revision.
@@ -309,6 +337,16 @@ impl SiteRegistry {
         &mut self,
         request: &DeleteMonitoredSite,
     ) -> Result<MonitoredSite, SiteRegistryError> {
+        let (candidate, site) = self.prepare_delete(request)?;
+        self.adopt(candidate)?;
+        Ok(site)
+    }
+
+    pub(crate) fn prepare_delete(
+        &self,
+        request: &DeleteMonitoredSite,
+    ) -> Result<(Self, MonitoredSite), SiteRegistryError> {
+        self.require_ready()?;
         let current =
             self.sites
                 .get(&request.site_id)
@@ -328,9 +366,33 @@ impl SiteRegistry {
                 site_id: request.site_id.clone(),
             }
         })?;
-        candidate.persist()?;
+        Ok((candidate, removed))
+    }
+
+    #[must_use]
+    pub const fn recovery_required(&self) -> bool {
+        self.recovery_required
+    }
+
+    pub(crate) fn require_ready(&self) -> Result<(), SiteRegistryError> {
+        if self.recovery_required {
+            Err(SiteRegistryError::RecoveryRequired)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn latch_recovery(&mut self) {
+        self.recovery_required = true;
+    }
+
+    fn adopt(&mut self, mut candidate: Self) -> Result<(), SiteRegistryError> {
+        if let Err(error) = candidate.persist() {
+            self.recovery_required |= candidate.recovery_required;
+            return Err(error);
+        }
         *self = candidate;
-        Ok(removed)
+        Ok(())
     }
 
     fn admit_stored(&mut self, stored: StoredSiteRegistry) -> Result<(), SiteRegistryError> {
@@ -388,7 +450,8 @@ impl SiteRegistry {
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), SiteRegistryError> {
+    pub(crate) fn persist(&mut self) -> Result<(), SiteRegistryError> {
+        self.require_ready()?;
         let Some(path) = self.persistence_path.as_deref() else {
             return Ok(());
         };
@@ -435,12 +498,23 @@ impl SiteRegistry {
                 operation: "temporary-file write",
                 reason: error.to_string(),
             })?;
-        temporary
-            .persist(path)
-            .map_err(|error| SiteRegistryError::Storage {
+        if let Err(error) = temporary.persist(path) {
+            // The replacement boundary may have an uncertain external outcome.
+            // Do not retry writes until a fresh process re-reads the registry.
+            self.recovery_required = true;
+            return Err(SiteRegistryError::Storage {
                 operation: "atomic replacement",
                 reason: error.error.to_string(),
-            })?;
+            });
+        }
+        #[cfg(test)]
+        if self.fail_after_replacement {
+            self.recovery_required = true;
+            return Err(SiteRegistryError::Storage {
+                operation: "atomic replacement",
+                reason: "injected lost acknowledgement after actual replacement".to_owned(),
+            });
+        }
         Ok(())
     }
 }

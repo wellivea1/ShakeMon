@@ -30,6 +30,14 @@ impl BackendService {
     }
 
     pub(super) fn reset_stream(&mut self, position_ns: u64) -> Result<(), BackendError> {
+        self.reset_stream_cut(position_ns, false)
+    }
+
+    pub(super) fn reset_stream_cut(
+        &mut self,
+        position_ns: u64,
+        persist_sites: bool,
+    ) -> Result<(), BackendError> {
         let generation = self
             .stream_generation
             .checked_add(1)
@@ -153,9 +161,13 @@ impl BackendService {
             self.publish_lifecycle_view()?;
             self.validate_snapshot_cut()?;
             self.validate_reconstruction_draft()?;
-            // This has no mutation before its fallible feed decoding, and no
-            // fallible work remains after the live view is adopted.
-            self.finish_live_rebuild()?;
+            let live = self.prepare_live_rebuild()?;
+            if persist_sites {
+                self.sites.persist()?;
+            }
+            // All fallible projection, capacity, reconstruction and live decoding
+            // precede persistence. Only infallible adoption follows its success.
+            self.finish_live_rebuild(live);
             Ok(())
         })();
         if result.is_err() {

@@ -68,6 +68,7 @@ impl BackendService {
         let Some(file) = self.reconstruction_file() else {
             return Ok(None);
         };
+        self.sites.require_ready()?;
         let replay = if self.mode == BackendMode::ArchiveReplay {
             if self.sites.session_only_count() != 0 {
                 return Err(failure("reconstruction cannot persist session-only sites"));
