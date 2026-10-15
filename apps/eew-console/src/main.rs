@@ -62,6 +62,12 @@ static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceL
 
 fn main() -> eframe::Result<()> {
     let _started = PROCESS_START.get_or_init(std::time::Instant::now);
+    frame_report::validate_arguments(std::env::args().skip(1)).map_err(|error| {
+        eframe::Error::AppCreation(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error,
+        )))
+    })?;
     let context_glyph_review = context_glyph_review_argument();
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a

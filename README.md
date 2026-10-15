@@ -168,7 +168,10 @@ and request backend-owned playback. The JSON includes the measured clock range,
 sequence range and observed product-buffer changes; check these before treating
 the run as active publication. Interrupted measurements carry an explicit error.
 The default measures replay end; live and archive reports name their actual mode.
-CPU samples exclude GPU completion and display/input latency.
+Reports use `eew.frame-report/2`, identify the report-driven repaint cadence,
+and exclude GPU completion and display/input latency. Counts must be 1–100000;
+invalid or repeated report flags fail before launch. A run that has not finished
+within 45 seconds returns a partial error report on its next UI update.
 
 To review the Sites workspace, add `--screenshot-view sites` (or `map-sites`
 for its map inspector), select an existing

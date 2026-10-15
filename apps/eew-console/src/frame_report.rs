@@ -6,6 +6,36 @@ use eew_protocol::{BackendMode, CommandStatus, OpaqueId};
 
 use crate::client::{BackendView, Request, delivery::Phase};
 
+pub(super) fn validate_arguments(
+    arguments: impl IntoIterator<Item = String>,
+) -> Result<(), &'static str> {
+    let mut arguments = arguments.into_iter();
+    let (mut reports, mut running) = (0, 0);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--frame-report" => {
+                reports += 1;
+                if arguments
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .is_none_or(|n| !(1..=100_000).contains(&n))
+                {
+                    return Err("--frame-report requires a frame count from 1 to 100000");
+                }
+            }
+            "--frame-report-running" => running += 1,
+            _ => {}
+        }
+    }
+    if reports > 1 || running > 1 {
+        return Err("frame report flags must not be repeated");
+    }
+    if running > 0 && reports == 0 {
+        return Err("--frame-report-running requires --frame-report N");
+    }
+    Ok(())
+}
+
 enum Setup {
     Seek,
     AwaitSeek(OpaqueId),
@@ -30,10 +60,12 @@ pub(super) struct FrameReport {
     viewport: String,
     error: Option<&'static str>,
     reported: bool,
+    started: std::time::Instant,
 }
 
 impl FrameReport {
     const WARMUP: usize = 60;
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
 
     pub(super) fn new(wanted: usize) -> Self {
         Self {
@@ -51,6 +83,7 @@ impl FrameReport {
             viewport: String::new(),
             error: None,
             reported: false,
+            started: std::time::Instant::now(),
         }
     }
 
@@ -142,6 +175,10 @@ impl FrameReport {
                 .map_or(std::time::Duration::ZERO, std::time::Instant::elapsed)
         });
         let previous = self.previous.replace((Arc::clone(backend), ready));
+        if self.started.elapsed() >= Self::DEADLINE && self.error.is_none() {
+            self.error =
+                Some("frame report exceeded its 45-second deadline; measurement incomplete");
+        }
         if let Some(last) = &self.last_sample
             && (!ready
                 || last.stream_epoch != backend.stream_epoch
@@ -164,6 +201,7 @@ impl FrameReport {
             || prior.service_instance_id != backend.service_instance_id
             || prior.mode != backend.mode
         {
+            self.warmup = Self::WARMUP;
             return false;
         }
         if self.warmup > 0 {
@@ -219,7 +257,14 @@ impl FrameReport {
             (None, _) => "unmeasured",
         };
         serde_json::json!({
-            "schema_version": "eew.frame-report/1",
+            "schema_version": "eew.frame-report/2",
+            "measurement_cadence": "report-driven continuous repaint; not a reactive repaint test",
+            "measurement_boundary": "eframe previous-frame CPU seconds; excludes GPU completion, present, display and input latency",
+            "renderer": "eframe/wgpu; selected adapter unverified",
+            "debug_assertions": cfg!(debug_assertions),
+            "setup_phase": match &self.setup { Setup::Seek => "seek_admission", Setup::AwaitSeek(_) => "seek_completion", Setup::Play => "play_admission", Setup::AwaitPlay(_) => "play_completion", Setup::Ready => "ready" },
+            "deadline_seconds": Self::DEADLINE.as_secs(),
+            "qualification": self.first_sample.as_ref().and_then(|v| v.qualification.as_ref()),
             "frames_measured": sorted.len(),
             "warmup_frames_discarded": Self::WARMUP - self.warmup,
             "representative_state": state,
@@ -232,6 +277,8 @@ impl FrameReport {
                 "stream_epoch": self.first_sample.as_ref().and_then(|v| v.stream_epoch.as_ref()),
                 "sequence_first": self.first_sample.as_ref().map(|v| v.sequence),
                 "sequence_last": self.last_sample.as_ref().map(|v| v.sequence),
+                "product_count_first": self.first_sample.as_ref().map(|v| v.products.len()),
+                "product_count_last": self.last_sample.as_ref().map(|v| v.products.len()),
                 "replay_position_first_s": self.first_sample.as_ref().and_then(|v| v.position_s()),
                 "replay_position_last_s": self.last_sample.as_ref().and_then(|v| v.position_s()),
                 "clock_updates": self.clock_updates,
@@ -275,6 +322,66 @@ mod tests {
             id: n,
             phase: Phase::Acknowledged(CommandStatus::Completed),
         });
+    }
+
+    #[test]
+    fn invalid_measurement_flags_are_rejected_before_launch() {
+        for (args, valid) in [
+            ("", true),
+            ("--frame-report 300", true),
+            ("--frame-report 100000 --frame-report-running", true),
+            ("--frame-report-running", false),
+            ("--frame-report 0", false),
+            ("--frame-report 100001", false),
+            ("--frame-report invalid", false),
+            ("--frame-report", false),
+            ("--frame-report 300 --frame-report 200", false),
+            (
+                "--frame-report 300 --frame-report-running --frame-report-running",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                validate_arguments(args.split_whitespace().map(str::to_owned)).is_ok(),
+                valid,
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_backend_ends_with_a_partial_error_report_at_deadline() {
+        let mut report = FrameReport::new(300);
+        report.started = std::time::Instant::now() - FrameReport::DEADLINE;
+        let backend = Arc::new(BackendView::default());
+        assert!(report.record(None, &backend, false, egui::vec2(1280.0, 800.0)));
+        let result: serde_json::Value = serde_json::from_str(&report.render()).expect("JSON");
+        assert!(
+            result["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("deadline"))
+        );
+        assert_eq!(result["frames_measured"], 0);
+        assert_eq!(result["schema_version"], "eew.frame-report/2");
+    }
+
+    #[test]
+    fn running_clock_does_not_qualify_after_expiry_or_disconnect() {
+        let mut report = FrameReport::new(1);
+        report.running = true;
+        report.setup = Setup::Ready;
+        let mut backend = view(BackendMode::OfflineDemo, 2_000_000_000);
+        assert!(report.ready(&backend, 40.0));
+        backend.received_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        if let Some(clock) = &mut backend.clock {
+            clock.clock_uncertainty_ns = 0;
+        }
+        assert!(backend.is_playing());
+        assert!(!report.ready(&backend, 40.0));
+        backend.connection = Connection::Disconnected {
+            since: std::time::Instant::now(),
+        };
+        assert!(!report.ready(&backend, 40.0));
     }
 
     #[test]
