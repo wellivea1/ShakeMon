@@ -17,6 +17,7 @@ mod alerts;
 mod client;
 mod context;
 mod field_ui;
+mod frame_report;
 mod glyphs;
 mod map_interaction;
 mod motion_ui;
@@ -31,6 +32,8 @@ mod site_ui;
 mod theme;
 mod views;
 mod waveform_view;
+
+use frame_report::FrameReport;
 
 use eew_products::grid::Grid;
 use eew_viz::{
@@ -254,171 +257,6 @@ impl eframe::App for ContextGlyphReview {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
             .show(ctx, |ui| self.map(ui));
-    }
-}
-
-/// Frame CPU times, collected when the console is asked to measure itself.
-///
-/// Bounded by construction: it collects exactly the number of frames it was
-/// asked for and then reports and exits. An accumulator that grew for as long
-/// as the console ran would be the unbounded backlog section 11 forbids.
-struct FrameReport {
-    /// Seconds of CPU per frame, as eframe measured them.
-    samples: Vec<f32>,
-    wanted: usize,
-    /// Frames to discard before measuring.
-    ///
-    /// The first frames build font atlases and upload textures once. Including
-    /// them would report a start-up cost as a steady-state frame time.
-    warmup: usize,
-    first_frame: Option<std::time::Duration>,
-    /// Whether the measurement run has asked the backend for its heaviest
-    /// bundled replay frame.
-    ///
-    /// Measuring the empty T+0 canvas would miss the scientific field and the
-    /// offline context this budget is supposed to cover.
-    representative_requested: bool,
-    /// Whether the report has already been written.
-    ///
-    /// A close request is not instant, so frames keep arriving after it. Two
-    /// reports of one run would be two answers to one question.
-    reported: bool,
-}
-
-impl FrameReport {
-    /// Frames discarded before measurement begins.
-    const WARMUP: usize = 60;
-
-    fn new(wanted: usize) -> Self {
-        Self {
-            samples: Vec::with_capacity(wanted),
-            wanted,
-            warmup: Self::WARMUP,
-            first_frame: None,
-            representative_requested: false,
-            reported: false,
-        }
-    }
-
-    /// Returns one request to seek to the representative replay-end frame.
-    fn take_representative_seek(&mut self, session_ready: bool) -> bool {
-        if self.representative_requested || !session_ready {
-            return false;
-        }
-        self.representative_requested = true;
-        true
-    }
-
-    /// Records one frame. Returns true when the report is complete.
-    fn record(&mut self, cpu_seconds: Option<f32>, representative_ready: bool) -> bool {
-        if self.reported {
-            return false;
-        }
-        if self.first_frame.is_none() {
-            self.first_frame = PROCESS_START.get().map(std::time::Instant::elapsed);
-        }
-        if !representative_ready {
-            return false;
-        }
-        if self.warmup > 0 {
-            self.warmup -= 1;
-            return false;
-        }
-        if let Some(seconds) = cpu_seconds {
-            self.samples.push(seconds);
-        }
-        if self.samples.len() < self.wanted {
-            return false;
-        }
-        self.reported = true;
-        true
-    }
-
-    /// Writes the distribution as JSON.
-    ///
-    /// A dropped write is not reported: the caller is a measurement run whose
-    /// output has already gone nowhere if the stream is closed, and there is
-    /// nothing useful to do about it from inside a frame callback.
-    fn write(&self, out: &mut impl std::io::Write) {
-        drop(writeln!(out, "{}", self.render()));
-        drop(out.flush());
-    }
-
-    /// The distribution, as JSON.
-    fn render(&self) -> String {
-        let mut sorted = self.samples.clone();
-        sorted.sort_by(f32::total_cmp);
-        let at = |fraction: f64| -> f64 {
-            if sorted.is_empty() {
-                return 0.0;
-            }
-            #[expect(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the sample count is bounded by the requested frame count"
-            )]
-            let index =
-                ((fraction * sorted.len() as f64).ceil().max(1.0) as usize).min(sorted.len()) - 1;
-            f64::from(sorted[index]) * 1000.0
-        };
-        serde_json::json!({
-            "schema_version": "eew.frame-report/1",
-            "frames_measured": sorted.len(),
-            "warmup_frames_discarded": Self::WARMUP,
-            "representative_state": "bundled_replay_end_context_on",
-            "frame_cpu_ms": {
-                "p50": at(0.50),
-                "p95": at(0.95),
-                "max": sorted.last().map_or(0.0, |value| f64::from(*value) * 1000.0),
-            },
-            "viewport": "1280x800",
-            "cold_start_to_first_frame_ms": self
-                .first_frame
-                .map(|elapsed| elapsed.as_secs_f64() * 1000.0),
-        })
-        .to_string()
-    }
-}
-
-#[cfg(test)]
-mod frame_report_tests {
-    use super::FrameReport;
-
-    #[test]
-    fn measurement_waits_for_the_representative_frame_before_warmup() {
-        let mut report = FrameReport::new(1);
-
-        assert!(!report.record(Some(0.001), false));
-        assert_eq!(report.warmup, FrameReport::WARMUP);
-        assert!(report.samples.is_empty());
-
-        for _ in 0..FrameReport::WARMUP {
-            assert!(!report.record(Some(0.001), true));
-        }
-        assert!(report.record(Some(0.002), true));
-        assert_eq!(report.samples, [0.002]);
-    }
-
-    #[test]
-    fn representative_seek_is_requested_once_after_session_readiness() {
-        let mut report = FrameReport::new(1);
-
-        assert!(!report.take_representative_seek(false));
-        assert!(report.take_representative_seek(true));
-        assert!(!report.take_representative_seek(true));
-    }
-
-    #[test]
-    fn report_names_the_state_it_measured() {
-        let report = FrameReport::new(1);
-        let value: serde_json::Value = serde_json::from_str(&report.render()).expect("JSON");
-
-        assert_eq!(
-            value["representative_state"],
-            "bundled_replay_end_context_on"
-        );
-        assert_eq!(value["viewport"], "1280x800");
     }
 }
 
@@ -1336,36 +1174,31 @@ impl eframe::App for Console {
         }
         self.site_ui.reconcile(&self.projected, &self.backend);
 
-        // Frame CPU usage describes the previous complete frame. Gate the
-        // samples on the state now held from that frame, and spend the warmup
-        // only after the backend has clamped the measurement run to replay end
-        // and the bundled context is available. This keeps the 1280x800 report
-        // representative of the populated map rather than the empty T+0
-        // canvas.
+        let context_ready = scene::map_bounds(&self.projected).is_ok_and(|bounds| bounds.is_some())
+            && self.map_context.ready().is_some();
         let live_report = self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow);
-        let report_session_ready =
-            self.backend.connection.is_current() && self.backend.position_s().is_some();
+        // Screenshot setup remains independent of whether a CPU report was requested.
         let report_representative_ready = (live_report && self.backend.connection.is_current()
             || self
                 .backend
                 .position_s()
                 .is_some_and(|position| position + f64::EPSILON >= self.replay_duration_s()))
-            && scene::map_bounds(&self.projected).is_ok_and(|bounds| bounds.is_some())
-            && self.map_context.ready().is_some();
+            && context_ready;
+        let replay_end = self.replay_duration_s();
+        let mut active_capture_ready = false;
         if let Some(report) = self.frame_report.as_mut() {
-            if !live_report && report.take_representative_seek(report_session_ready) {
-                self.client
-                    .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR)));
-            }
-            if report.record(frame.info().cpu_usage, report_representative_ready) {
-                // A measurement run reports and stops. It is not a mode the
-                // console can be left in. Written through a handle rather than
-                // `println!`, which this crate denies: a GUI that printed would
-                // be writing to a stream nobody is reading.
+            report.prepare(&self.backend, |request| self.client.request(request));
+            let ready = report.ready(&self.backend, replay_end) && context_ready;
+            active_capture_ready = ready && !self.projected.arrival_fields().is_empty();
+            if report.record(
+                frame.info().cpu_usage,
+                &self.backend,
+                ready,
+                ctx.viewport_rect().size(),
+            ) {
                 report.write(&mut std::io::stdout());
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            // Measuring a reactive renderer requires frames to measure.
             ctx.request_repaint();
         }
         self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
@@ -1381,7 +1214,8 @@ impl eframe::App for Console {
                         })
                 })
             });
-        let capture_ready = report_representative_ready || waveform_capture_ready;
+        let capture_ready =
+            report_representative_ready || active_capture_ready || waveform_capture_ready;
         if let Some(capture) = self.screenshot.as_mut() {
             if capture.take_setup(capture_ready) {
                 let capture_view = screenshot::argument("--screenshot-view");

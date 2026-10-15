@@ -162,6 +162,14 @@ The native wgpu viewport is saved as PNG and the console closes. Existing files
 are refused; capture times out after 30 seconds. Omit the field/cell options for
 the overview. These screenshots are inspection/demo evidence.
 
+For native frame CPU measurements, use `--frame-report 300`. Add
+`--frame-report-running` to deliberately seek the bundled offline demo to T+1 s
+and request backend-owned playback. The JSON includes the measured clock range,
+sequence range and observed product-buffer changes; check these before treating
+the run as active publication. Interrupted measurements carry an explicit error.
+The default measures replay end; live and archive reports name their actual mode.
+CPU samples exclude GPU completion and display/input latency.
+
 To review the Sites workspace, add `--screenshot-view sites` (or `map-sites`
 for its map inspector), select an existing
 backend-published site with `--screenshot-site SITE_ID`, and choose
