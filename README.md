@@ -179,6 +179,14 @@ backend-published site with `--screenshot-site SITE_ID`, and choose
 `--screenshot-site-tab overview|arrivals|motion|policy|review|details`.
 Capture selection does not edit the site registry. Details screenshots include
 exact private coordinates; use authored site fixtures for shareable UI reviews.
+The capture destination also accepts `map`, `products`, `stations`, `waveforms`
+and `lineage`. Add `--screenshot-focus navigation` to review that destination's
+keyboard focus ring in the actual viewport. This requests UI focus, not a
+physical keyboard or assistive-technology qualification.
+To inspect actual IPC loss or recovery, use `--screenshot-connection lost` or
+`reconnected` without `--frame-report`, then stop/restart the local backend.
+These wait for an observed disconnect; receipts retain the service/epoch at
+the screenshot request. The same 30-second capture deadline applies.
 
 Historical sessions require locally available, permitted waveform data and the
 matching metadata/provenance. The repository contains no general provider

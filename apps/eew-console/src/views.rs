@@ -48,6 +48,16 @@ pub enum View {
 }
 
 impl View {
+    pub(crate) fn focus_id(self) -> egui::Id {
+        egui::Id::new(("eew-console-navigation", self.label()))
+    }
+
+    pub(crate) fn for_capture(name: &str) -> Option<Self> {
+        Self::all()
+            .into_iter()
+            .find(|view| view.label().eq_ignore_ascii_case(name))
+    }
+
     /// Every destination, in rail order.
     pub const fn all() -> [Self; 6] {
         [
@@ -81,8 +91,8 @@ impl View {
 pub fn nav_rail(ui: &mut Ui, current: &mut View) {
     for view in View::all() {
         let active = *current == view;
-        let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), egui::Sense::click());
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 52.0));
+        let response = ui.interact(rect, view.focus_id(), egui::Sense::click());
         if response.clicked() {
             *current = view;
         }
@@ -111,6 +121,14 @@ pub fn nav_rail(ui: &mut Ui, current: &mut View) {
             );
         } else if hovered {
             painter.rect_filled(rect, 0.0, paint(neutral::SURFACE_1));
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect.shrink(3.0),
+                0.0,
+                egui::Stroke::new(2.0_f32, paint(neutral::ACCENT)),
+                egui::StrokeKind::Inside,
+            );
         }
 
         let tint = if active {

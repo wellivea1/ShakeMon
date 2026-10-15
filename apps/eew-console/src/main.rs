@@ -624,6 +624,8 @@ struct Console {
     pinned: Option<(u32, u32, Point)>,
     /// The transient target under the pointer.
     hovered: Option<Point>,
+    /// The current map canvas may receive shortcuts; focused controls own theirs.
+    map_keyboard_focus: Option<egui::Id>,
     /// The map viewport from the last frame, used to convert pointer positions.
     map_viewport: VizRect,
     /// Client-local camera fitted to the current scientific extent.
@@ -687,6 +689,7 @@ impl Console {
             measure: Measure::Pga,
             pinned: None,
             hovered: None,
+            map_keyboard_focus: None,
             map_viewport: VizRect::new(0.0, 0.0, 1.0, 1.0),
             map_camera: None,
             map_camera_error: None,
@@ -1096,29 +1099,42 @@ impl Console {
 
     /// Translates key presses into actions using the table the overlay renders.
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let pressed: Vec<Action> = ctx.input(|input| {
-            BINDINGS
-                .iter()
-                .filter(|binding| {
-                    let Some(binding) = parse_binding(binding.keys) else {
-                        return false;
-                    };
-                    let shift_matches = binding
-                        .shift
-                        .is_none_or(|shift| input.modifiers.shift == shift);
-                    shift_matches
-                        && input.modifiers.ctrl == binding.control
-                        && !input.modifiers.alt
-                        && !input.modifiers.mac_cmd
-                        && input.key_pressed(binding.key)
-                })
-                .map(|binding| binding.action)
-                .collect()
-        });
+        let pressed = pressed_actions(ctx, self.map_keyboard_focus);
+        if !pressed.is_empty() {
+            ctx.request_repaint();
+        }
         for action in pressed {
             self.apply(action);
         }
     }
+}
+
+/// Actions available to the console after focused widgets handle their input.
+fn pressed_actions(ctx: &egui::Context, canvas: Option<egui::Id>) -> Vec<Action> {
+    let canvas_or_unfocused =
+        ctx.memory(|memory| memory.focused().is_none_or(|id| Some(id) == canvas));
+    ctx.input(|input| {
+        BINDINGS
+            .iter()
+            .filter(|binding| {
+                if !canvas_or_unfocused && binding.action != Action::ToggleShortcuts {
+                    return false;
+                }
+                let Some(binding) = parse_binding(binding.keys) else {
+                    return false;
+                };
+                let shift_matches = binding
+                    .shift
+                    .is_none_or(|shift| input.modifiers.shift == shift);
+                shift_matches
+                    && input.modifiers.ctrl == binding.control
+                    && !input.modifiers.alt
+                    && !input.modifiers.mac_cmd
+                    && input.key_pressed(binding.key)
+            })
+            .map(|binding| binding.action)
+            .collect()
+    })
 }
 
 /// Parses a binding's printed keys into an egui key and its shift state.
@@ -1165,7 +1181,7 @@ fn parse_binding(keys: &str) -> Option<ParsedBinding> {
 
 impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.handle_keys(ctx);
+        self.map_keyboard_focus = None;
         self.map_context.poll();
 
         // The backend's answer for this frame, taken once so every panel in it
@@ -1223,9 +1239,20 @@ impl eframe::App for Console {
         let capture_ready =
             report_representative_ready || active_capture_ready || waveform_capture_ready;
         if let Some(capture) = self.screenshot.as_mut() {
+            let capture_ready = capture.ready(
+                capture_ready,
+                self.map_context.ready().is_some(),
+                &self.backend,
+            );
             if capture.take_setup(capture_ready) {
                 let capture_view = screenshot::argument("--screenshot-view");
                 let map_sites = capture_view.as_deref() == Some("map-sites");
+                if let Some(view) = capture_view.as_deref().and_then(View::for_capture) {
+                    self.view = view;
+                }
+                if screenshot::argument("--screenshot-focus").as_deref() == Some("navigation") {
+                    ctx.memory_mut(|memory| memory.request_focus(self.view.focus_id()));
+                }
                 if capture_view.as_deref() == Some("sites") || map_sites {
                     if map_sites {
                         self.tab = SideTab::Sites;
@@ -1258,7 +1285,7 @@ impl eframe::App for Console {
                     });
                 }
             }
-            capture.update(ctx, capture_ready);
+            capture.update(ctx, capture_ready, &self.backend);
         }
 
         // The router sees the same coherent state everything else does. A feed
@@ -1327,12 +1354,127 @@ impl eframe::App for Console {
         }
         self.body(ctx);
         self.shortcut_overlay(ctx);
+        // Text fields and controls resolve focus and consume input before the
+        // canvas/global bindings run. A click-and-type frame must not leak a
+        // space into replay control or a letter into a layer toggle.
+        self.handle_keys(ctx);
     }
 }
 
 #[cfg(test)]
 mod binding_tests {
     use super::*;
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn every_navigation_destination_activates_from_focus_without_replaying() {
+        for destination in View::all() {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let mut current = View::Map;
+            let mut actions = Vec::new();
+            for events in [vec![], vec![key_event(egui::Key::Space)]] {
+                drop(ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        ctx.memory_mut(|memory| memory.request_focus(destination.focus_id()));
+                        egui::SidePanel::left("navigation-under-review").show(ctx, |ui| {
+                            views::nav_rail(ui, &mut current);
+                        });
+                        actions = pressed_actions(ctx, None);
+                    },
+                ));
+            }
+            assert_eq!(current, destination);
+            assert!(actions.is_empty(), "navigation also dispatched {actions:?}");
+            assert_eq!(View::for_capture(destination.label()), Some(destination));
+        }
+    }
+
+    #[test]
+    fn typing_in_a_focused_site_label_does_not_trigger_replay_or_layer_shortcuts() {
+        for (key, typed) in [
+            (egui::Key::Space, " "),
+            (egui::Key::I, "i"),
+            (egui::Key::P, "p"),
+        ] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let id = egui::Id::new("site-label-under-review");
+            let mut label = String::from("North");
+            let mut actions = Vec::new();
+            for events in [
+                vec![],
+                vec![key_event(key), egui::Event::Text(typed.to_owned())],
+            ] {
+                drop(ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let response = ui.add(egui::TextEdit::singleline(&mut label).id(id));
+                            response.request_focus();
+                        });
+                        actions = pressed_actions(ctx, None);
+                    },
+                ));
+            }
+            assert!(
+                label.contains(typed),
+                "the field must still receive {typed:?}"
+            );
+            assert!(
+                actions.is_empty(),
+                "typing {typed:?} dispatched {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn focused_controls_own_space_while_canvas_shortcuts_remain_available() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let control = egui::Id::new("navigation-under-review");
+        let canvas = egui::Id::new("map-under-review");
+        for (focused, key, expected) in [
+            (control, egui::Key::Space, vec![]),
+            (control, egui::Key::F1, vec![Action::ToggleShortcuts]),
+            (canvas, egui::Key::Space, vec![Action::PlayPause]),
+        ] {
+            let mut actions = Vec::new();
+            for events in [vec![], vec![key_event(key)]] {
+                drop(ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = ui.available_rect_before_wrap();
+                            ui.interact(rect, focused, egui::Sense::click())
+                                .request_focus();
+                        });
+                        actions = pressed_actions(ctx, Some(canvas));
+                    },
+                ));
+            }
+            assert_eq!(actions, expected);
+        }
+    }
 
     #[test]
     fn post_event_replay_control_reaches_model_ready_time_without_rewriting_raw_span() {
@@ -2126,6 +2268,7 @@ impl Console {
             } else {
                 egui::CursorIcon::Grab
             });
+        self.map_keyboard_focus = Some(response.id);
         self.hovered = response
             .hover_pos()
             .filter(|position| !map_controls_rect.contains(*position))
