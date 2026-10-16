@@ -34,6 +34,7 @@ pub mod post_event;
 mod preparation;
 mod publication;
 pub mod reconstruction;
+mod replay_schedule;
 pub mod scenario;
 pub mod service;
 pub mod session;

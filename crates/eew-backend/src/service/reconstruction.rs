@@ -142,7 +142,8 @@ impl BackendService {
         for e in &self.archive_baseline {
             store.apply(Operation::Upsert, e.clone())?;
         }
-        for (operation, e) in self.detections_through(position) {
+        for item in self.detections_through(position) {
+            let (operation, e) = item?;
             store.apply(operation, e)?;
         }
         Ok(store)
@@ -702,7 +703,7 @@ impl BackendService {
                 .map_err(|_| failure("review evidence class invalid"))?,
                 descriptor.start_unix_nanos,
                 descriptor.end_exclusive_unix_nanos,
-                &candidate.archive_detections,
+                &crate::replay_schedule::site_review_products(&candidate.archive_detections)?,
                 &review.sites.iter().map(|s| &s.site).collect::<Vec<_>>(),
                 review.original_policy.clone(),
                 &candidate.producer,

@@ -19,6 +19,60 @@ fn prepared(backend: &BackendService, directory: &Path) -> PreparedReplay {
 }
 
 #[test]
+#[ignore = "opt-in production preparation memory probe: EEW_REPLAY_RELEASE_SESSION required"]
+fn retained_schedule_preparation_memory_probe() -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    fn emit(value: serde_json::Value) {
+        writeln!(std::io::stdout(), "EEW_VIEWPORT_MEMORY {value}").unwrap();
+        std::io::stdout().flush().unwrap();
+    }
+    let path = std::env::var("EEW_REPLAY_RELEASE_SESSION")?;
+    // Match the already recorded stage probe's producer exactly, so the whole
+    // native-envelope hash comparison includes the same original identities.
+    let mut producer = crate::test_support::producer();
+    producer.component = "viewport-memory-test".to_owned();
+    producer.build.build_id = identity("build.viewport-memory")?;
+    producer.build.version = "component-test".to_owned();
+    producer.build.target = "local-test".to_owned();
+    emit(
+        serde_json::json!({"event":"start","pid":std::process::id(),"scope":"production historical preparation before activation"}),
+    );
+    emit(serde_json::json!({"event":"phase_start","phase":"production_preparation"}));
+    let mut prepared = None;
+    let started = std::time::Instant::now();
+    let counts = allocation_counter::measure(|| {
+        prepared = Some(PreparedReplay::prepare(&producer, Path::new(&path)));
+    });
+    let prepared = prepared.ok_or("preparation did not return")??;
+    emit(
+        serde_json::json!({"event":"phase_finish","phase":"production_preparation",
+        "elapsed_seconds":started.elapsed().as_secs_f64(),"bytes_total":counts.bytes_total,
+        "bytes_retained":counts.bytes_current,"bytes_peak":counts.bytes_max,
+        "allocation_scope":"synchronous actual production preparation including retained verified archive; excludes receipt decoding; not process RSS"}),
+    );
+    let mut digest = Sha256::new();
+    let mut encoded_body_bytes = 0_usize;
+    for product in prepared.scheduled.iter() {
+        digest.update(product.at_ns.to_le_bytes());
+        let (operation, envelope) = product.decode()?;
+        digest.update(serde_json::to_vec(&operation)?);
+        let bytes = serde_json::to_vec(&envelope)?;
+        encoded_body_bytes += bytes.len();
+        digest.update(bytes);
+    }
+    emit(
+        serde_json::json!({"event":"finish","pid":std::process::id(),
+        "scheduled_products":prepared.scheduled.len(),"schedule_sha256":format!("{:x}",digest.finalize()),
+        "original_envelope_json_bytes":encoded_body_bytes,
+        "retained_schedule_bytes":2 * size_of::<usize>() + prepared.scheduled.iter().map(crate::replay_schedule::RetainedProduct::retained_bytes).sum::<usize>(),
+        "detection_summary":prepared.summary,"evidence_class":"retained private development engineering probe; no scientific performance or warning qualification"}),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    Ok(())
+}
+
+#[test]
 fn feed_revision_failure_restores_cursor_epoch_store_and_session() {
     let mut backend = service();
     backend.advance_to(7_000_000_000).unwrap();
@@ -134,12 +188,12 @@ fn cancelled_preparation_returns_no_session_and_disabled_cancellation_preserves_
         normal
             .scheduled
             .iter()
-            .map(|p| (p.at_ns, p.operation, &p.envelope))
+            .map(|p| (p.at_ns, p.decode().unwrap()))
             .collect::<Vec<_>>(),
         cooperative
             .scheduled
             .iter()
-            .map(|p| (p.at_ns, p.operation, &p.envelope))
+            .map(|p| (p.at_ns, p.decode().unwrap()))
             .collect::<Vec<_>>()
     );
     assert_eq!(normal.summary, cooperative.summary);

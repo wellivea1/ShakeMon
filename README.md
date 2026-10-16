@@ -193,6 +193,13 @@ matching metadata/provenance. The repository contains no general provider
 waveform corpus. A station candidate or phase pick is not an associated event.
 Use eewd or eewctl with --help for their command-line options.
 
+Prepared historical schedules retain losslessly compressed original products,
+with a 256 MiB budget for compressed bodies and entry metadata and a 16 MiB
+decoded-body limit per product. Exceeding either limit refuses the complete
+preparation before replacing the active session. Playback decodes due products
+inside the publication transaction. These retention limits do not bound the
+earlier scientific preparation peak or qualify whole-application memory use.
+
 Historical-session schema 3 additionally accepts SHA-256-pinned
 `external_stp_phases` file references. The bounded Rust reader retains original
 provider rows, detailed phase/quality and exact phase-header origin plus decimal

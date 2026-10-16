@@ -9,7 +9,7 @@ use super::{
 pub(crate) struct PreparedReplay {
     session: OpenSession,
     baseline: Vec<eew_protocol::ProductEnvelope>,
-    scheduled: Vec<crate::scenario::ScheduledProduct>,
+    scheduled: std::sync::Arc<[crate::replay_schedule::RetainedProduct]>,
     summary: crate::detection::DetectionRunSummary,
     origin: ProtocolTimestamp,
     health: crate::FeedHealth,
@@ -141,6 +141,8 @@ impl PreparedReplay {
         scheduled.extend(system_source.scheduled);
         scheduled.extend(post_event.scheduled);
         scheduled.sort_by_key(|product| product.at_ns);
+        let scheduled = crate::replay_schedule::retain(scheduled, cancelled)
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             session: OpenSession { verified, archive },
             baseline: archive_baseline,
@@ -292,7 +294,7 @@ impl BackendService {
             self.mode = BackendMode::ArchiveReplay;
             self.session = Some(prepared.session);
             self.archive_baseline = prepared.baseline;
-            self.archive_detections = prepared.scheduled.into();
+            self.archive_detections = prepared.scheduled;
             self.detection_summary = Some(prepared.summary);
             self.origin = prepared.origin;
             self.rate = Rate::ORIGINAL;

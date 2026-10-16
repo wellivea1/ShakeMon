@@ -126,7 +126,7 @@ pub struct BackendService {
     /// detection where it happened. Publishing them all when the session opens
     /// would put every arrival at position zero, which is the one thing a
     /// replay exists not to do.
-    archive_detections: Arc<[crate::scenario::ScheduledProduct]>,
+    archive_detections: Arc<[crate::replay_schedule::RetainedProduct]>,
     /// What the detection run over the open session found.
     detection_summary: Option<crate::detection::DetectionRunSummary>,
     /// The state of the input link, republished on every stream.
@@ -807,16 +807,16 @@ impl BackendService {
             self.run_state = ClockRunState::Paused;
         }
         let result = if self.mode == BackendMode::ArchiveReplay {
-            // Borrow a shared immutable schedule and clone one due body at a
-            // time, rather than copying the complete cut before checking bounds.
+            // Decode one immutable retained body at a time. Any failure aborts
+            // the existing publication transaction and restores the cursor.
             let schedule = self.archive_detections.clone();
-            self.publish_replay(
+            self.publish_replay_try(
                 schedule
                     .iter()
                     .filter(|scheduled| {
                         scheduled.at_ns > previous_position && scheduled.at_ns <= target
                     })
-                    .map(|scheduled| (scheduled.operation, scheduled.envelope.clone())),
+                    .map(crate::replay_schedule::RetainedProduct::decode),
             )
         } else if self.mode == BackendMode::OfflineDemo {
             let due: Vec<_> = self
@@ -1237,12 +1237,11 @@ impl BackendService {
     fn detections_through(
         &self,
         position_ns: u64,
-    ) -> Vec<(Operation, eew_protocol::ProductEnvelope)> {
-        self.archive_detections
-            .iter()
-            .take_while(|scheduled| scheduled.at_ns <= position_ns)
-            .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
-            .collect()
+    ) -> impl Iterator<Item = Result<(Operation, eew_protocol::ProductEnvelope), BackendError>> + use<>
+    {
+        let schedule = self.archive_detections.clone();
+        let end = schedule.partition_point(|product| product.at_ns <= position_ns);
+        (0..end).map(move |index| schedule[index].decode())
     }
 
     /// What the detection run over the open session found, if one ran.
@@ -1423,7 +1422,7 @@ impl BackendService {
                 })?,
             descriptor.start_unix_nanos,
             descriptor.end_exclusive_unix_nanos,
-            &self.archive_detections,
+            &crate::replay_schedule::site_review_products(&self.archive_detections)?,
             &self.sites.sites(),
             original_policy,
             &self.producer,
@@ -1583,7 +1582,7 @@ impl BackendService {
         // sample. This extends modeled playback, never the raw viewport span.
         self.archive_detections
             .iter()
-            .filter(|s| s.envelope.payload_schema_version == eew_products::post_event::SCHEMA)
+            .filter(|s| s.post_event)
             .map(|s| s.at_ns)
             .max()
             .unwrap_or(input_duration)
@@ -2655,15 +2654,18 @@ mod tests {
                 .iter()
                 .any(|s| s == eew_products::site_motion::SCHEMA)
         );
-        service.archive_detections = crate::site::motion::tests::authored_parents()
-            .into_iter()
-            .map(|envelope| crate::scenario::ScheduledProduct {
-                at_ns: 2_000_000_000,
-                operation: Operation::Upsert,
-                envelope,
-            })
-            .collect::<Vec<_>>()
-            .into();
+        service.archive_detections = crate::replay_schedule::retain(
+            crate::site::motion::tests::authored_parents()
+                .into_iter()
+                .map(|envelope| crate::scenario::ScheduledProduct {
+                    at_ns: 2_000_000_000,
+                    operation: Operation::Upsert,
+                    envelope,
+                })
+                .collect::<Vec<_>>(),
+            &|| false,
+        )
+        .unwrap();
         service.seek_to(2_000_000_000).unwrap();
         let created = service
             .handle(&command(

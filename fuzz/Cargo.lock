@@ -171,6 +171,7 @@ dependencies = [
  "eew-protocol",
  "eew-source",
  "eew-station",
+ "flate2",
  "miniseed-rs",
  "serde",
  "serde_json",

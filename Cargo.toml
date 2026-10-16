@@ -85,6 +85,15 @@ windows = "=0.61.3"
 unsafe_code = "forbid"
 unused_must_use = "deny"
 
+# Replay preparation and reconstruction exercise the real lossless codec in
+# debug tests. Optimize that dependency without changing scientific debug code
+# or extending the existing test deadlines. Release settings are unchanged.
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }
