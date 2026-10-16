@@ -699,6 +699,40 @@ fn scientific_products(service: &BackendService) -> Result<Vec<String>, Box<dyn 
 }
 
 #[test]
+fn prepared_detection_schedule_handoff_preserves_bodies_without_allocating()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let scratch = Scratch {
+        directory: directory.path().to_path_buf(),
+    };
+    let descriptor = write_session(&scratch, true)?;
+    let mut verified = eew_backend::historical::verify_file_path(&descriptor)?;
+    let archive = eew_backend::archive::read_session(&mut verified)?;
+    let producer = service()?.producer().clone();
+    let run = eew_backend::detection::run(
+        &producer,
+        ProtocolTimestamp::from_utc(verified.span()?.0),
+        verified.descriptor(),
+        &archive,
+    )?;
+    assert!(!run.scheduled().is_empty());
+    let pointer = run.scheduled().as_ptr();
+    let expected = run.scheduled().to_vec();
+    let mut output = None;
+    let counts = allocation_counter::measure(|| output = Some(run.into_scheduled()));
+    assert_eq!((counts.count_total, counts.bytes_total), (0, 0));
+    let output = output.ok_or("schedule was not handed off")?;
+    assert_eq!(output.as_ptr(), pointer);
+    assert_eq!(output.len(), expected.len());
+    for (actual, expected) in output.iter().zip(expected) {
+        assert_eq!(actual.at_ns, expected.at_ns);
+        assert_eq!(actual.operation, expected.operation);
+        assert_eq!(actual.envelope, expected.envelope);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_verified_session_runs_the_detector_and_says_what_it_found() -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("eew-detection-publication-runs")?;
     let descriptor = write_session(&scratch, true)?;

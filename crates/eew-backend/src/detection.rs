@@ -173,6 +173,13 @@ impl DetectionRun {
         &self.scheduled
     }
 
+    /// Transfer the original schedule after source and post-event consumers
+    /// finish borrowing this run. Retained magnitude windows are then dropped.
+    #[must_use]
+    pub fn into_scheduled(self) -> Vec<ScheduledProduct> {
+        self.scheduled
+    }
+
     #[must_use]
     pub const fn summary(&self) -> &DetectionRunSummary {
         &self.summary

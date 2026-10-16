@@ -176,3 +176,77 @@ fn retained_development_viewport_memory_probe() -> Result<(), Box<dyn Error>> {
     std::thread::sleep(std::time::Duration::from_millis(300));
     Ok(())
 }
+
+fn preparation_phase<T>(name: &str, run: impl FnOnce() -> T) -> Result<T, Box<dyn Error>> {
+    emit(serde_json::json!({"event":"phase_start","phase":name}))?;
+    let start = Instant::now();
+    let mut value = None;
+    let counts = allocation_counter::measure(|| value = Some(run()));
+    emit(serde_json::json!({
+        "event":"phase_finish", "phase":name,
+        "elapsed_seconds":start.elapsed().as_secs_f64(),
+        "bytes_total":counts.bytes_total, "bytes_retained":counts.bytes_current,
+        "bytes_peak":counts.bytes_max, "allocations_total":counts.count_total,
+        "allocation_scope":"synchronous test thread in this stage; includes original production work and drops of prior-stage inputs; not process RSS"
+    }))?;
+    value.ok_or_else(|| "preparation stage did not return".into())
+}
+
+#[test]
+#[ignore = "opt-in preparation stage memory probe: EEW_REPLAY_RELEASE_SESSION retained descriptor required"]
+fn retained_development_preparation_memory_probe() -> Result<(), Box<dyn Error>> {
+    use eew_backend::{archive, detection, historical, post_event, source};
+    use sha2::{Digest, Sha256};
+
+    let path = std::env::var("EEW_REPLAY_RELEASE_SESSION")?;
+    emit(
+        serde_json::json!({"event":"start","pid":std::process::id(),"scope":"historical preparation stages before service activation"}),
+    )?;
+    let producer = service()?.producer().clone();
+    let mut verified = preparation_phase("verify", || {
+        historical::verify_file_path(std::path::Path::new(&path))
+    })??;
+    let archive = preparation_phase("archive_read", || archive::read_session(&mut verified))??;
+    let descriptor = verified.descriptor();
+    let origin = ProtocolTimestamp::from_utc(verified.span()?.0);
+    let mut frames = 0_u64;
+    let detection = preparation_phase("detection", || {
+        detection::run_with_frame_observer(&producer, origin, descriptor, &archive, |_| frames += 1)
+    })??;
+    let source = preparation_phase("external_source", || {
+        source::run_with_detection(&producer, descriptor, &archive, &detection)
+    })??;
+    let system = preparation_phase("system_source", || {
+        source::run_system(&producer, descriptor, &archive, &detection)
+    })??;
+    let post_event = preparation_phase("post_event", || {
+        post_event::run(&producer, descriptor, &detection)
+    })??;
+    let detection_summary = detection.summary().clone();
+    let scheduled = preparation_phase("schedule_assembly", || {
+        let mut scheduled = detection.into_scheduled();
+        scheduled.extend(source.scheduled);
+        scheduled.extend(system.scheduled);
+        scheduled.extend(post_event.scheduled);
+        scheduled.sort_by_key(|product| product.at_ns);
+        scheduled
+    })?;
+    // Hash one original body at a time so the measurement receipt does not
+    // introduce another complete serialized schedule allocation.
+    let mut digest = Sha256::new();
+    for product in &scheduled {
+        digest.update(product.at_ns.to_le_bytes());
+        digest.update(serde_json::to_vec(&product.operation)?);
+        digest.update(serde_json::to_vec(&product.envelope)?);
+    }
+    emit(serde_json::json!({
+        "event":"finish", "pid":std::process::id(),
+        "channels":descriptor.channels.len(), "frames_observed":frames,
+        "records_read":archive.records_read(), "records_refused":archive.refused_count(),
+        "scheduled_products":scheduled.len(), "schedule_sha256":format!("{:x}",digest.finalize()),
+        "detection_summary":detection_summary,
+        "evidence_class":"retained private development engineering probe; no scientific performance or warning qualification"
+    }))?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    Ok(())
+}

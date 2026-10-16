@@ -136,7 +136,7 @@ impl PreparedReplay {
 
         crate::preparation::checkpoint(cancelled).map_err(|error| error.to_string())?;
         let summary = detection.summary().clone();
-        let mut scheduled = detection.scheduled().to_vec();
+        let mut scheduled = detection.into_scheduled();
         scheduled.extend(source.scheduled);
         scheduled.extend(system_source.scheduled);
         scheduled.extend(post_event.scheduled);
