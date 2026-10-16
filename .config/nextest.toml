@@ -5,5 +5,12 @@ final-status-level = "slow"
 slow-timeout = { period = "30s", terminate-after = 2 }
 status-level = "pass"
 
+# These additional conformance cases run both complete pipelines and check each
+# publication cut. Bound it to twice the existing single-run test allowance.
+# Existing production-reconstruction and other test deadlines are unchanged.
+[[profile.ci.overrides]]
+filter = 'test(compact_preparation_preserves_original_)'
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci.junit]
 path = "junit.xml"

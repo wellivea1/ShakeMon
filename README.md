@@ -199,6 +199,11 @@ decoded-body limit per product. Exceeding either limit refuses the complete
 preparation before replacing the active session. Playback decodes due products
 inside the publication transaction. These retention limits do not bound the
 earlier scientific preparation peak or qualify whole-application memory use.
+Preparation compacts station products as they are generated and releases processed
+frames. Original candidate/pick inputs remain until source estimation finishes;
+their serialized size is charged against the budget while held. This charge is
+a capacity proxy, not an allocation bound. Derived nowcast, source and post-event
+stages still build their own output vectors before compaction.
 
 Historical-session schema 3 additionally accepts SHA-256-pinned
 `external_stp_phases` file references. The bounded Rust reader retains original

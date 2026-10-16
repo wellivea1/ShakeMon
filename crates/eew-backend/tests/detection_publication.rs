@@ -3016,6 +3016,215 @@ fn write_direct_motion_policy_session(scratch: &Scratch) -> Result<PathBuf, Box<
     Ok(path)
 }
 
+// Compare the production compact preparation with the original public pipeline
+// at every publication instant, including lifecycle terminals and equal-time cuts.
+fn assert_compact_preparation_matches_original_pipeline(
+    path: &Path,
+) -> Result<std::collections::BTreeSet<String>, Box<dyn Error>> {
+    let mut backend = service()?;
+    let producer = backend.producer().clone();
+    let mut verified = eew_backend::historical::verify_file_path(path)?;
+    let archive = eew_backend::read_session(&mut verified)?;
+    let descriptor = verified.descriptor();
+    let origin = ProtocolTimestamp::from_utc(verified.span()?.0);
+    let detection = eew_backend::detection::run(&producer, origin, descriptor, &archive)?;
+    let external =
+        eew_backend::source::run_with_detection(&producer, descriptor, &archive, &detection)?;
+    let system = eew_backend::source::run_system(&producer, descriptor, &archive, &detection)?;
+    let review = eew_backend::post_event::run(&producer, descriptor, &detection)?;
+    let summary = detection.summary().clone();
+    let mut originals = detection.into_scheduled();
+    originals.extend(external.scheduled);
+    originals.extend(system.scheduled);
+    originals.extend(review.scheduled);
+    originals.sort_by_key(|p| p.at_ns);
+    assert!(!originals.is_empty());
+    if descriptor.source_development.is_some() && descriptor.system_source_development.is_some() {
+        for basis in [
+            "external_uncertain_phase_reference",
+            "unselected_system_phase_pick",
+        ] {
+            assert!(
+                originals
+                    .iter()
+                    .any(|p| p.envelope.product_kind == ProductKind::EventHypothesis
+                        && p.envelope.payload["observation_basis"].as_str() == Some(basis)),
+                "missing original source basis {basis}"
+            );
+        }
+    }
+    let schemas = originals
+        .iter()
+        .map(|p| p.envelope.payload_schema_version.clone())
+        .collect();
+    let kinds = originals
+        .iter()
+        .map(|p| p.envelope.product_kind)
+        .collect::<std::collections::BTreeSet<_>>();
+    let times = originals
+        .iter()
+        .map(|p| p.at_ns)
+        .collect::<std::collections::BTreeSet<_>>();
+    drop(archive);
+    drop(verified);
+    open(&mut backend, path)?;
+    assert_eq!(backend.detection_summary(), Some(&summary));
+    let mut expected = eew_protocol::ProductStore::new(eew_protocol::RevisionJournal::new(
+        id("service.original-pipeline")?,
+        id("epoch.original-pipeline")?,
+        100_000,
+    )?);
+    let mut pending = originals.into_iter().peekable();
+    for at_ns in times {
+        let published = backend.advance_to(at_ns)?;
+        let mut due = Vec::new();
+        while pending.peek().is_some_and(|p| p.at_ns <= at_ns) {
+            due.push(pending.next().ok_or("original schedule missing")?);
+        }
+        if at_ns != 0 {
+            let published = published.ok_or("native cut was not published as a delta")?;
+            let actual_cut = published
+                .changes
+                .iter()
+                .filter(|change| kinds.contains(&change.product.product_kind))
+                .map(|change| {
+                    serde_json::to_vec(&change.product).map(|bytes| (change.operation, bytes))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let original_cut = due
+                .iter()
+                .map(|p| serde_json::to_vec(&p.envelope).map(|bytes| (p.operation, bytes)))
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(
+                actual_cut, original_cut,
+                "original publication cut differs at {at_ns}"
+            );
+        }
+        for p in due {
+            expected.apply(p.operation, p.envelope)?;
+        }
+        let actual_ids = backend
+            .store()
+            .products()
+            .into_iter()
+            .filter(|p| kinds.contains(&p.product_kind))
+            .map(|p| &p.product_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let original_ids = expected
+            .products()
+            .into_iter()
+            .map(|p| &p.product_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            actual_ids, original_ids,
+            "native inventory differs at {at_ns}"
+        );
+    }
+    for original in expected.products() {
+        let actual = backend
+            .store()
+            .get(&original.product_id)
+            .ok_or("final original product missing")?;
+        assert_eq!(
+            serde_json::to_vec(actual)?,
+            serde_json::to_vec(original)?,
+            "final original body differs"
+        );
+    }
+    Ok(schemas)
+}
+
+#[test]
+fn compact_preparation_preserves_original_motion_nowcast_and_post_event_cuts()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("compact-original-motion")?;
+    let path = write_direct_motion_policy_session(&scratch)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor
+        .station_motion_development
+        .as_mut()
+        .ok_or("motion configuration")?
+        .post_event_review_development = true;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let schemas = assert_compact_preparation_matches_original_pipeline(&path)?;
+    assert!(schemas.contains(eew_products::direct_motion::SCHEMA));
+    assert!(schemas.contains(eew_products::post_event::SCHEMA));
+    Ok(())
+}
+
+#[test]
+fn compact_preparation_preserves_original_system_source_cuts() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("compact-original-source")?;
+    let path = write_system_source_session(&scratch, false)?;
+    let schemas = assert_compact_preparation_matches_original_pipeline(&path)?;
+    assert!(schemas.contains(eew_products::source_v2::SourceRevisionV2::SCHEMA));
+    Ok(())
+}
+
+#[test]
+fn compact_preparation_preserves_original_magnitude_and_external_source_cuts()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("compact-original-magnitude-external")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
+    descriptor.station_motion_development =
+        Some(eew_backend::station_motion::HistoricalMotionConfig {
+            local_magnitude_development: true,
+            ..Default::default()
+        });
+    descriptor
+        .system_source_development
+        .as_mut()
+        .ok_or("source config")?
+        .source
+        .maximum_updates = 1024;
+    let mut config = descriptor
+        .system_source_development
+        .as_ref()
+        .ok_or("missing system configuration")?
+        .source
+        .clone();
+    config.availability_delay_nanos = 30_000_000_000;
+    config.observation_window_nanos = 60_000_000_000;
+    let mut phases = String::from("700002 eq l 2017/1/10,00:00:10.000 0 0 50 1 l 1\n");
+    for (i, (lat, lon)) in [
+        (34.2, -118.0),
+        (33.8, -118.0),
+        (34.0, -118.24),
+        (34.0, -117.76),
+        (34.14, -118.169),
+        (33.86, -117.831),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let offset = config.fitting.model.travel_time_s(
+            eew_products::arrival::Phase::P,
+            &eew_products::geometry::GeoPoint::new(34.0, -118.0, 10.0)?,
+            &eew_products::geometry::GeoPoint::new(lat, lon, -0.099)?,
+        );
+        phases.push_str(&format!(
+            "{NETWORK} SYS{i} HHZ 00 0 0 0 P c. i 0.8 3 {offset:.9}\n"
+        ));
+    }
+    let phase_path = scratch.directory.join("external.phase");
+    fs::write(&phase_path, &phases)?;
+    descriptor.files.push(FileReference {
+        metadata_source_url: None,
+        kind: ReferenceKind::ExternalStpPhases,
+        path: phase_path,
+        sha256: hex(&Sha256::digest(phases.as_bytes())),
+        canonical_source: None,
+    });
+    descriptor.source_development = Some(config);
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let schemas = assert_compact_preparation_matches_original_pipeline(&path)?;
+    assert!(schemas.contains(eew_products::source_v2::SourceRevisionV2::SCHEMA));
+    assert!(schemas.contains(eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA));
+    Ok(())
+}
+
 #[test]
 fn post_event_review_keeps_original_products_and_is_released_only_at_session_end()
 -> Result<(), Box<dyn Error>> {

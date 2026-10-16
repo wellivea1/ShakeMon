@@ -94,6 +94,11 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
+# Full-fidelity replay decoding and parity checks also exercise the JSON codec.
+# Keep the existing test deadlines and scientific crate debug settings.
+[profile.dev.package.serde_json]
+opt-level = 3
+
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 complexity = { level = "warn", priority = -1 }

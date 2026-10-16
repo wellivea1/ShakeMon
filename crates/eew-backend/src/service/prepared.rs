@@ -1,5 +1,7 @@
 //! Owned preparation result and rollback-safe historical activation.
 
+use crate::replay_schedule::PreparationSchedule;
+
 use super::{
     BackendError, BackendMode, BackendService, Command, CommandOutcome, CommandStatus,
     ErrorCategory, OpenSession, Operation, Path, ProducerIdentity, ProtocolTimestamp, Rate,
@@ -37,12 +39,11 @@ impl PreparedReplay {
         // The scientific run is computed before the session envelope so the
         // value-free availability/refusal state reaches every client in the
         // same coherent product that says which session is open.
-        let detection = crate::detection::run_cancellable(
+        let mut detection = crate::detection::run_prepared(
             producer,
             session_origin,
             &descriptor,
             &archive,
-            |_frame| {},
             cancelled,
         )
         .map_err(|error| error.to_string())?;
@@ -62,9 +63,15 @@ impl PreparedReplay {
             cancelled,
         )
         .map_err(|error| error.to_string())?;
-        let post_event =
-            crate::post_event::run_cancellable(producer, &descriptor, &detection, cancelled)
-                .map_err(|error| error.to_string())?;
+        detection.release_source_inputs();
+        let post_event = crate::post_event::run_products(
+            producer,
+            &descriptor,
+            detection.summary(),
+            detection.schedule_view(),
+            cancelled,
+        )
+        .map_err(|error| error.to_string())?;
         // The session is published as a product so a console can show what is
         // open, what it was verified against, and what it actually held --
         // including the records that would not admit.
@@ -136,13 +143,19 @@ impl PreparedReplay {
 
         crate::preparation::checkpoint(cancelled).map_err(|error| error.to_string())?;
         let summary = detection.summary().clone();
-        let mut scheduled = detection.into_scheduled();
-        scheduled.extend(source.scheduled);
-        scheduled.extend(system_source.scheduled);
-        scheduled.extend(post_event.scheduled);
-        scheduled.sort_by_key(|product| product.at_ns);
-        let scheduled = crate::replay_schedule::retain(scheduled, cancelled)
+        let mut scheduled = detection.into_schedule();
+        scheduled
+            .extend_products(source.scheduled, cancelled)
             .map_err(|error| error.to_string())?;
+        scheduled
+            .extend_products(system_source.scheduled, cancelled)
+            .map_err(|error| error.to_string())?;
+        scheduled
+            .extend_products(post_event.scheduled, cancelled)
+            .map_err(|error| error.to_string())?;
+        scheduled.sort_products();
+        crate::preparation::checkpoint(cancelled).map_err(|error| error.to_string())?;
+        let scheduled = scheduled.finish();
         Ok(Self {
             session: OpenSession { verified, archive },
             baseline: archive_baseline,

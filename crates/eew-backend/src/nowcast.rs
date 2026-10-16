@@ -2,7 +2,7 @@
 use crate::{BackendError, historical::HistoricalSession, scenario::ScheduledProduct};
 use eew_products::{
     direct_motion::{self, DirectMotionNowcast, MotionMeasure, NowcastInput},
-    ground_motion_v2::{STATION_MOTION_SCHEMA, StationMotionObservation},
+    ground_motion_v2::StationMotionObservation,
 };
 use eew_protocol::{
     Lifecycle, LineageKind, Operation, ProducerIdentity, ProductKind, ProtocolTimestamp, Revision,
@@ -34,8 +34,10 @@ fn invalid(e: impl std::fmt::Display) -> BackendError {
 pub(crate) fn run(
     producer: &ProducerIdentity,
     descriptor: &HistoricalSession,
-    parents: &[ScheduledProduct],
+    parents: crate::replay_schedule::ScheduleView<'_>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(Vec<ScheduledProduct>, NowcastSummary), BackendError> {
+    crate::preparation::checkpoint(cancelled)?;
     let Some(motion_config) = &descriptor.station_motion_development else {
         return Ok((Vec::new(), NowcastSummary::default()));
     };
@@ -65,12 +67,18 @@ pub(crate) fn run(
     let mut producer = producer.clone();
     producer.component = "eew-backend/direct-observed-motion".to_owned();
     producer.configuration_sha256 = configuration;
-    let mut timeline = BTreeMap::<u64, Vec<&ScheduledProduct>>::new();
-    for parent in parents
-        .iter()
-        .filter(|p| p.envelope.payload_schema_version == STATION_MOTION_SCHEMA)
-    {
-        timeline.entry(parent.at_ns).or_default().push(parent);
+    let mut timeline = BTreeMap::<u64, Vec<(bool, String, usize)>>::new();
+    for index in 0..parents.len() {
+        crate::preparation::checkpoint(cancelled)?;
+        if parents.motion_operation(index)?.is_none() {
+            continue;
+        }
+        let parent = parents.read(index)?;
+        timeline.entry(parent.at_ns).or_default().push((
+            parent.operation == Operation::Upsert,
+            parent.envelope.product_id.as_str().to_owned(),
+            index,
+        ));
         if parent.operation == Operation::Upsert {
             let observation: StationMotionObservation =
                 serde_json::from_value(parent.envelope.payload.clone()).map_err(invalid)?;
@@ -104,6 +112,7 @@ pub(crate) fn run(
     let mut active = false;
     let mut comparisons = 0_usize;
     for (at, mut changes) in timeline {
+        crate::preparation::checkpoint(cancelled)?;
         if started.elapsed() > Duration::from_secs(120) {
             return Err(invalid("preparation deadline exceeded; no prefix adopted"));
         }
@@ -133,13 +142,10 @@ pub(crate) fn run(
             continue;
         }
 
-        changes.sort_by_key(|p| {
-            (
-                p.operation == Operation::Upsert,
-                p.envelope.product_id.as_str(),
-            )
-        });
-        for parent in changes {
+        changes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, _, index) in changes {
+            crate::preparation::checkpoint(cancelled)?;
+            let parent = parents.read(index)?;
             let id = parent.envelope.product_id.as_str();
             if parent.operation == Operation::Upsert {
                 parent.envelope.validate().map_err(invalid)?;
@@ -225,6 +231,7 @@ pub(crate) fn run(
             ));
         }
         for measure in [MotionMeasure::Pga, MotionMeasure::Pgv] {
+            crate::preparation::checkpoint(cancelled)?;
             let id = format!("direct-motion.{namespace}.{generation}.{}", measure.label());
             let cells = direct_motion::compute_cells(
                 config,

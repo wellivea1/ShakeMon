@@ -170,7 +170,7 @@ fn configuration_hash(config: &HistoricalSourceConfig) -> ContentHash {
 fn magnitude_configuration_hash(
     base: ContentHash,
     descriptor: &HistoricalSession,
-    detection: Option<&crate::detection::DetectionRun>,
+    detection: Option<&dyn crate::detection::SourceDetections>,
 ) -> ContentHash {
     if !magnitude::enabled(descriptor) {
         return base;
@@ -440,7 +440,7 @@ impl<'a> Run<'a> {
             },
         })
     }
-    fn enable_magnitude(&mut self, detection: &'a crate::detection::DetectionRun) {
+    fn enable_magnitude(&mut self, detection: &'a dyn crate::detection::SourceDetections) {
         self.magnitude_windows = detection.magnitude_windows();
         self.magnitude = Some(magnitude::Inputs::new(self.magnitude_windows));
     }
@@ -1216,7 +1216,7 @@ pub(crate) fn run_with_detection_cancellable<'a>(
     producer: &'a ProducerIdentity,
     descriptor: &'a HistoricalSession,
     archive: &ArchiveRead,
-    detection: &'a crate::detection::DetectionRun,
+    detection: &'a impl crate::detection::SourceDetections,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SourceRun, BackendError> {
     run_impl(producer, descriptor, archive, Some(detection), cancelled)
@@ -1225,7 +1225,7 @@ fn run_impl<'a>(
     producer: &'a ProducerIdentity,
     descriptor: &'a HistoricalSession,
     archive: &ArchiveRead,
-    detection: Option<&'a crate::detection::DetectionRun>,
+    detection: Option<&'a dyn crate::detection::SourceDetections>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SourceRun, BackendError> {
     crate::preparation::checkpoint(cancelled)?;
