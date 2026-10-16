@@ -234,10 +234,27 @@ fn retained_development_preparation_memory_probe() -> Result<(), Box<dyn Error>>
     // Hash one original body at a time so the measurement receipt does not
     // introduce another complete serialized schedule allocation.
     let mut digest = Sha256::new();
+    let mut encoded_by_kind = std::collections::BTreeMap::<String, (usize, usize, usize)>::new();
+    let mut motion_payload_fields = std::collections::BTreeMap::<String, usize>::new();
     for product in &scheduled {
         digest.update(product.at_ns.to_le_bytes());
         digest.update(serde_json::to_vec(&product.operation)?);
-        digest.update(serde_json::to_vec(&product.envelope)?);
+        let bytes = serde_json::to_vec(&product.envelope)?;
+        let kind = encoded_by_kind
+            .entry(format!("{:?}", product.envelope.product_kind))
+            .or_default();
+        kind.0 += 1;
+        kind.1 += bytes.len();
+        kind.2 = kind.2.max(bytes.len());
+        digest.update(bytes);
+        if product.envelope.product_kind == eew_protocol::ProductKind::StationGroundMotion
+            && let Some(fields) = product.envelope.payload.as_object()
+        {
+            for (name, value) in fields {
+                *motion_payload_fields.entry(name.clone()).or_default() +=
+                    serde_json::to_vec(value)?.len();
+            }
+        }
     }
     emit(serde_json::json!({
         "event":"finish", "pid":std::process::id(),
@@ -245,6 +262,8 @@ fn retained_development_preparation_memory_probe() -> Result<(), Box<dyn Error>>
         "records_read":archive.records_read(), "records_refused":archive.refused_count(),
         "scheduled_products":scheduled.len(), "schedule_sha256":format!("{:x}",digest.finalize()),
         "detection_summary":detection_summary,
+        "encoded_by_kind_count_total_max_bytes":encoded_by_kind,
+        "station_motion_payload_field_bytes":motion_payload_fields,
         "evidence_class":"retained private development engineering probe; no scientific performance or warning qualification"
     }))?;
     std::thread::sleep(std::time::Duration::from_millis(300));
