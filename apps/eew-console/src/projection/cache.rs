@@ -25,15 +25,23 @@ impl ProjectionCache {
         now: Instant,
         projected: &mut Projected,
     ) -> bool {
+        // Replay clocks affect presentation, which reads BackendView directly.
+        // Only live projection uses publication clocks to withhold old bodies.
+        let replay = matches!(
+            backend.mode,
+            Some(eew_protocol::BackendMode::OfflineDemo | eew_protocol::BackendMode::ArchiveReplay)
+        );
         let unchanged = self.input.as_ref().is_some_and(|prior| {
             Arc::ptr_eq(&prior.products, &backend.products)
                 && prior.mode == backend.mode
                 && prior.connection == backend.connection
-                && prior.clock == backend.clock
                 && prior.stream_epoch == backend.stream_epoch
                 && prior.service_instance_id == backend.service_instance_id
-                && prior.latest_publication_monotonic == backend.latest_publication_monotonic
-                && prior.publication_received_at == backend.publication_received_at
+                && (replay
+                    || (prior.clock == backend.clock
+                        && prior.latest_publication_monotonic
+                            == backend.latest_publication_monotonic
+                        && prior.publication_received_at == backend.publication_received_at))
         });
         let time_valid = self.checked_at.is_some_and(|at| now >= at)
             && self.refresh_at.is_none_or(|at| now < at);
@@ -81,6 +89,119 @@ mod tests {
             publication_received_at: received,
             ..Default::default()
         })
+    }
+
+    fn replay_clock(position_ns: u64) -> eew_protocol::ClockState {
+        eew_protocol::ClockState {
+            state: eew_protocol::ClockRunState::Running,
+            observed_at_utc: eew_protocol::ProtocolTimestamp::parse("2026-10-15T00:00:00Z")
+                .unwrap(),
+            data_time_utc: None,
+            replay_position_ns: Some(position_ns),
+            clock_uncertainty_ns: u64::MAX,
+            rate: eew_protocol::Rate::ORIGINAL,
+        }
+    }
+
+    #[test]
+    fn replay_clock_updates_reuse_populated_projection_without_allocations() {
+        for mode in [
+            eew_protocol::BackendMode::OfflineDemo,
+            eew_protocol::BackendMode::ArchiveReplay,
+        ] {
+            let now = Instant::now();
+            let backend = Arc::new(BackendView {
+                mode: Some(mode),
+                connection: Connection::Compatible,
+                clock: Some(replay_clock(0)),
+                products: super::super::bundled_envelopes_for_tests(eew_backend::DURATION_NS)
+                    .into(),
+                publication_received_at: now,
+                ..Default::default()
+            });
+            let mut cache = ProjectionCache::default();
+            let mut projected = Projected::default();
+            assert!(cache.refresh(&backend, now, &mut projected));
+            let original_grid = projected.grid().unwrap().clone();
+            let updates: Vec<_> = (1..=50)
+                .map(|n| {
+                    let mut next = backend.as_ref().clone();
+                    next.clock = Some(replay_clock(n * 100_000_000));
+                    next.latest_publication_monotonic =
+                        Some(eew_domain::MonotonicTimestamp::from_nanos(n * 100_000_000));
+                    next.publication_received_at = now + Duration::from_millis(n * 100);
+                    Arc::new(next)
+                })
+                .collect();
+            let mut refreshes = 0;
+            let counts = allocation_counter::measure(|| {
+                for next in &updates {
+                    refreshes += usize::from(cache.refresh(
+                        next,
+                        next.publication_received_at,
+                        &mut projected,
+                    ));
+                    std::hint::black_box(&projected);
+                }
+            });
+            assert_eq!(
+                (refreshes, counts.count_total, counts.bytes_total),
+                (0, 0, 0),
+                "{mode:?}: unchanged replay bodies must not be decoded on clock updates"
+            );
+            assert_eq!(projected.grid(), Some(&original_grid));
+            assert!(Arc::ptr_eq(&backend.products, &updates[49].products));
+            assert_eq!(
+                cache.repaint_after(updates[49].publication_received_at),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn live_clock_updates_refresh_without_renewing_original_motion_lease() {
+        let now = Instant::now();
+        let mut backend = live_view(now);
+        let original = backend.products[0].clone();
+        let mut cache = ProjectionCache::default();
+        let mut projected = Projected::default();
+        assert!(cache.refresh(&backend, now, &mut projected));
+        assert_eq!(projected.station_motion().len(), 1);
+        Arc::make_mut(&mut backend).clock = Some(replay_clock(1));
+        assert!(cache.refresh(&backend, now + Duration::from_secs(29), &mut projected));
+        assert_eq!(projected.station_motion().len(), 1);
+        assert_eq!(
+            cache.repaint_after(now + Duration::from_secs(29)),
+            Some(Duration::from_secs(1))
+        );
+        Arc::make_mut(&mut backend).clock = Some(replay_clock(2));
+        assert!(cache.refresh(&backend, now + Duration::from_secs(30), &mut projected));
+        assert!(projected.station_motion().is_empty());
+        assert_eq!(backend.products[0], original);
+    }
+
+    #[test]
+    fn replay_reuse_still_invalidates_on_identity_connection_mode_and_product_changes() {
+        let now = Instant::now();
+        let mut backend = Arc::new(BackendView {
+            mode: Some(eew_protocol::BackendMode::ArchiveReplay),
+            connection: Connection::Compatible,
+            products: super::super::bundled_envelopes_for_tests(eew_backend::DURATION_NS).into(),
+            ..Default::default()
+        });
+        let mut cache = ProjectionCache::default();
+        let mut projected = Projected::default();
+        assert!(cache.refresh(&backend, now, &mut projected));
+        Arc::make_mut(&mut backend).stream_epoch = Some("epoch.rebuilt".to_owned());
+        assert!(cache.refresh(&backend, now, &mut projected));
+        Arc::make_mut(&mut backend).service_instance_id = Some("service.restarted".to_owned());
+        assert!(cache.refresh(&backend, now, &mut projected));
+        Arc::make_mut(&mut backend).connection = Connection::Disconnected { since: now };
+        assert!(cache.refresh(&backend, now, &mut projected));
+        Arc::make_mut(&mut backend).mode = Some(eew_protocol::BackendMode::OfflineDemo);
+        assert!(cache.refresh(&backend, now, &mut projected));
+        Arc::make_mut(&mut backend).products = backend.products.to_vec().into();
+        assert!(cache.refresh(&backend, now, &mut projected));
     }
 
     #[test]
