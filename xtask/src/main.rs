@@ -176,6 +176,8 @@ fn run_deny(root: &Path) -> Result<(), TaskError> {
 
 fn run_check(root: &Path) -> Result<(), TaskError> {
     run_fmt(root)?;
+    // Advisory failures should precede the expensive compiler/conformance run.
+    run_deny(root)?;
     run_lint(root)?;
     run_test(root)?;
     miniseed_differential::verify_committed(root)?;
@@ -184,7 +186,6 @@ fn run_check(root: &Path) -> Result<(), TaskError> {
     parser_security_review_scope::verify_committed(root, &fuzz_report)?;
     map_context_package::verify_bundled_natural_earth(root)?;
     run_docs(root)?;
-    run_deny(root)?;
     fuzz_smoke::write_report(&fuzz_report)
 }
 
