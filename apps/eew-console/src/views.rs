@@ -267,6 +267,8 @@ pub fn products(
     measure: Measure,
     layers: &LayerSet,
 ) {
+    source_magnitude_observations(ui, projected, clock_s);
+    ui.add_space(rhythm::SECTION_GAP);
     section(ui, "Surfaces by product kind");
     note(
         ui,
@@ -1353,7 +1355,6 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
     station_motion_observations(ui, projected, clock_s);
     station_mmi_observations(ui, projected, clock_s);
     post_event_reviews(ui, projected);
-    source_magnitude_observations(ui, projected, clock_s);
     let stations = projected.stations();
     if stations.is_empty() {
         if projected.station_motion().is_empty() && projected.post_event_reviews().is_empty() {

@@ -4572,7 +4572,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires actual authored backend magnitude envelopes; no acquisition"]
+    #[ignore = "requires supplied actual backend magnitude envelopes; no acquisition"]
     fn actual_source_magnitude_is_accessible_and_rejects_false_precision() {
         let bytes =
             std::fs::read(std::env::var("EEW_LOCAL_MAGNITUDE_CLIENT_INPUT").unwrap()).unwrap();
@@ -4592,7 +4592,13 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1800.0, 8000.0));
-                    crate::views::stations(ui, &projected, 0.0);
+                    crate::views::products(
+                        ui,
+                        &projected,
+                        0.0,
+                        eew_viz::ramp::Measure::Pga,
+                        &eew_viz::layers::LayerSet::default(),
+                    );
                 });
             });
             if let Some(tree) = output.platform_output.accesskit_update {
