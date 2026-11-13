@@ -151,6 +151,15 @@ cargo run -p eewd -- --serve
 cargo run -p eew-console
 ~~~
 
+On Unix, both applications default to `eew-UID/client.sock` under
+`XDG_RUNTIME_DIR` (or the temporary directory). Its parent must be a non-symlink
+directory owned by the current user with mode `0700`; the daemon creates missing
+directories. Custom Unix endpoints have the same parent requirement. Existing
+paths are refused. After an ungraceful stop, verify that no daemon uses the path
+before explicitly removing a stale socket. Normal shutdown removes only the
+socket created by that daemon instance. Windows keeps its local named-pipe
+default; endpoint accept failures stop the daemon with an error.
+
 The map inspector can select an original arrival, direct-motion, source prediction,
 source MMI or historical motion field. Row/column controls and map clicks inspect
 that field's native cell without changing the painted surface. Missing products

@@ -32,6 +32,9 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.4", default-features = false, features = ["process", "std"] }
+
 [dev-dependencies]
 allocation-counter = "=0.8.1"
 ring.workspace = true

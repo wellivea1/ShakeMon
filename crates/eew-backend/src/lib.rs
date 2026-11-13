@@ -29,6 +29,7 @@ pub mod frame;
 pub mod historical;
 pub mod lifecycle;
 pub mod live_station;
+pub mod local_endpoint;
 pub mod nowcast;
 pub mod post_event;
 mod preparation;
