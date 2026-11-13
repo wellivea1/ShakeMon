@@ -1872,7 +1872,14 @@ fn mmi_value(value: &eew_products::station_intensity::StationMmiMeasure) -> Stri
                 .clone()
                 .unwrap_or_else(|| "Unavailable".to_owned())
         },
-        |estimate| format!("{:.2}", estimate.value),
+        |estimate| {
+            let qualifier = if estimate.clipped {
+                " (relation clamp)"
+            } else {
+                ""
+            };
+            format!("{:.2}{qualifier}", estimate.value)
+        },
     )
 }
 

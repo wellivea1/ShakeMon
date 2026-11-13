@@ -4553,6 +4553,37 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected}: {text}");
         }
+        let mut quiet_motion = value.input_motion.clone();
+        let peaks = quiet_motion.pga.peaks.as_mut().unwrap();
+        for peak in [
+            &mut peaks.z_up,
+            &mut peaks.north,
+            &mut peaks.east,
+            &mut peaks.horizontal_vector,
+            &mut peaks.three_component_vector,
+        ] {
+            *peak *= 1e-6;
+        }
+        let quiet = StationMmiObservation::from_motion(
+            value.observation_id.clone(),
+            quiet_motion,
+            value.input_motion_revision,
+            value.input_motion_payload_sha256.clone(),
+            value.model_coefficient_bits_sha256.clone(),
+        )
+        .unwrap();
+        let mut quiet_item = item.clone();
+        quiet_item.payload = serde_json::to_value(quiet).unwrap();
+        let quiet_view = Projected::from_envelopes(&[quiet_item]);
+        let quiet_text = crate::a11y::tree_of(|ui| {
+            crate::views::stations(ui, &quiet_view, 0.0);
+        })
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .collect::<Vec<_>>()
+        .join(" ");
+        assert!(quiet_text.contains("MMI from PGA 1.00 (relation clamp)"));
         for (pointer, new_value) in [
             ("/scale", serde_json::json!("JMA")),
             ("/pga/total_sigma_mmi", serde_json::json!(0.66)),
