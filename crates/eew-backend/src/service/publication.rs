@@ -126,25 +126,10 @@ impl BackendService {
         let previous_snapshot = self.pending_resnapshot;
         let result = self.prepare_publication(batch, replay).and_then(|delta| {
             if presentation {
-                // Include every current envelope, with conservative existing
-                // header/publication reserve, without cloning a whole snapshot.
-                let bytes =
-                    tracing::debug_span!("viewport_complete_state_preflight").in_scope(|| {
-                        self.store
-                            .encoded_product_bytes()
-                            .checked_add(self.store.len())
-                            .and_then(|bytes| {
-                                bytes.checked_add(
-                                    8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES,
-                                )
-                            })
-                            .ok_or_else(|| error("complete snapshot capacity count overflow"))
-                    })?;
-                if bytes as u64 > self.limits.maximum_message_bytes {
-                    return Err(error(
-                        "current viewport state exceeds complete snapshot capacity",
-                    ));
-                }
+                tracing::debug_span!("viewport_complete_state_preflight")
+                    .in_scope(|| self.validate_current_state_capacity())?;
+            } else {
+                self.validate_current_state_capacity()?;
             }
             self.store.validate_batch_commit()?;
             if persist_sites {
@@ -259,22 +244,49 @@ impl BackendService {
             coalesced_from_sequence: None,
             changes: changes.products,
         };
+        if let Err(error) = self.validate_delta_cut(&delta) {
+            if replay {
+                return self.prepare_replay_snapshot();
+            }
+            return Err(error);
+        }
+        Ok(Some(delta))
+    }
+
+    fn validate_current_state_capacity(&mut self) -> Result<(), BackendError> {
+        // A connected client's small deltas must never accumulate a state that
+        // cannot be recovered after reconnect. Reuse exact prospective envelope
+        // accounting for every publication, not just presentation products.
+        let bytes = self
+            .store
+            .encoded_product_bytes()
+            .checked_add(self.store.len())
+            .and_then(|bytes| {
+                bytes.checked_add(8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES)
+            })
+            .ok_or_else(|| error("complete snapshot capacity count overflow"))?;
+        if bytes as u64 > self.limits.maximum_message_bytes {
+            // Near the bound, check the actual snapshot before refusing a state
+            // that fits. Ordinary ticks do not copy or re-encode all products.
+            self.validate_snapshot_cut()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_delta_cut(&self, delta: &Delta) -> Result<(), BackendError> {
         delta
             .validate_publication_draft(self.limits)
             .map_err(error)?;
-        let size = serde_json::to_vec(&delta).map_err(error)?.len();
+        let size = serde_json::to_vec(delta).map_err(error)?.len();
         if size
             .checked_add(lifecycle_view::PUBLICATION_RESERVE_BYTES)
             .is_none_or(|size| size as u64 > self.limits.maximum_message_bytes)
         {
-            if replay {
-                return self.prepare_replay_snapshot();
-            }
             return Err(error(
                 "prospective delta exceeds message capacity with publication reserve",
             ));
         }
-        Ok(Some(delta))
+        Ok(())
     }
 
     fn prepare_replay_snapshot(&mut self) -> Result<Option<Delta>, BackendError> {

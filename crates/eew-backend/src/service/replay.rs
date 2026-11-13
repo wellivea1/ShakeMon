@@ -200,19 +200,27 @@ impl BackendService {
     }
 
     pub(super) fn include_replay_cut(
-        &self,
+        &mut self,
         prior: Option<Delta>,
         next: Option<Delta>,
     ) -> Option<Delta> {
         if self.pending_resnapshot {
-            return next;
+            return None;
         }
         match (prior, next) {
             (Some(mut prior), Some(mut next)) => {
                 next.previous_sequence = prior.previous_sequence;
                 prior.changes.append(&mut next.changes);
                 next.changes = prior.changes;
-                Some(next)
+                if self.validate_delta_cut(&next).is_ok() {
+                    Some(next)
+                } else {
+                    // Each cut has committed, but their composition can exceed
+                    // the wire bounds. Publication already admitted the complete
+                    // recoverable state, so return that same-epoch snapshot.
+                    self.pending_resnapshot = true;
+                    None
+                }
             }
             (prior, None) => prior,
             (None, next) => next,

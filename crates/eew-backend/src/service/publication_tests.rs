@@ -1,3 +1,6 @@
+// Unexpected publication or wire variants are assertion failures.
+#![allow(clippy::panic)]
+
 use super::{BackendService, Operation, ProductStore, RevisionJournal};
 use crate::{identity, service::tests::service};
 use eew_protocol::{BackendMode, ClockRunState, ProductEnvelope, Revision, Sequence};
@@ -262,4 +265,95 @@ fn replay_cut_over_delta_capacity_uses_a_validated_same_epoch_snapshot() {
     assert_eq!(backend.store.get(&first.product_id), Some(&first));
     assert_eq!(backend.store.get(&second.product_id), Some(&second));
     assert!(backend.take_execution_snapshot().is_none());
+}
+
+async fn reconnect(backend: BackendService) -> BackendService {
+    use eew_protocol::LogicalMessage;
+    let expected = products(&backend);
+    let sequence = backend.sequence();
+    let limits = backend.limits;
+    let hello = crate::client_hello(
+        "capacity.console",
+        backend.producer.build.clone(),
+        backend.origin,
+        limits.maximum_message_bytes,
+    )
+    .unwrap();
+    let maximum = u32::try_from(limits.maximum_message_bytes).unwrap();
+    let (owner, task) = crate::execution::ExecutionHandle::spawn(backend);
+    let (server, mut client) = tokio::io::duplex(4096);
+    let connection = owner.clone();
+    let serving =
+        tokio::spawn(async move { crate::session::serve_owned(server, &connection, None).await });
+    let exchange = async {
+        crate::write_frame(
+            &mut client,
+            &LogicalMessage::ClientHello(Box::new(hello)),
+            maximum,
+        )
+        .await
+        .unwrap();
+        let greeting: LogicalMessage = crate::read_frame(&mut client, maximum).await.unwrap();
+        assert!(matches!(greeting, LogicalMessage::ServerHello(_)));
+        let recovered: LogicalMessage = crate::read_frame(&mut client, maximum).await.unwrap();
+        let LogicalMessage::Snapshot(snapshot) = recovered else {
+            panic!("reconnect did not receive a complete snapshot");
+        };
+        snapshot.validate(limits).unwrap();
+        assert_eq!(snapshot.products, expected);
+        assert_eq!(snapshot.sequence, sequence);
+        let mut reducer = eew_protocol::ClientReducer::new(limits);
+        reducer.apply_snapshot(&snapshot).unwrap();
+        assert_eq!(reducer.applied_sequence(), sequence);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), exchange)
+        .await
+        .unwrap();
+    drop(client);
+    serving.await.unwrap().unwrap();
+    drop(owner);
+    task.await.unwrap()
+}
+
+#[tokio::test]
+async fn scientific_growth_remains_reconnectable_at_every_accepted_cut() {
+    let mut backend = service();
+    backend.limits.maximum_message_bytes = 50_000;
+    let mut accepted = 0;
+    for index in 0..10 {
+        let mut product = feed(&backend, 1);
+        product.product_id = identity(&format!("scientific.capacity.{index}")).unwrap();
+        product.payload = serde_json::json!({"padding": "x".repeat(12_000)});
+        let before = products(&backend);
+        let sequence = backend.sequence();
+        let counter = backend.message_counter;
+        let bytes = backend.store.encoded_product_bytes();
+        let journal_bytes = backend.store.journal().retained_bytes();
+        match backend.publish(vec![(Operation::Upsert, product.clone())]) {
+            Ok(Some(delta)) => {
+                delta.validate_publication_draft(backend.limits).unwrap();
+                assert!(serde_json::to_vec(&delta).unwrap().len() < 50_000);
+                assert!(backend.store.len() < backend.limits.maximum_snapshot_products as usize);
+                assert_eq!(backend.store.get(&product.product_id), Some(&product));
+                backend = reconnect(backend).await;
+                accepted += 1;
+            }
+            Err(crate::BackendError::Publication { .. }) => {
+                assert!(
+                    accepted >= 2,
+                    "exercise accumulated, individually valid deltas"
+                );
+                assert_eq!(products(&backend), before);
+                assert_eq!(backend.sequence(), sequence);
+                assert_eq!(backend.message_counter, counter);
+                assert_eq!(backend.store.encoded_product_bytes(), bytes);
+                assert_eq!(backend.store.journal().retained_bytes(), journal_bytes);
+                assert!(!backend.pending_resnapshot);
+                reconnect(backend).await;
+                return;
+            }
+            other => panic!("unexpected publication result: {other:?}"),
+        }
+    }
+    panic!("accumulated scientific state was never refused");
 }
