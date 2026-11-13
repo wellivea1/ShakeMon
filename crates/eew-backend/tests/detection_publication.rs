@@ -3607,6 +3607,18 @@ async fn post_event_site_review_recovers_original_cut_refuses_tampering_and_dele
 #[tokio::test]
 async fn private_replay_checkpoint_reconstructs_original_science_and_policy_before_reconnect()
 -> Result<(), Box<dyn Error>> {
+    check_private_replay_reconstruction(false).await
+}
+
+#[tokio::test]
+async fn private_replay_checkpoint_reconstructs_under_pressure_before_reconnect()
+-> Result<(), Box<dyn Error>> {
+    check_private_replay_reconstruction(true).await
+}
+
+// Keep both complete recovery scenarios and their original assertions under
+// separate test deadlines; neither is a wall-clock performance measurement.
+async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<dyn Error>> {
     use eew_backend::reconstruction::{ReconstructionCheckpoint, ReconstructionFile};
     use eew_backend::{ClientSession, read_frame, write_frame};
     use eew_protocol::{ClientReducer, LogicalMessage};
@@ -3631,339 +3643,339 @@ async fn private_replay_checkpoint_reconstructs_original_science_and_policy_befo
                 .is_some_and(|source| source.starts_with(&prefix))
     });
     fs::write(&descriptor, serde_json::to_vec_pretty(&input)?)?;
-    for pressure in [false, true] {
-        let registry_path = scratch
-            .directory
-            .join(format!("private-sites-{pressure}.json"));
-        let checkpoint_path = scratch
-            .directory
-            .join(format!("private-replay-{pressure}.json"));
-        let producer = service()?.producer().clone();
-        let build = producer.build.clone();
-        let construct = |epoch: &str| -> Result<BackendService, Box<dyn Error>> {
-            Ok(BackendService::new_with_site_registry(
-                "service.test",
-                epoch,
-                producer.clone(),
-                ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
-                limits(),
-                eew_backend::SiteRegistry::load_local_file(
-                    &registry_path,
-                    limits().maximum_monitored_sites,
-                )?,
-            )?)
-        };
-        let mut original = construct("epoch.test")?;
-        let epoch = open(&mut original, &descriptor)?;
-        let created = original.handle(&command_in(
+    let registry_path = scratch
+        .directory
+        .join(format!("private-sites-{pressure}.json"));
+    let checkpoint_path = scratch
+        .directory
+        .join(format!("private-replay-{pressure}.json"));
+    let producer = service()?.producer().clone();
+    let build = producer.build.clone();
+    let construct = |epoch: &str| -> Result<BackendService, Box<dyn Error>> {
+        Ok(BackendService::new_with_site_registry(
+            "service.test",
+            epoch,
+            producer.clone(),
+            ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+            limits(),
+            eew_backend::SiteRegistry::load_local_file(
+                &registry_path,
+                limits().maximum_monitored_sites,
+            )?,
+        )?)
+    };
+    let mut original = construct("epoch.test")?;
+    let epoch = open(&mut original, &descriptor)?;
+    let created = original.handle(&command_in(
+        &epoch,
+        "c.reconstruction.site",
+        CommandType::CreateMonitoredSite,
+        CommandArguments {
+            create_monitored_site: Some(eew_protocol::MonitoredSiteDraft {
+                label: "Private reconstruction fixture".to_owned(),
+                latitude_degrees: 34.0,
+                longitude_degrees: -118.0,
+                elevation_metres: None,
+                horizontal_uncertainty_metres: 50.0,
+                location_source: eew_protocol::LocationSource::Manual,
+                location_provider: None,
+                acquired_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                persistence: eew_protocol::SitePersistencePolicy::LocalFile,
+                privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                active: true,
+                local_decision_profile_id: None,
+            }),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(created.result.status, CommandStatus::Completed);
+    let _ = seek_to(&mut original, &epoch, 49_000_000_000)?;
+    if !pressure {
+        original.advance_to(49_000_000_001)?;
+    }
+    let software = eew_domain::ContentHash::from_bytes([9; 32]);
+    let (writer, absent) = ReconstructionFile::open(&checkpoint_path, software)?;
+    original.attach_reconstruction_file(writer.clone(), absent)?;
+    let hello = eew_backend::client_hello(
+        "console.reconstruction",
+        build.clone(),
+        ProtocolTimestamp::parse("2026-10-11T00:00:00Z")?,
+        16_777_216,
+    )?;
+    let (mut client, stream) = tokio::io::duplex(4096);
+    write_frame(
+        &mut client,
+        &LogicalMessage::ClientHello(Box::new(hello)),
+        16_777_216,
+    )
+    .await?;
+    let reader = async {
+        let _: LogicalMessage = read_frame(&mut client, 16_777_216).await?;
+        read_frame::<_, LogicalMessage>(&mut client, 16_777_216).await
+    };
+    let (connected, publication) =
+        tokio::join!(ClientSession::handshake(stream, &mut original), reader);
+    let publication = publication?;
+    assert!(matches!(publication, LogicalMessage::Snapshot(_)));
+    let bytes = fs::read(&checkpoint_path)?;
+    let checkpoint = ReconstructionCheckpoint::decode(&bytes, software)?;
+    let recorded = checkpoint
+        .replay
+        .as_ref()
+        .ok_or("replay checkpoint")?
+        .clone();
+    let policy = recorded
+        .snapshot
+        .products
+        .iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+        .ok_or("recorded policy")?
+        .clone();
+    let original_evaluations = recorded
+        .snapshot
+        .products
+        .iter()
+        .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
+        .ok_or("recorded original evaluations")?
+        .clone();
+    let original_preview = &recorded
+        .policy_context
+        .as_ref()
+        .ok_or("original policy context")?
+        .preview;
+    let custody = eew_backend::site::policy::EvaluationHistory::from_envelope(
+        &original_evaluations,
+        original_preview,
+    )?;
+    assert!(custody.missing_evaluation_sha256.is_empty());
+    assert!(
+        original_preview
+            .history
+            .iter()
+            .all(|r| custody.evaluation_for(r.basis.evaluation_sha256).is_some())
+    );
+    let cursor = original.position_ns();
+    drop(connected?);
+    drop(original);
+    drop(writer);
+
+    let (writer, checkpoint) = ReconstructionFile::open(&checkpoint_path, software)?;
+    let mut restarted = construct("epoch.restarted")?;
+    let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
+    corrupted
+        .replay
+        .as_mut()
+        .ok_or("replay")?
+        .snapshot
+        .products
+        .iter_mut()
+        .find(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
+        .ok_or("maximum")?
+        .payload["reference_payload_sha256"] = serde_json::json!("f".repeat(64));
+    let before = restarted.snapshot();
+    assert!(
+        restarted
+            .attach_reconstruction_file(writer.clone(), Some(corrupted))
+            .is_err()
+    );
+    assert_eq!(
+        restarted.mode(),
+        before.mode,
+        "refusal must not adopt replay state"
+    );
+    assert_eq!(
+        restarted
+            .store()
+            .products()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        before.products
+    );
+    let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
+    corrupted
+        .replay
+        .as_mut()
+        .ok_or("replay")?
+        .snapshot
+        .products
+        .iter_mut()
+        .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
+        .ok_or("evaluation companion")?
+        .payload["warning_capability"] = serde_json::json!(true);
+    assert!(
+        restarted
+            .attach_reconstruction_file(writer.clone(), Some(corrupted))
+            .is_err()
+    );
+    assert_eq!(
+        restarted
+            .store()
+            .products()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        before.products
+    );
+    restarted
+        .attach_reconstruction_file(writer.clone(), checkpoint)
+        .map_err(|e| format!("pressure={pressure}; {e}"))?;
+    assert_eq!(restarted.position_ns(), cursor);
+    assert_eq!(restarted.store().sequence(), eew_protocol::Sequence::ORIGIN);
+    assert_eq!(restarted.run_state(), eew_protocol::ClockRunState::Paused);
+    assert_ne!(restarted.stream_epoch(), &recorded.snapshot.stream_epoch);
+    assert_eq!(restarted.store().get(&policy.product_id), Some(&policy));
+    assert_eq!(
+        restarted.store().get(&original_evaluations.product_id),
+        Some(&original_evaluations)
+    );
+
+    let hello = eew_backend::client_hello(
+        "console.reconstructed",
+        build,
+        ProtocolTimestamp::parse("2026-10-11T00:00:00Z")?,
+        16_777_216,
+    )?;
+    let (mut client, stream) = tokio::io::duplex(4096);
+    write_frame(
+        &mut client,
+        &LogicalMessage::ClientHello(Box::new(hello)),
+        16_777_216,
+    )
+    .await?;
+    let reader = async {
+        let _: LogicalMessage = read_frame(&mut client, 16_777_216).await?;
+        read_frame::<_, LogicalMessage>(&mut client, 16_777_216).await
+    };
+    let (connected, snapshot) =
+        tokio::join!(ClientSession::handshake(stream, &mut restarted), reader);
+    let LogicalMessage::Snapshot(snapshot) = snapshot? else {
+        return Err("recovery snapshot missing".into());
+    };
+    let mut reducer = ClientReducer::new(limits());
+    reducer.apply_snapshot(&snapshot)?;
+    assert_eq!(
+        reducer
+            .products()
+            .into_iter()
+            .find(|p| p.product_id == policy.product_id),
+        Some(&policy)
+    );
+    drop(connected?);
+    if pressure {
+        restarted.advance_to(49_000_000_001)?;
+        let recovered_policy = restarted
+            .store()
+            .products()
+            .into_iter()
+            .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+            .ok_or("recovered policy")?;
+        let recovered: eew_backend::site::policy::PolicyPreview =
+            serde_json::from_value(recovered_policy.payload.clone())?;
+        assert_eq!(
+            recovered.scope,
+            eew_backend::site::policy::PreviewScope::Evaluated
+        );
+        assert_eq!(
+            recovered
+                .history
+                .iter()
+                .filter(|r| r.action == eew_core::DecisionAction::Issue)
+                .count(),
+            2
+        );
+    }
+    let expire = restarted
+        .advance_to(70_000_000_001)?
+        .ok_or("expiry delta")?;
+    let expired = expire
+        .changes
+        .iter()
+        .find(|c| c.product.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+        .ok_or("expired policy")?;
+    let preview: eew_backend::site::policy::PolicyPreview =
+        serde_json::from_value(expired.product.payload.clone())?;
+    preview.recorded_owner()?;
+    assert!(
+        preview
+            .history
+            .iter()
+            .any(|r| r.action == eew_core::DecisionAction::Expire)
+    );
+    assert!(!preview.warning_capability && !preview.protective_action_capability);
+    if !pressure {
+        let site = restarted.site_registry().sites()[0].clone();
+        let mut draft = site.as_draft();
+        draft.persistence = eew_protocol::SitePersistencePolicy::SessionOnly;
+        let epoch = restarted.stream_epoch().as_str().to_owned();
+        let result = restarted.handle(&command_in(
             &epoch,
-            "c.reconstruction.site",
+            "refuse.volatile-site",
             CommandType::CreateMonitoredSite,
             CommandArguments {
-                create_monitored_site: Some(eew_protocol::MonitoredSiteDraft {
-                    label: "Private reconstruction fixture".to_owned(),
-                    latitude_degrees: 34.0,
-                    longitude_degrees: -118.0,
-                    elevation_metres: None,
-                    horizontal_uncertainty_metres: 50.0,
-                    location_source: eew_protocol::LocationSource::Manual,
-                    location_provider: None,
-                    acquired_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
-                    persistence: eew_protocol::SitePersistencePolicy::LocalFile,
-                    privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
-                    active: true,
-                    local_decision_profile_id: None,
+                create_monitored_site: Some(draft),
+                ..Default::default()
+            },
+        )?)?;
+        assert_eq!(result.result.status, CommandStatus::Rejected);
+        assert_eq!(restarted.site_registry().sites().len(), 1);
+        let result = restarted.handle(&command_in(
+            &epoch,
+            "refuse.relative-descriptor",
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some("relative-session.json".to_owned()),
+                ..Default::default()
+            },
+        )?)?;
+        assert_eq!(result.result.status, CommandStatus::Rejected);
+        let result = restarted.handle(&command_in(
+            &epoch,
+            "privacy.delete",
+            CommandType::DeleteMonitoredSite,
+            CommandArguments {
+                delete_monitored_site: Some(eew_protocol::DeleteMonitoredSite {
+                    site_id: site.site_id,
+                    expected_revision: site.revision,
                 }),
                 ..Default::default()
             },
         )?)?;
-        assert_eq!(created.result.status, CommandStatus::Completed);
-        let _ = seek_to(&mut original, &epoch, 49_000_000_000)?;
-        if !pressure {
-            original.advance_to(49_000_000_001)?;
-        }
-        let software = eew_domain::ContentHash::from_bytes([9; 32]);
-        let (writer, absent) = ReconstructionFile::open(&checkpoint_path, software)?;
-        original.attach_reconstruction_file(writer.clone(), absent)?;
-        let hello = eew_backend::client_hello(
-            "console.reconstruction",
-            build.clone(),
-            ProtocolTimestamp::parse("2026-10-11T00:00:00Z")?,
-            16_777_216,
-        )?;
-        let (mut client, stream) = tokio::io::duplex(4096);
-        write_frame(
-            &mut client,
-            &LogicalMessage::ClientHello(Box::new(hello)),
-            16_777_216,
-        )
-        .await?;
-        let reader = async {
-            let _: LogicalMessage = read_frame(&mut client, 16_777_216).await?;
-            read_frame::<_, LogicalMessage>(&mut client, 16_777_216).await
-        };
-        let (connected, publication) =
-            tokio::join!(ClientSession::handshake(stream, &mut original), reader);
-        let publication = publication?;
-        assert!(matches!(publication, LogicalMessage::Snapshot(_)));
-        let bytes = fs::read(&checkpoint_path)?;
-        let checkpoint = ReconstructionCheckpoint::decode(&bytes, software)?;
-        let recorded = checkpoint
-            .replay
-            .as_ref()
-            .ok_or("replay checkpoint")?
-            .clone();
-        let policy = recorded
-            .snapshot
-            .products
-            .iter()
-            .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
-            .ok_or("recorded policy")?
-            .clone();
-        let original_evaluations = recorded
-            .snapshot
-            .products
-            .iter()
-            .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
-            .ok_or("recorded original evaluations")?
-            .clone();
-        let original_preview = &recorded
-            .policy_context
-            .as_ref()
-            .ok_or("original policy context")?
-            .preview;
-        let custody = eew_backend::site::policy::EvaluationHistory::from_envelope(
-            &original_evaluations,
-            original_preview,
-        )?;
-        assert!(custody.missing_evaluation_sha256.is_empty());
-        assert!(
-            original_preview
-                .history
-                .iter()
-                .all(|r| custody.evaluation_for(r.basis.evaluation_sha256).is_some())
-        );
-        let cursor = original.position_ns();
-        drop(connected?);
-        drop(original);
-        drop(writer);
-
-        let (writer, checkpoint) = ReconstructionFile::open(&checkpoint_path, software)?;
-        let mut restarted = construct("epoch.restarted")?;
-        let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
-        corrupted
-            .replay
-            .as_mut()
-            .ok_or("replay")?
-            .snapshot
-            .products
-            .iter_mut()
-            .find(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
-            .ok_or("maximum")?
-            .payload["reference_payload_sha256"] = serde_json::json!("f".repeat(64));
-        let before = restarted.snapshot();
-        assert!(
-            restarted
-                .attach_reconstruction_file(writer.clone(), Some(corrupted))
-                .is_err()
-        );
-        assert_eq!(
-            restarted.mode(),
-            before.mode,
-            "refusal must not adopt replay state"
-        );
-        assert_eq!(
-            restarted
-                .store()
-                .products()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-            before.products
-        );
-        let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
-        corrupted
-            .replay
-            .as_mut()
-            .ok_or("replay")?
-            .snapshot
-            .products
-            .iter_mut()
-            .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
-            .ok_or("evaluation companion")?
-            .payload["warning_capability"] = serde_json::json!(true);
-        assert!(
-            restarted
-                .attach_reconstruction_file(writer.clone(), Some(corrupted))
-                .is_err()
-        );
-        assert_eq!(
-            restarted
-                .store()
-                .products()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-            before.products
-        );
-        restarted
-            .attach_reconstruction_file(writer.clone(), checkpoint)
-            .map_err(|e| format!("pressure={pressure}; {e}"))?;
-        assert_eq!(restarted.position_ns(), cursor);
-        assert_eq!(restarted.store().sequence(), eew_protocol::Sequence::ORIGIN);
-        assert_eq!(restarted.run_state(), eew_protocol::ClockRunState::Paused);
-        assert_ne!(restarted.stream_epoch(), &recorded.snapshot.stream_epoch);
-        assert_eq!(restarted.store().get(&policy.product_id), Some(&policy));
-        assert_eq!(
-            restarted.store().get(&original_evaluations.product_id),
-            Some(&original_evaluations)
-        );
-
-        let hello = eew_backend::client_hello(
-            "console.reconstructed",
-            build,
-            ProtocolTimestamp::parse("2026-10-11T00:00:00Z")?,
-            16_777_216,
-        )?;
-        let (mut client, stream) = tokio::io::duplex(4096);
-        write_frame(
-            &mut client,
-            &LogicalMessage::ClientHello(Box::new(hello)),
-            16_777_216,
-        )
-        .await?;
-        let reader = async {
-            let _: LogicalMessage = read_frame(&mut client, 16_777_216).await?;
-            read_frame::<_, LogicalMessage>(&mut client, 16_777_216).await
-        };
-        let (connected, snapshot) =
-            tokio::join!(ClientSession::handshake(stream, &mut restarted), reader);
-        let LogicalMessage::Snapshot(snapshot) = snapshot? else {
-            return Err("recovery snapshot missing".into());
-        };
-        let mut reducer = ClientReducer::new(limits());
-        reducer.apply_snapshot(&snapshot)?;
-        assert_eq!(
-            reducer
-                .products()
-                .into_iter()
-                .find(|p| p.product_id == policy.product_id),
-            Some(&policy)
-        );
-        drop(connected?);
-        if pressure {
-            restarted.advance_to(49_000_000_001)?;
-            let recovered_policy = restarted
-                .store()
-                .products()
-                .into_iter()
-                .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
-                .ok_or("recovered policy")?;
-            let recovered: eew_backend::site::policy::PolicyPreview =
-                serde_json::from_value(recovered_policy.payload.clone())?;
-            assert_eq!(
-                recovered.scope,
-                eew_backend::site::policy::PreviewScope::Evaluated
-            );
-            assert_eq!(
-                recovered
-                    .history
-                    .iter()
-                    .filter(|r| r.action == eew_core::DecisionAction::Issue)
-                    .count(),
-                2
-            );
-        }
-        let expire = restarted
-            .advance_to(70_000_000_001)?
-            .ok_or("expiry delta")?;
-        let expired = expire
-            .changes
-            .iter()
-            .find(|c| c.product.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
-            .ok_or("expired policy")?;
-        let preview: eew_backend::site::policy::PolicyPreview =
-            serde_json::from_value(expired.product.payload.clone())?;
-        preview.recorded_owner()?;
-        assert!(
-            preview
-                .history
-                .iter()
-                .any(|r| r.action == eew_core::DecisionAction::Expire)
-        );
-        assert!(!preview.warning_capability && !preview.protective_action_capability);
-        if !pressure {
-            let site = restarted.site_registry().sites()[0].clone();
-            let mut draft = site.as_draft();
-            draft.persistence = eew_protocol::SitePersistencePolicy::SessionOnly;
-            let epoch = restarted.stream_epoch().as_str().to_owned();
-            let result = restarted.handle(&command_in(
-                &epoch,
-                "refuse.volatile-site",
-                CommandType::CreateMonitoredSite,
-                CommandArguments {
-                    create_monitored_site: Some(draft),
-                    ..Default::default()
-                },
-            )?)?;
-            assert_eq!(result.result.status, CommandStatus::Rejected);
-            assert_eq!(restarted.site_registry().sites().len(), 1);
-            let result = restarted.handle(&command_in(
-                &epoch,
-                "refuse.relative-descriptor",
-                CommandType::OpenVerifiedReplay,
-                CommandArguments {
-                    descriptor_path: Some("relative-session.json".to_owned()),
-                    ..Default::default()
-                },
-            )?)?;
-            assert_eq!(result.result.status, CommandStatus::Rejected);
-            let result = restarted.handle(&command_in(
-                &epoch,
-                "privacy.delete",
-                CommandType::DeleteMonitoredSite,
-                CommandArguments {
-                    delete_monitored_site: Some(eew_protocol::DeleteMonitoredSite {
-                        site_id: site.site_id,
-                        expected_revision: site.revision,
-                    }),
-                    ..Default::default()
-                },
-            )?)?;
-            assert_eq!(result.result.status, CommandStatus::Completed);
-            let checkpoint = restarted
-                .reconstruction_checkpoint()?
-                .ok_or("private checkpoint")?;
-            let replay = checkpoint.replay.as_ref().ok_or("private replay")?;
-            assert!(replay.sites.is_empty());
-            for companion in replay.snapshot.products.iter().filter(|p| {
+        assert_eq!(result.result.status, CommandStatus::Completed);
+        let checkpoint = restarted
+            .reconstruction_checkpoint()?
+            .ok_or("private checkpoint")?;
+        let replay = checkpoint.replay.as_ref().ok_or("private replay")?;
+        assert!(replay.sites.is_empty());
+        for companion in
+            replay.snapshot.products.iter().filter(|p| {
                 p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA
-            }) {
-                assert!(
-                    companion.payload["evaluations"]
-                        .as_array()
-                        .ok_or("evaluations")?
-                        .is_empty()
-                );
-                assert!(
-                    companion.payload["missing_evaluation_sha256"]
-                        .as_array()
-                        .ok_or("missing evaluations")?
-                        .is_empty()
-                );
-            }
+            })
+        {
             assert!(
-                replay
-                    .policy_context
-                    .as_ref()
-                    .is_none_or(|c| c.sites.is_empty())
+                companion.payload["evaluations"]
+                    .as_array()
+                    .ok_or("evaluations")?
+                    .is_empty()
             );
-            writer.start(&checkpoint)?.await??;
             assert!(
-                !String::from_utf8(fs::read(&checkpoint_path)?)?
-                    .contains("Private reconstruction fixture")
+                companion.payload["missing_evaluation_sha256"]
+                    .as_array()
+                    .ok_or("missing evaluations")?
+                    .is_empty()
             );
         }
+        assert!(
+            replay
+                .policy_context
+                .as_ref()
+                .is_none_or(|c| c.sites.is_empty())
+        );
+        writer.start(&checkpoint)?.await??;
+        assert!(
+            !String::from_utf8(fs::read(&checkpoint_path)?)?
+                .contains("Private reconstruction fixture")
+        );
     }
     Ok(())
 }
