@@ -288,6 +288,7 @@ pub fn push_ground_motion_grid(
     measure: Measure,
     options: &FieldOptions,
 ) {
+    let content = projection.grid_content(&grid.grid);
     let (cell_width, cell_height) = projection.cell_size(&grid.grid);
     // Adjacent cells share their exact edge. The rasterizer samples pixel
     // centres and the native painter follows the same half-open rectangle
@@ -310,8 +311,8 @@ pub fn push_ground_motion_grid(
             };
 
             let origin = Point::new(
-                projection.content().x + narrow_u32(column) * cell_width,
-                projection.content().y + narrow_u32(row) * cell_height,
+                content.x + narrow_u32(column) * cell_width,
+                content.y + narrow_u32(row) * cell_height,
             );
 
             let (position, _clamped) = ramp::normalise(measure, *value);
@@ -405,7 +406,7 @@ fn push_cell_boundaries(
     cell_width: f32,
     cell_height: f32,
 ) {
-    let content = projection.content();
+    let content = projection.grid_content(&grid.grid);
     let rows = grid.grid.rows();
     let columns = grid.grid.columns();
 
@@ -524,6 +525,60 @@ mod tests {
             10,
             "a complete 4 by 4 grid needs five coalesced lines per axis"
         );
+    }
+
+    #[test]
+    fn mixed_grid_motion_cells_and_boundaries_keep_native_locations() {
+        let mut product = motion_grid(ProductKind::SourcePrediction, vec![10.0; 16]);
+        product.grid =
+            Grid::new("secondary", 35.25, 35.75, -117.75, -117.25, 4, 4).expect("secondary grid");
+        let projection = projection();
+        let mut scene = blank();
+        push_ground_motion_grid(
+            &mut scene,
+            &projection,
+            &product,
+            Measure::Pga,
+            &FieldOptions::default(),
+        );
+        let cells = scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::FilledRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                } => Some((*x, *y, *width, *height)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cells.len(), 16);
+        for (index, (x, y, width, height)) in cells.into_iter().enumerate() {
+            let row = u32::try_from(index / 4).expect("small grid");
+            let column = u32::try_from(index % 4).expect("small grid");
+            let centre = projection.project_point(&product.grid.cell_center(row, column).unwrap());
+            assert!((x + width / 2.0 - centre.x).abs() < 1e-4);
+            assert!((y + height / 2.0 - centre.y).abs() < 1e-4);
+        }
+        let top_edge = scene
+            .commands()
+            .iter()
+            .find_map(|command| match command {
+                Command::Polyline { points, colour, .. } if *colour == neutral::GRID_LINE => {
+                    Some(points)
+                }
+                _ => None,
+            })
+            .expect("native grid boundary");
+        let northwest = projection.project(35.75, -117.75);
+        let northeast = projection.project(35.75, -117.25);
+        assert!((top_edge[0].x - northwest.x).abs() < 1e-4);
+        assert!((top_edge[0].y - northwest.y).abs() < 1e-4);
+        assert!((top_edge[1].x - northeast.x).abs() < 1e-4);
+        assert!((top_edge[1].y - northeast.y).abs() < 1e-4);
     }
 
     /// Absence is not zero: an unsupported cell must be left unpainted.

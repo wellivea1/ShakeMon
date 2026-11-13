@@ -85,6 +85,7 @@ pub fn push_arrival_band(
     field: &ArrivalField,
     now_s: f64,
 ) {
+    let content = projection.grid_content(&field.grid);
     let (cell_width, cell_height) = projection.cell_size(&field.grid);
     let colour = phase_colour(field.phase);
     for row in 0..field.grid.rows() {
@@ -97,8 +98,8 @@ pub fn push_arrival_band(
             };
             if *earliest <= now_s && now_s <= *latest {
                 scene.push(Command::FilledRect {
-                    x: projection.content().x + narrow_u32(column) * cell_width,
-                    y: projection.content().y + narrow_u32(row) * cell_height,
+                    x: content.x + narrow_u32(column) * cell_width,
+                    y: content.y + narrow_u32(row) * cell_height,
                     width: cell_width + 0.5,
                     height: cell_height + 0.5,
                     colour,
@@ -581,6 +582,38 @@ mod tests {
                 }
                 other => unreachable!("bands are filled rects, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn mixed_grid_arrival_band_keeps_native_cell_locations() {
+        let mut field = arrival(Phase::P);
+        field.grid =
+            Grid::new("secondary", 35.25, 35.75, -117.75, -117.25, 4, 4).expect("secondary grid");
+        field.earliest_s.fill(0.0);
+        field.nominal_s.fill(5.0);
+        field.latest_s.fill(10.0);
+        let projection = projection();
+        let mut scene = blank();
+        push_arrival_band(&mut scene, &projection, &field, 5.0);
+        assert_eq!(scene.commands().len(), 16);
+        for (index, command) in scene.commands().iter().enumerate() {
+            let Command::FilledRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } = command
+            else {
+                unreachable!("bands contain arrival cells");
+            };
+            let row = u32::try_from(index / 4).expect("small grid");
+            let column = u32::try_from(index % 4).expect("small grid");
+            let centre = projection.project_point(&field.grid.cell_center(row, column).unwrap());
+            // The extra half pixel is paint overlap, not geographic cell extent.
+            assert!((x + (width - 0.5) / 2.0 - centre.x).abs() < 1e-4);
+            assert!((y + (height - 0.5) / 2.0 - centre.y).abs() < 1e-4);
         }
     }
 

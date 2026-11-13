@@ -823,12 +823,38 @@ impl DisplayTransform {
         grid.cell_containing(latitude, longitude)
     }
 
-    /// Size of one grid cell in logical screen pixels.
+    /// Region occupied by a product's own grid using this camera.
+    ///
+    /// Overlays may have different bounds from the grid that established the
+    /// camera. Their cells must keep their original geographic footprint.
+    #[must_use]
+    pub fn grid_content(self, grid: &Grid) -> Rect {
+        let bounds = GeographicBounds {
+            south_deg: grid.min_latitude_deg(),
+            north_deg: grid.max_latitude_deg(),
+            west_deg: grid.min_longitude_deg(),
+            east_deg: grid.max_longitude_deg(),
+        };
+        if bounds == self.bounds {
+            return self.content;
+        }
+        let northwest = self.project(bounds.north_deg, bounds.west_deg);
+        let southeast = self.project(bounds.south_deg, bounds.east_deg);
+        Rect::new(
+            northwest.x,
+            northwest.y,
+            southeast.x - northwest.x,
+            southeast.y - northwest.y,
+        )
+    }
+
+    /// Size of one cell on the supplied grid in logical screen pixels.
     #[must_use]
     pub fn cell_size(self, grid: &Grid) -> (f32, f32) {
+        let content = self.grid_content(grid);
         (
-            self.content.width / narrow_u32(grid.columns()),
-            self.content.height / narrow_u32(grid.rows()),
+            content.width / narrow_u32(grid.columns()),
+            content.height / narrow_u32(grid.rows()),
         )
     }
 }
