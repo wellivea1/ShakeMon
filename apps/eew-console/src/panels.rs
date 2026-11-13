@@ -1275,23 +1275,33 @@ fn historical_stage_state(projected: &Projected, stage: &str) -> &'static str {
 }
 
 fn pipeline_stage(ui: &mut Ui, stage: &str, state: &str) {
-    ui.horizontal(|ui| {
-        let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-        ui.painter().rect_stroke(
-            mark,
-            egui::CornerRadius::same(1),
-            egui::Stroke::new(rhythm::HAIRLINE, paint(neutral::TEXT_DISABLED)),
-            egui::StrokeKind::Inside,
-        );
-        ui.add_space(rhythm::LABEL_GAP);
-        ui.label(
-            RichText::new(stage)
-                .size(theme::SMALL_PT)
-                .color(paint(neutral::TEXT_SECONDARY)),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            note(ui, state);
+    ui.columns(2, |columns| {
+        columns[0].horizontal(|ui| {
+            let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().rect_stroke(
+                mark,
+                egui::CornerRadius::same(1),
+                egui::Stroke::new(rhythm::HAIRLINE, paint(neutral::TEXT_DISABLED)),
+                egui::StrokeKind::Inside,
+            );
+            ui.add_space(rhythm::LABEL_GAP);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(stage)
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_SECONDARY)),
+                )
+                .wrap(),
+            );
         });
+        columns[1].add(
+            egui::Label::new(
+                RichText::new(state)
+                    .size(theme::SMALL_PT)
+                    .color(paint(neutral::TEXT_TERTIARY)),
+            )
+            .wrap(),
+        );
     });
 }
 
