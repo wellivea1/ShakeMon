@@ -40,14 +40,18 @@ impl ReplayMotor {
     }
 
     fn target(&mut self) -> Result<u64, BackendError> {
-        let elapsed = self.read()?.nanos() - self.anchor.nanos();
+        let now = self.read()?;
+        Ok(self.target_at(now))
+    }
+
+    fn target_at(&self, now: MonotonicTimestamp) -> u64 {
+        let elapsed = now.nanos() - self.anchor.nanos();
         // Compute from one anchor, retaining fractional-rate progress across
         // arbitrarily small servicing intervals. UTC never enters the arithmetic.
         let scaled = u128::from(elapsed) * u128::from(self.rate.numerator)
             / u128::from(self.rate.denominator);
-        Ok(self
-            .position_ns
-            .saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX)))
+        self.position_ns
+            .saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX))
     }
 }
 
@@ -126,9 +130,13 @@ impl BackendService {
     pub(super) fn settle_replay_control(
         &mut self,
         command: &Command,
-    ) -> Result<Option<Delta>, BackendError> {
+    ) -> Result<(Option<Delta>, Option<ReplayMotor>), BackendError> {
         let admitted = match command.command_type {
-            CommandType::Play | CommandType::Pause | CommandType::Step | CommandType::Reset => true,
+            CommandType::Play
+            | CommandType::Pause
+            | CommandType::Step
+            | CommandType::Reset
+            | CommandType::LoadBundledScenario => true,
             CommandType::Seek => command.arguments.seek_position_ns.is_some(),
             CommandType::SetRate => command
                 .arguments
@@ -136,10 +144,48 @@ impl BackendService {
                 .is_some_and(|r| r.numerator != 0 && r.denominator != 0),
             _ => false,
         };
-        if admitted {
-            self.drive_backend_replay()
+        if !admitted {
+            return Ok((None, None));
+        }
+        let Some(mut prepared) = self.replay_motor.clone() else {
+            return Ok((None, None));
+        };
+        let now = match prepared.read() {
+            Ok(now) => now,
+            Err(error) => {
+                self.run_state = ClockRunState::Paused;
+                return Err(error);
+            }
+        };
+        if let Some(motor) = &mut self.replay_motor {
+            // An accepted clock sample remains part of monotonic continuity
+            // even when the later operator control is rejected.
+            motor.last = now;
+        }
+        let prior = if self.run_state == ClockRunState::Running
+            && self.mode != eew_protocol::BackendMode::LiveShadow
+        {
+            match self.advance_to(prepared.target_at(now)) {
+                Ok(delta) => delta.or_else(|| Some(self.clock_delta())),
+                Err(error) => {
+                    self.run_state = ClockRunState::Paused;
+                    return Err(error);
+                }
+            }
         } else {
-            Ok(None)
+            None
+        };
+        // One admitted monotonic sample supplies settlement and the later
+        // control anchor. There is no fallible clock read after state mutation.
+        prepared.anchor = now;
+        Ok((prior, Some(prepared)))
+    }
+
+    pub(super) fn install_control_clock(&mut self, prepared: Option<ReplayMotor>) {
+        if let Some(mut motor) = prepared {
+            motor.position_ns = self.position_ns;
+            motor.rate = self.rate;
+            self.replay_motor = Some(motor);
         }
     }
 

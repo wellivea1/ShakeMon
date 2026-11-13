@@ -216,6 +216,12 @@ impl BackendService {
     }
 
     fn prepare_replay_snapshot(&mut self) -> Result<Option<Delta>, BackendError> {
+        self.validate_snapshot_cut()?;
+        self.pending_resnapshot = true;
+        Ok(None)
+    }
+
+    pub(super) fn validate_snapshot_cut(&mut self) -> Result<(), BackendError> {
         // Copy a complete snapshot only for an oversized cut, never every tick.
         // It retains the stream epoch and native sequence, with explicit complete
         // state rather than silently dropping/coalescing intermediate mutations.
@@ -232,8 +238,7 @@ impl BackendService {
                 "prospective snapshot exceeds message capacity with publication reserve",
             ));
         }
-        self.pending_resnapshot = true;
-        Ok(None)
+        Ok(())
     }
 
     pub(crate) fn take_execution_snapshot(&mut self) -> Option<eew_protocol::Snapshot> {

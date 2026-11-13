@@ -37,6 +37,9 @@ pub(crate) use prepared::PreparedReplay;
 mod replay;
 #[cfg(test)]
 mod replay_tests;
+mod reset;
+#[cfg(test)]
+mod transition_tests;
 
 /// The qualification every snapshot carries.
 ///
@@ -886,7 +889,7 @@ impl BackendService {
         }
 
         let mut artifact = None;
-        let replay_cut = self.settle_replay_control(command)?;
+        let (replay_cut, control_clock) = self.settle_replay_control(command)?;
         let delta = match command.command_type {
             CommandType::Play => {
                 self.run_state = ClockRunState::Running;
@@ -900,8 +903,12 @@ impl BackendService {
                 // A deliberate step moves the cursor. The backend motor owns
                 // running playback; manual UI controls pause before stepping.
                 let step = command.arguments.step_duration_ns.unwrap_or(1_000_000_000);
-                self.advance_to(self.position_ns.saturating_add(step))?
-                    .or_else(|| Some(self.clock_delta()))
+                match self.advance_to(self.position_ns.saturating_add(step)) {
+                    Ok(delta) => delta.or_else(|| Some(self.clock_delta())),
+                    Err(error) => {
+                        return Ok(self.reject_replay_control(command, &error, replay_cut));
+                    }
+                }
             }
             CommandType::Seek => {
                 let Some(position) = command.arguments.seek_position_ns else {
@@ -912,11 +919,21 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
-                let delta = self.seek_to(position)?;
+                let delta = match self.seek_to(position) {
+                    Ok(delta) => delta,
+                    Err(error) => {
+                        return Ok(self.reject_replay_control(command, &error, replay_cut));
+                    }
+                };
                 self.with_clock_if_continuous(delta)
             }
             CommandType::Reset => {
-                let delta = self.seek_to(0)?;
+                let delta = match self.seek_to(0) {
+                    Ok(delta) => delta,
+                    Err(error) => {
+                        return Ok(self.reject_replay_control(command, &error, replay_cut));
+                    }
+                };
                 self.with_clock_if_continuous(delta)
             }
             CommandType::SetRate => {
@@ -940,14 +957,9 @@ impl BackendService {
                 Some(self.clock_delta())
             }
             CommandType::LoadBundledScenario => {
-                self.mode = BackendMode::OfflineDemo;
-                self.session = None;
-                self.archive_baseline.clear();
-                self.archive_detections = Arc::from(Vec::new());
-                self.detection_summary = None;
-                self.origin = self.demo_origin;
-                self.revise_feed(&crate::feed::FeedHealth::bundled())?;
-                self.reset_stream(0)?;
+                if let Err(error) = self.load_bundled_replay() {
+                    return Ok(self.reject_replay_control(command, &error, replay_cut));
+                }
                 None
             }
             CommandType::RequestCatchUp => {
@@ -1140,19 +1152,12 @@ impl BackendService {
             }
         };
 
-        let delta = self.include_replay_cut(replay_cut, delta);
-        if matches!(
-            command.command_type,
-            CommandType::Play
-                | CommandType::Pause
-                | CommandType::Step
-                | CommandType::Seek
-                | CommandType::Reset
-                | CommandType::SetRate
-                | CommandType::LoadBundledScenario
-        ) {
-            self.rebase_replay()?;
-        }
+        let delta = if self.pending_resnapshot {
+            None
+        } else {
+            self.include_replay_cut(replay_cut, delta)
+        };
+        self.install_control_clock(control_clock);
         let snapshot = if std::mem::take(&mut self.pending_resnapshot) {
             Some(self.snapshot())
         } else {
@@ -1220,124 +1225,6 @@ impl BackendService {
             .ok_or(BackendError::StreamEpochExhausted)?;
         self.feed = crate::scenario::feed_envelope(&self.producer, self.origin, next, health)?;
         self.feed_revision = next;
-        Ok(())
-    }
-
-    fn reset_stream(&mut self, position_ns: u64) -> Result<(), BackendError> {
-        self.stream_generation = self
-            .stream_generation
-            .checked_add(1)
-            .ok_or(BackendError::StreamEpochExhausted)?;
-        let next_epoch = identity(&format!(
-            "{}.{}",
-            self.stream_epoch_prefix, self.stream_generation
-        ))?;
-        let journal = RevisionJournal::new(
-            self.service_instance_id.clone(),
-            next_epoch.clone(),
-            self.limits.journal_capacity as usize,
-        )?;
-        let mut next_store = ProductStore::new(journal);
-        // First, so a client always knows what the input is before it is told
-        // anything derived from it.
-        if self.mode != BackendMode::LiveShadow {
-            next_store.apply(Operation::Upsert, self.feed.clone())?;
-        }
-        let target = position_ns.min(self.replay_duration_ns());
-        if self.mode == BackendMode::OfflineDemo {
-            for scheduled in self.scenario.due_through(target) {
-                next_store.apply(scheduled.operation, scheduled.envelope.clone())?;
-            }
-        } else if self.mode == BackendMode::LiveShadow {
-            for (operation, envelope) in self.live_native_rebuild()?.unwrap_or_default() {
-                next_store.apply(operation, envelope)?;
-            }
-        } else {
-            for envelope in &self.archive_baseline {
-                next_store.apply(Operation::Upsert, envelope.clone())?;
-            }
-            // Everything the replay had already reached. A rebuilt stream must
-            // show the state at this instant, and a detection that had been
-            // released is part of it.
-            for (operation, envelope) in self.detections_through(target) {
-                next_store.apply(operation, envelope)?;
-            }
-        }
-        for (operation, envelope) in self.site_projection()? {
-            next_store.apply(operation, envelope)?;
-        }
-        self.site_policy_epoch = next_epoch.as_str().to_owned();
-        self.stream_epoch = next_epoch;
-        self.store = next_store;
-        self.finish_live_rebuild()?;
-        self.position_ns = target;
-        self.run_state = ClockRunState::Paused;
-        self.completed.clear();
-        self.completed_order.clear();
-        self.pending_resnapshot = true;
-        self.lifecycle_view_stamp = None;
-        self.decision_view_stamp = None;
-        self.owner_view_context = None;
-        let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);
-        let ordinary_bytes = self
-            .store
-            .products()
-            .into_iter()
-            .try_fold(8192_usize, |sum, e| {
-                serde_json::to_vec(e)
-                    .map(|v| sum.saturating_add(v.len() + 1))
-                    .map_err(|e| crate::site::SiteRegistryError::Projection {
-                        reason: e.to_string(),
-                    })
-            })?;
-        let capacity = usize::try_from(self.limits.maximum_snapshot_products)
-            .unwrap_or(usize::MAX)
-            .saturating_sub(self.store.products().len());
-        for (operation, envelope) in self.nominal_site_references(
-            limit.saturating_sub(ordinary_bytes).min(limit / 4),
-            capacity,
-        )? {
-            self.store.apply(operation, envelope)?;
-        }
-        let used = self
-            .store
-            .products()
-            .iter()
-            .try_fold(8192_usize, |sum, e| {
-                serde_json::to_vec(e)
-                    .map(|b| sum.saturating_add(b.len() + 1))
-                    .map_err(|e| crate::site::SiteRegistryError::Projection {
-                        reason: e.to_string(),
-                    })
-            })?;
-        for envelope in self.site_policy_products(
-            limit.saturating_sub(used).min(limit / 4),
-            (self.limits.maximum_snapshot_products as usize)
-                .saturating_sub(self.store.products().len()),
-        )? {
-            self.store.apply(Operation::Upsert, envelope)?;
-        }
-        if self.post_event_site_review_ready()
-            && self.store.products().len() < self.limits.maximum_snapshot_products as usize
-        {
-            let used = self
-                .store
-                .products()
-                .iter()
-                .try_fold(8192_usize, |sum, e| {
-                    serde_json::to_vec(e)
-                        .map(|b| sum.saturating_add(b.len() + 1))
-                        .map_err(|e| crate::site::SiteRegistryError::Projection {
-                            reason: e.to_string(),
-                        })
-                })?;
-            if let Some(envelope) =
-                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
-            {
-                self.store.apply(Operation::Upsert, envelope)?;
-            }
-        }
-        self.publish_lifecycle_view()?;
         Ok(())
     }
 
