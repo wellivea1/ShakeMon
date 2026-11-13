@@ -3016,6 +3016,36 @@ fn write_direct_motion_policy_session(scratch: &Scratch) -> Result<PathBuf, Box<
     Ok(path)
 }
 
+/// Opt-in, persistent authored inputs for native policy-panel screenshot review.
+/// Reuse the released session/registry readers and never replace an earlier export.
+fn export_policy_replay_fixture(
+    session_path: &Path,
+    backend: &BackendService,
+    output: &Path,
+) -> Result<(), Box<dyn Error>> {
+    fs::create_dir(output)?;
+    let output = fs::canonicalize(output)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(session_path)?)?;
+    for (index, reference) in descriptor.files.iter_mut().enumerate() {
+        let destination = output.join(format!("input-{index:03}"));
+        fs::copy(&reference.path, &destination)?;
+        reference.path = destination;
+    }
+    let descriptor_path = output.join("session.json");
+    fs::write(&descriptor_path, serde_json::to_vec_pretty(&descriptor)?)?;
+    eew_backend::historical::verify_file_path(&descriptor_path)?;
+    let mut registry = eew_backend::SiteRegistry::load_local_file(
+        output.join("sites.json"),
+        limits().maximum_monitored_sites,
+    )?;
+    for site in backend.site_registry().sites() {
+        let mut draft = site.as_draft();
+        draft.persistence = eew_protocol::SitePersistencePolicy::LocalFile;
+        registry.create(draft, site.created_utc)?;
+    }
+    Ok(())
+}
+
 // Compare the production compact preparation with the original public pipeline
 // at every publication instant, including lifecycle terminals and equal-time cuts.
 fn assert_compact_preparation_matches_original_pipeline(
@@ -4152,6 +4182,9 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
     );
     if let Ok(path) = std::env::var("EEW_SITE_POLICY_CLIENT_INPUT") {
         fs::write(path, serde_json::to_vec(&backend.store().products())?)?;
+    }
+    if let Some(output) = std::env::var_os("EEW_SITE_POLICY_REPLAY_OUTPUT") {
+        export_policy_replay_fixture(&path, &backend, Path::new(&output))?;
     }
     assert_eq!(products_of_kind(&backend, ProductKind::SourceRevision), 0);
     let products = backend

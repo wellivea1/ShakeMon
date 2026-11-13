@@ -349,7 +349,7 @@ async fn serve_clients(
 ) -> Result<()> {
     loop {
         // An endpoint failure is different from a connected client's failure.
-        // Return through run's bounded worker/owner shutdown rather than spin
+        // Return through run's worker/owner shutdown rather than spin
         // on a listener that may no longer be able to accept anything.
         let stream = listener
             .accept()
