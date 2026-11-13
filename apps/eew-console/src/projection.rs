@@ -225,6 +225,7 @@ pub struct LifecycleRow {
     pub expiry_monotonic_nanos: u64,
 }
 
+pub(crate) mod cache;
 pub(crate) mod live;
 
 impl Projected {
@@ -243,7 +244,7 @@ impl Projected {
             start.nanos().checked_add(elapsed)
         });
         let mut withheld = std::collections::BTreeSet::new();
-        for product in &backend.products {
+        for product in backend.products.iter() {
             if product.lifecycle.is_current()
                 && matches!(
                     product.product_kind,
@@ -2278,7 +2279,7 @@ mod tests {
         let mut backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
             connection: crate::client::Connection::Compatible,
-            products: vec![original.clone(), point_envelope.clone()],
+            products: vec![original.clone(), point_envelope.clone()].into(),
             publication_received_at: received,
             latest_publication_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(10)),
             ..Default::default()
@@ -2347,14 +2348,18 @@ mod tests {
                 .is_empty()
         );
         backend.latest_publication_monotonic = Some(eew_domain::MonotonicTimestamp::from_nanos(10));
-        backend.products[0].revision = Revision::FIRST.next().unwrap();
+        std::sync::Arc::make_mut(&mut backend.products)[0].revision =
+            Revision::FIRST.next().unwrap();
         assert!(
             Projected::from_backend(&backend, received)
                 .site_arrivals_for(&site_id, Revision::FIRST)
                 .is_empty()
         );
-        backend.products[0] = original.clone();
-        assert_eq!(backend.products, vec![original, point_envelope]);
+        std::sync::Arc::make_mut(&mut backend.products)[0] = original.clone();
+        assert_eq!(
+            backend.products.as_ref(),
+            vec![original, point_envelope].as_slice()
+        );
     }
 
     #[test]
@@ -3905,7 +3910,7 @@ mod tests {
         let mut backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
             connection: crate::client::Connection::Compatible,
-            products: vec![live_item.clone()],
+            products: vec![live_item.clone()].into(),
             latest_publication_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(10)),
             publication_received_at: received,
             ..Default::default()
@@ -3946,7 +3951,10 @@ mod tests {
             assert!(hidden.direct_nowcasts().is_empty());
             assert!(!hidden.ledger[0].drawn);
             assert!(hidden.ledger[0].display_withheld_reason.is_some());
-            assert_eq!(backend.products, vec![live_item.clone()]);
+            assert_eq!(
+                backend.products.as_ref(),
+                vec![live_item.clone()].as_slice()
+            );
         }
         backend.latest_publication_monotonic = None;
         assert!(
@@ -3961,7 +3969,7 @@ mod tests {
                 .direct_nowcasts()
                 .is_empty()
         );
-        assert_eq!(backend.products, vec![live_item]);
+        assert_eq!(backend.products.as_ref(), vec![live_item].as_slice());
         item.lifecycle = Lifecycle::Expired;
         item.status_reason = Some("expired".to_owned());
         assert!(
@@ -3971,7 +3979,7 @@ mod tests {
         );
     }
 
-    fn live_motion_fixture() -> ProductEnvelope {
+    pub(super) fn live_motion_fixture() -> ProductEnvelope {
         let mut item = motion_fixture();
         let completed = eew_core::ClockReading {
             utc: eew_domain::ServerReceiptTimestamp::new(item.created_utc.utc()),
@@ -4006,7 +4014,7 @@ mod tests {
         let mut backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
             connection: crate::client::Connection::Compatible,
-            products: vec![item.clone()],
+            products: vec![item.clone()].into(),
             latest_publication_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(
                 1_000_000_000,
             )),
@@ -4042,7 +4050,7 @@ mod tests {
             assert!(text.contains("lease elapsed"));
             assert!(!text.contains("0.000000e0"));
         }
-        assert_eq!(backend.products, vec![item.clone()]);
+        assert_eq!(backend.products.as_ref(), vec![item.clone()].as_slice());
         for boundary in [
             None,
             Some(eew_domain::MonotonicTimestamp::from_nanos(999_999_999)),
@@ -4068,8 +4076,8 @@ mod tests {
             "motion_processing_started",
             "lease_clock_basis",
         ] {
-            backend.products = vec![item.clone()];
-            backend.products[0]
+            backend.products = vec![item.clone()].into();
+            std::sync::Arc::make_mut(&mut backend.products)[0]
                 .payload
                 .as_object_mut()
                 .unwrap()
@@ -4383,7 +4391,7 @@ mod tests {
         let backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
             connection: crate::client::Connection::Compatible,
-            products: vec![item.clone()],
+            products: vec![item.clone()].into(),
             latest_publication_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(
                 1_000_000_000,
             )),
@@ -4398,7 +4406,7 @@ mod tests {
             Projected::from_backend(&backend, received + std::time::Duration::from_secs(30));
         assert!(crate::scene::map_bounds(&expired).unwrap().is_none());
         assert!(crate::scene::map_projection(&expired, camera.as_ref()).is_none());
-        assert_eq!(backend.products, vec![item]);
+        assert_eq!(backend.products.as_ref(), vec![item].as_slice());
         assert_eq!(expired.display_withheld_count(), 1);
     }
 

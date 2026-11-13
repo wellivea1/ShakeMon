@@ -22,6 +22,7 @@ eew-source.workspace = true
 eew-station.workspace = true
 # The encoder is a real dependency, not a test one: the synthetic session a
 # tester is handed is written by this crate, and the suite opens what it writes.
+flate2.workspace = true
 miniseed-rs.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }

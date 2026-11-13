@@ -64,24 +64,66 @@ fn failed_forward_batch_preserves_cursor_and_running_state() {
     let mut backend = service();
     backend.mode = BackendMode::ArchiveReplay;
     backend.run_state = ClockRunState::Running;
-    backend.archive_detections = vec![
-        crate::scenario::ScheduledProduct {
-            at_ns: 1,
-            operation: Operation::Upsert,
-            envelope: feed(&backend, 2),
-        },
-        crate::scenario::ScheduledProduct {
-            at_ns: 2,
-            operation: Operation::Upsert,
-            envelope: feed(&backend, 1),
-        },
-    ]
-    .into();
+    backend.archive_detections = crate::replay_schedule::retain(
+        vec![
+            crate::scenario::ScheduledProduct {
+                at_ns: 1,
+                operation: Operation::Upsert,
+                envelope: feed(&backend, 2),
+            },
+            crate::scenario::ScheduledProduct {
+                at_ns: 2,
+                operation: Operation::Upsert,
+                envelope: feed(&backend, 1),
+            },
+        ],
+        &|| false,
+    )
+    .unwrap();
     let before = products(&backend);
     let sequence = backend.store.sequence();
     assert!(backend.advance_to(crate::scenario::DURATION_NS).is_err());
     assert_eq!(backend.position_ns, 0);
     assert_eq!(backend.run_state, ClockRunState::Running);
+    assert_eq!(backend.store.sequence(), sequence);
+    assert_eq!(products(&backend), before);
+}
+
+#[test]
+fn retained_decode_failure_after_valid_mutation_aborts_forward_and_reset() {
+    let mut backend = service();
+    backend.mode = BackendMode::ArchiveReplay;
+    backend.run_state = ClockRunState::Running;
+    backend.archive_detections = crate::replay_schedule::retain(
+        vec![
+            crate::ScheduledProduct {
+                at_ns: 1,
+                operation: Operation::Upsert,
+                envelope: feed(&backend, 2),
+            },
+            crate::ScheduledProduct {
+                at_ns: 2,
+                operation: Operation::Upsert,
+                envelope: feed(&backend, 3),
+            },
+        ],
+        &|| false,
+    )
+    .unwrap();
+    std::sync::Arc::get_mut(&mut backend.archive_detections).unwrap()[1].corrupt_for_test();
+    let before = products(&backend);
+    let sequence = backend.store.sequence();
+    let epoch = backend.stream_epoch.clone();
+    let counter = backend.message_counter;
+    assert!(backend.advance_to(crate::scenario::DURATION_NS).is_err());
+    assert_eq!(backend.position_ns, 0);
+    assert_eq!(backend.run_state, ClockRunState::Running);
+    assert_eq!(backend.message_counter, counter);
+    assert_eq!(backend.store.sequence(), sequence);
+    assert_eq!(products(&backend), before);
+    assert!(backend.reset_stream(2).is_err());
+    assert_eq!(backend.position_ns, 0);
+    assert_eq!(backend.stream_epoch, epoch);
     assert_eq!(backend.store.sequence(), sequence);
     assert_eq!(products(&backend), before);
 }
@@ -184,19 +226,22 @@ fn replay_cut_over_delta_capacity_uses_a_validated_same_epoch_snapshot() {
     first.product_id = identity("replay.first").unwrap();
     let mut second = first.clone();
     second.product_id = identity("replay.second").unwrap();
-    backend.archive_detections = vec![
-        crate::scenario::ScheduledProduct {
-            at_ns: 1,
-            operation: Operation::Upsert,
-            envelope: first.clone(),
-        },
-        crate::scenario::ScheduledProduct {
-            at_ns: 2,
-            operation: Operation::Upsert,
-            envelope: second.clone(),
-        },
-    ]
-    .into();
+    backend.archive_detections = crate::replay_schedule::retain(
+        vec![
+            crate::scenario::ScheduledProduct {
+                at_ns: 1,
+                operation: Operation::Upsert,
+                envelope: first.clone(),
+            },
+            crate::scenario::ScheduledProduct {
+                at_ns: 2,
+                operation: Operation::Upsert,
+                envelope: second.clone(),
+            },
+        ],
+        &|| false,
+    )
+    .unwrap();
     let mut reducer = eew_protocol::ClientReducer::new(backend.limits);
     let published = |mut snapshot: eew_protocol::Snapshot| {
         snapshot.backend_publication = Some(eew_protocol::BackendPublication::host_unqualified(

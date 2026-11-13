@@ -173,6 +173,13 @@ impl DetectionRun {
         &self.scheduled
     }
 
+    /// Transfer the original schedule after source and post-event consumers
+    /// finish borrowing this run. Retained magnitude windows are then dropped.
+    #[must_use]
+    pub fn into_scheduled(self) -> Vec<ScheduledProduct> {
+        self.scheduled
+    }
+
     #[must_use]
     pub const fn summary(&self) -> &DetectionRunSummary {
         &self.summary
@@ -227,6 +234,74 @@ impl DetectionRun {
                 ),
             },
         }
+    }
+}
+
+// Private source inputs have a deliberately narrower contract than the public
+// complete schedule. Motion remains in the retained schedule for its consumers.
+pub(crate) trait SourceDetections {
+    fn summary(&self) -> &DetectionRunSummary;
+    fn source_products(&self) -> &[ScheduledProduct];
+    fn magnitude_windows(&self) -> &[crate::station_motion::MagnitudeWaveformWindow];
+}
+
+impl SourceDetections for DetectionRun {
+    fn summary(&self) -> &DetectionRunSummary {
+        &self.summary
+    }
+    fn source_products(&self) -> &[ScheduledProduct] {
+        &self.scheduled
+    }
+    fn magnitude_windows(&self) -> &[crate::station_motion::MagnitudeWaveformWindow] {
+        DetectionRun::magnitude_windows(self)
+    }
+}
+
+pub(crate) struct PreparedDetection<S> {
+    scheduled: S,
+    summary: DetectionRunSummary,
+    magnitude_windows: Vec<crate::station_motion::MagnitudeWaveformWindow>,
+}
+
+impl PreparedDetection<crate::replay_schedule::RetainedSchedule> {
+    pub(crate) fn schedule_view(&self) -> crate::replay_schedule::ScheduleView<'_> {
+        crate::replay_schedule::PreparationSchedule::view(&self.scheduled)
+    }
+    pub(crate) fn release_source_inputs(&mut self) {
+        self.scheduled.release_source_inputs();
+        self.magnitude_windows = Vec::new();
+    }
+}
+
+impl<S> PreparedDetection<S> {
+    pub(crate) fn summary(&self) -> &DetectionRunSummary {
+        &self.summary
+    }
+    pub(crate) fn into_schedule(self) -> S {
+        self.scheduled
+    }
+    fn unavailable(context: RunContext, reason: String) -> Self
+    where
+        S: Default,
+    {
+        let original = DetectionRun::unavailable(context, reason);
+        Self {
+            scheduled: S::default(),
+            summary: original.summary,
+            magnitude_windows: original.magnitude_windows,
+        }
+    }
+}
+
+impl SourceDetections for PreparedDetection<crate::replay_schedule::RetainedSchedule> {
+    fn summary(&self) -> &DetectionRunSummary {
+        &self.summary
+    }
+    fn source_products(&self) -> &[ScheduledProduct] {
+        self.scheduled.source_products()
+    }
+    fn magnitude_windows(&self) -> &[crate::station_motion::MagnitudeWaveformWindow] {
+        &self.magnitude_windows
     }
 }
 
@@ -382,9 +457,49 @@ pub(crate) fn run_cancellable(
     session_origin: ProtocolTimestamp,
     descriptor: &crate::historical::HistoricalSession,
     archive: &crate::archive::ArchiveRead,
-    mut observe_frame: impl FnMut(&eew_core::DetectorInputFrame),
+    observe_frame: impl FnMut(&eew_core::DetectorInputFrame),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<DetectionRun, BackendError> {
+    let run = run_into::<Vec<ScheduledProduct>>(
+        producer,
+        session_origin,
+        descriptor,
+        archive,
+        observe_frame,
+        cancelled,
+    )?;
+    Ok(DetectionRun {
+        scheduled: run.scheduled,
+        summary: run.summary,
+        magnitude_windows: run.magnitude_windows,
+    })
+}
+
+pub(crate) fn run_prepared(
+    producer: &ProducerIdentity,
+    session_origin: ProtocolTimestamp,
+    descriptor: &crate::historical::HistoricalSession,
+    archive: &crate::archive::ArchiveRead,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PreparedDetection<crate::replay_schedule::RetainedSchedule>, BackendError> {
+    run_into(
+        producer,
+        session_origin,
+        descriptor,
+        archive,
+        |_| {},
+        cancelled,
+    )
+}
+
+fn run_into<S: crate::replay_schedule::PreparationSchedule>(
+    producer: &ProducerIdentity,
+    session_origin: ProtocolTimestamp,
+    descriptor: &crate::historical::HistoricalSession,
+    archive: &crate::archive::ArchiveRead,
+    mut observe_frame: impl FnMut(&eew_core::DetectorInputFrame),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PreparedDetection<S>, BackendError> {
     crate::preparation::checkpoint(cancelled)?;
     let records: Vec<Arc<NormalizedWaveformRecord>> = archive.normalized().to_vec();
     let records_admitted = u64::try_from(archive.records_read()).unwrap_or(u64::MAX);
@@ -423,17 +538,17 @@ pub(crate) fn run_cancellable(
     };
     let prepared = match descriptor.prepare_expected_stream_registry() {
         Ok(prepared) => prepared,
-        Err(error) => return Ok(DetectionRun::unavailable(context, error.to_string())),
+        Err(error) => return Ok(PreparedDetection::unavailable(context, error.to_string())),
     };
     context.required_streams = u64::try_from(prepared.required_streams).unwrap_or(u64::MAX);
     context.optional_streams = u64::try_from(prepared.optional_streams).unwrap_or(u64::MAX);
     context.descriptor_registry_sha256 = Some(prepared.descriptor_registry_sha256.clone());
     context.coverage_registry_sha256 = Some(prepared.registry.summary().registry_sha256.clone());
     if let Err(reason) = validate_declared_geometry(&prepared, &records) {
-        return Ok(DetectionRun::unavailable(context, reason));
+        return Ok(PreparedDetection::unavailable(context, reason));
     }
     if records_beyond_limit != 0 {
-        return Ok(DetectionRun::unavailable(
+        return Ok(PreparedDetection::unavailable(
             context,
             concat!(
                 "the session exceeded the bounded scientific record limit; ",
@@ -443,7 +558,7 @@ pub(crate) fn run_cancellable(
         ));
     }
     if records.is_empty() {
-        return Ok(DetectionRun::unavailable(
+        return Ok(PreparedDetection::unavailable(
             context,
             "the session contained no normalized scientific records".to_owned(),
         ));
@@ -461,7 +576,7 @@ pub(crate) fn run_cancellable(
         }
     }
     if owned.is_empty() {
-        return Ok(DetectionRun::unavailable(
+        return Ok(PreparedDetection::unavailable(
             context,
             "the session contained no normalized required-stream records".to_owned(),
         ));
@@ -485,7 +600,7 @@ pub(crate) fn run_cancellable(
 
     let mut processor = StationProcessor::new(StationProcessorConfig::unselected(), build_detector)
         .map_err(station_failed)?;
-    let mut scheduled = Vec::new();
+    let mut scheduled = S::default();
     let mut motion = crate::station_motion::Publisher::new(
         producer,
         descriptor,
@@ -495,11 +610,13 @@ pub(crate) fn run_cancellable(
     let mut candidates = 0_u64;
     let mut picks = 0_u64;
     let session_start_nanos = session_origin.utc().unix_nanos();
-    for frame in result.frames() {
+    let replay = result.summary().clone();
+    let frames_consumed = result.frames().len();
+    for frame in result.into_frames() {
         crate::preparation::checkpoint(cancelled)?;
-        observe_frame(frame);
+        observe_frame(&frame);
         if let Some(publisher) = motion.as_mut() {
-            scheduled.extend(publisher.observe(frame)?);
+            scheduled.extend_products(publisher.observe(&frame)?, cancelled)?;
         }
         let created_utc = frame.summary().processing_completed_at_utc;
         let scheduled_at_ns = offset_ns(session_start_nanos, created_utc.unix_nanos());
@@ -511,10 +628,10 @@ pub(crate) fn run_cancellable(
             eew_domain::ServerReceiptTimestamp::new(created_utc),
             frame.summary().processing_completed_at_monotonic,
         );
-        let outcome = processor.observe(frame, &clock).map_err(station_failed)?;
+        let outcome = processor.observe(&frame, &clock).map_err(station_failed)?;
         for candidate in outcome.candidates() {
             candidates = candidates.saturating_add(1);
-            scheduled.push(ScheduledProduct {
+            scheduled.push_product(ScheduledProduct {
                 at_ns: scheduled_at_ns,
                 operation: Operation::Upsert,
                 envelope: candidate_envelope(
@@ -526,11 +643,11 @@ pub(crate) fn run_cancellable(
                     candidate,
                 )
                 .map_err(station_failed)?,
-            });
+            })?;
         }
         for pick in outcome.picks() {
             picks = picks.saturating_add(1);
-            scheduled.push(ScheduledProduct {
+            scheduled.push_product(ScheduledProduct {
                 at_ns: scheduled_at_ns,
                 operation: Operation::Upsert,
                 envelope: pick_envelope(
@@ -542,17 +659,17 @@ pub(crate) fn run_cancellable(
                     pick,
                 )
                 .map_err(station_failed)?,
-            });
+            })?;
         }
     }
+    drop(processor);
     if let Some(publisher) = motion.as_mut() {
-        scheduled.extend(publisher.finish()?);
+        scheduled.extend_products(publisher.finish()?, cancelled)?;
     }
     // Event-time order, so a replay releases them in the order they happened
     // rather than in the order the frames were processed.
-    scheduled.sort_by_key(|product| product.at_ns);
+    scheduled.sort_products();
 
-    let replay = result.summary();
     let statistics = replay.pipeline_statistics.clone();
     let maximum_recordization_wait_nanos = replay
         .groups
@@ -571,25 +688,26 @@ pub(crate) fn run_cancellable(
         .map(|publisher| std::mem::take(&mut publisher.magnitude_windows))
         .unwrap_or_default();
     magnitude_windows.sort_by_key(|window| (window.at_ns, window.instrument_group));
+    let mut motion_summary = motion.map(|publisher| publisher.summary);
     let (nowcast_products, nowcast_summary) =
-        crate::nowcast::run(producer, descriptor, &scheduled)?;
-    scheduled.extend(nowcast_products);
-    scheduled.sort_by_key(|product| product.at_ns);
-    if let Some(publisher) = motion.as_mut()
-        && publisher.summary.direct_nowcast.is_some()
+        crate::nowcast::run(producer, descriptor, scheduled.view(), cancelled)?;
+    scheduled.extend_products(nowcast_products, cancelled)?;
+    scheduled.sort_products();
+    if let Some(summary) = motion_summary.as_mut()
+        && summary.direct_nowcast.is_some()
     {
-        publisher.summary.direct_nowcast = Some(nowcast_summary);
+        summary.direct_nowcast = Some(nowcast_summary);
     }
-    Ok(DetectionRun {
+    Ok(PreparedDetection {
         magnitude_windows,
         scheduled,
         summary: DetectionRunSummary {
-            station_motion: motion.map(|publisher| publisher.summary),
+            station_motion: motion_summary,
             schema_version: summary_schema(context.station_processing),
             station_processing: context.station_processing,
             frames_consumed: context
                 .station_processing
-                .map(|_| u64::try_from(result.frames().len()).unwrap_or(u64::MAX)),
+                .map(|_| u64::try_from(frames_consumed).unwrap_or(u64::MAX)),
             runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
             scientific_path_available: true,
             scientific_path_unavailable_reason: None,

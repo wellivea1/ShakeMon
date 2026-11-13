@@ -80,6 +80,9 @@ pub struct ReconstructionFile {
     software: ContentHash,
     _lease: File,
     state: Mutex<WriterState>,
+    // Serialize acknowledgement across connection replacement. Cancellation
+    // before admission starts no disk job; an admitted job keeps this permit.
+    checkpoint_serial: Arc<tokio::sync::Mutex<()>>,
 }
 impl ReconstructionFile {
     pub fn open(
@@ -126,6 +129,7 @@ impl ReconstructionFile {
                 busy: false,
                 blocked: false,
             }),
+            checkpoint_serial: Arc::new(tokio::sync::Mutex::new(())),
         });
         Ok((file, checkpoint))
     }
@@ -228,6 +232,13 @@ impl ReconstructionFile {
         if let Ok(mut state) = self.state.lock() {
             state.blocked = true;
         }
+    }
+    pub(crate) async fn serial_checkpoint(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.checkpoint_serial.clone().lock_owned().await
+    }
+    #[cfg(test)]
+    pub(crate) fn writing(&self) -> bool {
+        self.state.lock().unwrap().busy
     }
     fn replace(
         &self,

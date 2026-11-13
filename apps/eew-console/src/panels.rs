@@ -803,8 +803,16 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
                         .as_deref()
                         .unwrap_or(format::UNAVAILABLE),
                 );
+                let queued = backend
+                    .deliveries
+                    .iter()
+                    .filter(|delivery| delivery.phase == crate::client::delivery::Phase::Queued)
+                    .count();
+                if queued > 0 {
+                    field(ui, "Queued", &queued.to_string());
+                }
                 if backend.pending_commands > 0 {
-                    field(ui, "Pending", &backend.pending_commands.to_string());
+                    field(ui, "Awaiting reply", &backend.pending_commands.to_string());
                 }
             });
     });

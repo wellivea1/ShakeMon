@@ -36,14 +36,14 @@ use crate::{
 #[test]
 fn cooperative_cancellation_returns_no_partial_coverage_result() -> Result<(), Box<dyn Error>> {
     let archive = TestArchive::new()?;
-    let metadata = snapshot("CANCL")?;
-    let records = station_records(&archive, &metadata, "CANCL", 800, 100, 1)?;
+    let metadata = snapshot("CNL01")?;
+    let records = station_records(&archive, &metadata, "CNL01", 800, 100, 1)?;
     let limits = CausalArchiveReplayLimits::default();
     let plan = plan_causal_archive_replay(records, limits)?;
     let calls = std::cell::Cell::new(0);
     let result = crate::run_coverage_watermark_replay_cancellable(
         plan,
-        registry_for(&metadata, &["CANCL"])?,
+        registry_for(&metadata, &["CNL01"])?,
         pipeline_config()?,
         limits,
         &|| {

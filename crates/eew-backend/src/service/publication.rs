@@ -72,12 +72,19 @@ impl BackendService {
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, false, false, false)
+        self.publish_cut(batch.into_iter().map(Ok), false, false, false)
     }
 
     pub(super) fn publish_replay(
         &mut self,
         batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
+    ) -> Result<Option<Delta>, BackendError> {
+        self.publish_cut(batch.into_iter().map(Ok), true, false, false)
+    }
+
+    pub(super) fn publish_replay_try(
+        &mut self,
+        batch: impl IntoIterator<Item = Result<(Operation, ProductEnvelope), BackendError>>,
     ) -> Result<Option<Delta>, BackendError> {
         self.publish_cut(batch, true, false, false)
     }
@@ -86,19 +93,19 @@ impl BackendService {
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, false, true, false)
+        self.publish_cut(batch.into_iter().map(Ok), false, true, false)
     }
 
     pub(super) fn publish_viewport_cut(
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, false, false, true)
+        self.publish_cut(batch.into_iter().map(Ok), false, false, true)
     }
 
     fn publish_cut(
         &mut self,
-        batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
+        batch: impl IntoIterator<Item = Result<(Operation, ProductEnvelope), BackendError>>,
         replay: bool,
         persist_sites: bool,
         presentation: bool,
@@ -121,13 +128,18 @@ impl BackendService {
             if presentation {
                 // Include every current envelope, with conservative existing
                 // header/publication reserve, without cloning a whole snapshot.
-                let bytes = self.store.products().into_iter().fold(
-                    8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES,
-                    |sum, p| {
-                        sum.saturating_add(super::receipts::size(p))
-                            .saturating_add(1)
-                    },
-                );
+                let bytes =
+                    tracing::debug_span!("viewport_complete_state_preflight").in_scope(|| {
+                        self.store
+                            .encoded_product_bytes()
+                            .checked_add(self.store.len())
+                            .and_then(|bytes| {
+                                bytes.checked_add(
+                                    8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES,
+                                )
+                            })
+                            .ok_or_else(|| error("complete snapshot capacity count overflow"))
+                    })?;
                 if bytes as u64 > self.limits.maximum_message_bytes {
                     return Err(error(
                         "current viewport state exceeds complete snapshot capacity",
@@ -180,7 +192,7 @@ impl BackendService {
 
     fn prepare_publication(
         &mut self,
-        batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
+        batch: impl IntoIterator<Item = Result<(Operation, ProductEnvelope), BackendError>>,
         replay: bool,
     ) -> Result<Option<Delta>, BackendError> {
         let previous_sequence = self.store.sequence();
@@ -190,7 +202,8 @@ impl BackendService {
             snapshot: false,
             replay,
         };
-        for (operation, product) in batch {
+        for item in batch {
+            let (operation, product) = item?;
             self.stage_change(&mut changes, operation, product)?;
         }
         let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);

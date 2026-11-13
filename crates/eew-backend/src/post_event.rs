@@ -6,7 +6,7 @@ use crate::{
 };
 use eew_domain::UtcTimestamp;
 use eew_products::{
-    ground_motion_v2::{STATION_MOTION_SCHEMA, StationMotionObservation},
+    ground_motion_v2::StationMotionObservation,
     post_event::{METHOD, QUALIFICATION, ReviewCounts, ReviewPeak, SCHEMA, StationMotionReview},
 };
 use eew_protocol::{
@@ -62,6 +62,22 @@ pub(crate) fn run_cancellable(
     detection: &DetectionRun,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ReviewRun, BackendError> {
+    run_products(
+        producer,
+        descriptor,
+        detection.summary(),
+        crate::replay_schedule::ScheduleView::Original(detection.scheduled()),
+        cancelled,
+    )
+}
+
+pub(crate) fn run_products(
+    producer: &ProducerIdentity,
+    descriptor: &HistoricalSession,
+    summary: &crate::detection::DetectionRunSummary,
+    products: crate::replay_schedule::ScheduleView<'_>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReviewRun, BackendError> {
     crate::preparation::checkpoint(cancelled)?;
     let enabled = descriptor
         .station_motion_development
@@ -81,7 +97,6 @@ pub(crate) fn run_cancellable(
     if !enabled {
         return Ok(result);
     }
-    let summary = detection.summary();
     if !summary.scientific_path_available || summary.records_beyond_limit != 0 {
         result.summary.unavailable_reason = Some("complete_scientific_run_unavailable");
         return Ok(result);
@@ -89,10 +104,12 @@ pub(crate) fn run_cancellable(
     let start = UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos).map_err(failed)?;
     let end = UtcTimestamp::from_unix_nanos(descriptor.end_exclusive_unix_nanos).map_err(failed)?;
     let mut groups: BTreeMap<String, Held> = BTreeMap::new();
-    for scheduled in detection.scheduled().iter().filter(|s| {
-        s.operation == Operation::Upsert
-            && s.envelope.payload_schema_version == STATION_MOTION_SCHEMA
-    }) {
+    for index in 0..products.len() {
+        crate::preparation::checkpoint(cancelled)?;
+        if products.motion_operation(index)? != Some(Operation::Upsert) {
+            continue;
+        }
+        let scheduled = products.read(index)?;
         let envelope = &scheduled.envelope;
         let motion: StationMotionObservation =
             serde_json::from_value(envelope.payload.clone()).map_err(failed)?;

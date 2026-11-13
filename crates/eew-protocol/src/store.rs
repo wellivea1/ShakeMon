@@ -92,12 +92,14 @@ pub enum Applied {
 struct CurrentProduct {
     envelope: ProductEnvelope,
     sequence: Sequence,
+    encoded_bytes: usize,
 }
 
 /// The backend's authoritative view of every product.
 #[derive(Debug)]
 pub struct ProductStore {
     current: BTreeMap<OpaqueId, CurrentProduct>,
+    product_bytes: usize,
     journal: RevisionJournal,
     batch: Option<Batch>,
 }
@@ -105,6 +107,7 @@ pub struct ProductStore {
 #[derive(Debug)]
 struct Batch {
     updates: BTreeMap<OpaqueId, CurrentProduct>,
+    product_bytes: usize,
     entries: VecDeque<PreparedJournalEntry>,
     update_bytes: BTreeMap<OpaqueId, usize>,
     journal_bytes: usize,
@@ -133,11 +136,19 @@ impl ProductStore {
             if store.current.contains_key(&id) {
                 return Err(StoreError::DuplicateInitialProduct { product_id: id });
             }
+            let encoded_bytes = serde_json::to_vec(&envelope)
+                .map_err(|_| JournalError::EntryEncoding)?
+                .len();
+            store.product_bytes = store
+                .product_bytes
+                .checked_add(encoded_bytes)
+                .ok_or(JournalError::EntryEncoding)?;
             store.current.insert(
                 id,
                 CurrentProduct {
                     envelope,
                     sequence: store.journal.last_sequence(),
+                    encoded_bytes,
                 },
             );
         }
@@ -149,6 +160,7 @@ impl ProductStore {
     pub const fn new(journal: RevisionJournal) -> Self {
         Self {
             current: BTreeMap::new(),
+            product_bytes: 0,
             journal,
             batch: None,
         }
@@ -192,6 +204,32 @@ impl ProductStore {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Exact JSON envelope bytes in the current or prospective product cut.
+    /// Snapshot headers, array separators and publication reserves are separate.
+    #[must_use]
+    pub fn encoded_product_bytes(&self) -> usize {
+        self.batch
+            .as_ref()
+            .map_or(self.product_bytes, |batch| batch.product_bytes)
+    }
+
+    fn revised_product_bytes(
+        &self,
+        product_id: &OpaqueId,
+        encoded_bytes: usize,
+    ) -> Result<usize, StoreError> {
+        let previous = self
+            .batch
+            .as_ref()
+            .and_then(|batch| batch.updates.get(product_id))
+            .or_else(|| self.current.get(product_id))
+            .map_or(0, |held| held.encoded_bytes);
+        self.encoded_product_bytes()
+            .checked_sub(previous)
+            .and_then(|bytes| bytes.checked_add(encoded_bytes))
+            .ok_or_else(|| JournalError::EntryEncoding.into())
     }
 
     /// One product's current envelope, whatever its lifecycle.
@@ -339,15 +377,19 @@ impl ProductStore {
             });
         }
 
+        if let Some(batch) = &self.batch
+            && batch.mutations >= batch.maximum_mutations
+        {
+            return Err(StoreError::BatchMutationLimit {
+                maximum: batch.maximum_mutations,
+            });
+        }
+        let prepared = self
+            .journal
+            .prepare_append(self.sequence(), operation, envelope.clone())?;
+        let encoded_bytes = prepared.bytes;
+        let product_bytes = self.revised_product_bytes(&envelope.product_id, encoded_bytes)?;
         if let Some(batch) = &mut self.batch {
-            if batch.mutations >= batch.maximum_mutations {
-                return Err(StoreError::BatchMutationLimit {
-                    maximum: batch.maximum_mutations,
-                });
-            }
-            let prepared =
-                self.journal
-                    .prepare_append(batch.sequence, operation, envelope.clone())?;
             let bytes = batch
                 .bytes
                 .saturating_sub(*batch.update_bytes.get(&envelope.product_id).unwrap_or(&0))
@@ -377,7 +419,11 @@ impl ProductStore {
                 .insert(envelope.product_id.clone(), prepared.bytes);
             batch.updates.insert(
                 envelope.product_id.clone(),
-                CurrentProduct { envelope, sequence },
+                CurrentProduct {
+                    envelope,
+                    sequence,
+                    encoded_bytes,
+                },
             );
             batch.entries.push_back(prepared);
             batch.journal_bytes = journal_bytes;
@@ -388,14 +434,25 @@ impl ProductStore {
                 }
             }
             batch.bytes = bytes;
+            batch.product_bytes = product_bytes;
             batch.sequence = sequence;
             return Ok(Applied::Recorded(sequence));
         }
-        let sequence = self.journal.append(operation, envelope.clone())?;
+        self.journal
+            .retained_bytes()
+            .checked_add(prepared.bytes)
+            .ok_or(JournalError::EntryEncoding)?;
+        let sequence = prepared.entry.sequence;
+        self.journal.commit_prepared(prepared);
         self.current.insert(
             envelope.product_id.clone(),
-            CurrentProduct { envelope, sequence },
+            CurrentProduct {
+                envelope,
+                sequence,
+                encoded_bytes,
+            },
         );
+        self.product_bytes = product_bytes;
         Ok(Applied::Recorded(sequence))
     }
 
@@ -412,6 +469,7 @@ impl ProductStore {
         }
         self.batch = Some(Batch {
             updates: BTreeMap::new(),
+            product_bytes: self.product_bytes,
             entries: VecDeque::new(),
             update_bytes: BTreeMap::new(),
             journal_bytes: 0,
@@ -448,6 +506,7 @@ impl ProductStore {
     fn commit_batch_cut(&mut self, retire_history: bool) -> Result<(), StoreError> {
         self.validate_batch_commit()?;
         let batch = self.batch.take().ok_or(StoreError::BatchNotOpen)?;
+        self.product_bytes = batch.product_bytes;
         for (id, product) in batch.updates {
             self.current.insert(id, product);
         }
@@ -486,6 +545,98 @@ mod tests {
 
     fn id(value: &str) -> OpaqueId {
         OpaqueId::new("test", value).expect("valid identifier")
+    }
+
+    fn assert_cached_bytes_match_json(store: &ProductStore) {
+        let expected: usize = store
+            .products()
+            .into_iter()
+            .map(|product| serde_json::to_vec(product).expect("JSON").len())
+            .sum();
+        assert_eq!(store.encoded_product_bytes(), expected);
+    }
+
+    #[test]
+    fn cached_product_bytes_follow_staged_revisions_and_whole_cut_commit() {
+        let mut store = store();
+        assert_cached_bytes_match_json(&store);
+        store
+            .apply(Operation::Upsert, envelope("a", 1, Lifecycle::Active))
+            .expect("initial");
+        store
+            .apply(Operation::Upsert, envelope("c", 1, Lifecycle::Active))
+            .expect("unchanged");
+        assert_cached_bytes_match_json(&store);
+        let original_sequence = store.journal().last_sequence();
+        store.begin_batch(4, 100_000).expect("batch");
+        let mut revised = envelope("a", 2, Lifecycle::Active);
+        revised.payload = serde_json::json!({"text": "測定 \"\\\n", "negative_zero": -0.0});
+        store
+            .apply(Operation::Upsert, revised.clone())
+            .expect("revision");
+        assert_cached_bytes_match_json(&store);
+        let first_bytes = store.encoded_product_bytes();
+        assert_eq!(
+            store.apply(Operation::Upsert, revised).expect("duplicate"),
+            Applied::AlreadyPresent
+        );
+        assert_eq!(store.encoded_product_bytes(), first_bytes);
+        store
+            .apply(Operation::Upsert, envelope("a", 3, Lifecycle::Active))
+            .expect("same ID again");
+        store
+            .apply(Operation::Upsert, envelope("b", 1, Lifecycle::Active))
+            .expect("new ID");
+        assert_cached_bytes_match_json(&store);
+        assert_eq!(store.journal().last_sequence(), original_sequence);
+        store.commit_batch_retiring_history().expect("whole cut");
+        assert!(store.journal().is_empty());
+        assert_cached_bytes_match_json(&store);
+        let final_product = envelope("b", 2, Lifecycle::Final);
+        store
+            .apply(Operation::Finalize, final_product)
+            .expect("terminal");
+        assert_cached_bytes_match_json(&store);
+    }
+
+    #[test]
+    fn cached_product_bytes_import_and_abort_preserve_original_and_terminal_cut() {
+        let original = envelope("a", 1, Lifecycle::Active);
+        let terminal = envelope("t", 1, Lifecycle::Final);
+        let mut store = ProductStore::with_initial_products(
+            RevisionJournal::new(id("service.1"), id("epoch.1"), 16).expect("journal"),
+            vec![original.clone(), terminal],
+        )
+        .expect("import");
+        assert_cached_bytes_match_json(&store);
+        let original_bytes = store.encoded_product_bytes();
+        store.begin_batch(2, 100_000).expect("batch");
+        store
+            .apply(Operation::Upsert, envelope("b", 1, Lifecycle::Active))
+            .expect("staged");
+        assert_cached_bytes_match_json(&store);
+        let mut conflicting = original.clone();
+        conflicting.payload = serde_json::json!({"conflict": true});
+        assert!(store.apply(Operation::Upsert, conflicting).is_err());
+        assert!(matches!(store.commit_batch(), Err(StoreError::BatchFailed)));
+        store.abort_batch();
+        assert_eq!(store.encoded_product_bytes(), original_bytes);
+        assert_eq!(store.get(&id("a")), Some(&original));
+        assert!(store.get(&id("b")).is_none());
+        assert_cached_bytes_match_json(&store);
+    }
+
+    #[test]
+    fn cached_product_bytes_overflow_refuses_before_store_or_journal_mutation() {
+        let mut store = store();
+        store.product_bytes = usize::MAX;
+        assert!(matches!(
+            store.apply(Operation::Upsert, envelope("a", 1, Lifecycle::Active)),
+            Err(StoreError::Journal(crate::JournalError::EntryEncoding))
+        ));
+        assert!(store.is_empty());
+        assert!(store.journal().is_empty());
+        assert_eq!(store.sequence(), crate::Sequence::ORIGIN);
     }
 
     #[test]

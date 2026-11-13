@@ -68,6 +68,149 @@ async fn next(connection: &mut Connection) -> Emission {
         .unwrap()
 }
 
+#[test]
+fn connection_closure_during_checkpoint_preserves_reconnect_and_writer_order() {
+    for (replacement, deadline) in [(false, false), (true, false), (false, true)] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let (file, absent) = crate::reconstruction::ReconstructionFile::open(
+                &temp.path().join("private-replay.json"),
+                eew_domain::ContentHash::from_bytes([3; 32]),
+            )
+            .unwrap();
+            let mut backend = BackendService::new_with_site_registry(
+                "service.demo.1",
+                "epoch.demo.1",
+                producer(),
+                origin(),
+                limits(),
+                crate::SiteRegistry::load_local_file(temp.path().join("private-sites.json"), 32)
+                    .unwrap(),
+            )
+            .unwrap();
+            backend
+                .attach_reconstruction_file(file.clone(), absent)
+                .unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let occupying = tokio::task::spawn_blocking(move || {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .unwrap();
+            });
+            entered_rx.await.unwrap();
+            let (owner, task) = ExecutionHandle::spawn(backend);
+            let (server, mut client) = tokio::io::duplex(8192);
+            let handle = owner.clone();
+            let serving =
+                tokio::spawn(async move { session::serve_owned(server, &handle, None).await });
+            crate::write_frame(
+                &mut client,
+                &LogicalMessage::ClientHello(Box::new(hello())),
+                crate::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let greeting: LogicalMessage =
+                crate::read_frame(&mut client, crate::DEFAULT_MAX_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            assert!(matches!(greeting, LogicalMessage::ServerHello(_)));
+            wait_for(|| file.writing()).await;
+            let prior = if !replacement {
+                drop(client);
+                assert!(serving.await.unwrap().is_ok());
+                None
+            } else {
+                // Keep A open: connecting B must cancel A's pending writer.
+                Some((client, serving))
+            };
+            let (server, mut client) = tokio::io::duplex(8192);
+            let handle = owner.clone();
+            let serving =
+                tokio::spawn(async move { session::serve_owned(server, &handle, None).await });
+            crate::write_frame(
+                &mut client,
+                &LogicalMessage::ClientHello(Box::new(hello())),
+                crate::DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let greeting: LogicalMessage =
+                crate::read_frame(&mut client, crate::DEFAULT_MAX_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            assert!(matches!(greeting, LogicalMessage::ServerHello(_)));
+            if let Some((prior_client, prior_serving)) = prior {
+                assert!(matches!(
+                    prior_serving.await.unwrap(),
+                    Err(SessionError::OutputLagged)
+                ));
+                drop(prior_client);
+            }
+            if deadline {
+                // The orphaned acknowledgement still has its original five-
+                // second deadline. A genuine timeout must remain fatal even
+                // if the blocking disk operation eventually succeeds.
+                let refusal: LogicalMessage = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    crate::read_frame(&mut client, crate::DEFAULT_MAX_FRAME_BYTES),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(matches!(refusal, LogicalMessage::ProtocolError(error)
+                    if error.error.category == eew_protocol::ErrorCategory::StorageFailure
+                    && error.error.recoverability == eew_protocol::Recoverability::Fatal));
+                assert!(matches!(
+                    serving.await.unwrap(),
+                    Err(SessionError::Reconstruction(_))
+                ));
+                drop(client);
+                release_tx.send(()).unwrap();
+                occupying.await.unwrap();
+                wait_for(|| !file.writing()).await;
+                drop(owner);
+                let mut finished = task.await.unwrap();
+                assert!(
+                    file.start(&finished.reconstruction_checkpoint().unwrap().unwrap())
+                        .is_err(),
+                    "late success must not clear a real timeout latch"
+                );
+                return;
+            }
+            release_tx.send(()).unwrap();
+            occupying.await.unwrap();
+            let snapshot: LogicalMessage = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::read_frame(&mut client, crate::DEFAULT_MAX_FRAME_BYTES),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                matches!(snapshot, LogicalMessage::Snapshot(_)),
+                "successful pending checkpoint must not latch the shared file"
+            );
+            drop(client);
+            assert!(serving.await.unwrap().is_ok());
+            drop(owner);
+            let mut finished = task.await.unwrap();
+            file.start(&finished.reconstruction_checkpoint().unwrap().unwrap())
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+}
+
 #[tokio::test]
 async fn blocked_transport_does_not_stop_owner_and_reconnect_has_exact_native_state() {
     use tokio::io::AsyncReadExt;
@@ -767,7 +910,36 @@ async fn admitted_open_survives_connection_change_and_new_client_receives_only_n
     assert!(
         matches!(&completed.messages[0],LogicalMessage::Snapshot(s) if s.mode==eew_protocol::BackendMode::ArchiveReplay)
     );
+    let LogicalMessage::Snapshot(activated) = &completed.messages[0] else {
+        unreachable!("checked activation snapshot");
+    };
+    let mut step = command("survives.advance", CommandType::Step);
+    step.expected_stream_epoch = activated.stream_epoch.clone();
+    step.arguments.step_duration_ns = Some(7_000_000_000);
     drop(completed);
+    owner.command(current.generation, step).await.unwrap();
+    let advanced = next(&mut current).await;
+    let LogicalMessage::Delta(cut) = &advanced.messages[0] else {
+        panic!("native replay advance");
+    };
+    let (sequence, clock) = (cut.sequence, cut.clock);
+    assert_eq!(clock.replay_position_ns, Some(7_000_000_000));
+    drop(advanced);
+    let mut retry = request.clone();
+    retry.message_id = identity("message.survives.retry-after-progress").unwrap();
+    owner.command(current.generation, retry).await.unwrap();
+    let recovered = next(&mut current).await;
+    assert_eq!(recovered.messages.len(), 2);
+    let LogicalMessage::Snapshot(snapshot) = &recovered.messages[0] else {
+        panic!("retry must recover the current cut rather than replay the activation");
+    };
+    assert_eq!(snapshot.sequence, sequence);
+    assert_eq!(snapshot.clock, clock);
+    assert!(
+        matches!(&recovered.messages[1], LogicalMessage::CommandResult(result)
+        if result.command_id == request.command_id && result.status == CommandStatus::Completed)
+    );
+    drop(recovered);
     drop(current);
     drop(owner);
     let mut finished = task.await.unwrap();

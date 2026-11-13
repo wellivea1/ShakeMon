@@ -178,7 +178,7 @@ pub(crate) fn run_system_cancellable(
     producer: &ProducerIdentity,
     descriptor: &HistoricalSession,
     archive: &ArchiveRead,
-    detection: &DetectionRun,
+    detection: &impl crate::detection::SourceDetections,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SourceRun, BackendError> {
     crate::preparation::checkpoint(cancelled)?;
@@ -261,7 +261,7 @@ pub(crate) fn run_system_cancellable(
     }
     let mut candidates = BTreeMap::new();
     for product in detection
-        .scheduled()
+        .source_products()
         .iter()
         .filter(|product| product.envelope.product_kind == ProductKind::DetectionObservation)
     {
@@ -276,7 +276,7 @@ pub(crate) fn run_system_cancellable(
     }
     let mut timeline: BTreeMap<u64, Vec<Observation>> = BTreeMap::new();
     for product in detection
-        .scheduled()
+        .source_products()
         .iter()
         .filter(|product| product.envelope.product_kind == ProductKind::PhasePick)
     {

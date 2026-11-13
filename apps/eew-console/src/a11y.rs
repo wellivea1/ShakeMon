@@ -64,7 +64,7 @@ mod tests {
         let backend = crate::client::BackendView {
             connection: crate::client::Connection::Compatible,
             mode: Some(eew_protocol::BackendMode::LiveShadow),
-            products: vec![health],
+            products: vec![health].into(),
             authentication_sha256: Some(eew_protocol::Sha256Hex::parse(&"a".repeat(64)).unwrap()),
             ..Default::default()
         };
@@ -93,7 +93,7 @@ mod tests {
         let backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
             connection: crate::client::Connection::Compatible,
-            products: vec![crate::projection::development_station_health_for_tests()],
+            products: vec![crate::projection::development_station_health_for_tests()].into(),
             ..Default::default()
         };
         let projected =

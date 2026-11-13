@@ -162,17 +162,48 @@ The native wgpu viewport is saved as PNG and the console closes. Existing files
 are refused; capture times out after 30 seconds. Omit the field/cell options for
 the overview. These screenshots are inspection/demo evidence.
 
+For native frame CPU measurements, use `--frame-report 300`. Add
+`--frame-report-running` to deliberately seek the bundled offline demo to T+1 s
+and request backend-owned playback. The JSON includes the measured clock range,
+sequence range and observed product-buffer changes; check these before treating
+the run as active publication. Interrupted measurements carry an explicit error.
+The default measures replay end; live and archive reports name their actual mode.
+Reports use `eew.frame-report/2`, identify the report-driven repaint cadence,
+and exclude GPU completion and display/input latency. Counts must be 1–100000;
+invalid or repeated report flags fail before launch. A run that has not finished
+within 45 seconds returns a partial error report on its next UI update.
+
 To review the Sites workspace, add `--screenshot-view sites` (or `map-sites`
 for its map inspector), select an existing
 backend-published site with `--screenshot-site SITE_ID`, and choose
 `--screenshot-site-tab overview|arrivals|motion|policy|review|details`.
 Capture selection does not edit the site registry. Details screenshots include
 exact private coordinates; use authored site fixtures for shareable UI reviews.
+The capture destination also accepts `map`, `products`, `stations`, `waveforms`
+and `lineage`. Add `--screenshot-focus navigation` to review that destination's
+keyboard focus ring in the actual viewport. This requests UI focus, not a
+physical keyboard or assistive-technology qualification.
+To inspect actual IPC loss or recovery, use `--screenshot-connection lost` or
+`reconnected` without `--frame-report`, then stop/restart the local backend.
+These wait for an observed disconnect; receipts retain the service/epoch at
+the screenshot request. The same 30-second capture deadline applies.
 
 Historical sessions require locally available, permitted waveform data and the
 matching metadata/provenance. The repository contains no general provider
 waveform corpus. A station candidate or phase pick is not an associated event.
 Use eewd or eewctl with --help for their command-line options.
+
+Prepared historical schedules retain losslessly compressed original products,
+with a 256 MiB budget for compressed bodies and entry metadata and a 16 MiB
+decoded-body limit per product. Exceeding either limit refuses the complete
+preparation before replacing the active session. Playback decodes due products
+inside the publication transaction. These retention limits do not bound the
+earlier scientific preparation peak or qualify whole-application memory use.
+Preparation compacts station products as they are generated and releases processed
+frames. Original candidate/pick inputs remain until source estimation finishes;
+their serialized size is charged against the budget while held. This charge is
+a capacity proxy, not an allocation bound. Derived nowcast, source and post-event
+stages still build their own output vectors before compaction.
 
 Historical-session schema 3 additionally accepts SHA-256-pinned
 `external_stp_phases` file references. The bounded Rust reader retains original

@@ -70,7 +70,8 @@ impl BackendService {
             // Everything the replay had already reached. A rebuilt stream must
             // show the state at this instant, and a detection that had been
             // released is part of it.
-            for (operation, envelope) in self.detections_through(target) {
+            for item in self.detections_through(target) {
+                let (operation, envelope) = item?;
                 next_store.apply(operation, envelope)?;
             }
         }

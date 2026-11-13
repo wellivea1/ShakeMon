@@ -1,0 +1,175 @@
+//! Coordinate the console's session, recovery and replaceable viewport intents.
+
+use crate::client::{BackendClient, BackendView, Connection, Request, delivery::Phase};
+use eew_protocol::{CommandStatus, OpaqueId};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(crate) struct UiRequests {
+    session: Option<String>,
+    session_command: Option<OpaqueId>,
+    recovery: Option<(RecoveryKey, Option<OpaqueId>)>,
+    viewport_key: Option<ViewportKey>,
+    viewports: BTreeMap<String, Option<OpaqueId>>,
+    pub(crate) failure: Option<&'static str>,
+}
+
+#[derive(Eq, PartialEq)]
+struct RecoveryKey {
+    service: Option<String>,
+    epoch: Option<String>,
+    snapshot: bool,
+}
+#[derive(Eq, PartialEq)]
+struct ViewportKey {
+    service: Option<String>,
+    epoch: Option<String>,
+    window: (i64, i64),
+    points: u32,
+}
+
+impl UiRequests {
+    pub(crate) fn new(session: Option<String>) -> Self {
+        Self {
+            session,
+            ..Default::default()
+        }
+    }
+
+    /// True means at least one intent needs another admission attempt.
+    pub(crate) fn service(&mut self, client: &BackendClient, backend: &BackendView) -> bool {
+        let mut retry = false;
+        if let Some(id) = &self.session_command {
+            match backend.delivery(id) {
+                Some(Phase::Acknowledged(CommandStatus::Completed)) => {
+                    self.session = None;
+                    self.session_command = None;
+                }
+                Some(
+                    Phase::Failed
+                    | Phase::Superseded
+                    | Phase::Acknowledged(
+                        CommandStatus::Failed | CommandStatus::Rejected | CommandStatus::Superseded,
+                    ),
+                )
+                | None => {
+                    self.failure = Some(
+                        "Session request failed or its tracking expired; verify backend state before opening again.",
+                    );
+                    self.session = None;
+                    self.session_command = None;
+                }
+                _ => {}
+            }
+        }
+        if backend.connection.is_current()
+            && self.session_command.is_none()
+            && let Some(path) = &self.session
+        {
+            self.session_command = client.request(Request::OpenSession(path.clone()));
+            retry |= self.session_command.is_none();
+        }
+
+        let recovering = matches!(
+            backend.connection,
+            Connection::CatchingUp | Connection::Resnapshotting
+        );
+        if !recovering {
+            self.recovery = None;
+        } else {
+            let key = RecoveryKey {
+                service: backend.service_instance_id.clone(),
+                epoch: backend.stream_epoch.clone(),
+                snapshot: backend.connection == Connection::Resnapshotting,
+            };
+            if self
+                .recovery
+                .as_ref()
+                .is_none_or(|(prior, _)| *prior != key)
+            {
+                self.recovery = Some((key, None));
+            }
+            if let Some((key, command)) = &mut self.recovery {
+                if command.as_ref().is_some_and(|id| {
+                    matches!(
+                        backend.delivery(id),
+                        None | Some(
+                            Phase::Failed
+                                | Phase::Superseded
+                                | Phase::Acknowledged(
+                                    CommandStatus::Failed
+                                        | CommandStatus::Rejected
+                                        | CommandStatus::Superseded
+                                )
+                        )
+                    )
+                }) {
+                    *command = None;
+                }
+                if command.is_none() {
+                    *command = client.request(if key.snapshot {
+                        Request::Resnapshot
+                    } else {
+                        Request::CatchUp(backend.sequence)
+                    });
+                    retry |= command.is_none();
+                }
+            }
+        }
+        retry
+    }
+
+    /// Retain per-channel admission, so one full queue cannot suppress the
+    /// unadmitted portion or cause already-admitted channels to be duplicated.
+    pub(crate) fn viewports(
+        &mut self,
+        client: &BackendClient,
+        backend: &BackendView,
+        channels: &[String],
+        window: (i64, i64),
+        points: u32,
+    ) -> bool {
+        let key = ViewportKey {
+            service: backend.service_instance_id.clone(),
+            epoch: backend.stream_epoch.clone(),
+            window,
+            points,
+        };
+        if self.viewport_key.as_ref() != Some(&key) {
+            self.viewport_key = Some(key);
+            self.viewports.clear();
+        }
+        self.viewports.retain(|source, _| channels.contains(source));
+        let mut retry = false;
+        for source in channels {
+            let command = self.viewports.entry(source.clone()).or_default();
+            if command.is_none() {
+                *command = client.request(Request::Viewport {
+                    canonical_source: source.clone(),
+                    start_unix_nanos: window.0,
+                    end_exclusive_unix_nanos: window.1,
+                    maximum_points: points,
+                });
+                retry |= command.is_none();
+            } else if command.as_ref().is_some_and(|id| {
+                matches!(
+                    backend.delivery(id),
+                    Some(
+                        Phase::Failed
+                            | Phase::Superseded
+                            | Phase::Acknowledged(
+                                CommandStatus::Failed
+                                    | CommandStatus::Rejected
+                                    | CommandStatus::Superseded
+                            )
+                    )
+                )
+            }) {
+                self.failure = Some(
+                    "A waveform request failed or was superseded; inspect the waveform window before relying on its completeness.",
+                );
+            }
+        }
+        retry
+    }
+}

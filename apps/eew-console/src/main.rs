@@ -17,12 +17,14 @@ mod alerts;
 mod client;
 mod context;
 mod field_ui;
+mod frame_report;
 mod glyphs;
 mod map_interaction;
 mod motion_ui;
 mod paint;
 mod panels;
 mod projection;
+mod requests;
 mod scene;
 mod screenshot;
 mod site_fields;
@@ -30,6 +32,8 @@ mod site_ui;
 mod theme;
 mod views;
 mod waveform_view;
+
+use frame_report::FrameReport;
 
 use eew_products::grid::Grid;
 use eew_viz::{
@@ -58,6 +62,12 @@ static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceL
 
 fn main() -> eframe::Result<()> {
     let _started = PROCESS_START.get_or_init(std::time::Instant::now);
+    frame_report::validate_arguments(std::env::args().skip(1)).map_err(|error| {
+        eframe::Error::AppCreation(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error,
+        )))
+    })?;
     let context_glyph_review = context_glyph_review_argument();
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a
@@ -253,171 +263,6 @@ impl eframe::App for ContextGlyphReview {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
             .show(ctx, |ui| self.map(ui));
-    }
-}
-
-/// Frame CPU times, collected when the console is asked to measure itself.
-///
-/// Bounded by construction: it collects exactly the number of frames it was
-/// asked for and then reports and exits. An accumulator that grew for as long
-/// as the console ran would be the unbounded backlog section 11 forbids.
-struct FrameReport {
-    /// Seconds of CPU per frame, as eframe measured them.
-    samples: Vec<f32>,
-    wanted: usize,
-    /// Frames to discard before measuring.
-    ///
-    /// The first frames build font atlases and upload textures once. Including
-    /// them would report a start-up cost as a steady-state frame time.
-    warmup: usize,
-    first_frame: Option<std::time::Duration>,
-    /// Whether the measurement run has asked the backend for its heaviest
-    /// bundled replay frame.
-    ///
-    /// Measuring the empty T+0 canvas would miss the scientific field and the
-    /// offline context this budget is supposed to cover.
-    representative_requested: bool,
-    /// Whether the report has already been written.
-    ///
-    /// A close request is not instant, so frames keep arriving after it. Two
-    /// reports of one run would be two answers to one question.
-    reported: bool,
-}
-
-impl FrameReport {
-    /// Frames discarded before measurement begins.
-    const WARMUP: usize = 60;
-
-    fn new(wanted: usize) -> Self {
-        Self {
-            samples: Vec::with_capacity(wanted),
-            wanted,
-            warmup: Self::WARMUP,
-            first_frame: None,
-            representative_requested: false,
-            reported: false,
-        }
-    }
-
-    /// Returns one request to seek to the representative replay-end frame.
-    fn take_representative_seek(&mut self, session_ready: bool) -> bool {
-        if self.representative_requested || !session_ready {
-            return false;
-        }
-        self.representative_requested = true;
-        true
-    }
-
-    /// Records one frame. Returns true when the report is complete.
-    fn record(&mut self, cpu_seconds: Option<f32>, representative_ready: bool) -> bool {
-        if self.reported {
-            return false;
-        }
-        if self.first_frame.is_none() {
-            self.first_frame = PROCESS_START.get().map(std::time::Instant::elapsed);
-        }
-        if !representative_ready {
-            return false;
-        }
-        if self.warmup > 0 {
-            self.warmup -= 1;
-            return false;
-        }
-        if let Some(seconds) = cpu_seconds {
-            self.samples.push(seconds);
-        }
-        if self.samples.len() < self.wanted {
-            return false;
-        }
-        self.reported = true;
-        true
-    }
-
-    /// Writes the distribution as JSON.
-    ///
-    /// A dropped write is not reported: the caller is a measurement run whose
-    /// output has already gone nowhere if the stream is closed, and there is
-    /// nothing useful to do about it from inside a frame callback.
-    fn write(&self, out: &mut impl std::io::Write) {
-        drop(writeln!(out, "{}", self.render()));
-        drop(out.flush());
-    }
-
-    /// The distribution, as JSON.
-    fn render(&self) -> String {
-        let mut sorted = self.samples.clone();
-        sorted.sort_by(f32::total_cmp);
-        let at = |fraction: f64| -> f64 {
-            if sorted.is_empty() {
-                return 0.0;
-            }
-            #[expect(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the sample count is bounded by the requested frame count"
-            )]
-            let index =
-                ((fraction * sorted.len() as f64).ceil().max(1.0) as usize).min(sorted.len()) - 1;
-            f64::from(sorted[index]) * 1000.0
-        };
-        serde_json::json!({
-            "schema_version": "eew.frame-report/1",
-            "frames_measured": sorted.len(),
-            "warmup_frames_discarded": Self::WARMUP,
-            "representative_state": "bundled_replay_end_context_on",
-            "frame_cpu_ms": {
-                "p50": at(0.50),
-                "p95": at(0.95),
-                "max": sorted.last().map_or(0.0, |value| f64::from(*value) * 1000.0),
-            },
-            "viewport": "1280x800",
-            "cold_start_to_first_frame_ms": self
-                .first_frame
-                .map(|elapsed| elapsed.as_secs_f64() * 1000.0),
-        })
-        .to_string()
-    }
-}
-
-#[cfg(test)]
-mod frame_report_tests {
-    use super::FrameReport;
-
-    #[test]
-    fn measurement_waits_for_the_representative_frame_before_warmup() {
-        let mut report = FrameReport::new(1);
-
-        assert!(!report.record(Some(0.001), false));
-        assert_eq!(report.warmup, FrameReport::WARMUP);
-        assert!(report.samples.is_empty());
-
-        for _ in 0..FrameReport::WARMUP {
-            assert!(!report.record(Some(0.001), true));
-        }
-        assert!(report.record(Some(0.002), true));
-        assert_eq!(report.samples, [0.002]);
-    }
-
-    #[test]
-    fn representative_seek_is_requested_once_after_session_readiness() {
-        let mut report = FrameReport::new(1);
-
-        assert!(!report.take_representative_seek(false));
-        assert!(report.take_representative_seek(true));
-        assert!(!report.take_representative_seek(true));
-    }
-
-    #[test]
-    fn report_names_the_state_it_measured() {
-        let report = FrameReport::new(1);
-        let value: serde_json::Value = serde_json::from_str(&report.render()).expect("JSON");
-
-        assert_eq!(
-            value["representative_state"],
-            "bundled_replay_end_context_on"
-        );
-        assert_eq!(value["viewport"], "1280x800");
     }
 }
 
@@ -726,9 +571,10 @@ struct Console {
     /// The connection to the backend.
     client: client::BackendClient,
     /// What the backend last said, as of this frame.
-    backend: client::BackendView,
+    backend: std::sync::Arc<client::BackendView>,
     /// That state, projected into the products the scene builder draws.
     projected: projection::Projected,
+    projection_cache: projection::cache::ProjectionCache,
     /// Frame CPU times, when the console was asked to measure itself.
     ///
     /// `None` in an ordinary run: a console that always accumulated a vector of
@@ -746,10 +592,9 @@ struct Console {
     presentations: Vec<alerts::Presentation>,
     /// A session descriptor to open once the backend is reachable.
     ///
-    /// Taken once and cleared, so a reconnect does not reopen it: the backend
-    /// keeps the session across a console restart, and asking again would
-    /// re-verify material that is already open.
-    pending_session: Option<String>,
+    /// Retain unadmitted intents and track replies without repeating a session
+    /// open whose outcome became uncertain after transmission.
+    requests: requests::UiRequests,
     /// The channel selected in the waveform view.
     ///
     /// Shared with the map and the table rather than local to one surface: a
@@ -763,17 +608,6 @@ struct Console {
     selected_field: Option<String>,
     field_pinned: Option<eew_products::geometry::GeoPoint>,
     field_map_controls: bool,
-    /// The window and resolution the last viewport request asked for.
-    ///
-    /// Kept so a resize or a redraw does not re-ask for what is already on
-    /// screen: a request per frame would turn dragging a window edge into a
-    /// request storm the backend has to answer.
-    requested_window: Option<((i64, i64), u32)>,
-    /// Whether a recovery has already been asked for on this interruption.
-    ///
-    /// One request per interruption, not one per frame: a console that asked
-    /// sixty times a second would turn a recoverable gap into a flood.
-    recovery_requested: bool,
     /// Which destination the rail has selected.
     view: View,
     /// Which side pane is showing.
@@ -790,6 +624,8 @@ struct Console {
     pinned: Option<(u32, u32, Point)>,
     /// The transient target under the pointer.
     hovered: Option<Point>,
+    /// The current map canvas may receive shortcuts; focused controls own theirs.
+    map_keyboard_focus: Option<egui::Id>,
     /// The map viewport from the last frame, used to convert pointer positions.
     map_viewport: VizRect,
     /// Client-local camera fitted to the current scientific extent.
@@ -825,21 +661,24 @@ impl Console {
                 client::Wake::new(context.clone()),
                 backend_trust_arguments(std::env::args().skip(1)),
             ),
-            backend: client::BackendView::default(),
+            backend: std::sync::Arc::new(client::BackendView::default()),
             projected: projection::Projected::default(),
+            projection_cache: projection::cache::ProjectionCache::default(),
             frame_report: frame_report_argument().map(FrameReport::new),
             screenshot: screenshot::Capture::from_arguments(),
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
-            pending_session: session_argument(),
+            requests: requests::UiRequests::new(session_argument()),
             selected_channel: None,
             selected_motion: None,
             selected_field: None,
             field_pinned: None,
             field_map_controls: false,
-            requested_window: None,
-            recovery_requested: false,
-            view: View::Map,
+            view: if screenshot::argument("--screenshot-view").as_deref() == Some("waveforms") {
+                View::Waveforms
+            } else {
+                View::Map
+            },
             tab: SideTab::Layers,
             // Start with supporting detail collapsed so the scientific map
             // owns the first frame. The labelled edge tab and keyboard binding
@@ -850,6 +689,7 @@ impl Console {
             measure: Measure::Pga,
             pinned: None,
             hovered: None,
+            map_keyboard_focus: None,
             map_viewport: VizRect::new(0.0, 0.0, 1.0, 1.0),
             map_camera: None,
             map_camera_error: None,
@@ -1259,29 +1099,42 @@ impl Console {
 
     /// Translates key presses into actions using the table the overlay renders.
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let pressed: Vec<Action> = ctx.input(|input| {
-            BINDINGS
-                .iter()
-                .filter(|binding| {
-                    let Some(binding) = parse_binding(binding.keys) else {
-                        return false;
-                    };
-                    let shift_matches = binding
-                        .shift
-                        .is_none_or(|shift| input.modifiers.shift == shift);
-                    shift_matches
-                        && input.modifiers.ctrl == binding.control
-                        && !input.modifiers.alt
-                        && !input.modifiers.mac_cmd
-                        && input.key_pressed(binding.key)
-                })
-                .map(|binding| binding.action)
-                .collect()
-        });
+        let pressed = pressed_actions(ctx, self.map_keyboard_focus);
+        if !pressed.is_empty() {
+            ctx.request_repaint();
+        }
         for action in pressed {
             self.apply(action);
         }
     }
+}
+
+/// Actions available to the console after focused widgets handle their input.
+fn pressed_actions(ctx: &egui::Context, canvas: Option<egui::Id>) -> Vec<Action> {
+    let canvas_or_unfocused =
+        ctx.memory(|memory| memory.focused().is_none_or(|id| Some(id) == canvas));
+    ctx.input(|input| {
+        BINDINGS
+            .iter()
+            .filter(|binding| {
+                if !canvas_or_unfocused && binding.action != Action::ToggleShortcuts {
+                    return false;
+                }
+                let Some(binding) = parse_binding(binding.keys) else {
+                    return false;
+                };
+                let shift_matches = binding
+                    .shift
+                    .is_none_or(|shift| input.modifiers.shift == shift);
+                shift_matches
+                    && input.modifiers.ctrl == binding.control
+                    && !input.modifiers.alt
+                    && !input.modifiers.mac_cmd
+                    && input.key_pressed(binding.key)
+            })
+            .map(|binding| binding.action)
+            .collect()
+    })
 }
 
 /// Parses a binding's printed keys into an egui key and its shift state.
@@ -1328,7 +1181,7 @@ fn parse_binding(keys: &str) -> Option<ParsedBinding> {
 
 impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.handle_keys(ctx);
+        self.map_keyboard_focus = None;
         self.map_context.poll();
 
         // The backend's answer for this frame, taken once so every panel in it
@@ -1336,49 +1189,70 @@ impl eframe::App for Console {
         // a map that disagree by one delta.
         self.backend = self.client.view();
         let display_now = std::time::Instant::now();
-        self.projected = projection::Projected::from_backend(&self.backend, display_now);
-        if let Some(delay) = projection::live::next_repaint_after(&self.backend, display_now) {
+        self.projection_cache
+            .refresh(&self.backend, display_now, &mut self.projected);
+        if let Some(delay) = self.projection_cache.repaint_after(display_now) {
             ctx.request_repaint_after(delay);
         }
         self.site_ui.reconcile(&self.projected, &self.backend);
 
-        // Frame CPU usage describes the previous complete frame. Gate the
-        // samples on the state now held from that frame, and spend the warmup
-        // only after the backend has clamped the measurement run to replay end
-        // and the bundled context is available. This keeps the 1280x800 report
-        // representative of the populated map rather than the empty T+0
-        // canvas.
+        let context_ready = scene::map_bounds(&self.projected).is_ok_and(|bounds| bounds.is_some())
+            && self.map_context.ready().is_some();
         let live_report = self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow);
-        let report_session_ready =
-            self.backend.connection.is_current() && self.backend.position_s().is_some();
+        // Screenshot setup remains independent of whether a CPU report was requested.
         let report_representative_ready = (live_report && self.backend.connection.is_current()
             || self
                 .backend
                 .position_s()
                 .is_some_and(|position| position + f64::EPSILON >= self.replay_duration_s()))
-            && scene::map_bounds(&self.projected).is_ok_and(|bounds| bounds.is_some())
-            && self.map_context.ready().is_some();
+            && context_ready;
+        let replay_end = self.replay_duration_s();
+        let mut active_capture_ready = false;
         if let Some(report) = self.frame_report.as_mut() {
-            if !live_report && report.take_representative_seek(report_session_ready) {
-                self.client
-                    .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR)));
-            }
-            if report.record(frame.info().cpu_usage, report_representative_ready) {
-                // A measurement run reports and stops. It is not a mode the
-                // console can be left in. Written through a handle rather than
-                // `println!`, which this crate denies: a GUI that printed would
-                // be writing to a stream nobody is reading.
+            report.prepare(&self.backend, |request| self.client.request(request));
+            let ready = report.ready(&self.backend, replay_end) && context_ready;
+            active_capture_ready = ready && !self.projected.arrival_fields().is_empty();
+            if report.record(
+                frame.info().cpu_usage,
+                &self.backend,
+                ready,
+                ctx.viewport_rect().size(),
+            ) {
                 report.write(&mut std::io::stdout());
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            // Measuring a reactive renderer requires frames to measure.
             ctx.request_repaint();
         }
         self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
+        let waveform_capture_ready = self.view == View::Waveforms
+            && self.backend.connection.is_current()
+            && self.projected.session().is_some_and(|session| {
+                session["channels"].as_array().is_some_and(|channels| {
+                    !channels.is_empty()
+                        && channels.iter().all(|channel| {
+                            channel
+                                .as_str()
+                                .is_some_and(|source| self.projected.viewport(source).is_some())
+                        })
+                })
+            });
+        let capture_ready =
+            report_representative_ready || active_capture_ready || waveform_capture_ready;
         if let Some(capture) = self.screenshot.as_mut() {
-            if capture.take_setup(report_representative_ready) {
+            let capture_ready = capture.ready(
+                capture_ready,
+                self.map_context.ready().is_some(),
+                &self.backend,
+            );
+            if capture.take_setup(capture_ready) {
                 let capture_view = screenshot::argument("--screenshot-view");
                 let map_sites = capture_view.as_deref() == Some("map-sites");
+                if let Some(view) = capture_view.as_deref().and_then(View::for_capture) {
+                    self.view = view;
+                }
+                if screenshot::argument("--screenshot-focus").as_deref() == Some("navigation") {
+                    ctx.memory_mut(|memory| memory.request_focus(self.view.focus_id()));
+                }
                 if capture_view.as_deref() == Some("sites") || map_sites {
                     if map_sites {
                         self.tab = SideTab::Sites;
@@ -1411,7 +1285,7 @@ impl eframe::App for Console {
                     });
                 }
             }
-            capture.update(ctx, report_representative_ready);
+            capture.update(ctx, capture_ready, &self.backend);
         }
 
         // The router sees the same coherent state everything else does. A feed
@@ -1446,34 +1320,13 @@ impl eframe::App for Console {
             }
         }
 
-        // A session named on the command line is opened once, as soon as there
-        // is a backend to ask. Doing it here rather than at construction is
-        // what makes it survive the backend not being up yet.
-        if self.backend.connection.is_current()
-            && let Some(session) = self.pending_session.take()
-        {
-            self.client.request(client::Request::OpenSession(session));
+        if self.requests.service(&self.client, &self.backend) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-
-        // The reducer refused a delta and said what it needed. Acting on that
-        // is the console's half of the recovery: asking is how it gets told,
-        // and the alternative is sitting in "catching up" for ever.
-        if matches!(
-            self.backend.connection,
-            client::Connection::CatchingUp | client::Connection::Resnapshotting
-        ) && !self.recovery_requested
-        {
-            let request = if matches!(self.backend.connection, client::Connection::CatchingUp) {
-                client::Request::CatchUp(self.backend.sequence)
-            } else {
-                client::Request::Resnapshot
-            };
-            self.client.request(request);
-            self.recovery_requested = true;
-            ctx.request_repaint();
-        }
-        if self.backend.connection.is_current() {
-            self.recovery_requested = false;
+        if let Some(failure) = self.requests.failure {
+            egui::TopBottomPanel::top("request_delivery_failure").show(ctx, |ui| {
+                ui.label(egui::RichText::new(failure).color(paint(status::WARN)));
+            });
         }
 
         // The backend's monotonic replay motor advances science. Rendering
@@ -1501,12 +1354,127 @@ impl eframe::App for Console {
         }
         self.body(ctx);
         self.shortcut_overlay(ctx);
+        // Text fields and controls resolve focus and consume input before the
+        // canvas/global bindings run. A click-and-type frame must not leak a
+        // space into replay control or a letter into a layer toggle.
+        self.handle_keys(ctx);
     }
 }
 
 #[cfg(test)]
 mod binding_tests {
     use super::*;
+
+    fn key_event(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn every_navigation_destination_activates_from_focus_without_replaying() {
+        for destination in View::all() {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let mut current = View::Map;
+            let mut actions = Vec::new();
+            for events in [vec![], vec![key_event(egui::Key::Space)]] {
+                drop(ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        ctx.memory_mut(|memory| memory.request_focus(destination.focus_id()));
+                        egui::SidePanel::left("navigation-under-review").show(ctx, |ui| {
+                            views::nav_rail(ui, &mut current);
+                        });
+                        actions = pressed_actions(ctx, None);
+                    },
+                ));
+            }
+            assert_eq!(current, destination);
+            assert!(actions.is_empty(), "navigation also dispatched {actions:?}");
+            assert_eq!(View::for_capture(destination.label()), Some(destination));
+        }
+    }
+
+    #[test]
+    fn typing_in_a_focused_site_label_does_not_trigger_replay_or_layer_shortcuts() {
+        for (key, typed) in [
+            (egui::Key::Space, " "),
+            (egui::Key::I, "i"),
+            (egui::Key::P, "p"),
+        ] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            let id = egui::Id::new("site-label-under-review");
+            let mut label = String::from("North");
+            let mut actions = Vec::new();
+            for events in [
+                vec![],
+                vec![key_event(key), egui::Event::Text(typed.to_owned())],
+            ] {
+                drop(ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let response = ui.add(egui::TextEdit::singleline(&mut label).id(id));
+                            response.request_focus();
+                        });
+                        actions = pressed_actions(ctx, None);
+                    },
+                ));
+            }
+            assert!(
+                label.contains(typed),
+                "the field must still receive {typed:?}"
+            );
+            assert!(
+                actions.is_empty(),
+                "typing {typed:?} dispatched {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn focused_controls_own_space_while_canvas_shortcuts_remain_available() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let control = egui::Id::new("navigation-under-review");
+        let canvas = egui::Id::new("map-under-review");
+        for (focused, key, expected) in [
+            (control, egui::Key::Space, vec![]),
+            (control, egui::Key::F1, vec![Action::ToggleShortcuts]),
+            (canvas, egui::Key::Space, vec![Action::PlayPause]),
+        ] {
+            let mut actions = Vec::new();
+            for events in [vec![], vec![key_event(key)]] {
+                drop(ctx.run(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = ui.available_rect_before_wrap();
+                            ui.interact(rect, focused, egui::Sense::click())
+                                .request_focus();
+                        });
+                        actions = pressed_actions(ctx, Some(canvas));
+                    },
+                ));
+            }
+            assert_eq!(actions, expected);
+        }
+    }
 
     #[test]
     fn post_event_replay_control_reaches_model_ready_time_without_rewriting_raw_span() {
@@ -2066,7 +2034,7 @@ impl Console {
 
         // One request per channel per window, and only when the window changed.
         // Asking every frame would turn a resize into a request storm.
-        self.request_viewports(&channels, ui.available_width());
+        self.request_viewports(&channels, ui.available_width(), ui.ctx());
 
         let traces: Vec<waveform_view::Trace<'_>> = channels
             .iter()
@@ -2249,21 +2217,16 @@ impl Console {
         }
     }
 
-    /// Asks the backend for a viewport per channel, once per window.
-    fn request_viewports(&mut self, channels: &[String], width: f32) {
-        let points = nanos_points(width);
-        let window = self.waveform_window();
-        if self.requested_window == Some((window, points)) {
-            return;
-        }
-        self.requested_window = Some((window, points));
-        for source in channels {
-            self.client.request(client::Request::Viewport {
-                canonical_source: source.clone(),
-                start_unix_nanos: window.0,
-                end_exclusive_unix_nanos: window.1,
-                maximum_points: points,
-            });
+    /// Admit each channel independently and retain unqueued display intent.
+    fn request_viewports(&mut self, channels: &[String], width: f32, ctx: &egui::Context) {
+        if self.requests.viewports(
+            &self.client,
+            &self.backend,
+            channels,
+            self.waveform_window(),
+            nanos_points(width),
+        ) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -2305,6 +2268,7 @@ impl Console {
             } else {
                 egui::CursorIcon::Grab
             });
+        self.map_keyboard_focus = Some(response.id);
         self.hovered = response
             .hover_pos()
             .filter(|position| !map_controls_rect.contains(*position))

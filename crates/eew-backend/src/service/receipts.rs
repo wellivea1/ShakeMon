@@ -254,7 +254,26 @@ impl BackendService {
             ));
         }
         if let Some(reply) = retry.reply {
-            return Some((*reply).clone());
+            // A retry acknowledges the original effect. Re-publishing an old
+            // cut after intervening progress would roll a client backward.
+            // Include clock-only progress, which need not change sequence.
+            let cut = reply
+                .snapshot
+                .as_ref()
+                .map(|s| (&s.stream_epoch, s.sequence, &s.clock))
+                .or_else(|| {
+                    reply
+                        .delta
+                        .as_ref()
+                        .map(|d| (&d.stream_epoch, d.sequence, &d.clock))
+                });
+            if cut.is_some_and(|(epoch, sequence, clock)| {
+                *epoch == self.stream_epoch
+                    && sequence == self.store.sequence()
+                    && *clock == self.clock()
+            }) {
+                return Some((*reply).clone());
+            }
         }
         let snapshot = retry.had_state.then(|| self.snapshot());
         Some(CommandOutcome {

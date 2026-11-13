@@ -150,22 +150,32 @@ impl Drop for CheckpointWait {
 }
 
 async fn persist(checkpoint: Checkpoint) -> Result<(), SessionError> {
+    let serial = checkpoint.file.serial_checkpoint().await;
     let job = checkpoint
         .file
         .start(&checkpoint.record)
         .inspect_err(|_| checkpoint.file.latch())?;
-    let mut guard = CheckpointWait {
+    let guard = CheckpointWait {
         file: checkpoint.file,
         acknowledged: false,
     };
-    match tokio::time::timeout(WRITE_TIMEOUT, job).await {
-        Ok(Ok(result)) => {
-            guard.acknowledged = result.is_ok();
-            result.map_err(Into::into)
+    // Dropping the connection must not abandon an already submitted job's
+    // acknowledgement. Keep its bounded wait and serialization permit alive;
+    // a replacement connection waits without blocking the execution owner.
+    tokio::spawn(async move {
+        let _serial = serial;
+        let mut guard = guard;
+        match tokio::time::timeout(WRITE_TIMEOUT, job).await {
+            Ok(Ok(result)) => {
+                guard.acknowledged = result.is_ok();
+                result.map_err(Into::into)
+            }
+            Ok(Err(_)) => Err(crate::reconstruction::ReconstructionError::WriterUnavailable.into()),
+            Err(_) => Err(crate::reconstruction::ReconstructionError::Timeout.into()),
         }
-        Ok(Err(_)) => Err(crate::reconstruction::ReconstructionError::WriterUnavailable.into()),
-        Err(_) => Err(crate::reconstruction::ReconstructionError::Timeout.into()),
-    }
+    })
+    .await
+    .map_err(|_| crate::reconstruction::ReconstructionError::WriterUnavailable)?
 }
 
 fn storage_refusal(messages: &[LogicalMessage]) -> Result<Option<LogicalMessage>, SessionError> {

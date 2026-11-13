@@ -90,7 +90,7 @@ fn digest<T: Serialize>(value: &T) -> Result<String, BackendError> {
         Sha256::digest(serde_json::to_vec(value).map_err(error)?)
     ))
 }
-fn native(e: &ProductEnvelope) -> bool {
+pub(crate) fn native(e: &ProductEnvelope) -> bool {
     matches!(
         e.payload_schema_version.as_str(),
         eew_products::direct_motion::SCHEMA
