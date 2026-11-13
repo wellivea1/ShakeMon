@@ -63,7 +63,9 @@ pub use historical::{
     HistoricalTimingBasis, ReferenceKind, ScientificRegistryError, VerifiedFile, VerifiedSession,
 };
 pub use scenario::{BundledScenario, DURATION_NS, EVIDENCE_CLASS, NAME, ScheduledProduct};
-pub use service::{BackendService, CLOCK_UNCERTAINTY_NS, CommandOutcome, QUALIFICATION};
+pub use service::{
+    BackendService, CLOCK_UNCERTAINTY_NS, CommandOutcome, QUALIFICATION, RetentionStats,
+};
 pub use session::{ClientSession, Served, SessionError, client_hello};
 pub use site::{
     MAX_SITE_REGISTRY_BYTES, SITE_REGISTRY_SCHEMA, SiteRegistry, SiteRegistryError,

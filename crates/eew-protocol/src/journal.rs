@@ -205,6 +205,17 @@ impl RevisionJournal {
         }
     }
 
+    /// A complete presentation cut is delivered directly. Retire its entire
+    /// preceding catch-up prefix, requiring a complete snapshot for laggards.
+    pub(crate) fn retire_presentation_cut(&mut self, sequence: Sequence) {
+        debug_assert!(sequence >= self.last_sequence);
+        self.entries.clear();
+        self.entry_bytes.clear();
+        self.retained_bytes = 0;
+        self.last_sequence = sequence;
+        self.earliest_retained = sequence;
+    }
+
     fn evict_over_budget(&mut self) {
         while self.entries.len() > self.capacity
             || self

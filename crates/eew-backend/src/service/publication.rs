@@ -72,21 +72,28 @@ impl BackendService {
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, false, false)
+        self.publish_cut(batch, false, false, false)
     }
 
     pub(super) fn publish_replay(
         &mut self,
         batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, true, false)
+        self.publish_cut(batch, true, false, false)
     }
 
     pub(super) fn publish_site_cut(
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, false, true)
+        self.publish_cut(batch, false, true, false)
+    }
+
+    pub(super) fn publish_viewport_cut(
+        &mut self,
+        batch: Vec<(Operation, ProductEnvelope)>,
+    ) -> Result<Option<Delta>, BackendError> {
+        self.publish_cut(batch, false, false, true)
     }
 
     fn publish_cut(
@@ -94,6 +101,7 @@ impl BackendService {
         batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
         replay: bool,
         persist_sites: bool,
+        presentation: bool,
     ) -> Result<Option<Delta>, BackendError> {
         let (count, bytes) = if replay {
             (REPLAY_TRANSITION_MUTATIONS, REPLAY_TRANSITION_BYTES)
@@ -110,6 +118,22 @@ impl BackendService {
         let previous_counter = self.message_counter;
         let previous_snapshot = self.pending_resnapshot;
         let result = self.prepare_publication(batch, replay).and_then(|delta| {
+            if presentation {
+                // Include every current envelope, with conservative existing
+                // header/publication reserve, without cloning a whole snapshot.
+                let bytes = self.store.products().into_iter().fold(
+                    8192_usize + lifecycle_view::PUBLICATION_RESERVE_BYTES,
+                    |sum, p| {
+                        sum.saturating_add(super::receipts::size(p))
+                            .saturating_add(1)
+                    },
+                );
+                if bytes as u64 > self.limits.maximum_message_bytes {
+                    return Err(error(
+                        "current viewport state exceeds complete snapshot capacity",
+                    ));
+                }
+            }
             self.store.validate_batch_commit()?;
             if persist_sites {
                 self.validate_reconstruction_draft()?;
@@ -117,7 +141,12 @@ impl BackendService {
             }
             // No mutation or validation intervenes between preflight and commit.
             // Defend against a future violation after an external write.
-            if let Err(error) = self.store.commit_batch() {
+            let committed = if presentation {
+                self.store.commit_batch_retiring_history()
+            } else {
+                self.store.commit_batch()
+            };
+            if let Err(error) = committed {
                 if persist_sites {
                     self.sites.latch_recovery();
                 }

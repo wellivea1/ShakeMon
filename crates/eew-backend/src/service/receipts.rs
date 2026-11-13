@@ -15,6 +15,8 @@ use std::{
 pub(super) const MAX_COMPLETED_COMMANDS: usize = 4096;
 const METADATA_BYTES: usize = 4 * 1024 * 1024;
 const REPLY_BYTES: usize = 64 * 1024 * 1024;
+const VIEWPORT_REPLY_BYTES: usize = 16 * 1024 * 1024;
+const VIEWPORT_REPLIES: usize = 16;
 const RECEIPT_RESERVE: usize = 64 * 1024;
 
 struct Receipt {
@@ -24,6 +26,7 @@ struct Receipt {
     metadata_bytes: usize,
     reply_bytes: usize,
     had_state: bool,
+    viewport: bool,
 }
 
 pub(super) struct Retry {
@@ -37,6 +40,8 @@ pub(super) struct Retry {
 pub(super) struct Receipts {
     entries: BTreeMap<OpaqueId, Receipt>,
     reply_order: VecDeque<OpaqueId>,
+    viewport_order: VecDeque<OpaqueId>,
+    viewport_bytes: usize,
     metadata_bytes: usize,
     reply_bytes: usize,
 }
@@ -71,8 +76,13 @@ impl Receipts {
         };
         if let Some(old) = self.entries.remove(&command.command_id) {
             self.metadata_bytes -= old.metadata_bytes;
-            self.reply_bytes -= old.reply_bytes;
+            if old.viewport {
+                self.viewport_bytes -= old.reply_bytes;
+            } else {
+                self.reply_bytes -= old.reply_bytes;
+            }
             self.reply_order.retain(|id| id != &command.command_id);
+            self.viewport_order.retain(|id| id != &command.command_id);
         }
         let metadata_bytes = size(&(fingerprint, &outcome.result));
         // Backend results have bounded identities and a bounded refusal message.
@@ -86,23 +96,53 @@ impl Receipts {
         } else {
             0
         };
-        while self.reply_bytes.saturating_add(reply_bytes) > REPLY_BYTES {
-            let Some(expired) = self.reply_order.pop_front() else {
-                break;
-            };
-            if let Some(receipt) = self.entries.get_mut(&expired) {
-                self.reply_bytes -= receipt.reply_bytes;
-                receipt.reply_bytes = 0;
-                receipt.reply = None;
+        let viewport = command.command_type == eew_protocol::CommandType::RequestWaveformViewport;
+        let limit = if viewport {
+            VIEWPORT_REPLY_BYTES
+        } else {
+            REPLY_BYTES
+        };
+        let retain = has_state && reply_bytes <= limit;
+        if retain {
+            while if viewport {
+                self.viewport_bytes.saturating_add(reply_bytes) > limit
+                    || self.viewport_order.len() >= VIEWPORT_REPLIES
+            } else {
+                self.reply_bytes.saturating_add(reply_bytes) > limit
+            } {
+                let expired = if viewport {
+                    self.viewport_order.pop_front()
+                } else {
+                    self.reply_order.pop_front()
+                };
+                let Some(expired) = expired else {
+                    break;
+                };
+                if let Some(receipt) = self.entries.get_mut(&expired) {
+                    if receipt.viewport {
+                        self.viewport_bytes -= receipt.reply_bytes;
+                    } else {
+                        self.reply_bytes -= receipt.reply_bytes;
+                    }
+                    receipt.reply_bytes = 0;
+                    receipt.reply = None;
+                }
             }
         }
-        let retain = has_state && reply_bytes <= REPLY_BYTES;
         let reply = retain.then(|| Arc::new(outcome.clone()));
         let reply_bytes = if retain { reply_bytes } else { 0 };
         self.metadata_bytes += metadata_bytes;
-        self.reply_bytes += reply_bytes;
+        if viewport {
+            self.viewport_bytes += reply_bytes;
+        } else {
+            self.reply_bytes += reply_bytes;
+        }
         if retain {
-            self.reply_order.push_back(command.command_id.clone());
+            if viewport {
+                self.viewport_order.push_back(command.command_id.clone());
+            } else {
+                self.reply_order.push_back(command.command_id.clone());
+            }
         }
         self.entries.insert(
             command.command_id.clone(),
@@ -113,6 +153,7 @@ impl Receipts {
                 metadata_bytes,
                 reply_bytes,
                 had_state: has_state,
+                viewport,
             },
         );
     }
@@ -132,7 +173,7 @@ impl Write for Counter {
         Ok(())
     }
 }
-fn size(value: &impl Serialize) -> usize {
+pub(super) fn size(value: &impl Serialize) -> usize {
     let mut counter = Counter(0);
     if serde_json::to_writer(&mut counter, value).is_err() {
         usize::MAX
@@ -170,6 +211,24 @@ fn canonical(value: serde_json::Value) -> serde_json::Value {
 }
 
 impl BackendService {
+    /// Encoded retention accounting for local diagnostics; not an RSS measure.
+    #[must_use]
+    pub fn retention_stats(&self) -> super::RetentionStats {
+        super::RetentionStats {
+            journal_product_bytes: self.store.journal().retained_bytes(),
+            receipt_metadata_bytes: self.completed.metadata_bytes,
+            reply_data_bytes: self.completed.reply_bytes,
+            viewport_reply_bytes: self.completed.viewport_bytes,
+            viewport_reply_count: self.completed.viewport_order.len(),
+            current_viewport_product_bytes: self
+                .store
+                .products()
+                .into_iter()
+                .filter(|p| p.product_kind == eew_protocol::ProductKind::WaveformViewport)
+                .map(size)
+                .sum(),
+        }
+    }
     pub(super) fn reject_unadmitted(
         &mut self,
         command: &Command,
