@@ -1323,6 +1323,14 @@ impl eframe::App for Console {
         if self.requests.service(&self.client, &self.backend) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+        if self.requests.opening_session() {
+            egui::TopBottomPanel::top("opening_replay").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Opening replay… The current session remains visible.");
+                });
+            });
+        }
         if let Some(failure) = self.requests.failure {
             egui::TopBottomPanel::top("request_delivery_failure").show(ctx, |ui| {
                 ui.label(egui::RichText::new(failure).color(paint(status::WARN)));

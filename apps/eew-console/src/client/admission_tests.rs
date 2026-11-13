@@ -47,6 +47,7 @@ fn full_control_queue_preserves_session_intent_until_actual_admission() {
     let (client, incoming) = client();
     fill_controls(&client);
     let mut intents = UiRequests::new(Some("authored-session.json".to_owned()));
+    assert!(intents.opening_session());
     assert!(intents.service(&client, &client.view()));
     incoming.try_recv().unwrap().unwrap();
     assert!(!intents.service(&client, &client.view()));
@@ -295,6 +296,13 @@ fn session_completion_survives_snapshot_reconnect_and_is_not_reopened() {
     let mut intents = UiRequests::new(Some("fixture.json".to_owned()));
     assert!(!intents.service(&client, &client.view()));
     let queued = incoming.try_recv().unwrap().unwrap();
+    delivery::record(
+        Arc::make_mut(&mut client.view.lock().unwrap()),
+        queued.id,
+        delivery::Phase::Acknowledged(CommandStatus::Accepted),
+    );
+    assert!(!intents.service(&client, &client.view()));
+    assert!(intents.opening_session());
     {
         let mut guard = client.view.lock().unwrap();
         let view = Arc::make_mut(&mut guard);
@@ -306,6 +314,7 @@ fn session_completion_survives_snapshot_reconnect_and_is_not_reopened() {
         mark_snapshot_compatible(view);
     }
     assert!(!intents.service(&client, &client.view()));
+    assert!(!intents.opening_session());
     assert!(incoming.try_recv().unwrap().is_none());
 }
 
@@ -323,6 +332,7 @@ fn failed_session_is_explicit_and_not_reexecuted_after_transport_loss() {
     record_session_loss(&client.view, "outcome uncertain".to_owned());
     assert!(!intents.service(&client, &client.view()));
     assert!(intents.failure.is_some());
+    assert!(!intents.opening_session());
     mark_snapshot_compatible(Arc::make_mut(&mut client.view.lock().unwrap()));
     assert!(!intents.service(&client, &client.view()));
     assert!(incoming.try_recv().unwrap().is_none());
