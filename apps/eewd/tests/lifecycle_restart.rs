@@ -67,6 +67,7 @@ fn daemon_reopens_registered_lifecycle_without_reinitializing() -> Result<(), Bo
     #[cfg(not(windows))]
     let endpoint = temp
         .path()
+        .join("ipc")
         .join(format!("lifecycle-{nonce}.sock"))
         .to_string_lossy()
         .into_owned();
@@ -160,6 +161,7 @@ async fn authored_demo_expires_without_a_console_and_reconnect_snapshot_contains
     #[cfg(not(windows))]
     let endpoint = temp
         .path()
+        .join("ipc")
         .join(format!("demo-{nonce}.sock"))
         .to_string_lossy()
         .into_owned();

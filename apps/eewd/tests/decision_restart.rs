@@ -43,6 +43,7 @@ fn endpoint(temp: &Path) -> Result<String, Box<dyn Error>> {
     #[cfg(not(windows))]
     {
         Ok(temp
+            .join("ipc")
             .join(format!("decision-{nonce}.sock"))
             .to_string_lossy()
             .into_owned())

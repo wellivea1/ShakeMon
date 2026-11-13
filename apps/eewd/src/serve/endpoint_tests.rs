@@ -85,6 +85,13 @@ mod unix {
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     };
 
+    fn private_fixture() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private fixture")
+    }
+
     fn endpoint_name(path: &std::path::Path) -> &str {
         path.to_str().expect("UTF-8 fixture path")
     }
@@ -96,7 +103,7 @@ mod unix {
 
     #[tokio::test]
     async fn bind_preserves_files_directories_and_symlinks() {
-        let directory = tempfile::tempdir().expect("private fixture");
+        let directory = private_fixture();
         let target = directory.path().join("target");
         fs::write(&target, b"unrelated retained contents").expect("target");
         for kind in ["file", "directory", "symlink", "dangling-symlink"] {
@@ -119,7 +126,7 @@ mod unix {
 
     #[tokio::test]
     async fn bind_preserves_a_live_socket_and_its_connectivity() {
-        let directory = tempfile::tempdir().expect("private fixture");
+        let directory = private_fixture();
         let path = directory.path().join("live.sock");
         let listener = tokio::net::UnixListener::bind(&path).expect("original listener");
         let before = SocketIdentity::read(&path).unwrap();
@@ -137,7 +144,7 @@ mod unix {
 
     #[tokio::test]
     async fn stale_owned_socket_requires_deliberate_cleanup() {
-        let directory = tempfile::tempdir().expect("private fixture");
+        let directory = private_fixture();
         let path = directory.path().join("stale.sock");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let before = SocketIdentity::read(&path).unwrap();
@@ -150,9 +157,14 @@ mod unix {
 
     #[tokio::test]
     async fn drop_removes_its_own_socket_only() {
-        let directory = tempfile::tempdir().expect("private fixture");
-        let path = directory.path().join("owned.sock");
+        let directory = private_fixture();
+        let parent = directory.path().join("private");
+        let path = parent.join("owned.sock");
         let endpoint = Endpoint::bind(endpoint_name(&path)).expect("bind");
+        assert_eq!(
+            fs::metadata(parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -164,7 +176,7 @@ mod unix {
     #[tokio::test]
     async fn drop_preserves_replacement_files_sockets_directories_and_symlinks() {
         for kind in ["file", "socket", "directory", "symlink"] {
-            let directory = tempfile::tempdir().expect("private fixture");
+            let directory = private_fixture();
             let path = directory.path().join("replaced.sock");
             let endpoint = Endpoint::bind(endpoint_name(&path)).expect("bind original");
             fs::remove_file(&path).expect("unlink only the fixture's original socket");
@@ -197,7 +209,7 @@ mod unix {
 
     #[tokio::test]
     async fn unsafe_parent_permissions_do_not_delete_an_existing_socket() {
-        let directory = tempfile::tempdir().expect("private fixture");
+        let directory = private_fixture();
         let path = directory.path().join("retained.sock");
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let before = SocketIdentity::read(&path).unwrap();
@@ -212,7 +224,7 @@ mod unix {
 
     #[tokio::test]
     async fn parent_symlink_is_refused_without_creating_an_endpoint() {
-        let directory = tempfile::tempdir().expect("private fixture");
+        let directory = private_fixture();
         let target = directory.path().join("target");
         fs::create_dir(&target).unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
