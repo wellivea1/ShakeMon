@@ -3607,18 +3607,27 @@ async fn post_event_site_review_recovers_original_cut_refuses_tampering_and_dele
 #[tokio::test]
 async fn private_replay_checkpoint_reconstructs_original_science_and_policy_before_reconnect()
 -> Result<(), Box<dyn Error>> {
-    check_private_replay_reconstruction(false).await
+    check_private_replay_reconstruction(false, false).await
 }
 
 #[tokio::test]
 async fn private_replay_checkpoint_reconstructs_under_pressure_before_reconnect()
 -> Result<(), Box<dyn Error>> {
-    check_private_replay_reconstruction(true).await
+    check_private_replay_reconstruction(true, false).await
+}
+
+#[tokio::test]
+async fn private_replay_rejects_restored_history_exceeding_complete_snapshot_capacity()
+-> Result<(), Box<dyn Error>> {
+    check_private_replay_reconstruction(false, true).await
 }
 
 // Keep both complete recovery scenarios and their original assertions under
 // separate test deadlines; neither is a wall-clock performance measurement.
-async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<dyn Error>> {
+async fn check_private_replay_reconstruction(
+    pressure: bool,
+    narrow_recovery: bool,
+) -> Result<(), Box<dyn Error>> {
     use eew_backend::reconstruction::{ReconstructionCheckpoint, ReconstructionFile};
     use eew_backend::{ClientSession, read_frame, write_frame};
     use eew_protocol::{ClientReducer, LogicalMessage};
@@ -3651,19 +3660,20 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
         .join(format!("private-replay-{pressure}.json"));
     let producer = service()?.producer().clone();
     let build = producer.build.clone();
-    let construct = |epoch: &str| -> Result<BackendService, Box<dyn Error>> {
+    let construct_with_limits = |epoch: &str, capacity| -> Result<BackendService, Box<dyn Error>> {
         Ok(BackendService::new_with_site_registry(
             "service.test",
             epoch,
             producer.clone(),
             ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
-            limits(),
+            capacity,
             eew_backend::SiteRegistry::load_local_file(
                 &registry_path,
                 limits().maximum_monitored_sites,
             )?,
         )?)
     };
+    let construct = |epoch: &str| construct_with_limits(epoch, limits());
     let mut original = construct("epoch.test")?;
     let epoch = open(&mut original, &descriptor)?;
     let created = original.handle(&command_in(
@@ -3691,7 +3701,11 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
     assert_eq!(created.result.status, CommandStatus::Completed);
     let _ = seek_to(&mut original, &epoch, 49_000_000_000)?;
     if !pressure {
-        original.advance_to(49_000_000_001)?;
+        // Actual visited policy cuts grow original evaluation custody without
+        // changing the native scientific prefix or configuration.
+        for offset in 1..=if narrow_recovery { 10 } else { 1 } {
+            original.advance_to(49_000_000_000 + offset)?;
+        }
     }
     let software = eew_domain::ContentHash::from_bytes([9; 32]);
     let (writer, absent) = ReconstructionFile::open(&checkpoint_path, software)?;
@@ -3755,11 +3769,39 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
             .all(|r| custody.evaluation_for(r.basis.evaluation_sha256).is_some())
     );
     let cursor = original.position_ns();
+    let full_snapshot_bytes = serde_json::to_vec(&original.snapshot())?.len();
     drop(connected?);
     drop(original);
     drop(writer);
 
     let (writer, checkpoint) = ReconstructionFile::open(&checkpoint_path, software)?;
+    if narrow_recovery {
+        let mut capacity = limits();
+        capacity.maximum_message_bytes = u64::try_from(full_snapshot_bytes - 1)?;
+        let mut fresh = construct_with_limits("epoch.test", capacity)?;
+        let fresh_epoch = open(&mut fresh, &descriptor)?;
+        seek_to(&mut fresh, &fresh_epoch, cursor)?;
+        assert!(
+            serde_json::to_vec(&fresh.snapshot())?.len() + 4096 < full_snapshot_bytes - 1,
+            "fresh seek must fit; only restored visited-state history exceeds capacity"
+        );
+        let mut limited = construct_with_limits("epoch.narrow", capacity)?;
+        let before = limited.snapshot();
+        let refusal = limited.attach_reconstruction_file(writer.clone(), checkpoint);
+        assert!(
+            matches!(refusal, Err(eew_backend::BackendError::Publication { .. })),
+            "oversized restored state must be refused: {refusal:?}"
+        );
+        let after = limited.snapshot();
+        assert_eq!(after.products, before.products);
+        assert_eq!(after.clock, before.clock);
+        assert_eq!(after.mode, before.mode);
+        assert_eq!(after.sequence, before.sequence);
+        assert_eq!(after.stream_epoch, before.stream_epoch);
+        assert!(limited.reconstruction_file().is_none());
+        assert_eq!(fs::read(&checkpoint_path)?, bytes);
+        return Ok(());
+    }
     let mut restarted = construct("epoch.restarted")?;
     let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
     corrupted

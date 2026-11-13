@@ -736,6 +736,9 @@ impl BackendService {
         )
         .map_err(|_| failure("reconstruction replay rate invalid"))?;
         candidate.run_state = ClockRunState::Paused;
+        // Restored original policy/history bodies can exceed the fresh seek's
+        // evaluated cut. Admit the final recovery state before taking ownership.
+        candidate.validate_snapshot_cut()?;
         candidate.lifecycle = self.lifecycle.take();
         candidate.decisions = self.decisions.take();
         candidate.reconstruction_file = self.reconstruction_file.take();
