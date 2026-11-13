@@ -255,7 +255,6 @@ impl BackendService {
             feed,
             feed_revision,
             completed,
-            completed_order,
             message_counter,
             pending_resnapshot,
             lifecycle_view_stamp,

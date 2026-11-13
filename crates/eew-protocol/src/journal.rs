@@ -13,6 +13,10 @@ use crate::{
     identity::{OpaqueId, Sequence},
 };
 
+/// Default finite encoded-product retention for every newly constructed journal.
+/// Immutable scientific evidence and current products are separate owners.
+pub const DEFAULT_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+
 /// One accepted mutation at one sequence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JournalEntry {
@@ -94,7 +98,7 @@ impl RevisionJournal {
             entries: VecDeque::with_capacity(capacity.min(1024)),
             entry_bytes: VecDeque::with_capacity(capacity.min(1024)),
             retained_bytes: 0,
-            byte_limit: None,
+            byte_limit: Some(DEFAULT_RETAINED_BYTES),
             capacity,
             last_sequence: Sequence::ORIGIN,
             earliest_retained: Sequence::ORIGIN,

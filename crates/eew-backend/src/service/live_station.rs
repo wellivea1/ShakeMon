@@ -183,7 +183,6 @@ impl BackendService {
         self.feed = feed_envelope;
         self.feed_revision = next_feed;
         self.completed.clear();
-        self.completed_order.clear();
         self.position_ns = 0;
         self.run_state = ClockRunState::Paused;
         self.pending_resnapshot = true;

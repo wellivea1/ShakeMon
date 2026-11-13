@@ -83,7 +83,6 @@ impl BackendService {
         let old_epoch = std::mem::replace(&mut self.stream_epoch, next_epoch);
         let old_policy = self.site_policy.take();
         let old_completed = std::mem::take(&mut self.completed);
-        let old_order = std::mem::take(&mut self.completed_order);
         let old_lifecycle = self.lifecycle_view_stamp.take();
         let old_decision = self.decision_view_stamp.take();
         let old_context = self.owner_view_context.take();
@@ -176,7 +175,6 @@ impl BackendService {
             self.site_policy_epoch = old_policy_epoch;
             self.site_policy = old_policy;
             self.completed = old_completed;
-            self.completed_order = old_order;
             self.lifecycle_view_stamp = old_lifecycle;
             self.decision_view_stamp = old_decision;
             self.owner_view_context = old_context;
