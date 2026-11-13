@@ -1351,10 +1351,13 @@ fn source_intensity_details(ui: &mut Ui, projected: &Projected) {
 
 /// Every station observation, section 8.1's observation surface.
 pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
-    station_detection_history(ui, projected);
     station_motion_observations(ui, projected, clock_s);
     station_mmi_observations(ui, projected, clock_s);
     post_event_reviews(ui, projected);
+    egui::CollapsingHeader::new("Detection and pick history")
+        .id_salt("station-detection-history")
+        .default_open(projected.station_motion().is_empty() && projected.station_mmi().is_empty())
+        .show(ui, |ui| station_detection_history(ui, projected));
     let stations = projected.stations();
     if stations.is_empty() {
         if projected.station_motion().is_empty() && projected.post_event_reviews().is_empty() {
@@ -1772,7 +1775,7 @@ fn station_mmi_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
             mmi_value(&value.pgv)
         ))
         .id_salt(item.product_id.as_str())
-        .default_open(true)
+        .default_open(projected.station_mmi().len() == 1)
         .show(ui, |ui| {
             field(ui, "Revision", &item.revision.get().to_string());
             field(ui, "Producer", &item.producer);
