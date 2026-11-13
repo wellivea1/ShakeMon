@@ -35,14 +35,12 @@ pub(super) fn verify(
             return Err("development request repeats a station".into());
         }
     }
-    if declared
-        != configuration
-            .stations
-            .iter()
-            .map(|item| item.station_id.as_str())
-            .collect()
+    if !configuration
+        .stations
+        .iter()
+        .all(|item| declared.contains(item.station_id.as_str()))
     {
-        return Err("configured stations disagree with the development request".into());
+        return Err("configured station is outside the development request".into());
     }
     let days = request["days"]
         .as_array()

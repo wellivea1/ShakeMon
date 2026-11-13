@@ -1006,6 +1006,92 @@ fn permitted_natural_references_with_one_supported_station_do_not_invent_a_locat
 }
 
 #[test]
+#[ignore = "requires explicitly supplied permitted coincident development session; no provider contact or accuracy claim"]
+fn permitted_coincident_references_produce_separate_conditional_source_products()
+-> Result<(), Box<dyn Error>> {
+    use std::collections::BTreeSet;
+    use std::io::Write;
+
+    let path = std::path::PathBuf::from(std::env::var("EEW_SOURCE_DEVELOPMENT_SESSION")?);
+    let mut verified = eew_backend::historical::verify_file_path(&path)?;
+    let descriptor = verified.descriptor().clone();
+    assert_eq!(descriptor.evidence_class, "historical_scientific_replay");
+    let archive = eew_backend::read_session(&mut verified)?;
+    let supported: Vec<_> = archive
+        .external_phases()
+        .iter()
+        .filter(|input| {
+            matches!(
+                input.support,
+                eew_backend::external_phase::ExternalPhaseSupport::Ready { .. }
+            )
+        })
+        .collect();
+    let stations: BTreeSet<_> = supported
+        .iter()
+        .map(|input| (&input.observation.network, &input.observation.station))
+        .collect();
+    assert!(
+        stations.len() >= 4,
+        "coincident metadata support is required"
+    );
+    let reference_ids: BTreeSet<_> = supported
+        .iter()
+        .map(|input| input.observation.reference_id.to_hex())
+        .collect();
+    let backend = service()?;
+    let source = eew_backend::source::run(backend.producer(), &descriptor, &archive)?;
+    if let Ok(result_path) = std::env::var("EEW_SOURCE_DEVELOPMENT_RESULT") {
+        let report = serde_json::json!({
+            "summary": source.summary,
+            "supported_stations": stations,
+            "supported_reference_ids": reference_ids,
+            "scheduled": source.scheduled.iter().map(|entry| serde_json::json!({
+                "at_ns": entry.at_ns, "envelope": entry.envelope,
+            })).collect::<Vec<_>>(),
+        });
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(result_path)?
+            .write_all(&serde_json::to_vec_pretty(&report)?)?;
+    }
+    assert!(
+        source.summary.births > 0,
+        "no supported development source fit"
+    );
+    let mut phases = BTreeSet::new();
+    let mut source_count = 0;
+    for entry in &source.scheduled {
+        match entry.envelope.product_kind {
+            ProductKind::SourceRevision => {
+                let product: SourceRevisionV2 =
+                    serde_json::from_value(entry.envelope.payload.clone())?;
+                product.validate()?;
+                assert!(product.qualification.contains("uncalibrated"));
+                assert!(
+                    product
+                        .input_observation_ids
+                        .iter()
+                        .all(|id| reference_ids.contains(id))
+                );
+                source_count += 1;
+            }
+            ProductKind::ArrivalField => {
+                let product: eew_products::arrival::ArrivalField =
+                    serde_json::from_value(entry.envelope.payload.clone())?;
+                product.validate()?;
+                phases.insert(product.phase.label());
+            }
+            _ => {}
+        }
+    }
+    assert!(source_count > 0);
+    assert_eq!(phases, BTreeSet::from(["P", "S"]));
+    Ok(())
+}
+
+#[test]
 fn backend_keeps_concurrent_sources_and_four_independent_arrival_fields()
 -> Result<(), Box<dyn Error>> {
     let (_dir, path, first) = fixture(true)?;

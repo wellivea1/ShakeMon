@@ -36,6 +36,10 @@ impl UiRequests {
         }
     }
 
+    pub(crate) fn opening_session(&self) -> bool {
+        self.session.is_some()
+    }
+
     /// True means at least one intent needs another admission attempt.
     pub(crate) fn service(&mut self, client: &BackendClient, backend: &BackendView) -> bool {
         let mut retry = false;

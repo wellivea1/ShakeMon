@@ -4,12 +4,16 @@ use super::{
     admit_station_snapshots, configured_station, development_request, execute_interval,
     find_repository_root, load_physical_development_configuration, sha256_hex,
     stage_two::{canonicalize_archive_sha256_fields, registered_fdsn},
-    verify_event_rich_receipt, write_result_to_path,
+    verify_event_rich_receipt_with_metadata, write_result_to_path,
 };
 use eew_core::{DetectorInputFrame, NormalizedWaveformRecord};
 use eew_ingest::MiniSeedSamples;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, error::Error, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    path::{Path, PathBuf},
+};
 
 pub(super) const CONFIGURATION_IDENTITIES: (&str, &str, &str) = (
     "eew.physical-detector-input-development-run-configuration/1",
@@ -120,13 +124,19 @@ fn export_impl(
     arguments: impl Iterator<Item = String>,
     mode: ExportMode,
 ) -> Result<(), Box<dyn Error>> {
-    let fields = arguments.collect::<Vec<_>>();
+    let arguments = arguments.collect::<Vec<_>>();
+    let (fields, metadata_receipt) = match arguments.as_slice() {
+        [fields @ .., flag, path] if flag == "--metadata-receipt" => {
+            (fields, Some(Path::new(path)))
+        }
+        fields => (fields, None),
+    };
     if !(7..=8).contains(&fields.len()) {
         return Err(concat!(
             "usage: gate_a_coverage event-rich-physical-detector-input-development-export ",
             "<object-root> <receipt-json> <configuration-json> <configuration-sha256> ",
             "<development-request-json> <development-request-sha256> <new-absolute-result-json> ",
-            "[declared-run-id]"
+            "[declared-run-id] [--metadata-receipt <prior-receipt-json>]"
         )
         .into());
     }
@@ -169,7 +179,11 @@ fn export_impl(
         return Err("physical development export permits at most two intervals".into());
     }
     development_request::verify(&PathBuf::from(&fields[4]), &fields[5], &configuration)?;
-    let receipt = verify_event_rich_receipt(&PathBuf::from(&fields[1]), &configuration)?;
+    let receipt = verify_event_rich_receipt_with_metadata(
+        &PathBuf::from(&fields[1]),
+        &configuration,
+        metadata_receipt,
+    )?;
     let selected_stations = selected_run
         .station_order
         .iter()
@@ -227,6 +241,9 @@ fn export_impl(
         "detector_or_picker_selection":false,"human_review":false,"warning_capability":false,
         "public_redistribution_authorized":false,"scientific_qualification":false,
         "qualification":"exact Rust production values and unavailable states for engineering reference checks; no physical/vector Gate A, detector/picker accuracy or operational qualification"});
+    if let Some(metadata_hash) = &configuration.corpus.metadata_acquisition_receipt_sha256 {
+        result["metadata_receipt_sha256"] = json!(metadata_hash);
+    }
     if uses_complete_anchor(&configuration) {
         result["response_correction_profile"] =
             serde_json::to_value(response_profile(&configuration))?;

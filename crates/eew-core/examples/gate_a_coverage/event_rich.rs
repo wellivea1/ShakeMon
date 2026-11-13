@@ -262,6 +262,8 @@ struct EventRichConfiguration {
 struct ConfiguredCorpus {
     acquisition_receipt_schema: String,
     acquisition_receipt_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata_acquisition_receipt_sha256: Option<String>,
     manifest_sha256: String,
     plan_id: String,
     acquisition_completed_at_utc: String,
@@ -332,6 +334,8 @@ struct EventRichReceipt {
     region: String,
     host: String,
     completed_at_utc: String,
+    #[serde(default)]
+    prior_receipt_sha256: Option<String>,
     objects: Vec<EventRichReceiptObject>,
     object_payloads_retained: bool,
     payloads_public_redistribution_authorized: bool,
@@ -1265,7 +1269,11 @@ fn admit_station_snapshots(
             EndpointId::new("ARCHIVE:stationxml")?,
             TransportSessionId::new(format!(
                 "RECEIPT:{}",
-                configuration.corpus.acquisition_receipt_sha256
+                configuration
+                    .corpus
+                    .metadata_acquisition_receipt_sha256
+                    .as_ref()
+                    .unwrap_or(&configuration.corpus.acquisition_receipt_sha256)
             ))?,
             ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
                 configuration.corpus.metadata_server_receipt_unix_nanos,
@@ -1285,6 +1293,13 @@ fn verify_event_rich_receipt(
     path: &Path,
     configuration: &EventRichConfiguration,
 ) -> Result<VerifiedEventRichReceipt, Box<dyn Error>> {
+    verify_event_rich_receipt_with_metadata(path, configuration, None)
+}
+
+fn read_pinned_event_rich_receipt(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<EventRichReceipt, Box<dyn Error>> {
     let canonical_path = path.canonicalize()?;
     refuse_file_in_git_worktree(&canonical_path, "acquisition receipt")?;
     let bytes = read_bounded_file(
@@ -1293,12 +1308,21 @@ fn verify_event_rich_receipt(
         "acquisition receipt",
     )?;
     let observed = sha256_hex(&bytes);
-    if observed != configuration.corpus.acquisition_receipt_sha256 {
+    if observed != expected_sha256 {
         return Err(
             format!("acquisition receipt hash is {observed}, not the configured hash").into(),
         );
     }
-    let receipt: EventRichReceipt = serde_json::from_slice(&bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn verify_event_rich_receipt_with_metadata(
+    path: &Path,
+    configuration: &EventRichConfiguration,
+    metadata_path: Option<&Path>,
+) -> Result<VerifiedEventRichReceipt, Box<dyn Error>> {
+    let mut receipt =
+        read_pinned_event_rich_receipt(path, &configuration.corpus.acquisition_receipt_sha256)?;
     if receipt.schema_version != configuration.corpus.acquisition_receipt_schema
         || receipt.plan_id != configuration.corpus.plan_id
         || receipt.manifest_sha256 != configuration.corpus.manifest_sha256
@@ -1313,6 +1337,41 @@ fn verify_event_rich_receipt(
         return Err(
             "acquisition receipt identity or safety boundary disagrees with configuration".into(),
         );
+    }
+    match (
+        &configuration.corpus.metadata_acquisition_receipt_sha256,
+        metadata_path,
+    ) {
+        (None, None) => {}
+        (Some(expected), Some(metadata_path)) => {
+            if receipt.prior_receipt_sha256.as_ref() != Some(expected) {
+                return Err(
+                    "waveform receipt does not bind the configured metadata receipt".into(),
+                );
+            }
+            let metadata = read_pinned_event_rich_receipt(metadata_path, expected)?;
+            if metadata.schema_version != receipt.schema_version
+                || metadata.plan_id != receipt.plan_id
+                || metadata.manifest_sha256 != receipt.manifest_sha256
+                || metadata.bucket != receipt.bucket
+                || metadata.region != receipt.region
+                || metadata.host != receipt.host
+                || !metadata.object_payloads_retained
+                || metadata.payloads_public_redistribution_authorized
+                || metadata.warning_capability
+                || parse_second_precision_utc(&metadata.completed_at_utc)?
+                    != configuration.corpus.metadata_server_receipt_unix_nanos
+            {
+                return Err("metadata receipt identity, time or safety boundary disagrees".into());
+            }
+            receipt.objects.extend(metadata.objects);
+        }
+        _ => {
+            return Err(
+                "separate metadata receipt requires its configured hash and explicit input path"
+                    .into(),
+            );
+        }
     }
     let mut objects = BTreeMap::new();
     let mut placements = BTreeSet::new();
@@ -1494,7 +1553,15 @@ fn validate_configuration_with_identities(
     validate_identifier(&configuration.corpus.plan_id, "plan id")?;
     let completed_at_nanos =
         parse_second_precision_utc(&configuration.corpus.acquisition_completed_at_utc)?;
-    if completed_at_nanos != configuration.corpus.metadata_server_receipt_unix_nanos {
+    if let Some(metadata_hash) = &configuration.corpus.metadata_acquisition_receipt_sha256 {
+        validate_sha256(metadata_hash)?;
+        if !development
+            || configuration.corpus.metadata_server_receipt_unix_nanos > completed_at_nanos
+        {
+            return Err("separate metadata receipt requires development mode and cannot follow waveform acquisition".into());
+        }
+        UtcTimestamp::from_unix_nanos(configuration.corpus.metadata_server_receipt_unix_nanos)?;
+    } else if completed_at_nanos != configuration.corpus.metadata_server_receipt_unix_nanos {
         return Err("configured acquisition UTC and metadata receipt timestamp disagree".into());
     }
     UtcTimestamp::from_unix_nanos(completed_at_nanos)?;
@@ -2003,6 +2070,7 @@ fn evaluation_usage() -> String {
 mod tests {
     use super::*;
     use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+    use serde_json::json;
 
     struct SyntheticRunFixture {
         _directory: tempfile::TempDir,
@@ -2076,6 +2144,117 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn separate_metadata_receipt_requires_development_and_an_earlier_bound_time() {
+        let mut configuration = test_configuration();
+        configuration.corpus.metadata_acquisition_receipt_sha256 = Some("c".repeat(64));
+        configuration.corpus.metadata_server_receipt_unix_nanos -= 1_000_000_000;
+        let identities = (CONFIGURATION_SCHEMA, RUNNER_IDENTITY, RESULT_SCHEMA);
+        assert!(validate_configuration_with_identities(&configuration, false, identities).is_err());
+        assert!(validate_configuration_with_identities(&configuration, true, identities).is_ok());
+        configuration.corpus.metadata_acquisition_receipt_sha256 = Some("invalid".to_owned());
+        assert!(validate_configuration_with_identities(&configuration, true, identities).is_err());
+        configuration.corpus.metadata_acquisition_receipt_sha256 = Some("c".repeat(64));
+        configuration.corpus.metadata_server_receipt_unix_nanos += 2_000_000_000;
+        assert!(validate_configuration_with_identities(&configuration, true, identities).is_err());
+        configuration.corpus.metadata_server_receipt_unix_nanos -= 2_000_000_000;
+        configuration.corpus.metadata_acquisition_receipt_sha256 = None;
+        assert!(validate_configuration_with_identities(&configuration, true, identities).is_err());
+    }
+
+    #[test]
+    fn metadata_receipt_union_requires_hash_chain_identity_time_and_disjoint_objects()
+    -> Result<(), Box<dyn Error>> {
+        for failure in [
+            "none",
+            "missing",
+            "unexpected",
+            "hash",
+            "parent",
+            "plan",
+            "time",
+            "duplicate",
+        ] {
+            let fixture = synthetic_run_fixture()?;
+            let mut configuration: EventRichConfiguration =
+                serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+            let mut current: serde_json::Value =
+                serde_json::from_slice(&fs::read(&fixture.receipt_path)?)?;
+            let mut metadata = current.clone();
+            let keys = configuration
+                .stations
+                .iter()
+                .map(|s| s.stationxml_key.as_str())
+                .collect::<BTreeSet<_>>();
+            let all = current["objects"]
+                .as_array()
+                .ok_or("fixture objects")?
+                .clone();
+            let original_count = all.len();
+            current["objects"] = json!(
+                all.iter()
+                    .filter(|o| !keys.contains(o["key"].as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+            );
+            metadata["objects"] = json!(
+                all.iter()
+                    .filter(|o| keys.contains(o["key"].as_str().unwrap_or_default()))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !metadata["objects"]
+                    .as_array()
+                    .ok_or("metadata objects")?
+                    .is_empty()
+            );
+            metadata["completed_at_utc"] = json!("2027-01-15T07:59:59Z");
+            configuration.corpus.metadata_server_receipt_unix_nanos -= 1_000_000_000;
+            match failure {
+                "plan" => metadata["plan_id"] = json!("unrelated-plan"),
+                "time" => metadata["completed_at_utc"] = current["completed_at_utc"].clone(),
+                "duplicate" => {
+                    let repeated = current["objects"][0].clone();
+                    metadata["objects"]
+                        .as_array_mut()
+                        .ok_or("metadata objects")?
+                        .push(repeated);
+                }
+                _ => {}
+            }
+            let metadata_path = fixture.receipt_path.with_file_name("metadata-receipt.json");
+            let bytes = serde_json::to_vec(&metadata)?;
+            let hash = sha256_hex(&bytes);
+            fs::write(&metadata_path, &bytes)?;
+            configuration.corpus.metadata_acquisition_receipt_sha256 = Some(hash.clone());
+            current["prior_receipt_sha256"] = json!(if failure == "parent" {
+                "0".repeat(64)
+            } else {
+                hash
+            });
+            let bytes = serde_json::to_vec(&current)?;
+            configuration.corpus.acquisition_receipt_sha256 = sha256_hex(&bytes);
+            fs::write(&fixture.receipt_path, bytes)?;
+            if failure == "hash" {
+                fs::write(&metadata_path, b"changed receipt")?;
+            }
+            if failure == "unexpected" {
+                configuration.corpus.metadata_acquisition_receipt_sha256 = None;
+            }
+            let result = verify_event_rich_receipt_with_metadata(
+                &fixture.receipt_path,
+                &configuration,
+                (failure != "missing").then_some(metadata_path.as_path()),
+            );
+            if failure == "none" {
+                assert_eq!(result?.objects.len(), original_count);
+                assert!(verify_event_rich_receipt(&fixture.receipt_path, &configuration).is_err());
+            } else {
+                assert!(result.is_err(), "unbound receipt case {failure} must fail");
+            }
+        }
+        Ok(())
+    }
+
     fn test_configuration() -> EventRichConfiguration {
         let intervals = vec![ConfiguredInterval {
             interval_id: "window_01".to_owned(),
@@ -2122,6 +2301,7 @@ mod tests {
             corpus: ConfiguredCorpus {
                 acquisition_receipt_schema: RECEIPT_SCHEMA.to_owned(),
                 acquisition_receipt_sha256: "a".repeat(64),
+                metadata_acquisition_receipt_sha256: None,
                 manifest_sha256: "b".repeat(64),
                 plan_id: "test-plan-v1".to_owned(),
                 acquisition_completed_at_utc: "2027-01-15T08:00:00Z".to_owned(),
@@ -3084,6 +3264,41 @@ mod tests {
             total_candidates > 0,
             "the complete-product check must emit candidates"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn development_station_subset_preserves_the_original_request_boundary()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = synthetic_stage_two_fixture()?;
+        let mut configuration: EventRichConfiguration =
+            serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+        let original = json!({"schema_version":"eew.scedc-corpus-plan.request/1",
+            "stage":"gate_a_development", "plan_id":configuration.corpus.plan_id,
+            "days":["2017-010", "2017-011"], "stations":configuration.stations.iter().map(|station|
+                json!({"station":station.station_id,"location":station.streams[0].fdsn.split('.').nth(2),
+                    "split_role":"development","channels":station.streams.iter().map(|stream|
+                        stream.fdsn.split('.').nth(3)).collect::<Vec<_>>() })).collect::<Vec<_>>()});
+        configuration.stations.truncate(1);
+        let path = fixture._directory.path().join("subset-request.json");
+        for failure in ["none", "missing", "protected", "channel", "day"] {
+            let mut request = original.clone();
+            match failure {
+                "missing" => request["stations"][0]["station"] = json!("OTHER"),
+                "protected" => request["stations"][1]["split_role"] = json!("protected"),
+                "channel" => request["stations"][0]["channels"] = json!(["BHZ"]),
+                "day" => request["days"] = json!(["2017-012"]),
+                _ => {}
+            }
+            let bytes = serde_json::to_vec(&request)?;
+            fs::write(&path, &bytes)?;
+            let result = development_request::verify(&path, &sha256_hex(&bytes), &configuration);
+            assert_eq!(
+                result.is_ok(),
+                failure == "none",
+                "case {failure}: {result:?}"
+            );
+        }
         Ok(())
     }
 

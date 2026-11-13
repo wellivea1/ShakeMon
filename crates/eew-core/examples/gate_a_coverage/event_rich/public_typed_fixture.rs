@@ -450,6 +450,7 @@ fn configuration() -> EventRichConfiguration {
         corpus: ConfiguredCorpus {
             acquisition_receipt_schema: RECEIPT_SCHEMA.to_owned(),
             acquisition_receipt_sha256: "0".repeat(64),
+            metadata_acquisition_receipt_sha256: None,
             manifest_sha256: "b".repeat(64),
             plan_id: "adr0077-public-composed-fixture-v1".to_owned(),
             acquisition_completed_at_utc: "2027-01-15T08:00:00Z".to_owned(),

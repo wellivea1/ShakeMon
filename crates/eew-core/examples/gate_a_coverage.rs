@@ -246,6 +246,10 @@
 //! including nonfinite values. These are observed algorithm states, with no
 //! selected/calibrated readiness, phase truth or latency claim. The original
 //! /1 products mode remains available with its unchanged output contract.
+//! For separately acquired metadata, bind its original receipt in
+//! `corpus.metadata_acquisition_receipt_sha256` and append
+//! `--metadata-receipt <prior-receipt-json>`. The waveform receipt must bind
+//! that same prior hash; both receipts and their distinct times are checked.
 //!
 //! Both products modes require explicit configuration /5 and feed all admitted physical frames to
 //! independent StationProcessor owners with fixed unselected recursive STA/LTA

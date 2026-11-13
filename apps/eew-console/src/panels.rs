@@ -618,7 +618,7 @@ pub struct Transport<'a> {
 pub struct TransportEvent {
     /// The action a button requested.
     pub action: Option<Action>,
-    /// Whether the scrubber was dragged this frame.
+    /// Whether pointer, keyboard or accessibility input changed the scrubber.
     pub scrubbed: bool,
 }
 
@@ -696,7 +696,7 @@ pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
             ),
         )
     });
-    event.scrubbed = scrubber.dragged();
+    event.scrubbed = scrubber.changed();
 
     ui.label(
         RichText::new(state.caption)
@@ -1275,22 +1275,34 @@ fn historical_stage_state(projected: &Projected, stage: &str) -> &'static str {
 }
 
 fn pipeline_stage(ui: &mut Ui, stage: &str, state: &str) {
-    ui.horizontal(|ui| {
-        let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-        ui.painter().rect_stroke(
-            mark,
-            egui::CornerRadius::same(1),
-            egui::Stroke::new(rhythm::HAIRLINE, paint(neutral::TEXT_DISABLED)),
-            egui::StrokeKind::Inside,
-        );
-        ui.add_space(rhythm::LABEL_GAP);
-        ui.label(
-            RichText::new(stage)
-                .size(theme::SMALL_PT)
-                .color(paint(neutral::TEXT_SECONDARY)),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            note(ui, state);
+    ui.columns(2, |columns| {
+        columns[0].horizontal(|ui| {
+            let (mark, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().rect_stroke(
+                mark,
+                egui::CornerRadius::same(1),
+                egui::Stroke::new(rhythm::HAIRLINE, paint(neutral::TEXT_DISABLED)),
+                egui::StrokeKind::Inside,
+            );
+            ui.add_space(rhythm::LABEL_GAP);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(stage)
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_SECONDARY)),
+                )
+                .wrap(),
+            );
+        });
+        columns[1].with_layout(Layout::top_down(Align::LEFT), |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(state)
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_TERTIARY)),
+                )
+                .wrap(),
+            );
         });
     });
 }
@@ -2224,4 +2236,72 @@ pub fn map_footnote(ui: &mut Ui, layers: &LayerSet) {
 /// A horizontal rule, re-exported so views need only import this module.
 pub fn separator(ui: &mut Ui) {
     rule(ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessible_replay_value_change_requests_a_seek() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut clock_s = 0.0;
+        let mut slider = None;
+        for _ in 0..2 {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    transport(
+                        ui,
+                        Transport {
+                            clock_s: &mut clock_s,
+                            playing: false,
+                            duration_s: 900.0,
+                            caption: "Historical development replay",
+                        },
+                    );
+                });
+            });
+            if let Some(tree) = output.platform_output.accesskit_update {
+                slider = tree
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == accesskit::Role::Slider)
+                    .map(|(id, _)| *id)
+                    .or(slider);
+            }
+        }
+        let mut event = TransportEvent::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::SetValue,
+                    target: slider.ok_or("replay slider missing")?,
+                    data: Some(accesskit::ActionData::NumericValue(450.0)),
+                },
+            )],
+            ..Default::default()
+        };
+        let _output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                event = transport(
+                    ui,
+                    Transport {
+                        clock_s: &mut clock_s,
+                        playing: false,
+                        duration_s: 900.0,
+                        caption: "Historical development replay",
+                    },
+                );
+            });
+        });
+        assert!((clock_s - 450.0).abs() < 1e-9);
+        assert!(
+            event.scrubbed,
+            "an accessible slider change must reach the backend seek owner"
+        );
+        Ok(())
+    }
 }
