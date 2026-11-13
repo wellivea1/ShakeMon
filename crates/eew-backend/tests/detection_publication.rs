@@ -4208,6 +4208,32 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             envelope.created_utc.unix_nanos()
         );
         assert!(envelope.lineage.iter().all(|l| l.sha256.is_some()));
+        assert_eq!(
+            envelope.expiry_utc.ok_or("direct frame lease")?.unix_nanos(),
+            frame.expiry_unix_nanos
+        );
+        for input in &frame.inputs {
+            assert!(
+                input.expiry_unix_nanos
+                    > backend
+                        .clock()
+                        .data_time_utc
+                        .ok_or("data clock")?
+                        .unix_nanos()
+            );
+            let parent = backend
+                .store()
+                .products()
+                .into_iter()
+                .find(|p| p.product_id.as_str() == input.motion.observation_id)
+                .ok_or("current direct-input parent")?;
+            assert!(parent.lifecycle.is_current());
+            assert_eq!(parent.revision.get(), input.revision);
+            assert_eq!(
+                parent.expiry_utc.ok_or("input lease")?.unix_nanos(),
+                input.expiry_unix_nanos
+            );
+        }
     }
     if let Ok(path) = std::env::var("EEW_DIRECT_MOTION_CLIENT_INPUT") {
         fs::write(path, serde_json::to_vec(&products)?)?;

@@ -830,6 +830,8 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
                         && p.revision.get() == revision
                 })
                 .ok_or("missing original native motion revision")?;
+            assert!(original.lifecycle.is_current());
+            assert!(expiry > replay_utc, "derived input motion lease expired");
             assert_eq!(
                 payload_hash,
                 format!(
@@ -869,6 +871,10 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
                         serde_json::from_value(envelope.payload.clone())?;
                     value.validate()?;
                     assert!(value.expiry_unix_nanos > replay_utc);
+                    assert_eq!(
+                        envelope.expiry_utc.ok_or("direct lease")?.unix_nanos(),
+                        value.expiry_unix_nanos
+                    );
                     assert_eq!(value.config, direct_config);
                     assert!(value.include_mmi && value.live_timing.is_none());
                     for input in &value.inputs {
