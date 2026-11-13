@@ -75,7 +75,7 @@ fn retained_schedule_preparation_memory_probe() -> Result<(), Box<dyn std::error
 #[test]
 #[ignore = "requires a permitted combined session and a new private result path; measures preparation only, with no provider contact or adoption"]
 fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::replay_schedule::{RetainedProduct, ScheduleView};
+    use crate::replay_schedule::{RETAINED_GZIP_LEVEL, RetainedProduct, ScheduleView};
     use flate2::{Compression, write::GzEncoder};
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, io::Write, time::Instant};
@@ -165,6 +165,7 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
     let base_bytes = 2 * size_of::<usize>();
     let mut total = base_bytes;
     let mut rows = BTreeMap::<(String, String), [usize; 4]>::new();
+    let mut original_digest = Sha256::new();
     let mut alternative_charged = [base_bytes; 2];
     let mut alternative_seconds = [0.0; 2];
     let mut compare_levels = |raw: &[u8]| -> std::io::Result<()> {
@@ -178,9 +179,12 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
         Ok(())
     };
     for product in products {
-        let (_, envelope) = product.decode()?;
+        let (operation, envelope) = product.decode()?;
         let raw = serde_json::to_vec(&envelope)?;
         let raw_bytes = raw.len();
+        original_digest.update(product.at_ns.to_le_bytes());
+        original_digest.update(serde_json::to_vec(&operation)?);
+        original_digest.update(&raw);
         compare_levels(&raw)?;
         let charged = product.retained_bytes();
         let encoded = charged - size_of::<RetainedProduct>();
@@ -207,10 +211,14 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
         for (index, product) in products.iter().enumerate() {
             let raw = serde_json::to_vec(&product.envelope)?;
             assert!(raw.len() <= crate::DEFAULT_MAX_FRAME_BYTES as usize);
+            original_digest.update(product.at_ns.to_le_bytes());
+            original_digest.update(serde_json::to_vec(&product.operation)?);
+            original_digest.update(&raw);
             compare_levels(&raw)?;
             // Identical encoder/level/write boundary to push_product, but a
             // counter holds no additional compressed history.
-            let mut encoder = GzEncoder::new(Counter::default(), Compression::fast());
+            let mut encoder =
+                GzEncoder::new(Counter::default(), Compression::new(RETAINED_GZIP_LEVEL));
             encoder.write_all(&raw)?;
             let encoded = encoder.finish()?.0;
             let charged = encoded + size_of::<RetainedProduct>();
@@ -239,10 +247,9 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
             }
         }
     }
-    let first_exceed =
-        first_exceed.ok_or("combined descriptor did not exceed the existing capacity")?;
     // Exercise the unchanged production admission in its original append order.
-    // The census above can count the unadmitted tail without storing it.
+    // The census can count an unadmitted tail without storing it. A fitting
+    // schedule must retain and decode every original append before final sorting.
     let mut actual_refusal = None;
     for (stage, products) in stages {
         if let Err(error) = retained.extend_products(products, &|| false) {
@@ -250,18 +257,57 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
             break;
         }
     }
-    let (stage, actual_refusal) =
-        actual_refusal.ok_or("production unexpectedly admitted the census")?;
-    assert_eq!(first_exceed["stage"], stage);
-    let prefix = first_exceed["would_be_prefix_bytes"]
-        .as_u64()
-        .ok_or("prefix bytes")?;
-    assert_eq!(
-        actual_refusal,
-        format!(
-            "prepared publication refused: retained replay schedule: complete schedule exceeds {capacity} byte capacity (retained {prefix}, source proxy 0, combined {prefix})"
-        )
-    );
+    let original_digest = format!("{:x}", original_digest.finalize());
+    let mut decoded_digest = None;
+    if let Some(first_exceed) = &first_exceed {
+        let (stage, reason) = actual_refusal
+            .as_ref()
+            .ok_or("production unexpectedly admitted the over-budget census")?;
+        assert_eq!(first_exceed["stage"], *stage);
+        let prefix = first_exceed["would_be_prefix_bytes"]
+            .as_u64()
+            .ok_or("prefix bytes")?;
+        assert_eq!(
+            reason,
+            &format!(
+                "prepared publication refused: retained replay schedule: complete schedule exceeds {capacity} byte capacity (retained {prefix}, source proxy 0, combined {prefix})"
+            )
+        );
+    } else {
+        assert!(actual_refusal.is_none(), "{actual_refusal:?}");
+        assert!(total <= capacity);
+        let ScheduleView::Retained(products) = retained.view() else {
+            return Err("admitted schedule did not retain original bodies".into());
+        };
+        assert_eq!(
+            products.len(),
+            rows.values().map(|row| row[0]).sum::<usize>()
+        );
+        assert_eq!(
+            total,
+            base_bytes
+                + products
+                    .iter()
+                    .map(RetainedProduct::retained_bytes)
+                    .sum::<usize>()
+        );
+        let mut digest = Sha256::new();
+        for product in products {
+            let (operation, envelope) = product.decode()?;
+            digest.update(product.at_ns.to_le_bytes());
+            digest.update(serde_json::to_vec(&operation)?);
+            digest.update(serde_json::to_vec(&envelope)?);
+        }
+        let digest = format!("{:x}", digest.finalize());
+        assert_eq!(digest, original_digest);
+        decoded_digest = Some(digest);
+    }
+    if let Some(index) = [3, 6]
+        .iter()
+        .position(|level| *level == RETAINED_GZIP_LEVEL)
+    {
+        assert_eq!(alternative_charged[index], total);
+    }
     let mut stage_totals = BTreeMap::<&str, [usize; 4]>::new();
     for ((stage, _), row) in &rows {
         let subtotal = stage_totals.entry(stage).or_default();
@@ -281,15 +327,18 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
     serde_json::to_writer_pretty(
         &mut output,
         &serde_json::json!({
-            "scope":"test-only complete schedule accounting; no adoption, RSS or scientific qualification",
+            "scope":"test-only complete schedule accounting; no backend activation, RSS or scientific qualification",
             "descriptor_sha256":format!("{:x}",Sha256::digest(std::fs::read(&path)?)),
             "producer":producer,"capacity_bytes":capacity,"base_bytes":base_bytes,
             "retained_product_metadata_bytes":size_of::<RetainedProduct>(),
             "rows":rows,"stage_totals":stage_totals,"complete_would_be_charged_bytes":total,
-            "first_exceed":first_exceed,"actual_production_refusal":actual_refusal,
+            "selected_gzip_level":RETAINED_GZIP_LEVEL,
+            "first_exceed":first_exceed,"actual_production_refusal":actual_refusal.map(|(_, reason)|reason),
+            "production_retention_admitted":first_exceed.is_none(),
+            "original_append_order_digest":original_digest,"decoded_append_order_digest":decoded_digest,
             "preparation_stage_seconds":timings,
             "alternative_per_body_gzip":alternatives,
-            "limits":"The first exceed follows production append order. Alternative counts use complete original bodies and unchanged per-product metadata, without retaining candidates; summed encoding wall times are not an isolated performance benchmark or deadline qualification. Serialized source proxy was released. Encoded bytes plus metadata are an accounting proxy, not heap or process memory. No grouped encoding or production storage change tested."
+            "limits":"The first exceed follows production append order. Alternative counts use complete original bodies and unchanged per-product metadata, without retaining candidates; summed encoding wall times are not an isolated performance benchmark or deadline qualification. Serialized source proxy was released. Encoded bytes plus metadata are an accounting proxy, not heap or process memory. No grouped encoding, backend activation or whole-process qualification."
         }),
     )?;
     output.flush()?;
