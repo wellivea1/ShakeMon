@@ -1376,9 +1376,26 @@ impl eframe::App for Console {
         }
         self.ensure_map_camera(self.map_viewport, ctx.pixels_per_point());
         if let Some(capture) = self.screenshot.as_mut() {
-            if report_representative_ready && self.selected_field.is_none() {
+            if capture.take_setup(report_representative_ready) {
+                let capture_view = screenshot::argument("--screenshot-view");
+                let map_sites = capture_view.as_deref() == Some("map-sites");
+                if capture_view.as_deref() == Some("sites") || map_sites {
+                    if map_sites {
+                        self.tab = SideTab::Sites;
+                    } else {
+                        self.view = View::Sites;
+                    }
+                    if let Some(id) = screenshot::argument("--screenshot-site") {
+                        self.site_ui.select_for_capture(
+                            &self.projected,
+                            &id,
+                            &screenshot::argument("--screenshot-site-tab")
+                                .unwrap_or_else(|| "overview".to_owned()),
+                        );
+                    }
+                }
                 self.selected_field = screenshot::argument("--screenshot-field");
-                self.inspector_visible = self.selected_field.is_some();
+                self.inspector_visible = self.selected_field.is_some() || map_sites;
                 if let (Some(id), Some(cell)) = (
                     &self.selected_field,
                     screenshot::argument("--screenshot-cell"),
@@ -2006,7 +2023,7 @@ impl Console {
                 }),
                 View::Waveforms => self.waveforms(ui),
                 View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
-                    if let Some(outbound) = site_ui::panel(
+                    if let Some(outbound) = site_ui::workspace(
                         ui,
                         &mut console.site_ui,
                         &console.projected,
