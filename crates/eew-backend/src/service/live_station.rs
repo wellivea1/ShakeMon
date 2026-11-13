@@ -4,6 +4,7 @@ use super::{
     ProductStore, ProtocolTimestamp, Revision, RevisionJournal, identity,
 };
 use crate::live_station::view::{Health, InputMode, View};
+use eew_protocol::ProductEnvelope;
 use sha2::{Digest, Sha256};
 
 pub(super) const QUALIFICATION: &str = "EXPERIMENTAL DEVELOPMENT LIVE SHADOW · HOST CLOCK UNQUALIFIED · NOT AN OFFICIAL EARTHQUAKE WARNING SOURCE · DO NOT USE FOR PROTECTIVE ACTION";
@@ -56,22 +57,33 @@ impl BackendService {
         .map(Some)
     }
 
-    pub(super) fn finish_live_rebuild(&mut self) -> Result<(), BackendError> {
-        if let Some(source) = self.live_station.as_mut() {
-            let feed = self
-                .store
-                .get(&self.feed.product_id)
-                .ok_or_else(|| invalid("rebuilt live feed absent"))?
-                .clone();
-            let state: crate::FeedHealth = serde_json::from_value(feed.payload.clone())
-                .map_err(|e| invalid(&e.to_string()))?;
+    pub(super) fn prepare_live_rebuild(
+        &self,
+    ) -> Result<Option<(ProductEnvelope, crate::FeedHealth)>, BackendError> {
+        if self.live_station.is_none() {
+            return Ok(None);
+        }
+        let feed = self
+            .store
+            .get(&self.feed.product_id)
+            .ok_or_else(|| invalid("rebuilt live feed absent"))?
+            .clone();
+        let state =
+            serde_json::from_value(feed.payload.clone()).map_err(|e| invalid(&e.to_string()))?;
+        Ok(Some((feed, state)))
+    }
+
+    pub(super) fn finish_live_rebuild(
+        &mut self,
+        prepared: Option<(ProductEnvelope, crate::FeedHealth)>,
+    ) {
+        if let (Some(source), Some((feed, state))) = (self.live_station.as_mut(), prepared) {
             self.feed_revision = feed.revision;
             self.feed = feed;
             source.accepted_version = Some(source.latest.version);
             source.health_revision = Revision::FIRST;
             source.last_feed = Some(state);
         }
-        Ok(())
     }
     pub(super) fn live_site_reference_available(&self, view: &View) -> bool {
         view.health.transport_link == crate::LinkState::Connected

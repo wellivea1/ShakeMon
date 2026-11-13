@@ -1,9 +1,8 @@
 //! The backend service: one authority over products, time, and commands.
 //!
-//! Deliberately free of any IO. Everything here is a state machine driven by
-//! calls, which is what makes the interesting behaviour — ordering, clock
-//! ownership, command deduplication, what a seek does to the journal —
-//! testable without a socket, a process, or a timer.
+//! Scientific state, ordering, clock ownership and command deduplication are
+//! driven by calls and testable without a socket or timer. Optional private
+//! site persistence follows validated product preparation at the same owner cut.
 //!
 //! The service owns replay time. A client may ask it to play, pause, step, or
 //! seek; it may not tell the service what time it is. That asymmetry is the
@@ -38,6 +37,9 @@ mod replay;
 #[cfg(test)]
 mod replay_tests;
 mod reset;
+mod site_commands;
+#[cfg(test)]
+mod site_transition_tests;
 #[cfg(test)]
 mod transition_tests;
 
@@ -697,6 +699,11 @@ impl BackendService {
                 .product_schema_versions
                 .push(eew_products::direct_motion::SCHEMA.to_owned());
         }
+        if self.sites.recovery_required() {
+            capabilities
+                .commands
+                .retain(|kind| !site_commands::mutation(*kind));
+        }
         capabilities
     }
 
@@ -758,14 +765,18 @@ impl BackendService {
             clock: self.clock(),
             capabilities: self.capabilities(),
             products: self.store.products().into_iter().cloned().collect(),
-            qualification: Some(
-                if self.mode == BackendMode::LiveShadow {
-                    live_station::QUALIFICATION
+            qualification: Some({
+                let mut qualification = if self.mode == BackendMode::LiveShadow {
+                    live_station::QUALIFICATION.to_owned()
                 } else {
-                    QUALIFICATION
+                    QUALIFICATION.to_owned()
+                };
+                if self.sites.recovery_required() {
+                    qualification.push_str("; ");
+                    qualification.push_str(site_commands::RECOVERY_QUALIFICATION);
                 }
-                .to_owned(),
-            ),
+                qualification
+            }),
         }
     }
 
@@ -861,6 +872,14 @@ impl BackendService {
                 ErrorCategory::StreamEpochMismatch,
                 "the stream epoch has changed",
                 Recoverability::RequestResnapshot,
+            ));
+        }
+        if self.sites.recovery_required() && site_commands::mutation(command.command_type) {
+            return Some(self.reject(
+                command,
+                ErrorCategory::StorageFailure,
+                site_commands::RECOVERY_QUALIFICATION,
+                Recoverability::Fatal,
             ));
         }
         if self.mode == BackendMode::LiveShadow
@@ -1045,11 +1064,13 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 }
-                match self.sites.create(draft, command.generated_utc) {
-                    Ok(site) => {
+                match self.sites.prepare_create(draft, command.generated_utc) {
+                    Ok((candidate, site)) => {
                         artifact = Some(site_artifact(&site.site_id));
-                        let batch = crate::site::site_product_envelopes(&site, &self.producer)?;
-                        self.publish(Vec::from(batch))?
+                        match self.commit_site_change(candidate, &site, false) {
+                            Ok(delta) => delta,
+                            Err(error) => return Ok(self.reject_site_change(command, &error)),
+                        }
                     }
                     Err(reason) => return Ok(self.reject_site(command, &reason)),
                 }
@@ -1074,11 +1095,16 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 }
-                match self.sites.replace(replacement, command.generated_utc) {
-                    Ok(site) => {
+                match self
+                    .sites
+                    .prepare_replace(replacement, command.generated_utc)
+                {
+                    Ok((candidate, site)) => {
                         artifact = Some(site_artifact(&site.site_id));
-                        let batch = crate::site::site_product_envelopes(&site, &self.producer)?;
-                        self.publish(Vec::from(batch))?
+                        match self.commit_site_change(candidate, &site, false) {
+                            Ok(delta) => delta,
+                            Err(error) => return Ok(self.reject_site_change(command, &error)),
+                        }
                     }
                     Err(reason) => return Ok(self.reject_site(command, &reason)),
                 }
@@ -1092,14 +1118,13 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
-                match self.sites.delete(deletion) {
-                    Ok(site) => {
+                match self.sites.prepare_delete(deletion) {
+                    Ok((candidate, site)) => {
                         artifact = Some(site_artifact(&site.site_id));
-                        // Privacy deletion is a stream discontinuity. Rebuild
-                        // without the removed site so neither current state nor
-                        // retained catch-up entries expose its coordinates.
-                        self.reset_stream(self.position_ns)?;
-                        None
+                        match self.commit_site_change(candidate, &site, true) {
+                            Ok(delta) => delta,
+                            Err(error) => return Ok(self.reject_site_change(command, &error)),
+                        }
                     }
                     Err(reason) => return Ok(self.reject_site(command, &reason)),
                 }
@@ -1793,7 +1818,8 @@ impl BackendService {
             SiteRegistryError::RevisionMismatch { .. }
             | SiteRegistryError::PersistenceNotConfigured
             | SiteRegistryError::Contract(_) => ErrorCategory::CommandRejected,
-            SiteRegistryError::FileTooLarge { .. }
+            SiteRegistryError::RecoveryRequired
+            | SiteRegistryError::FileTooLarge { .. }
             | SiteRegistryError::SymbolicLinkRefused
             | SiteRegistryError::InvalidStoredRegistry { .. }
             | SiteRegistryError::Storage { .. } => ErrorCategory::StorageFailure,

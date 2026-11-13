@@ -72,20 +72,28 @@ impl BackendService {
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, false)
+        self.publish_cut(batch, false, false)
     }
 
     pub(super) fn publish_replay(
         &mut self,
         batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, true)
+        self.publish_cut(batch, true, false)
+    }
+
+    pub(super) fn publish_site_cut(
+        &mut self,
+        batch: Vec<(Operation, ProductEnvelope)>,
+    ) -> Result<Option<Delta>, BackendError> {
+        self.publish_cut(batch, false, true)
     }
 
     fn publish_cut(
         &mut self,
         batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
         replay: bool,
+        persist_sites: bool,
     ) -> Result<Option<Delta>, BackendError> {
         let (count, bytes) = if replay {
             (REPLAY_TRANSITION_MUTATIONS, REPLAY_TRANSITION_BYTES)
@@ -102,7 +110,19 @@ impl BackendService {
         let previous_counter = self.message_counter;
         let previous_snapshot = self.pending_resnapshot;
         let result = self.prepare_publication(batch, replay).and_then(|delta| {
-            self.store.commit_batch()?;
+            self.store.validate_batch_commit()?;
+            if persist_sites {
+                self.validate_reconstruction_draft()?;
+                self.sites.persist()?;
+            }
+            // No mutation or validation intervenes between preflight and commit.
+            // Defend against a future violation after an external write.
+            if let Err(error) = self.store.commit_batch() {
+                if persist_sites {
+                    self.sites.latch_recovery();
+                }
+                return Err(error.into());
+            }
             Ok(delta)
         });
         if result.is_err() {
