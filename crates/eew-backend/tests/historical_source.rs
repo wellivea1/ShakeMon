@@ -1009,10 +1009,35 @@ fn permitted_natural_references_with_one_supported_station_do_not_invent_a_locat
 #[ignore = "requires explicitly supplied permitted coincident development session; no provider contact or accuracy claim"]
 fn permitted_coincident_references_produce_separate_conditional_source_products()
 -> Result<(), Box<dyn Error>> {
-    use std::collections::BTreeSet;
-    use std::io::Write;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{BufWriter, Write};
+
+    #[derive(serde::Serialize)]
+    struct ScheduledReport<'a> {
+        at_ns: u64,
+        envelope: &'a eew_protocol::ProductEnvelope,
+    }
+    #[derive(serde::Serialize)]
+    struct Report<'a> {
+        summary: &'a eew_backend::source::SourceRunSummary,
+        detection_summary: &'a Option<eew_backend::detection::DetectionRunSummary>,
+        supported_stations: &'a BTreeSet<(&'a String, &'a String)>,
+        supported_reference_ids: &'a BTreeSet<String>,
+        scheduled: Vec<ScheduledReport<'a>>,
+    }
 
     let path = std::path::PathBuf::from(std::env::var("EEW_SOURCE_DEVELOPMENT_SESSION")?);
+    // Refuse an occupied result path before spending work on the archive.
+    let mut result_writer = std::env::var("EEW_SOURCE_DEVELOPMENT_RESULT")
+        .ok()
+        .map(|result_path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(result_path)
+                .map(BufWriter::new)
+        })
+        .transpose()?;
     let mut verified = eew_backend::historical::verify_file_path(&path)?;
     let descriptor = verified.descriptor().clone();
     assert_eq!(descriptor.evidence_class, "historical_scientific_replay");
@@ -1040,21 +1065,85 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
         .map(|input| input.observation.reference_id.to_hex())
         .collect();
     let backend = service()?;
-    let source = eew_backend::source::run(backend.producer(), &descriptor, &archive)?;
-    if let Ok(result_path) = std::env::var("EEW_SOURCE_DEVELOPMENT_RESULT") {
-        let report = serde_json::json!({
-            "summary": source.summary,
-            "supported_stations": stations,
-            "supported_reference_ids": reference_ids,
-            "scheduled": source.scheduled.iter().map(|entry| serde_json::json!({
-                "at_ns": entry.at_ns, "envelope": entry.envelope,
-            })).collect::<Vec<_>>(),
-        });
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(result_path)?
-            .write_all(&serde_json::to_vec_pretty(&report)?)?;
+    let magnitude_enabled = descriptor
+        .station_motion_development
+        .as_ref()
+        .is_some_and(|config| config.local_magnitude_development);
+    let mut detection_summary = None;
+    let mut motion_payloads = BTreeMap::new();
+    let source_result = (|| -> Result<_, Box<dyn Error>> {
+        if magnitude_enabled {
+            let detection = eew_backend::detection::run(
+                backend.producer(),
+                ProtocolTimestamp::from_utc(eew_domain::UtcTimestamp::from_unix_nanos(
+                    descriptor.start_unix_nanos,
+                )?),
+                &descriptor,
+                &archive,
+            )?;
+            detection_summary = Some(detection.summary().clone());
+            for entry in detection.scheduled().iter().filter(|entry| {
+                entry.operation == eew_protocol::Operation::Upsert
+                    && entry.envelope.payload_schema_version
+                        == eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
+            }) {
+                let _old = motion_payloads.insert(
+                    (
+                        entry.envelope.product_id.as_str().to_owned(),
+                        entry.envelope.revision.get(),
+                    ),
+                    format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&entry.envelope.payload)?)
+                    ),
+                );
+            }
+            Ok(eew_backend::source::run_with_detection(
+                backend.producer(),
+                &descriptor,
+                &archive,
+                &detection,
+            )?)
+        } else {
+            Ok(eew_backend::source::run(
+                backend.producer(),
+                &descriptor,
+                &archive,
+            )?)
+        }
+    })();
+    if let Err(refusal) = &source_result
+        && let Some(writer) = result_writer.as_mut()
+    {
+        serde_json::to_writer_pretty(
+            &mut *writer,
+            &serde_json::json!({
+                "refusal": refusal.to_string(),
+                "detection_summary": detection_summary,
+                "supported_stations": stations,
+                "supported_reference_ids": reference_ids,
+            }),
+        )?;
+        writer.flush()?;
+    }
+    let source = source_result?;
+    if let Some(writer) = result_writer.as_mut() {
+        let report = Report {
+            summary: &source.summary,
+            detection_summary: &detection_summary,
+            supported_stations: &stations,
+            supported_reference_ids: &reference_ids,
+            scheduled: source
+                .scheduled
+                .iter()
+                .map(|entry| ScheduledReport {
+                    at_ns: entry.at_ns,
+                    envelope: &entry.envelope,
+                })
+                .collect(),
+        };
+        serde_json::to_writer_pretty(&mut *writer, &report)?;
+        writer.flush()?;
     }
     assert!(
         source.summary.births > 0,
@@ -1062,9 +1151,13 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
     );
     let mut phases = BTreeSet::new();
     let mut source_count = 0;
+    let mut available_magnitudes = 0;
     for entry in &source.scheduled {
+        entry.envelope.validate()?;
         match entry.envelope.product_kind {
-            ProductKind::SourceRevision => {
+            ProductKind::SourceRevision
+                if entry.envelope.payload_schema_version == SourceRevisionV2::SCHEMA =>
+            {
                 let product: SourceRevisionV2 =
                     serde_json::from_value(entry.envelope.payload.clone())?;
                 product.validate()?;
@@ -1077,6 +1170,53 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
                 );
                 source_count += 1;
             }
+            ProductKind::SourceRevision
+                if entry.envelope.payload_schema_version
+                    == eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA =>
+            {
+                use eew_products::local_magnitude::SourceMagnitudeObservation;
+                let value: SourceMagnitudeObservation =
+                    serde_json::from_value(entry.envelope.payload.clone())?;
+                value.validate()?;
+                for input in value.stations.iter().flat_map(|station| &station.inputs) {
+                    let original_hash = motion_payloads
+                        .get(&(input.motion_product_id.clone(), input.motion_revision))
+                        .ok_or("magnitude reference missing from actual detection schedule")?;
+                    assert_eq!(&input.motion_payload_sha256, original_hash);
+                    let typed_payload_hash = format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&serde_json::to_value(&input.motion)?)?)
+                    );
+                    assert_eq!(&typed_payload_hash, original_hash);
+                }
+                let parent = source
+                    .scheduled
+                    .iter()
+                    .find(|candidate| {
+                        candidate.envelope.product_id.as_str() == value.source_product_id
+                            && candidate.envelope.revision.get() == u64::from(value.source_revision)
+                    })
+                    .ok_or("missing original source revision for magnitude")?;
+                assert_eq!(parent.envelope.expiry_utc, entry.envelope.expiry_utc);
+                assert_eq!(
+                    parent.envelope.payload["magnitude"],
+                    serde_json::to_value(&value.estimate)?
+                );
+                let hash = Sha256Hex::parse(&format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&parent.envelope.payload)?)
+                ))?;
+                assert!(
+                    entry
+                        .envelope
+                        .lineage
+                        .iter()
+                        .any(|reference| reference.sha256.as_ref() == Some(&hash))
+                );
+                if value.estimate.value().is_some() {
+                    available_magnitudes += 1;
+                }
+            }
             ProductKind::ArrivalField => {
                 let product: eew_products::arrival::ArrivalField =
                     serde_json::from_value(entry.envelope.payload.clone())?;
@@ -1088,6 +1228,11 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
     }
     assert!(source_count > 0);
     assert_eq!(phases, BTreeSet::from(["P", "S"]));
+    if magnitude_enabled {
+        assert!(available_magnitudes > 0, "no supported waveform local ML");
+    } else {
+        assert_eq!(available_magnitudes, 0);
+    }
     Ok(())
 }
 
