@@ -1316,7 +1316,15 @@ pub(crate) fn nominal_site_motion(
                         "Extrapolated",
                         if cell.extrapolated { "yes" } else { "no" },
                     );
-                    exact_field(ui, "Clipping", &format!("{:?}", cell.clipped));
+                    exact_field(
+                        ui,
+                        "Clipping",
+                        match cell.clipped {
+                            Some(true) => "Detected",
+                            Some(false) => "Not detected by declared assessment",
+                            None => "Unknown",
+                        },
+                    );
                     ("Direct observed-motion envelope", cell.value_si)
                 }
                 PointResult::Unavailable { reason: r } => {
