@@ -32,6 +32,9 @@ use crate::{
 mod lifecycle_view;
 mod live_station;
 mod reconstruction;
+mod replay;
+#[cfg(test)]
+mod replay_tests;
 
 /// The qualification every snapshot carries.
 ///
@@ -101,6 +104,7 @@ pub struct BackendService {
     position_ns: u64,
     run_state: ClockRunState,
     rate: Rate,
+    replay_motor: Option<replay::ReplayMotor>,
     /// The open historical session, when one has been verified.
     session: Option<OpenSession>,
     /// Products present at every position in the current archive stream.
@@ -413,6 +417,7 @@ impl BackendService {
             position_ns: 0,
             run_state: ClockRunState::Paused,
             rate: Rate::ORIGINAL,
+            replay_motor: None,
             session: None,
             archive_baseline: Vec::new(),
             archive_detections: Vec::new(),
@@ -969,6 +974,7 @@ impl BackendService {
         }
 
         let mut artifact = None;
+        let replay_cut = self.settle_replay_control(command)?;
         let delta = match command.command_type {
             CommandType::Play => {
                 self.run_state = ClockRunState::Running;
@@ -979,12 +985,8 @@ impl BackendService {
                 Some(self.clock_delta())
             }
             CommandType::Step => {
-                // The run state is left alone. A step says how far to move,
-                // not whether the clock is running: the console's animation is
-                // a step every frame, and a step that paused would stop the
-                // replay it was asked to advance. Reaching the end still
-                // pauses, because that is the replay ending rather than the
-                // step deciding. A user taking manual control pauses first.
+                // A deliberate step moves the cursor. The backend motor owns
+                // running playback; manual UI controls pause before stepping.
                 let step = command.arguments.step_duration_ns.unwrap_or(1_000_000_000);
                 self.advance_to(self.position_ns.saturating_add(step))?
                     .or_else(|| Some(self.clock_delta()))
@@ -1226,6 +1228,20 @@ impl BackendService {
             }
         };
 
+        let delta = self.include_replay_cut(replay_cut, delta);
+        if matches!(
+            command.command_type,
+            CommandType::Play
+                | CommandType::Pause
+                | CommandType::Step
+                | CommandType::Seek
+                | CommandType::Reset
+                | CommandType::SetRate
+                | CommandType::LoadBundledScenario
+                | CommandType::OpenVerifiedReplay
+        ) {
+            self.rebase_replay()?;
+        }
         let snapshot = if std::mem::take(&mut self.pending_resnapshot) {
             Some(self.snapshot())
         } else {
@@ -2262,7 +2278,7 @@ mod tests {
         Snapshot,
     };
 
-    fn service() -> BackendService {
+    pub(super) fn service() -> BackendService {
         BackendService::new(
             "service.demo.1",
             "epoch.demo.1",
@@ -2455,7 +2471,11 @@ mod tests {
         draft
     }
 
-    fn command(id: &str, command_type: CommandType, arguments: CommandArguments) -> Command {
+    pub(super) fn command(
+        id: &str,
+        command_type: CommandType,
+        arguments: CommandArguments,
+    ) -> Command {
         Command {
             schema_version: COMMAND_SCHEMA.to_owned(),
             protocol_version: PROTOCOL_VERSION.to_owned(),

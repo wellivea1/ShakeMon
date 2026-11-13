@@ -288,6 +288,7 @@ pub async fn run(
             result
         }));
     }
+    service.enable_backend_replay(std::sync::Arc::new(eew_core::SystemClock::new()))?;
     let outcome = tokio::select! {
         result = serve_clients(&mut listener, &mut service, signer) => result,
         result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
@@ -319,9 +320,9 @@ async fn serve_clients(
             loop {
                 tokio::select! {
                     result = &mut accepting => break result,
-                    () = tokio::time::sleep(eew_backend::session::LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() || service.development_live_station_attached() => {
-                        if let Err(error) = service.drive_lifecycle() {
-                            tracing::warn!(%error, "lifecycle publication could not advance");
+                    () = tokio::time::sleep(eew_backend::session::LIFECYCLE_TICK_INTERVAL), if service.execution_tick_needed() => {
+                        if let Err(error) = service.drive_execution() {
+                            tracing::warn!(%error, "backend execution could not advance");
                         }
                     }
                 }

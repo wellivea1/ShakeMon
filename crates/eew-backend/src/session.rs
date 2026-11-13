@@ -110,8 +110,8 @@ where
                     result = &mut reading => break result.map_err(|_| SessionError::Timeout {
                         operation: "waiting for the client hello",
                     })??,
-                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() || service.development_live_station_attached() => {
-                        service.drive_lifecycle()?;
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.execution_tick_needed() => {
+                        service.drive_execution()?;
                     }
                 }
             }
@@ -228,7 +228,7 @@ where
         service: &mut BackendService,
     ) -> Result<(), SessionError> {
         // Adopt any receipt already available before taking the reconnect cut.
-        service.drive_lifecycle()?;
+        service.drive_execution()?;
         let snapshot = service.snapshot();
         self.send_snapshot_message(service, &snapshot).await
     }
@@ -288,7 +288,7 @@ where
     ) -> Result<Served, SessionError> {
         // Ready commands must not repeatedly cancel the idle tick and starve
         // owner adoption or expiry processing.
-        if let Some(delta) = service.drive_lifecycle()? {
+        for delta in service.drive_execution()? {
             self.send_delta(service, &delta).await?;
         }
         let received = {
@@ -298,8 +298,8 @@ where
             loop {
                 tokio::select! {
                     result = &mut reading => break result,
-                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.lifecycle().is_some() || service.decisions().is_some() || service.development_live_station_attached() => {
-                        if let Some(delta) = service.drive_lifecycle()? {
+                    () = tokio::time::sleep(LIFECYCLE_TICK_INTERVAL), if service.execution_tick_needed() => {
+                        for delta in service.drive_execution()? {
                             send_delta_to(&mut writer, self.maximum_frame_bytes, service, &delta, &mut self.signing).await?;
                         }
                     }
