@@ -18,7 +18,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use eew_backend::{BackendService, ClientSession, Served};
+use eew_backend::{BackendService, execution::ExecutionHandle, session::serve_owned};
 use eew_protocol::{
     BuildIdentity, Limits, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
 };
@@ -289,45 +289,49 @@ pub async fn run(
         }));
     }
     service.enable_backend_replay(std::sync::Arc::new(eew_core::SystemClock::new()))?;
+    let (execution, mut owner) = ExecutionHandle::spawn(service);
+    let mut owner_finished = false;
     let outcome = tokio::select! {
-        result = serve_clients(&mut listener, &mut service, signer) => result,
+        result = serve_clients(&mut listener, &execution, signer) => result,
         result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
+        result = &mut owner => {
+            owner_finished = true;
+            match result {
+                Ok(_) => Err(anyhow::anyhow!("backend execution owner stopped unexpectedly")),
+                Err(error) => Err(error).context("join backend execution owner"),
+            }
+        },
     };
     let _stop = stop.send(true);
-    if let Some(mut worker) = capture_worker {
-        match tokio::time::timeout(drain, &mut worker).await {
-            Ok(result) => {
-                result.context("join development capture")??;
-            }
-            Err(_) => {
-                worker.abort();
-                anyhow::bail!("development capture shutdown outcome unknown");
+    let capture_outcome = async {
+        if let Some(mut worker) = capture_worker {
+            match tokio::time::timeout(drain, &mut worker).await {
+                Ok(result) => {
+                    result.context("join development capture")??;
+                }
+                Err(_) => {
+                    worker.abort();
+                    anyhow::bail!("development capture shutdown outcome unknown");
+                }
             }
         }
+        Ok(())
     }
-    outcome
+    .await;
+    if !owner_finished {
+        owner.abort();
+        drop(owner.await);
+    }
+    outcome.and(capture_outcome)
 }
 
 async fn serve_clients(
     listener: &mut Endpoint,
-    service: &mut BackendService,
+    service: &ExecutionHandle,
     signer: Option<eew_protocol::signed::DevelopmentSigner>,
 ) -> Result<()> {
     loop {
-        let accepted = {
-            let accepting = listener.accept();
-            tokio::pin!(accepting);
-            loop {
-                tokio::select! {
-                    result = &mut accepting => break result,
-                    () = tokio::time::sleep(eew_backend::session::LIFECYCLE_TICK_INTERVAL), if service.execution_tick_needed() => {
-                        if let Err(error) = service.drive_execution() {
-                            tracing::warn!(%error, "backend execution could not advance");
-                        }
-                    }
-                }
-            }
-        };
+        let accepted = listener.accept().await;
         let stream = match accepted {
             Ok(stream) => stream,
             Err(error) => {
@@ -335,32 +339,11 @@ async fn serve_clients(
                 continue;
             }
         };
-        // One client at a time in this iteration. The session holds no global
-        // state, so serving several is a matter of handing each a handle to the
-        // service rather than a redesign (ADR-0043).
-        match ClientSession::handshake_with_signer(stream, service, signer.clone()).await {
-            Ok(mut session) => {
-                tracing::info!(
-                    client = %session.client_instance_id(),
-                    "a console connected"
-                );
-                loop {
-                    match session.serve_next(service).await {
-                        Ok(Served::Finished) => {
-                            tracing::info!("the console disconnected");
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            // The session ends; the service does not. A console
-                            // that dies must not take the backend with it.
-                            tracing::warn!(%error, "the session ended");
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(error) => tracing::warn!(%error, "a client was refused"),
+        // The endpoint still admits one console at a time. Its reads, writes
+        // and checkpoint wait never borrow or stop the execution owner.
+        match serve_owned(stream, service, signer.clone()).await {
+            Ok(()) => tracing::info!("the console disconnected"),
+            Err(error) => tracing::warn!(%error, "the session ended"),
         }
     }
 }

@@ -93,6 +93,16 @@ async fn verified_frame(
 #[tokio::test]
 async fn replay_reconstruction_storage_failure_sends_signed_refusal_without_snapshot()
 -> Result<(), Box<dyn Error>> {
+    reconstruction_storage_failure(false).await
+}
+
+#[tokio::test]
+async fn owned_reconstruction_storage_failure_sends_signed_refusal_without_snapshot()
+-> Result<(), Box<dyn Error>> {
+    reconstruction_storage_failure(true).await
+}
+
+async fn reconstruction_storage_failure(owned: bool) -> Result<(), Box<dyn Error>> {
     use eew_backend::reconstruction::{ReconstructionCheckpoint, ReconstructionFile};
     use eew_protocol::signed::{
         DevelopmentSigner, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
@@ -157,7 +167,19 @@ async fn replay_reconstruction_storage_failure_sends_signed_refusal_without_snap
         Ok::<(), Box<dyn Error>>(())
     };
     let (handshake, publication) = tokio::join!(
-        ClientSession::handshake_with_signer(server, &mut backend, Some(signer)),
+        async {
+            if owned {
+                let (owner, task) = eew_backend::execution::ExecutionHandle::spawn(backend);
+                let outcome = eew_backend::session::serve_owned(server, &owner, Some(signer)).await;
+                drop(owner);
+                task.await.map_err(|_| SessionError::ExecutionUnavailable)?;
+                outcome
+            } else {
+                ClientSession::handshake_with_signer(server, &mut backend, Some(signer))
+                    .await
+                    .map(|_| ())
+            }
+        },
         reader
     );
     publication?;

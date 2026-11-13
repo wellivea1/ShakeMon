@@ -95,7 +95,7 @@ pub struct BackendService {
     /// One backend-process clock timeline used only at state-message writer
     /// admission. It is never substituted for replay or product clocks.
     publication_clock: Arc<dyn Clock>,
-    last_publication_monotonic: Option<MonotonicTimestamp>,
+    pub(crate) publication_gate: Arc<crate::publication::PublicationGate>,
     store: ProductStore,
     scenario: BundledScenario,
     demo_origin: ProtocolTimestamp,
@@ -408,8 +408,10 @@ impl BackendService {
             mode: BackendMode::OfflineDemo,
             producer,
             limits,
+            publication_gate: Arc::new(crate::publication::PublicationGate::new(
+                publication_clock.clone(),
+            )),
             publication_clock,
-            last_publication_monotonic: None,
             store: ProductStore::new(journal),
             scenario,
             demo_origin: origin,
@@ -2217,22 +2219,7 @@ impl BackendService {
     pub(crate) fn begin_state_message_publication(
         &mut self,
     ) -> Result<BackendPublication, BackendError> {
-        let reading = self.publication_clock.now()?;
-        if let Some(previous) = self.last_publication_monotonic
-            && reading.monotonic < previous
-        {
-            return Err(BackendError::PublicationClockMovedBackwards {
-                previous_nanos: previous.nanos(),
-                observed_nanos: reading.monotonic.nanos(),
-            });
-        }
-        let publication = BackendPublication::host_unqualified(
-            ProtocolTimestamp::from_utc(reading.utc.utc()),
-            reading.monotonic,
-        );
-        publication.validate()?;
-        self.last_publication_monotonic = Some(reading.monotonic);
-        Ok(publication)
+        self.publication_gate.begin()
     }
 
     /// The producer identity every product carries.

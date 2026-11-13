@@ -22,6 +22,7 @@ pub mod demo_session;
 pub mod demo_stations;
 pub mod detection;
 pub mod diagnostics;
+pub mod execution;
 pub mod external_phase;
 pub mod feed;
 pub mod frame;
@@ -30,6 +31,7 @@ pub mod lifecycle;
 pub mod live_station;
 pub mod nowcast;
 pub mod post_event;
+mod publication;
 pub mod reconstruction;
 pub mod scenario;
 pub mod service;
@@ -114,6 +116,8 @@ pub enum BackendError {
         previous_nanos: u64,
         observed_nanos: u64,
     },
+    #[error("backend publication clock gate unavailable")]
+    PublicationGateUnavailable,
     #[error("backend replay clock: {0}")]
     ReplayClock(eew_core::ClockError),
     #[error(
