@@ -1228,6 +1228,7 @@ mod tests {
             corpus: ConfiguredCorpus {
                 acquisition_receipt_schema: "test".to_owned(),
                 acquisition_receipt_sha256: "1".repeat(64),
+                metadata_acquisition_receipt_sha256: None,
                 manifest_sha256: "2".repeat(64),
                 plan_id: "test".to_owned(),
                 acquisition_completed_at_utc: "2026-08-31T00:00:00Z".to_owned(),
