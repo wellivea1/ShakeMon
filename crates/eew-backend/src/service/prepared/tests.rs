@@ -165,9 +165,23 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
     let base_bytes = 2 * size_of::<usize>();
     let mut total = base_bytes;
     let mut rows = BTreeMap::<(String, String), [usize; 4]>::new();
+    let mut alternative_charged = [base_bytes; 2];
+    let mut alternative_seconds = [0.0; 2];
+    let mut compare_levels = |raw: &[u8]| -> std::io::Result<()> {
+        for (index, level) in [3, 6].into_iter().enumerate() {
+            let started = Instant::now();
+            let mut encoder = GzEncoder::new(Counter::default(), Compression::new(level));
+            encoder.write_all(raw)?;
+            alternative_charged[index] += encoder.finish()?.0 + size_of::<RetainedProduct>();
+            alternative_seconds[index] += started.elapsed().as_secs_f64();
+        }
+        Ok(())
+    };
     for product in products {
         let (_, envelope) = product.decode()?;
-        let raw_bytes = serde_json::to_vec(&envelope)?.len();
+        let raw = serde_json::to_vec(&envelope)?;
+        let raw_bytes = raw.len();
+        compare_levels(&raw)?;
         let charged = product.retained_bytes();
         let encoded = charged - size_of::<RetainedProduct>();
         let row = rows
@@ -193,6 +207,7 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
         for (index, product) in products.iter().enumerate() {
             let raw = serde_json::to_vec(&product.envelope)?;
             assert!(raw.len() <= crate::DEFAULT_MAX_FRAME_BYTES as usize);
+            compare_levels(&raw)?;
             // Identical encoder/level/write boundary to push_product, but a
             // counter holds no additional compressed history.
             let mut encoder = GzEncoder::new(Counter::default(), Compression::fast());
@@ -260,6 +275,9 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
     let rows: Vec<_> = rows.into_iter().map(|((stage,schema), [count,raw,encoded,charged])|
         serde_json::json!({"stage":stage,"schema":schema,"products":count,"raw_json_bytes":raw,"encoded_bytes":encoded,"charged_bytes":charged})
     ).collect();
+    let alternatives: Vec<_> = [3, 6].into_iter().enumerate().map(|(index, level)|
+        serde_json::json!({"gzip_level":level,"complete_would_be_charged_bytes":alternative_charged[index],"sum_encoding_wall_seconds":alternative_seconds[index],"fits_unchanged_capacity":alternative_charged[index]<=capacity})
+    ).collect();
     serde_json::to_writer_pretty(
         &mut output,
         &serde_json::json!({
@@ -270,7 +288,8 @@ fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Er
             "rows":rows,"stage_totals":stage_totals,"complete_would_be_charged_bytes":total,
             "first_exceed":first_exceed,"actual_production_refusal":actual_refusal,
             "preparation_stage_seconds":timings,
-            "limits":"Rows count complete schedule bodies in preparation append order. Serialized source proxy was released. Encoded bytes plus metadata are an accounting proxy, not heap or process memory. No grouped encoding or storage change tested."
+            "alternative_per_body_gzip":alternatives,
+            "limits":"The first exceed follows production append order. Alternative counts use complete original bodies and unchanged per-product metadata, without retaining candidates; summed encoding wall times are not an isolated performance benchmark or deadline qualification. Serialized source proxy was released. Encoded bytes plus metadata are an accounting proxy, not heap or process memory. No grouped encoding or production storage change tested."
         }),
     )?;
     output.flush()?;
