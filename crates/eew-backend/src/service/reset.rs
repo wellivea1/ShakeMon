@@ -1,4 +1,5 @@
 //! Returned-error consistency for reconstructed streams and bundled loading.
+use super::site_commands::SiteCommit;
 use super::{
     BackendError, BackendMode, BackendService, ClockRunState, Command, CommandOutcome, Delta,
     ErrorCategory, Operation, ProductStore, Recoverability, RevisionJournal, identity,
@@ -37,6 +38,21 @@ impl BackendService {
         &mut self,
         position_ns: u64,
         persist_sites: bool,
+    ) -> Result<(), BackendError> {
+        self.reset_site_cut(
+            position_ns,
+            if persist_sites {
+                SiteCommit::Persist
+            } else {
+                SiteCommit::None
+            },
+        )
+    }
+
+    pub(super) fn reset_site_cut(
+        &mut self,
+        position_ns: u64,
+        site_commit: SiteCommit,
     ) -> Result<(), BackendError> {
         let generation = self
             .stream_generation
@@ -162,15 +178,17 @@ impl BackendService {
             self.validate_snapshot_cut()?;
             self.validate_reconstruction_draft()?;
             let live = self.prepare_live_rebuild()?;
-            if persist_sites {
+            if site_commit == SiteCommit::Persist {
                 self.sites.persist()?;
             }
             // All fallible projection, capacity, reconstruction and live decoding
             // precede persistence. Only infallible adoption follows its success.
-            self.finish_live_rebuild(live);
+            if site_commit != SiteCommit::Preflight {
+                self.finish_live_rebuild(live);
+            }
             Ok(())
         })();
-        if result.is_err() {
+        if result.is_err() || site_commit == SiteCommit::Preflight {
             self.store = old_store;
             self.stream_epoch = old_epoch;
             self.site_policy_epoch = old_policy_epoch;

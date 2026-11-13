@@ -52,24 +52,8 @@ impl Preparations {
         generation: u64,
         command: Box<Command>,
     ) -> Vec<Reply> {
-        for pending in [
-            self.running.as_mut().and_then(|r| r.request.as_mut()),
-            self.queued.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if pending.command.command_id == command.command_id {
-                if crate::service::same_command(&pending.command, &command) {
-                    // A reconnect retry takes over delivery of the one terminal receipt.
-                    pending.generation = generation;
-                    return Vec::new();
-                }
-                return vec![Reply {
-                    generation,
-                    outcome: service.preparation_identity_conflict(&command),
-                }];
-            }
+        if let Some(replies) = self.pending_reply(service, generation, &command) {
+            return replies;
         }
         let (producer, path) = match service.admit_preparation(&command) {
             Ok(input) => input,
@@ -89,6 +73,34 @@ impl Preparations {
         });
         self.start();
         replies
+    }
+
+    pub(super) fn pending_reply(
+        &mut self,
+        service: &mut BackendService,
+        generation: u64,
+        command: &Command,
+    ) -> Option<Vec<Reply>> {
+        for pending in [
+            self.running.as_mut().and_then(|r| r.request.as_mut()),
+            self.queued.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if pending.command.command_id == command.command_id {
+                if crate::service::same_command(&pending.command, command) {
+                    // A reconnect retry takes over delivery of the one terminal receipt.
+                    pending.generation = generation;
+                    return Some(Vec::new());
+                }
+                return Some(vec![Reply {
+                    generation,
+                    outcome: service.preparation_identity_conflict(command),
+                }]);
+            }
+        }
+        None
     }
 
     pub(super) fn cancel(&mut self, service: &mut BackendService) -> Vec<Reply> {

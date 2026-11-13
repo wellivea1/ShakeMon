@@ -1,7 +1,7 @@
 //! Daemon execution ownership and bounded per-connection output.
 //!
-//! No socket or checkpoint acknowledgement is awaited by this owner. Historical
-//! preparation uses one cooperative worker and a rollback-safe activation cut.
+//! No socket, checkpoint or durable site write is awaited by this owner.
+//! Historical preparation and site persistence each have one bounded worker.
 
 use std::{io, sync::Arc};
 
@@ -14,7 +14,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use crate::{BackendService, SessionError, identity, session};
 
 mod preparing;
+mod site_writes;
 use preparing::{Preparations, Reply};
+use site_writes::SiteWrites;
 
 const REQUEST_CAPACITY: usize = 8;
 pub(crate) const OUTPUT_CAPACITY: usize = 16;
@@ -180,7 +182,9 @@ fn json_error(error: serde_json::Error) -> SessionError {
 
 impl ExecutionHandle {
     /// Move the configured service into its daemon execution task. Dropping all
-    /// handles ends the task and returns the service for orderly teardown.
+    /// handles drains an admitted durable site write before returning the
+    /// service for orderly teardown. An uninterruptible filesystem operation
+    /// can delay that drain; its acknowledgement deadline still latches failure.
     pub fn spawn(service: BackendService) -> (Self, tokio::task::JoinHandle<BackendService>) {
         Self::spawn_preparer(
             service,
@@ -192,8 +196,20 @@ impl ExecutionHandle {
         service: BackendService,
         prepare: Arc<preparing::Prepare>,
     ) -> (Self, tokio::task::JoinHandle<BackendService>) {
+        Self::spawn_workers(
+            service,
+            prepare,
+            Arc::new(crate::service::PendingSiteChange::persist),
+        )
+    }
+
+    fn spawn_workers(
+        service: BackendService,
+        prepare: Arc<preparing::Prepare>,
+        write: Arc<site_writes::Write>,
+    ) -> (Self, tokio::task::JoinHandle<BackendService>) {
         let (requests, receiver) = mpsc::channel(REQUEST_CAPACITY);
-        let task = tokio::spawn(run(service, receiver, prepare));
+        let task = tokio::spawn(run(service, receiver, prepare, write));
         (Self { requests }, task)
     }
 
@@ -237,16 +253,29 @@ async fn run(
     mut service: BackendService,
     mut requests: mpsc::Receiver<Request>,
     prepare: Arc<preparing::Prepare>,
+    write: Arc<site_writes::Write>,
 ) -> BackendService {
     let mut active: Option<Outbox> = None;
     let mut generation = 0_u64;
     let mut preparations = Preparations::new(prepare);
+    let mut site_writes = SiteWrites::new(write);
+    let mut accepting = true;
     let mut tick = tokio::time::interval(session::LIFECYCLE_TICK_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if !accepting && !site_writes.has_worker() {
+            break;
+        }
+        let site_deadline = site_writes.deadline();
         tokio::select! {
-            request = requests.recv() => {
-                let Some(request) = request else { break; };
+            request = requests.recv(), if accepting => {
+                let Some(request) = request else {
+                    accepting = false;
+                    drop(preparations.cancel(&mut service));
+                    // Unlike read-only preparation, an admitted durable write
+                    // must drain before returning the service for teardown.
+                    continue;
+                };
                 match request {
                     Request::Connect { hello, reply } => {
                         if let Some(previous) = active.take() { previous.fail(Failure::Lagged); }
@@ -266,9 +295,21 @@ async fn run(
                         let admitted_client = active.as_ref().is_some_and(|outbox|
                             outbox.generation == generation && outbox.client == command.client_instance_id)
                             && command.validate(service.capabilities().limits).is_ok();
+                        if admitted_client {
+                            if let Some(replies) = site_writes.pending_reply(&mut service, generation, &command)
+                                .or_else(|| preparations.pending_reply(&mut service, generation, &command)) {
+                                deliver_replies(&mut active, &mut service, replies);
+                                continue;
+                            }
+                            if service.durable_site_command(&command) {
+                                let replies = site_writes.admit(&mut service, generation, command);
+                                deliver_replies(&mut active, &mut service, replies);
+                                continue;
+                            }
+                        }
                         if admitted_client && command.command_type == CommandType::OpenVerifiedReplay {
                             let replies = preparations.admit(&mut service, generation, command);
-                            deliver_preparation_replies(&mut active, &mut service, replies);
+                            deliver_replies(&mut active, &mut service, replies);
                             continue;
                         }
                         let resets = matches!(command.command_type, CommandType::Reset | CommandType::LoadBundledScenario)
@@ -276,7 +317,7 @@ async fn run(
                                 && command.arguments.seek_position_ns.is_some_and(|at| at < service.position_ns()));
                         if admitted_client && resets && service.preflight_command(&command).is_none() {
                             let replies = preparations.cancel(&mut service);
-                            deliver_preparation_replies(&mut active, &mut service, replies);
+                            deliver_replies(&mut active, &mut service, replies);
                         }
                         deliver(&mut active, &mut service, generation, |service, outbox| {
                             let (messages, finish) = answer(service, &outbox.client, &command)?;
@@ -294,7 +335,15 @@ async fn run(
             }
             prepared = preparations.wait(), if preparations.has_worker() => {
                 let replies = preparations.finish(&mut service, prepared);
-                deliver_preparation_replies(&mut active, &mut service, replies);
+                deliver_replies(&mut active, &mut service, replies);
+            }
+            written = site_writes.wait(), if site_writes.has_worker() => {
+                let replies = site_writes.finish(&mut service, written);
+                deliver_replies(&mut active, &mut service, replies);
+            }
+            () = tokio::time::sleep_until(site_deadline.unwrap_or_else(tokio::time::Instant::now)), if site_deadline.is_some() => {
+                let replies = site_writes.timeout(&mut service);
+                deliver_replies(&mut active, &mut service, replies);
             }
             _ = tick.tick(), if service.execution_tick_needed() => {
                 match service.drive_execution() {
@@ -323,11 +372,7 @@ async fn run(
     service
 }
 
-fn deliver_preparation_replies(
-    active: &mut Option<Outbox>,
-    service: &mut BackendService,
-    replies: Vec<Reply>,
-) {
+fn deliver_replies(active: &mut Option<Outbox>, service: &mut BackendService, replies: Vec<Reply>) {
     for reply in replies {
         let Some(outbox) = active.as_ref() else {
             continue;

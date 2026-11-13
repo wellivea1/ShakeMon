@@ -341,3 +341,226 @@ fn failed_site_delete_rebuild_preserves_file_stream_and_retry_receipts() {
     assert_eq!(backend.stream_epoch, epoch);
     assert_eq!(backend.handle(&creation).unwrap(), created);
 }
+
+#[test]
+fn durable_site_preflight_restores_all_state_for_create_replace_and_delete() {
+    for kind in [
+        CommandType::CreateMonitoredSite,
+        CommandType::ReplaceMonitoredSite,
+        CommandType::DeleteMonitoredSite,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sites.json");
+        let mut backend = persistent_service(&path);
+        let site_id = if kind != CommandType::CreateMonitoredSite {
+            Some(
+                create(&mut backend, "preflight.setup")
+                    .result
+                    .artifact
+                    .unwrap()
+                    .id,
+            )
+        } else {
+            None
+        };
+        backend.advance_to(7_000_000_000).unwrap();
+        let mut draft = site_draft();
+        draft.persistence = SitePersistencePolicy::LocalFile;
+        let arguments = match kind {
+            CommandType::ReplaceMonitoredSite => CommandArguments {
+                replace_monitored_site: Some(ReplaceMonitoredSite {
+                    site_id: site_id.clone().unwrap(),
+                    expected_revision: Revision::FIRST,
+                    replacement: draft,
+                }),
+                ..Default::default()
+            },
+            CommandType::DeleteMonitoredSite => CommandArguments {
+                delete_monitored_site: Some(DeleteMonitoredSite {
+                    site_id: site_id.clone().unwrap(),
+                    expected_revision: Revision::FIRST,
+                }),
+                ..Default::default()
+            },
+            _ => CommandArguments {
+                create_monitored_site: Some(draft),
+                ..Default::default()
+            },
+        };
+        let request = command("preflight.only", kind, arguments);
+        let before_file = std::fs::read(&path).ok();
+        let before_products = products(&backend);
+        let before = (
+            backend.sequence(),
+            backend.stream_epoch.clone(),
+            backend.message_counter,
+            backend.position_ns,
+            backend.run_state,
+            backend.stream_generation,
+            backend.pending_resnapshot,
+        );
+        let prior_registry = backend.sites.clone();
+        let prior_receipt = backend
+            .handle(&command(
+                "preflight.prior",
+                CommandType::Pause,
+                Default::default(),
+            ))
+            .unwrap();
+        // Capture counters after the deliberately recorded command.
+        let counter = backend.message_counter;
+        let change = backend.admit_site_write(&request).unwrap();
+        assert_eq!(std::fs::read(&path).ok(), before_file);
+        assert_eq!(products(&backend), before_products);
+        assert_eq!(backend.sequence(), before.0);
+        assert_eq!(backend.stream_epoch, before.1);
+        assert_eq!(backend.message_counter, counter);
+        assert_eq!(backend.position_ns, before.3);
+        assert_eq!(backend.run_state, before.4);
+        assert_eq!(backend.stream_generation, before.5);
+        assert_eq!(backend.pending_resnapshot, before.6);
+        assert!(backend.sites.same_configuration(&prior_registry));
+        assert_eq!(
+            backend
+                .handle(&command(
+                    "preflight.prior",
+                    CommandType::Pause,
+                    Default::default()
+                ))
+                .unwrap(),
+            prior_receipt
+        );
+        drop(change);
+        if kind == CommandType::DeleteMonitoredSite {
+            backend.stream_generation = u64::MAX;
+        } else {
+            backend.limits.maximum_delta_changes = 1;
+        }
+        let rejected = backend.admit_site_write(&request).err().unwrap();
+        assert_eq!(rejected.result.status, CommandStatus::Rejected);
+        assert_eq!(std::fs::read(&path).ok(), before_file);
+        assert!(backend.sites.same_configuration(&prior_registry));
+        assert_eq!(products(&backend), before_products);
+    }
+}
+
+#[test]
+fn durable_site_write_revalidates_current_native_capacity_and_latches_after_external_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sites.json");
+    let mut backend = persistent_service(&path);
+    let mut draft = site_draft();
+    draft.persistence = SitePersistencePolicy::LocalFile;
+    let request = command(
+        "site.late-capacity",
+        CommandType::CreateMonitoredSite,
+        CommandArguments {
+            create_monitored_site: Some(draft),
+            ..Default::default()
+        },
+    );
+    let change = backend.admit_site_write(&request).ok().unwrap();
+    assert!(!path.exists());
+    backend.advance_to(7_000_000_000).unwrap();
+    backend.limits.maximum_snapshot_products = u32::try_from(backend.store.len()).unwrap();
+    let before_products = products(&backend);
+    let before_sequence = backend.sequence();
+    let written = change.persist();
+    assert_eq!(
+        crate::SiteRegistry::load_local_file(&path, backend.limits.maximum_monitored_sites)
+            .unwrap()
+            .len(),
+        1
+    );
+    let original_file = std::fs::read(&path).unwrap();
+    let rejected = backend.finish_site_write(&request, written);
+    assert_eq!(rejected.result.status, CommandStatus::Rejected);
+    assert_eq!(
+        rejected.result.error.as_ref().unwrap().recoverability,
+        Recoverability::Fatal
+    );
+    assert_eq!(backend.position_ns, 7_000_000_000);
+    assert_eq!(backend.sequence(), before_sequence);
+    assert_eq!(products(&backend), before_products);
+    assert!(backend.sites.is_empty());
+    assert!(backend.sites.recovery_required());
+    assert!(
+        rejected
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .qualification
+            .as_ref()
+            .unwrap()
+            .contains("STORAGE OUTCOME UNCERTAIN")
+    );
+    assert_eq!(backend.handle(&request).unwrap(), rejected);
+    assert_eq!(std::fs::read(&path).unwrap(), original_file);
+}
+
+#[test]
+fn durable_site_completion_uses_existing_receipt_count_and_byte_headroom() {
+    for fill_bytes in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sites.json");
+        let mut backend = persistent_service(&path);
+        let mut draft = site_draft();
+        draft.persistence = SitePersistencePolicy::LocalFile;
+        let request = command(
+            "site.receipt-headroom",
+            CommandType::CreateMonitoredSite,
+            CommandArguments {
+                create_monitored_site: Some(draft),
+                ..Default::default()
+            },
+        );
+        let change = backend.admit_site_write(&request).unwrap();
+        let mut preparation = command(
+            "site.receipt-preparation",
+            CommandType::OpenVerifiedReplay,
+            Default::default(),
+        );
+        preparation.arguments.descriptor_path = Some("authored-pending-replay.json".to_owned());
+        backend.admit_preparation(&preparation).unwrap();
+        let mut count = 0;
+        while !backend.completed.full() {
+            let other = command(
+                &format!("site.receipt-fill.{count}"),
+                CommandType::Pause,
+                Default::default(),
+            );
+            if fill_bytes {
+                let refused = backend.rejection(
+                    &other,
+                    ErrorCategory::InternalFailure,
+                    &"🌎".repeat(5000),
+                    Recoverability::RetrySameConnection,
+                );
+                backend.remember(&other, &refused);
+            } else {
+                backend.handle(&other).unwrap();
+            }
+            count += 1;
+        }
+        if fill_bytes {
+            assert!(count < MAX_COMPLETED_COMMANDS / 2);
+        } else {
+            assert_eq!(count, MAX_COMPLETED_COMMANDS - 2);
+        }
+        let before = backend.completed.len();
+        let cancelled = backend.supersede_preparation(&preparation);
+        assert_eq!(cancelled.result.status, CommandStatus::Superseded);
+        let completed = backend.finish_site_write(&request, change.persist());
+        assert_eq!(completed.result.status, CommandStatus::Completed);
+        assert_eq!(backend.completed.len(), before + 2);
+        assert!(backend.completed.len() <= MAX_COMPLETED_COMMANDS);
+        assert_eq!(backend.handle(&request).unwrap(), completed);
+        assert_eq!(backend.sites.len(), 1);
+        assert_eq!(
+            crate::SiteRegistry::load_local_file(&path, backend.limits.maximum_monitored_sites)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

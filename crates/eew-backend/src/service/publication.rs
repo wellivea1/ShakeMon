@@ -1,5 +1,6 @@
 //! A bounded prospective product cut, committed only after publication preflight.
 
+use super::site_commands::SiteCommit;
 use super::{BackendError, BackendService, ProductStore, lifecycle_view};
 use eew_protocol::{Change, DELTA_SCHEMA, Delta, Operation, PROTOCOL_VERSION, ProductEnvelope};
 
@@ -72,42 +73,43 @@ impl BackendService {
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch.into_iter().map(Ok), false, false, false)
+        self.publish_cut(batch.into_iter().map(Ok), false, SiteCommit::None, false)
     }
 
     pub(super) fn publish_replay(
         &mut self,
         batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch.into_iter().map(Ok), true, false, false)
+        self.publish_cut(batch.into_iter().map(Ok), true, SiteCommit::None, false)
     }
 
     pub(super) fn publish_replay_try(
         &mut self,
         batch: impl IntoIterator<Item = Result<(Operation, ProductEnvelope), BackendError>>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, true, false, false)
+        self.publish_cut(batch, true, SiteCommit::None, false)
     }
 
     pub(super) fn publish_site_cut(
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
+        site_commit: SiteCommit,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch.into_iter().map(Ok), false, true, false)
+        self.publish_cut(batch.into_iter().map(Ok), false, site_commit, false)
     }
 
     pub(super) fn publish_viewport_cut(
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch.into_iter().map(Ok), false, false, true)
+        self.publish_cut(batch.into_iter().map(Ok), false, SiteCommit::None, true)
     }
 
     fn publish_cut(
         &mut self,
         batch: impl IntoIterator<Item = Result<(Operation, ProductEnvelope), BackendError>>,
         replay: bool,
-        persist_sites: bool,
+        site_commit: SiteCommit,
         presentation: bool,
     ) -> Result<Option<Delta>, BackendError> {
         let (count, bytes) = if replay {
@@ -132,8 +134,13 @@ impl BackendService {
                 self.validate_current_state_capacity()?;
             }
             self.store.validate_batch_commit()?;
-            if persist_sites {
+            if site_commit != SiteCommit::None {
                 self.validate_reconstruction_draft()?;
+            }
+            if site_commit == SiteCommit::Preflight {
+                return Ok(delta);
+            }
+            if site_commit == SiteCommit::Persist {
                 self.sites.persist()?;
             }
             // No mutation or validation intervenes between preflight and commit.
@@ -144,14 +151,14 @@ impl BackendService {
                 self.store.commit_batch()
             };
             if let Err(error) = committed {
-                if persist_sites {
+                if matches!(site_commit, SiteCommit::Persist | SiteCommit::Written) {
                     self.sites.latch_recovery();
                 }
                 return Err(error.into());
             }
             Ok(delta)
         });
-        if result.is_err() {
+        if result.is_err() || site_commit == SiteCommit::Preflight {
             self.store.abort_batch();
             self.site_policy = previous_policy;
             self.message_counter = previous_counter;

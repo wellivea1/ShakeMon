@@ -36,6 +36,7 @@ mod reset;
 #[cfg(test)]
 mod retention_tests;
 mod site_commands;
+pub(crate) use site_commands::{PendingSiteChange, WrittenSiteChange};
 #[cfg(test)]
 mod site_transition_tests;
 #[cfg(test)]
@@ -909,6 +910,11 @@ impl BackendService {
 
     /// Handles one client command.
     ///
+    /// This synchronous compatibility surface completes optional site writes on
+    /// its caller. The daemon uses [`crate::execution::ExecutionHandle`] to run
+    /// those writes independently of scientific execution, with the same
+    /// admission, publication and recovery checks.
+    ///
     /// # Errors
     ///
     /// Returns [`BackendError`] only when the service itself fails. A command
@@ -1057,88 +1063,17 @@ impl BackendService {
                     }
                 }
             }
-            CommandType::CreateMonitoredSite => {
-                let Some(draft) = command.arguments.create_monitored_site.clone() else {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "creating a monitored site requires a complete site draft",
-                        Recoverability::RetrySameConnection,
-                    ));
+            CommandType::CreateMonitoredSite
+            | CommandType::ReplaceMonitoredSite
+            | CommandType::DeleteMonitoredSite => {
+                let change = match self.prepare_site_change(command) {
+                    Ok(change) => change,
+                    Err(outcome) => return Ok(*outcome),
                 };
-                if self.reconstruction_file.is_some()
-                    && draft.persistence != eew_protocol::SitePersistencePolicy::LocalFile
-                {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "development replay reconstruction requires persistent private sites",
-                        Recoverability::RetrySameConnection,
-                    ));
-                }
-                match self.sites.prepare_create(draft, command.generated_utc) {
-                    Ok((candidate, site)) => {
-                        artifact = Some(site_artifact(&site.site_id));
-                        match self.commit_site_change(candidate, &site, false) {
-                            Ok(delta) => delta,
-                            Err(error) => return Ok(self.reject_site_change(command, &error)),
-                        }
-                    }
-                    Err(reason) => return Ok(self.reject_site(command, &reason)),
-                }
-            }
-            CommandType::ReplaceMonitoredSite => {
-                let Some(replacement) = command.arguments.replace_monitored_site.clone() else {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "replacing a monitored site requires a complete replacement",
-                        Recoverability::RetrySameConnection,
-                    ));
-                };
-                if self.reconstruction_file.is_some()
-                    && replacement.replacement.persistence
-                        != eew_protocol::SitePersistencePolicy::LocalFile
-                {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "development replay reconstruction requires persistent private sites",
-                        Recoverability::RetrySameConnection,
-                    ));
-                }
-                match self
-                    .sites
-                    .prepare_replace(replacement, command.generated_utc)
-                {
-                    Ok((candidate, site)) => {
-                        artifact = Some(site_artifact(&site.site_id));
-                        match self.commit_site_change(candidate, &site, false) {
-                            Ok(delta) => delta,
-                            Err(error) => return Ok(self.reject_site_change(command, &error)),
-                        }
-                    }
-                    Err(reason) => return Ok(self.reject_site(command, &reason)),
-                }
-            }
-            CommandType::DeleteMonitoredSite => {
-                let Some(deletion) = command.arguments.delete_monitored_site.as_ref() else {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "deleting a monitored site requires its identity and expected revision",
-                        Recoverability::RetrySameConnection,
-                    ));
-                };
-                match self.sites.prepare_delete(deletion) {
-                    Ok((candidate, site)) => {
-                        artifact = Some(site_artifact(&site.site_id));
-                        match self.commit_site_change(candidate, &site, true) {
-                            Ok(delta) => delta,
-                            Err(error) => return Ok(self.reject_site_change(command, &error)),
-                        }
-                    }
-                    Err(reason) => return Ok(self.reject_site(command, &reason)),
+                artifact = Some(site_artifact(&change.site.site_id));
+                match self.commit_site_change(change.candidate, &change.site, change.deletion) {
+                    Ok(delta) => delta,
+                    Err(error) => return Ok(self.reject_site_change(command, &error)),
                 }
             }
             CommandType::SelectSite => {

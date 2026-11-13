@@ -386,6 +386,13 @@ impl SiteRegistry {
         self.recovery_required = true;
     }
 
+    pub(crate) fn same_configuration(&self, other: &Self) -> bool {
+        self.maximum_sites == other.maximum_sites
+            && self.next_site_number == other.next_site_number
+            && self.sites == other.sites
+            && self.persistence_path == other.persistence_path
+    }
+
     fn adopt(&mut self, mut candidate: Self) -> Result<(), SiteRegistryError> {
         if let Err(error) = candidate.persist() {
             self.recovery_required |= candidate.recovery_required;
