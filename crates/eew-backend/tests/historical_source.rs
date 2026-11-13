@@ -786,7 +786,12 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
         },
         "natural.motion.open",
     )?)?;
-    assert_eq!(opened.result.status, CommandStatus::Completed);
+    assert_eq!(
+        opened.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        opened.result
+    );
     let mut snapshots = Vec::new();
     for seconds in [545_u64, 570, 900] {
         seek(
