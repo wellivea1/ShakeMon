@@ -4576,14 +4576,22 @@ mod tests {
         quiet_item.payload = serde_json::to_value(quiet).unwrap();
         let quiet_view = Projected::from_envelopes(&[quiet_item]);
         let quiet_text = crate::a11y::tree_of(|ui| {
+            ui.set_min_size(egui::vec2(1800.0, 4000.0));
+            ui.set_clip_rect(egui::Rect::from_min_size(
+                ui.min_rect().min,
+                egui::vec2(1800.0, 4000.0),
+            ));
             crate::views::stations(ui, &quiet_view, 0.0);
         })
         .nodes
         .iter()
-        .filter_map(|(_, node)| node.label())
+        .flat_map(|(_, node)| [node.label(), node.value()])
+        .flatten()
         .collect::<Vec<_>>()
         .join(" ");
         assert!(quiet_text.contains("MMI from PGA 1.00 (relation clamp)"));
+        assert!(quiet_text.contains(&value.qualification), "{quiet_text}");
+        assert!(!quiet_text.contains("No station reported in this run."));
         for (pointer, new_value) in [
             ("/scale", serde_json::json!("JMA")),
             ("/pga/total_sigma_mmi", serde_json::json!(0.66)),

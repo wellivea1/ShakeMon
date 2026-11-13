@@ -1360,7 +1360,10 @@ pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
         .show(ui, |ui| station_detection_history(ui, projected));
     let stations = projected.stations();
     if stations.is_empty() {
-        if projected.station_motion().is_empty() && projected.post_event_reviews().is_empty() {
+        if projected.station_motion().is_empty()
+            && projected.station_mmi().is_empty()
+            && projected.post_event_reviews().is_empty()
+        {
             ui.add_space(rhythm::SECTION_GAP);
             section(ui, "Ground-motion station observations");
             note(ui, "No station reported in this run.");
