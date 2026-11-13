@@ -78,6 +78,8 @@ pub use waveform::{
 /// Why the backend could not do something.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum BackendError {
+    #[error("prepared publication refused: {reason}")]
+    Publication { reason: String },
     #[error("historical preparation cancelled; no partial result admitted")]
     PreparationCancelled,
     #[error("development station processing: {reason}")]

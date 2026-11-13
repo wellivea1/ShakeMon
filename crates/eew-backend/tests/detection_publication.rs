@@ -3768,17 +3768,38 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         "{:?}",
         create.result
     );
-    let epoch = seek_to(&mut backend, &epoch, 49_000_000_000)?;
-    // The large forward seek consumes the delta change budget. Scientific
-    // parents are retained; the old value-free reference waits for a free tick.
+    let outcome = backend.handle(&command_in(
+        &epoch,
+        "c.seek.large-snapshot",
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(49_000_000_000),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(outcome.result.status, CommandStatus::Completed);
+    assert!(outcome.delta.is_none());
+    let cut = outcome
+        .snapshot
+        .as_ref()
+        .ok_or("large replay cut requires a complete snapshot")?;
+    cut.validate_publication_draft(backend.capabilities().limits)?;
+    let epoch = cut.stream_epoch.as_str().to_owned();
+    // A bounded snapshot has room for the final native parents and their site
+    // reference together; there is no wait for another scientific-time tick.
     let held = backend
         .store()
         .products()
         .into_iter()
         .find(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
         .ok_or("held envelope")?;
-    assert_eq!(held.payload["state"], "reference_unavailable");
-    backend.advance_to(49_000_000_001)?;
+    assert_eq!(held.payload["state"], "evaluated");
+    assert_eq!(
+        cut.products
+            .iter()
+            .find(|p| p.product_id == held.product_id),
+        Some(held)
+    );
     let envelope_products = backend
         .store()
         .products()
@@ -4035,7 +4056,6 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(products, repeated);
-    backend.advance_to(49_000_000_001)?;
     let repeated_envelopes = backend
         .store()
         .products()

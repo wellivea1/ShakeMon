@@ -117,7 +117,7 @@ pub struct BackendService {
     /// detection where it happened. Publishing them all when the session opens
     /// would put every arrival at position zero, which is the one thing a
     /// replay exists not to do.
-    archive_detections: Vec<crate::scenario::ScheduledProduct>,
+    archive_detections: Arc<[crate::scenario::ScheduledProduct]>,
     /// What the detection run over the open session found.
     detection_summary: Option<crate::detection::DetectionRunSummary>,
     /// The state of the input link, republished on every stream.
@@ -424,7 +424,7 @@ impl BackendService {
             replay_motor: None,
             session: None,
             archive_baseline: Vec::new(),
-            archive_detections: Vec::new(),
+            archive_detections: Arc::from(Vec::new()),
             detection_summary: None,
             feed: crate::scenario::feed_envelope(
                 &feed_producer,
@@ -461,15 +461,15 @@ impl BackendService {
         // without this the demo's opening products -- the service saying it is
         // serving, and the stations -- would appear only if something sought,
         // and a straight play-through would never show them.
-        let initial = service
+        let initial: Vec<_> = service
             .scenario
             .due_through(0)
             .into_iter()
             .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
             .collect();
-        let _initial = service.publish(initial)?;
+        let _initial = service.publish_replay(initial)?;
         let site_projection = service.site_projection()?;
-        let _site_initial = service.publish(site_projection)?;
+        let _site_initial = service.publish_replay(site_projection)?;
         Ok(service)
     }
 
@@ -782,140 +782,45 @@ impl BackendService {
         if target <= self.position_ns {
             return Ok(None);
         }
-        let due: Vec<_> = if self.mode == BackendMode::OfflineDemo {
-            self.scenario
-                .due_between(self.position_ns, target)
-                .into_iter()
-                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
-                .collect()
-        } else if self.mode == BackendMode::ArchiveReplay {
-            // The archive schedule contains every prepared scientific track,
-            // not just detections. Release the same interval for steps and seeks.
-            self.archive_detections
-                .iter()
-                .filter(|scheduled| scheduled.at_ns > self.position_ns && scheduled.at_ns <= target)
-                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let previous_position = self.position_ns;
+        let previous_run_state = self.run_state;
         self.position_ns = target;
         if self.position_ns >= duration {
             // The scenario is over. Saying so is the backend's job; a console
             // that inferred it from the position would be computing time.
             self.run_state = ClockRunState::Paused;
         }
-        self.publish(due)
-    }
-
-    /// Publishes a batch through the store and returns the delta it produced.
-    fn publish(
-        &mut self,
-        batch: Vec<(Operation, eew_protocol::ProductEnvelope)>,
-    ) -> Result<Option<Delta>, BackendError> {
-        let previous_sequence = self.store.sequence();
-        let mut changes = Vec::with_capacity(batch.len());
-        for (operation, envelope) in batch {
-            match self.store.apply(operation, envelope.clone())? {
-                eew_protocol::store::Applied::Recorded(_) => changes.push(Change {
-                    operation,
-                    product: envelope,
-                }),
-                // Already held, so nothing changed and nothing is sent. The
-                // store is the authority on whether a mutation happened.
-                eew_protocol::store::Applied::AlreadyPresent => {}
-            }
-        }
-        let ordinary_bytes = if !self.sites.is_empty()
-            && (self.clock().data_time_utc.is_some() || self.live_station.is_some())
-        {
-            changes.iter().try_fold(8192_usize, |sum, c| {
-                serde_json::to_vec(c)
-                    .map(|v| sum.saturating_add(v.len() + 1))
-                    .map_err(|e| crate::site::SiteRegistryError::Projection {
-                        reason: e.to_string(),
+        let result = if self.mode == BackendMode::ArchiveReplay {
+            // Borrow a shared immutable schedule and clone one due body at a
+            // time, rather than copying the complete cut before checking bounds.
+            let schedule = self.archive_detections.clone();
+            self.publish_replay(
+                schedule
+                    .iter()
+                    .filter(|scheduled| {
+                        scheduled.at_ns > previous_position && scheduled.at_ns <= target
                     })
-            })?
+                    .map(|scheduled| (scheduled.operation, scheduled.envelope.clone())),
+            )
+        } else if self.mode == BackendMode::OfflineDemo {
+            let due: Vec<_> = self
+                .scenario
+                .due_between(previous_position, target)
+                .into_iter()
+                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
+                .collect();
+            self.publish_replay(due)
         } else {
-            0
+            self.publish(Vec::new())
         };
-        let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);
-        let capacity = usize::try_from(self.limits.maximum_delta_changes)
-            .unwrap_or(usize::MAX)
-            .saturating_sub(changes.len());
-        for (operation, envelope) in self.nominal_site_references(
-            limit.saturating_sub(ordinary_bytes).min(limit / 4),
-            capacity,
-        )? {
-            if let eew_protocol::store::Applied::Recorded(_) =
-                self.store.apply(operation, envelope.clone())?
-            {
-                changes.push(Change {
-                    operation,
-                    product: envelope,
-                });
+        match result {
+            Ok(delta) => Ok(delta),
+            Err(error) => {
+                self.position_ns = previous_position;
+                self.run_state = previous_run_state;
+                Err(error)
             }
         }
-        let used = changes.iter().try_fold(8192_usize, |sum, c| {
-            serde_json::to_vec(c)
-                .map(|b| sum.saturating_add(b.len() + 1))
-                .map_err(|e| crate::site::SiteRegistryError::Projection {
-                    reason: e.to_string(),
-                })
-        })?;
-        for envelope in self.site_policy_products(
-            limit.saturating_sub(used).min(limit / 4),
-            (self.limits.maximum_delta_changes as usize).saturating_sub(changes.len()),
-        )? {
-            if let eew_protocol::store::Applied::Recorded(_) =
-                self.store.apply(Operation::Upsert, envelope.clone())?
-            {
-                changes.push(Change {
-                    operation: Operation::Upsert,
-                    product: envelope,
-                });
-            }
-        }
-        if self.post_event_site_review_ready()
-            && changes.len() < self.limits.maximum_delta_changes as usize
-        {
-            let used = changes.iter().try_fold(8192_usize, |sum, c| {
-                serde_json::to_vec(c)
-                    .map(|b| sum.saturating_add(b.len() + 1))
-                    .map_err(|e| crate::site::SiteRegistryError::Projection {
-                        reason: e.to_string(),
-                    })
-            })?;
-            if let Some(envelope) =
-                self.post_event_site_review(limit.saturating_sub(used).min(limit / 4))?
-                && let eew_protocol::store::Applied::Recorded(_) =
-                    self.store.apply(Operation::Upsert, envelope.clone())?
-            {
-                changes.push(Change {
-                    operation: Operation::Upsert,
-                    product: envelope,
-                });
-            }
-        }
-        if changes.is_empty() {
-            return Ok(None);
-        }
-        let message_id = self.next_message_id("delta");
-        Ok(Some(Delta {
-            schema_version: DELTA_SCHEMA.to_owned(),
-            protocol_version: PROTOCOL_VERSION.to_owned(),
-            message_id,
-            generated_utc: self.origin,
-            backend_publication: None,
-            service_instance_id: self.service_instance_id.clone(),
-            stream_epoch: self.stream_epoch.clone(),
-            previous_sequence,
-            sequence: self.store.sequence(),
-            clock: self.clock(),
-            coalesced: false,
-            coalesced_from_sequence: None,
-            changes,
-        }))
     }
 
     pub(crate) fn preflight_command(&mut self, command: &Command) -> Option<CommandOutcome> {
@@ -1038,7 +943,7 @@ impl BackendService {
                 self.mode = BackendMode::OfflineDemo;
                 self.session = None;
                 self.archive_baseline.clear();
-                self.archive_detections.clear();
+                self.archive_detections = Arc::from(Vec::new());
                 self.detection_summary = None;
                 self.origin = self.demo_origin;
                 self.revise_feed(&crate::feed::FeedHealth::bundled())?;
@@ -2151,6 +2056,11 @@ pub(crate) fn same_command(left: &Command, right: &Command) -> bool {
 }
 
 #[cfg(test)]
+mod publication_tests;
+
+mod publication;
+
+#[cfg(test)]
 mod tests {
     use super::{BackendService, CLOCK_UNCERTAINTY_NS, MAX_COMPLETED_COMMANDS, QUALIFICATION};
     use crate::{
@@ -2379,7 +2289,7 @@ mod tests {
         }
     }
 
-    fn site_draft() -> MonitoredSiteDraft {
+    pub(super) fn site_draft() -> MonitoredSiteDraft {
         MonitoredSiteDraft {
             label: "Private home".to_owned(),
             latitude_degrees: 35.123_456,
@@ -2833,7 +2743,8 @@ mod tests {
                 operation: Operation::Upsert,
                 envelope,
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         service.seek_to(2_000_000_000).unwrap();
         let created = service
             .handle(&command(

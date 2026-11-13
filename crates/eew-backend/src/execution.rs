@@ -299,15 +299,17 @@ async fn run(
             _ = tick.tick(), if service.execution_tick_needed() => {
                 match service.drive_execution() {
                     Ok(deltas) => {
-                        if !deltas.is_empty() {
-                            let messages = deltas.into_iter().map(|delta| LogicalMessage::Delta(Box::new(delta))).collect();
-                            if let Some(outbox) = &active {
+                        let messages: Vec<_> = if let Some(snapshot) = service.take_execution_snapshot() {
+                            vec![LogicalMessage::Snapshot(Box::new(snapshot))]
+                        } else {
+                            deltas.into_iter().map(|delta| LogicalMessage::Delta(Box::new(delta))).collect()
+                        };
+                        if !messages.is_empty() && let Some(outbox) = &active {
                                 match outbox.enqueue(&mut service, messages, false) {
                                     Ok(true) => {},
                                     Ok(false) => active = None,
                                     Err(error) => { outbox.fail(failure(error)); active = None; }
                                 }
-                            }
                         }
                     }
                     Err(error) => {
@@ -425,7 +427,11 @@ fn connect(
         (
             vec![
                 LogicalMessage::ServerHello(Box::new(greeting)),
-                LogicalMessage::Snapshot(Box::new(service.snapshot())),
+                LogicalMessage::Snapshot(Box::new(
+                    service
+                        .take_execution_snapshot()
+                        .unwrap_or_else(|| service.snapshot()),
+                )),
             ],
             false,
         )
@@ -475,11 +481,15 @@ fn answer(
         )?;
         return Ok((vec![LogicalMessage::ProtocolError(Box::new(error))], true));
     }
-    let mut messages: Vec<_> = service
-        .drive_execution()?
-        .into_iter()
-        .map(|d| LogicalMessage::Delta(Box::new(d)))
-        .collect();
+    let deltas = service.drive_execution()?;
+    let mut messages: Vec<_> = if let Some(snapshot) = service.take_execution_snapshot() {
+        vec![LogicalMessage::Snapshot(Box::new(snapshot))]
+    } else {
+        deltas
+            .into_iter()
+            .map(|d| LogicalMessage::Delta(Box::new(d)))
+            .collect()
+    };
     let outcome = service.handle(command)?;
     if let Some(delta) = outcome.delta {
         messages.push(LogicalMessage::Delta(Box::new(delta)));
