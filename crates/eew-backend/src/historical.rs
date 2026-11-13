@@ -550,6 +550,8 @@ pub struct ExternalReference {
 /// that will be worked around.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SessionError {
+    #[error("historical session preparation cancelled")]
+    PreparationCancelled,
     #[error(
         "metadata source URL at file reference {index} requires StationMetadata and session schema 6"
     )]
@@ -729,6 +731,14 @@ impl VerifiedFile {
 /// in order of cost: the descriptor's own consistency before any file is
 /// touched, existence and size before anything is read, and digests last.
 pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionError> {
+    verify_cancellable(descriptor, &|| false)
+}
+
+fn verify_cancellable(
+    descriptor: HistoricalSession,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<VerifiedSession, SessionError> {
+    stop_if_cancelled(cancelled)?;
     if !matches!(
         descriptor.schema_version.as_str(),
         HISTORICAL_SESSION_SCHEMA_V1
@@ -921,7 +931,8 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
     let mut total_bytes = 0_u64;
     let mut phase_observations = 0_usize;
     for reference in &descriptor.files {
-        let file = verify_file(reference)?;
+        stop_if_cancelled(cancelled)?;
+        let file = verify_file(reference, cancelled)?;
         phase_observations = phase_observations.saturating_add(
             file.external_phases()
                 .map_or(0, |phases| phases.observations.len()),
@@ -955,6 +966,14 @@ pub fn verify(descriptor: HistoricalSession) -> Result<VerifiedSession, SessionE
 /// Returns [`SessionError`] when the descriptor cannot be read, is not the
 /// expected schema, or fails verification.
 pub fn verify_file_path(path: &Path) -> Result<VerifiedSession, SessionError> {
+    verify_file_path_cancellable(path, &|| false)
+}
+
+pub(crate) fn verify_file_path_cancellable(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<VerifiedSession, SessionError> {
+    stop_if_cancelled(cancelled)?;
     let metadata = fs::metadata(path).map_err(|_| SessionError::MissingFile {
         path: path.to_path_buf(),
     })?;
@@ -965,7 +984,7 @@ pub fn verify_file_path(path: &Path) -> Result<VerifiedSession, SessionError> {
             maximum: MAX_SESSION_DESCRIPTOR_BYTES,
         });
     }
-    let bytes = read_bounded(path, MAX_SESSION_DESCRIPTOR_BYTES)?;
+    let bytes = read_bounded(path, MAX_SESSION_DESCRIPTOR_BYTES, cancelled)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SESSION_DESCRIPTOR_BYTES {
         return Err(SessionError::DescriptorTooLarge {
             path: path.to_path_buf(),
@@ -984,7 +1003,7 @@ pub fn verify_file_path(path: &Path) -> Result<VerifiedSession, SessionError> {
             reference.path = base.join(&reference.path);
         }
     }
-    let mut verified = verify(descriptor)?;
+    let mut verified = verify_cancellable(descriptor, cancelled)?;
     verified.descriptor_origin = Some((
         // Keep the spelling used to resolve relative file references. A
         // canonicalized descriptor path could change their recorded identities.
@@ -996,7 +1015,10 @@ pub fn verify_file_path(path: &Path) -> Result<VerifiedSession, SessionError> {
     Ok(verified)
 }
 
-fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> {
+fn verify_file(
+    reference: &FileReference,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<VerifiedFile, SessionError> {
     let metadata = fs::metadata(&reference.path).map_err(|_| SessionError::MissingFile {
         path: reference.path.clone(),
     })?;
@@ -1013,7 +1035,7 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
             maximum,
         });
     }
-    let bytes = read_bounded(&reference.path, maximum)?;
+    let bytes = read_bounded(&reference.path, maximum, cancelled)?;
     let observed_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if observed_size > maximum {
         return Err(SessionError::FileTooLarge {
@@ -1022,7 +1044,12 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
             maximum,
         });
     }
-    let observed = hex(&Sha256::digest(&bytes));
+    let mut digest = Sha256::new();
+    for chunk in bytes.chunks(64 * 1024) {
+        stop_if_cancelled(cancelled)?;
+        digest.update(chunk);
+    }
+    let observed = hex(&digest.finalize());
     if observed != reference.sha256 {
         return Err(SessionError::ContentChanged {
             path: reference.path.clone(),
@@ -1050,23 +1077,44 @@ fn verify_file(reference: &FileReference) -> Result<VerifiedFile, SessionError> 
     })
 }
 
-fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, SessionError> {
+fn read_bounded(
+    path: &Path,
+    maximum: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, SessionError> {
     let file = fs::File::open(path).map_err(|error| SessionError::UnreadableFile {
         path: path.to_path_buf(),
         reason: error.to_string(),
     })?;
     let mut bytes = Vec::new();
-    file.take(maximum.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| SessionError::UnreadableFile {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        })?;
+    let mut bounded = file.take(maximum.saturating_add(1));
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        stop_if_cancelled(cancelled)?;
+        let read = bounded
+            .read(&mut buffer)
+            .map_err(|error| SessionError::UnreadableFile {
+                path: path.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    }
     Ok(bytes)
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn stop_if_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), SessionError> {
+    if cancelled() {
+        Err(SessionError::PreparationCancelled)
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

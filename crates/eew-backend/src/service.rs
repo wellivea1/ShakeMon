@@ -31,7 +31,9 @@ use crate::{
 
 mod lifecycle_view;
 mod live_station;
+mod prepared;
 mod reconstruction;
+pub(crate) use prepared::PreparedReplay;
 mod replay;
 #[cfg(test)]
 mod replay_tests;
@@ -916,6 +918,56 @@ impl BackendService {
         }))
     }
 
+    pub(crate) fn preflight_command(&mut self, command: &Command) -> Option<CommandOutcome> {
+        if let Err(reason) = command.validate(self.limits) {
+            return Some(self.reject(
+                command,
+                ErrorCategory::MalformedMessage,
+                &reason.to_string(),
+                Recoverability::RetrySameConnection,
+            ));
+        }
+        if let Some(previous) = self.completed.get(&command.command_id) {
+            return Some(if same_command(&previous.command, command) {
+                previous.outcome.clone()
+            } else {
+                self.rejection(
+                    command,
+                    ErrorCategory::MalformedMessage,
+                    "the command identity was already used for different content",
+                    Recoverability::Fatal,
+                )
+            });
+        }
+        if command.expected_service_instance_id != self.service_instance_id {
+            return Some(self.reject(
+                command,
+                ErrorCategory::ServiceInstanceMismatch,
+                "this is a different backend process",
+                Recoverability::Reconnect,
+            ));
+        }
+        if command.expected_stream_epoch != self.stream_epoch {
+            return Some(self.reject(
+                command,
+                ErrorCategory::StreamEpochMismatch,
+                "the stream epoch has changed",
+                Recoverability::RequestResnapshot,
+            ));
+        }
+        if self.mode == BackendMode::LiveShadow
+            && live_station::replay_command(command.command_type)
+        {
+            return Some(self.reject(
+                command,
+                ErrorCategory::CommandRejected,
+                "replay control is unavailable in development live shadow",
+                Recoverability::RetrySameConnection,
+            ));
+        }
+        None
+    }
+
     /// Handles one client command.
     ///
     /// # Errors
@@ -924,55 +976,8 @@ impl BackendService {
     /// the client got wrong comes back as a rejected result, because that is
     /// information the client needs rather than a fault in the backend.
     pub fn handle(&mut self, command: &Command) -> Result<CommandOutcome, BackendError> {
-        if let Err(reason) = command.validate(self.limits) {
-            return Ok(self.reject(
-                command,
-                ErrorCategory::MalformedMessage,
-                &reason.to_string(),
-                Recoverability::RetrySameConnection,
-            ));
-        }
-        // A retry of a command already answered gets the same answer. Running
-        // it twice would make a doubled seek move twice as far.
-        if let Some(previous) = self.completed.get(&command.command_id) {
-            return if same_command(&previous.command, command) {
-                Ok(previous.outcome.clone())
-            } else {
-                Ok(self.rejection(
-                    command,
-                    ErrorCategory::MalformedMessage,
-                    "the command identity was already used for different content",
-                    Recoverability::Fatal,
-                ))
-            };
-        }
-
-        if command.expected_service_instance_id != self.service_instance_id {
-            return Ok(self.reject(
-                command,
-                ErrorCategory::ServiceInstanceMismatch,
-                "this is a different backend process",
-                Recoverability::Reconnect,
-            ));
-        }
-        if command.expected_stream_epoch != self.stream_epoch {
-            return Ok(self.reject(
-                command,
-                ErrorCategory::StreamEpochMismatch,
-                "the stream epoch has changed",
-                Recoverability::RequestResnapshot,
-            ));
-        }
-
-        if self.mode == BackendMode::LiveShadow
-            && live_station::replay_command(command.command_type)
-        {
-            return Ok(self.reject(
-                command,
-                ErrorCategory::CommandRejected,
-                "replay control is unavailable in development live shadow",
-                Recoverability::RetrySameConnection,
-            ));
+        if let Some(outcome) = self.preflight_command(command) {
+            return Ok(outcome);
         }
 
         let mut artifact = None;
@@ -1240,7 +1245,6 @@ impl BackendService {
                 | CommandType::Reset
                 | CommandType::SetRate
                 | CommandType::LoadBundledScenario
-                | CommandType::OpenVerifiedReplay
         ) {
             self.rebase_replay()?;
         }
@@ -1860,111 +1864,9 @@ impl BackendService {
                 "development replay reconstruction requires an absolute descriptor path".to_owned(),
             );
         }
-        let mut verified =
-            crate::historical::verify_file_path(path).map_err(|error| error.to_string())?;
-        let archive =
-            crate::archive::read_session(&mut verified).map_err(|error| error.to_string())?;
-
-        let descriptor = verified.descriptor().clone();
-        let (session_start, _) = verified.span().map_err(|error| error.to_string())?;
-        let session_origin = ProtocolTimestamp::from_utc(session_start);
-        // The scientific run is computed before the session envelope so the
-        // value-free availability/refusal state reaches every client in the
-        // same coherent product that says which session is open.
-        let detection =
-            crate::detection::run(&self.producer, session_origin, &descriptor, &archive)
-                .map_err(|error| error.to_string())?;
-        let source =
-            crate::source::run_with_detection(&self.producer, &descriptor, &archive, &detection)
-                .map_err(|error| error.to_string())?;
-        let system_source =
-            crate::source::run_system(&self.producer, &descriptor, &archive, &detection)
-                .map_err(|error| error.to_string())?;
-        let post_event = crate::post_event::run(&self.producer, &descriptor, &detection)
+        let prepared = PreparedReplay::prepare(&self.producer, path)?;
+        self.activate_prepared_replay(prepared)
             .map_err(|error| error.to_string())?;
-        // The session is published as a product so a console can show what is
-        // open, what it was verified against, and what it actually held --
-        // including the records that would not admit.
-        let mut envelope = crate::scenario::session_envelope(
-            &self.producer,
-            session_origin,
-            &descriptor,
-            archive.records_read(),
-            archive.refused_count(),
-            detection.summary(),
-        )
-        .map_err(|error| error.to_string())?;
-        if source.summary.enabled {
-            envelope.payload["source_development"] =
-                serde_json::to_value(&source.summary).map_err(|error| error.to_string())?;
-        }
-        if system_source.summary.enabled {
-            envelope.payload["system_source_development"] =
-                serde_json::to_value(&system_source.summary).map_err(|error| error.to_string())?;
-        }
-        if let Some(motion) = &detection.summary().station_motion {
-            envelope.payload["station_motion_development"] =
-                serde_json::to_value(motion).map_err(|error| error.to_string())?;
-        }
-        if post_event.summary.enabled {
-            envelope.payload["post_event_review_development"] =
-                serde_json::to_value(&post_event.summary).map_err(|error| error.to_string())?;
-        }
-
-        // The reviewed reference, when the session supplies one, goes out in
-        // the same batch as the session itself. Publishing it later would let a
-        // console draw a map of the session before it knew what the session was
-        // centred on.
-        let mut batch = vec![(Operation::Upsert, envelope)];
-        if let Some(reference) = &descriptor.external_reference {
-            batch.push((
-                Operation::Upsert,
-                crate::scenario::external_reference_envelope(
-                    &self.producer,
-                    session_origin,
-                    reference,
-                    &descriptor.evidence_class,
-                )
-                .map_err(|error| error.to_string())?,
-            ));
-        }
-
-        let archive_baseline = batch
-            .into_iter()
-            .map(|(_operation, envelope)| envelope)
-            .collect();
-        // What the input now is. Counted from what actually admitted: a
-        // channel the descriptor names and the archive did not deliver is
-        // silent, and a feed panel that omitted it would show a complete
-        // station set for a session missing a component.
-        let delivering = u32::try_from(
-            descriptor
-                .channels
-                .iter()
-                .filter(|source| !archive.runs_for(source).is_empty())
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
-        let newest_data_utc = archive
-            .newest_data_nanos()
-            .and_then(|nanos| eew_domain::UtcTimestamp::from_unix_nanos(nanos).ok())
-            .and_then(|instant| ProtocolTimestamp::from_utc(instant).render().ok());
-        let health = crate::feed::FeedHealth::archive(&descriptor, delivering, newest_data_utc);
-
-        self.mode = BackendMode::ArchiveReplay;
-        self.session = Some(OpenSession { verified, archive });
-        self.archive_baseline = archive_baseline;
-        self.detection_summary = Some(detection.summary().clone());
-        self.archive_detections = detection.scheduled().to_vec();
-        self.archive_detections.extend(source.scheduled);
-        self.archive_detections.extend(system_source.scheduled);
-        self.archive_detections.extend(post_event.scheduled);
-        self.archive_detections.sort_by_key(|product| product.at_ns);
-        self.origin = session_origin;
-        self.rate = Rate::ORIGINAL;
-        self.revise_feed(&health)
-            .map_err(|error| error.to_string())?;
-        self.reset_stream(0).map_err(|error| error.to_string())?;
         Ok(None)
     }
 
@@ -2237,7 +2139,7 @@ fn site_artifact(site_id: &eew_protocol::OpaqueId) -> CommandArtifact {
     }
 }
 
-fn same_command(left: &Command, right: &Command) -> bool {
+pub(crate) fn same_command(left: &Command, right: &Command) -> bool {
     left.schema_version == right.schema_version
         && left.protocol_version == right.protocol_version
         && left.command_id == right.command_id

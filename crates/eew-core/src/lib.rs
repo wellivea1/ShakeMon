@@ -254,7 +254,7 @@ pub use coverage_watermark::{
     CoverageBarrierReasonCount, CoverageContribution, CoverageGroupSummary, CoverageUnavailable,
     CoverageWatermarkError, CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary,
     CoverageWatermarkStager, CoverageWindowDecision, CoverageWindowOutcome, MissingComponent,
-    run_coverage_watermark_replay,
+    run_coverage_watermark_replay, run_coverage_watermark_replay_cancellable,
 };
 pub use decision_lifecycle::{
     DECISION_LIFECYCLE_CHECKPOINT_SCHEMA, DECISION_LIFECYCLE_RECORD_SCHEMA, DecisionAction,

@@ -31,6 +31,7 @@ pub mod lifecycle;
 pub mod live_station;
 pub mod nowcast;
 pub mod post_event;
+mod preparation;
 mod publication;
 pub mod reconstruction;
 pub mod scenario;
@@ -77,6 +78,8 @@ pub use waveform::{
 /// Why the backend could not do something.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum BackendError {
+    #[error("historical preparation cancelled; no partial result admitted")]
+    PreparationCancelled,
     #[error("development station processing: {reason}")]
     DevelopmentStation { reason: String },
     #[error("replay reconstruction: {reason}")]

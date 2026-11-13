@@ -32,6 +32,62 @@ use crate::{
     run_coverage_watermark_replay,
 };
 
+// Engineering cancellation extensions; prior registered results stay unchanged.
+#[test]
+fn cooperative_cancellation_returns_no_partial_coverage_result() -> Result<(), Box<dyn Error>> {
+    let archive = TestArchive::new()?;
+    let metadata = snapshot("CANCL")?;
+    let records = station_records(&archive, &metadata, "CANCL", 800, 100, 1)?;
+    let limits = CausalArchiveReplayLimits::default();
+    let plan = plan_causal_archive_replay(records, limits)?;
+    let calls = std::cell::Cell::new(0);
+    let result = crate::run_coverage_watermark_replay_cancellable(
+        plan,
+        registry_for(&metadata, &["CANCL"])?,
+        pipeline_config()?,
+        limits,
+        &|| {
+            let next = calls.get() + 1;
+            calls.set(next);
+            next >= 5
+        },
+    );
+    assert!(matches!(result, Err(CoverageWatermarkError::Cancelled)));
+    assert_eq!(calls.get(), 5);
+    Ok(())
+}
+
+#[test]
+fn cooperative_disabled_stop_preserves_original_coverage_and_frame_summaries()
+-> Result<(), Box<dyn Error>> {
+    let archive = TestArchive::new()?;
+    let metadata = snapshot("NOSTP")?;
+    let records = station_records(&archive, &metadata, "NOSTP", 800, 100, 1)?;
+    let expected = run(records.clone(), registry_for(&metadata, &["NOSTP"])?)?;
+    let limits = CausalArchiveReplayLimits::default();
+    let actual = crate::run_coverage_watermark_replay_cancellable(
+        plan_causal_archive_replay(records, limits)?,
+        registry_for(&metadata, &["NOSTP"])?,
+        pipeline_config()?,
+        limits,
+        &|| false,
+    )?;
+    assert_eq!(actual.summary(), expected.summary());
+    assert_eq!(
+        actual
+            .frames()
+            .iter()
+            .map(|f| f.summary())
+            .collect::<Vec<_>>(),
+        expected
+            .frames()
+            .iter()
+            .map(|f| f.summary())
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
 const SAMPLE_RATE_HZ: f64 = 100.0;
 const SAMPLE_PERIOD_NANOS: u64 = 10_000_000;
 const NETWORK: &str = "XF";

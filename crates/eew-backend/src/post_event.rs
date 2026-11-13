@@ -53,6 +53,16 @@ pub fn run(
     descriptor: &HistoricalSession,
     detection: &DetectionRun,
 ) -> Result<ReviewRun, BackendError> {
+    run_cancellable(producer, descriptor, detection, &|| false)
+}
+
+pub(crate) fn run_cancellable(
+    producer: &ProducerIdentity,
+    descriptor: &HistoricalSession,
+    detection: &DetectionRun,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReviewRun, BackendError> {
+    crate::preparation::checkpoint(cancelled)?;
     let enabled = descriptor
         .station_motion_development
         .as_ref()

@@ -172,6 +172,16 @@ pub fn run_system(
     archive: &ArchiveRead,
     detection: &DetectionRun,
 ) -> Result<SourceRun, BackendError> {
+    run_system_cancellable(producer, descriptor, archive, detection, &|| false)
+}
+pub(crate) fn run_system_cancellable(
+    producer: &ProducerIdentity,
+    descriptor: &HistoricalSession,
+    archive: &ArchiveRead,
+    detection: &DetectionRun,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<SourceRun, BackendError> {
+    crate::preparation::checkpoint(cancelled)?;
     let Some(config) = descriptor.system_source_development.as_ref() else {
         return Ok(SourceRun::default());
     };
@@ -242,6 +252,7 @@ pub fn run_system(
     }
     let mut epochs: Epochs<'_> = BTreeMap::new();
     for record in archive.normalized() {
+        crate::preparation::checkpoint(cancelled)?;
         let epoch = record.metadata().epoch();
         epochs
             .entry(epoch.source().canonical().to_owned())
@@ -254,6 +265,7 @@ pub fn run_system(
         .iter()
         .filter(|product| product.envelope.product_kind == ProductKind::DetectionObservation)
     {
+        crate::preparation::checkpoint(cancelled)?;
         let payload = candidate_payload(product)?;
         if candidates
             .insert(payload.candidate_id.clone(), Candidate { product, payload })
@@ -418,5 +430,5 @@ pub fn run_system(
         }
     }
     state.output.summary.system_onsets = Some(summary);
-    execute_timeline(state, timeline, started)
+    execute_timeline(state, timeline, started, cancelled)
 }

@@ -143,6 +143,14 @@ impl ArchiveRead {
 /// that will not admit is counted rather than fatal: one bad record in a day of
 /// data should not cost the day.
 pub fn read_session(session: &mut VerifiedSession) -> Result<ArchiveRead, BackendError> {
+    read_session_cancellable(session, &|| false)
+}
+
+pub(crate) fn read_session_cancellable(
+    session: &mut VerifiedSession,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ArchiveRead, BackendError> {
+    crate::preparation::checkpoint(cancelled)?;
     // Metadata first, and in its own pass. A file's verified bytes can be taken
     // exactly once, and the records cannot be normalized against StationXML
     // that has not been admitted yet.
@@ -160,6 +168,7 @@ pub fn read_session(session: &mut VerifiedSession) -> Result<ArchiveRead, Backen
         ..ArchiveRead::default()
     };
     for file in session.files_mut() {
+        crate::preparation::checkpoint(cancelled)?;
         // The metadata pass above already took its own files' bytes, and a
         // file's verified bytes can be taken exactly once.
         if file.reference.kind == ReferenceKind::StationMetadata {
@@ -181,11 +190,11 @@ pub fn read_session(session: &mut VerifiedSession) -> Result<ArchiveRead, Backen
             read_object(
                 file,
                 &bytes,
-                session_start,
-                session_end,
+                (session_start, session_end),
                 &descriptor,
                 &metadata.snapshots,
                 &mut read,
+                cancelled,
             )?;
         }
     }
@@ -200,12 +209,13 @@ pub fn read_session(session: &mut VerifiedSession) -> Result<ArchiveRead, Backen
 fn read_object(
     file: &VerifiedFile,
     bytes: &[u8],
-    session_start: eew_domain::UtcTimestamp,
-    session_end: eew_domain::UtcTimestamp,
+    span: (eew_domain::UtcTimestamp, eew_domain::UtcTimestamp),
     descriptor: &crate::historical::HistoricalSession,
     snapshots: &[eew_ingest::AdmittedStationXmlSnapshot],
     read: &mut ArchiveRead,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), BackendError> {
+    let (session_start, session_end) = span;
     let references: Vec<&eew_ingest::AdmittedStationXmlSnapshot> = snapshots.iter().collect();
     let origin =
         crate::detection::origin_for(descriptor, &file.reference.path.display().to_string());
@@ -219,6 +229,7 @@ fn read_object(
     let mut walker = eew_core::ArchiveRecordWalker::new(bytes);
     let mut taken = 0_usize;
     while let Some(next) = walker.next_record() {
+        crate::preparation::checkpoint(cancelled)?;
         if taken >= MAX_RECORDS_PER_OBJECT {
             // Bounded, and the bound is visible: a truncated read that looked
             // like a short file would misrepresent the session.

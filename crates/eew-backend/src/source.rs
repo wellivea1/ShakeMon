@@ -37,6 +37,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
+pub(crate) use system::run_system_cancellable;
 pub use system::{IndeterminatePhasePolicy, SystemOnsetSummary, SystemSourceConfig, run_system};
 
 const QUALIFICATION: &str = "uncalibrated development constant-velocity fit; fixed depth assumed; calibrated origin/location uncertainty and clock accuracy unknown; retrospective external phase references with modeled availability; no system picking, H2, warning or captured-latency qualification";
@@ -1199,7 +1200,7 @@ pub fn run(
     descriptor: &HistoricalSession,
     archive: &ArchiveRead,
 ) -> Result<SourceRun, BackendError> {
-    run_impl(producer, descriptor, archive, None)
+    run_impl(producer, descriptor, archive, None, &|| false)
 }
 /// Prepare external-phase sources with the actual waveform inputs consumed by
 /// the detection run. Required for opt-in development waveform magnitude.
@@ -1209,14 +1210,25 @@ pub fn run_with_detection<'a>(
     archive: &ArchiveRead,
     detection: &'a crate::detection::DetectionRun,
 ) -> Result<SourceRun, BackendError> {
-    run_impl(producer, descriptor, archive, Some(detection))
+    run_with_detection_cancellable(producer, descriptor, archive, detection, &|| false)
+}
+pub(crate) fn run_with_detection_cancellable<'a>(
+    producer: &'a ProducerIdentity,
+    descriptor: &'a HistoricalSession,
+    archive: &ArchiveRead,
+    detection: &'a crate::detection::DetectionRun,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<SourceRun, BackendError> {
+    run_impl(producer, descriptor, archive, Some(detection), cancelled)
 }
 fn run_impl<'a>(
     producer: &'a ProducerIdentity,
     descriptor: &'a HistoricalSession,
     archive: &ArchiveRead,
     detection: Option<&'a crate::detection::DetectionRun>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<SourceRun, BackendError> {
+    crate::preparation::checkpoint(cancelled)?;
     let Some(config) = descriptor.source_development.as_ref() else {
         return Ok(SourceRun::default());
     };
@@ -1265,6 +1277,7 @@ fn run_impl<'a>(
     }
     let mut timeline: BTreeMap<u64, Vec<Observation>> = BTreeMap::new();
     for input in ordered {
+        crate::preparation::checkpoint(cancelled)?;
         let ExternalPhaseSupport::Ready {
             station_position,
             elevation_meters,
@@ -1320,13 +1333,14 @@ fn run_impl<'a>(
         });
         state.output.summary.admitted_observations += 1;
     }
-    execute_timeline(state, timeline, Instant::now())
+    execute_timeline(state, timeline, Instant::now(), cancelled)
 }
 
 fn execute_timeline(
     mut state: Run<'_>,
     timeline: BTreeMap<u64, Vec<Observation>>,
     started: Instant,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<SourceRun, BackendError> {
     let config = state.config.clone();
     let origin = state.origin;
@@ -1364,6 +1378,7 @@ fn execute_timeline(
     }
     let mut out_of_scope = BTreeSet::new();
     for (at, mut observations) in timeline {
+        crate::preparation::checkpoint(cancelled)?;
         if started.elapsed() > Duration::from_secs(60) {
             return Err(error("historical source preparation deadline exceeded"));
         }

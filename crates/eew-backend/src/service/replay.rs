@@ -6,6 +6,7 @@ use eew_domain::MonotonicTimestamp;
 use eew_protocol::{ClockRunState, Command, CommandType, Delta, Rate};
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub(super) struct ReplayMotor {
     clock: Arc<dyn Clock>,
     anchor: MonotonicTimestamp,
