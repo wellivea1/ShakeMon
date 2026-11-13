@@ -567,6 +567,263 @@ fn capacity_refuses_all_rows_and_replacement_prunes_before_allocating_with_bound
 }
 
 #[test]
+fn replay_expiry_uses_the_modeled_deadline_across_coarse_cuts_and_restoration() {
+    let target = site();
+    let mut initial_store = store();
+    physical(&mut initial_store, 1.1, 1);
+    let mut policy = profile(DecisionPolicyClass::Human);
+    policy.maximum_lease_nanos = 1_000_000_000;
+    let config = PolicyConfig {
+        profiles: vec![policy],
+    };
+    let mut initial = Runtime::new(
+        config.clone(),
+        "authored.expiry.timeline",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let issued = advance(&mut initial, &mut initial_store, &target, 2_000_000_000);
+    let mut fine = initial.clone();
+    let at_deadline = advance(&mut fine, &mut initial_store, &target, 3_000_000_000);
+    let expected = advance(&mut fine, &mut initial_store, &target, 5_000_000_000);
+    assert_eq!(at_deadline.history, expected.history);
+    assert_eq!(expected.history.len(), 2);
+    assert_eq!(expected.history[1].action, DecisionAction::Expire);
+    assert_eq!(
+        expected.history[1].generated_at_monotonic.nanos(),
+        3_000_000_000
+    );
+    assert_eq!(
+        expected.history[1].generated_at_utc.utc(),
+        instant(3_000_000_000).utc()
+    );
+    for mut coarse in [
+        initial,
+        Runtime::restore(config, "authored.expiry.timeline", &issued).unwrap(),
+    ] {
+        let mut coarse_store = store();
+        physical(&mut coarse_store, 1.1, 1);
+        let final_cut = advance(&mut coarse, &mut coarse_store, &target, 5_000_000_000);
+        assert_eq!(final_cut.history, expected.history);
+        assert_eq!(
+            coarse.owner.checkpoint_bytes().unwrap(),
+            fine.owner.checkpoint_bytes().unwrap(),
+        );
+        assert!(final_cut.rows[0].desired_level.is_some());
+        assert_eq!(final_cut.rows[0].decision, expected.rows[0].decision);
+        assert!(coarse.owner.records().all(|r| r.state.is_terminal()));
+    }
+}
+
+#[test]
+fn crossed_replay_expiries_are_ordered_and_publication_refusal_keeps_the_old_owner() {
+    let target = site();
+    let mut products = store();
+    physical(&mut products, 1.1, 1);
+    let mut runtime = Runtime::new(
+        PolicyConfig {
+            profiles: [
+                (DecisionPolicyClass::Human, 1_000_000_000),
+                (DecisionPolicyClass::FixedAsset, 2_000_000_000),
+                (DecisionPolicyClass::ProtectiveAction, 2_000_000_000),
+            ]
+            .into_iter()
+            .map(|(class, lease)| {
+                let mut p = profile(class);
+                p.maximum_lease_nanos = lease;
+                p
+            })
+            .collect(),
+        },
+        "authored.expiry.order",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let issued = custody_cut(
+        &mut runtime,
+        &mut products,
+        &target,
+        2_000_000_000,
+        1_048_576,
+        2,
+    );
+    let (issued, _) = custody_pair(&issued);
+    assert_eq!(issued.history.len(), 3);
+    let checkpoint = runtime.owner.checkpoint_bytes().unwrap();
+    let refused = custody_cut(
+        &mut runtime,
+        &mut products,
+        &target,
+        5_000_000_000,
+        1_048_576,
+        1,
+    );
+    let refused: PolicyPreview = serde_json::from_value(refused[0].payload.clone()).unwrap();
+    assert_eq!(refused.scope, PreviewScope::MessageBudgetExceeded);
+    assert_eq!(runtime.owner.checkpoint_bytes().unwrap(), checkpoint);
+    assert_eq!(runtime.history, issued.history);
+    let admitted = custody_cut(
+        &mut runtime,
+        &mut products,
+        &target,
+        5_000_000_000,
+        1_048_576,
+        2,
+    );
+    let (preview, evaluations) = custody_pair(&admitted);
+    let expiries: Vec<_> = preview
+        .history
+        .iter()
+        .filter(|record| record.action == DecisionAction::Expire)
+        .collect();
+    assert_eq!(preview.history.len(), 6);
+    assert_eq!(expiries.len(), 3);
+    assert_eq!(
+        expiries
+            .iter()
+            .map(|record| record.generated_at_monotonic.nanos())
+            .collect::<Vec<_>>(),
+        vec![3_000_000_000, 4_000_000_000, 4_000_000_000],
+    );
+    for record in expiries {
+        assert_eq!(record.expires_at_monotonic, record.generated_at_monotonic);
+        assert_eq!(
+            record.generated_at_utc.utc(),
+            instant(i64::try_from(record.generated_at_monotonic.nanos()).unwrap()).utc(),
+        );
+        assert!(
+            evaluations
+                .evaluation_for(record.basis.evaluation_sha256)
+                .is_some()
+        );
+    }
+    assert_eq!(
+        runtime.owner.last_processed_monotonic(),
+        Some(MonotonicTimestamp::from_nanos(5_000_000_000))
+    );
+    let checkpoint = runtime.owner.checkpoint_bytes().unwrap();
+    assert!(
+        runtime
+            .product(
+                &products,
+                &[&target],
+                &producer(),
+                instant(4_000_000_000),
+                4_000_000_000,
+                1_048_576
+            )
+            .is_err()
+    );
+    assert_eq!(runtime.owner.checkpoint_bytes().unwrap(), checkpoint);
+}
+
+#[test]
+#[ignore = "requires a retained historical-development snapshot and its SHA-256 in EEW_SITE_POLICY_SNAPSHOT / EEW_SITE_POLICY_SNAPSHOT_SHA256; no acquisition"]
+fn retained_natural_motion_preserves_original_parents_across_modeled_policy_expiry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(std::env::var("EEW_SITE_POLICY_SNAPSHOT")?)?;
+    let input_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    assert_eq!(
+        input_sha256,
+        std::env::var("EEW_SITE_POLICY_SNAPSHOT_SHA256")?
+    );
+    let snapshots: Vec<eew_protocol::Snapshot> = serde_json::from_slice(&bytes)?;
+    let snapshot = snapshots
+        .iter()
+        .find(|s| s.clock.replay_position_ns == Some(545_000_000_000))
+        .ok_or("545-second retained cut missing")?;
+    let origin = snapshot.clock.data_time_utc.ok_or("modeled UTC missing")?;
+    let mut products = ProductStore::with_initial_products(
+        eew_protocol::RevisionJournal::new(
+            identity("service.natural.policy")?,
+            identity("epoch.natural.policy")?,
+            1000,
+        )?,
+        snapshot.products.clone(),
+    )?;
+    let mut target = site();
+    target.latitude_degrees = 33.875;
+    target.longitude_degrees = -118.4375;
+    let mut p = profile(DecisionPolicyClass::Human);
+    // Explicit authored engineering thresholds, not selected natural-data policy.
+    p.levels = vec![PolicyLevel {
+        ordinal: 1,
+        issue_score: 1e-12,
+        retain_score: 5e-13,
+    }];
+    p.maximum_lease_nanos = 1_000_000_000;
+    let mut runtime = Runtime::new(
+        PolicyConfig { profiles: vec![p] },
+        "natural.authored.policy.expiry",
+        EvidenceClass::HistoricalScientificReplay,
+    )?;
+    for elapsed in [0_i64, 5_000_000_000] {
+        // Age the same captured native parents; this is not a 550-second replay
+        // reconstruction and does not invent intermediate scientific revisions.
+        let now = ProtocolTimestamp::from_utc(eew_domain::UtcTimestamp::from_unix_nanos(
+            origin.unix_nanos() + elapsed,
+        )?);
+        let position = 545_000_000_000 + u64::try_from(elapsed)?;
+        for (operation, product) in motion::products(
+            &products,
+            &[&target],
+            &producer(),
+            now,
+            position,
+            1_048_576,
+            None,
+        )? {
+            products.apply(operation, product)?;
+        }
+        let outputs = runtime.products(
+            &products,
+            &[&target],
+            &producer(),
+            now,
+            position,
+            (1_048_576, 2),
+        )?;
+        let (preview, custody) = custody_pair(&outputs);
+        assert_eq!(preview.rows.len(), 1);
+        let evaluation = &preview.rows[0].evaluation;
+        let parent = snapshot
+            .products
+            .iter()
+            .find(|p| p.product_id.as_str() == evaluation.parent_product_id)
+            .ok_or("original natural parent missing")?;
+        assert_eq!(evaluation.parent_revision, parent.revision.get());
+        assert_eq!(
+            evaluation.parent_payload_sha256,
+            hash(&parent.payload)?.to_hex()
+        );
+        assert!(evaluation.score.value.is_some_and(|v| v > 1e-12));
+        assert!(custody.missing_evaluation_sha256.is_empty());
+        assert!(!preview.warning_capability && !preview.protective_action_capability);
+        if elapsed == 0 {
+            assert_eq!(preview.history.len(), 1);
+            assert_eq!(preview.history[0].action, DecisionAction::Issue);
+        } else {
+            assert_eq!(preview.history.len(), 2);
+            let expired = &preview.history[1];
+            assert_eq!(expired.action, DecisionAction::Expire);
+            assert_eq!(expired.generated_at_monotonic.nanos(), 546_000_000_000);
+            assert_eq!(
+                expired.generated_at_utc.utc().unix_nanos(),
+                origin.unix_nanos() + 1_000_000_000
+            );
+            assert!(runtime.owner.records().all(|r| r.state.is_terminal()));
+        }
+        for output in outputs {
+            products.apply(Operation::Upsert, output)?;
+        }
+        for original in &snapshot.products {
+            assert_eq!(products.get(&original.product_id), Some(original));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn lease_caps_data_age_expiry_and_suppression_until_new_input_are_explicit() {
     let mut store = store();
     let site = site();

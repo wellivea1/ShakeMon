@@ -490,6 +490,40 @@ impl Runtime {
         Ok(records)
     }
 
+    fn expire_through(&mut self, clock: ClockReading) -> Result<(), BackendError> {
+        // This owner uses modeled replay UTC/position, so service each known
+        // deadline in that domain before evaluating the next visited input cut.
+        // Host-clock delivery continues to record its actual servicing time.
+        while let Some(deadline) = self
+            .owner
+            .records()
+            .filter(|record| !record.state.is_terminal())
+            .map(|record| record.expires_at_monotonic)
+            .filter(|deadline| *deadline <= clock.monotonic)
+            .min()
+        {
+            let elapsed =
+                i64::try_from(clock.monotonic.nanos() - deadline.nanos()).map_err(error)?;
+            let utc = clock
+                .utc
+                .utc()
+                .unix_nanos()
+                .checked_sub(elapsed)
+                .ok_or_else(|| error("replay expiry UTC overflow"))?;
+            self.apply(
+                DecisionLifecycleCommand::ExpireDue,
+                ClockReading {
+                    utc: ServerReceiptTimestamp::new(
+                        eew_domain::UtcTimestamp::from_unix_nanos(utc).map_err(error)?,
+                    ),
+                    monotonic: deadline,
+                },
+            )?;
+        }
+        self.apply(DecisionLifecycleCommand::ExpireDue, clock)?;
+        Ok(())
+    }
+
     /// Candidate state is adopted only after its complete bounded output fits.
     pub(crate) fn product(
         &mut self,
@@ -509,7 +543,7 @@ impl Runtime {
             utc: ServerReceiptTimestamp::new(now.utc()),
             monotonic: MonotonicTimestamp::from_nanos(position),
         };
-        candidate.apply(DecisionLifecycleCommand::ExpireDue, clock)?;
+        candidate.expire_through(clock)?;
         let mut contexts = BTreeMap::new();
         for e in store.products() {
             if !e.lifecycle.is_current() || e.expiry_utc.is_none_or(|t| t <= now) {
