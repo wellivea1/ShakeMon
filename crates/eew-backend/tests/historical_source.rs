@@ -799,14 +799,19 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
         ("545s", 545_000_000_000_u64),
         ("570s", 570_000_000_000),
         ("900s", 900_000_000_000),
-        ("terminal", u64::MAX),
     ] {
         seek(
             &mut backend,
             position_ns,
             &format!("natural.motion.cut.{label}"),
         )?;
+        assert_eq!(backend.clock().replay_position_ns, Some(position_ns));
         let products = backend.store().products();
+        let replay_utc = backend
+            .clock()
+            .data_time_utc
+            .ok_or("data clock")?
+            .unix_nanos();
         if source_independent {
             assert!(!products.iter().any(|p| {
                 p.product_kind == ProductKind::SourceRevision && p.lifecycle.is_current()
@@ -848,6 +853,7 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
                     let value: StationMmiObservation =
                         serde_json::from_value(envelope.payload.clone())?;
                     value.validate()?;
+                    assert!(envelope.expiry_utc.ok_or("MMI lease")?.unix_nanos() > replay_utc);
                     check_parent(
                         &value.input_motion,
                         value.input_motion_revision,
@@ -862,6 +868,7 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
                     let value: DirectMotionNowcast =
                         serde_json::from_value(envelope.payload.clone())?;
                     value.validate()?;
+                    assert!(value.expiry_unix_nanos > replay_utc);
                     assert_eq!(value.config, direct_config);
                     assert!(value.include_mmi && value.live_timing.is_none());
                     for input in &value.inputs {
@@ -883,13 +890,10 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
                 _ => {}
             }
         }
-        if label != "terminal" {
-            assert!(mmi_count > 0, "missing current natural MMI observations");
-            assert_eq!(measures, std::collections::BTreeSet::from(["PGA", "PGV"]));
-        } else {
-            assert_eq!(mmi_count, 0);
-            assert!(measures.is_empty(), "expired direct field remained current");
-        }
+        // Input-span end is a paused replay cut, not the later motion lease
+        // deadline. Do not invent expiry by changing the scientific input span.
+        assert!(mmi_count > 0, "missing current natural MMI observations");
+        assert_eq!(measures, std::collections::BTreeSet::from(["PGA", "PGV"]));
         snapshots.push(backend.snapshot());
     }
     // This is the original snapshot array for independent numerical and client
