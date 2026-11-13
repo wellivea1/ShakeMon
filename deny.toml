@@ -23,6 +23,15 @@ ignore = [
   # graphics backends, so it contributes no code to the shipped binary.
   # Revisit on every wgpu upgrade; escalate if it is ever reclassified.
   "RUSTSEC-2024-0436",
+  # Maintenance-only exceptions approved by the maintainer on 2026-11-13
+  # under ADR-0032. AccessKit's Linux AT-SPI adapter still requires zbus 5, even in
+  # current upstream releases. zbus 6 absorbed these three standalone crates.
+  # Keep native accessibility; do not exempt any vulnerability or unsoundness.
+  # Reassess on each AccessKit upgrade and remove after its zbus 6 migration.
+  # https://github.com/AccessKit/accesskit/blob/main/adapters/unix/Cargo.toml
+  "RUSTSEC-2026-0370", # zvariant: merged into zbus::wire
+  "RUSTSEC-2026-0371", # zbus_names: merged into zbus::names
+  "RUSTSEC-2026-0372", # zvariant_derive: derives now provided by zbus
 ]
 yanked = "deny"
 
