@@ -452,7 +452,13 @@ impl BackendService {
         // without this the demo's opening products -- the service saying it is
         // serving, and the stations -- would appear only if something sought,
         // and a straight play-through would never show them.
-        let _initial = service.seek_to(0)?;
+        let initial = service
+            .scenario
+            .due_through(0)
+            .into_iter()
+            .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
+            .collect();
+        let _initial = service.publish(initial)?;
         let site_projection = service.site_projection()?;
         let _site_initial = service.publish(site_projection)?;
         Ok(service)
@@ -771,6 +777,14 @@ impl BackendService {
             self.scenario
                 .due_between(self.position_ns, target)
                 .into_iter()
+                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
+                .collect()
+        } else if self.mode == BackendMode::ArchiveReplay {
+            // The archive schedule contains every prepared scientific track,
+            // not just detections. Release the same interval for steps and seeks.
+            self.archive_detections
+                .iter()
+                .filter(|scheduled| scheduled.at_ns > self.position_ns && scheduled.at_ns <= target)
                 .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
                 .collect()
         } else {
@@ -1241,24 +1255,9 @@ impl BackendService {
             self.reset_stream(target)?;
             return Ok(None);
         }
-        let due: Vec<_> = if self.mode == BackendMode::OfflineDemo {
-            self.scenario
-                .due_through(target)
-                .into_iter()
-                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
-                .collect()
-        } else {
-            // Replaying earlier revisions after a later revision has been held
-            // is stale, not idempotent. Resets replay the complete prefix;
-            // forward movement publishes only the newly available interval.
-            self.archive_detections
-                .iter()
-                .filter(|scheduled| scheduled.at_ns > self.position_ns && scheduled.at_ns <= target)
-                .map(|scheduled| (scheduled.operation, scheduled.envelope.clone()))
-                .collect()
-        };
-        self.position_ns = target;
-        self.publish(due)
+        // Every forward control uses one release operation. Backward movement
+        // still rebuilds the complete prefix in a fresh transport epoch.
+        self.advance_to(target)
     }
 
     /// Detections whose instant the replay has reached.
