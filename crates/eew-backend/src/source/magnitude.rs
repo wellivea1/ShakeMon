@@ -21,6 +21,49 @@ mod tests;
 
 const MAXIMUM_WORK: u64 = 50_000_000;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RevisionCause {
+    Estimate,
+    StationResult,
+    OtherObservation,
+}
+
+/// Diagnose an already-detected change; this does not select revisions.
+/// Categories are exclusive, with aggregate changes taking precedence over
+/// station results, then remaining support/provenance/observation changes.
+pub(super) fn revision_cause(
+    old: &SourceMagnitudeObservation,
+    new: &SourceMagnitudeObservation,
+) -> RevisionCause {
+    if old.estimate != new.estimate
+        || old.total_sigma != new.total_sigma
+        || old.unavailable_reason != new.unavailable_reason
+    {
+        RevisionCause::Estimate
+    } else if old.source_hypocenter != new.source_hypocenter
+        || old.first_assigned_p_onset_unix_nanos != new.first_assigned_p_onset_unix_nanos
+        || old.stations.len() != new.stations.len()
+        || old.stations.iter().zip(&new.stations).any(|(a, b)| {
+            a.station_id != b.station_id
+                || a.instrument_group_sha256 != b.instrument_group_sha256
+                || a.receiver != b.receiver
+                || a.hypocentral_distance_km != b.hypocentral_distance_km
+                || a.conditional_p_unix_nanos != b.conditional_p_unix_nanos
+                || a.north_peak_mm != b.north_peak_mm
+                || a.east_peak_mm != b.east_peak_mm
+                || a.north_ml != b.north_ml
+                || a.east_ml != b.east_ml
+                || a.station_ml != b.station_ml
+                || a.clipped != b.clipped
+                || a.unavailable_reason != b.unavailable_reason
+        })
+    {
+        RevisionCause::StationResult
+    } else {
+        RevisionCause::OtherObservation
+    }
+}
+
 pub(super) fn enabled(descriptor: &HistoricalSession) -> bool {
     descriptor
         .station_motion_development

@@ -1,5 +1,5 @@
 //! Authored consumer boundary tests; amplitudes are synthetic, not calibration.
-use super::{Inputs, Request};
+use super::{Inputs, Request, RevisionCause, revision_cause};
 use crate::{historical::HistoricalSession, station_motion::MagnitudeWaveformWindow};
 use eew_core::{CanonicalZneVector, WoodAndersonFrame};
 use eew_domain::{ContentHash, UtcTimestamp};
@@ -88,6 +88,75 @@ fn fixture() -> Result<Fixture, Box<dyn Error>> {
         observations,
         windows,
     })
+}
+
+#[test]
+fn revision_diagnostics_distinguish_actual_estimate_station_and_support_changes()
+-> Result<(), Box<dyn Error>> {
+    let Fixture {
+        descriptor,
+        fit,
+        observations,
+        windows,
+    } = fixture()?;
+    let estimate = |windows: &[MagnitudeWaveformWindow], at| {
+        Inputs::new(windows).estimate(Request {
+            descriptor: &descriptor,
+            fit: &fit,
+            observations: &observations,
+            geometry_supported: true,
+            velocity_p: 6.0,
+            source_id: "source.authored",
+            revision: 1,
+            at,
+        })
+    };
+    let baseline = estimate(&windows, 10_000_000_000)?;
+    let mut higher = windows.clone();
+    for window in &mut higher {
+        window.waveform.samples[0].north *= 2.0;
+        window.waveform.samples[0].east *= 2.0;
+    }
+    let changed = estimate(&higher, 10_000_000_000)?;
+    assert_ne!(baseline.estimate, changed.estimate);
+    assert_eq!(revision_cause(&baseline, &changed), RevisionCause::Estimate);
+
+    let one_station = estimate(&windows[..1], 10_000_000_000)?;
+    let higher_station = estimate(&higher[..1], 10_000_000_000)?;
+    assert_eq!(one_station.estimate, higher_station.estimate);
+    assert_eq!(
+        one_station.unavailable_reason,
+        higher_station.unavailable_reason
+    );
+    assert_ne!(one_station.stations, higher_station.stations);
+    assert_eq!(
+        revision_cause(&one_station, &higher_station),
+        RevisionCause::StationResult
+    );
+
+    let mut more_support = windows.clone();
+    for window in &windows {
+        let mut next = window.clone();
+        next.at_ns += 20_000_000;
+        next.motion_revision += 1;
+        let start = UtcTimestamp::from_unix_nanos(ORIGIN + 10_020_000_000)?;
+        next.motion.available_at_utc = start;
+        next.waveform.output_start_utc = Some(start);
+        next.waveform.output_end_exclusive_utc =
+            Some(UtcTimestamp::from_unix_nanos(ORIGIN + 10_040_000_000)?);
+        next.waveform.samples[0].north *= 0.5;
+        next.waveform.samples[0].east *= 0.5;
+        more_support.push(next);
+    }
+    let supported = estimate(&more_support, 10_020_000_000)?;
+    assert_eq!(baseline.estimate, supported.estimate);
+    assert_ne!(baseline.stations[0].inputs, supported.stations[0].inputs);
+    assert_eq!(supported.stations[0].valid_samples, 2);
+    assert_eq!(
+        revision_cause(&baseline, &supported),
+        RevisionCause::OtherObservation
+    );
+    Ok(())
 }
 
 #[test]

@@ -5155,6 +5155,64 @@ fn system_and_external_source_tracks_coexist_without_shared_ids() -> Result<(), 
 }
 
 #[test]
+fn local_magnitude_revision_limit_refuses_prefix_with_complete_cause_counts()
+-> Result<(), Box<dyn Error>> {
+    const MAXIMUM_UPDATES: u64 = 8;
+    let scratch = Scratch::new("local-magnitude-revision-limit")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
+    descriptor.station_motion_development =
+        Some(eew_backend::station_motion::HistoricalMotionConfig {
+            local_magnitude_development: true,
+            ..Default::default()
+        });
+    descriptor
+        .system_source_development
+        .as_mut()
+        .ok_or("source config")?
+        .source
+        .maximum_updates = usize::try_from(MAXIMUM_UPDATES)?;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut verified = eew_backend::historical::verify_file_path(&path)?;
+    let archive = eew_backend::read_session(&mut verified)?;
+    let producer = service()?.producer().clone();
+    let detection = eew_backend::detection::run(
+        &producer,
+        ProtocolTimestamp::from_utc(verified.span()?.0),
+        verified.descriptor(),
+        &archive,
+    )?;
+    let refusal =
+        eew_backend::source::run_system(&producer, verified.descriptor(), &archive, &detection)
+            .err()
+            .ok_or("revision limit must return an error, with no source-run prefix")?
+            .to_string();
+    assert!(
+        refusal.contains("magnitude revision capacity exceeded; no prefix adopted;"),
+        "{refusal}"
+    );
+    let fields: std::collections::BTreeMap<_, _> = refusal
+        .split(';')
+        .filter_map(|field| field.trim().split_once('='))
+        .collect();
+    let count = |name| -> Result<u64, Box<dyn Error>> {
+        Ok(fields.get(name).ok_or("missing refusal count")?.parse()?)
+    };
+    assert!(count("at_ns")? > 0);
+    assert_eq!(count("maximum_updates")?, MAXIMUM_UPDATES);
+    assert_eq!(count("attempted_revisions")?, MAXIMUM_UPDATES + 1);
+    assert_eq!(
+        count("estimate_changes")?
+            + count("station_result_changes")?
+            + count("other_observation_changes")?,
+        MAXIMUM_UPDATES + 1,
+        "the refused attempt must be counted exactly once"
+    );
+    Ok(())
+}
+
+#[test]
 fn provisional_local_magnitude_consumes_actual_waveforms_and_revises_source_without_renewing_lease()
 -> Result<(), Box<dyn Error>> {
     use eew_products::local_magnitude::{
