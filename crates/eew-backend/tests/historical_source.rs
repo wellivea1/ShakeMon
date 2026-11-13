@@ -1087,14 +1087,22 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
                     && entry.envelope.payload_schema_version
                         == eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
             }) {
+                // The original payload also carries frame/orientation/health
+                // extensions. The typed motion is its declared projection,
+                // not a byte-for-byte replacement for that original payload.
+                let typed: eew_products::ground_motion_v2::StationMotionObservation =
+                    serde::Deserialize::deserialize(&entry.envelope.payload)?;
                 let _old = motion_payloads.insert(
                     (
                         entry.envelope.product_id.as_str().to_owned(),
                         entry.envelope.revision.get(),
                     ),
-                    format!(
-                        "{:x}",
-                        Sha256::digest(serde_json::to_vec(&entry.envelope.payload)?)
+                    (
+                        format!(
+                            "{:x}",
+                            Sha256::digest(serde_json::to_vec(&entry.envelope.payload)?)
+                        ),
+                        format!("{:x}", Sha256::digest(serde_json::to_vec(&typed)?)),
                     ),
                 );
             }
@@ -1179,15 +1187,13 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
                     serde_json::from_value(entry.envelope.payload.clone())?;
                 value.validate()?;
                 for input in value.stations.iter().flat_map(|station| &station.inputs) {
-                    let original_hash = motion_payloads
+                    let (original_hash, original_typed_hash) = motion_payloads
                         .get(&(input.motion_product_id.clone(), input.motion_revision))
                         .ok_or("magnitude reference missing from actual detection schedule")?;
                     assert_eq!(&input.motion_payload_sha256, original_hash);
-                    let typed_payload_hash = format!(
-                        "{:x}",
-                        Sha256::digest(serde_json::to_vec(&serde_json::to_value(&input.motion)?)?)
-                    );
-                    assert_eq!(&typed_payload_hash, original_hash);
+                    let typed_payload_hash =
+                        format!("{:x}", Sha256::digest(serde_json::to_vec(&input.motion)?));
+                    assert_eq!(&typed_payload_hash, original_typed_hash);
                 }
                 let parent = source
                     .scheduled
