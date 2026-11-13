@@ -1294,14 +1294,16 @@ fn pipeline_stage(ui: &mut Ui, stage: &str, state: &str) {
                 .wrap(),
             );
         });
-        columns[1].add(
-            egui::Label::new(
-                RichText::new(state)
-                    .size(theme::SMALL_PT)
-                    .color(paint(neutral::TEXT_TERTIARY)),
-            )
-            .wrap(),
-        );
+        columns[1].with_layout(Layout::top_down(Align::LEFT), |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(state)
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_TERTIARY)),
+                )
+                .wrap(),
+            );
+        });
     });
 }
 
