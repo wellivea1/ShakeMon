@@ -3268,6 +3268,41 @@ mod tests {
     }
 
     #[test]
+    fn development_station_subset_preserves_the_original_request_boundary()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = synthetic_stage_two_fixture()?;
+        let mut configuration: EventRichConfiguration =
+            serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
+        let original = json!({"schema_version":"eew.scedc-corpus-plan.request/1",
+            "stage":"gate_a_development", "plan_id":configuration.corpus.plan_id,
+            "days":["2017-010", "2017-011"], "stations":configuration.stations.iter().map(|station|
+                json!({"station":station.station_id,"location":station.streams[0].fdsn.split('.').nth(2),
+                    "split_role":"development","channels":station.streams.iter().map(|stream|
+                        stream.fdsn.split('.').nth(3)).collect::<Vec<_>>() })).collect::<Vec<_>>()});
+        configuration.stations.truncate(1);
+        let path = fixture._directory.path().join("subset-request.json");
+        for failure in ["none", "missing", "protected", "channel", "day"] {
+            let mut request = original.clone();
+            match failure {
+                "missing" => request["stations"][0]["station"] = json!("OTHER"),
+                "protected" => request["stations"][1]["split_role"] = json!("protected"),
+                "channel" => request["stations"][0]["channels"] = json!(["BHZ"]),
+                "day" => request["days"] = json!(["2017-012"]),
+                _ => {}
+            }
+            let bytes = serde_json::to_vec(&request)?;
+            fs::write(&path, &bytes)?;
+            let result = development_request::verify(&path, &sha256_hex(&bytes), &configuration);
+            assert_eq!(
+                result.is_ok(),
+                failure == "none",
+                "case {failure}: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn single_station_development_preserves_registered_configuration_scope()
     -> Result<(), Box<dyn Error>> {
         let mut configuration = test_configuration();
