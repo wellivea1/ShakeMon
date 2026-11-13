@@ -776,6 +776,8 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
         .direct_nowcast
         .clone()
         .ok_or("direct configuration")?;
+    let source_independent = verified.descriptor().source_development.is_none()
+        && verified.descriptor().system_source_development.is_none();
     let mut backend = service()?;
     let opened = backend.handle(&command(
         &backend,
@@ -793,13 +795,23 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
         opened.result
     );
     let mut snapshots = Vec::new();
-    for seconds in [545_u64, 570, 900] {
+    for (label, position_ns) in [
+        ("545s", 545_000_000_000_u64),
+        ("570s", 570_000_000_000),
+        ("900s", 900_000_000_000),
+        ("terminal", u64::MAX),
+    ] {
         seek(
             &mut backend,
-            seconds * 1_000_000_000,
-            &format!("natural.motion.cut.{seconds}"),
+            position_ns,
+            &format!("natural.motion.cut.{label}"),
         )?;
         let products = backend.store().products();
+        if source_independent {
+            assert!(!products.iter().any(|p| {
+                p.product_kind == ProductKind::SourceRevision && p.lifecycle.is_current()
+            }));
+        }
         let check_parent = |motion: &StationMotionObservation,
                             revision: u64,
                             payload_hash: &str,
@@ -871,7 +883,7 @@ fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<
                 _ => {}
             }
         }
-        if seconds < 900 {
+        if label != "terminal" {
             assert!(mmi_count > 0, "missing current natural MMI observations");
             assert_eq!(measures, std::collections::BTreeSet::from(["PGA", "PGV"]));
         } else {
