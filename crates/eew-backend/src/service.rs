@@ -2715,18 +2715,32 @@ mod tests {
                 .len(),
             1
         );
-        parent.revision = Revision::new(2).unwrap();
-        parent.payload["revision"] = serde_json::json!(2);
-        parent.payload["source"]["revision"] = serde_json::json!(2);
-        parent.payload["source"]["supersedes_revision"] = serde_json::json!(1);
-        service.limits.maximum_message_bytes =
-            u64::try_from(serde_json::to_vec(&parent).unwrap().len() + 8192).unwrap();
-        let delta = service
-            .publish(vec![(Operation::Upsert, parent.clone())])
-            .unwrap()
-            .unwrap();
-        assert_eq!(delta.changes.len(), 1);
+        // Fill the incremental budget with several revisions of the same native
+        // parent, without growing retained state. A budget sized for one parent
+        // alone would already be too small to recover the existing snapshot.
+        let previous_reference = service.store.get(&reference_id).unwrap().clone();
+        let mut native_updates = Vec::new();
+        for revision in 2..=5 {
+            parent.revision = Revision::new(revision).unwrap();
+            parent.payload["revision"] = serde_json::json!(revision);
+            parent.payload["source"]["revision"] = serde_json::json!(revision);
+            parent.payload["source"]["supersedes_revision"] = serde_json::json!(revision - 1);
+            native_updates.push((Operation::Upsert, parent.clone()));
+        }
+        let native_bytes = native_updates
+            .iter()
+            .map(|(_, product)| serde_json::to_vec(product).unwrap().len())
+            .sum::<usize>();
+        service.limits.maximum_message_bytes = u64::try_from(native_bytes + 8192).unwrap();
+        service.validate_snapshot_cut().unwrap();
+        let delta = service.publish(native_updates.clone()).unwrap().unwrap();
+        assert_eq!(delta.changes.len(), native_updates.len());
+        for (change, (_, original)) in delta.changes.iter().zip(&native_updates) {
+            assert_eq!(&change.product, original);
+        }
         assert_eq!(service.store.get(&parent.product_id), Some(&parent));
+        assert_eq!(service.store.get(&reference_id), Some(&previous_reference));
+        service.validate_snapshot_cut().unwrap();
         assert!(
             u64::try_from(serde_json::to_vec(&delta).unwrap().len()).unwrap()
                 <= service.limits.maximum_message_bytes
