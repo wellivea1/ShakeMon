@@ -4209,7 +4209,10 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         );
         assert!(envelope.lineage.iter().all(|l| l.sha256.is_some()));
         assert_eq!(
-            envelope.expiry_utc.ok_or("direct frame lease")?.unix_nanos(),
+            envelope
+                .expiry_utc
+                .ok_or("direct frame lease")?
+                .unix_nanos(),
             frame.expiry_unix_nanos
         );
         for input in &frame.inputs {
