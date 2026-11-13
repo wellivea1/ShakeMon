@@ -15,6 +15,39 @@ fn clock() -> ManualClock {
 }
 
 #[test]
+fn final_product_cut_reports_paused_without_another_execution_tick() {
+    let manual = clock();
+    let mut backend = service();
+    backend
+        .enable_backend_replay(Arc::new(manual.clone()))
+        .unwrap();
+    let play = backend
+        .handle(&command(
+            "final.play",
+            CommandType::Play,
+            Default::default(),
+        ))
+        .unwrap();
+    assert_eq!(
+        play.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        play.result
+    );
+    let duration = backend.replay_duration_ns();
+    manual
+        .advance(DurationNanos::from_nanos(duration + 1))
+        .unwrap();
+    let deltas = backend.drive_execution().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert!(!deltas[0].changes.is_empty());
+    assert_eq!(backend.run_state(), ClockRunState::Paused);
+    assert!(!backend.execution_tick_needed());
+    assert_eq!(deltas[0].clock, backend.clock());
+    assert!(backend.drive_execution().unwrap().is_empty());
+}
+
+#[test]
 fn servicing_frequency_changes_neither_target_nor_native_products() {
     let target = 20_005_000_000_u64;
     let mut direct = service();

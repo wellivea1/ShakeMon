@@ -3,6 +3,80 @@ use super::*;
 use eew_protocol::CommandArguments;
 
 #[test]
+fn retained_retry_recovers_current_cut_without_repeating_the_effect() {
+    for request_snapshot in [false, true] {
+        let mut backend = service();
+        if request_snapshot {
+            backend.advance_to(2_000_000_000).unwrap();
+        }
+        let request = command(
+            "retention.stale",
+            if request_snapshot {
+                CommandType::Seek
+            } else {
+                CommandType::Step
+            },
+            if request_snapshot {
+                CommandArguments {
+                    seek_position_ns: Some(0),
+                    ..Default::default()
+                }
+            } else {
+                CommandArguments {
+                    step_duration_ns: Some(1_000_000_000),
+                    ..Default::default()
+                }
+            },
+        );
+        let original = backend.handle(&request).unwrap();
+        assert_eq!(
+            original.result.status,
+            CommandStatus::Completed,
+            "{:?}",
+            original.result
+        );
+        assert!(original.delta.is_some() || original.snapshot.is_some());
+        assert_eq!(backend.handle(&request).unwrap(), original);
+        backend.advance_to(7_000_000_000).unwrap();
+        let current = backend.snapshot();
+        let mut retry = request.clone();
+        retry.message_id = identity("retention.stale.new-attempt").unwrap();
+        let recovered = backend.handle(&retry).unwrap();
+        assert_eq!(recovered.result, original.result);
+        assert!(recovered.delta.is_none());
+        let snapshot = recovered.snapshot.unwrap();
+        assert_eq!(snapshot.sequence, current.sequence);
+        assert_eq!(snapshot.stream_epoch, current.stream_epoch);
+        assert_eq!(snapshot.products, current.products);
+        assert_eq!(snapshot.clock, current.clock);
+        assert_eq!(backend.position_ns(), 7_000_000_000);
+    }
+}
+
+#[test]
+fn retained_retry_refreshes_a_clock_only_change_at_the_same_sequence() {
+    let mut backend = service();
+    let request = command(
+        "retention.stale.clock",
+        CommandType::Pause,
+        Default::default(),
+    );
+    let original = backend.handle(&request).unwrap();
+    assert_eq!(
+        original.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        original.result
+    );
+    let sequence = backend.sequence();
+    backend.run_state = ClockRunState::Running;
+    assert_eq!(backend.sequence(), sequence);
+    let retry = backend.handle(&request).unwrap();
+    assert_eq!(retry.result, original.result);
+    assert_eq!(retry.snapshot.unwrap().clock, backend.clock());
+}
+
+#[test]
 fn ordinary_journal_has_a_byte_budget_without_lifecycle_owners() {
     let mut backend = service();
     let mut feed = backend.feed.clone();
