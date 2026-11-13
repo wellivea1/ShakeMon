@@ -36,3 +36,13 @@ independent historical-command attestation, full site-geometry custody, durable
 external alert delivery, calibrated policy or warning-time accuracy. The existing
 recorded evidence class and clock boundary apply. Warning and protective-action
 capabilities remain false. Post-event review cannot revise these original bodies.
+
+The current policy consumer is an interactive preview of visited playback states.
+It evaluates each published cut, including its retained hysteresis, rather than
+every scientific transition crossed by a step or seek. Step size, playback speed
+and navigation can therefore change both decisions and their recorded history;
+rewind starts a new preview authority. Restoring an explicitly saved checkpoint
+preserves its recorded evaluations; it does not reconstruct unevaluated earlier
+states. Native-product replay equivalence is not policy-history equivalence.
+Deterministic historical policy evaluation requires a separate domain timeline
+and cross-step/seek/cadence evidence and remains unimplemented.

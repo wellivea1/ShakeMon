@@ -1624,6 +1624,11 @@ pub(crate) fn site_policy_preview(
         let p = &view.product.payload;
         heading(ui, "Recorded development policy preview");
         small(ui, &p.qualification);
+        exact_field(
+            ui,
+            "Playback history",
+            "Interactive preview of visited playback states. Changing step size, playback speed or seeking can change decisions and their history; rewind starts a new preview.",
+        );
         exact_field(ui, "Preview scope", &format!("{:?}", p.scope));
         exact_field(ui, "Evidence class", &format!("{:?}", p.evidence_class));
         exact_field(

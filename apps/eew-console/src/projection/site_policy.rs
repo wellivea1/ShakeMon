@@ -327,6 +327,8 @@ mod tests {
         assert_eq!(missing, 0, "{text}");
         for phrase in [
             "recorded development policy preview",
+            "interactive preview of visited playback states",
+            "seeking can change decisions and their history",
             "backend rule score",
             "recorded timeline",
             "original decision-cut score",

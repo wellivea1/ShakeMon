@@ -405,6 +405,56 @@ fn replay_policy_consumes_actual_tracks_and_hysteresis_actions_without_notificat
 }
 
 #[test]
+fn interactive_preview_retains_only_visited_threshold_excursions() {
+    let config = PolicyConfig {
+        profiles: vec![profile(DecisionPolicyClass::Human)],
+    };
+    let target = site();
+    let mut visited = Runtime::new(
+        config.clone(),
+        "visited.epoch",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let mut visited_store = store();
+    physical(&mut visited_store, 1.1, 1);
+    let issued = advance(&mut visited, &mut visited_store, &target, 2_000_000_001);
+    assert_eq!(issued.history[0].action, DecisionAction::Issue);
+    physical(&mut visited_store, 0.9, 2);
+    let retained = advance(&mut visited, &mut visited_store, &target, 2_000_000_002);
+    assert_eq!(retained.rows[0].desired_level, Some(1));
+    assert_eq!(
+        retained.history.last().unwrap().action,
+        DecisionAction::Update
+    );
+
+    // Publication evaluates the resulting cut once. Crossing the same native
+    // revisions in one step/seek does not evaluate the intermediate excursion.
+    // A rewind likewise starts a fresh preview authority at its target cut.
+    for epoch in ["visited.epoch", "rewound.epoch"] {
+        let mut skipped = Runtime::new(
+            config.clone(),
+            epoch,
+            EvidenceClass::SyntheticFaultInjection,
+        )
+        .unwrap();
+        let mut skipped_store = store();
+        physical(&mut skipped_store, 1.1, 1);
+        physical(&mut skipped_store, 0.9, 2);
+        let final_cut = advance(&mut skipped, &mut skipped_store, &target, 2_000_000_002);
+        let parent_id = direct_parent(0.9).product_id;
+        assert_eq!(visited_store.get(&parent_id), skipped_store.get(&parent_id));
+        assert_eq!(
+            final_cut.rows[0].evaluation.score.value,
+            retained.rows[0].evaluation.score.value
+        );
+        assert_eq!(final_cut.rows[0].desired_level, None);
+        assert!(final_cut.history.is_empty());
+        assert!(!final_cut.warning_capability && !final_cut.protective_action_capability);
+    }
+}
+
+#[test]
 fn capacity_refuses_all_rows_and_replacement_prunes_before_allocating_with_bounded_history() {
     let mut store = store();
     physical(&mut store, 1.1, 1);
