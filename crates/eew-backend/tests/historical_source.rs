@@ -750,6 +750,139 @@ fn retained_development_products_match_step_seek_and_rebuild() -> Result<(), Box
 }
 
 #[test]
+#[ignore = "requires a permitted coincident session with explicit MMI/direct-motion configuration and a new private result path; no provider contact"]
+fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<(), Box<dyn Error>>
+{
+    use eew_products::{
+        direct_motion::{DirectMotionNowcast, SCHEMA as DIRECT_SCHEMA},
+        ground_motion_v2::{STATION_MOTION_SCHEMA, StationMotionObservation},
+        station_intensity::{STATION_MMI_SCHEMA, StationMmiObservation},
+    };
+    use std::io::Write;
+
+    let path = std::path::PathBuf::from(std::env::var("EEW_REPLAY_RELEASE_SESSION")?);
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(std::env::var("EEW_REPLAY_RELEASE_RESULT")?)?;
+    let verified = eew_backend::historical::verify_file_path(&path)?;
+    let config = verified
+        .descriptor()
+        .station_motion_development
+        .as_ref()
+        .ok_or("requires explicit motion configuration")?;
+    assert!(config.mmi_development);
+    let direct_config = config
+        .direct_nowcast
+        .clone()
+        .ok_or("direct configuration")?;
+    let mut backend = service()?;
+    let opened = backend.handle(&command(
+        &backend,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "natural.motion.open",
+    )?)?;
+    assert_eq!(opened.result.status, CommandStatus::Completed);
+    let mut snapshots = Vec::new();
+    for seconds in [545_u64, 570, 900] {
+        seek(
+            &mut backend,
+            seconds * 1_000_000_000,
+            &format!("natural.motion.cut.{seconds}"),
+        )?;
+        let products = backend.store().products();
+        let check_parent = |motion: &StationMotionObservation,
+                            revision: u64,
+                            payload_hash: &str,
+                            expiry: i64|
+         -> Result<(), Box<dyn Error>> {
+            let original = products
+                .iter()
+                .find(|p| {
+                    p.payload_schema_version == STATION_MOTION_SCHEMA
+                        && p.product_id.as_str() == motion.observation_id
+                        && p.revision.get() == revision
+                })
+                .ok_or("missing original native motion revision")?;
+            assert_eq!(
+                payload_hash,
+                format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&original.payload)?)
+                )
+            );
+            let typed: StationMotionObservation = serde_json::from_value(original.payload.clone())?;
+            assert_eq!(motion, &typed);
+            assert_eq!(
+                original.expiry_utc.ok_or("motion lease")?.unix_nanos(),
+                expiry
+            );
+            Ok(())
+        };
+        let mut mmi_count = 0;
+        let mut measures = std::collections::BTreeSet::new();
+        for envelope in products.iter().filter(|p| p.lifecycle.is_current()) {
+            match envelope.payload_schema_version.as_str() {
+                STATION_MMI_SCHEMA => {
+                    let value: StationMmiObservation =
+                        serde_json::from_value(envelope.payload.clone())?;
+                    value.validate()?;
+                    check_parent(
+                        &value.input_motion,
+                        value.input_motion_revision,
+                        &value.input_motion_payload_sha256,
+                        envelope.expiry_utc.ok_or("MMI lease")?.unix_nanos(),
+                    )?;
+                    assert!(value.pga.total_sigma_mmi.is_none());
+                    assert!(value.pgv.total_sigma_mmi.is_none());
+                    mmi_count += 1;
+                }
+                DIRECT_SCHEMA => {
+                    let value: DirectMotionNowcast =
+                        serde_json::from_value(envelope.payload.clone())?;
+                    value.validate()?;
+                    assert_eq!(value.config, direct_config);
+                    assert!(value.include_mmi && value.live_timing.is_none());
+                    for input in &value.inputs {
+                        check_parent(
+                            &input.motion,
+                            input.revision,
+                            &input.payload_sha256,
+                            input.expiry_unix_nanos,
+                        )?;
+                    }
+                    assert!(
+                        value
+                            .cells
+                            .iter()
+                            .all(|c| { c.total_sigma_ln.is_none() && c.mmi_total_sigma.is_none() })
+                    );
+                    measures.insert(value.measure.label());
+                }
+                _ => {}
+            }
+        }
+        if seconds < 900 {
+            assert!(mmi_count > 0, "missing current natural MMI observations");
+            assert_eq!(measures, std::collections::BTreeSet::from(["PGA", "PGV"]));
+        } else {
+            assert_eq!(mmi_count, 0);
+            assert!(measures.is_empty(), "expired direct field remained current");
+        }
+        snapshots.push(backend.snapshot());
+    }
+    // This is the original snapshot array for independent numerical and client
+    // inspection, not a new product representation or a scientific score.
+    serde_json::to_writer(&mut output, &snapshots)?;
+    output.flush()?;
+    Ok(())
+}
+
+#[test]
 fn revisions_repeat_backwards_seek_and_snapshots_preserve_computed_products()
 -> Result<(), Box<dyn Error>> {
     let (_dir, path, _) = fixture(false)?;
