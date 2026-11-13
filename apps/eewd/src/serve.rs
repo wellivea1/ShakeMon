@@ -313,11 +313,33 @@ pub async fn run(
         Ok(())
     }
     .await;
-    if !owner_finished {
-        owner.abort();
-        drop(owner.await);
-    }
-    outcome.and(capture_outcome)
+    let owner_outcome = if owner_finished {
+        drop(execution);
+        Ok(())
+    } else {
+        drain_execution_owner(execution, owner).await
+    };
+    outcome.and(capture_outcome).and(owner_outcome)
+}
+
+async fn drain_execution_owner(
+    execution: ExecutionHandle,
+    owner: tokio::task::JoinHandle<BackendService>,
+) -> Result<()> {
+    // Closing admission lets the owner finish an already admitted site write.
+    // Aborting the owner would detach its blocking write, not roll it back.
+    drop(execution);
+    tracing::info!("draining admitted backend work; filesystem I/O can delay orderly shutdown");
+    let mut service = owner.await.context("drain backend execution owner")?;
+    let decisions = service
+        .close_decisions()
+        .await
+        .context("close backend decision owner");
+    let lifecycle = service
+        .close_lifecycle()
+        .await
+        .context("close backend lifecycle owner");
+    decisions.and(lifecycle)
 }
 
 async fn serve_clients(

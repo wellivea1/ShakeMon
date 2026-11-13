@@ -28,8 +28,41 @@ async fn pipe_fault_stops_accepting(fault: super::PipeFault) {
     assert!(error.to_string().contains("stopping the daemon"));
     assert_eq!(endpoint.accept_calls, 1, "do not retry or flood logs");
     drop(client);
-    owner.abort();
-    drop(owner.await);
+    super::drain_execution_owner(execution, owner)
+        .await
+        .expect("drain after endpoint failure");
+}
+
+#[tokio::test]
+async fn daemon_shutdown_closes_admission_and_waits_for_the_owner_to_drain() {
+    let service = super::build_service(
+        "service.endpoint-drain",
+        "epoch.endpoint-drain",
+        None,
+        std::sync::Arc::new(eew_core::SystemClock::new()),
+    )
+    .expect("authored service");
+    let (execution, owner) = eew_backend::execution::ExecutionHandle::spawn(service);
+    let (closed, observed) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let draining = tokio::spawn(async move {
+        let service = owner.await.expect("actual owner sees closed admission");
+        closed.send(()).expect("shutdown observer");
+        released.await.expect("release outstanding drain");
+        service
+    });
+    let shutdown = tokio::spawn(super::drain_execution_owner(execution, draining));
+    tokio::time::timeout(std::time::Duration::from_secs(2), observed)
+        .await
+        .expect("admission must close")
+        .expect("draining owner must not be aborted");
+    assert!(!shutdown.is_finished(), "shutdown must await admitted work");
+    release.send(()).expect("owner still draining");
+    tokio::time::timeout(std::time::Duration::from_secs(2), shutdown)
+        .await
+        .expect("released shutdown finishes")
+        .expect("join shutdown")
+        .expect("orderly shutdown");
 }
 
 #[cfg(windows)]
