@@ -106,6 +106,7 @@ pub fn stacked_field(ui: &mut Ui, label: &str, value: &str) {
         )
         .wrap(),
     );
+    ui.add_space(rhythm::LABEL_GAP);
 }
 
 /// A label-and-value row whose value carries a state colour.
