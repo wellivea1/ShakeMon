@@ -16,13 +16,14 @@ MAX_FRAMES = 16_384
 MAX_BASES = MAX_FRAMES * 3
 SCHEMAS = {
     f"eew.physical-detector-input-development-production/{generation}"
-    for generation in (1, 2, 3, 4, 5)
+    for generation in (1, 2, 3, 4, 5, 6)
 }
 COMPACT_SCHEMA = "eew.physical-detector-input-development-production/3"
 COMPACT_SCHEMAS = {
     COMPACT_SCHEMA,
     "eew.physical-detector-input-development-production/4",
     "eew.physical-detector-input-development-production/5",
+    "eew.physical-detector-input-development-production/6",
 }
 
 

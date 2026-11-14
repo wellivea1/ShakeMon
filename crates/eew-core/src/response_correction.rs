@@ -30,6 +30,7 @@ use crate::{
     bounded_response_equalizer::{
         BoundedResponseDesignRequest, design_bounded_full_response,
         design_bounded_full_response_v2, design_bounded_full_response_v3,
+        design_bounded_full_response_v4,
     },
 };
 
@@ -39,6 +40,8 @@ pub const CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY: &str =
     "eew-core/causal-sensitivity-anchored-pz-correction/4";
 pub const CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY: &str =
     "eew-core/causal-sensitivity-anchored-pz-correction/5";
+pub const CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY: &str =
+    "eew-core/causal-sensitivity-anchored-pz-correction/6";
 
 /// Explicit admission generation; existing constructors retain released v3.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -50,6 +53,9 @@ pub enum ResponseCorrectionProfile {
     CompleteAnchorV4,
     /// Complete anchors with compensated normal-system accumulation.
     CompensatedAnchorV5,
+    /// Compensated fitting restricted to the bounded six-zero/eleven-pole subset.
+    /// Requires two origin zeros; previous root families are refused.
+    NyquistRegularizedV6,
 }
 
 impl ResponseCorrectionProfile {
@@ -64,6 +70,7 @@ impl ResponseCorrectionProfile {
             Self::LegacyV3 => CAUSAL_RESPONSE_CORRECTION_IDENTITY,
             Self::CompleteAnchorV4 => CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
             Self::CompensatedAnchorV5 => CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
+            Self::NyquistRegularizedV6 => CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
         }
     }
 
@@ -72,6 +79,7 @@ impl ResponseCorrectionProfile {
             Self::LegacyV3 => "eew.causal-response-correction-channel.summary/3",
             Self::CompleteAnchorV4 => "eew.causal-response-correction-channel.summary/4",
             Self::CompensatedAnchorV5 => "eew.causal-response-correction-channel.summary/5",
+            Self::NyquistRegularizedV6 => "eew.causal-response-correction-channel.summary/6",
         }
     }
 
@@ -81,6 +89,9 @@ impl ResponseCorrectionProfile {
             Self::CompleteAnchorV4 => "eew.causal-response-correction-component-window.summary/4",
             Self::CompensatedAnchorV5 => {
                 "eew.causal-response-correction-component-window.summary/5"
+            }
+            Self::NyquistRegularizedV6 => {
+                "eew.causal-response-correction-component-window.summary/6"
             }
         }
     }
@@ -455,15 +466,21 @@ impl CausalResponseCorrectionDesign {
                 },
             );
         }
-        let legacy_narrow = zeros.len() == 2
+        let regularized = profile == ResponseCorrectionProfile::NyquistRegularizedV6;
+        let legacy_narrow = !regularized
+            && zeros.len() == 2
             && poles.len() == 2
             && zeros
                 .iter()
                 .all(|root| root.real() == 0.0 && root.imaginary() == 0.0);
-        let bounded_full = matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6))
-            || (!profile.is_legacy() && zeros.len() == 2 && poles.len() == 5);
+        let bounded_full = if regularized {
+            zeros.len() == 6 && poles.len() == 11
+        } else {
+            matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6))
+                || (!profile.is_legacy() && zeros.len() == 2 && poles.len() == 5)
+        };
         if !legacy_narrow && !bounded_full {
-            if zeros.len() == 2 && poles.len() == 2 {
+            if !regularized && zeros.len() == 2 && poles.len() == 2 {
                 return Err(ResponseCorrectionUnavailableReason::NonOriginSensorZero {
                     stage_number: stage.number(),
                 });
@@ -554,6 +571,9 @@ impl CausalResponseCorrectionDesign {
                 ResponseCorrectionProfile::CompensatedAnchorV5 => {
                     design_bounded_full_response_v3(request)
                 }
+                ResponseCorrectionProfile::NyquistRegularizedV6 => {
+                    design_bounded_full_response_v4(request)
+                }
             }
             .map_err(|detail| {
                 ResponseCorrectionUnavailableReason::BoundedFullResponseRejected { detail }
@@ -577,7 +597,11 @@ impl CausalResponseCorrectionDesign {
                     design: Box::new(full),
                 },
                 digital_chain,
-                discretization: "direct_stationxml_response+bounded_tustin_rational_initializer+registered_real_fir_residual",
+                discretization: if regularized {
+                    "direct_stationxml_response+nyquist_averaged_tustin_initializer+registered_real_fir_residual"
+                } else {
+                    "direct_stationxml_response+bounded_tustin_rational_initializer+registered_real_fir_residual"
+                },
                 sensitivity_anchor: "complete_response_magnitude_at_instrument_sensitivity_frequency",
                 direct_form: "sos_direct_form_ii_transposed+causal_fir",
                 stable: true,
@@ -1334,6 +1358,8 @@ impl CausalResponseCorrectionAnalyzer {
             warning_capability: false,
             qualification: if self.profile.is_legacy() {
                 "bounded causal passband-limited correction for registered legacy two-zero/two-pole and ADR-0038 full-response subsets only; not generic evalresp equivalence, scientific accuracy, or operational qualification"
+            } else if self.profile == ResponseCorrectionProfile::NyquistRegularizedV6 {
+                "versioned complete-anchor correction restricted to the explicitly Nyquist-regularized two-origin-zero/six-zero/eleven-pole subset; previous root families are refused; unchanged fitted target, causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             } else {
                 "versioned complete-anchor correction including bounded two-zero/five-pole responses; unchanged causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             },
@@ -2101,7 +2127,13 @@ fn bump_by(value: &mut u64, amount: u64) -> Result<(), CausalResponseCorrectionE
 pub(crate) use tests::odd_full_response_stationxml as odd_response_test_fixture;
 
 #[cfg(test)]
+pub(crate) fn nyquist_response_test_fixture() -> String {
+    tests::nyquist::document(false).expect("authored degree-five fixture")
+}
+
+#[cfg(test)]
 mod tests {
+    pub(super) mod nyquist;
     use std::sync::Arc;
 
     use std::error::Error;

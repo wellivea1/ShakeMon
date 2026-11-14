@@ -1243,7 +1243,16 @@ fn a_cold_restart_resumes_from_zero_state_and_does_not_silently_continue()
 fn complete_anchor_metadata(station: &str) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
     // Reuse the already checked two-zero/five-pole + digital-FIR fixture,
     // adding only the three explicitly declared orthogonal channel directions.
-    let mut document = crate::response_correction::odd_response_test_fixture();
+    three_component_response_metadata(
+        station,
+        crate::response_correction::odd_response_test_fixture(),
+    )
+}
+
+fn three_component_response_metadata(
+    station: &str,
+    mut document: String,
+) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
     let start = document
         .find("<Channel code=\"HHZ\"")
         .ok_or("fixture channel")?;
@@ -1279,6 +1288,40 @@ fn complete_anchor_config(
     profile: ResponseCorrectionProfile,
 ) -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
     Ok(pipeline_config()?.with_response_correction_profile(profile))
+}
+
+#[test]
+fn nyquist_v6_actual_product_composition_reaches_valid_canonical_frames()
+-> Result<(), Box<dyn Error>> {
+    let metadata = three_component_response_metadata(
+        "REG01",
+        crate::response_correction::nyquist_response_test_fixture(),
+    )?;
+    let waveform = source_waveform(4_000);
+    let records = records_for_plan(
+        &metadata,
+        "REG01",
+        &waveform,
+        &[100; 40],
+        "regularized-product",
+        1,
+    )?;
+    let frames = run_complete_anchor_watermark_with_snapshots(
+        &records,
+        ResponseCorrectionProfile::NyquistRegularizedV6,
+        BTreeMap::from([("REG01".to_owned(), metadata)]),
+    )?;
+    assert_complete_anchor_has_valid_output(
+        &frames,
+        ResponseCorrectionProfile::NyquistRegularizedV6,
+    );
+    assert!(frames.iter().any(|frame| {
+        frame
+            .canonical()
+            .is_some_and(|values| values.validity().valid_from_output_sample_index.is_some())
+    }));
+    assert_eq!(frames.len(), 40);
+    Ok(())
 }
 
 #[test]
@@ -1396,6 +1439,8 @@ fn assert_complete_anchor_has_valid_output(
                         crate::CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
                     ResponseCorrectionProfile::CompensatedAnchorV5 =>
                         crate::CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
+                    ResponseCorrectionProfile::NyquistRegularizedV6 =>
+                        crate::CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
                     ResponseCorrectionProfile::LegacyV3 =>
                         crate::CAUSAL_RESPONSE_CORRECTION_IDENTITY,
                 }
@@ -1412,6 +1457,8 @@ fn assert_complete_anchor_has_valid_output(
                         "eew-core/bounded-rational-fir-full-response-correction/2",
                     ResponseCorrectionProfile::CompensatedAnchorV5 =>
                         "eew-core/bounded-rational-fir-full-response-correction/3",
+                    ResponseCorrectionProfile::NyquistRegularizedV6 =>
+                        "eew-core/bounded-rational-fir-full-response-correction/4",
                     ResponseCorrectionProfile::LegacyV3 =>
                         "eew-core/bounded-rational-fir-full-response-correction/1",
                 }
@@ -1446,11 +1493,18 @@ fn run_complete_anchor_watermark(
     records: &[Arc<NormalizedWaveformRecord>],
     profile: ResponseCorrectionProfile,
 ) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
+    run_complete_anchor_watermark_with_snapshots(records, profile, BTreeMap::new())
+}
+
+fn run_complete_anchor_watermark_with_snapshots(
+    records: &[Arc<NormalizedWaveformRecord>],
+    profile: ResponseCorrectionProfile,
+    mut snapshots: BTreeMap<String, AdmittedStationXmlSnapshot>,
+) -> Result<Vec<DetectorInputFrame>, Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let writer = CaptureWriter::new(Arc::new(FilesystemCaptureStorage::new(
         directory.path().to_path_buf(),
     )?));
-    let mut snapshots = BTreeMap::new();
     let mut declared = BTreeMap::new();
     let mut archived = Vec::new();
     for record in records {

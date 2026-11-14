@@ -2560,6 +2560,7 @@ mod tests {
         stream: &ConfiguredStream,
         interval_day: u16,
         phase_nanos: u32,
+        nyquist: bool,
     ) -> Result<Vec<u8>, Box<dyn Error>> {
         let identity = parse_fdsn(&stream.fdsn)?;
         let channel_seed = i32::from(identity.channel().as_bytes()[2]);
@@ -2571,7 +2572,14 @@ mod tests {
             let samples = (0_i32..200)
                 .map(|index| {
                     let global = i32::try_from(record_index).unwrap_or_default() * 200 + index;
-                    ((global * (channel_seed % 13 + 3)) % 2_000) - 1_000
+                    let burst = if nyquist && (6_000..6_400).contains(&global) {
+                        // Authored post-warmup burst exercises nonempty product lineage.
+                        // Keep old fixtures and all detector thresholds unchanged.
+                        if global % 14 < 7 { 100_000 } else { -100_000 }
+                    } else {
+                        0
+                    };
+                    ((global * (channel_seed % 13 + 3)) % 2_000) - 1_000 + burst
                 })
                 .collect::<Vec<_>>();
             let record = MseedRecord::new_v3()
@@ -2598,6 +2606,12 @@ mod tests {
     }
 
     fn synthetic_stage_two_fixture() -> Result<SyntheticRunFixture, Box<dyn Error>> {
+        synthetic_stage_two_fixture_with_nyquist(false)
+    }
+
+    fn synthetic_stage_two_fixture_with_nyquist(
+        nyquist: bool,
+    ) -> Result<SyntheticRunFixture, Box<dyn Error>> {
         let fixture = synthetic_run_fixture()?;
         let mut configuration: EventRichConfiguration =
             serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
@@ -2616,7 +2630,12 @@ mod tests {
         let synthetic_intervals = configuration.intervals.clone();
         let mut receipt_objects = Vec::new();
         for station in &mut configuration.stations {
-            let stationxml = synthetic_bounded_full_stationxml(station).into_bytes();
+            let stationxml = if nyquist {
+                synthetic_nyquist_stationxml(station)?
+            } else {
+                synthetic_bounded_full_stationxml(station)
+            }
+            .into_bytes();
             station.stationxml_sha256 = sha256_hex(&stationxml);
             receipt_objects.push(write_synthetic_object(
                 &fixture.object_root,
@@ -2634,6 +2653,7 @@ mod tests {
                         stream,
                         u16::try_from(10 + index)?,
                         u32::try_from(index)?,
+                        nyquist,
                     )?;
                     let content_sha256 = sha256_hex(&waveform);
                     receipt_objects.push(write_synthetic_object(
@@ -2676,6 +2696,41 @@ mod tests {
             configuration_path: fixture.configuration_path,
             configuration_sha256,
         })
+    }
+
+    fn synthetic_nyquist_stationxml(station: &ConfiguredStation) -> Result<String, Box<dyn Error>> {
+        // Reuse authored v3 roots, never private provider metadata.
+        let reference: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/scipy-response-correction/v3/reference.json"
+        ))?;
+        let mut roots = String::new();
+        for (name, key) in [("Zero", "sensor_zeros"), ("Pole", "sensor_poles")] {
+            for (index, root) in reference["configuration"][key]
+                .as_array()
+                .ok_or("missing authored roots")?
+                .iter()
+                .enumerate()
+            {
+                roots.push_str(&format!(
+                    "<{name} number=\"{index}\"><Real>{}</Real><Imaginary>{}</Imaginary></{name}>",
+                    root[0], root[1]
+                ));
+            }
+        }
+        let document = synthetic_bounded_full_stationxml(station);
+        let mut remaining = document.as_str();
+        let mut output = String::new();
+        while let Some(first) = remaining.find("<Zero number=\"0\">") {
+            output.push_str(&remaining[..first]);
+            output.push_str(&roots);
+            let end = remaining[first..]
+                .find("</PolesZeros>")
+                .ok_or("missing authored PZ end")?
+                + first;
+            remaining = &remaining[end..];
+        }
+        output.push_str(remaining);
+        Ok(output)
     }
 
     fn write_synthetic_object(
@@ -2837,6 +2892,12 @@ mod tests {
         check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V5)
     }
 
+    #[test]
+    fn physical_development_export_v6_retains_values_lineage_and_claim_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export(physical_development::CONFIGURATION_IDENTITIES_V6)
+    }
+
     fn check_physical_development_export(
         identity: (&str, &str, &str),
     ) -> Result<(), Box<dyn Error>> {
@@ -2853,6 +2914,15 @@ mod tests {
     }
 
     #[test]
+    fn physical_station_consumer_v6_checks_exact_consumed_bits_and_masks()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V6,
+            PhysicalExportTestMode::InputCheck,
+        )
+    }
+
+    #[test]
     fn physical_station_products_preserve_export_products_and_admission_limits()
     -> Result<(), Box<dyn Error>> {
         check_physical_development_export_mode(
@@ -2862,10 +2932,28 @@ mod tests {
     }
 
     #[test]
+    fn physical_station_products_v6_preserve_export_products_and_admission_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V6,
+            PhysicalExportTestMode::Products,
+        )
+    }
+
+    #[test]
     fn physical_station_diagnostics_preserve_products_and_admission_limits()
     -> Result<(), Box<dyn Error>> {
         check_physical_development_export_mode(
             physical_development::CONFIGURATION_IDENTITIES_V5,
+            PhysicalExportTestMode::Diagnostics,
+        )
+    }
+
+    #[test]
+    fn physical_station_diagnostics_v6_preserve_products_and_admission_limits()
+    -> Result<(), Box<dyn Error>> {
+        check_physical_development_export_mode(
+            physical_development::CONFIGURATION_IDENTITIES_V6,
             PhysicalExportTestMode::Diagnostics,
         )
     }
@@ -2895,7 +2983,9 @@ mod tests {
             }
         };
         {
-            let fixture = synthetic_stage_two_fixture()?;
+            let fixture = synthetic_stage_two_fixture_with_nyquist(
+                identity == physical_development::CONFIGURATION_IDENTITIES_V6,
+            )?;
             let mut configuration: EventRichConfiguration =
                 serde_json::from_slice(&fs::read(&fixture.configuration_path)?)?;
             configuration.schema_version = identity.0.to_owned();
@@ -3024,6 +3114,11 @@ mod tests {
                         (
                             "compensated_anchor_v5",
                             eew_core::CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
+                        )
+                    } else if identity == physical_development::CONFIGURATION_IDENTITIES_V6 {
+                        (
+                            "nyquist_regularized_v6",
+                            eew_core::CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
                         )
                     } else {
                         (
@@ -3223,6 +3318,18 @@ mod tests {
                         config["detector_version"]
                     );
                     assert_eq!(product["lineage"]["sample_rate_hz"], 50.0);
+                    if result["physical_export"]["response_correction_profile"]
+                        == "nyquist_regularized_v6"
+                    {
+                        assert!(
+                            product["lineage"]["pipeline_identity"]
+                                .as_str()
+                                .ok_or("missing pipeline identity")?
+                                .contains(
+                                    eew_core::CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY
+                                )
+                        );
+                    }
                     assert!(
                         candidates.insert(
                             product["candidate_id"]
