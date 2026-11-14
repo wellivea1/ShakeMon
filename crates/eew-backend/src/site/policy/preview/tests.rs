@@ -616,6 +616,52 @@ fn replay_expiry_uses_the_modeled_deadline_across_coarse_cuts_and_restoration() 
 }
 
 #[test]
+fn sub_lease_playback_visits_do_not_renew_unchanged_scientific_evidence() {
+    let target = site();
+    let mut products = store();
+    physical(&mut products, 1.1, 1);
+    let mut policy = profile(DecisionPolicyClass::Human);
+    policy.maximum_lease_nanos = 1_000_000_000;
+    let mut runtime = Runtime::new(
+        PolicyConfig {
+            profiles: vec![policy],
+        },
+        "authored.unchanged.lease",
+        EvidenceClass::SyntheticFaultInjection,
+    )
+    .unwrap();
+    let first = advance(&mut runtime, &mut products, &target, 2_000_000_000);
+    let decision = first.rows[0].decision.unwrap().decision_id;
+    for at in (2_500_000_000..=5_000_000_000).step_by(500_000_000) {
+        let current = advance(&mut runtime, &mut products, &target, at);
+        let record = runtime.owner.record(decision).unwrap();
+        assert_eq!(
+            record.expires_at_monotonic.nanos(),
+            3_000_000_000,
+            "an extra playback visit renewed unchanged evidence"
+        );
+        assert_eq!(record.state.is_terminal(), at >= 3_000_000_000);
+        assert_eq!(current.rows[0].decision.unwrap().decision_id, decision);
+    }
+    assert_eq!(
+        runtime
+            .history
+            .iter()
+            .filter(|r| r.action == DecisionAction::Issue)
+            .count(),
+        1
+    );
+    assert_eq!(
+        runtime
+            .history
+            .iter()
+            .filter(|r| r.action == DecisionAction::Expire)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn crossed_replay_expiries_are_ordered_and_publication_refusal_keeps_the_old_owner() {
     let target = site();
     let mut products = store();

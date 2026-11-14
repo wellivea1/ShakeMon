@@ -4052,6 +4052,112 @@ async fn check_private_replay_reconstruction(
     Ok(())
 }
 
+#[test]
+fn a_terminal_seek_preserves_crossed_observed_policy_episodes() -> Result<(), Box<dyn Error>> {
+    use eew_backend::site::policy::PolicyPreview;
+    use eew_core::{DecisionAction, DecisionPolicyClass};
+    let directory = tempfile::tempdir()?;
+    let scratch = Scratch {
+        directory: directory.path().to_path_buf(),
+    };
+    let path = write_direct_motion_policy_session(&scratch)?;
+    let mut backend = service()?;
+    let mut epoch = open(&mut backend, &path)?;
+    // The same authored target exists at replay position zero in both runs.
+    let created = backend.handle(&command_in(
+        &epoch,
+        "crossed.policy.site",
+        CommandType::CreateMonitoredSite,
+        CommandArguments {
+            create_monitored_site: Some(eew_protocol::MonitoredSiteDraft {
+                label: "authored fixed policy target".to_owned(),
+                latitude_degrees: 34.0,
+                longitude_degrees: -118.0,
+                elevation_metres: None,
+                horizontal_uncertainty_metres: 50.0,
+                location_source: eew_protocol::LocationSource::Manual,
+                location_provider: None,
+                acquired_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                persistence: eew_protocol::SitePersistencePolicy::SessionOnly,
+                privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                active: true,
+                local_decision_profile_id: None,
+            }),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(created.result.status, CommandStatus::Completed);
+    let mut run = |cuts: &[u64]| -> Result<
+        (Vec<eew_protocol::ProductEnvelope>, PolicyPreview),
+        Box<dyn Error>,
+    > {
+        for &at in cuts {
+            epoch = seek_to(&mut backend, &epoch, at)?;
+            if at == 0 {
+                let preview = backend
+                    .store()
+                    .products()
+                    .into_iter()
+                    .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+                    .ok_or("rewound policy preview missing")?;
+                assert_eq!(
+                    preview.payload["history"],
+                    serde_json::json!([]),
+                    "the terminal-seek route must start without the earlier visited history"
+                );
+            }
+        }
+        assert_eq!(backend.clock().replay_position_ns, Some(120_000_000_000));
+        let products = backend.store().products();
+        let native = products
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.payload_schema_version.as_str(),
+                    eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
+                        | eew_products::station_intensity::STATION_MMI_SCHEMA
+                        | eew_products::direct_motion::SCHEMA
+                )
+            })
+            .map(|p| (*p).clone())
+            .collect();
+        let preview: PolicyPreview = serde_json::from_value(
+            products
+                .iter()
+                .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+                .ok_or("policy preview missing")?
+                .payload
+                .clone(),
+        )?;
+        preview.recorded_owner()?;
+        Ok((native, preview))
+    };
+    let (fine_native, fine) = run(&[49_000_000_000, 120_000_000_000])?;
+    let (coarse_native, coarse) = run(&[0, 120_000_000_000])?;
+    assert!(!fine_native.is_empty());
+    assert_eq!(coarse_native, fine_native);
+    for class in [DecisionPolicyClass::Human, DecisionPolicyClass::FixedAsset] {
+        for action in [DecisionAction::Issue, DecisionAction::Expire] {
+            assert!(
+                fine.history
+                    .iter()
+                    .any(|r| r.basis.policy_class == class && r.action == action)
+            );
+            assert!(
+                coarse
+                    .history
+                    .iter()
+                    .any(|r| r.basis.policy_class == class && r.action == action),
+                "terminal seek lost a crossed {class:?} {action:?} episode"
+            );
+        }
+    }
+    // Rewind reuses the immutable prepared archive and a fresh policy namespace.
+    // Exact histories across all servicing cuts still require further checks.
+    assert!(!coarse.warning_capability && !coarse.protective_action_capability);
+    Ok(())
+}
+
 #[tokio::test]
 async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_source()
 -> Result<(), Box<dyn Error>> {
