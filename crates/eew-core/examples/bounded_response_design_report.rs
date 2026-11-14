@@ -9,7 +9,8 @@
 use std::{error::Error, fs, process::ExitCode};
 
 use eew_core::{
-    CausalPassbandConfig, CausalResponseCorrectionDesign, ResponseCorrectionUnavailableReason,
+    CausalPassbandConfig, CausalResponseCorrectionDesign, ResponseCorrectionProfile,
+    ResponseCorrectionUnavailableReason,
 };
 use eew_domain::{
     EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
@@ -55,6 +56,11 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let sample_rate_hz = parse_required::<f64>(arguments.next(), "sample-rate")?;
     let high_pass_hz = parse_required::<f64>(arguments.next(), "high-pass")?;
     let low_pass_hz = parse_required::<f64>(arguments.next(), "low-pass")?;
+    let profile = match arguments.next().as_deref() {
+        None => ResponseCorrectionProfile::LegacyV3,
+        Some("--nyquist-regularized-v6") => ResponseCorrectionProfile::NyquistRegularizedV6,
+        Some(_) => return Err(usage().into()),
+    };
     if arguments.next().is_some() {
         return Err(usage().into());
     }
@@ -80,11 +86,12 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             (Some(response), Some(response_sha256), Some(anchor_frequency_hz)) => {
                 let config =
                     CausalPassbandConfig::new(high_pass_hz, low_pass_hz, 100_000_000, 8, 4_096)?;
-                match CausalResponseCorrectionDesign::for_response(
+                match CausalResponseCorrectionDesign::for_response_with_profile(
                     config,
                     sample_rate_hz,
                     anchor_frequency_hz,
                     response,
+                    profile,
                 ) {
                     Ok(design) => Outcome::Designed {
                         schema_version: "eew.bounded-response-design-report/1",
@@ -138,5 +145,6 @@ where
 
 const fn usage() -> &'static str {
     "usage: bounded_response_design_report <stationxml-path> <canonical-source> \
-     <observation-unix-nanos> <sample-rate-hz> <high-pass-hz> <low-pass-hz>"
+     <observation-unix-nanos> <sample-rate-hz> <high-pass-hz> <low-pass-hz> \
+     [--nyquist-regularized-v6]"
 }
