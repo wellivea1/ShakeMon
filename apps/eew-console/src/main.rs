@@ -285,9 +285,6 @@ const TAB_PANE_H: f32 = 320.0;
 /// Smallest useful height for that pane.
 const TAB_PANE_MIN_H: f32 = 120.0;
 
-/// Width kept clear at the map's top right for the product identity chip.
-const IDENTITY_CHIP_RESERVE: f32 = 380.0;
-
 /// The one-line statement of what the replay is, shown under the scrubber.
 const TRANSPORT_CAPTION: &str = concat!(
     "Bundled deterministic scenario \u{b7} ",
@@ -2309,27 +2306,12 @@ impl Console {
             egui::pos2(available.left() + inset, available.top() + inset),
             egui::pos2(available.right() - inset, available.bottom() - inset),
         );
-        // Graticule and scale labels first: they belong to the frame, and a
-        // chip drawn over them should win.
-        let mut scale_rect = None;
-        if self.layers.is_on(Layer::Graticule)
-            && let Some(projection) =
-                scene::map_projection(&self.projected, self.map_camera.as_ref())
-        {
-            let painter = ui.painter_at(available);
-            // Labels sit against the fitted content, not the panel edge. The
-            // projection letterboxes to keep one scale on both axes, so the
-            // viewport's edge is not where the data stops.
-            let content = projection.content();
-            let data_rect = egui::Rect::from_min_size(
-                egui::pos2(content.x, content.y),
-                egui::vec2(content.width, content.height),
-            );
-            panels::graticule_labels(&painter, &projection, data_rect, IDENTITY_CHIP_RESERVE);
-            if let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
-                scale_rect = Some(panels::scale_label(&painter, &bar));
-            }
-        }
+        let scale_rect = if self.layers.is_on(Layer::Graticule) {
+            scene::scale_bar(&self.projected, self.map_camera.as_ref())
+                .map(|bar| panels::scale_label(&ui.painter_at(available), &bar))
+        } else {
+            None
+        };
 
         let zoom_from_fit = self.map_camera.map(MapCameraState::zoom_from_fit);
         let map_controls = ui
@@ -2337,26 +2319,31 @@ impl Console {
                 panels::map_controls(ui, zoom_from_fit)
             });
 
-        let map_key = ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                // No product, no chip. An identity chip with nothing behind it
-                // would name a measure and a model the console was never sent.
-                if self.projected.direct_nowcast(self.measure).is_some() {
-                    let map_legend = legend::legend(
-                        self.surface(),
-                        eew_products::ground_motion::ProductKind::DirectObservedNowcast,
-                        &self.layers,
-                    );
-                    panels::direct_motion_map_key(ui, &map_legend);
-                } else if self.projected.direct_nowcasts().is_empty()
-                    && let Some(motion) = self.projected.dominant_motion()
-                {
-                    let map_legend =
-                        legend::legend(self.surface(), motion.product_kind, &self.layers);
-                    panels::map_product_key(ui, motion, &map_legend);
-                }
-            });
-        });
+        let map_key_rect = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    // No product, no chip. An identity chip with nothing behind it
+                    // would name a measure and a model the console was never sent.
+                    if self.projected.direct_nowcast(self.measure).is_some() {
+                        let map_legend = legend::legend(
+                            self.surface(),
+                            eew_products::ground_motion::ProductKind::DirectObservedNowcast,
+                            &self.layers,
+                        );
+                        panels::direct_motion_map_key(ui, &map_legend)
+                    } else if self.projected.direct_nowcasts().is_empty()
+                        && let Some(motion) = self.projected.dominant_motion()
+                    {
+                        let map_legend =
+                            legend::legend(self.surface(), motion.product_kind, &self.layers);
+                        panels::map_product_key(ui, motion, &map_legend)
+                    } else {
+                        egui::Rect::NOTHING
+                    }
+                })
+            })
+            .inner
+            .inner;
         if let Some(action) = map_controls.inner
             && let Some(command) = map_interaction::command_for_action(action, self.map_viewport)
         {
@@ -2373,7 +2360,7 @@ impl Console {
                 .response
                 .rect
                 .bottom()
-                .max(map_key.response.rect.bottom()),
+                .max(map_key_rect.bottom()),
             |ui| {
                 panels::map_footnote(ui, &self.layers);
                 let withheld = self.projected.display_withheld_count();
@@ -2395,6 +2382,32 @@ impl Console {
                 panels::camera_map_status(ui, &camera_note, camera_limited);
             },
         );
+
+        if self.layers.is_on(Layer::Graticule)
+            && let Some(projection) =
+                scene::map_projection(&self.projected, self.map_camera.as_ref())
+        {
+            // Labels belong to the fitted geographic content, but must leave
+            // the actual chrome clear after its wrapping and scrolling layout.
+            let content = projection.content();
+            let data_rect = egui::Rect::from_min_size(
+                egui::pos2(content.x, content.y),
+                egui::vec2(content.width, content.height),
+            );
+            let notice_band =
+                egui::Rect::from_min_max(map_notices.inner_rect.min, notice_chrome.max);
+            panels::graticule_labels(
+                &ui.painter_at(available),
+                &projection,
+                data_rect,
+                &[
+                    map_controls.response.rect,
+                    map_key_rect,
+                    notice_band,
+                    scale_rect.unwrap_or(egui::Rect::NOTHING),
+                ],
+            );
+        }
 
         self.hovered = response
             .hover_pos()

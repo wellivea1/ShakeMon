@@ -2033,39 +2033,39 @@ fn north_up_mark(ui: &mut Ui) {
 /// generated from that same legend, so it cannot drift from the field or imply
 /// frame-relative scaling. Identity and scale share one frame to reduce map
 /// occlusion and keep the qualification adjacent to what it qualifies.
-pub fn map_product_key(ui: &mut Ui, motion: &GroundMotionGrid, legend: &Legend) {
+pub fn map_product_key(ui: &mut Ui, motion: &GroundMotionGrid, legend: &Legend) -> egui::Rect {
     map_field_key(
         ui,
         motion.product_kind.label(),
         &motion.qualification,
         legend,
-    );
+    )
 }
 
 /// Identity and fixed scale for the actual source-independent envelope.
-pub fn direct_motion_map_key(ui: &mut Ui, legend: &Legend) {
+pub fn direct_motion_map_key(ui: &mut Ui, legend: &Legend) -> egui::Rect {
     map_field_key(
         ui,
         "Direct observed nowcast",
         "experimental · uncertainty unknown",
         legend,
-    );
+    )
 }
 
-fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) {
+fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) -> egui::Rect {
     let Some(section) = legend
         .sections
         .iter()
         .find(|section| section.layer == Layer::Field)
     else {
-        return;
+        return egui::Rect::NOTHING;
     };
     let Some(entry) = section
         .entries
         .iter()
         .find(|entry| matches!(entry.swatch, eew_viz::legend::Swatch::Ramp { .. }))
     else {
-        return;
+        return egui::Rect::NOTHING;
     };
 
     // Leave the map controls clear and wrap the complete key in the space left.
@@ -2142,9 +2142,12 @@ fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) 
                             theme::wide_ramp(ui, &entry.swatch, section.domain.as_ref());
                         },
                     );
-                });
+                })
+                .response
+                .rect
         },
-    );
+    )
+    .inner
 }
 
 /// The persistent corner watermark, section 6.4.
@@ -2215,58 +2218,65 @@ pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) -> egui::Rect {
 /// The lines come from `chrome::graticule_lines`, the same list the scene draws
 /// from, so a label can never name a parallel the map did not draw.
 ///
-/// `reserved_right` is the width kept clear at the top right for the product
-/// identity chip.
+/// Labels leave the measured chrome and previously placed labels clear.
 pub fn graticule_labels(
     painter: &egui::Painter,
     projection: &DisplayTransform,
     viewport: egui::Rect,
-    reserved_right: f32,
+    excluded: &[egui::Rect],
 ) {
     let bounds = projection.geographic_bounds();
     let (parallels, meridians) = bounds_graticule_lines(bounds);
     let font = FontId::new(10.0, FontFamily::Monospace);
+    let mut occupied = excluded.to_vec();
 
     for latitude in parallels {
         let point = projection.project(latitude, bounds.west_deg());
         if point.y < viewport.top() + 8.0 || point.y > viewport.bottom() - 8.0 {
             continue;
         }
-        edge_label(
+        if let Some(rect) = edge_label(
             painter,
+            viewport,
+            &occupied,
             egui::pos2(viewport.left() + 4.0, point.y),
             egui::Align2::LEFT_CENTER,
             &format::graticule_label(latitude, format::Axis::Latitude),
             font.clone(),
-        );
+        ) {
+            occupied.push(rect);
+        }
     }
     for longitude in meridians {
         let point = projection.project(bounds.south_deg(), longitude);
-        // Skipped rather than drawn behind the chip: a label half-covered by an
-        // opaque panel reads as clutter, and the graticule line itself still
-        // shows where the meridian runs.
-        if point.x < viewport.left() + 24.0 || point.x > viewport.right() - reserved_right {
-            continue;
-        }
-        edge_label(
+        if let Some(rect) = edge_label(
             painter,
+            viewport,
+            &occupied,
             egui::pos2(point.x, viewport.top() + 4.0),
             egui::Align2::CENTER_TOP,
             &format::graticule_label(longitude, format::Axis::Longitude),
             font.clone(),
-        );
+        ) {
+            occupied.push(rect);
+        }
     }
 }
 
 fn edge_label(
     painter: &egui::Painter,
+    viewport: egui::Rect,
+    excluded: &[egui::Rect],
     position: egui::Pos2,
     align: egui::Align2,
     text: &str,
     font: FontId,
-) {
+) -> Option<egui::Rect> {
     let galley = painter.layout_no_wrap(text.to_owned(), font, paint(neutral::TEXT_SECONDARY));
     let rect = align.anchor_size(position, galley.size() + egui::vec2(5.0, 1.0));
+    if !viewport.contains_rect(rect) || excluded.iter().any(|blocked| blocked.intersects(rect)) {
+        return None;
+    }
     painter.rect_filled(
         rect,
         egui::CornerRadius::same(2),
@@ -2280,6 +2290,7 @@ fn edge_label(
         galley,
         paint(neutral::TEXT_SECONDARY),
     );
+    Some(rect)
 }
 
 /// A one-line summary of what the map is currently claiming.
@@ -2312,6 +2323,172 @@ pub fn separator(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_labels_omit_partial_occlusions_and_outside_bounds() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 150.0));
+        let painted = std::cell::Cell::new(None);
+        let draw = |bounds, excluded: &[egui::Rect]| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    painted.set(edge_label(
+                        ui.painter(),
+                        bounds,
+                        excluded,
+                        egui::pos2(20.0, 30.0),
+                        egui::Align2::LEFT_CENTER,
+                        "35\u{b0}N",
+                        FontId::new(10.0, FontFamily::Monospace),
+                    ));
+                });
+            })
+        };
+        drop(draw(viewport, &[]));
+        let clear = draw(viewport, &[]);
+        let backing = painted
+            .get()
+            .expect("an unobstructed coordinate is painted");
+        assert!(
+            clear
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::epaint::Shape::Text(_)))
+        );
+        let partial =
+            egui::Rect::from_min_size(backing.max - egui::vec2(1.0, 1.0), egui::vec2(10.0, 10.0));
+        let occluded = draw(viewport, &[partial]);
+        assert!(painted.get().is_none());
+        assert!(
+            !occluded
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::epaint::Shape::Text(_)))
+        );
+        drop(draw(
+            egui::Rect::from_min_max(viewport.min, backing.max - egui::vec2(1.0, 0.0)),
+            &[],
+        ));
+        assert!(
+            painted.get().is_none(),
+            "a partly clipped coordinate must be omitted"
+        );
+    }
+
+    #[test]
+    fn graticule_labels_preserve_coordinates_and_clear_measured_chrome()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bounds = eew_viz::camera::GeographicBounds::new(33.5, 36.5, -119.0, -114.5)?;
+        let (parallels, meridians) = bounds_graticule_lines(bounds);
+        let original: std::collections::BTreeSet<_> = parallels
+            .into_iter()
+            .map(|v| format::graticule_label(v, format::Axis::Latitude))
+            .chain(
+                meridians
+                    .into_iter()
+                    .map(|v| format::graticule_label(v, format::Axis::Longitude)),
+            )
+            .collect();
+        let legend = eew_viz::legend::legend(
+            eew_viz::legend::Surface::Field(Measure::Pga),
+            ProductKind::DirectObservedNowcast,
+            &LayerSet::default(),
+        );
+        for size in [egui::vec2(300.0, 244.0), egui::vec2(900.0, 600.0)] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            let projection = eew_viz::camera::MapCameraState::fit_bounds(
+                bounds,
+                eew_viz::layout::Rect::new(0.0, 0.0, size.x, size.y),
+                1.0,
+            )?
+            .display_transform_for_bounds(bounds)?;
+            let content = projection.content();
+            let data_rect = egui::Rect::from_min_size(
+                egui::pos2(content.x, content.y),
+                egui::vec2(content.width, content.height),
+            );
+            let excluded = std::cell::Cell::new([egui::Rect::NOTHING; 3]);
+            let mut output = egui::FullOutput::default();
+            for _ in 0..2 {
+                output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                let chrome = ui.available_rect_before_wrap();
+                                let controls = ui.scope_builder(
+                                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                                        chrome.min,
+                                        egui::vec2(MAP_CONTROLS_W, MAP_CONTROLS_H),
+                                    )),
+                                    |ui| map_controls(ui, Some(1.0)),
+                                );
+                                let key = ui
+                                    .scope_builder(egui::UiBuilder::new().max_rect(chrome), |ui| {
+                                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                                            direct_motion_map_key(ui, &legend)
+                                        })
+                                    })
+                                    .inner
+                                    .inner;
+                                assert!(key.width() <= MAP_SURFACE_KEY_W + 1.0);
+                                assert!(key.left() >= controls.response.rect.right());
+                                let notices = egui::Rect::from_min_max(
+                                    egui::pos2(chrome.left(), chrome.bottom() - 70.0),
+                                    egui::pos2(chrome.right() - 80.0, chrome.bottom()),
+                                );
+                                excluded.set([controls.response.rect, key, notices]);
+                                graticule_labels(
+                                    ui.painter(),
+                                    &projection,
+                                    data_rect,
+                                    &excluded.get(),
+                                );
+                            });
+                    },
+                );
+            }
+            let mut labels = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape
+                    && text.galley.job.text.contains('\u{b0}')
+                {
+                    assert!(original.contains(&text.galley.job.text));
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(data_rect.contains_rect(rect));
+                    assert!(clipped.clip_rect.contains_rect(rect));
+                    assert!(
+                        excluded
+                            .get()
+                            .iter()
+                            .all(|blocked| !blocked.intersects(rect)),
+                        "coordinate meets chrome at {size:?}: {}",
+                        text.galley.job.text
+                    );
+                    assert!(
+                        labels
+                            .iter()
+                            .all(|earlier: &egui::Rect| !earlier.intersects(rect))
+                    );
+                    labels.push(rect);
+                }
+            }
+            if size.x > 500.0 {
+                assert!(
+                    !labels.is_empty(),
+                    "unobstructed coordinates must remain visible"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn map_notices_leave_controls_and_key_clear_and_scroll_from_keyboard()
