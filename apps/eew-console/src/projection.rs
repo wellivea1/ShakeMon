@@ -4119,7 +4119,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1200.0, 800.0));
-                    crate::motion_ui::inspector(ui, view, selected);
+                    crate::motion_ui::inspector(ui, view, Some(selected));
                     crate::motion_ui::selector(ui, view, Some(selected));
                     crate::panels::track_summary(ui, view);
                 });
@@ -4136,6 +4136,160 @@ mod tests {
             }
         }
         readable
+    }
+
+    #[test]
+    fn selected_motion_summary_stays_visible_while_inputs_scroll_and_target_changes_reset() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut first = motion_fixture();
+        let mut second = first.clone();
+        second.product_id = id("motion.second");
+        second.payload["observation_id"] = serde_json::json!(second.product_id.as_str());
+        let scroll_id = std::cell::Cell::new(egui::Id::NULL);
+        let draw = |view: &Projected, selected: Option<&OpaqueId>, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(336.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        scroll_id
+                            .set(ui.make_persistent_id(egui::Id::new("motion-inspector-inputs")));
+                        crate::motion_ui::inspector(ui, view, selected);
+                    });
+                },
+            )
+        };
+        let view = Projected::from_envelopes(&[first.clone(), second.clone()]);
+        drop(draw(&view, Some(&first.product_id), vec![]));
+        let output = draw(&view, Some(&first.product_id), vec![]);
+        let inputs = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Original window and inputs")).then(|| node.bounds().unwrap())
+            })
+            .expect("the original-input disclosure is keyboard/accessibility reachable");
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "AccessKit bounds within the 336×700 test viewport become egui pointer coordinates"
+        )]
+        let point = egui::pos2(
+            (inputs.x0 + inputs.x1) as f32 / 2.0,
+            (inputs.y0 + inputs.y1) as f32 / 2.0,
+        );
+        drop(draw(
+            &view,
+            Some(&first.product_id),
+            vec![
+                egui::Event::PointerMoved(point),
+                egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        let before = draw(&view, Some(&first.product_id), vec![]);
+        // This is the real wheel input path, over the original-input viewport.
+        drop(draw(
+            &view,
+            Some(&first.product_id),
+            vec![
+                egui::Event::PointerMoved(point + egui::vec2(0.0, 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -300.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        let after = draw(&view, Some(&first.product_id), vec![]);
+        fn visible_text(output: &egui::FullOutput, value: &str) -> egui::Pos2 {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| {
+                    if let egui::epaint::Shape::Text(text) = &clipped.shape
+                        && text.galley.job.text == value
+                        && clipped.clip_rect.contains(text.pos)
+                    {
+                        Some(text.pos)
+                    } else {
+                        None
+                    }
+                })
+                .expect("the summary value remains visibly painted")
+        }
+        for value in [
+            "test.station",
+            "0.000000e0 m/s^2 (three-component vector)",
+            "conversion_warmup",
+        ] {
+            assert_eq!(visible_text(&before, value), visible_text(&after, value));
+        }
+        // Inspect the actual persisted area, rather than inferring scrolling
+        // merely from wheel delivery. One fixed area serves all observations.
+        let scrolled = egui::scroll_area::State::load(&ctx, scroll_id.get()).unwrap();
+        assert!(
+            scrolled.offset.y > 0.0,
+            "the input viewport must actually scroll"
+        );
+        first.revision = Revision::new(2).unwrap();
+        for component in ["east", "horizontal_vector", "three_component_vector"] {
+            first.payload["pga"]["peaks"][component] = serde_json::json!(1.0);
+        }
+        let revised = Projected::from_envelopes(&[first.clone(), second.clone()]);
+        let output = draw(&revised, Some(&first.product_id), vec![]);
+        visible_text(&output, "1.000000e0 m/s^2 (three-component vector)");
+        assert!(
+            egui::scroll_area::State::load(&ctx, scroll_id.get())
+                .unwrap()
+                .offset
+                .y
+                > 0.0
+        );
+        // Changing observation from the Stations selector moves the pointer
+        // outside the input viewport; it must not inherit that area's offset.
+        drop(draw(
+            &revised,
+            Some(&second.product_id),
+            vec![egui::Event::PointerGone],
+        ));
+        assert_eq!(
+            egui::scroll_area::State::load(&ctx, scroll_id.get())
+                .unwrap()
+                .offset
+                .y,
+            0.0
+        );
+        drop(draw(&revised, Some(&first.product_id), vec![]));
+        assert_eq!(
+            egui::scroll_area::State::load(&ctx, scroll_id.get())
+                .unwrap()
+                .offset
+                .y,
+            0.0
+        );
     }
 
     #[test]

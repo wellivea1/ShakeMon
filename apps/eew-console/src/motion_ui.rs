@@ -77,8 +77,22 @@ pub(crate) fn push_marker(
 pub(crate) fn inspector(
     ui: &mut egui::Ui,
     projected: &Projected,
-    selected: &OpaqueId,
+    selected: Option<&OpaqueId>,
 ) -> Option<String> {
+    // Navigation belongs to the selected identity, never its revision or values.
+    // Keep only the last rendered target so returning to another observation
+    // starts at its inputs rather than inheriting an old scroll position.
+    let selection_key = ui.id().with("motion-inspector-selection");
+    let changed = ui.data_mut(|data| {
+        let previous = data.get_temp::<OpaqueId>(selection_key);
+        if let Some(selected) = selected {
+            data.insert_temp(selection_key, selected.clone());
+        } else {
+            data.remove::<OpaqueId>(selection_key);
+        }
+        previous.as_ref() != selected
+    });
+    let selected = selected?;
     section(ui, "Selected motion observation");
     let Some(item) = projected
         .station_motion()
@@ -127,10 +141,29 @@ pub(crate) fn inspector(
             "Development live shadow; original monotonic display lease. Host UTC and source clocks unqualified.",
         );
     }
+    theme::rule(ui);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("motion-inspector-inputs")
+        .auto_shrink([false, true]);
+    if changed {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll
+        .show(ui, |ui| original_inputs(ui, item, selected))
+        .inner
+}
+
+fn original_inputs(
+    ui: &mut egui::Ui,
+    item: &StationProduct<StationMotionObservation>,
+    selected: &OpaqueId,
+) -> Option<String> {
+    let motion = &item.payload;
     let mut channel = None;
     egui::CollapsingHeader::new("Original window and inputs")
         .id_salt(("motion-selection-details", selected.as_str()))
         .show(ui, |ui| {
+            stacked_field(ui, "Original observation identity", selected.as_str());
             field(ui, "Producer", &item.producer);
             field(ui, "Evidence", &motion.evidence_class);
             field(ui, "Quality", &motion.quality);

@@ -1809,104 +1809,120 @@ impl Console {
                     .inner_margin(egui::Margin::ZERO),
             )
             .show(ctx, |ui| {
-                // Tabs above, inspector below. The inspector stays visible
-                // while the reader changes layers: hiding it behind a tab
-                // would make hovering the map show nothing.
-                let compact_controls = self.selected_field.is_some() && !self.field_map_controls;
-                egui::TopBottomPanel::top(if compact_controls { "side_tabs_compact" } else { "side_tabs" })
-                    .default_height(if compact_controls { 52.0 } else { TAB_PANE_H })
-                    .min_height(if compact_controls { 52.0 } else { TAB_PANE_MIN_H })
-                    .max_height(if compact_controls { 52.0 } else { f32::INFINITY })
-                    .resizable(!compact_controls)
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(paint(neutral::SURFACE_1))
-                            .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
-                    )
-                    .show_inside(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (tab, caption) in [
-                                (SideTab::Layers, "Layers"),
-                                (SideTab::Legend, "Legend"),
-                                (SideTab::Sites, "Sites"),
-                            ] {
-                                let selected = self.tab == tab;
-                                let caption = if compact_controls { format!("{caption} +") } else { caption.to_owned() };
-                                if ui.selectable_label(selected, caption).on_hover_text("Show or collapse supporting map controls").clicked() {
-                                    self.field_map_controls = !selected || !self.field_map_controls;
-                                    self.tab = tab;
-                                    if tab == SideTab::Sites {
-                                        self.selected_motion = None;
-                                    }
-                                }
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
+                if self.view == View::Stations {
+                    egui::TopBottomPanel::top("station_inspector_heading")
+                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)))
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Observation inspector");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if panels::side_column_toggle(ui, true) {
                                         self.inspector_visible = false;
                                     }
-                                },
-                            );
-                        });
-                        if compact_controls { return; }
-                        if self.selected_field.is_some() && ui.small_button("Collapse map controls").clicked() {
-                            self.field_map_controls = false;
-                        }
-                        theme::rule(ui);
-                        egui::ScrollArea::vertical()
-                            .id_salt("side_tab_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| match self.tab {
-                                SideTab::Layers => {
-                                    panels::layers(ui, &mut self.layers, self.projected.dominant());
-                                    panels::context_status(
-                                        ui,
-                                        &self.context_accessibility_text(None),
-                                        matches!(
-                                            self.map_context.state(),
-                                            context::ContextLoadState::Unavailable(_)
-                                        ) || self.context_render_error.is_some(),
-                                    );
-                                }
-                                SideTab::Legend => {
-                                    // The legend describes what is drawn. With
-                                    // no product published there is nothing to
-                                    // describe, and an invented dominant kind
-                                    // would put a key on an empty map.
-                                    match self.projected.dominant() {
-                                        Some(dominant) => {
-                                            let legend = legend::legend(
-                                                self.surface(),
-                                                dominant,
-                                                &self.layers,
-                                            );
-                                            panels::legend(ui, &legend);
-                                        }
-                                        None => {
-                                            ui.label("No scalar-field legend is available.");
-                                        }
-                                    }
-                                    if !self.projected.station_motion().is_empty() {
-                                        theme::note(ui, "Motion observations: neutral circular markers use original receiver positions. Hollow means both measures unavailable; a notch means detected clipping. Selection adds an outer ring. Inspect the original window for units, uncertainty and clock limits.");
-                                    }
-                                }
-                                SideTab::Sites => {
-                                    if ui.button("Open Sites workspace").clicked() {
-                                        self.view = View::Sites;
-                                    }
-                                    if let Some(outbound) = site_ui::panel(
-                                        ui,
-                                        &mut self.site_ui,
-                                        &self.projected,
-                                        &self.backend,
-                                        client::now_timestamp(),
-                                    ) {
-                                        self.site_ui.dispatch(outbound, &self.client);
-                                    }
-                                }
+                                });
                             });
-                    });
+                        });
+                } else {
+                    // Tabs above, inspector below. The inspector stays visible
+                    // while the reader changes layers: hiding it behind a tab
+                    // would make hovering the map show nothing.
+                    let has_selection = self.selected_field.is_some() || self.selected_motion.is_some();
+                    let compact_controls = has_selection && !self.field_map_controls;
+                    egui::TopBottomPanel::top(if compact_controls { "side_tabs_compact" } else { "side_tabs" })
+                        .default_height(if compact_controls { 52.0 } else { TAB_PANE_H })
+                        .min_height(if compact_controls { 52.0 } else { TAB_PANE_MIN_H })
+                        .max_height(if compact_controls { 52.0 } else { f32::INFINITY })
+                        .resizable(!compact_controls)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(paint(neutral::SURFACE_1))
+                                .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
+                        )
+                        .show_inside(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (tab, caption) in [
+                                    (SideTab::Layers, "Layers"),
+                                    (SideTab::Legend, "Legend"),
+                                    (SideTab::Sites, "Sites"),
+                                ] {
+                                    let selected = self.tab == tab;
+                                    let caption = if compact_controls { format!("{caption} +") } else { caption.to_owned() };
+                                    if ui.selectable_label(selected, caption).on_hover_text("Show or collapse supporting map controls").clicked() {
+                                        self.field_map_controls = !selected || !self.field_map_controls;
+                                        self.tab = tab;
+                                        if tab == SideTab::Sites {
+                                            self.selected_motion = None;
+                                        }
+                                    }
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if panels::side_column_toggle(ui, true) {
+                                            self.inspector_visible = false;
+                                        }
+                                    },
+                                );
+                            });
+                            if compact_controls { return; }
+                            if has_selection && ui.small_button("Collapse map controls").clicked() {
+                                self.field_map_controls = false;
+                            }
+                            theme::rule(ui);
+                            egui::ScrollArea::vertical()
+                                .id_salt("side_tab_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| match self.tab {
+                                    SideTab::Layers => {
+                                        panels::layers(ui, &mut self.layers, self.projected.dominant());
+                                        panels::context_status(
+                                            ui,
+                                            &self.context_accessibility_text(None),
+                                            matches!(
+                                                self.map_context.state(),
+                                                context::ContextLoadState::Unavailable(_)
+                                            ) || self.context_render_error.is_some(),
+                                        );
+                                    }
+                                    SideTab::Legend => {
+                                        // The legend describes what is drawn. With
+                                        // no product published there is nothing to
+                                        // describe, and an invented dominant kind
+                                        // would put a key on an empty map.
+                                        match self.projected.dominant() {
+                                            Some(dominant) => {
+                                                let legend = legend::legend(
+                                                    self.surface(),
+                                                    dominant,
+                                                    &self.layers,
+                                                );
+                                                panels::legend(ui, &legend);
+                                            }
+                                            None => {
+                                                ui.label("No scalar-field legend is available.");
+                                            }
+                                        }
+                                        if !self.projected.station_motion().is_empty() {
+                                            theme::note(ui, "Motion observations: neutral circular markers use original receiver positions. Hollow means both measures unavailable; a notch means detected clipping. Selection adds an outer ring. Inspect the original window for units, uncertainty and clock limits.");
+                                        }
+                                    }
+                                    SideTab::Sites => {
+                                        if ui.button("Open Sites workspace").clicked() {
+                                            self.view = View::Sites;
+                                        }
+                                        if let Some(outbound) = site_ui::panel(
+                                            ui,
+                                            &mut self.site_ui,
+                                            &self.projected,
+                                            &self.backend,
+                                            client::now_timestamp(),
+                                        ) {
+                                            self.site_ui.dispatch(outbound, &self.client);
+                                        }
+                                    }
+                                });
+                        });
+                }
 
                 egui::CentralPanel::default()
                     .frame(
@@ -1915,6 +1931,20 @@ impl Console {
                             .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
                     )
                     .show_inside(ui, |ui| {
+                        if self.selected_motion.is_some() && ui.button("Clear motion selection").clicked() {
+                            self.selected_motion = None;
+                        }
+                        if let Some(channel) = motion_ui::inspector(ui, &self.projected, self.selected_motion.as_ref()) {
+                            self.selected_channel = Some(channel);
+                            self.view = View::Waveforms;
+                        }
+                        if self.selected_motion.is_some() {
+                            return;
+                        }
+                        if self.view == View::Stations {
+                            theme::note(ui, "Select an original motion observation from Stations to inspect its values and inputs.");
+                            return;
+                        }
                         egui::ScrollArea::vertical()
                             .id_salt("inspector_scroll")
                             .auto_shrink([false, false])
@@ -1926,16 +1956,7 @@ impl Console {
                                     self.field_pinned = None;
                                     self.field_map_controls = false;
                                 }
-                                if let Some(selected) = &self.selected_motion {
-                                    if ui.button("Clear motion selection").clicked() {
-                                        self.selected_motion = None;
-                                    } else if let Some(channel) =
-                                        motion_ui::inspector(ui, &self.projected, selected)
-                                    {
-                                        self.selected_channel = Some(channel);
-                                        self.view = View::Waveforms;
-                                    }
-                                } else if let Some(selected) = &self.selected_field {
+                                if let Some(selected) = &self.selected_field {
                                     field_ui::cell_picker(ui, &self.projected, selected, &mut self.field_pinned);
                                     if self.field_pinned.is_some() && ui.button("Release native cell").clicked() {
                                         self.field_pinned = None;
