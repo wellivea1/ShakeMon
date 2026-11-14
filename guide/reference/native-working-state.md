@@ -58,6 +58,14 @@ its discarded backing-record count. Full active horizons still refuse input at
 the original bounds; retirement does not raise capacities or hide overload.
 Global authority-clock and raw-integrity faults retain their global stop scope.
 
+Response correction keeps immutable model results separate from signal history
+in every profile. At most the configured stream count of latest requests is
+retained, including explicit unavailable results. Reuse requires the same full
+admitted epoch, exact sample rate and sensitivity-frequency bits, and physical
+unit. A loss or incomplete-window reset still discards all filter samples and
+restarts warmup. A full result cache causes recomputation for another source;
+it cannot refuse that source or retain its signal history.
+
 Selected delivery records retain the core's typed `input_observation`, including
 accepted, duplicate or late disposition with the original record/time identity.
 Working summaries count late/duplicate input withheld and expose the last actual

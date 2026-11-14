@@ -9,12 +9,12 @@
 //! FIR residual. Unsupported or unvalidated responses never fall back to
 //! scalar sensitivity while claiming correction.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use eew_domain::{ContentHash, EndpointId, ProviderId};
 use eew_ingest::{
-    AdmittedInstrumentResponse, AdmittedPoleZero, AdmittedResponseTransferFunction,
-    CalibrationSupport, ResponsePoleZeroTransferFunction,
+    AdmittedChannelEpoch, AdmittedInstrumentResponse, AdmittedPoleZero,
+    AdmittedResponseTransferFunction, CalibrationSupport, ResponsePoleZeroTransferFunction,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -1027,7 +1027,9 @@ pub struct CausalResponseCorrectionStatistics {
     pub explicit_resets: u64,
     pub overload_rejections: u64,
     pub corrected_samples: u64,
+    /// Actual model-derivation attempts, excluding retained immutable results.
     pub design_derivations: u64,
+    /// Supported designs reused; cached refusals still count as unavailable records.
     pub design_reuses: u64,
     pub tracked_streams: usize,
 }
@@ -1053,6 +1055,33 @@ struct StreamKey {
     provider: ProviderId,
     endpoint: EndpointId,
     canonical_source: String,
+}
+
+/// Immutable model results are independent of the signal history. Keep only
+/// the latest exact request per source, including unavailable results; an
+/// incomplete-window barrier must still discard every filter sample.
+#[derive(Clone, Debug)]
+struct RetainedDesignResult {
+    epoch: Arc<AdmittedChannelEpoch>,
+    sample_rate_bits: u64,
+    sensitivity_frequency_bits: u64,
+    unit: PhysicalUnit,
+    result: Result<Arc<CausalResponseCorrectionDesign>, ResponseCorrectionUnavailableReason>,
+}
+
+impl RetainedDesignResult {
+    fn matches(
+        &self,
+        epoch: &AdmittedChannelEpoch,
+        rate: f64,
+        frequency: f64,
+        unit: PhysicalUnit,
+    ) -> bool {
+        self.epoch.as_ref() == epoch
+            && self.sample_rate_bits == rate.to_bits()
+            && self.sensitivity_frequency_bits == frequency.to_bits()
+            && self.unit == unit
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1098,14 +1127,14 @@ impl FirState {
 
 #[derive(Clone, Debug)]
 struct StreamCorrectionState {
-    design: CausalResponseCorrectionDesign,
+    design: Arc<CausalResponseCorrectionDesign>,
     sections: Vec<SectionState>,
     residual_fir: FirState,
     processed_samples: usize,
 }
 
 impl StreamCorrectionState {
-    fn new(design: CausalResponseCorrectionDesign) -> Self {
+    fn new(design: Arc<CausalResponseCorrectionDesign>) -> Self {
         let section_count = design.section_count;
         let tap_count = design.residual_fir_tap_count;
         Self {
@@ -1154,6 +1183,7 @@ pub struct CausalResponseCorrectionAnalyzer {
     config: CausalPassbandConfig,
     profile: ResponseCorrectionProfile,
     streams: BTreeMap<StreamKey, StreamCorrectionState>,
+    design_results: BTreeMap<StreamKey, Arc<RetainedDesignResult>>,
     counters: Counters,
 }
 
@@ -1169,6 +1199,7 @@ impl CausalResponseCorrectionAnalyzer {
             config,
             profile,
             streams: BTreeMap::new(),
+            design_results: BTreeMap::new(),
             counters: Counters::default(),
         }
     }
@@ -1184,11 +1215,15 @@ impl CausalResponseCorrectionAnalyzer {
         health: &HealthAssessedComponentWindowSummary,
     ) -> Result<CausalResponseCorrectionComponentWindow, CausalResponseCorrectionError> {
         let mut prior_states = BTreeMap::new();
+        let mut prior_design_results = BTreeMap::new();
         for record in window.records() {
             let key = stream_key(record);
             prior_states
                 .entry(key.clone())
                 .or_insert_with(|| self.streams.get(&key).cloned());
+            prior_design_results
+                .entry(key.clone())
+                .or_insert_with(|| self.design_results.get(&key).cloned());
         }
         let prior_counters = self.counters.clone();
         match self.process_window_inner(window, health) {
@@ -1199,6 +1234,13 @@ impl CausalResponseCorrectionAnalyzer {
                         self.streams.insert(key, state);
                     } else {
                         self.streams.remove(&key);
+                    }
+                }
+                for (key, result) in prior_design_results {
+                    if let Some(result) = result {
+                        self.design_results.insert(key, result);
+                    } else {
+                        self.design_results.remove(&key);
                     }
                 }
                 self.counters = prior_counters;
@@ -1224,6 +1266,7 @@ impl CausalResponseCorrectionAnalyzer {
     ///
     /// Returns how many streams were forgotten, which is zero when none of the
     /// named sources had history yet.
+    /// Immutable design results remain bounded and reusable; no samples survive.
     pub fn reset_sources(
         &mut self,
         sources: &std::collections::BTreeSet<String>,
@@ -1243,6 +1286,7 @@ impl CausalResponseCorrectionAnalyzer {
         Ok(matched.len())
     }
 
+    /// Discards all signal history while retaining bounded immutable model results.
     pub fn reset(&mut self) -> Result<(), CausalResponseCorrectionError> {
         let next = self
             .counters
@@ -1487,12 +1531,24 @@ impl CausalResponseCorrectionAnalyzer {
                 && state.design.sample_rate_hz.to_bits() == sample_rate_hz.to_bits())
             .then(|| state.design.clone())
         });
-        let design_result = if let Some(design) = reusable_design {
+        let frequency = physical.basis().sensitivity_frequency_hz();
+        let retained = self
+            .design_results
+            .get(&key)
+            .filter(|retained| retained.matches(epoch, sample_rate_hz, frequency, physical.unit()));
+        let design_result = if let Some(retained) = retained {
+            if retained.result.is_ok() {
+                bump(&mut self.counters.design_reuses)?;
+            }
+            retained.result.clone()
+        } else if let Some(design) = reusable_design {
+            // Preserve state-local reuse when the independent result cache is
+            // full. Cache pressure never changes scientific admission.
             bump(&mut self.counters.design_reuses)?;
             Ok(design)
         } else {
             bump(&mut self.counters.design_derivations)?;
-            if epoch.calibration_support() != &CalibrationSupport::CompleteResponse {
+            let result = if epoch.calibration_support() != &CalibrationSupport::CompleteResponse {
                 Err(
                     ResponseCorrectionUnavailableReason::CalibrationNotComplete {
                         observed: epoch.calibration_support().clone(),
@@ -1505,7 +1561,7 @@ impl CausalResponseCorrectionAnalyzer {
                     CausalResponseCorrectionDesign::for_response_with_profile(
                         self.config,
                         sample_rate_hz,
-                        physical.basis().sensitivity_frequency_hz(),
+                        frequency,
                         response,
                         self.profile,
                     )
@@ -1513,6 +1569,24 @@ impl CausalResponseCorrectionAnalyzer {
             } else {
                 Err(ResponseCorrectionUnavailableReason::MissingResponseModel)
             }
+            .map(Arc::new);
+            // One latest epoch per source, with the existing stream bound.
+            // New sources recompute if full; no eviction or new refusal occurs.
+            if self.design_results.contains_key(&key)
+                || self.design_results.len() < self.config.max_tracked_streams()
+            {
+                self.design_results.insert(
+                    key.clone(),
+                    Arc::new(RetainedDesignResult {
+                        epoch: Arc::new(epoch.clone()),
+                        sample_rate_bits: sample_rate_hz.to_bits(),
+                        sensitivity_frequency_bits: frequency.to_bits(),
+                        unit: physical.unit(),
+                        result: result.clone(),
+                    }),
+                );
+            }
+            result
         };
         let design = match design_result {
             Ok(design) => design,
@@ -1621,7 +1695,7 @@ impl CausalResponseCorrectionAnalyzer {
                 method_identity: self.profile.identity(),
                 independent_reference_identity: CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY,
                 config: self.config,
-                design: design.clone(),
+                design: design.as_ref().clone(),
                 input_basis: physical.basis().clone(),
                 metadata_epoch_sha256: epoch.epoch_sha256(),
                 response_sha256,
@@ -1666,7 +1740,7 @@ impl CausalResponseCorrectionAnalyzer {
             availability: CausalResponseCorrectionAvailability::Available {
                 unit: physical.unit(),
             },
-            design: Some(design.clone()),
+            design: Some(design.as_ref().clone()),
             validity: Some(validity),
             input_sample_count: sample_count,
             output_sample_count: corrected.values.len(),
@@ -2588,8 +2662,22 @@ mod tests {
         samples: Vec<f64>,
         sequence: u64,
     ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
+        normalized_record_with_channel(
+            metadata, second, nanosecond, samples, sequence, "HHZ", 100.0,
+        )
+    }
+
+    fn normalized_record_with_channel(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        second: u8,
+        nanosecond: u32,
+        samples: Vec<f64>,
+        sequence: u64,
+        channel: &str,
+        sample_rate_hz: f64,
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let record = MseedRecord::new_v3()
-            .with_nslc("XF", "DIF01", "00", "HHZ")
+            .with_nslc("XF", "DIF01", "00", channel)
             .with_start_time(NanoTime {
                 year: 2026,
                 day: 226,
@@ -2598,7 +2686,7 @@ mod tests {
                 second,
                 nanosecond,
             })
-            .with_sample_rate(100.0)
+            .with_sample_rate(sample_rate_hz)
             .with_encoding(EncodingFormat::Float64)
             .with_samples(Samples::Double(samples));
         let bytes = encode(&record)?;
@@ -4049,6 +4137,229 @@ mod tests {
                     duration_nanos: 1_000_000_000,
                 }]
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_signal_reset_reuses_design_but_restarts_values_and_warmup()
+    -> Result<(), Box<dyn Error>> {
+        let snapshot = admitted_response(&bounded_full_response_stationxml())?;
+        let first = normalized_record_at(&snapshot, 3, 0, vec![2_000.0; 100], 1)?;
+        let second = normalized_record_at(&snapshot, 4, 0, vec![1_000.0; 100], 2)?;
+        let third = normalized_record_at(&snapshot, 5, 0, vec![500.0; 100], 3)?;
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let mut analyzer = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        for (index, record) in [&first, &second, &third].into_iter().enumerate() {
+            let window = emit_one(&mut assembler, record, u64::try_from(index + 1)?)?;
+            let health = health.assess_window(&window)?;
+            let corrected = analyzer.process_window(&window, &health)?;
+            let mut fresh = CausalResponseCorrectionAnalyzer::new(test_config()?);
+            assert_eq!(corrected, fresh.process_window(&window, &health)?);
+            assert!(corrected.channels()[0].corrected().is_some());
+            assert_eq!(
+                corrected.channels()[0]
+                    .summary()
+                    .validity
+                    .as_ref()
+                    .ok_or("missing reset validity")?
+                    .samples_before_record,
+                0
+            );
+            if index == 0 {
+                assert_eq!(
+                    analyzer.reset_sources(&[canonical_source(record).to_owned()].into())?,
+                    1
+                );
+            } else {
+                analyzer.reset()?;
+            }
+        }
+        assert_eq!(analyzer.statistics().design_derivations, 1);
+        assert_eq!(analyzer.statistics().design_reuses, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_static_response_refusal_reuses_exact_unavailable_result()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let snapshot = admitted_response(&sensitivity_only_stationxml(&reference.configuration))?;
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let mut analyzer = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        for index in 0..3_u8 {
+            let record = normalized_record_at(
+                &snapshot,
+                3 + index,
+                0,
+                vec![2_000.0; 100],
+                u64::from(index) + 1,
+            )?;
+            let window = emit_one(&mut assembler, &record, u64::from(index) + 1)?;
+            let health = health.assess_window(&window)?;
+            let refused = analyzer.process_window(&window, &health)?;
+            let mut fresh = CausalResponseCorrectionAnalyzer::new(test_config()?);
+            assert_eq!(refused, fresh.process_window(&window, &health)?);
+            assert!(matches!(
+                refused.channels()[0].summary().availability,
+                CausalResponseCorrectionAvailability::Unavailable {
+                    reason: ResponseCorrectionUnavailableReason::CalibrationNotComplete {
+                        observed: CalibrationSupport::SensitivityOnly,
+                    }
+                }
+            ));
+        }
+        assert_eq!(analyzer.statistics().design_derivations, 1);
+        assert_eq!(analyzer.statistics().design_reuses, 0);
+        assert_eq!(analyzer.statistics().unavailable_records, 3);
+        assert_eq!(analyzer.statistics().tracked_streams, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_epoch_units_and_sample_rate_replace_the_retained_request()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let document = supported_stationxml(&reference.configuration);
+        let acceleration = document.replace("<Name>M/S</Name>", "<Name>M/S**2</Name>");
+        let slower = acceleration.replace(
+            "<SampleRate>100</SampleRate>",
+            "<SampleRate>50</SampleRate>",
+        );
+        assert_ne!(document, acceleration);
+        assert_ne!(acceleration, slower);
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let mut analyzer = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        for (index, (document, rate)) in [
+            (&document, 100.0),
+            (&acceleration, 100.0),
+            (&slower, 50.0),
+            // Within the existing metadata and exact-grid admission tolerances,
+            // but a distinct
+            // effective wire rate still requires its own exact coefficients.
+            (&document, 100.000_000_000_1),
+            (&document, 100.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let snapshot = admitted_response(document)?;
+            let record = normalized_record_with_channel(
+                &snapshot,
+                3 + u8::try_from(index)?,
+                0,
+                vec![2_000.0; 50],
+                u64::try_from(index + 1)?,
+                "HHZ",
+                rate,
+            )?;
+            let window = emit_one(&mut assembler, &record, u64::try_from(index + 1)?)?;
+            let health = health.assess_window(&window)?;
+            let output = analyzer.process_window(&window, &health)?;
+            let mut fresh = CausalResponseCorrectionAnalyzer::new(test_config()?);
+            assert_eq!(output, fresh.process_window(&window, &health)?);
+            let design = &output.channels()[0]
+                .corrected()
+                .ok_or("changed request was not corrected")?
+                .basis()
+                .design;
+            assert_eq!(design.sample_rate_hz.to_bits(), rate.to_bits());
+            assert_eq!(analyzer.design_results.len(), 1);
+            analyzer.reset()?;
+        }
+        assert_eq!(analyzer.statistics().design_derivations, 5);
+        assert_eq!(analyzer.statistics().design_reuses, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn full_result_cache_does_not_refuse_another_stream_or_lose_state_local_reuse()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let unavailable =
+            admitted_response(&sensitivity_only_stationxml(&reference.configuration))?;
+        let available = admitted_response(
+            &supported_stationxml(&reference.configuration).replace("code=\"HHZ\"", "code=\"HHN\""),
+        )?;
+        let config = CausalPassbandConfig::new(0.5, 20.0, 100_000_000, 1, 512)?;
+        let mut analyzer = CausalResponseCorrectionAnalyzer::new(config);
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        for index in 0..4_u8 {
+            let (snapshot, channel) = if index == 0 {
+                (&unavailable, "HHZ")
+            } else {
+                (&available, "HHN")
+            };
+            let record = normalized_record_with_channel(
+                snapshot,
+                3 + index,
+                0,
+                vec![2_000.0; 100],
+                u64::from(index) + 1,
+                channel,
+                100.0,
+            )?;
+            let window = emit_one(&mut assembler, &record, u64::from(index) + 1)?;
+            let health = health.assess_window(&window)?;
+            let output = analyzer.process_window(&window, &health)?;
+            assert_eq!(output.channels()[0].corrected().is_some(), index != 0);
+            assert_eq!(analyzer.design_results.len(), 1);
+            assert!(analyzer.streams.len() <= 1);
+            if index == 2 {
+                assert_eq!(analyzer.statistics().design_derivations, 2);
+                assert_eq!(analyzer.statistics().design_reuses, 1);
+                assert_eq!(
+                    analyzer.reset_sources(&[canonical_source(&record).to_owned()].into())?,
+                    1
+                );
+            }
+            if index == 3 {
+                let mut fresh = CausalResponseCorrectionAnalyzer::new(config);
+                assert_eq!(output, fresh.process_window(&window, &health)?);
+            }
+        }
+        assert_eq!(analyzer.statistics().design_derivations, 3);
+        assert_eq!(analyzer.statistics().overload_rejections, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_window_restores_replaced_design_result_and_signal_state() -> Result<(), Box<dyn Error>>
+    {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let unavailable =
+            admitted_response(&sensitivity_only_stationxml(&reference.configuration))?;
+        let available = admitted_response(&supported_stationxml(&reference.configuration))?;
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let first = normalized_record_at(&unavailable, 3, 0, vec![2_000.0; 100], 1)?;
+        let first = emit_one(&mut assembler, &first, 1)?;
+        let first_health = health.assess_window(&first)?;
+        let mut analyzer = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        analyzer.process_window(&first, &first_health)?;
+        let retained = analyzer.design_results.clone();
+        let second = normalized_record_at(&available, 4, 0, vec![2_000.0; 100], 2)?;
+        let second = emit_one(&mut assembler, &second, 2)?;
+        let second_health = health.assess_window(&second)?;
+        analyzer.counters.corrected_samples = u64::MAX;
+        let before = analyzer.statistics();
+        assert_eq!(
+            analyzer.process_window(&second, &second_health),
+            Err(CausalResponseCorrectionError::CounterOverflow)
+        );
+        assert_eq!(analyzer.statistics(), before);
+        assert!(analyzer.streams.is_empty());
+        for (key, entry) in &retained {
+            assert!(Arc::ptr_eq(entry, &analyzer.design_results[key]));
+        }
+        analyzer.counters.corrected_samples = 0;
+        let recovered = analyzer.process_window(&second, &second_health)?;
+        let mut fresh = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        assert_eq!(recovered, fresh.process_window(&second, &second_health)?);
+        assert_eq!(analyzer.statistics().design_derivations, 2);
         Ok(())
     }
 
