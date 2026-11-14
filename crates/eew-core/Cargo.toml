@@ -7,6 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Bounded modular-monolith orchestration for experimental EEW groundwork"
 
+[[example]]
+name = "bounded_response_design_report"
+test = true
+
 [dependencies]
 eew-capture.workspace = true
 eew-domain.workspace = true

@@ -53,7 +53,8 @@ pub enum ResponseCorrectionProfile {
     CompleteAnchorV4,
     /// Complete anchors with compensated normal-system accumulation.
     CompensatedAnchorV5,
-    /// Compensated fitting with an explicit bounded degree-five initializer.
+    /// Compensated fitting restricted to the bounded six-zero/eleven-pole subset.
+    /// Requires two origin zeros; previous root families are refused.
     NyquistRegularizedV6,
 }
 
@@ -1358,7 +1359,7 @@ impl CausalResponseCorrectionAnalyzer {
             qualification: if self.profile.is_legacy() {
                 "bounded causal passband-limited correction for registered legacy two-zero/two-pole and ADR-0038 full-response subsets only; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             } else if self.profile == ResponseCorrectionProfile::NyquistRegularizedV6 {
-                "versioned complete-anchor correction including explicitly Nyquist-regularized two-origin-zero/six-zero/eleven-pole responses; unchanged fitted target, causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
+                "versioned complete-anchor correction restricted to the explicitly Nyquist-regularized two-origin-zero/six-zero/eleven-pole subset; previous root families are refused; unchanged fitted target, causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             } else {
                 "versioned complete-anchor correction including bounded two-zero/five-pole responses; unchanged causal residual and transient limits; not generic evalresp equivalence, scientific accuracy, or operational qualification"
             },

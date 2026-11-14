@@ -34,6 +34,7 @@ pub const FULL_RESPONSE_TARGET_DELAY_SAMPLES: usize = 7;
 pub const FULL_RESPONSE_DESIGN_POINTS: usize = 4_097;
 pub const FULL_RESPONSE_VALIDATION_POINTS: usize = 16_385;
 pub const FULL_RESPONSE_MAX_TAPS: usize = 65;
+/// Bound for bounded-design generations /1 through /3; the Nyquist path is separate.
 pub const FULL_RESPONSE_MAX_SOS: usize = 5;
 /// Only the explicit two-origin-zero, six-zero/eleven-pole initializer uses this bound.
 pub const FULL_RESPONSE_NYQUIST_REGULARIZED_MAX_SOS: usize = 7;

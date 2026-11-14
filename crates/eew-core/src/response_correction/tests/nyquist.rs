@@ -285,9 +285,65 @@ fn regularized_profile_does_not_relabel_previous_families() -> Result<(), Box<dy
 }
 
 #[test]
-fn mixed_origin_pairs_remain_unavailable_in_prior_profile() -> Result<(), Box<dyn Error>> {
-    let source =
-        bounded_full_response_stationxml().replacen("<Real>-0.02</Real>", "<Real>0</Real>", 1);
-    assert!(design(&source, ResponseCorrectionProfile::CompensatedAnchorV5).is_err());
+fn regularized_profile_refuses_both_narrow_two_zero_two_pole_shapes() -> Result<(), Box<dyn Error>>
+{
+    let mut reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+    assert_eq!(reference.configuration.sensor_zeros, [[0.0, 0.0]; 2]);
+    assert_eq!(reference.configuration.sensor_poles.len(), 2);
+    for first_zero_real in [0.0, -0.02] {
+        reference.configuration.sensor_zeros[0][0] = first_zero_real;
+        let source = supported_stationxml(&reference.configuration);
+        assert!(matches!(
+            design(&source, ResponseCorrectionProfile::NyquistRegularizedV6),
+            Err(
+                ResponseCorrectionUnavailableReason::UnsupportedRootCardinality {
+                    stage_number: 1,
+                    zero_count: 2,
+                    pole_count: 2,
+                }
+            )
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn this_mixed_origin_fixture_is_refused_by_the_prior_profile() -> Result<(), Box<dyn Error>> {
+    let source = bounded_full_response_stationxml().replace(
+        "<Zero number=\"2\"><Real>-0.02</Real><Imaginary>0</Imaginary></Zero>",
+        "<Zero number=\"2\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
+    );
+    let snapshot = admitted_response(&source)?;
+    let stage = &snapshot.catalog().epochs()[0]
+        .instrument_response()
+        .ok_or("fixture response")?
+        .stages()[0];
+    let AdmittedResponseTransferFunction::PolesZeros { zeros, poles, .. } =
+        stage.transfer_function()
+    else {
+        return Err("fixture pole-zero stage".into());
+    };
+    assert_eq!((zeros.len(), poles.len()), (4, 6));
+    assert_eq!(
+        zeros
+            .iter()
+            .filter(|z| z.real() == 0.0 && z.imaginary() == 0.0)
+            .count(),
+        3
+    );
+    // This exact authored value is refused. The floating-point Jury check is
+    // not a structural proof that every possible mixed-origin pair is refused.
+    let refusal = design(&source, ResponseCorrectionProfile::CompensatedAnchorV5);
+    assert!(
+        matches!(
+            refusal,
+            Err(
+                ResponseCorrectionUnavailableReason::BoundedFullResponseRejected {
+                    detail: BoundedResponseCorrectionRejection::UnstableDerivedSection,
+                }
+            )
+        ),
+        "unexpected fixture result: {refusal:?}"
+    );
     Ok(())
 }
