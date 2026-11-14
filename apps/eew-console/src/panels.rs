@@ -156,6 +156,53 @@ pub fn camera_map_status(ui: &mut Ui, text: &str, limited_or_refused: bool) {
         .show(ui, |ui| context_status(ui, text, limited_or_refused));
 }
 
+/// Keeps the experimental label visible and overflowing notices below map controls.
+pub fn map_notices(
+    ui: &mut Ui,
+    chrome: egui::Rect,
+    occupied_bottom: f32,
+    contents: impl FnOnce(&mut Ui),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    let footer = ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(chrome)
+            .layout(Layout::bottom_up(Align::LEFT)),
+        watermark,
+    );
+    let bottom = footer.response.rect.top() - rhythm::CONTROL_GAP;
+    let top = (occupied_bottom + rhythm::CONTROL_GAP).min(bottom);
+    let height_id = ui.id().with("map-notice-content-height");
+    let measured_height = ui.data(|data| data.get_temp::<f32>(height_id));
+    let height = measured_height.unwrap_or(bottom - top).min(bottom - top);
+    let notices = egui::Rect::from_min_max(
+        egui::pos2(chrome.left(), bottom - height),
+        egui::pos2(chrome.right(), bottom),
+    );
+    let output = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(notices)
+                .layout(Layout::top_down(Align::LEFT)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(notices));
+                let mut output = egui::ScrollArea::vertical()
+                    .id_salt("map-notices")
+                    .min_scrolled_height(0.0)
+                    .max_height(notices.height())
+                    .auto_shrink([false, true])
+                    .show(ui, contents);
+                theme::keyboard_scroll(ui, &mut output, "Map notices");
+                output
+            },
+        )
+        .inner;
+    if measured_height != Some(output.content_size.y) {
+        ui.data_mut(|data| data.insert_temp(height_id, output.content_size.y));
+        ui.ctx().request_repaint();
+    }
+    output
+}
+
 /// States station products the map is holding but cannot place.
 ///
 /// The map is right to draw nothing for a detection whose station has no
@@ -2124,7 +2171,8 @@ pub fn watermark(ui: &mut Ui) {
 /// The bar's geometry is in the scene so golden frames cover it; only the
 /// number is added here, positioned from what the renderer reported rather
 /// than from a second calculation of the same thing.
-pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) {
+/// Returns the painted label/bar bounds so notices can leave them clear.
+pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) -> egui::Rect {
     let text = if bar.length_km >= 1.0 {
         format!("{:.0} km", bar.length_km)
     } else {
@@ -2156,6 +2204,10 @@ pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) {
         galley,
         paint(neutral::TEXT_PRIMARY),
     );
+    box_rect.union(egui::Rect::from_min_max(
+        egui::pos2(bar.left, box_rect.top()),
+        egui::pos2(bar.left + bar.pixels, bar.baseline + 1.0),
+    ))
 }
 
 /// Labels the graticule at the map's edges, section 6.4.
@@ -2260,6 +2312,205 @@ pub fn separator(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_notices_leave_controls_and_key_clear_and_scroll_from_keyboard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let camera = "VIEW · 1.00× FIT · FOLLOW ALL · F FIT";
+        let context = "CONTEXT · Natural Earth Vector v5.1.2 · 1:110M · DISPLAY AID";
+        let unplaced = "37 DETECTION(S) · 6 PICK(S) UNPLACED · NO AUTHORITATIVE STATION GEOMETRY";
+        let legend = eew_viz::legend::legend(
+            eew_viz::legend::Surface::Field(Measure::Pga),
+            ProductKind::DirectObservedNowcast,
+            &LayerSet::default(),
+        );
+        for size in [egui::vec2(300.0, 244.0), egui::vec2(900.0, 600.0)] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            ctx.enable_accesskit();
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let area_id = std::cell::Cell::new(egui::Id::NULL);
+            let controls = std::cell::Cell::new(egui::Rect::NOTHING);
+            let key = std::cell::Cell::new(egui::Rect::NOTHING);
+            let notices = std::cell::Cell::new(egui::Rect::NOTHING);
+            let scale = std::cell::Cell::new(egui::Rect::NOTHING);
+            let draw = |pressed: Option<egui::Key>| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        events: pressed
+                            .map(|key| egui::Event::Key {
+                                key,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers::NONE,
+                            })
+                            .into_iter()
+                            .collect(),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                let chrome = ui.available_rect_before_wrap();
+                                let control = ui.scope_builder(
+                                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                                        chrome.min,
+                                        egui::vec2(MAP_CONTROLS_W, MAP_CONTROLS_H),
+                                    )),
+                                    |ui| map_controls(ui, Some(1.0)),
+                                );
+                                controls.set(control.response.rect);
+                                let product = ui.scope_builder(
+                                    egui::UiBuilder::new().max_rect(chrome),
+                                    |ui| {
+                                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                                            direct_motion_map_key(ui, &legend);
+                                        });
+                                    },
+                                );
+                                key.set(product.response.rect);
+                                scale.set(scale_label(
+                                    ui.painter(),
+                                    &ScaleBar {
+                                        length_km: 50.0,
+                                        pixels: 40.0,
+                                        left: chrome.right() - 52.0,
+                                        baseline: chrome.bottom() - 16.0,
+                                    },
+                                ));
+                                let mut notice_chrome = chrome;
+                                notice_chrome.max.x = scale.get().left() - rhythm::CONTROL_GAP;
+                                let output = map_notices(
+                                    ui,
+                                    notice_chrome,
+                                    controls.get().bottom().max(key.get().bottom()),
+                                    |ui| {
+                                        camera_map_status(ui, camera, false);
+                                        context_map_status(ui, context, false);
+                                        unplaced_products_status(ui, 37, 6);
+                                    },
+                                );
+                                area_id.set(output.id);
+                                notices.set(output.inner_rect);
+                            });
+                        assert!(crate::pressed_actions(ctx, None).is_empty());
+                    },
+                )
+            };
+            drop(draw(None));
+            let initial = draw(None);
+            assert!(
+                notices.get().height() >= 16.0,
+                "map notices have no readable viewport at {size:?}: {:?}, controls {:?}, key {:?}",
+                notices.get(),
+                controls.get(),
+                key.get()
+            );
+            assert!(!notices.get().intersects(controls.get()));
+            assert!(!notices.get().intersects(key.get()));
+            assert!(!notices.get().intersects(scale.get()));
+            let visible = |output: &egui::FullOutput, value: &str| {
+                output.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::epaint::Shape::Text(text)
+                        if text.galley.job.text == value
+                            && clipped.clip_rect.contains_rect(
+                                text.galley.rect.translate(text.pos.to_vec2())))
+                })
+            };
+            for fixed in [
+                "FIT",
+                "1.00×",
+                "EXPERIMENTAL",
+                "DIRECT OBSERVED NOWCAST",
+                "50 km",
+            ] {
+                assert!(visible(&initial, fixed), "{fixed} clips at {size:?}");
+            }
+            let watermark = initial
+                .shapes
+                .iter()
+                .find_map(|clipped| {
+                    if let egui::epaint::Shape::Text(text) = &clipped.shape
+                        && text.galley.job.text == "EXPERIMENTAL"
+                    {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or("missing experimental label")?;
+            assert!(
+                (notices.get().bottom() + rhythm::CONTROL_GAP - watermark.top()).abs() < 8.0,
+                "map notices lost their bottom alignment at {size:?}"
+            );
+            if size.y > 300.0 {
+                for notice in [camera, context, unplaced] {
+                    assert!(visible(&initial, notice), "{notice} clips at {size:?}");
+                }
+                continue;
+            }
+            let focus_id = area_id.get().with("keyboard");
+            for _ in 0..8 {
+                drop(draw(Some(egui::Key::Tab)));
+                drop(draw(None));
+                if ctx.memory(egui::Memory::focused) == Some(focus_id) {
+                    break;
+                }
+            }
+            assert_eq!(ctx.memory(egui::Memory::focused), Some(focus_id));
+            drop(draw(Some(egui::Key::ArrowDown)));
+            assert!(
+                egui::scroll_area::State::load(&ctx, area_id.get())
+                    .unwrap()
+                    .offset
+                    .y
+                    > 0.0
+            );
+            drop(draw(Some(egui::Key::ArrowUp)));
+            let mut seen = std::collections::BTreeMap::<String, Vec<bool>>::new();
+            for _ in 0..32 {
+                let output = draw(None);
+                for clipped in &output.shapes {
+                    if let egui::epaint::Shape::Text(text) = &clipped.shape
+                        && [camera, context, unplaced].contains(&text.galley.job.text.as_str())
+                    {
+                        let rows = seen
+                            .entry(text.galley.job.text.clone())
+                            .or_insert_with(|| vec![false; text.galley.rows.len()]);
+                        assert_eq!(rows.len(), text.galley.rows.len());
+                        for (index, row) in text.galley.rows.iter().enumerate() {
+                            rows[index] |= clipped
+                                .clip_rect
+                                .contains_rect(row.rect().translate(text.pos.to_vec2()));
+                        }
+                    }
+                }
+                drop(draw(Some(egui::Key::ArrowDown)));
+            }
+            assert!(
+                seen.len() == 3 && seen.values().flatten().all(|seen| *seen),
+                "notices unreachable at {size:?}: {seen:?}"
+            );
+            drop(draw(Some(egui::Key::PageDown)));
+            for _ in 0..8 {
+                drop(draw(Some(egui::Key::PageUp)));
+            }
+            assert_eq!(
+                egui::scroll_area::State::load(&ctx, area_id.get())
+                    .unwrap()
+                    .offset
+                    .y,
+                0.0
+            );
+            drop(draw(Some(egui::Key::Tab)));
+            assert_ne!(ctx.memory(egui::Memory::focused), Some(focus_id));
+        }
+        Ok(())
+    }
 
     #[test]
     fn accessible_replay_value_change_requests_a_seek() -> Result<(), Box<dyn std::error::Error>> {

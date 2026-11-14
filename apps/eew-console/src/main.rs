@@ -2204,102 +2204,6 @@ impl Console {
                 egui::CursorIcon::Grab
             });
         self.map_keyboard_focus = Some(response.id);
-        self.hovered = response
-            .hover_pos()
-            .filter(|position| !map_controls_rect.contains(*position))
-            .map(|position| Point::new(position.x, position.y));
-        let pointer_over_controls = response
-            .hover_pos()
-            .is_some_and(|position| map_controls_rect.contains(position));
-        if !pointer_over_controls && response.dragged_by(egui::PointerButton::Primary) {
-            let delta = response.drag_delta();
-            self.apply_map_command(map_interaction::MapCommand::Pan {
-                delta_x: delta.x,
-                delta_y: delta.y,
-            });
-        }
-        if response.hovered()
-            && !pointer_over_controls
-            && let Some(anchor) = self.hovered
-        {
-            let wheel_y = ui.ctx().input(|input| input.smooth_scroll_delta.y);
-            if let Some(command) = map_interaction::command_for_wheel(wheel_y, anchor) {
-                self.apply_map_command(command);
-                ui.ctx()
-                    .input_mut(|input| input.smooth_scroll_delta.y = 0.0);
-            }
-        }
-        if !pointer_over_controls && response.double_clicked() {
-            response.request_focus();
-            self.apply_map_command(map_interaction::MapCommand::FitAll);
-        } else if !pointer_over_controls
-            && response.clicked()
-            && let Some(point) = self.hovered
-        {
-            response.request_focus();
-            let projection = scene::map_projection(&self.projected, self.map_camera.as_ref());
-            let captured = projection.is_some_and(|projection| {
-                let content = projection.content();
-                let inside = point.x >= content.x
-                    && point.x <= content.right()
-                    && point.y >= content.y
-                    && point.y <= content.bottom();
-                if !inside || !self.site_ui.map_pick_armed() {
-                    return false;
-                }
-                let (latitude, longitude) = projection.unproject(point);
-                self.site_ui
-                    .accept_map_pick(latitude, longitude, client::now_timestamp())
-            });
-            if captured {
-                self.selected_motion = None;
-                self.field_pinned = None;
-                self.tab = SideTab::Sites;
-                self.inspector_visible = true;
-                self.pinned = None;
-            } else if let Some(site_id) =
-                scene::site_at(&self.projected, self.map_camera.as_ref(), point)
-            {
-                self.selected_motion = None;
-                self.field_pinned = None;
-                self.site_ui.select_from_map(
-                    site_id,
-                    self.backend.connection.is_current(),
-                    &self.client,
-                );
-                self.tab = SideTab::Sites;
-                self.inspector_visible = true;
-                self.pinned = None;
-            } else if !self.site_ui.map_pick_armed()
-                && self.layers.is_on(Layer::Stations)
-                && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
-            {
-                if self.selected_motion.as_ref() != Some(&id) {
-                    self.field_map_controls = false;
-                }
-                self.selected_motion = Some(id);
-                self.field_pinned = None;
-                self.inspector_visible = true;
-                self.pinned = None;
-            } else if !self.site_ui.map_pick_armed() && self.selected_field.is_some() {
-                self.selected_motion = None;
-                self.pinned = None;
-                self.field_pinned = projection.and_then(|p| field_ui::geographic_focus(&p, point));
-                self.inspector_visible = true;
-            } else if !self.site_ui.map_pick_armed() {
-                self.selected_motion = None;
-                // A click off the grid clears the pin rather than holding a
-                // cell the reader did not choose. Armed site capture is kept
-                // until an eligible click or explicit cancellation.
-                self.pinned = projection
-                    .zip(self.projected.grid())
-                    .and_then(|(projection, grid)| projection.cell_at(grid, point))
-                    .map(|(row, column)| (row, column, point));
-                if self.pinned.is_some() {
-                    self.inspector_visible = true;
-                }
-            }
-        }
 
         let scientific_layers = scene::build_layers(
             &self.projected,
@@ -2407,6 +2311,7 @@ impl Console {
         );
         // Graticule and scale labels first: they belong to the frame, and a
         // chip drawn over them should win.
+        let mut scale_rect = None;
         if self.layers.is_on(Layer::Graticule)
             && let Some(projection) =
                 scene::map_projection(&self.projected, self.map_camera.as_ref())
@@ -2422,18 +2327,17 @@ impl Console {
             );
             panels::graticule_labels(&painter, &projection, data_rect, IDENTITY_CHIP_RESERVE);
             if let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
-                panels::scale_label(&painter, &bar);
+                scale_rect = Some(panels::scale_label(&painter, &bar));
             }
         }
 
         let zoom_from_fit = self.map_camera.map(MapCameraState::zoom_from_fit);
-        let map_control_action = ui
+        let map_controls = ui
             .scope_builder(egui::UiBuilder::new().max_rect(map_controls_rect), |ui| {
                 panels::map_controls(ui, zoom_from_fit)
-            })
-            .inner;
+            });
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
+        let map_key = ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 // No product, no chip. An identity chip with nothing behind it
                 // would name a measure and a model the console was never sent.
@@ -2453,28 +2357,145 @@ impl Console {
                 }
             });
         });
-        if let Some(action) = map_control_action
+        if let Some(action) = map_controls.inner
             && let Some(command) = map_interaction::command_for_action(action, self.map_viewport)
         {
             self.apply_map_command(command);
         }
-        ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                panels::watermark(ui);
-                panels::camera_map_status(ui, &camera_note, camera_limited);
-                let (context_note, unavailable) =
-                    self.context_map_note(rendered_context.as_deref());
-                panels::context_map_status(ui, &context_note, unavailable);
+        let mut notice_chrome = chrome_rect;
+        if let Some(scale) = scale_rect {
+            notice_chrome.max.x = (scale.left() - rhythm::CONTROL_GAP).max(chrome_rect.left());
+        }
+        let map_notices = panels::map_notices(
+            ui,
+            notice_chrome,
+            map_controls
+                .response
+                .rect
+                .bottom()
+                .max(map_key.response.rect.bottom()),
+            |ui| {
+                panels::map_footnote(ui, &self.layers);
+                let withheld = self.projected.display_withheld_count();
+                if withheld > 0 {
+                    panels::context_map_status(
+                        ui,
+                        &format!(
+                            "LIVE DISPLAY · {withheld} original product(s) withheld · inspect Products for clock/lease/parent reasons"
+                        ),
+                        true,
+                    );
+                }
                 let (unplaced_detections, unplaced_picks) =
                     self.projected.unplaced_station_products();
                 panels::unplaced_products_status(ui, unplaced_detections, unplaced_picks);
-                let withheld = self.projected.display_withheld_count();
-                if withheld > 0 {
-                    panels::context_map_status(ui, &format!("LIVE DISPLAY · {withheld} original product(s) withheld · inspect Products for clock/lease/parent reasons"), true);
-                }
-                panels::map_footnote(ui, &self.layers);
-            });
+                let (context_note, unavailable) =
+                    self.context_map_note(rendered_context.as_deref());
+                panels::context_map_status(ui, &context_note, unavailable);
+                panels::camera_map_status(ui, &camera_note, camera_limited);
+            },
+        );
+
+        self.hovered = response
+            .hover_pos()
+            .filter(|position| {
+                !map_controls.response.rect.contains(*position)
+                    && !map_notices.inner_rect.contains(*position)
+            })
+            .map(|position| Point::new(position.x, position.y));
+        let pointer_over_chrome = response.hover_pos().is_some_and(|position| {
+            map_controls.response.rect.contains(position)
+                || map_notices.inner_rect.contains(position)
         });
+        if !pointer_over_chrome && response.dragged_by(egui::PointerButton::Primary) {
+            let delta = response.drag_delta();
+            self.apply_map_command(map_interaction::MapCommand::Pan {
+                delta_x: delta.x,
+                delta_y: delta.y,
+            });
+        }
+        if response.hovered()
+            && !pointer_over_chrome
+            && let Some(anchor) = self.hovered
+        {
+            let wheel_y = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+            if let Some(command) = map_interaction::command_for_wheel(wheel_y, anchor) {
+                self.apply_map_command(command);
+                ui.ctx()
+                    .input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            }
+        }
+        if !pointer_over_chrome && response.double_clicked() {
+            response.request_focus();
+            self.apply_map_command(map_interaction::MapCommand::FitAll);
+        } else if !pointer_over_chrome
+            && response.clicked()
+            && let Some(point) = self.hovered
+        {
+            response.request_focus();
+            let projection = scene::map_projection(&self.projected, self.map_camera.as_ref());
+            let captured = projection.is_some_and(|projection| {
+                let content = projection.content();
+                let inside = point.x >= content.x
+                    && point.x <= content.right()
+                    && point.y >= content.y
+                    && point.y <= content.bottom();
+                if !inside || !self.site_ui.map_pick_armed() {
+                    return false;
+                }
+                let (latitude, longitude) = projection.unproject(point);
+                self.site_ui
+                    .accept_map_pick(latitude, longitude, client::now_timestamp())
+            });
+            if captured {
+                self.selected_motion = None;
+                self.field_pinned = None;
+                self.tab = SideTab::Sites;
+                self.inspector_visible = true;
+                self.pinned = None;
+            } else if let Some(site_id) =
+                scene::site_at(&self.projected, self.map_camera.as_ref(), point)
+            {
+                self.selected_motion = None;
+                self.field_pinned = None;
+                self.site_ui.select_from_map(
+                    site_id,
+                    self.backend.connection.is_current(),
+                    &self.client,
+                );
+                self.tab = SideTab::Sites;
+                self.inspector_visible = true;
+                self.pinned = None;
+            } else if !self.site_ui.map_pick_armed()
+                && self.layers.is_on(Layer::Stations)
+                && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
+            {
+                if self.selected_motion.as_ref() != Some(&id) {
+                    self.field_map_controls = false;
+                }
+                self.selected_motion = Some(id);
+                self.field_pinned = None;
+                self.inspector_visible = true;
+                self.pinned = None;
+            } else if !self.site_ui.map_pick_armed() && self.selected_field.is_some() {
+                self.selected_motion = None;
+                self.pinned = None;
+                self.field_pinned = projection.and_then(|p| field_ui::geographic_focus(&p, point));
+                self.inspector_visible = true;
+            } else if !self.site_ui.map_pick_armed() {
+                self.selected_motion = None;
+                // A click off the grid clears the pin rather than holding a
+                // cell the reader did not choose. Armed site capture is kept
+                // until an eligible click or explicit cancellation.
+                self.pinned = projection
+                    .zip(self.projected.grid())
+                    .and_then(|(projection, grid)| projection.cell_at(grid, point))
+                    .map(|(row, column)| (row, column, point));
+                if self.pinned.is_some() {
+                    self.inspector_visible = true;
+                }
+            }
+        }
     }
 
     fn shortcut_overlay(&mut self, ctx: &egui::Context) {
