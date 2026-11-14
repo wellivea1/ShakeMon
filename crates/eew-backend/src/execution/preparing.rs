@@ -101,6 +101,20 @@ impl Preparations {
                 }];
             }
         };
+        if matches!(intent, Intent::Advance { .. })
+            && [
+                self.running.as_ref().and_then(|r| r.request.as_ref()),
+                self.queued.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|pending| matches!(pending.intent, Intent::Open { .. }))
+        {
+            return vec![Reply {
+                generation,
+                outcome: service.reject_pending_replay_open(&command),
+            }];
+        }
         let mut replies = self.cancel(service);
         let advancing = matches!(intent, Intent::Advance { .. });
         self.queued = Some(Pending {

@@ -139,6 +139,8 @@ reconnect and host lease expiry at the last committed replay position. It adopts
 one complete snapshot only if the starting product cut/epoch still matches;
 intervening changes refuse the result for a fresh request. Reset/shutdown cancel
 read-only work. Computation time remains separate from owner responsiveness.
+Old-session forward controls are refused while a requested session is opening;
+they cannot supersede that pending open.
 Running-playback settlement and backward reconstruction still execute on the
 owner and have no responsiveness qualification from this change.
 

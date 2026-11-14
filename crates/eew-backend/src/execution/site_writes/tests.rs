@@ -314,6 +314,92 @@ async fn durable_site_write_keeps_replay_reconnect_and_controls_live() {
 }
 
 #[tokio::test]
+async fn forward_cut_and_site_write_preserve_registry_in_either_completion_order() {
+    use std::sync::atomic::AtomicBool;
+    for write_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sites.json");
+        let written = crate::demo_session::write(&directory.path().join("session")).unwrap();
+        let mut backend = service(&path, false);
+        let mut open = command("setup.open", CommandType::OpenVerifiedReplay);
+        open.arguments.descriptor_path = Some(written.descriptor.to_string_lossy().into_owned());
+        assert_eq!(
+            backend.handle(&open).unwrap().result.status,
+            CommandStatus::Completed
+        );
+        let epoch = backend.stream_epoch().clone();
+        let gate = gated_writer();
+        let release = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let ready = release.clone();
+        let entered = started.clone();
+        let advance: Arc<preparing::Advance> = Arc::new(move |work, target, stop| {
+            entered.store(true, Ordering::SeqCst);
+            while !ready.load(Ordering::SeqCst) && !stop() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            work.advance(target, stop)
+        });
+        let (owner, task) =
+            ExecutionHandle::spawn_workers_with_advance(backend, prepare(), gate.write, advance);
+        let (mut connection, _) = connect(&owner).await;
+        let mut create = create("pending.create");
+        create.expected_stream_epoch = epoch.clone();
+        owner.command(connection.generation, create).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.entered)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut seek = command("pending.seek", CommandType::Seek);
+        seek.expected_stream_epoch = epoch;
+        seek.arguments.seek_position_ns = Some(7_000_000_000);
+        owner.command(connection.generation, seek).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !started.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if write_first {
+            gate.release.send(()).unwrap();
+            assert_eq!(
+                result(&mut connection, "pending.create").await.0.status,
+                CommandStatus::Completed
+            );
+            release.store(true, Ordering::SeqCst);
+            assert_eq!(
+                result(&mut connection, "pending.seek").await.0.status,
+                CommandStatus::Rejected
+            );
+        } else {
+            release.store(true, Ordering::SeqCst);
+            assert_eq!(
+                result(&mut connection, "pending.seek").await.0.status,
+                CommandStatus::Completed
+            );
+            gate.release.send(()).unwrap();
+            assert_eq!(
+                result(&mut connection, "pending.create").await.0.status,
+                CommandStatus::Completed
+            );
+        }
+        drop(connection);
+        drop(owner);
+        let backend = task.await.unwrap();
+        assert_eq!(
+            backend.position_ns(),
+            if write_first { 0 } else { 7_000_000_000 }
+        );
+        assert!(!backend.site_registry().recovery_required());
+        let disk =
+            crate::SiteRegistry::load_local_file(&path, limits().maximum_monitored_sites).unwrap();
+        assert_eq!(backend.site_registry().sites(), disk.sites());
+        assert_eq!(disk.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn durable_site_create_replace_delete_use_the_owner_and_retire_private_history() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sites.json");

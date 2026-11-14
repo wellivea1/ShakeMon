@@ -875,6 +875,82 @@ async fn pending_and_completed_open_retries_prepare_once_and_preserve_identity()
 }
 
 #[tokio::test]
+async fn old_archive_steps_cannot_supersede_a_pending_open() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let release = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let gate = release.clone();
+    let entered = started.clone();
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, stop| {
+        entered.store(true, Ordering::SeqCst);
+        while !gate.load(Ordering::SeqCst) && !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, stop)
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(directory.path()).unwrap();
+    let mut backend = service();
+    assert_eq!(
+        backend
+            .handle(&open("setup.open", &written.descriptor))
+            .unwrap()
+            .result
+            .status,
+        CommandStatus::Completed
+    );
+    let epoch = backend.stream_epoch().clone();
+    let (owner, task) = ExecutionHandle::spawn_preparer(backend, prepare);
+    let mut connection = owner.connect(hello()).await.unwrap();
+    drop(next(&mut connection).await);
+    let mut pending = open("replacement.open", &written.descriptor);
+    pending.expected_stream_epoch = epoch.clone();
+    owner.command(connection.generation, pending).await.unwrap();
+    wait_for(|| started.load(Ordering::SeqCst)).await;
+    let mut step = command("old.step", CommandType::Step);
+    step.expected_stream_epoch = epoch;
+    step.arguments.step_duration_ns = Some(1_000_000_000);
+    step.validate(limits()).unwrap();
+    owner.command(connection.generation, step).await.unwrap();
+    let refused = loop {
+        let emission = next(&mut connection).await;
+        if emission
+            .messages
+            .iter()
+            .any(|m| matches!(m, LogicalMessage::CommandResult(_)))
+        {
+            break emission;
+        }
+    };
+    assert!(refused.messages.iter().any(|m| matches!(m,
+        LogicalMessage::CommandResult(r) if r.command_id.as_str()=="old.step"
+            && r.status==CommandStatus::Rejected
+            && r.error.as_ref().is_some_and(|e| e.recoverability==eew_protocol::Recoverability::RetrySameConnection)
+    )), "an old-session step must leave the requested open pending: {:?}", refused.messages);
+    assert!(!refused.messages.iter().any(|m| matches!(m,
+        LogicalMessage::CommandResult(r) if r.command_id.as_str()=="replacement.open"
+    )));
+    drop(refused);
+    release.store(true, Ordering::SeqCst);
+    let completed = loop {
+        let emission = next(&mut connection).await;
+        if emission.messages.iter().any(|m| {
+            matches!(m,
+            LogicalMessage::CommandResult(r) if r.command_id.as_str()=="replacement.open")
+        }) {
+            break emission;
+        }
+    };
+    assert!(completed.messages.iter().any(|m| matches!(m,
+        LogicalMessage::CommandResult(r) if r.command_id.as_str()=="replacement.open" && r.status==CommandStatus::Completed
+    )));
+    drop(completed);
+    drop(connection);
+    drop(owner);
+    assert!(task.await.unwrap().session().is_some());
+}
+
+#[tokio::test]
 async fn blocked_forward_work_keeps_pause_reconnect_and_retry_delivery_responsive() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let release = Arc::new(AtomicBool::new(false));
@@ -972,11 +1048,32 @@ async fn blocked_forward_work_keeps_pause_reconnect_and_retry_delivery_responsiv
     assert!(retried.messages.iter().any(|m| matches!(m, LogicalMessage::CommandResult(r) if r.command_id==seek.command_id && r.status==CommandStatus::Completed)));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     drop(retried);
+    // A different connection does not need the old command identity to receive
+    // its eventual state cut; only the old terminal receipt is generation-bound.
+    release.store(false, Ordering::SeqCst);
+    let mut final_seek = request("fresh.seek", CommandType::Seek);
+    final_seek.arguments.seek_position_ns = Some(8_000_000_000);
+    owner.command(current.generation, final_seek).await.unwrap();
+    wait_for(|| calls.load(Ordering::SeqCst) == 2).await;
+    let mut fresh = owner.connect(hello()).await.unwrap();
+    let greeting = next(&mut fresh).await;
+    assert!(greeting.messages.iter().any(|m| matches!(m,
+        LogicalMessage::Snapshot(s) if s.clock.replay_position_ns==Some(7_000_000_000)
+    )));
+    drop(greeting);
+    release.store(true, Ordering::SeqCst);
+    let adopted = next(&mut fresh).await;
+    assert_eq!(adopted.messages.len(), 1);
+    assert!(matches!(&adopted.messages[0],
+        LogicalMessage::Snapshot(s) if s.clock.replay_position_ns==Some(8_000_000_000)
+    ));
+    drop(adopted);
+    drop(fresh);
     drop(original);
     drop(current);
     drop(owner);
     let finished = task.await.unwrap();
-    assert_eq!(finished.position_ns(), 7_000_000_000);
+    assert_eq!(finished.position_ns(), 8_000_000_000);
 }
 
 #[tokio::test]

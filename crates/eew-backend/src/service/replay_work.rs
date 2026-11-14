@@ -32,6 +32,15 @@ impl ReplayWork {
 }
 
 impl BackendService {
+    pub(crate) fn reject_pending_replay_open(&mut self, command: &Command) -> CommandOutcome {
+        self.reject(
+            command,
+            ErrorCategory::CommandRejected,
+            "wait for the requested historical session to open before advancing replay",
+            Recoverability::RetrySameConnection,
+        )
+    }
+
     pub(crate) fn forward_replay_command(&self, command: &Command) -> bool {
         self.mode == BackendMode::ArchiveReplay
             && (self.run_state == ClockRunState::Paused || self.replay_work_pending)
@@ -233,13 +242,16 @@ mod tests {
     fn private_forward_work_matches_inline_native_policy_and_journal_cut() {
         let mut inline = backend();
         let mut owner = backend();
-        inline.advance_to(8_000_000_000).unwrap();
+        let request = seek();
+        assert_eq!(
+            inline.handle(&request).unwrap().result.status,
+            CommandStatus::Completed
+        );
         let work = owner
             .begin_replay_work()
             .unwrap()
             .advance(8_000_000_000, &|| false)
             .unwrap();
-        let request = seek();
         // Read responses accepted during computation must not be overwritten.
         let prior_message = owner.snapshot().message_id;
         let pause = command("during.pause", CommandType::Pause, Default::default());
@@ -252,6 +264,11 @@ mod tests {
             CommandStatus::Completed
         );
         assert_eq!(products(&owner), products(&inline));
+        assert_eq!(owner.site_policy_epoch, inline.site_policy_epoch);
+        let mut owner_snapshot = owner.snapshot();
+        let inline_snapshot = inline.snapshot();
+        owner_snapshot.message_id = inline_snapshot.message_id.clone();
+        assert_eq!(owner_snapshot, inline_snapshot);
         assert_eq!(owner.sequence(), inline.sequence());
         assert_eq!(
             owner.store.journal().retained_bytes(),
