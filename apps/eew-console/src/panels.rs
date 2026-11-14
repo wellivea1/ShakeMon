@@ -45,9 +45,9 @@ const APP_BAR_METRIC_H: f32 = 28.0;
 pub const MAP_CONTROLS_W: f32 = 46.0;
 /// Height reserved for north, zoom, and fit controls.
 pub const MAP_CONTROLS_H: f32 = 160.0;
-/// Width of the always-visible dominant-surface key.
+/// Preferred width of the always-visible dominant-surface key.
 pub const MAP_SURFACE_KEY_W: f32 = 312.0;
-/// Height reserved for identity plus the dominant-surface key.
+/// Minimum height for identity plus the dominant-surface key; wrapped text expands it.
 pub const MAP_SURFACE_KEY_H: f32 = 90.0;
 
 /// Renders the layer control, section 6.4.
@@ -2021,56 +2021,83 @@ fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) 
         return;
     };
 
-    egui::Frame::NONE
-        .fill(theme::translucent(neutral::SURFACE_2, 0.94))
-        .stroke(egui::Stroke::new(
-            rhythm::HAIRLINE,
-            paint(neutral::BORDER_STRONG),
-        ))
-        .corner_radius(egui::CornerRadius::same(3))
-        .inner_margin(egui::Margin::symmetric(8, 5))
-        .show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(MAP_SURFACE_KEY_W - 16.0, 76.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let width = ui.available_width();
-                    ui.label(
-                        RichText::new(kind.replace('_', " ").to_uppercase())
-                            .size(theme::SMALL_PT)
-                            .color(paint(neutral::TEXT_PRIMARY)),
-                    );
-                    chip(ui, &qualification.replace('_', " "), Tone::Warn);
+    // Leave the map controls clear and wrap the complete key in the space left.
+    let width =
+        (ui.available_width() - MAP_CONTROLS_W - rhythm::CONTROL_GAP).clamp(0.0, MAP_SURFACE_KEY_W);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, MAP_SURFACE_KEY_H),
+        Layout::top_down(Align::RIGHT),
+        |ui| {
+            egui::Frame::NONE
+                .fill(theme::translucent(neutral::SURFACE_2, 0.94))
+                .stroke(egui::Stroke::new(
+                    rhythm::HAIRLINE,
+                    paint(neutral::BORDER_STRONG),
+                ))
+                .corner_radius(egui::CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(width, 13.0),
-                        Layout::left_to_right(Align::Center),
+                        egui::vec2(ui.available_width(), 76.0),
+                        Layout::top_down(Align::LEFT),
                         |ui| {
-                            ui.label(
-                                RichText::new(entry.label.to_uppercase())
-                                    .size(theme::CAPTION_PT)
-                                    .color(paint(neutral::TEXT_PRIMARY)),
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(kind.replace('_', " ").to_uppercase())
+                                        .size(theme::SMALL_PT)
+                                        .color(paint(neutral::TEXT_PRIMARY)),
+                                )
+                                .wrap(),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                note(
-                                    ui,
-                                    if section
-                                        .domain
-                                        .as_ref()
-                                        .is_some_and(|domain| domain.logarithmic)
-                                    {
-                                        "FIXED LOG SCALE"
-                                    } else {
-                                        "FIXED SCALE"
-                                    },
-                                );
-                            });
+                            let qualification = qualification.replace('_', " ");
+                            egui::Frame::NONE
+                                .fill(paint(status::WARN_DIM))
+                                .corner_radius(egui::CornerRadius::same(2))
+                                .inner_margin(egui::Margin::symmetric(6, 3))
+                                .show(ui, |ui| {
+                                    let response = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(qualification.to_uppercase())
+                                                .size(10.0)
+                                                .color(paint(status::WARN)),
+                                        )
+                                        .wrap(),
+                                    );
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Label,
+                                            true,
+                                            format!("warning: {qualification}"),
+                                        )
+                                    });
+                                });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(entry.label.to_uppercase())
+                                        .size(theme::CAPTION_PT)
+                                        .color(paint(neutral::TEXT_PRIMARY)),
+                                )
+                                .wrap(),
+                            );
+                            note(
+                                ui,
+                                if section
+                                    .domain
+                                    .as_ref()
+                                    .is_some_and(|domain| domain.logarithmic)
+                                {
+                                    "FIXED LOG SCALE"
+                                } else {
+                                    "FIXED SCALE"
+                                },
+                            );
+                            theme::wide_ramp(ui, &entry.swatch, section.domain.as_ref());
                         },
                     );
-                    theme::wide_ramp(ui, &entry.swatch, section.domain.as_ref());
-                },
-            );
-        });
+                });
+        },
+    );
 }
 
 /// The persistent corner watermark, section 6.4.
@@ -2294,6 +2321,156 @@ mod tests {
             event.scrubbed,
             "an accessible slider change must reach the backend seek owner"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_labels_stay_readable_and_separate_at_available_widths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rows = [
+            ("Acquisition", "Archive objects"),
+            ("Association", "Development; support required"),
+            ("Observed motion", "Development; validity/health required"),
+            ("Products", "Published"),
+        ];
+        for width in [148.0, 200.0, 420.0] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            ctx.enable_accesskit();
+            let mut output = egui::FullOutput::default();
+            for _ in 0..2 {
+                output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for (stage, state) in rows {
+                                    pipeline_stage(ui, stage, state);
+                                }
+                            });
+                    },
+                );
+            }
+            let mut previous_bottom = 0.0_f32;
+            for (stage, state) in rows {
+                let text_rect = |value: &str| -> Result<egui::Rect, Box<dyn std::error::Error>> {
+                    let clipped = output
+                        .shapes
+                        .iter()
+                        .find(|clipped| {
+                            matches!(
+                                &clipped.shape,
+                                egui::epaint::Shape::Text(text) if text.galley.job.text == value
+                            )
+                        })
+                        .ok_or_else(|| format!("missing pipeline text {value}"))?;
+                    let egui::epaint::Shape::Text(text) = &clipped.shape else {
+                        return Err("unexpected non-text shape".into());
+                    };
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(
+                        clipped.clip_rect.contains_rect(rect),
+                        "pipeline text {value} clips at width {width}: {rect:?}"
+                    );
+                    Ok(rect)
+                };
+                let stage_rect = text_rect(stage)?;
+                let state_rect = text_rect(state)?;
+                assert!(
+                    !stage_rect.intersects(state_rect),
+                    "pipeline stage/state overlap at width {width}: {stage}"
+                );
+                assert!(
+                    stage_rect.top() >= previous_bottom && state_rect.top() >= previous_bottom,
+                    "pipeline rows overlap at width {width}: {stage}"
+                );
+                previous_bottom = stage_rect.bottom().max(state_rect.bottom());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn map_key_keeps_complete_labels_inside_the_available_map()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legend = eew_viz::legend::legend(
+            eew_viz::legend::Surface::Field(Measure::Pga),
+            eew_products::ground_motion::ProductKind::DirectObservedNowcast,
+            &LayerSet::default(),
+        );
+        for width in [220.0, 280.0, 480.0] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            ctx.enable_accesskit();
+            let mut output = egui::FullOutput::default();
+            for _ in 0..2 {
+                output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                                    direct_motion_map_key(ui, &legend);
+                                });
+                            });
+                    },
+                );
+            }
+            let mut labels = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(
+                        clipped.clip_rect.contains_rect(rect),
+                        "map key clips at width {width}: {} {rect:?}",
+                        text.galley.job.text
+                    );
+                    assert!(
+                        rect.left() >= MAP_CONTROLS_W + rhythm::CONTROL_GAP,
+                        "map key reaches the map-control column at width {width}"
+                    );
+                    labels.push((text.galley.job.text.as_str(), rect));
+                }
+            }
+            for expected in [
+                "DIRECT OBSERVED NOWCAST",
+                "EXPERIMENTAL · UNCERTAINTY UNKNOWN",
+                "PEAK GROUND ACCELERATION (CM/S²)",
+                "FIXED LOG SCALE",
+                "0.1",
+                "1000 cm/s²",
+            ] {
+                assert!(
+                    labels.iter().any(|(label, _)| *label == expected),
+                    "map key lost {expected} at width {width}"
+                );
+            }
+            for (index, (label, rect)) in labels.iter().enumerate() {
+                for (other, other_rect) in labels.iter().skip(index + 1) {
+                    assert!(
+                        !rect.intersects(*other_rect),
+                        "map key overlaps at width {width}: {label} / {other}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }
