@@ -2311,6 +2311,7 @@ impl Console {
         );
         // Graticule and scale labels first: they belong to the frame, and a
         // chip drawn over them should win.
+        let mut scale_rect = None;
         if self.layers.is_on(Layer::Graticule)
             && let Some(projection) =
                 scene::map_projection(&self.projected, self.map_camera.as_ref())
@@ -2326,7 +2327,7 @@ impl Console {
             );
             panels::graticule_labels(&painter, &projection, data_rect, IDENTITY_CHIP_RESERVE);
             if let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
-                panels::scale_label(&painter, &bar);
+                scale_rect = Some(panels::scale_label(&painter, &bar));
             }
         }
 
@@ -2361,9 +2362,13 @@ impl Console {
         {
             self.apply_map_command(command);
         }
+        let mut notice_chrome = chrome_rect;
+        if let Some(scale) = scale_rect {
+            notice_chrome.max.x = (scale.left() - rhythm::CONTROL_GAP).max(chrome_rect.left());
+        }
         let map_notices = panels::map_notices(
             ui,
-            chrome_rect,
+            notice_chrome,
             map_controls
                 .response
                 .rect

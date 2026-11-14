@@ -2171,7 +2171,8 @@ pub fn watermark(ui: &mut Ui) {
 /// The bar's geometry is in the scene so golden frames cover it; only the
 /// number is added here, positioned from what the renderer reported rather
 /// than from a second calculation of the same thing.
-pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) {
+/// Returns the painted label/bar bounds so notices can leave them clear.
+pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) -> egui::Rect {
     let text = if bar.length_km >= 1.0 {
         format!("{:.0} km", bar.length_km)
     } else {
@@ -2203,6 +2204,10 @@ pub fn scale_label(painter: &egui::Painter, bar: &ScaleBar) {
         galley,
         paint(neutral::TEXT_PRIMARY),
     );
+    box_rect.union(egui::Rect::from_min_max(
+        egui::pos2(bar.left, box_rect.top()),
+        egui::pos2(bar.left + bar.pixels, bar.baseline + 1.0),
+    ))
 }
 
 /// Labels the graticule at the map's edges, section 6.4.
@@ -2329,6 +2334,7 @@ mod tests {
             let controls = std::cell::Cell::new(egui::Rect::NOTHING);
             let key = std::cell::Cell::new(egui::Rect::NOTHING);
             let notices = std::cell::Cell::new(egui::Rect::NOTHING);
+            let scale = std::cell::Cell::new(egui::Rect::NOTHING);
             let draw = |pressed: Option<egui::Key>| {
                 ctx.run(
                     egui::RawInput {
@@ -2367,9 +2373,20 @@ mod tests {
                                     },
                                 );
                                 key.set(product.response.rect);
+                                scale.set(scale_label(
+                                    ui.painter(),
+                                    &ScaleBar {
+                                        length_km: 50.0,
+                                        pixels: 40.0,
+                                        left: chrome.right() - 52.0,
+                                        baseline: chrome.bottom() - 16.0,
+                                    },
+                                ));
+                                let mut notice_chrome = chrome;
+                                notice_chrome.max.x = scale.get().left() - rhythm::CONTROL_GAP;
                                 let output = map_notices(
                                     ui,
-                                    chrome,
+                                    notice_chrome,
                                     controls.get().bottom().max(key.get().bottom()),
                                     |ui| {
                                         camera_map_status(ui, camera, false);
@@ -2395,6 +2412,7 @@ mod tests {
             );
             assert!(!notices.get().intersects(controls.get()));
             assert!(!notices.get().intersects(key.get()));
+            assert!(!notices.get().intersects(scale.get()));
             let visible = |output: &egui::FullOutput, value: &str| {
                 output.shapes.iter().any(|clipped| {
                     matches!(&clipped.shape, egui::epaint::Shape::Text(text)
@@ -2403,7 +2421,13 @@ mod tests {
                                 text.galley.rect.translate(text.pos.to_vec2())))
                 })
             };
-            for fixed in ["FIT", "1.00×", "EXPERIMENTAL", "DIRECT OBSERVED NOWCAST"] {
+            for fixed in [
+                "FIT",
+                "1.00×",
+                "EXPERIMENTAL",
+                "DIRECT OBSERVED NOWCAST",
+                "50 km",
+            ] {
                 assert!(visible(&initial, fixed), "{fixed} clips at {size:?}");
             }
             let watermark = initial
