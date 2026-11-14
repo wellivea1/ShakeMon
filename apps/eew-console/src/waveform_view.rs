@@ -25,7 +25,12 @@ use eew_viz::{
     tokens::{map, neutral, status},
 };
 
-use crate::projection::StationProduct;
+use crate::{
+    projection::StationProduct,
+    theme::{self, paint},
+};
+use eew_viz::layout::rhythm;
+use egui::{FontFamily, FontId, RichText};
 
 /// Height of one component's trace lane.
 const LANE_H: f32 = 96.0;
@@ -518,11 +523,168 @@ pub fn interact_lanes(
             response.request_focus();
             *selected_channel = Some(trace.canonical_source.to_owned());
         }
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
         if response.has_focus() {
             focused = Some(lane_rect);
         }
     }
     focused
+}
+
+/// The complete waveform surface: a fixed provenance footer and one lane
+/// viewport. Scientific samples, marker projection and per-lane scales are
+/// unchanged; scrolling only changes which original channels are in view.
+pub fn show(
+    ui: &mut egui::Ui,
+    traces: &[Trace<'_>],
+    markers: &MarkerProjection,
+    cursor: Option<i64>,
+    selected_channel: &mut Option<String>,
+    reveal_selection: &mut bool,
+    footer: Option<&str>,
+) {
+    if let Some(footer) = footer {
+        egui::TopBottomPanel::bottom("waveform-provenance")
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(6)))
+            .show_inside(ui, |ui| {
+                ui.label(
+                    RichText::new(footer)
+                        .size(theme::SMALL_PT)
+                        .color(paint(neutral::TEXT_SECONDARY)),
+                );
+            });
+    }
+    let marker_status = marker_status_text(markers, traces, cursor);
+    ui.label(
+        RichText::new(format!("WAVEFORM MARKERS \u{2014} {marker_status}"))
+            .size(theme::SMALL_PT)
+            .color(paint(if markers.notices().is_empty() {
+                neutral::TEXT_SECONDARY
+            } else {
+                status::WARN
+            })),
+    );
+    ui.add_space(rhythm::LABEL_GAP);
+    let selection_key = ui.id().with("waveform-visible-selection");
+    let previous = ui.data_mut(|data| data.get_temp::<String>(selection_key));
+    egui::ScrollArea::vertical()
+        .id_salt("waveform-lanes")
+        .animated(false)
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, viewport| {
+            let available = egui::Rect::from_min_size(
+                ui.available_rect_before_wrap().min,
+                egui::vec2(
+                    ui.available_width(),
+                    required_height(traces.len()).max(viewport.height()),
+                ),
+            );
+            let plot = Rect::new(
+                available.min.x,
+                available.min.y,
+                available.width(),
+                available.height(),
+            );
+            let focused_lane =
+                interact_lanes(ui, available, traces, markers, cursor, selected_channel);
+            if (*reveal_selection || previous.as_deref() != selected_channel.as_deref())
+                && let Some(index) = traces
+                    .iter()
+                    .position(|trace| Some(trace.canonical_source) == selected_channel.as_deref())
+            {
+                ui.scroll_to_rect(
+                    egui::Rect::from_min_size(
+                        available.min + egui::vec2(0.0, lane_top(index)),
+                        egui::vec2(available.width(), lane_height()),
+                    ),
+                    None,
+                );
+                // Explicit Open-waveform intent survives incomplete viewport
+                // delivery, and can reveal the same channel after manual scroll.
+                *reveal_selection = false;
+            }
+            let scene = build(traces, markers, plot, cursor, selected_channel.as_deref());
+            crate::paint::paint_scene(ui.painter(), &scene);
+            if let Some(rect) = focused_lane {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    0.0,
+                    egui::Stroke::new(2.0_f32, paint(neutral::ACCENT)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            // Labels in the reserved inset: channel, units, and what the trace
+            // actually is. A trace without its units is a shape, not a measurement.
+            let painter = ui.painter_at(available);
+            for (index, trace) in traces.iter().enumerate() {
+                let top = available.min.y + lane_top(index);
+                let selected = selected_channel.as_deref() == Some(trace.canonical_source);
+                painter.text(
+                    egui::pos2(available.min.x + 8.0, top + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    trace.canonical_source,
+                    FontId::new(theme::SMALL_PT, FontFamily::Monospace),
+                    paint(if selected {
+                        neutral::ACCENT
+                    } else {
+                        neutral::TEXT_PRIMARY
+                    }),
+                );
+                painter.text(
+                    egui::pos2(available.min.x + 8.0, top + 20.0),
+                    egui::Align2::LEFT_TOP,
+                    format!(
+                        "{} \u{b7} {}",
+                        trace.viewport.units.as_deref().unwrap_or("unknown units"),
+                        match trace.viewport.reduction {
+                            eew_backend::Reduction::ExactSamples => "exact samples",
+                            eew_backend::Reduction::MinMaxEnvelope => "min/max envelope",
+                        }
+                    ),
+                    FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                    paint(neutral::TEXT_SECONDARY),
+                );
+                if !trace.viewport.gaps.is_empty() {
+                    painter.text(
+                        egui::pos2(available.min.x + 8.0, top + 36.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{} gap(s)", trace.viewport.gaps.len()),
+                        FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                        paint(status::WARN),
+                    );
+                }
+                let visible = markers.visible_for(trace, cursor);
+                let detections = visible
+                    .iter()
+                    .filter(|marker| matches!(marker.kind, MarkerKind::Detection { .. }))
+                    .count();
+                let picks = visible.len().saturating_sub(detections);
+                painter.text(
+                    egui::pos2(available.min.x + 8.0, top + 52.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{detections} crossing \u{b7} {picks} pick onset"),
+                    FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                    paint(if visible.is_empty() {
+                        neutral::TEXT_TERTIARY
+                    } else {
+                        status::INFO
+                    }),
+                );
+            }
+        });
+    ui.data_mut(|data| {
+        if let Some(selected) = selected_channel.as_ref().filter(|selected| {
+            traces
+                .iter()
+                .any(|trace| trace.canonical_source == selected.as_str())
+        }) {
+            data.insert_temp(selection_key, selected.clone());
+        } else {
+            data.remove::<String>(selection_key);
+        }
+    });
 }
 
 fn marker_is_on_trace(marker: &WaveformMarker, trace: &Trace<'_>) -> bool {
@@ -1696,6 +1858,224 @@ mod tests {
             15_528_547_110_244_159_359,
             "the deterministic marker reference frame changed; review before updating"
         );
+    }
+
+    fn painted_text(output: &egui::FullOutput, value: &str) -> Option<egui::Rect> {
+        output.shapes.iter().find_map(|clipped| {
+            if let egui::epaint::Shape::Text(text) = &clipped.shape
+                && text.galley.job.text == value
+            {
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                clipped.clip_rect.contains_rect(rect).then_some(rect)
+            } else {
+                None
+            }
+        })
+    }
+
+    const NAVIGATION_FOOTER: &str =
+        "SESSION authored-navigation-fixture · synthetic fixture · raw counts as admitted";
+
+    fn draw_navigation_fixture(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        traces: &[Trace<'_>],
+        selected: &mut Option<String>,
+        reveal: &mut bool,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    super::show(
+                        ui,
+                        traces,
+                        &MarkerProjection::default(),
+                        Some(ORIGIN + 800_000_000),
+                        selected,
+                        reveal,
+                        Some(NAVIGATION_FOOTER),
+                    );
+                });
+                assert!(crate::pressed_actions(ctx, None).is_empty());
+            },
+        )
+    }
+
+    #[test]
+    fn selected_late_lane_and_provenance_footer_remain_readable_without_overlap() {
+        let viewports: Vec<_> = (0..18)
+            .map(|index| viewport_for(&format!("FDSN:XF_DEMO_{index:02}_H_H_Z")))
+            .collect();
+        let traces: Vec<_> = viewports
+            .iter()
+            .map(|viewport| Trace {
+                canonical_source: &viewport.canonical_source,
+                viewport,
+            })
+            .collect();
+        let last = &viewports.last().unwrap().canonical_source;
+        for size in [egui::vec2(768.0, 480.0), egui::vec2(560.0, 320.0) / 1.5] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            let mut selected = Some(last.clone());
+            let mut reveal = true;
+            drop(draw_navigation_fixture(
+                &ctx,
+                size,
+                &traces[..17],
+                &mut selected,
+                &mut reveal,
+                vec![],
+            ));
+            assert!(reveal, "navigation intent must wait for its exact viewport");
+            drop(draw_navigation_fixture(
+                &ctx,
+                size,
+                &traces,
+                &mut selected,
+                &mut reveal,
+                vec![],
+            ));
+            assert!(!reveal);
+            let output =
+                draw_navigation_fixture(&ctx, size, &traces, &mut selected, &mut false, vec![]);
+            let lane = painted_text(&output, last)
+                .expect("selected original channel is painted inside the lane clip");
+            let provenance = painted_text(&output, NAVIGATION_FOOTER)
+                .expect("original session provenance is painted inside the footer clip");
+            assert!(
+                lane.bottom() < provenance.top(),
+                "lane label overlaps footer at {size:?}"
+            );
+            assert_eq!(selected.as_ref(), Some(last));
+            // Real wheel input must remain effective after navigation reveals
+            // the selected channel; an unchanged selection must not snap back.
+            drop(draw_navigation_fixture(
+                &ctx,
+                size,
+                &traces,
+                &mut selected,
+                &mut false,
+                vec![
+                    egui::Event::PointerMoved(lane.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, 240.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ));
+            for _ in 0..4 {
+                drop(draw_navigation_fixture(
+                    &ctx,
+                    size,
+                    &traces,
+                    &mut selected,
+                    &mut false,
+                    vec![],
+                ));
+            }
+            let scrolled =
+                draw_navigation_fixture(&ctx, size, &traces, &mut selected, &mut false, vec![]);
+            assert!(
+                painted_text(&scrolled, last).is_none(),
+                "manual scroll was reset at {size:?}"
+            );
+            assert_eq!(painted_text(&scrolled, NAVIGATION_FOOTER), Some(provenance));
+            assert_eq!(selected.as_ref(), Some(last));
+            // Reopening this same original channel is a new navigation intent.
+            reveal = true;
+            drop(draw_navigation_fixture(
+                &ctx,
+                size,
+                &traces,
+                &mut selected,
+                &mut reveal,
+                vec![],
+            ));
+            assert!(!reveal);
+            let reopened = draw_navigation_fixture(
+                &ctx,
+                size,
+                &traces,
+                &mut selected,
+                &mut reveal,
+                vec![egui::Event::PointerGone],
+            );
+            assert!(painted_text(&reopened, last).is_some());
+        }
+    }
+
+    #[test]
+    fn keyboard_focus_reveals_later_original_lanes_without_replaying() {
+        let viewports: Vec<_> = (0..18)
+            .map(|index| viewport_for(&format!("FDSN:XF_DEMO_{index:02}_H_H_Z")))
+            .collect();
+        let traces: Vec<_> = viewports
+            .iter()
+            .map(|viewport| Trace {
+                canonical_source: &viewport.canonical_source,
+                viewport,
+            })
+            .collect();
+        let last = &viewports.last().unwrap().canonical_source;
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let size = egui::vec2(768.0, 480.0);
+        let mut selected = None;
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut reached = false;
+        for index in 0..48 {
+            let events = if index < 2 {
+                vec![]
+            } else {
+                vec![key(egui::Key::Tab)]
+            };
+            let output =
+                draw_navigation_fixture(&ctx, size, &traces, &mut selected, &mut false, events);
+            let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+            if tree.nodes.iter().any(|(id, node)| {
+                *id == tree.focus && node.label().is_some_and(|label| label.contains(last))
+            }) {
+                let settled =
+                    draw_navigation_fixture(&ctx, size, &traces, &mut selected, &mut false, vec![]);
+                assert!(
+                    painted_text(&settled, last).is_some(),
+                    "focused original channel is clipped"
+                );
+                drop(draw_navigation_fixture(
+                    &ctx,
+                    size,
+                    &traces,
+                    &mut selected,
+                    &mut false,
+                    vec![key(egui::Key::Space)],
+                ));
+                assert_eq!(
+                    selected.as_ref(),
+                    Some(last),
+                    "Space must select the focused original channel"
+                );
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab never reached the last original channel");
     }
 
     #[test]

@@ -27,6 +27,11 @@ visible throughout the app.
 | **Sites** | Manage local monitored locations and inspect their separate references. | A nominal point or containing grid cell is not a qualified site-impact estimate. |
 | **Lineage** | Follow the original inputs and identities behind a result. | Revisions and different scientific tracks should stay distinguishable. |
 
+In **Waveforms**, scroll the channel lanes while session provenance stays below
+the plot. Tab moves focus through the original channels; Space selects the focused
+channel. **Open waveform** from an observation reveals that exact channel when its
+trace is available. You can then scroll elsewhere without losing the selection.
+
 ## Inspect the map without changing the science
 
 The map inspector can select an original arrival, direct-motion, source
