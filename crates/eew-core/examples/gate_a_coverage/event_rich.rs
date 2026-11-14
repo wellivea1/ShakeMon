@@ -3141,6 +3141,11 @@ mod tests {
             census["method_noise_learning_and_warmup_ranges_available"],
             diagnostics_enabled
         );
+        if diagnostics_enabled {
+            assert_eq!(census["pick_assessment_inputs_available"], true);
+        } else {
+            assert!(census.get("pick_assessment_inputs_available").is_none());
+        }
         let methods = census["methods"].as_array().ok_or("missing methods")?;
         assert_eq!(methods.len(), 2);
         let producer_frames = result["physical_export"]["frames"]
@@ -3207,6 +3212,22 @@ mod tests {
                             .as_u64()
                             .ok_or("missing supplied count")?
                     );
+                    let assessments = diagnostics
+                        .get("pick_assessments")
+                        .and_then(serde_json::Value::as_array);
+                    let originals = row["picks"].as_array().ok_or("missing picks")?;
+                    assert_eq!(assessments.map_or(0, Vec::len), originals.len());
+                    for (assessment, original) in assessments.into_iter().flatten().zip(originals) {
+                        assert_eq!(
+                            assessment["candidate_id"],
+                            original["product"]["candidate_id"]
+                        );
+                        assert_eq!(assessment["family"], original["product"]["family"]);
+                        assert_eq!(
+                            assessment["picker"],
+                            original["product"]["picker"]["algorithm"]
+                        );
+                    }
                 } else {
                     assert!(row.get("station_frame_diagnostics").is_none());
                 }

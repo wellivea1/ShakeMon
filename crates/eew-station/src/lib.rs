@@ -40,8 +40,8 @@ mod qualified_count;
 
 pub use diagnostics::{
     DeclinedPick, DeferredPick, DetectorObservationRange, DetectorSampleObservation,
-    DiscardedPendingCandidate, PickRefusal, RefusalNumericBits, STATION_FRAME_DIAGNOSTICS_SCHEMA,
-    StationFrameDiagnostics,
+    DiscardedPendingCandidate, PickAssessment, PickRefusal, RefusalNumericBits,
+    STATION_FRAME_DIAGNOSTICS_SCHEMA, StationFrameDiagnostics,
 };
 
 pub use qualified_count::{
@@ -1159,6 +1159,43 @@ where
             );
             match determination {
                 Ok(determination) => {
+                    if let Some(diagnostics) = diagnostics.as_mut() {
+                        diagnostics.pick_assessments.push(PickAssessment {
+                            candidate_id: candidate.candidate_id.clone(),
+                            family: determination.family,
+                            picker: determination.picker,
+                            previous_onset_index: match station.history {
+                                ArrivalHistory::First => None,
+                                ArrivalHistory::Subsequent {
+                                    previous_onset_index,
+                                } => Some(previous_onset_index),
+                            },
+                            first_crossing_index: candidate.first_crossing_index,
+                            refined_onset_index: determination.refinement.onset_index,
+                            energy_start_index: station.energy.oldest_index(),
+                            energy_end_index_inclusive: station.energy.latest_index,
+                            polarization,
+                            amplitude_evolution: evolution,
+                            p_path_first_motion: first_motion,
+                            polarization_bits_le: polarization.as_ref().ok().map(|p| {
+                                [
+                                    p.rectilinearity,
+                                    p.horizontality,
+                                    p.horizontal_energy_fraction,
+                                ]
+                                .map(f64::to_le_bytes)
+                            }),
+                            amplitude_evolution_bits_le: [
+                                evolution.horizontal_growth,
+                                evolution.vertical_growth,
+                            ]
+                            .map(f64::to_le_bytes),
+                            p_path_first_motion_bits_le: first_motion.map(|motion| {
+                                [motion.vertical_amplitude, motion.background_amplitude]
+                                    .map(f64::to_le_bytes)
+                            }),
+                        });
+                    }
                     let onset_utc = station
                         .energy
                         .time_at(determination.refinement.onset_index)?;
