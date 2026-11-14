@@ -51,21 +51,36 @@ const TOTAL_SECONDS: usize = 30;
 
 struct Scratch {
     directory: PathBuf,
+    _owner: tempfile::TempDir,
 }
 
 impl Scratch {
     fn new(name: &str) -> Result<Self, Box<dyn Error>> {
-        let directory = std::env::temp_dir().join(name);
-        drop(fs::remove_dir_all(&directory));
-        fs::create_dir_all(&directory)?;
-        Ok(Self { directory })
+        let owner = tempfile::Builder::new().prefix(name).tempdir()?;
+        Ok(Self {
+            directory: owner.path().to_path_buf(),
+            _owner: owner,
+        })
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.directory));
-    }
+#[test]
+fn scratch_fixtures_with_the_same_name_keep_independent_owned_files() -> Result<(), Box<dyn Error>>
+{
+    let first = Scratch::new("replay-reconstruction")?;
+    let marker = first.directory.join("owner.txt");
+    fs::write(&marker, b"first fixture")?;
+    let second = Scratch::new("replay-reconstruction")?;
+    assert_ne!(first.directory, second.directory);
+    assert_eq!(fs::read(&marker)?, b"first fixture");
+    let second_path = second.directory.clone();
+    drop(second);
+    assert!(!second_path.exists());
+    assert_eq!(fs::read(&marker)?, b"first fixture");
+    let first_path = first.directory.clone();
+    drop(first);
+    assert!(!first_path.exists());
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -708,6 +723,7 @@ fn prepared_detection_schedule_handoff_preserves_bodies_without_allocating()
     let directory = tempfile::tempdir()?;
     let scratch = Scratch {
         directory: directory.path().to_path_buf(),
+        _owner: directory,
     };
     let descriptor = write_session(&scratch, true)?;
     let mut verified = eew_backend::historical::verify_file_path(&descriptor)?;
@@ -4231,6 +4247,7 @@ fn a_terminal_seek_preserves_crossed_observed_policy_episodes() -> Result<(), Bo
     let directory = tempfile::tempdir()?;
     let scratch = Scratch {
         directory: directory.path().to_path_buf(),
+        _owner: directory,
     };
     let path = write_one_station_direct_policy_session(&scratch)?;
     let mut backend = service()?;
