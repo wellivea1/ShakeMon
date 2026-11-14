@@ -11,11 +11,18 @@ For existing local SeedLink captures, use the network-free
 multiple connection subscriptions and station-owned processing. Its explicitly
 authored processing clocks do not establish live latency or continuous operation.
 
+The explicit [regional provider adapter](reference/development-regional-ingress.md)
+pools compatible enabled finite profiles into one v4 connection per provider and
+dispatches real verified receipts to bounded station workers. It uses pinned local
+metadata and requires new run directories; it has no continuous/restart or warning
+qualification.
+
 ## Choose how far to process a capture
 
 | Mode | Entry point | Requirements / scope |
 | --- | --- | --- |
 | Raw capture | `eewctl provider capture` or `eewd --development-capture` | Enabled schema-4 development profile; finite raw capture |
+| Regional station processing | `eewd --development-regional PRIVATE_DESCRIPTOR` | Compatible finite v4 profiles, original pinned metadata and explicit station assignments |
 | Capture with metadata | `eewd --development-capture` | Also enable development StationXML |
 | Station processing | Add `--development-station-processing` | Pinned metadata and supported /5 processing inputs |
 | Local live-shadow service | `eewd --serve --development-live-shadow` | Finite capture plus metadata; separate from replay |

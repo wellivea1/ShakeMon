@@ -20,6 +20,7 @@ exact accepted fields and compatibility behavior.
 | Contract | Use it for |
 | --- | --- |
 | [Recorded regional ingress v1](recorded-regional-ingress.md) | Network-free multi-connection/station processing of verified captures with explicit authored clocks |
+| [Finite regional provider ingress v1](development-regional-ingress.md) | Pooled finite development connections, pinned metadata, bounded station workers and scoped failure |
 | [Direct-motion nowcast v2](../../schemas/direct-motion-nowcast/v2/README.md) | Original station inputs, computation/publication boundaries and live leases |
 | [Source revisions v3](../../schemas/source-revision/v3/README.md) | Development live source/arrival products and their validity |
 | [Station health v4](../../schemas/development-station-health/v4/README.md) | Source-processing health, alongside optional motion and direct-field summaries |

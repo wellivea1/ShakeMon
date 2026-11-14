@@ -155,7 +155,7 @@ impl Connection {
     }
 }
 
-fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(u64::try_from(maximum)? + 1)
@@ -257,34 +257,38 @@ impl RecordedRegionalConfig {
     }
 
     fn snapshots(&self) -> Result<Vec<AdmittedStationXmlSnapshot>> {
-        let limits = StationXmlLimits::default();
-        let mut total_bytes = 0_usize;
-        self.metadata
-            .iter()
-            .map(|metadata| {
-                let bytes = read_bounded(&metadata.path, limits.config().max_document_bytes)?;
-                total_bytes = total_bytes
-                    .checked_add(bytes.len())
-                    .context("metadata byte accounting overflow")?;
-                ensure!(
-                    total_bytes <= MAX_METADATA_TOTAL_BYTES,
-                    "combined metadata exceeds 64 MiB"
-                );
-                ensure!(hash(&bytes) == metadata.sha256, "metadata SHA-256 mismatch");
-                let profile =
-                    StationXmlAdmissionProfile::from_parser_identity(&metadata.parser_identity)?;
-                let provenance = StationXmlSnapshotProvenance::new(
-                    ProviderId::new(&metadata.provider_id)?,
-                    EndpointId::new(&metadata.endpoint_id)?,
-                    TransportSessionId::new(&metadata.session_id)?,
-                    metadata.retrieved_at,
-                    &metadata.source_url,
-                )?
-                .with_admission_profile(profile);
-                Ok(admit_stationxml(&bytes, provenance, limits)?)
-            })
-            .collect()
+        load_snapshots(&self.metadata)
     }
+}
+
+pub(crate) fn load_snapshots(metadata: &[Metadata]) -> Result<Vec<AdmittedStationXmlSnapshot>> {
+    let limits = StationXmlLimits::default();
+    let mut total_bytes = 0_usize;
+    metadata
+        .iter()
+        .map(|metadata| {
+            let bytes = read_bounded(&metadata.path, limits.config().max_document_bytes)?;
+            total_bytes = total_bytes
+                .checked_add(bytes.len())
+                .context("metadata byte accounting overflow")?;
+            ensure!(
+                total_bytes <= MAX_METADATA_TOTAL_BYTES,
+                "combined metadata exceeds 64 MiB"
+            );
+            ensure!(hash(&bytes) == metadata.sha256, "metadata SHA-256 mismatch");
+            let profile =
+                StationXmlAdmissionProfile::from_parser_identity(&metadata.parser_identity)?;
+            let provenance = StationXmlSnapshotProvenance::new(
+                ProviderId::new(&metadata.provider_id)?,
+                EndpointId::new(&metadata.endpoint_id)?,
+                TransportSessionId::new(&metadata.session_id)?,
+                metadata.retrieved_at,
+                &metadata.source_url,
+            )?
+            .with_admission_profile(profile);
+            Ok(admit_stationxml(&bytes, provenance, limits)?)
+        })
+        .collect()
 }
 
 /// Produces a fresh JSONL file, retaining each original normalization and native

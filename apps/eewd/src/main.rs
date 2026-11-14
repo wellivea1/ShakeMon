@@ -36,12 +36,17 @@ struct Cli {
 
     /// Process existing verified regional SeedLink captures without provider contact.
     /// Processing clocks/order are authored; this is not continuous or latency evidence.
-    #[arg(long, requires = "recorded_regional_output", conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing"])]
+    #[arg(long, requires = "recorded_regional_output", conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "development_regional"])]
     recorded_regional: Option<PathBuf>,
 
     /// New JSONL output retaining original input provenance and native station products.
     #[arg(long, requires = "recorded_regional")]
     recorded_regional_output: Option<PathBuf>,
+
+    /// Explicit finite regional provider run using enabled profiles and pinned metadata.
+    /// Real transport clocks remain unqualified; no warning delivery or restart resume.
+    #[arg(long, conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
+    development_regional: Option<PathBuf>,
 
     /// Execute one explicitly configured finite development provider capture.
     #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
@@ -138,7 +143,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let development = cli.development_capture || cli.development_live_shadow;
+    let development = cli.development_capture
+        || cli.development_live_shadow
+        || cli.development_regional.is_some();
     let outcome = runtime.block_on(run(cli));
     if development {
         runtime.shutdown_timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
@@ -173,6 +180,37 @@ fn initialize_tracing() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(path) = &cli.development_regional {
+        let current_directory = env::current_dir().context("determine current directory")?;
+        let context =
+            ConfigValidationContext::from_process(find_repository_root(&current_directory))?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let interrupt = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                stop.send_replace(true);
+            }
+        });
+        let result = eewd::development_regional::run(
+            path,
+            &context,
+            serve::development_producer()?,
+            Arc::new(eew_core::SystemClock::new()),
+            shutdown,
+        )
+        .await;
+        interrupt.abort();
+        let summary = result?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&summary)?
+        )?;
+        anyhow::ensure!(
+            summary["status"] == "stopped",
+            "regional development run failed; retained result records the limits and outcome"
+        );
+        return Ok(());
+    }
     if let Some(path) = &cli.recorded_regional {
         let output = cli
             .recorded_regional_output
@@ -405,6 +443,29 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn regional_provider_mode_is_explicit_and_excludes_other_daemon_modes() {
+        let base = ["eewd", "--development-regional", "private.json"];
+        assert!(Cli::try_parse_from(base).is_ok());
+        for flag in [
+            "--serve",
+            "--dry-run",
+            "--development-capture",
+            "--development-station-processing",
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain([flag])).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain([
+                "--recorded-regional",
+                "recorded.json",
+                "--recorded-regional-output",
+                "out.jsonl"
+            ]))
+            .is_err()
+        );
+    }
 
     #[test]
     fn recorded_regional_requires_a_new_output_and_excludes_provider_modes() {

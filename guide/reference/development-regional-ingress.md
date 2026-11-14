@@ -1,0 +1,152 @@
+# Finite regional development ingress v1
+
+[Bounded live development](../live-development.md) · [Contract reference](README.md)
+
+`eewd --development-regional PRIVATE_DESCRIPTOR.json` runs explicitly enabled
+finite development profiles through the production v4 connector, immutable raw
+capture, pinned normalization and station-owned native /5 processing. It opens
+one pooled connection per declared provider. This mode remains experimental;
+external warnings and automated protective action are disabled.
+
+Use [recorded regional ingress](recorded-regional-ingress.md) for existing local
+captures without provider contact. The regional provider mode requires actual
+provider permission, reviewed terms and retention records in each original
+schema-4 profile. It does not expand registered RT0 activation authority.
+
+## Descriptor
+
+The strict JSON schema identity is `eew.development-regional/1`. Unknown fields
+are refused. Paths to original TOML and metadata files are absolute; hashes are
+lowercase SHA-256 of their original bytes.
+
+```json
+{
+  "schema_version": "eew.development-regional/1",
+  "format": "mini_seed3",
+  "connections": [
+    {
+      "id": "provider_a",
+      "profiles": [
+        { "path": "ABSOLUTE_STATION_PROFILE.toml", "sha256": "ORIGINAL_SHA256" }
+      ]
+    }
+  ],
+  "stations": [
+    { "network": "XF", "station": "REG01", "selected_connection": "provider_a" }
+  ],
+  "metadata": [
+    {
+      "path": "ABSOLUTE_ORIGINAL_STATIONXML.xml",
+      "sha256": "ORIGINAL_SHA256",
+      "provider_id": "original-metadata-provider",
+      "endpoint_id": "original-metadata-endpoint",
+      "session_id": "original-metadata-session",
+      "retrieved_at": 1800000000000000000,
+      "source_url": "https://metadata.invalid/original.xml",
+      "parser_identity": "ORIGINAL_ADMISSION_PARSER_IDENTITY"
+    }
+  ],
+  "metadata_rights_reference": "Reviewed terms for the original metadata",
+  "station_queue_capacity": 4
+}
+```
+
+Placeholders are intentionally unusable. `format` is `mini_seed2` or
+`mini_seed3`; one representation is requested, avoiding duplicate representations
+of the same physical stream. Each original profile must already pass its existing
+finite development readiness checks, use v4, and disable per-station live
+StationXML retrieval. The original exact legacy selector intent `00_HHZ.D` is
+translated by this new consumer to the FDSN wire selector `00_H_H_Z.2D` or
+`00_H_H_Z.3D`. Original config bytes and legacy execution/readers are unchanged.
+This adapter inherits schema 4's two-character location limitation. The recorded
+adapter separately supports blank locations.
+
+One connection permits 1–64 original station profiles with identical provider,
+endpoint, transport/frame/timeouts, retry, finite policy, capture queue and
+terms/retention settings. Duplicate stations in a connection are refused. There
+are at most eight connections, 128 original profiles, 64 physical station owners,
+and one connection per provider and endpoint. Every subscription needs a station
+owner; its selected connection must subscribe to it. A secondary connection can
+be inspected for exact redundant equivalence but cannot replace the primary.
+
+The first profile in each connection supplies its new run directory and raw
+capture root. Other original profile run paths are not created. Every run parent
+must already exist outside Git; atomic directory creation refuses reuse, aliases
+and concurrent ownership. Metadata admission and all profile/assignment checks
+precede provider contact. Pinned snapshots retain original bytes, provenance,
+parser identity, epochs, response and units. No metadata network request or
+freshness qualification is performed in this mode.
+
+## Capture, processing and pressure
+
+Each connection independently negotiates all its stations and reconnects using
+durable per-station cursors. Original provider, endpoint, actual transport session,
+wire sequence, frame bytes and once-stamped receipt clocks remain in the released
+raw capture v1 objects. The raw writer persists and reads back before station
+dispatch. This capture-first adapter does not remove persistence latency.
+
+For the new pooled mode, only a byte-identical repeat of the latest station
+sequence is skipped. Changed resume overlaps and older unproved overlaps are
+retained when their transport identity is new. Reusing one identity with changed
+bytes in the same session reaches the existing immutable-collision refusal; it
+stops the connection and remains an unresolved frame, never an overwrite or a
+duplicate success. An unsubscribed wire station is retained with an explicit
+unrouted hash identity, without a physical station, cursor or scientific admission.
+Numerical sequence discontinuity alone does not establish sample loss.
+
+Station reference queues have the configured capacity, 1–64, plus at most one
+in-flight record per station. Two science slots run blocking work outside the
+async executor. Each physical station owns its processor, selected input cache,
+normalization cursors and failure state. Native products are written incrementally
+and are not accumulated into a lifetime output vector.
+
+Full primary queues, primary normalization refusal, connection failure and
+excluded input invalidate only stations selected from that connection. A reserved
+generation counter cannot be hidden by a full queue. Queued older generations and
+results overtaken by invalidation are withheld. Redundant queue loss cannot reset
+the primary. Global receipt/processing clock or raw-integrity failure stops all
+connections and withholds subsequent native results. Observed queue residence and
+receipt-to-processing intervals are monotonic host measurements; they do not
+qualify source clocks, sample age or warning latency.
+
+The separate journal queue holds 128 records. Its dedicated writer checks a
+64 MiB total / 8 MiB line bound and the configured storage stop floor. Journal
+pressure/failure explicitly stops the run. Raw capture retains its original
+duration, record, received-frame, byte, file, storage, retry and deadline limits;
+none are raised by pooling. Station/capture/journal drains have a five-second
+observation limit. Timed-out workers have an unknown outcome, not a fabricated
+completion or zero loss.
+
+## Retained output and scope
+
+Every connection writes immutable `start.json`, `regional-config.json`, original
+`station-profile-N.toml`, `raw/` objects and `connection-result.json` in its new
+run directory. The first connection additionally retains original
+`metadata-N.xml`, `regional.jsonl` and `result.json`. The journal contains original
+capture events, scoped refusals/resets, admitted normalization summaries, native
+products and finalization. New start/result identities are
+`eew.development-regional.start/1` and `eew.development-regional.result/1`.
+
+The pooled acquisition summary is `eew.seedlink.capture.summary/4` with execution
+mode `development_regional_provider`. Its `durable_resume_sequences` maps wire
+station IDs to durable cursors; the legacy scalar is null. Nonzero
+`unrouted_captured_frames` and `retained_unproved_overlap_frames` count retained
+input. Old empty/zero fields remain omitted in legacy summary serialization.
+Connection results retain observed received/captured/overlap/excluded counters,
+including on acquisition error, and reconcile durable counts by read-back.
+
+The regional result distinguishes connection-local failures from a global
+`authority_failure`, station counters/runtime summaries and journal outcome.
+`stopped` describes a successfully recorded finite stop, including exhausted
+transport retries with explicit unknown disconnect loss. `failed` describes an
+application, persistence, authority or drain failure. Missing result or journal
+finalization means incomplete evidence. Run start, journal and result bind the
+original descriptor; native scientific producer configuration identities remain.
+
+This is a finite development consumer, not continuous state retirement, restart
+reconstruction, automatic failover, source association, policy, delivery or live
+client integration. Receipt UTC remains `unqualified_host_utc`; data age,
+complete exposure, continuous operation and operational qualification are false.
+Historical sample UTC does not turn a real provider run into synthetic input.
+Retention remains operator-owned, with no automatic deletion, upload or public
+redistribution authority.

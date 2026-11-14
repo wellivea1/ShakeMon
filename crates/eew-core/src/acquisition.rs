@@ -11,6 +11,7 @@ use eew_ingest::{
     SequenceTracker, TransportSecurityState, admit_seedlink_waveform, connect_seedlink,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -28,6 +29,10 @@ use crate::{
 
 const MAX_CAPTURE_COMMAND_FRAMES: u64 = 4_096;
 const MAX_SUMMARY_STREAMS: usize = 256;
+
+fn zero_u64(value: &u64) -> bool {
+    *value == 0
+}
 
 /// Validated finite policy and read-only storage monitor for one acquisition run.
 pub struct SeedLinkCaptureRunSafety {
@@ -188,6 +193,16 @@ pub enum SeedLinkCaptureEvent {
         capture: Box<CaptureReceipt>,
         waveform: WaveformObservation,
     },
+    /// A complete frame outside the configured wire-station contexts was still
+    /// durably retained. No station sequence or physical identity is inferred.
+    CapturedUnrouted {
+        provider_id: String,
+        endpoint_id: String,
+        session_id: String,
+        wire_station_id: Option<String>,
+        wire_sequence: u64,
+        capture: Box<CaptureReceipt>,
+    },
     /// A duplicate or reordered overlap was deliberately not submitted again.
     OverlapSkipped {
         session_id: String,
@@ -278,6 +293,12 @@ pub struct SeedLinkCaptureSummary {
     pub transport_failures: u64,
     pub reconnects_scheduled: u64,
     pub durable_resume_sequence: Option<u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub durable_resume_sequences: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "zero_u64")]
+    pub unrouted_captured_frames: u64,
+    #[serde(skip_serializing_if = "zero_u64")]
+    pub retained_unproved_overlap_frames: u64,
     pub latest_data_age_nanos_by_stream: BTreeMap<String, u64>,
     pub summary_stream_capacity_exceeded: u64,
     pub complete_exposure: bool,
@@ -338,6 +359,9 @@ impl SeedLinkCaptureSummary {
             transport_failures: 0,
             reconnects_scheduled: 0,
             durable_resume_sequence: None,
+            durable_resume_sequences: BTreeMap::new(),
+            unrouted_captured_frames: 0,
+            retained_unproved_overlap_frames: 0,
             latest_data_age_nanos_by_stream: BTreeMap::new(),
             summary_stream_capacity_exceeded: 0,
             complete_exposure: false,
@@ -368,6 +392,8 @@ pub enum AcquisitionError {
     PersistenceDeadline,
     #[error("provider execution requires an enabled schema-4 development profile")]
     DevelopmentConfigurationRequired,
+    #[error(transparent)]
+    RegionalConfiguration(#[from] crate::ConfigError),
     #[error("bounded capture frame limit must be between 1 and {maximum}, not {actual}")]
     InvalidFrameLimit { actual: u64, maximum: u64 },
     #[error("capture-run accounting overflowed field `{field}`")]
@@ -647,6 +673,39 @@ where
     .await
 }
 
+/// The regional daemon pools only already enabled finite development profiles.
+/// It retains the existing policy, storage checks, shutdown and real-provider
+/// execution class while selecting an explicit conforming v4 wire format.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_development_regional_seedlink_capture<F>(
+    configs: &[crate::ValidatedConfig],
+    format: crate::DevelopmentSeedLinkFormat,
+    pipeline: &PipelineClient,
+    clock: &dyn Clock,
+    storage_monitor: Arc<dyn CaptureStorageMonitor>,
+    shutdown: watch::Receiver<bool>,
+    observe: F,
+) -> Result<SeedLinkCaptureSummary, AcquisitionError>
+where
+    F: FnMut(&SeedLinkCaptureEvent),
+{
+    let profile = ValidatedSeedLinkProvider::multiplexed_development(configs, format)?;
+    let policy = *configs[0]
+        .capture_run_policy()
+        .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
+    run_seedlink_capture_inner(
+        &profile,
+        pipeline,
+        clock,
+        SeedLinkCaptureRunSafety::new(policy, storage_monitor),
+        SeedLinkCaptureLimit::continuous(),
+        shutdown,
+        observe,
+        true,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_seedlink_capture_inner<F>(
     profile: &ValidatedSeedLinkProvider,
@@ -661,14 +720,25 @@ async fn run_seedlink_capture_inner<F>(
 where
     F: FnMut(&SeedLinkCaptureEvent),
 {
+    if profile.is_multiplexed_development() && !development {
+        return Err(AcquisitionError::DevelopmentConfigurationRequired);
+    }
     let policy = safety.policy;
     let (mut guard, preflight) = CaptureRunGuard::start(policy, safety.storage_monitor)?;
     let mut summary =
         SeedLinkCaptureSummary::new(policy, profile.reconnect().maximum_attempts(), preflight);
     if development {
-        summary.schema_version = "eew.seedlink.capture.summary/3";
+        summary.schema_version = if profile.is_multiplexed_development() {
+            "eew.seedlink.capture.summary/4"
+        } else {
+            "eew.seedlink.capture.summary/3"
+        };
         summary.development = Some(DevelopmentCaptureContext {
-            execution_mode: "development_provider",
+            execution_mode: if profile.is_multiplexed_development() {
+                "development_regional_provider"
+            } else {
+                "development_provider"
+            },
             provider_contact_attempted: false,
             receipt_clock_quality: "unqualified_host_utc",
             clock_offset_nanos: None,
@@ -687,7 +757,11 @@ where
     });
     let mut timers = CaptureRunTimers::new(policy);
     let mut resume = ResumeState::new(profile.session());
-    let mut sequences = SequenceTracker::new(profile.session().protocol(), 1)?;
+    let mut sequences = SequenceTracker::new(
+        profile.session().protocol(),
+        profile.session().subscriptions().len(),
+    )?;
+    let mut latest_payload = BTreeMap::new();
     let mut reconnect = ReconnectSchedule::new(profile.reconnect());
     let mut connection_attempt = 0_u64;
     let mut capture_sink = pipeline.clone();
@@ -796,6 +870,7 @@ where
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -920,6 +995,7 @@ async fn capture_session<S, F, C>(
     session: &mut SeedLinkSession<S>,
     resume: &mut ResumeState,
     sequences: &mut SequenceTracker,
+    latest_payload: &mut BTreeMap<String, [u8; 32]>,
     summary: &mut SeedLinkCaptureSummary,
     shutdown: &mut watch::Receiver<bool>,
     timers: &mut CaptureRunTimers,
@@ -931,11 +1007,6 @@ where
     F: FnMut(&SeedLinkCaptureEvent),
     C: AcquisitionCaptureSink,
 {
-    let station_id = format!(
-        "{}_{}",
-        profile.station_key().network(),
-        profile.station_key().station()
-    );
     loop {
         if let Some(context) = &summary.development
             && (summary.received_frames >= context.maximum_received_frames
@@ -1002,16 +1073,39 @@ where
                 .saturating_add(u64::try_from(frame.raw_bytes().len()).unwrap_or(u64::MAX));
         }
         let tracker_before = sequences.clone();
-        let disposition = sequences.observe(&station_id, frame.sequence())?;
-        if matches!(
+        let station_key = if profile.is_multiplexed_development() {
+            profile
+                .session()
+                .subscriptions()
+                .iter()
+                .find(|s| {
+                    frame.station_id()
+                        == Some(format!("{}_{}", s.key().network(), s.key().station()).as_str())
+                })
+                .map(|s| s.key().clone())
+        } else {
+            Some(profile.station_key().clone())
+        };
+        let station_id = station_key
+            .as_ref()
+            .map(|s| format!("{}_{}", s.network(), s.station()));
+        let disposition = station_id
+            .as_ref()
+            .map(|s| sequences.observe(s, frame.sequence()))
+            .transpose()?;
+        let overlap = matches!(
             disposition,
-            SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. }
-        ) {
+            Some(SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. })
+        );
+        let payload_hash: [u8; 32] = Sha256::digest(frame.raw_bytes()).into();
+        let proved_repeat = matches!(disposition, Some(SequenceDisposition::Duplicate { .. }))
+            && station_id.as_ref().and_then(|s| latest_payload.get(s)) == Some(&payload_hash);
+        if overlap && (!profile.is_multiplexed_development() || proved_repeat) {
             summary.skipped_overlaps = summary.skipped_overlaps.saturating_add(1);
             observe(&SeedLinkCaptureEvent::OverlapSkipped {
                 session_id: session_id.as_str().to_owned(),
                 wire_sequence: frame.sequence(),
-                sequence: disposition,
+                sequence: disposition.ok_or(SequenceError::InvalidStationId)?,
             });
             continue;
         }
@@ -1053,11 +1147,19 @@ where
             return Ok(SessionEnd::RunSafety(reason));
         }
 
+        let source_identity = if !profile.is_multiplexed_development() {
+            profile.source_identity().clone()
+        } else if let Some(key) = &station_key {
+            profile.subscription_identity(key)?
+        } else {
+            let source = format!("SEEDLINK_UNROUTED:{:x}", Sha256::digest(frame.raw_bytes()));
+            eew_domain::SourceIdentity::new(&source, &source)?
+        };
         let identity = RecordIdentity::new(
             profile.provider_id().clone(),
             profile.endpoint_id().clone(),
             session_id.clone(),
-            profile.source_identity().clone(),
+            source_identity.clone(),
             RecordSequence::new(frame.sequence())?,
         );
         let record = RawTransportRecord::new(
@@ -1086,16 +1188,31 @@ where
                 return Err(error);
             }
         };
-        let cursor = sequences
-            .highest_seen(&station_id)
-            .ok_or(SequenceError::InvalidStationId)?;
-        resume.set_cursor(profile.session(), profile.station_key(), cursor)?;
-        summary.durable_resume_sequence = Some(cursor);
+        if let (Some(key), Some(station_id)) = (&station_key, &station_id) {
+            let cursor = sequences
+                .highest_seen(station_id)
+                .ok_or(SequenceError::InvalidStationId)?;
+            resume.set_cursor(profile.session(), key, cursor)?;
+            if profile.is_multiplexed_development() {
+                if !overlap {
+                    latest_payload.insert(station_id.clone(), payload_hash);
+                }
+                summary
+                    .durable_resume_sequences
+                    .insert(station_id.clone(), cursor);
+            } else {
+                summary.durable_resume_sequence = Some(cursor);
+            }
+        }
         summary.captured_frames = summary.captured_frames.checked_add(1).ok_or(
             AcquisitionError::RunAccountingOverflow {
                 field: "captured_frames",
             },
         )?;
+        if overlap {
+            summary.retained_unproved_overlap_frames =
+                summary.retained_unproved_overlap_frames.saturating_add(1);
+        }
         summary.captured_original_payload_bytes = summary
             .captured_original_payload_bytes
             .checked_add(original_payload_bytes)
@@ -1103,31 +1220,47 @@ where
                 field: "captured_original_payload_bytes",
             })?;
         match disposition {
-            SequenceDisposition::Discontinuity { .. } => {
+            Some(SequenceDisposition::Discontinuity { .. }) => {
                 summary.sequence_discontinuities =
                     summary.sequence_discontinuities.saturating_add(1);
             }
-            SequenceDisposition::Reset { .. } => {
+            Some(SequenceDisposition::Reset { .. }) => {
                 summary.sequence_resets = summary.sequence_resets.saturating_add(1);
             }
-            SequenceDisposition::LegacyV3Wrap { .. } => {
+            Some(SequenceDisposition::LegacyV3Wrap { .. }) => {
                 summary.legacy_v3_wraps = summary.legacy_v3_wraps.saturating_add(1);
             }
-            SequenceDisposition::First { .. } | SequenceDisposition::Contiguous { .. } => {}
-            SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. } => {}
+            Some(SequenceDisposition::First { .. } | SequenceDisposition::Contiguous { .. }) => {}
+            Some(SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. }) => {
+            }
+            None => {
+                summary.unrouted_captured_frames =
+                    summary.unrouted_captured_frames.saturating_add(1);
+            }
         }
-        let waveform = observe_waveform(profile, &frame, reading.utc, summary);
-        observe(&SeedLinkCaptureEvent::Captured {
-            provider_id: profile.provider_id().as_str().to_owned(),
-            endpoint_id: profile.endpoint_id().as_str().to_owned(),
-            session_id: session_id.as_str().to_owned(),
-            configured_subscription: profile.source_identity().original().to_owned(),
-            wire_station_id: frame.station_id().map(str::to_owned),
-            wire_sequence: frame.sequence(),
-            sequence: disposition,
-            capture: Box::new(capture),
-            waveform,
-        });
+        if let Some(sequence) = disposition {
+            let waveform = observe_waveform(profile, &frame, reading.utc, summary);
+            observe(&SeedLinkCaptureEvent::Captured {
+                provider_id: profile.provider_id().as_str().to_owned(),
+                endpoint_id: profile.endpoint_id().as_str().to_owned(),
+                session_id: session_id.as_str().to_owned(),
+                configured_subscription: source_identity.original().to_owned(),
+                wire_station_id: frame.station_id().map(str::to_owned),
+                wire_sequence: frame.sequence(),
+                sequence,
+                capture: Box::new(capture),
+                waveform,
+            });
+        } else {
+            observe(&SeedLinkCaptureEvent::CapturedUnrouted {
+                provider_id: profile.provider_id().as_str().to_owned(),
+                endpoint_id: profile.endpoint_id().as_str().to_owned(),
+                session_id: session_id.as_str().to_owned(),
+                wire_station_id: frame.station_id().map(str::to_owned),
+                wire_sequence: frame.sequence(),
+                capture: Box::new(capture),
+            });
+        }
         match guard.check_storage(summary.captured_frames) {
             Ok(check) => {
                 if let Some(reason) =
@@ -1160,9 +1293,24 @@ fn observe_waveform(
         }
     };
     let stream = admitted.source().source().canonical().to_owned();
-    if admitted.source().network() != profile.station_key().network()
-        || admitted.source().station() != profile.station_key().station()
-    {
+    let subscription = profile.session().subscriptions().iter().find(|s| {
+        s.key().network() == admitted.source().network()
+            && s.key().station() == admitted.source().station()
+    });
+    let legacy_mismatch = !profile.is_multiplexed_development()
+        && (admitted.source().network() != profile.station_key().network()
+            || admitted.source().station() != profile.station_key().station());
+    let wire_mismatch = profile.is_multiplexed_development()
+        && frame.station_id()
+            != Some(
+                format!(
+                    "{}_{}",
+                    admitted.source().network(),
+                    admitted.source().station()
+                )
+                .as_str(),
+            );
+    if subscription.is_none() || legacy_mismatch || wire_mismatch {
         return WaveformObservation::Unavailable {
             stream: Some(stream),
             reason: "decoded waveform station differs from the configured subscription".to_owned(),
@@ -1175,13 +1323,28 @@ fn observe_waveform(
                 format!("{}{}.D", source.location(), source.channel())
             }
             eew_ingest::SeedLinkProtocol::V4 => {
-                format!("{}_{}.D", source.location(), source.channel())
+                if profile.is_multiplexed_development() {
+                    let suffix = match frame.format() {
+                        eew_ingest::SeedLinkPayloadFormat::MiniSeed2 => "2D",
+                        eew_ingest::SeedLinkPayloadFormat::MiniSeed3 => "3D",
+                        _ => {
+                            return WaveformObservation::Unavailable {
+                                stream: Some(stream),
+                                reason: "unsupported regional waveform format".to_owned(),
+                            };
+                        }
+                    };
+                    let prefix = format!("FDSN:{}_{}_", source.network(), source.station());
+                    let Some(stream_id) = source.source().canonical().strip_prefix(&prefix) else {
+                        return WaveformObservation::Unavailable {stream:Some(stream),reason:"regional canonical source does not contain the exact station prefix".to_owned()};
+                    };
+                    format!("{stream_id}.{suffix}")
+                } else {
+                    format!("{}_{}.D", source.location(), source.channel())
+                }
             }
         };
-        if !profile.session().subscriptions()[0]
-            .selectors()
-            .contains(&selector)
-        {
+        if !subscription.is_some_and(|s| s.selectors().contains(&selector)) {
             return WaveformObservation::Unavailable {
                 stream: Some(stream),
                 reason:
@@ -1750,6 +1913,7 @@ mod tests {
         )?;
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(profile, &resume, "DATA", vec![exact_frame]).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
@@ -1762,6 +1926,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -1809,6 +1974,7 @@ mod tests {
         )?;
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(profile, &resume, "DATA", vec![exact_frame]).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
@@ -1821,6 +1987,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -1875,6 +2042,7 @@ mod tests {
         )?;
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(profile, &resume, "DATA", vec![exact_frame]).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
@@ -1887,6 +2055,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -1935,6 +2104,7 @@ mod tests {
         )?;
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
 
@@ -1948,6 +2118,7 @@ mod tests {
             &mut first,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -1968,6 +2139,7 @@ mod tests {
             &mut second,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2020,6 +2192,7 @@ mod tests {
         )?;
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(profile, &resume, "DATA", vec![exact_frame]).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
@@ -2032,6 +2205,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2076,6 +2250,7 @@ mod tests {
         let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(profile, &resume, "DATA", vec![exact_frame.clone()]).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let session_id = TransportSessionId::new("fixture-session-1")?;
@@ -2089,6 +2264,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2152,6 +2328,7 @@ mod tests {
         });
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(
             profile,
             &resume,
@@ -2169,6 +2346,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2195,6 +2373,7 @@ mod tests {
         let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(profile, &resume, "DATA", Vec::new()).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
@@ -2207,6 +2386,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2236,6 +2416,7 @@ mod tests {
         let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut malformed = vec![0_u8; 17];
         malformed[..2].copy_from_slice(b"SE");
         malformed[2] = b'?';
@@ -2251,6 +2432,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2283,6 +2465,7 @@ mod tests {
         let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(
             profile,
             &resume,
@@ -2300,6 +2483,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2334,6 +2518,7 @@ mod tests {
         let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let (mut session, release_sender, server_task) = holding_session(profile, &resume).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let session_id = TransportSessionId::new("fixture-duration-stop")?;
@@ -2349,6 +2534,7 @@ mod tests {
                 &mut session,
                 &mut resume,
                 &mut sequences,
+                &mut latest_payload,
                 &mut summary,
                 &mut shutdown,
                 &mut timers,
@@ -2387,6 +2573,7 @@ mod tests {
         let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let (mut session, release_sender, server_task) = holding_session(profile, &resume).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let session_id = TransportSessionId::new("fixture-periodic-capacity-stop")?;
@@ -2403,6 +2590,7 @@ mod tests {
                 &mut session,
                 &mut resume,
                 &mut sequences,
+                &mut latest_payload,
                 &mut summary,
                 &mut shutdown,
                 &mut timers,
@@ -2453,6 +2641,7 @@ mod tests {
         let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let mut session = session(profile, &resume, "DATA", vec![exact_frame.clone()]).await?;
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let session_id = TransportSessionId::new("fixture-excluded-capacity")?;
@@ -2466,6 +2655,7 @@ mod tests {
             &mut session,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2510,6 +2700,7 @@ mod tests {
         let mut client = pipeline.client();
         let mut resume = ResumeState::new(profile.session());
         let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
         let (_shutdown_sender, mut shutdown) = watch::channel(false);
         let mut events = Vec::new();
 
@@ -2523,6 +2714,7 @@ mod tests {
             &mut first,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,
@@ -2549,6 +2741,7 @@ mod tests {
             &mut second,
             &mut resume,
             &mut sequences,
+            &mut latest_payload,
             &mut summary,
             &mut shutdown,
             &mut timers,

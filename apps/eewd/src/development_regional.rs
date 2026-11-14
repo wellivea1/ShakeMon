@@ -1,0 +1,1181 @@
+//! Explicit finite regional development ingress. Original enabled station
+//! profiles retain their provider/rights/storage limits; compatible subscriptions
+//! share one v4 connection. Durable capture precedes bounded station dispatch.
+//! This is neither continuous qualification nor a restart checkpoint.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::{BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc as synchronous,
+    },
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use eew_capture::{
+    CaptureReceipt, CaptureStorage, FilesystemCaptureStorage, verify_capture_directory_bounded,
+    verify_manifest_file,
+};
+use eew_core::{
+    Clock, ClockError, ClockReading, ConfigValidationContext, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+    DevelopmentCaptureObservations, DevelopmentSeedLinkFormat, GroundworkPipeline,
+    MAX_CONFIGURATION_BYTES, SeedLinkCaptureEvent, SeedLinkIngressConnection, ValidatedConfig,
+    ValidatedSeedLinkProvider, find_repository_root, run_development_regional_seedlink_capture,
+};
+use eew_ingest::{
+    AdmittedStationXmlSnapshot, SeedLinkSessionConfig, SeedLinkStationKey, SequenceDisposition,
+};
+use eew_protocol::ProducerIdentity;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, mpsc, watch};
+
+use crate::{
+    recorded_regional::{Metadata, Station, load_snapshots, read_bounded},
+    regional_station::{RegionalDeliveryDisposition, RegionalStationRuntime},
+};
+
+pub const DEVELOPMENT_REGIONAL_SCHEMA: &str = "eew.development-regional/1";
+const MAX_CONNECTIONS: usize = 8;
+const MAX_PROFILES: usize = 128;
+const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+const JOURNAL_QUEUE_CAPACITY: usize = 128;
+const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JOURNAL_LINE_BYTES: usize = 8 * 1024 * 1024;
+const SCIENTIFIC_WORKERS: usize = 2;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionalConfig {
+    pub schema_version: String,
+    pub format: DevelopmentSeedLinkFormat,
+    pub connections: Vec<Connection>,
+    pub stations: Vec<Station>,
+    pub metadata: Vec<Metadata>,
+    pub metadata_rights_reference: String,
+    pub station_queue_capacity: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connection {
+    pub id: String,
+    pub profiles: Vec<Profile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+struct PreparedConnection {
+    id: String,
+    configs: Vec<ValidatedConfig>,
+    profile: ValidatedSeedLinkProvider,
+    original_profiles: usize,
+    diagnostics: Arc<FilesystemCaptureStorage>,
+    storage: Arc<FilesystemCaptureStorage>,
+}
+
+struct Authority {
+    failure: Mutex<Option<String>>,
+    stop: watch::Sender<bool>,
+}
+
+impl Authority {
+    fn fail(&self, reason: impl Into<String>) {
+        if let Ok(mut failure) = self.failure.lock() {
+            failure.get_or_insert_with(|| reason.into());
+        }
+        self.stop.send_replace(true);
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.failure.lock().map_or_else(
+            |_| Some("regional authority state poisoned".to_owned()),
+            |failure| failure.clone(),
+        )
+    }
+}
+
+/// Serialize clock reads across station workers before observing their order.
+/// Locking after a read could mistake scheduling order for a clock regression.
+struct AuthorityClock {
+    inner: Arc<dyn Clock>,
+    last: Mutex<Option<eew_domain::MonotonicTimestamp>>,
+    authority: Arc<Authority>,
+}
+
+impl Clock for AuthorityClock {
+    fn now(&self) -> std::result::Result<ClockReading, ClockError> {
+        let mut last = self.last.lock().map_err(|_| {
+            self.authority.fail("regional clock state poisoned");
+            ClockError::Poisoned
+        })?;
+        let reading = self.inner.now().inspect_err(|error| {
+            self.authority.fail(format!("regional clock: {error}"));
+        })?;
+        if last.is_some_and(|last| reading.monotonic < last) {
+            self.authority
+                .fail("regional authority monotonic clock moved backwards");
+            return Err(ClockError::MonotonicMovedBackwards);
+        }
+        *last = Some(reading.monotonic);
+        Ok(reading)
+    }
+}
+
+#[derive(Clone)]
+struct Journal {
+    sender: synchronous::SyncSender<Value>,
+    sealed: Arc<AtomicBool>,
+    authority: Arc<Authority>,
+}
+
+impl Journal {
+    fn emit(&self, value: Value) {
+        if self.sealed.load(Ordering::Acquire) {
+            self.authority
+                .fail("regional journal finalized; late result withheld");
+            return;
+        }
+        if self.sender.try_send(value).is_err() {
+            self.authority
+                .fail("regional journal unavailable or queue capacity exhausted");
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct JournalSummary {
+    lines_written: u64,
+    bytes_written: usize,
+    failure: Option<String>,
+}
+
+fn start_journal(
+    path: &Path,
+    minimum_free_bytes: u64,
+    authority: Arc<Authority>,
+) -> Result<(Journal, thread::JoinHandle<JournalSummary>)> {
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let directory = path
+        .parent()
+        .context("regional journal directory")?
+        .to_path_buf();
+    let (sender, receiver) = synchronous::sync_channel::<Value>(JOURNAL_QUEUE_CAPACITY);
+    let sealed = Arc::new(AtomicBool::new(false));
+    let journal = Journal {
+        sender,
+        sealed: sealed.clone(),
+        authority: authority.clone(),
+    };
+    // A dedicated writer never occupies an async executor or a scientific slot.
+    let worker = thread::Builder::new()
+        .name("eew-regional-journal".to_owned())
+        .spawn(move || {
+            let mut output = BufWriter::new(file);
+            let mut summary = JournalSummary {
+                lines_written: 0,
+                bytes_written: 0,
+                failure: None,
+            };
+            let outcome = (|| -> Result<()> {
+                loop {
+                    let value = match receiver.recv_timeout(Duration::from_millis(100)) {
+                        Ok(value) => value,
+                        Err(synchronous::RecvTimeoutError::Timeout)
+                            if !sealed.load(Ordering::Acquire) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let mut bytes = serde_json::to_vec(&value)?;
+                    bytes.push(b'\n');
+                    ensure!(
+                        bytes.len() <= MAX_JOURNAL_LINE_BYTES,
+                        "regional journal line capacity"
+                    );
+                    ensure!(
+                        summary.bytes_written.saturating_add(bytes.len()) <= MAX_JOURNAL_BYTES,
+                        "regional journal byte capacity"
+                    );
+                    ensure!(
+                        fs4::available_space(&directory)?
+                            >= minimum_free_bytes.saturating_add(bytes.len() as u64),
+                        "regional journal storage pressure"
+                    );
+                    output.write_all(&bytes)?;
+                    output.flush()?;
+                    summary.bytes_written += bytes.len();
+                    summary.lines_written += 1;
+                }
+                output.flush()?;
+                output.get_ref().sync_all()?;
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                summary.failure = Some(error.to_string());
+                authority.fail("regional journal write failed");
+            }
+            summary
+        })?;
+    Ok((journal, worker))
+}
+
+#[derive(Clone)]
+struct StationRoute {
+    sender: mpsc::Sender<Delivery>,
+    generation: Arc<AtomicU64>,
+    queue_drops: Arc<AtomicU64>,
+    selected_connection: String,
+}
+
+struct Delivery {
+    connection: String,
+    receipt: CaptureReceipt,
+    enqueued_at: ClockReading,
+    generation: u64,
+}
+
+struct StationIngress {
+    connection: SeedLinkIngressConnection,
+    storage: Arc<FilesystemCaptureStorage>,
+}
+
+#[derive(Default, Serialize)]
+struct StationCounters {
+    deliveries_dequeued: u64,
+    processed_records: u64,
+    refused_normalizations: u64,
+    equivalent_redundant: u64,
+    withheld_redundant: u64,
+    native_products: u64,
+    generation_resets: u64,
+    stale_generation_withheld: u64,
+    queue_drops: u64,
+    maximum_queue_residence_nanos: u64,
+    maximum_receipt_to_processing_nanos: u64,
+}
+
+struct StationWorker {
+    key: SeedLinkStationKey,
+    selected: String,
+    runtime: RegionalStationRuntime,
+    ingress: BTreeMap<String, StationIngress>,
+    metadata: Arc<[AdmittedStationXmlSnapshot]>,
+    generation: Arc<AtomicU64>,
+    observed_generation: u64,
+    queue_drops: Arc<AtomicU64>,
+    counters: StationCounters,
+    clock: Arc<AuthorityClock>,
+    journal: Journal,
+    authority: Arc<Authority>,
+}
+
+impl StationWorker {
+    fn reset_if_needed(&mut self) -> Result<()> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation != self.observed_generation {
+            self.runtime.invalidate_connection(&self.selected)?;
+            self.observed_generation = generation;
+            self.counters.generation_resets += 1;
+            self.journal.emit(json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":generation}));
+        }
+        Ok(())
+    }
+
+    fn deliver(&mut self, delivery: Delivery) -> Result<()> {
+        self.counters.deliveries_dequeued += 1;
+        self.reset_if_needed()?;
+        if delivery.generation != self.observed_generation {
+            self.counters.stale_generation_withheld += 1;
+            return Ok(());
+        }
+        let started = self.clock.now()?;
+        let queue_age = started
+            .monotonic
+            .nanos()
+            .checked_sub(delivery.enqueued_at.monotonic.nanos())
+            .context("regional queue clock regression")?;
+        self.counters.maximum_queue_residence_nanos =
+            self.counters.maximum_queue_residence_nanos.max(queue_age);
+        let ingress = self
+            .ingress
+            .get_mut(&delivery.connection)
+            .context("regional ingress disappeared")?;
+        let verified =
+            verify_manifest_file(ingress.storage.as_ref(), &delivery.receipt.manifest_file)
+                .inspect_err(|_| {
+                    self.authority
+                        .fail("regional durable capture verification failed");
+                })?;
+        ensure!(
+            verified.receipt() == &delivery.receipt,
+            "regional durable receipt differs from the captured input"
+        );
+        let receipt_to_processing = started
+            .monotonic
+            .nanos()
+            .checked_sub(verified.record().metadata().arrival_monotonic().nanos())
+            .context("regional receipt clock regression")?;
+        self.counters.maximum_receipt_to_processing_nanos = self
+            .counters
+            .maximum_receipt_to_processing_nanos
+            .max(receipt_to_processing);
+        let snapshots: Vec<_> = self.metadata.iter().collect();
+        let admission = match ingress.connection.admit_verified(&verified, &snapshots) {
+            Ok(admission) => admission,
+            Err(error) => {
+                self.counters.refused_normalizations += 1;
+                self.journal.emit(json!({"record_type":"normalization_refused", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "reason":error.to_string()}));
+                if delivery.connection == self.selected {
+                    self.generation.fetch_add(1, Ordering::AcqRel);
+                    self.reset_if_needed()?;
+                }
+                return Ok(());
+            }
+        };
+        ensure!(
+            admission.station == self.key,
+            "regional physical station dispatch mismatch"
+        );
+        if matches!(
+            admission.sequence,
+            SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. }
+        ) {
+            return Ok(());
+        }
+        let normalization = admission.record.summary();
+        let update = self.runtime.ingest(
+            &delivery.connection,
+            Arc::new(admission.record),
+            self.clock.as_ref(),
+        )?;
+        if self.generation.load(Ordering::Acquire) != self.observed_generation {
+            self.counters.stale_generation_withheld += 1;
+            self.reset_if_needed()?;
+            return Ok(());
+        }
+        if self.authority.failure().is_some() {
+            return Ok(());
+        }
+        match update.disposition {
+            RegionalDeliveryDisposition::Processed => self.counters.processed_records += 1,
+            RegionalDeliveryDisposition::EquivalentRedundant => {
+                self.counters.equivalent_redundant += 1
+            }
+            _ => self.counters.withheld_redundant += 1,
+        }
+        self.counters.native_products += update.products.len() as u64;
+        self.journal.emit(json!({"record_type":"station_delivery", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "normalization":normalization, "generation":self.observed_generation, "processing_started_at":started, "queue_residence_nanos":queue_age, "receipt_to_processing_nanos":receipt_to_processing, "sequence":admission.sequence, "disposition":update.disposition, "failure":update.failure, "products":update.products}));
+        Ok(())
+    }
+
+    fn advance(&mut self, finish: bool) -> Result<()> {
+        self.reset_if_needed()?;
+        if self.authority.failure().is_some() {
+            return Ok(());
+        }
+        let generation = self.observed_generation;
+        let updates = self.runtime.advance(self.clock.as_ref(), finish)?;
+        if self.generation.load(Ordering::Acquire) != generation {
+            self.counters.stale_generation_withheld += 1;
+            self.reset_if_needed()?;
+            return Ok(());
+        }
+        if self.authority.failure().is_none() {
+            for (_, update) in updates {
+                if finish || !update.products.is_empty() || update.failure.is_some() {
+                    self.counters.native_products += update.products.len() as u64;
+                    self.journal.emit(json!({"record_type":if finish {"station_finished"} else {"station_advanced"}, "network":self.key.network(), "station":self.key.station(), "generation":generation, "failure":update.failure, "products":update.products}));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn summary(&mut self) -> Value {
+        self.counters.queue_drops = self.queue_drops.load(Ordering::Acquire);
+        json!({"network":self.key.network(), "station":self.key.station(), "selected_connection":self.selected, "counters":self.counters, "runtime":self.runtime.summaries().pop()})
+    }
+}
+
+enum StationWork {
+    Delivery(Box<Delivery>),
+    Advance(bool),
+}
+
+async fn run_station(
+    mut worker: StationWorker,
+    mut receiver: mpsc::Receiver<Delivery>,
+    slots: Arc<Semaphore>,
+) -> Result<Value> {
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let work = tokio::select! {
+            delivery = receiver.recv() => match delivery {
+                Some(delivery) => StationWork::Delivery(Box::new(delivery)),
+                None => StationWork::Advance(true),
+            },
+            _ = tick.tick() => StationWork::Advance(false),
+        };
+        let finish = matches!(work, StationWork::Advance(true));
+        let permit = slots.clone().acquire_owned().await?;
+        worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let outcome = if worker.authority.failure().is_some() {
+                Ok(())
+            } else {
+                match work {
+                    StationWork::Delivery(delivery) => worker.deliver(*delivery),
+                    StationWork::Advance(finish) => worker.advance(finish),
+                }
+            };
+            if let Err(error) = outcome {
+                worker
+                    .authority
+                    .fail(format!("regional station processing authority: {error}"));
+            }
+            worker
+        })
+        .await?;
+        if finish {
+            return Ok(worker.summary());
+        }
+    }
+}
+
+fn wire_station(key: &SeedLinkStationKey) -> String {
+    format!("{}_{}", key.network(), key.station())
+}
+
+fn dispatch(
+    id: &str,
+    event: &SeedLinkCaptureEvent,
+    routes: &BTreeMap<String, StationRoute>,
+    clock: &AuthorityClock,
+    journal: &Journal,
+) {
+    journal.emit(json!({"record_type":"capture_event", "connection":id, "capture_event":event}));
+    if matches!(
+        event,
+        SeedLinkCaptureEvent::TransportFailure { .. }
+            | SeedLinkCaptureEvent::ExposureExcluded { .. }
+            | SeedLinkCaptureEvent::StorageProbeFailure { .. }
+    ) {
+        for route in routes
+            .values()
+            .filter(|route| route.selected_connection == id)
+        {
+            route.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    if let SeedLinkCaptureEvent::Captured {
+        capture,
+        wire_station_id: Some(station),
+        ..
+    } = event
+    {
+        let Some(route) = routes.get(station) else {
+            journal
+                .authority
+                .fail("captured subscription has no regional station owner");
+            return;
+        };
+        let Ok(enqueued_at) = clock.now() else {
+            return;
+        };
+        let delivery = Delivery {
+            connection: id.to_owned(),
+            receipt: capture.as_ref().clone(),
+            enqueued_at,
+            generation: route.generation.load(Ordering::Acquire),
+        };
+        if let Err(error) = route.sender.try_send(delivery) {
+            route.queue_drops.fetch_add(1, Ordering::AcqRel);
+            if route.selected_connection == id {
+                route.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            let reason = match error {
+                mpsc::error::TrySendError::Full(_) => "station_queue_full",
+                mpsc::error::TrySendError::Closed(_) => {
+                    journal.authority.fail("regional station owner unavailable");
+                    "station_owner_unavailable"
+                }
+            };
+            journal.emit(json!({"record_type":"station_dispatch_withheld", "connection":id, "wire_station":station, "capture":capture, "reason":reason}));
+        }
+    }
+}
+
+fn validate_shape(config: &RegionalConfig) -> Result<()> {
+    ensure!(
+        config.schema_version == DEVELOPMENT_REGIONAL_SCHEMA,
+        "unsupported regional development schema"
+    );
+    ensure!(
+        (1..=MAX_CONNECTIONS).contains(&config.connections.len()),
+        "regional connection capacity"
+    );
+    ensure!(
+        (1..=64).contains(&config.stations.len()),
+        "regional physical station capacity"
+    );
+    ensure!(
+        (1..=64).contains(&config.station_queue_capacity),
+        "regional station queue capacity"
+    );
+    ensure!(
+        (1..=64).contains(&config.metadata.len()),
+        "regional metadata count"
+    );
+    ensure!(
+        !config.metadata_rights_reference.trim().is_empty()
+            && config.metadata_rights_reference.len() <= 4096,
+        "regional metadata rights reference required"
+    );
+    ensure!(
+        config.metadata.iter().all(|m| m.path.is_absolute()),
+        "original metadata paths must be absolute"
+    );
+    Ok(())
+}
+
+fn prepare(
+    descriptor: &[u8],
+    config: &RegionalConfig,
+    context: &ConfigValidationContext,
+    started_at: ClockReading,
+) -> Result<Vec<PreparedConnection>> {
+    validate_shape(config)?;
+    let mut ids = BTreeSet::new();
+    let mut providers = BTreeSet::new();
+    let mut endpoints = BTreeSet::new();
+    let mut run_roots = BTreeSet::new();
+    let mut groups = Vec::new();
+    let mut total_profiles = 0;
+    for connection in &config.connections {
+        ensure!(
+            !connection.id.is_empty()
+                && connection.id.len() <= 64
+                && connection
+                    .id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+            "regional connection id"
+        );
+        ensure!(
+            ids.insert(connection.id.clone()),
+            "duplicate regional connection id"
+        );
+        ensure!(
+            !connection.profiles.is_empty(),
+            "regional connection has no original profiles"
+        );
+        total_profiles += connection.profiles.len();
+        ensure!(
+            total_profiles <= MAX_PROFILES,
+            "regional original profile capacity"
+        );
+        let mut configs = Vec::new();
+        let mut originals = Vec::new();
+        for profile in &connection.profiles {
+            ensure!(
+                profile.path.is_absolute(),
+                "original profile path must be absolute"
+            );
+            let bytes = read_bounded(&profile.path, MAX_CONFIGURATION_BYTES)?;
+            ensure!(
+                hash(&bytes) == profile.sha256,
+                "original profile SHA-256 mismatch"
+            );
+            let station = ValidatedConfig::from_toml_bytes(&bytes, context)?;
+            ensure!(
+                !station.live_stationxml().is_enabled(),
+                "regional pinned-metadata mode does not execute per-station metadata refresh"
+            );
+            configs.push(station);
+            originals.push(bytes);
+        }
+        let profile = ValidatedSeedLinkProvider::multiplexed_development(&configs, config.format)?;
+        ensure!(
+            providers.insert(profile.provider_id().as_str().to_owned()),
+            "this development consumer permits one pooled connection per provider"
+        );
+        ensure!(
+            endpoints.insert(profile.endpoint_id().as_str().to_owned()),
+            "duplicate regional endpoint"
+        );
+        let run = configs[0]
+            .development_capture()
+            .context("regional development profile")?
+            .run_directory();
+        let parent = fs::canonicalize(run.parent().context("regional run parent")?)?;
+        ensure!(
+            parent.is_dir() && find_repository_root(&parent).is_none(),
+            "regional run parent must already exist outside Git"
+        );
+        let resolved = parent.join(run.file_name().context("regional run name")?);
+        ensure!(
+            run_roots.insert(resolved),
+            "regional connections share a run directory"
+        );
+        // All configuration and assignment checks precede reservation or contact.
+        groups.push((connection.id.clone(), configs, profile, originals));
+    }
+    let mut assignments = BTreeSet::new();
+    for station in &config.stations {
+        let key = SeedLinkStationKey::new(&station.network, &station.station)?;
+        ensure!(
+            assignments.insert(key.clone()),
+            "duplicate physical regional station"
+        );
+        ensure!(
+            groups
+                .iter()
+                .any(|(id, _, profile, _)| id == &station.selected_connection
+                    && profile
+                        .session()
+                        .subscriptions()
+                        .iter()
+                        .any(|s| s.key() == &key)),
+            "selected regional connection does not subscribe to the station"
+        );
+    }
+    for (_, _, profile, _) in &groups {
+        ensure!(
+            profile
+                .session()
+                .subscriptions()
+                .iter()
+                .all(|s| assignments.contains(s.key())),
+            "a subscribed station has no physical owner"
+        );
+    }
+    let mut prepared = Vec::new();
+    for (id, configs, profile, originals) in groups {
+        let run = configs[0]
+            .development_capture()
+            .context("regional development profile")?
+            .run_directory();
+        fs::create_dir(run)?;
+        let diagnostics = Arc::new(FilesystemCaptureStorage::open_existing(run)?);
+        diagnostics.write_immutable("regional-config.json", descriptor)?;
+        for (index, bytes) in originals.iter().enumerate() {
+            diagnostics.write_immutable(&format!("station-profile-{index}.toml"), bytes)?;
+        }
+        persist(
+            diagnostics.as_ref(),
+            "start.json",
+            &json!({"schema_version":"eew.development-regional.start/1", "execution_mode":"development_regional_provider", "connection":id, "started_at":started_at, "descriptor_sha256":hash(descriptor), "original_profile_sha256":originals.iter().map(|b|hash(b)).collect::<Vec<_>>(), "provider_id":profile.provider_id(), "endpoint_id":profile.endpoint_id(), "subscriptions":profile.session().subscriptions().iter().map(|s|json!({"station":wire_station(s.key()),"selectors":s.selectors()})).collect::<Vec<_>>(), "capture_root_owner":"first original profile in this connection; other original run paths are not created", "receipt_clock_quality":"unqualified_host_utc", "raw_record_evidence_class":"component_only", "complete_exposure":false, "warning_capability":false, "restart_policy":"new run directories required; durable resume within this run only"}),
+        )?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(
+            configs[0].capture_directory(),
+        )?);
+        prepared.push(PreparedConnection {
+            id,
+            configs,
+            profile,
+            original_profiles: originals.len(),
+            diagnostics,
+            storage,
+        });
+    }
+    Ok(prepared)
+}
+
+fn station_ingress(
+    group: &PreparedConnection,
+    key: &SeedLinkStationKey,
+) -> Result<Option<StationIngress>> {
+    let session = group.profile.session();
+    let Some(subscription) = session.subscriptions().iter().find(|s| s.key() == key) else {
+        return Ok(None);
+    };
+    let session = SeedLinkSessionConfig::new(
+        session.endpoint().clone(),
+        session.protocol(),
+        vec![subscription.clone()],
+        session.user_agent().map(str::to_owned),
+        session.connection_timeout(),
+        session.negotiation_timeout(),
+        session.frame_limits(),
+    )?;
+    Ok(Some(StationIngress {
+        connection: SeedLinkIngressConnection::new(
+            group.profile.provider_id().clone(),
+            group.profile.endpoint_id().clone(),
+            session,
+        )?,
+        storage: group.storage.clone(),
+    }))
+}
+
+async fn run_connection(
+    group: PreparedConnection,
+    format: DevelopmentSeedLinkFormat,
+    routes: Arc<BTreeMap<String, StationRoute>>,
+    clock: Arc<AuthorityClock>,
+    journal: Journal,
+    authority: Arc<Authority>,
+) -> Result<Value> {
+    let first = &group.configs[0];
+    let pipeline = GroundworkPipeline::start(
+        group.storage.clone(),
+        first.channel_capacity(),
+        first.max_payload_bytes(),
+    )?;
+    let mut observations = DevelopmentCaptureObservations::default();
+    let acquisition = run_development_regional_seedlink_capture(
+        &group.configs,
+        format,
+        &pipeline.client(),
+        clock.as_ref(),
+        group.storage.clone(),
+        authority.stop.subscribe(),
+        |event| {
+            observations.observe(event);
+            dispatch(&group.id, event, &routes, &clock, &journal);
+        },
+    )
+    .await;
+    if matches!(&acquisition, Err(eew_core::AcquisitionError::Clock(_))) {
+        authority.fail("regional acquisition authority clock failed");
+    }
+    // EOF/error in this connection invalidates only its selected stations.
+    if acquisition.is_err() {
+        for route in routes
+            .values()
+            .filter(|r| r.selected_connection == group.id)
+        {
+            route.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let pipeline =
+        tokio::time::timeout(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, pipeline.shutdown()).await;
+    let mut failure = acquisition.as_ref().err().map(ToString::to_string);
+    let pipeline = match pipeline {
+        Ok(Ok(health)) => Some(health),
+        _ => {
+            failure = Some("capture drain outcome unknown".to_owned());
+            None
+        }
+    };
+    let mut verified_count = None;
+    if pipeline.is_some() {
+        let limit = usize::try_from(
+            first
+                .capture_run_policy()
+                .context("regional capture policy")?
+                .max_records(),
+        )?;
+        let storage = group.storage.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            verify_capture_directory_bounded(storage.as_ref(), limit)
+        })
+        .await?;
+        match verified {
+            Ok(records) => {
+                verified_count = Some(records.len());
+                if observations.captured_frames != records.len() as u64 {
+                    authority.fail("regional capture read-back count differs");
+                    failure = Some("capture reconciliation".to_owned());
+                }
+            }
+            Err(error) => {
+                authority.fail("regional immutable capture read-back failed");
+                failure = Some(error.to_string());
+            }
+        }
+    }
+    let unresolved = observations.received_frames.saturating_sub(
+        observations.captured_frames + observations.excluded_frames + observations.skipped_overlaps,
+    );
+    if unresolved != 0 {
+        failure = Some("unresolved complete frames".to_owned());
+    }
+    let summary = json!({"connection":group.id, "failure":failure, "original_profiles":group.original_profiles, "observations":observations, "acquisition":acquisition.ok(), "pipeline":pipeline, "read_back_verified_records":verified_count, "unresolved_complete_frames":unresolved});
+    let diagnostics = group.diagnostics;
+    let persisted = summary.clone();
+    tokio::task::spawn_blocking(move || {
+        persist(diagnostics.as_ref(), "connection-result.json", &persisted)
+    })
+    .await??;
+    Ok(summary)
+}
+
+/// Run only when explicitly requested. Parsing, pin checks and readiness precede
+/// contact. The first connection's new run directory owns the regional journal
+/// and result; every connection independently retains its original raw receipts.
+pub async fn run(
+    path: &Path,
+    context: &ConfigValidationContext,
+    producer: ProducerIdentity,
+    clock: Arc<dyn Clock>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<Value> {
+    let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
+    let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
+    validate_shape(&config)?;
+    let snapshots: Arc<[AdmittedStationXmlSnapshot]> = load_snapshots(&config.metadata)?.into();
+    let (stop, _) = watch::channel(false);
+    let authority = Arc::new(Authority {
+        failure: Mutex::new(None),
+        stop,
+    });
+    let clock = Arc::new(AuthorityClock {
+        inner: clock,
+        last: Mutex::new(None),
+        authority: authority.clone(),
+    });
+    let started_at = clock.now()?;
+    let groups = prepare(&descriptor, &config, context, started_at)?;
+    let primary = groups[0].diagnostics.clone();
+    // Retain original metadata bytes alongside their pinned descriptor provenance.
+    for (index, metadata) in config.metadata.iter().enumerate() {
+        let bytes = read_bounded(
+            &metadata.path,
+            eew_ingest::StationXmlLimits::default()
+                .config()
+                .max_document_bytes,
+        )?;
+        ensure!(
+            hash(&bytes) == metadata.sha256,
+            "metadata changed after admission"
+        );
+        primary.write_immutable(&format!("metadata-{index}.xml"), &bytes)?;
+    }
+    let minimum_free = groups
+        .iter()
+        .filter_map(|g| g.configs[0].capture_run_policy())
+        .map(|p| p.stop_free_bytes())
+        .max()
+        .context("regional storage floor")?;
+    let run_directory = groups[0].configs[0]
+        .development_capture()
+        .context("regional development root")?
+        .run_directory();
+    let (journal, writer) = start_journal(
+        &run_directory.join("regional.jsonl"),
+        minimum_free,
+        authority.clone(),
+    )?;
+    journal.emit(json!({"record_type":"header", "schema_version":DEVELOPMENT_REGIONAL_SCHEMA, "descriptor_sha256":hash(&descriptor), "started_at":started_at, "scientific_workers":SCIENTIFIC_WORKERS, "station_queue_capacity":config.station_queue_capacity, "clock_boundary":"real host receipt and processing monotonic boundaries; UTC unqualified", "evidence_class":"component_only", "continuous_runtime":false, "warning_capability":false}));
+    let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
+    let mut routes = BTreeMap::new();
+    let mut workers = Vec::new();
+    for station in &config.stations {
+        let key = SeedLinkStationKey::new(&station.network, &station.station)?;
+        let (sender, receiver) = mpsc::channel(config.station_queue_capacity);
+        let generation = Arc::new(AtomicU64::new(0));
+        let queue_drops = Arc::new(AtomicU64::new(0));
+        let ingress = groups
+            .iter()
+            .filter_map(|group| match station_ingress(group, &key) {
+                Ok(Some(ingress)) => Some(Ok((group.id.clone(), ingress))),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let runtime = RegionalStationRuntime::new(
+            vec![(key.clone(), station.selected_connection.clone())],
+            producer.clone(),
+        )?;
+        let worker = StationWorker {
+            key: key.clone(),
+            selected: station.selected_connection.clone(),
+            runtime,
+            ingress,
+            metadata: snapshots.clone(),
+            generation: generation.clone(),
+            observed_generation: 0,
+            queue_drops: queue_drops.clone(),
+            counters: StationCounters::default(),
+            clock: clock.clone(),
+            journal: journal.clone(),
+            authority: authority.clone(),
+        };
+        routes.insert(
+            wire_station(&key),
+            StationRoute {
+                sender,
+                generation,
+                queue_drops,
+                selected_connection: station.selected_connection.clone(),
+            },
+        );
+        workers.push((
+            wire_station(&key),
+            tokio::spawn(run_station(worker, receiver, slots.clone())),
+        ));
+    }
+    let shutdown_authority = authority.clone();
+    let external_stop = tokio::spawn(async move {
+        loop {
+            if *shutdown.borrow() || shutdown.changed().await.is_err() {
+                shutdown_authority.stop.send_replace(true);
+                break;
+            }
+        }
+    });
+    let routes = Arc::new(routes);
+    let mut connections = tokio::task::JoinSet::new();
+    for group in groups {
+        connections.spawn(run_connection(
+            group,
+            config.format,
+            routes.clone(),
+            clock.clone(),
+            journal.clone(),
+            authority.clone(),
+        ));
+    }
+    drop(routes);
+    let mut connection_results = Vec::new();
+    while let Some(result) = connections.join_next().await {
+        match result {
+            Ok(Ok(result)) => connection_results.push(result),
+            Ok(Err(error)) => {
+                authority.fail(format!("regional connection task: {error}"));
+            }
+            Err(_) => {
+                authority.fail("regional connection task outcome unknown");
+            }
+        }
+    }
+    external_stop.abort();
+    let mut station_results = Vec::new();
+    let deadline = tokio::time::Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
+    for (key, mut worker) in workers {
+        match tokio::time::timeout_at(deadline, &mut worker).await {
+            Ok(Ok(Ok(summary))) => station_results.push(summary),
+            _ => {
+                worker.abort();
+                authority.fail("regional station drain outcome unknown");
+                station_results
+                    .push(json!({"station":key,"outcome":"unknown; native completion withheld"}));
+            }
+        }
+    }
+    let completed_at = clock.now().ok();
+    journal.emit(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
+    journal.sealed.store(true, Ordering::Release);
+    drop(journal);
+    let journal = match tokio::time::timeout(
+        DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+        tokio::task::spawn_blocking(move || writer.join()),
+    )
+    .await
+    {
+        Ok(Ok(Ok(summary))) => Some(summary),
+        _ => {
+            authority.fail("regional journal drain outcome unknown");
+            None
+        }
+    };
+    let status = if authority.failure().is_some()
+        || connection_results.iter().any(|c| !c["failure"].is_null())
+    {
+        "failed"
+    } else {
+        "stopped"
+    };
+    let result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    let persisted = result.clone();
+    tokio::task::spawn_blocking(move || persist(primary.as_ref(), "result.json", &persisted))
+        .await??;
+    Ok(result)
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn persist(storage: &FilesystemCaptureStorage, name: &str, value: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)?;
+    ensure!(
+        bytes.len() <= MAX_DESCRIPTOR_BYTES,
+        "regional result byte capacity"
+    );
+    storage.write_immutable(name, &bytes)?;
+    ensure!(
+        storage.read(name)? == bytes,
+        "regional diagnostic read-back differs"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eew_core::SystemClock;
+    use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+
+    fn authority() -> Arc<Authority> {
+        let (stop, _) = watch::channel(false);
+        Arc::new(Authority {
+            failure: Mutex::new(None),
+            stop,
+        })
+    }
+
+    fn receipt() -> CaptureReceipt {
+        CaptureReceipt {
+            result_schema_version: "eew.capture.receipt/1",
+            evidence_class: "component_only",
+            record_id: "0".repeat(64),
+            chunk_id: "1".repeat(64),
+            payload_sha256: "2".repeat(64),
+            manifest_sha256: "3".repeat(64),
+            chunk_file: "fixture.chunk".to_owned(),
+            manifest_file: "fixture.manifest.json".to_owned(),
+            payload_size_bytes: 1,
+        }
+    }
+
+    fn capture(station: &str) -> SeedLinkCaptureEvent {
+        SeedLinkCaptureEvent::Captured {
+            provider_id: "authored".to_owned(),
+            endpoint_id: "authored".to_owned(),
+            session_id: "authored".to_owned(),
+            configured_subscription: format!("SEEDLINK:{station}:00_H_H_Z.3D"),
+            wire_station_id: Some(station.to_owned()),
+            wire_sequence: 1,
+            sequence: SequenceDisposition::First { current: 1 },
+            capture: Box::new(receipt()),
+            waveform: eew_core::WaveformObservation::Unavailable {
+                stream: None,
+                reason: "authored dispatch-only fixture".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn full_station_queue_cannot_hide_scoped_invalidation() -> Result<()> {
+        let authority = authority();
+        let clock = AuthorityClock {
+            inner: Arc::new(SystemClock::new()),
+            last: Mutex::new(None),
+            authority: authority.clone(),
+        };
+        let (sender, _journal) = synchronous::sync_channel(16);
+        let journal = Journal {
+            sender,
+            sealed: Arc::new(AtomicBool::new(false)),
+            authority: authority.clone(),
+        };
+        let mut routes = BTreeMap::new();
+        let mut receivers = Vec::new();
+        for (station, selected) in [("XF_A", "a"), ("XF_B", "b")] {
+            let (sender, receiver) = mpsc::channel(1);
+            receivers.push(receiver);
+            routes.insert(
+                station.to_owned(),
+                StationRoute {
+                    sender,
+                    generation: Arc::new(AtomicU64::new(0)),
+                    queue_drops: Arc::new(AtomicU64::new(0)),
+                    selected_connection: selected.to_owned(),
+                },
+            );
+        }
+        dispatch("a", &capture("XF_A"), &routes, &clock, &journal);
+        dispatch("a", &capture("XF_A"), &routes, &clock, &journal);
+        let a = routes.get("XF_A").context("a")?;
+        let b = routes.get("XF_B").context("b")?;
+        assert_eq!(a.generation.load(Ordering::Acquire), 1);
+        assert_eq!(a.queue_drops.load(Ordering::Acquire), 1);
+        assert_eq!(b.generation.load(Ordering::Acquire), 0);
+        let loss = SeedLinkCaptureEvent::TransportFailure {
+            connection_attempt: 1,
+            session_id: None,
+            category: "authored_disconnect",
+            message: "authored disconnect".to_owned(),
+        };
+        dispatch("a", &loss, &routes, &clock, &journal);
+        assert_eq!(a.generation.load(Ordering::Acquire), 2);
+        assert_eq!(b.generation.load(Ordering::Acquire), 0);
+        dispatch("b", &capture("XF_B"), &routes, &clock, &journal);
+        assert_eq!(receivers[1].try_recv()?.generation, 0);
+        assert!(authority.failure().is_none());
+        Ok(())
+    }
+
+    struct BackwardsClock(AtomicU64);
+    impl Clock for BackwardsClock {
+        fn now(&self) -> std::result::Result<ClockReading, ClockError> {
+            let monotonic = if self.0.fetch_add(1, Ordering::AcqRel) == 0 {
+                100
+            } else {
+                50
+            };
+            Ok(ClockReading {
+                utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1000)?),
+                monotonic: MonotonicTimestamp::from_nanos(monotonic),
+            })
+        }
+    }
+
+    #[test]
+    fn shared_authority_clock_failure_stops_every_connection() -> Result<()> {
+        let authority = authority();
+        let clock = AuthorityClock {
+            inner: Arc::new(BackwardsClock(AtomicU64::new(0))),
+            last: Mutex::new(None),
+            authority: authority.clone(),
+        };
+        clock.now()?;
+        assert!(matches!(
+            clock.now(),
+            Err(ClockError::MonotonicMovedBackwards)
+        ));
+        assert!(authority.failure().is_some());
+        assert!(*authority.stop.borrow());
+        Ok(())
+    }
+
+    #[test]
+    fn journal_pressure_is_explicit_and_sealing_releases_retained_sender() -> Result<()> {
+        let failed = authority();
+        let (sender, _receiver) = synchronous::sync_channel(1);
+        let journal = Journal {
+            sender,
+            sealed: Arc::new(AtomicBool::new(false)),
+            authority: failed.clone(),
+        };
+        journal.emit(json!({"ordinal":1}));
+        journal.emit(json!({"ordinal":2}));
+        assert!(failed.failure().is_some());
+        assert!(*failed.stop.borrow());
+
+        let root = tempfile::TempDir::new()?;
+        let healthy = authority();
+        let path = root.path().join("journal.jsonl");
+        let (journal, writer) = start_journal(&path, 0, healthy.clone())?;
+        let retained_sender = journal.clone();
+        journal.emit(json!({"record_type":"finalization"}));
+        journal.sealed.store(true, Ordering::Release);
+        let summary = writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("journal panicked"))?;
+        assert_eq!(summary.lines_written, 1);
+        assert!(summary.failure.is_none());
+        assert!(healthy.failure().is_none());
+        retained_sender.emit(json!({"record_type":"late_output"}));
+        assert!(healthy.failure().is_some());
+        assert_eq!(fs::read_to_string(path)?.lines().count(), 1);
+        Ok(())
+    }
+}

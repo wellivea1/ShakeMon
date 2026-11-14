@@ -1,0 +1,472 @@
+//! Production connector/capture coverage using only an authored loopback peer.
+//! Provider execution remains the development mode; no synthetic network bypass.
+
+use std::{error::Error, path::Path, sync::Arc};
+
+use eew_capture::{FilesystemCaptureStorage, verify_capture_directory};
+use eew_core::{
+    ConfigValidationContext, DevelopmentSeedLinkFormat, GroundworkPipeline, ManualClock,
+    SeedLinkCaptureEvent, ValidatedConfig, ValidatedSeedLinkProvider, WaveformObservation,
+    run_development_regional_seedlink_capture,
+};
+use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+use sha2::Digest;
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
+
+const STATIONS: [&str; 6] = ["REG01", "REG02", "REG03", "REG04", "REG05", "REG06"];
+
+fn config(
+    root: &Path,
+    station: &str,
+    port: u16,
+    enabled: bool,
+) -> Result<ValidatedConfig, Box<dyn Error>> {
+    let text = include_str!("../../../config/development_capture.example.toml")
+        .replacen(
+            "enabled = false",
+            if enabled {
+                "enabled = true"
+            } else {
+                "enabled = false"
+            },
+            1,
+        )
+        .replace(
+            "protocol = \"v3\"",
+            "protocol = \"v4\"\nuser_agent = \"authored-regional/1\"",
+        )
+        .replace("host = \"provider.invalid\"", "host = \"127.0.0.1\"")
+        .replace("port = 18000", &format!("port = {port}"))
+        .replace("network = \"FR\"", "network = \"XF\"")
+        .replace("station = \"ABJF\"", &format!("station = \"{station}\""))
+        .replace("selectors = [\"00HHZ.D\"]", "selectors = [\"00_HHZ.D\"]")
+        .replace("max_records = 8", "max_records = 13")
+        .replace("max_file_count = 16", "max_file_count = 32")
+        .replace("max_duration_millis = 60000", "max_duration_millis = 5000")
+        .replace("reconnect_initial_ms = 1000", "reconnect_initial_ms = 10")
+        .replace("reconnect_maximum_ms = 2000", "reconnect_maximum_ms = 20");
+    Ok(ValidatedConfig::from_toml_bytes(
+        text.as_bytes(),
+        &ConfigValidationContext::new(None, root.join(station)),
+    )?)
+}
+fn frame(station: &str, wire_station: &str, sequence: u64) -> Result<Vec<u8>, Box<dyn Error>> {
+    frame_with_change(station, wire_station, sequence, 0)
+}
+
+fn frame_with_change(
+    station: &str,
+    wire_station: &str,
+    sequence: u64,
+    change: i32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let payload = encode(
+        &MseedRecord::new_v3()
+            .with_nslc("XF", station, "00", "HHZ")
+            .with_start_time(NanoTime {
+                year: 2017,
+                day: 10,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            })
+            .with_sample_rate(100.0)
+            .with_encoding(EncodingFormat::Int32)
+            .with_samples(Samples::Int(vec![1 + change, 2, 3, 4])),
+    )?;
+    let mut raw = b"SE3D".to_vec();
+    raw.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
+    raw.extend_from_slice(&sequence.to_le_bytes());
+    raw.push(u8::try_from(wire_station.len())?);
+    raw.extend_from_slice(wire_station.as_bytes());
+    raw.extend_from_slice(&payload);
+    Ok(raw)
+}
+async fn line(stream: &mut TcpStream) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let mut bytes = Vec::new();
+    loop {
+        let byte = stream.read_u8().await?;
+        if byte == b'\n' {
+            break;
+        }
+        bytes.push(byte);
+        if bytes.len() > 512 {
+            return Err("command bound".into());
+        }
+    }
+    Ok(String::from_utf8(bytes)?.trim_end_matches('\r').to_owned())
+}
+async fn negotiate(stream: &mut TcpStream) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    let hello = line(stream).await?;
+    if hello != "HELLO" {
+        return Err("not HELLO".into());
+    }
+    stream
+        .write_all(
+            b"SeedLink v4.0 (Authored/1.0) :: SLPROTO:4.0\r\nAuthored loopback regional peer\r\n",
+        )
+        .await?;
+    let mut commands = vec![hello];
+    loop {
+        let command = line(stream).await?;
+        let end = command == "END";
+        commands.push(command);
+        if end {
+            break;
+        }
+        stream.write_all(b"OK\r\n").await?;
+    }
+    Ok(commands)
+}
+
+#[tokio::test]
+async fn production_multiplex_capture_routes_six_stations_and_resumes_each_durable_cursor()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let configs = STATIONS
+        .iter()
+        .map(|s| {
+            config(
+                root.path(),
+                s,
+                listener.local_addr().map(|a| a.port()).unwrap_or(0),
+                true,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let first: Vec<_> = STATIONS
+        .iter()
+        .map(|s| frame(s, &format!("XF_{s}"), 10))
+        .collect::<Result<_, _>>()?;
+    let second: Vec<_> = STATIONS
+        .iter()
+        .flat_map(|s| {
+            [
+                frame(s, &format!("XF_{s}"), 10),
+                frame(s, &format!("XF_{s}"), 11),
+            ]
+        })
+        .collect::<Result<_, _>>()?;
+    let unknown = frame("REG01", "XF_UNSUBSCRIBED", 77)?;
+    let peer = tokio::spawn(async move {
+        let (mut first_stream, _) = listener.accept().await?;
+        let first_commands = negotiate(&mut first_stream).await?;
+        for frame in first {
+            first_stream.write_all(&frame).await?;
+        }
+        first_stream.shutdown().await?;
+        drop(first_stream);
+        let (mut second_stream, _) = listener.accept().await?;
+        let second_commands = negotiate(&mut second_stream).await?;
+        second_stream.write_all(&unknown).await?;
+        for frame in second {
+            second_stream.write_all(&frame).await?;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>((first_commands, second_commands))
+    });
+    let storage = Arc::new(FilesystemCaptureStorage::new(
+        configs[0].capture_directory(),
+    )?);
+    let pipeline = GroundworkPipeline::start(storage.clone(), 4, 4096)?;
+    let clock = ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(10),
+    );
+    let (_stop, shutdown) = watch::channel(false);
+    let mut events = Vec::new();
+    let summary = run_development_regional_seedlink_capture(
+        &configs,
+        DevelopmentSeedLinkFormat::MiniSeed3,
+        &pipeline.client(),
+        &clock,
+        storage.clone(),
+        shutdown,
+        |event| events.push(event.clone()),
+    )
+    .await?;
+    pipeline.shutdown().await?;
+    let (first, second) = peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(summary.schema_version, "eew.seedlink.capture.summary/4");
+    assert_eq!(summary.captured_frames, 13);
+    assert_eq!(summary.unrouted_captured_frames, 1);
+    assert_eq!(summary.skipped_overlaps, 6);
+    assert_eq!(summary.durable_resume_sequence, None);
+    assert_eq!(summary.durable_resume_sequences.len(), 6);
+    assert_eq!(summary.received_frames, 19);
+    for station in STATIONS {
+        assert_eq!(
+            summary
+                .durable_resume_sequences
+                .get(&format!("XF_{station}")),
+            Some(&11)
+        );
+        for (commands, cursor) in [(&first, "DATA"), (&second, "DATA 10")] {
+            let index = commands
+                .iter()
+                .position(|c| c == &format!("STATION XF_{station}"))
+                .ok_or("station command")?;
+            assert_eq!(
+                commands.get(index + 1).map(String::as_str),
+                Some("SELECT 00_H_H_Z.3D")
+            );
+            assert_eq!(commands.get(index + 2).map(String::as_str), Some(cursor));
+        }
+    }
+    let captured = events
+        .iter()
+        .filter_map(|e| {
+            if let SeedLinkCaptureEvent::Captured {
+                configured_subscription,
+                waveform,
+                ..
+            } = e
+            {
+                Some((configured_subscription, waveform))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(captured.len(), 12);
+    assert!(
+        captured
+            .iter()
+            .all(|(source, waveform)| source.ends_with(":00_H_H_Z.3D")
+                && matches!(
+                    waveform,
+                    WaveformObservation::AdmittedUnqualifiedClock { .. }
+                ))
+    );
+    let records = verify_capture_directory(storage.as_ref())?;
+    assert_eq!(records.len(), 13);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r
+                .record()
+                .metadata()
+                .identity()
+                .source()
+                .original()
+                .starts_with("SEEDLINK_UNROUTED:"))
+            .count(),
+        1
+    );
+    assert!(
+        records
+            .iter()
+            .all(|r| r.record().metadata().arrival_monotonic().nanos() == 10)
+    );
+    assert!(!summary.complete_exposure && !summary.warning_capability);
+    Ok(())
+}
+
+#[test]
+fn pooling_rejects_disabled_duplicate_or_incompatible_profiles_before_contact()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let valid = config(root.path(), "REG01", 18000, true)?;
+    let second = config(root.path(), "REG02", 18000, true)?;
+    let pooled = ValidatedSeedLinkProvider::multiplexed_development(
+        &[valid.clone(), second],
+        DevelopmentSeedLinkFormat::MiniSeed2,
+    )?;
+    assert_eq!(pooled.session().subscriptions().len(), 2);
+    assert!(
+        pooled
+            .session()
+            .subscriptions()
+            .iter()
+            .all(|s| s.selectors() == ["00_H_H_Z.2D"])
+    );
+    assert_eq!(
+        valid
+            .provider()
+            .seedlink()
+            .ok_or("legacy provider")?
+            .session()
+            .subscriptions()[0]
+            .selectors(),
+        ["00_HHZ.D"]
+    );
+    let disabled = config(root.path(), "REG02", 18000, false)?;
+    assert!(
+        ValidatedSeedLinkProvider::multiplexed_development(
+            &[valid.clone(), disabled],
+            DevelopmentSeedLinkFormat::MiniSeed3
+        )
+        .is_err()
+    );
+    assert!(
+        ValidatedSeedLinkProvider::multiplexed_development(
+            &[valid.clone(), valid.clone()],
+            DevelopmentSeedLinkFormat::MiniSeed3
+        )
+        .is_err()
+    );
+    let other_endpoint = config(root.path(), "REG02", 18001, true)?;
+    assert!(
+        ValidatedSeedLinkProvider::multiplexed_development(
+            &[valid, other_endpoint],
+            DevelopmentSeedLinkFormat::MiniSeed3
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_resume_overlap_is_retained_with_its_real_session_and_never_rewinds_the_cursor()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let configs = vec![config(
+        root.path(),
+        "REG01",
+        listener.local_addr()?.port(),
+        true,
+    )?];
+    let first = frame("REG01", "XF_REG01", 10)?;
+    let mut second = vec![
+        frame_with_change("REG01", "XF_REG01", 10, 5)?,
+        frame("REG01", "XF_REG01", 9)?,
+    ];
+    for sequence in 11..=20 {
+        second.push(frame("REG01", "XF_REG01", sequence)?);
+    }
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let _first_commands = negotiate(&mut stream).await?;
+        stream.write_all(&first).await?;
+        stream.shutdown().await?;
+        drop(stream);
+        let (mut stream, _) = listener.accept().await?;
+        let commands = negotiate(&mut stream).await?;
+        for frame in second {
+            stream.write_all(&frame).await?;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(commands)
+    });
+    let storage = Arc::new(FilesystemCaptureStorage::new(
+        configs[0].capture_directory(),
+    )?);
+    let pipeline = GroundworkPipeline::start(storage.clone(), 4, 4096)?;
+    let clock = ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(10),
+    );
+    let (_stop, shutdown) = watch::channel(false);
+    let mut events = Vec::new();
+    let summary = run_development_regional_seedlink_capture(
+        &configs,
+        DevelopmentSeedLinkFormat::MiniSeed3,
+        &pipeline.client(),
+        &clock,
+        storage.clone(),
+        shutdown,
+        |event| events.push(event.clone()),
+    )
+    .await?;
+    pipeline.shutdown().await?;
+    let commands = tokio::time::timeout(std::time::Duration::from_secs(5), peer)
+        .await??
+        .map_err(|e| e.to_string())?;
+    assert!(commands.iter().any(|c| c == "DATA 10"));
+    assert_eq!(summary.captured_frames, 13);
+    assert_eq!(summary.retained_unproved_overlap_frames, 2);
+    assert_eq!(summary.skipped_overlaps, 0);
+    assert_eq!(summary.durable_resume_sequences.get("XF_REG01"), Some(&20));
+    let verified = verify_capture_directory(storage.as_ref())?;
+    let reused: Vec<_> = verified
+        .iter()
+        .filter(|r| r.record().metadata().identity().sequence().get() == 10)
+        .collect();
+    assert_eq!(reused.len(), 2);
+    assert_ne!(
+        reused[0].record().metadata().identity().session(),
+        reused[1].record().metadata().identity().session()
+    );
+    assert_ne!(
+        reused[0].receipt().payload_sha256,
+        reused[1].receipt().payload_sha256
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                SeedLinkCaptureEvent::Captured {
+                    sequence: eew_ingest::SequenceDisposition::Duplicate { .. },
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_session_identity_conflict_stops_without_overwrite_or_duplicate_success()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let configs = vec![config(
+        root.path(),
+        "REG01",
+        listener.local_addr()?.port(),
+        true,
+    )?];
+    let first = frame("REG01", "XF_REG01", 10)?;
+    let original_hash = format!("{:x}", sha2::Sha256::digest(&first));
+    let conflict = frame_with_change("REG01", "XF_REG01", 10, 7)?;
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let _commands = negotiate(&mut stream).await?;
+        stream.write_all(&first).await?;
+        stream.write_all(&conflict).await?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    });
+    let storage = Arc::new(FilesystemCaptureStorage::new(
+        configs[0].capture_directory(),
+    )?);
+    let pipeline = GroundworkPipeline::start(storage.clone(), 4, 4096)?;
+    let clock = ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(10),
+    );
+    let (_stop, shutdown) = watch::channel(false);
+    let mut observations = eew_core::DevelopmentCaptureObservations::default();
+    let result = run_development_regional_seedlink_capture(
+        &configs,
+        DevelopmentSeedLinkFormat::MiniSeed3,
+        &pipeline.client(),
+        &clock,
+        storage.clone(),
+        shutdown,
+        |event| observations.observe(event),
+    )
+    .await;
+    assert!(result.is_err());
+    let _shutdown_outcome = pipeline.shutdown().await;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(observations.received_frames, 2);
+    assert_eq!(observations.captured_frames, 1);
+    assert_eq!(observations.skipped_overlaps, 0);
+    assert_eq!(
+        observations.received_frames - observations.captured_frames,
+        1
+    );
+    let verified = verify_capture_directory(storage.as_ref())?;
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[0].receipt().payload_sha256, original_hash);
+    Ok(())
+}

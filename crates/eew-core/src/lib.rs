@@ -84,8 +84,8 @@ pub use seedlink_ingress::{
 pub use acquisition::{
     AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,
     SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SeedLinkCaptureSummary,
-    SeedLinkCaptureTermination, WaveformObservation, run_development_seedlink_capture,
-    run_seedlink_capture,
+    SeedLinkCaptureTermination, WaveformObservation, run_development_regional_seedlink_capture,
+    run_development_seedlink_capture, run_seedlink_capture,
 };
 pub use acquisition_application::{
     ACQUISITION_APPLICATION_DIAGNOSTIC_SCHEMA, ACQUISITION_APPLICATION_RESTART_INSPECTION_SCHEMA,
@@ -238,12 +238,12 @@ pub use components::{
 };
 pub use config::{
     ACQUISITION_EXPOSURE_CHILD_IDENTITY, APPLICATION_DIAGNOSTICS_CHILD_IDENTITY, AppConfig,
-    CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
-    MAX_CONFIGURATION_BYTES, MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode,
-    ValidatedCaptureIntegration, ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology,
-    ValidatedConfig, ValidatedDevelopmentCapture, ValidatedLiveStationXmlActivation,
-    ValidatedProvider, ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider,
-    find_repository_root,
+    CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError, ConfigValidationContext,
+    DevelopmentSeedLinkFormat, MAX_CHANNEL_CAPACITY, MAX_CONFIGURATION_BYTES,
+    MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode, ValidatedCaptureIntegration,
+    ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology, ValidatedConfig,
+    ValidatedDevelopmentCapture, ValidatedLiveStationXmlActivation, ValidatedProvider,
+    ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider, find_repository_root,
 };
 pub use coverage_frontier::{
     BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,

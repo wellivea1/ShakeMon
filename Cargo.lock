@@ -1286,6 +1286,7 @@ dependencies = [
  "eew-domain",
  "eew-ingest",
  "eew-protocol",
+ "fs4",
  "miniseed-rs",
  "serde",
  "serde_json",

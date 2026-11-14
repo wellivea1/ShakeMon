@@ -34,7 +34,8 @@ pub struct DevelopmentCaptureObservations {
 }
 
 impl DevelopmentCaptureObservations {
-    fn observe(&mut self, event: &SeedLinkCaptureEvent) {
+    /// Accounts each capture event once, including retained unrouted regional input.
+    pub fn observe(&mut self, event: &SeedLinkCaptureEvent) {
         match event {
             SeedLinkCaptureEvent::ConnectionAttempted { .. } => self.connection_attempts += 1,
             SeedLinkCaptureEvent::FrameReceived { .. } => self.received_frames += 1,
@@ -46,6 +47,10 @@ impl DevelopmentCaptureObservations {
                     }
                     _ => self.decoded_frames += 1,
                 }
+            }
+            SeedLinkCaptureEvent::CapturedUnrouted { .. } => {
+                self.captured_frames += 1;
+                self.waveform_unavailable_frames += 1;
             }
             SeedLinkCaptureEvent::OverlapSkipped { .. } => self.skipped_overlaps += 1,
             SeedLinkCaptureEvent::ExposureExcluded { .. } => self.excluded_frames += 1,

@@ -573,9 +573,136 @@ pub struct ValidatedSeedLinkProvider {
     station_key: SeedLinkStationKey,
     session: SeedLinkSessionConfig,
     reconnect: ReconnectPolicy,
+    multiplexed_development: bool,
+}
+
+/// Exact payload format selected by the regional development consumer.
+/// It never requests both representations of the same physical stream.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevelopmentSeedLinkFormat {
+    MiniSeed2,
+    MiniSeed3,
 }
 
 impl ValidatedSeedLinkProvider {
+    /// Pools already enabled finite station profiles into one real v4 session.
+    /// Every original profile still needs its existing development readiness,
+    /// terms, retention and finite policy. No provider contact occurs here.
+    pub fn multiplexed_development(
+        stations: &[ValidatedConfig],
+        format: DevelopmentSeedLinkFormat,
+    ) -> Result<Self, ConfigError> {
+        if stations.is_empty()
+            || stations.len() > 64
+            || stations.iter().any(|s| !s.provider_execution_ready())
+        {
+            return Err(ConfigError::field(
+                "regional.station_profiles",
+                "requires 1..=64 enabled finite development profiles",
+            ));
+        }
+        let first = stations[0]
+            .provider()
+            .seedlink()
+            .ok_or_else(|| ConfigError::field("regional.station_profiles", "missing provider"))?;
+        if first.session().protocol() != SeedLinkProtocol::V4 {
+            return Err(ConfigError::field(
+                "regional.station_profiles",
+                "the new multiplexed development consumer requires v4; legacy v3 remains separate",
+            ));
+        }
+        let mut subscriptions = Vec::new();
+        for station in stations {
+            let provider = station.provider().seedlink().ok_or_else(|| {
+                ConfigError::field("regional.station_profiles", "missing provider")
+            })?;
+            if provider.provider_id() != first.provider_id()
+                || provider.endpoint_id() != first.endpoint_id()
+                || provider.session().protocol() != SeedLinkProtocol::V4
+                || provider.reconnect() != first.reconnect()
+                || provider.session().user_agent() != first.session().user_agent()
+                || provider.session().connection_timeout() != first.session().connection_timeout()
+                || provider.session().negotiation_timeout() != first.session().negotiation_timeout()
+                || provider.session().frame_limits() != first.session().frame_limits()
+                || station.capture_run_policy() != stations[0].capture_run_policy()
+                || station.channel_capacity() != stations[0].channel_capacity()
+                || station.max_payload_bytes() != stations[0].max_payload_bytes()
+                || station
+                    .development_capture()
+                    .map(|d| (&d.source_terms_id, &d.rights_reference, d.retention_days))
+                    != stations[0]
+                        .development_capture()
+                        .map(|d| (&d.source_terms_id, &d.rights_reference, d.retention_days))
+            {
+                return Err(ConfigError::field(
+                    "regional.station_profiles",
+                    "one connection requires identical provider, endpoint, transport, finite policy, queue and terms settings",
+                ));
+            }
+            let mut selectors = Vec::new();
+            for selector in provider.session().subscriptions()[0].selectors() {
+                let (location, channel) = selector
+                    .strip_suffix(".D")
+                    .and_then(|s| s.split_once('_'))
+                    .ok_or_else(|| {
+                        ConfigError::field(
+                            "regional.station_profiles",
+                            "requires the existing exact location/channel development selectors",
+                        )
+                    })?;
+                let letters: Vec<_> = channel.chars().map(|c| c.to_string()).collect();
+                let suffix = match format {
+                    DevelopmentSeedLinkFormat::MiniSeed2 => "2D",
+                    DevelopmentSeedLinkFormat::MiniSeed3 => "3D",
+                };
+                selectors.push(format!("{location}_{}.{suffix}", letters.join("_")));
+            }
+            subscriptions.push(
+                SeedLinkStationSubscription::new(provider.station_key().clone(), selectors)
+                    .map_err(|e| ConfigError::field("regional.station_profiles", e.to_string()))?,
+            );
+        }
+        let session = SeedLinkSessionConfig::new(
+            first.session().endpoint().clone(),
+            SeedLinkProtocol::V4,
+            subscriptions,
+            first.session().user_agent().map(str::to_owned),
+            first.session().connection_timeout(),
+            first.session().negotiation_timeout(),
+            first.session().frame_limits(),
+        )
+        .map_err(|e| ConfigError::field("regional.station_profiles", e.to_string()))?;
+        let mut result = first.clone();
+        result.session = session;
+        result.multiplexed_development = true;
+        result.source_identity = result.subscription_identity(result.station_key())?;
+        Ok(result)
+    }
+
+    pub const fn is_multiplexed_development(&self) -> bool {
+        self.multiplexed_development
+    }
+
+    pub(crate) fn subscription_identity(
+        &self,
+        key: &SeedLinkStationKey,
+    ) -> Result<SourceIdentity, ConfigError> {
+        let subscription = self
+            .session
+            .subscriptions()
+            .iter()
+            .find(|s| s.key() == key)
+            .ok_or_else(|| ConfigError::field("regional.station", "station not subscribed"))?;
+        let source = format!(
+            "SEEDLINK:{}_{}:{}",
+            key.network(),
+            key.station(),
+            subscription.selectors().join(",")
+        );
+        SourceIdentity::new(&source, &source)
+            .map_err(|e| ConfigError::field("regional.station", e.to_string()))
+    }
     /// Stable configured provider identity.
     #[must_use]
     pub const fn provider_id(&self) -> &ProviderId {
@@ -588,13 +715,15 @@ impl ValidatedSeedLinkProvider {
         &self.endpoint_id
     }
 
-    /// Exact configured subscription identity used before waveform decoding.
+    /// Legacy first-subscription identity. Multiplexed capture binds each
+    /// record to its own wire-station subscription, never this anchor alone.
     #[must_use]
     pub const fn source_identity(&self) -> &SourceIdentity {
         &self.source_identity
     }
 
-    /// Single configured station context used for v3 sequence accounting.
+    /// Legacy station anchor used for v3 sequence accounting. The complete
+    /// station set is in `session().subscriptions()` for multiplexed profiles.
     #[must_use]
     pub const fn station_key(&self) -> &SeedLinkStationKey {
         &self.station_key
@@ -1687,6 +1816,7 @@ fn validate_provider(
         station_key,
         session,
         reconnect,
+        multiplexed_development: false,
     };
     Ok(if enabled {
         ValidatedProvider::SeedLink(Box::new(profile))
