@@ -441,6 +441,8 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
     let mut normal = StationProcessor::new(config.clone(), make)?;
     let mut observed = StationProcessor::new(config, make)?;
     let mut direct = make(50.0)?;
+    let mut covariance = eew_detect::polarization::Covariance::new(1.0, 50.0)
+        .map_err(|reason| format!("unusable diagnostic covariance: {reason:?}"))?;
     let clock = manual_clock()?;
     let mut warmup = 0;
     let mut noise_updates = 0;
@@ -468,6 +470,7 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
         );
         for reason in actual.resets() {
             direct.reset(reason.detector_reason());
+            covariance.clear();
         }
         let mut expected_reports = Vec::new();
         if let Some(samples) = frame.canonical() {
@@ -481,6 +484,11 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
                 eew_core::ComponentEligibility::Ineligible => Eligibility::Excluded,
             };
             for (index, vector) in samples.values().iter().enumerate().skip(first) {
+                covariance.push(eew_detect::polarization::Zne {
+                    vertical: vector.z_up,
+                    north: vector.north,
+                    east: vector.east,
+                });
                 let phase_before = direct.phase();
                 let available_before = direct.characteristic_value().is_some();
                 let seen_before = direct.samples_seen();
@@ -513,6 +521,43 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
             })
             .collect::<Vec<_>>();
         assert_eq!(expanded, expected_reports);
+        assert_eq!(diagnostic.pick_assessments.len(), actual.picks().len());
+        for (assessment, pick) in diagnostic.pick_assessments.iter().zip(actual.picks()) {
+            assert_eq!(assessment.candidate_id, pick.candidate_id);
+            assert_eq!(assessment.family, pick.family);
+            assert_eq!(assessment.picker, pick.picker.algorithm);
+            assert_eq!(assessment.polarization, covariance.measure());
+            assert!(assessment.energy_start_index <= assessment.first_crossing_index);
+            assert!(assessment.first_crossing_index <= assessment.energy_end_index_inclusive);
+            assert!(assessment.energy_start_index <= assessment.refined_onset_index);
+            assert!(assessment.refined_onset_index <= assessment.energy_end_index_inclusive);
+            assert_eq!(
+                assessment.previous_onset_index.is_none(),
+                assessment.picker == eew_detect::p_pick::PICKER
+            );
+            let measured = covariance.measure().map_err(|reason| {
+                format!("accepted fixture pick has unavailable covariance: {reason:?}")
+            })?;
+            assert_eq!(
+                assessment.polarization_bits_le,
+                Some(
+                    [
+                        measured.rectilinearity,
+                        measured.horizontality,
+                        measured.horizontal_energy_fraction,
+                    ]
+                    .map(f64::to_le_bytes)
+                )
+            );
+            assert_eq!(
+                assessment.amplitude_evolution_bits_le,
+                [
+                    assessment.amplitude_evolution.horizontal_growth,
+                    assessment.amplitude_evolution.vertical_growth,
+                ]
+                .map(f64::to_le_bytes)
+            );
+        }
         owners.extend(
             actual
                 .candidates()

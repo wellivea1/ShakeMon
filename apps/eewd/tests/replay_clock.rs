@@ -82,6 +82,7 @@ async fn replay_continues_without_a_console_and_ticks_through_a_partial_client_f
     #[cfg(not(windows))]
     let endpoint = temp
         .path()
+        .join("ipc")
         .join(format!("replay-{nonce}.sock"))
         .to_string_lossy()
         .into_owned();

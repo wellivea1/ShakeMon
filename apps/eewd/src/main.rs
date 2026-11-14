@@ -178,7 +178,10 @@ async fn run(cli: Cli) -> Result<()> {
         } else {
             None
         };
-        let endpoint = cli.endpoint.clone().unwrap_or_else(serve::default_endpoint);
+        let endpoint = match cli.endpoint.clone() {
+            Some(endpoint) => endpoint,
+            None => serve::default_endpoint().context("determine local endpoint")?,
+        };
         tracing::info!(
             component = "eewd",
             release_stage = RELEASE_STAGE_ID,

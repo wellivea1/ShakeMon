@@ -48,7 +48,7 @@ pub const MAP_CONTROLS_H: f32 = 160.0;
 /// Width of the always-visible dominant-surface key.
 pub const MAP_SURFACE_KEY_W: f32 = 312.0;
 /// Height reserved for identity plus the dominant-surface key.
-pub const MAP_SURFACE_KEY_H: f32 = 76.0;
+pub const MAP_SURFACE_KEY_H: f32 = 90.0;
 
 /// Renders the layer control, section 6.4.
 ///
@@ -2031,25 +2031,17 @@ fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) 
         .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(MAP_SURFACE_KEY_W - 16.0, 62.0),
+                egui::vec2(MAP_SURFACE_KEY_W - 16.0, 76.0),
                 Layout::top_down(Align::LEFT),
                 |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let width = ui.available_width();
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(width, 18.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(kind.replace('_', " ").to_uppercase())
-                                    .size(theme::SMALL_PT)
-                                    .color(paint(neutral::TEXT_PRIMARY)),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                chip(ui, &qualification.replace('_', " "), Tone::Warn);
-                            });
-                        },
+                    ui.label(
+                        RichText::new(kind.replace('_', " ").to_uppercase())
+                            .size(theme::SMALL_PT)
+                            .color(paint(neutral::TEXT_PRIMARY)),
                     );
+                    chip(ui, &qualification.replace('_', " "), Tone::Warn);
                     ui.allocate_ui_with_layout(
                         egui::vec2(width, 13.0),
                         Layout::left_to_right(Align::Center),

@@ -685,12 +685,24 @@ mod tests {
         excluded.motion.amplitude_recommendation = "exclude".to_owned();
         let mut missing = zero.clone();
         missing.motion.location = None;
-        for refused in [clipped, excluded, missing] {
+        let mut unavailable = zero.clone();
+        assert!(unavailable.motion.location.is_some());
+        unavailable.motion.inputs.clear();
+        unavailable.motion.input_unit = None;
+        unavailable.motion.core_signal_group_delay_nanos = None;
+        for measurement in [&mut unavailable.motion.pga, &mut unavailable.motion.pgv] {
+            measurement.peaks = None;
+            measurement.unavailable_reason = Some("no_canonical_input".to_owned());
+            measurement.valid_grid_start_utc = None;
+            measurement.valid_grid_end_exclusive_utc = None;
+            measurement.valid_sample_count = 0;
+        }
+        for refused in [clipped, excluded, missing, unavailable] {
             assert!(
                 compute_cells(&cfg, MotionMeasure::Pga, 20_000_000, &[refused], false)
                     .unwrap()
                     .iter()
-                    .all(|c| c.value_si.is_none())
+                    .all(|c| c.value_si.is_none() && c.contributing_inputs.is_empty())
             );
         }
         let mut duplicate = zero.clone();

@@ -243,7 +243,11 @@
 //! detector state ranges, noise updates, typed pick rejections, refinement waits
 //! and pending candidates discarded by resets. Ranges are half-open original
 //! canonical array indices. Numeric rejection fields retain exact f64 bits,
-//! including nonfinite values. These are observed algorithm states, with no
+//! including nonfinite values.
+//! Accepted picks additionally retain their actual polarization, crossing-split
+//! amplitude evolution, P-path first motion, history and sample-index bounds,
+//! with exact f64 bits; these measurements explain unselected phase assessments.
+//! These are observed algorithm states, with no
 //! selected/calibrated readiness, phase truth or latency claim. The original
 //! /1 products mode remains available with its unchanged output contract.
 //! For separately acquired metadata, bind its original receipt in

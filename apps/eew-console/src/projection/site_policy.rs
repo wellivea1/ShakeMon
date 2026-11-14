@@ -275,6 +275,22 @@ mod tests {
         }
         let site = projected.sites.first().ok_or("site")?.payload.clone();
         let p = &view.product.payload;
+        // Historical unavailable scores stay visible even when both current
+        // rows are bound. Count them from the original backend evaluations,
+        // independently of what the accessible view happens to render.
+        let historical_missing = p
+            .history
+            .iter()
+            .filter(|record| {
+                view.original_evaluation(record.basis.evaluation_sha256)
+                    .is_some_and(|evaluation| evaluation.score.value.is_none())
+            })
+            .count();
+        assert!(
+            p.rows
+                .iter()
+                .all(|row| row.evaluation.score.value.is_some())
+        );
         let now = eew_protocol::ProtocolTimestamp::from_utc(
             eew_domain::UtcTimestamp::from_unix_nanos(p.evaluated_unix_nanos)?,
         );
@@ -324,9 +340,12 @@ mod tests {
             (text, missing)
         };
         let (text, missing) = render(&projected, &backend);
-        assert_eq!(missing, 0, "{text}");
+        assert_eq!(missing, historical_missing, "{text}");
         for phrase in [
             "recorded development policy preview",
+            "forward seeks can retain crossed field revisions",
+            "older previews may omit crossed changes",
+            "bounded history and updates can differ with navigation",
             "backend rule score",
             "recorded timeline",
             "original decision-cut score",
@@ -348,7 +367,7 @@ mod tests {
             },
         ] {
             let (_, missing) = render(&projected, &state);
-            assert_eq!(missing, 2);
+            assert_eq!(missing, historical_missing + 2);
         }
         for (pointer, value) in [
             ("/warning_capability", serde_json::json!(true)),
@@ -378,7 +397,7 @@ mod tests {
         missing_reference.retain(|e| e.payload_schema_version != eew_products::site_motion::SCHEMA);
         let unbound = Projected::from_envelopes(&missing_reference);
         assert_eq!(unbound.site_policy[0].bound_rows, vec![false, false]);
-        assert_eq!(render(&unbound, &backend).1, 2);
+        assert_eq!(render(&unbound, &backend).1, historical_missing + 2);
         let mut legacy = envelopes.clone();
         legacy
             .retain(|e| e.payload_schema_version != eew_backend::site::policy::EVALUATIONS_SCHEMA);

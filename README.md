@@ -126,6 +126,24 @@ commands, rechecks the original descriptor and referenced bytes on restart, and
 resumes paused with a fresh transport epoch. Original scientific products, replay
 policy identities, hysteresis and expiry clocks retain their meanings.
 
+Forward archive policy playback evaluates grouped field revisions and known lease
+deadlines, including those crossed by a seek. Visiting unchanged scientific input
+cannot renew its lease. Updates at arbitrary cuts and bounded history can still
+differ with navigation; rewind starts a fresh preview at its target. Restoring a
+saved checkpoint preserves its recorded evaluations. Complete historical policy
+equivalence, including backward reconstruction, remains unqualified.
+
+Paused forward archive seeks/steps use the same single blocking worker as replay
+preparation, with one latest queued replacement. The owner keeps serving control,
+reconnect and host lease expiry at the last committed replay position. It adopts
+one complete snapshot only if the starting product cut/epoch still matches;
+intervening changes refuse the result for a fresh request. Reset/shutdown cancel
+read-only work. Computation time remains separate from owner responsiveness.
+Old-session forward controls are refused while a requested session is opening;
+they cannot supersede that pending open.
+Running-playback settlement and backward reconstruction still execute on the
+owner and have no responsiveness qualification from this change.
+
 The checkpoint includes private site configuration and must remain private. Only
 persistent sites are supported in this mode; host-clock lifecycle/decision ledger
 options are separate. A software, input, site or state mismatch refuses recovery
@@ -144,6 +162,20 @@ authority. Start the local backend, then launch the console in another terminal:
 cargo run -p eewd -- --serve
 cargo run -p eew-console
 ~~~
+
+On Unix, both applications default to `eew-UID/client.sock` under
+`XDG_RUNTIME_DIR` (or the temporary directory). Its parent must be a non-symlink
+directory owned by the current user with mode `0700`; the daemon creates missing
+directories. Custom Unix endpoints have the same parent requirement. Existing
+paths are refused. After an ungraceful stop, verify that no daemon uses the path
+before explicitly removing a stale socket. Normal shutdown removes only the
+socket created by that daemon instance. Windows keeps its local named-pipe
+default; endpoint accept failures stop the daemon with an error.
+
+The daemon drains admitted durable site writes before closing its execution owner.
+A site-write acknowledgement timeout leaves storage marked uncertain until restart
+and read-back; it does not cancel a filesystem operation. Uninterruptible filesystem
+I/O can delay orderly shutdown while the admitted write drains.
 
 The map inspector can select an original arrival, direct-motion, source prediction,
 source MMI or historical motion field. Row/column controls and map clicks inspect
@@ -355,6 +387,9 @@ intensity, interpolation or warning claim. Original units, metadata, health,
 available UTC, valid computation-grid interval and unknown source-clock accuracy
 remain visible. The released station-observation /1 reader remains unchanged;
 /2 distinguishes observed zero, unavailable measurement and unknown uncertainty.
+Station positions use the original admitted metadata even when physical motion
+is unavailable. Missing or conflicting contributing positions withhold the map
+marker; a position alone never supplies a physical measurement or field support.
 
 Native acceleration supplies PGA and native velocity supplies PGV. Fixed 50 Hz
 FIR conversion supplies the other measure: 33-tap differentiation adds 0.32 s

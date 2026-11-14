@@ -1,6 +1,6 @@
 //! Historical station motion publication independent of picks and source fitting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use eew_core::{DetectorInputFrame, StationMotionObserver, WoodAndersonObserver};
 use eew_domain::{ContentHash, UtcTimestamp};
@@ -355,14 +355,7 @@ impl Publisher {
             .checked_add(1)
             .ok_or_else(|| failed("revision exhausted"))?;
         let available = frame.summary().processing_completed_at_utc;
-        let location = frame
-            .basis()
-            .and_then(|basis| basis.inputs.first())
-            .and_then(|input| {
-                self.locations
-                    .get(&(input.canonical_source.clone(), input.metadata_epoch_sha256))
-            })
-            .copied();
+        let location = metadata_location(frame, &self.locations);
         let (envelope, value) = native_window(
             frame,
             &motion,
@@ -575,6 +568,26 @@ impl Publisher {
     }
 }
 
+/// Geometry comes from independently admitted metadata, including when physical
+/// correction is unavailable. Every contributing epoch must agree; a missing
+/// registration or conflicting position withholds the marker.
+pub(crate) fn metadata_location(
+    frame: &DetectorInputFrame,
+    locations: &BTreeMap<(String, ContentHash), GeoPoint>,
+) -> Option<GeoPoint> {
+    let mut point = None;
+    for record in frame.component_window().records() {
+        let epoch = record.metadata().epoch();
+        let registered =
+            locations.get(&(epoch.source().canonical().to_owned(), epoch.epoch_sha256()))?;
+        if point.is_some_and(|previous| previous != *registered) {
+            return None;
+        }
+        point = Some(*registered);
+    }
+    point
+}
+
 pub(crate) struct WindowContext<'a> {
     pub producer: &'a ProducerIdentity,
     pub id: &'a str,
@@ -672,12 +685,19 @@ pub(crate) fn native_window(
     payload["orientation_summary"] =
         serde_json::to_value(frame.orientation().summary()).map_err(failed)?;
     payload["waveform_health"] = serde_json::to_value(health).map_err(failed)?;
-    payload["location_basis"] = serde_json::to_value(
+    payload["location_basis"] = serde_json::to_value(context.location.and_then(|_| {
         frame
             .basis()
             .and_then(|basis| basis.inputs.first())
-            .map(|input| input.canonical_source.as_str()),
-    )
+            .map(|input| input.canonical_source.as_str())
+            .or_else(|| {
+                frame
+                    .component_window()
+                    .records()
+                    .first()
+                    .map(|record| record.metadata().epoch().source().canonical())
+            })
+    }))
     .map_err(failed)?;
     payload["coefficient_digest_representation"] = serde_json::json!(
         "ordered causal FIR lag coefficients; little-endian IEEE754 binary64 bits"
@@ -694,6 +714,26 @@ pub(crate) fn native_window(
         )?;
         reference.sha256 = Some(Sha256Hex::parse(&input.metadata_snapshot_sha256).map_err(failed)?);
         lineage.push(reference);
+    }
+    if value.inputs.is_empty() && context.location.is_some() {
+        // Coordinate provenance is not a fabricated resampled/physical input.
+        let mut seen = BTreeSet::new();
+        for record in frame.component_window().records() {
+            let metadata = record.metadata();
+            let epoch = metadata.epoch();
+            let id = format!(
+                "{}:{}",
+                epoch.source().canonical(),
+                epoch.epoch_sha256().to_hex()
+            );
+            if seen.insert(id.clone()) {
+                let mut reference = crate::scenario::lineage(LineageKind::ProviderObject, &id)?;
+                reference.sha256 = Some(
+                    Sha256Hex::parse(&metadata.snapshot().raw_sha256().to_hex()).map_err(failed)?,
+                );
+                lineage.push(reference);
+            }
+        }
     }
     let mut envelope = crate::scenario::envelope(
         context.producer,

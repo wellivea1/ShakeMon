@@ -91,6 +91,24 @@ pub fn field(ui: &mut Ui, label: &str, value: &str) {
     field_coloured(ui, label, value, neutral::TEXT_PRIMARY);
 }
 
+/// A value that must remain readable without hovering in a narrow inspector.
+pub fn stacked_field(ui: &mut Ui, label: &str, value: &str) {
+    ui.label(
+        RichText::new(label)
+            .size(SMALL_PT)
+            .color(paint(neutral::TEXT_SECONDARY)),
+    );
+    ui.add(
+        egui::Label::new(
+            RichText::new(value)
+                .font(FontId::new(MONO_PT, FontFamily::Monospace))
+                .color(paint(neutral::TEXT_PRIMARY)),
+        )
+        .wrap(),
+    );
+    ui.add_space(rhythm::LABEL_GAP);
+}
+
 /// A label-and-value row whose value carries a state colour.
 ///
 /// The value truncates rather than overflowing. Section 2.6 forbids layout

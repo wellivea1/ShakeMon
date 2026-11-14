@@ -7,6 +7,7 @@
 //! told to resnapshot rather than sent a partial history.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::{
     envelope::{Operation, ProductEnvelope},
@@ -67,7 +68,7 @@ pub enum JournalError {
 pub struct RevisionJournal {
     service_instance_id: OpaqueId,
     stream_epoch: OpaqueId,
-    entries: VecDeque<JournalEntry>,
+    entries: VecDeque<Arc<JournalEntry>>,
     entry_bytes: VecDeque<usize>,
     retained_bytes: usize,
     byte_limit: Option<usize>,
@@ -187,7 +188,7 @@ impl RevisionJournal {
         if self.entries.is_empty() {
             self.earliest_retained = self.last_sequence;
         }
-        self.entries.push_back(prepared.entry);
+        self.entries.push_back(Arc::new(prepared.entry));
         self.entry_bytes.push_back(prepared.bytes);
         self.retained_bytes += prepared.bytes;
         self.evict_over_budget();
@@ -287,7 +288,7 @@ impl RevisionJournal {
         if self.entries.is_empty() {
             self.earliest_retained = entry.sequence;
         }
-        self.entries.push_back(entry);
+        self.entries.push_back(Arc::new(entry));
         self.entry_bytes.push_back(bytes);
         self.retained_bytes = total;
         self.evict_over_budget();
@@ -334,6 +335,7 @@ impl RevisionJournal {
             .entries
             .iter()
             .filter(|entry| entry.sequence > after)
+            .map(Arc::as_ref)
             .collect())
     }
 

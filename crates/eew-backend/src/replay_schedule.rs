@@ -20,6 +20,9 @@ use crate::{BackendError, scenario::ScheduledProduct};
 // The initial matching budget refused the retained 15-minute development input.
 const MAX_SCHEDULE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PRODUCT_BYTES: usize = crate::DEFAULT_MAX_FRAME_BYTES as usize;
+// Whole-body accounting found level 3 fits the combined development history
+// without changing the gzip reader, original bodies or independent byte guard.
+pub(crate) const RETAINED_GZIP_LEVEL: u32 = 3;
 
 #[derive(Debug)]
 pub(crate) struct RetainedProduct {
@@ -135,7 +138,7 @@ impl PreparationSchedule for RetainedSchedule {
         if raw.len() > MAX_PRODUCT_BYTES {
             return Err(error("product exceeds 16 MiB decoded-body capacity"));
         }
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::new(RETAINED_GZIP_LEVEL));
         encoder.write_all(&raw).map_err(error)?;
         let encoded = encoder.finish().map_err(error)?.into_boxed_slice();
         let source_input = self.retain_sources

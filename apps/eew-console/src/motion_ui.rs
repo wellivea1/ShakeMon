@@ -3,7 +3,7 @@
 
 use crate::{
     projection::{Projected, StationProduct},
-    theme::{self, field, note, section},
+    theme::{self, field, note, section, stacked_field},
     views,
 };
 use eew_products::ground_motion_v2::StationMotionObservation;
@@ -107,12 +107,12 @@ pub(crate) fn inspector(
     field(ui, "Component group", &motion.component_group);
     field(ui, "Observation", item.product_id.as_str());
     field(ui, "Revision", &item.revision.get().to_string());
-    field(ui, "PGA", &views::motion_value(&motion.pga));
-    field(ui, "PGV", &views::motion_value(&motion.pgv));
-    field(ui, "Basis", "Source independent; finite window, 0.5–20 Hz");
-    field(ui, "Uncertainty", "Unknown calibrated uncertainty");
+    stacked_field(ui, "PGA", &views::motion_value(&motion.pga));
+    stacked_field(ui, "PGV", &views::motion_value(&motion.pgv));
+    stacked_field(ui, "Basis", "Source independent; finite window, 0.5–20 Hz");
+    stacked_field(ui, "Uncertainty", "Unknown calibrated uncertainty");
     field(ui, "Source-clock accuracy", &motion.source_clock_accuracy);
-    field(
+    stacked_field(
         ui,
         "Clipping",
         match motion.clipped {
@@ -135,7 +135,7 @@ pub(crate) fn inspector(
             field(ui, "Evidence", &motion.evidence_class);
             field(ui, "Quality", &motion.quality);
             if let Some(location) = motion.location {
-                field(
+                stacked_field(
                     ui,
                     "Original metadata position",
                     &format!(
@@ -145,16 +145,16 @@ pub(crate) fn inspector(
                     ),
                 );
             } else {
-                field(
+                stacked_field(
                     ui,
                     "Original metadata position",
                     "Unavailable; no map marker",
                 );
             }
             for (name, measurement) in [("PGA", &motion.pga), ("PGV", &motion.pgv)] {
-                field(ui, name, &views::motion_value(measurement));
+                stacked_field(ui, name, &views::motion_value(measurement));
                 if let Some(peaks) = &measurement.peaks {
-                    field(
+                    stacked_field(
                         ui,
                         "Absolute Z / N / E",
                         &format!(
@@ -166,7 +166,7 @@ pub(crate) fn inspector(
                         measurement.valid_grid_start_utc,
                         measurement.valid_grid_end_exclusive_utc,
                     ) {
-                        field(
+                        stacked_field(
                             ui,
                             "Original computation window UTC",
                             &format!("{} — {}", views::motion_utc(start), views::motion_utc(end)),
@@ -237,7 +237,7 @@ pub(crate) fn accessibility_text(projected: &Projected, selected: Option<&Opaque
         .filter(|p| p.payload.location.is_some())
         .count();
     format!(
-        "{located} motion observations with original positions; {} motion windows without a position; {} live products withheld. Selected motion observation: {}. Motion markers use neutral fill, not an intensity scale; clipping uses a notch. Select motion observations from Stations with the keyboard.",
+        "{located} motion observations with original positions; {} motion windows without a position; {} live products withheld. Selected motion observation: {}. Motion markers use neutral fill, not an intensity scale; a hollow marker means no PGA/PGV value, not low motion; clipping uses a notch. Select motion observations from Stations with the keyboard.",
         projected.station_motion().len() - located,
         projected.display_withheld_count(),
         selected.map_or("none", OpaqueId::as_str)

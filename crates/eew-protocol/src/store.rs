@@ -7,6 +7,7 @@
 //! with the backend about what is current would eventually be believed.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use crate::{
     envelope::{EnvelopeError, Lifecycle, Operation, ProductEnvelope, ProductKind},
@@ -90,7 +91,7 @@ pub enum Applied {
 /// One product identity's current state.
 #[derive(Clone, Debug, PartialEq)]
 struct CurrentProduct {
-    envelope: ProductEnvelope,
+    envelope: Arc<ProductEnvelope>,
     sequence: Sequence,
     encoded_bytes: usize,
 }
@@ -146,7 +147,7 @@ impl ProductStore {
             store.current.insert(
                 id,
                 CurrentProduct {
-                    envelope,
+                    envelope: Arc::new(envelope),
                     sequence: store.journal.last_sequence(),
                     encoded_bytes,
                 },
@@ -169,6 +170,24 @@ impl ProductStore {
     #[must_use]
     pub const fn journal(&self) -> &RevisionJournal {
         &self.journal
+    }
+
+    /// Fork one committed cut for a bounded replay worker. Immutable envelope
+    /// bodies and journal entries are shared; each branch owns its mutations,
+    /// sequence, retention and accounting. Prospective batches cannot escape.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::BatchAlreadyOpen`] while a batch is open.
+    pub fn fork_committed(&self) -> Result<Self, StoreError> {
+        if self.batch.is_some() {
+            return Err(StoreError::BatchAlreadyOpen);
+        }
+        Ok(Self {
+            current: self.current.clone(),
+            product_bytes: self.product_bytes,
+            journal: self.journal.clone(),
+            batch: None,
+        })
     }
 
     pub fn limit_retained_journal_bytes(&mut self, maximum: usize) -> Result<(), StoreError> {
@@ -239,7 +258,7 @@ impl ProductStore {
             .as_ref()
             .and_then(|batch| batch.updates.get(product_id))
             .or_else(|| self.current.get(product_id))
-            .map(|held| &held.envelope)
+            .map(|held| held.envelope.as_ref())
     }
 
     /// Every product the store holds, in identity order.
@@ -250,7 +269,11 @@ impl ProductStore {
     #[must_use]
     pub fn products(&self) -> Vec<&ProductEnvelope> {
         let Some(batch) = &self.batch else {
-            return self.current.values().map(|held| &held.envelope).collect();
+            return self
+                .current
+                .values()
+                .map(|held| held.envelope.as_ref())
+                .collect();
         };
         // Merge two ordered views; original envelopes remain borrowed.
         let mut original = self.current.iter().peekable();
@@ -259,19 +282,19 @@ impl ProductStore {
         while let (Some((old_id, _)), Some((new_id, _))) = (original.peek(), proposed.peek()) {
             match old_id.cmp(new_id) {
                 std::cmp::Ordering::Less => {
-                    products.extend(original.next().map(|(_, p)| &p.envelope))
+                    products.extend(original.next().map(|(_, p)| p.envelope.as_ref()))
                 }
                 std::cmp::Ordering::Equal => {
                     original.next();
-                    products.extend(proposed.next().map(|(_, p)| &p.envelope));
+                    products.extend(proposed.next().map(|(_, p)| p.envelope.as_ref()));
                 }
                 std::cmp::Ordering::Greater => {
-                    products.extend(proposed.next().map(|(_, p)| &p.envelope))
+                    products.extend(proposed.next().map(|(_, p)| p.envelope.as_ref()))
                 }
             }
         }
-        products.extend(original.map(|(_, p)| &p.envelope));
-        products.extend(proposed.map(|(_, p)| &p.envelope));
+        products.extend(original.map(|(_, p)| p.envelope.as_ref()));
+        products.extend(proposed.map(|(_, p)| p.envelope.as_ref()));
         products
     }
 
@@ -420,7 +443,7 @@ impl ProductStore {
             batch.updates.insert(
                 envelope.product_id.clone(),
                 CurrentProduct {
-                    envelope,
+                    envelope: Arc::new(envelope),
                     sequence,
                     encoded_bytes,
                 },
@@ -447,7 +470,7 @@ impl ProductStore {
         self.current.insert(
             envelope.product_id.clone(),
             CurrentProduct {
-                envelope,
+                envelope: Arc::new(envelope),
                 sequence,
                 encoded_bytes,
             },
@@ -554,6 +577,59 @@ mod tests {
             .map(|product| serde_json::to_vec(product).expect("JSON").len())
             .sum();
         assert_eq!(store.encoded_product_bytes(), expected);
+    }
+
+    #[test]
+    fn committed_fork_keeps_branch_revisions_retention_and_failures_private() {
+        let mut owner = store();
+        owner
+            .apply(Operation::Upsert, envelope("a", 1, Lifecycle::Active))
+            .expect("initial");
+        let original_products: Vec<_> = owner.products().into_iter().cloned().collect();
+        let original_sequence = owner.sequence();
+        let original_bytes = owner.journal().retained_bytes();
+        let mut fork = owner.fork_committed().expect("committed fork");
+        assert_eq!(fork.products(), owner.products());
+        assert_eq!(
+            fork.journal()
+                .entries_after(crate::Sequence::ORIGIN)
+                .expect("fork entries"),
+            owner
+                .journal()
+                .entries_after(crate::Sequence::ORIGIN)
+                .expect("owner entries")
+        );
+        fork.limit_retained_journal_bytes(original_bytes + 1)
+            .expect("byte bound");
+        fork.apply(Operation::Upsert, envelope("a", 2, Lifecycle::Active))
+            .expect("branch revision");
+        assert_eq!(owner.sequence(), original_sequence);
+        assert_eq!(
+            owner.products().into_iter().cloned().collect::<Vec<_>>(),
+            original_products
+        );
+        assert_eq!(owner.journal().retained_bytes(), original_bytes);
+        assert!(!fork.journal().can_catch_up_from(crate::Sequence::ORIGIN));
+        assert!(owner.journal().can_catch_up_from(crate::Sequence::ORIGIN));
+        fork.begin_batch(1, 100_000).expect("batch");
+        fork.apply(Operation::Upsert, envelope("a", 3, Lifecycle::Active))
+            .expect("prospective");
+        assert!(matches!(
+            fork.fork_committed(),
+            Err(StoreError::BatchAlreadyOpen)
+        ));
+        assert!(
+            fork.apply(Operation::Upsert, envelope("b", 1, Lifecycle::Active))
+                .is_err()
+        );
+        fork.abort_batch();
+        assert_eq!(fork.get(&id("a")).expect("a").revision.get(), 2);
+        assert_cached_bytes_match_json(&fork);
+        assert_cached_bytes_match_json(&owner);
+        owner
+            .apply(Operation::Upsert, envelope("a", 4, Lifecycle::Active))
+            .expect("owner revision");
+        assert_eq!(fork.get(&id("a")).expect("a").revision.get(), 2);
     }
 
     #[test]

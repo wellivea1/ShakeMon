@@ -567,6 +567,10 @@ const fn limits() -> Limits {
 }
 
 fn service() -> Result<BackendService, Box<dyn Error>> {
+    service_with_limits(limits())
+}
+
+fn service_with_limits(capacity: Limits) -> Result<BackendService, Box<dyn Error>> {
     Ok(BackendService::new(
         "service.test",
         "epoch.test",
@@ -582,7 +586,7 @@ fn service() -> Result<BackendService, Box<dyn Error>> {
             configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
         },
         ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
-        limits(),
+        capacity,
     )?)
 }
 
@@ -2845,6 +2849,129 @@ fn system_sources_consume_actual_s_picks_with_no_reclassification_or_future_leak
     Ok(())
 }
 
+#[test]
+fn station_motion_retains_admitted_positions_without_physical_values() -> Result<(), Box<dyn Error>>
+{
+    use eew_products::{geometry::GeoPoint, ground_motion_v2::StationMotionObservation};
+    use eew_protocol::{LineageKind, ProductEnvelope};
+
+    for conflicting in [false, true] {
+        let scratch = Scratch::new("motion-metadata-position")?;
+        let path = write_session(&scratch, true)?;
+        let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+        // A valid metadata document with a deliberately unsupported 3/2 sensor
+        // family. Metadata geometry survives; physical correction must refuse it.
+        let mut xml = metadata_document().replace(
+            "<Zero number=\"1\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
+            "<Zero number=\"1\"><Real>0</Real><Imaginary>0</Imaginary></Zero><Zero number=\"2\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
+        );
+        if conflicting {
+            let at = xml.find("<Channel code=\"HHN\"").ok_or("HHN metadata")?;
+            let (before, after) = xml.split_at(at);
+            xml = format!(
+                "{before}{}",
+                after.replacen("<Latitude>34</Latitude>", "<Latitude>35</Latitude>", 1)
+            );
+        }
+        let registry = expected_stream_registry(xml.as_bytes())?;
+        let metadata_hash = hex(&Sha256::digest(xml.as_bytes()));
+        let metadata = descriptor
+            .files
+            .iter_mut()
+            .find(|file| file.kind == ReferenceKind::StationMetadata)
+            .ok_or("metadata file")?;
+        fs::write(&metadata.path, &xml)?;
+        metadata.sha256 = metadata_hash.clone();
+        descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+        descriptor.station_processing =
+            Some(HistoricalStationProcessing::CompensatedAnchorV5Development);
+        descriptor.expected_stream_registry = Some(registry.clone());
+        descriptor.station_motion_development = Some(Default::default());
+        fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+
+        let expected_position = if conflicting {
+            None
+        } else {
+            Some(GeoPoint::new(34.0, -118.0, -0.099)?)
+        };
+        let check = |products: &[ProductEnvelope]| -> Result<(), Box<dyn Error>> {
+            let windows: Vec<_> = products
+                .iter()
+                .filter(|p| {
+                    p.product_kind == ProductKind::StationGroundMotion && p.lifecycle.is_current()
+                })
+                .collect();
+            assert!(!windows.is_empty());
+            for product in windows {
+                product.validate()?;
+                let value: StationMotionObservation =
+                    serde_json::from_value(product.payload.clone())?;
+                value.validate()?;
+                assert_eq!(
+                    value.location, expected_position,
+                    "conflicting={conflicting}"
+                );
+                assert!(value.inputs.is_empty());
+                for measurement in [&value.pga, &value.pgv] {
+                    assert!(measurement.peaks.is_none());
+                    assert!(measurement.unavailable_reason.is_some());
+                    assert_eq!(measurement.valid_sample_count, 0);
+                }
+                if expected_position.is_some() {
+                    assert!(product.payload["location_basis"].as_str().is_some());
+                    let metadata: Vec<_> = product
+                        .lineage
+                        .iter()
+                        .filter(|r| r.kind == LineageKind::ProviderObject)
+                        .collect();
+                    assert_eq!(metadata.len(), 3);
+                    for stream in &registry.streams {
+                        let canonical = format!(
+                            "FDSN:{NETWORK}_{STATION}_{LOCATION}_H_H_{}",
+                            &stream.channel[2..]
+                        );
+                        let id = format!("{canonical}:{}", stream.metadata_epoch_sha256);
+                        assert!(metadata.iter().any(|r| {
+                            r.id.as_str() == id
+                                && r.sha256
+                                    .as_ref()
+                                    .is_some_and(|h| h.to_hex() == metadata_hash)
+                        }));
+                    }
+                } else {
+                    assert!(product.payload["location_basis"].is_null());
+                }
+            }
+            Ok(())
+        };
+        let mut backend = service()?;
+        let epoch = open(&mut backend, &path)?;
+        seek_to(&mut backend, &epoch, 30_000_000_000)?;
+        check(
+            &backend
+                .store()
+                .products()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        )?;
+
+        let mut verified = eew_backend::historical::verify_file_path(&path)?;
+        let archive = eew_backend::read_session(&mut verified)?;
+        let mut live = eew_backend::live_station::DevelopmentStationProcessor::new(
+            service()?.producer().clone(),
+        )?;
+        live.enable_motion(
+            "authored.metadata-position",
+            UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+        )?;
+        let products =
+            deadline_station_products(archive.normalized(), &mut live, ORIGIN_NANOS, false)?;
+        check(&products)?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn station_motion_publishes_without_sources_and_preserves_replay_expiry_and_provenance()
 -> Result<(), Box<dyn Error>> {
@@ -3014,6 +3141,60 @@ fn write_direct_motion_policy_session(scratch: &Scratch) -> Result<PathBuf, Box<
     descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
     fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
     Ok(path)
+}
+
+/// Reuse one complete station for policy/transport checks; source and multi-station
+/// numerical conformance use the complete fixture above.
+fn write_one_station_direct_policy_session(scratch: &Scratch) -> Result<PathBuf, Box<dyn Error>> {
+    let path = write_direct_motion_policy_session(scratch)?;
+    let mut input: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    let registry = input
+        .expected_stream_registry
+        .as_mut()
+        .ok_or("stream registry")?;
+    let station = registry.streams.first().ok_or("station")?.station.clone();
+    registry.streams.retain(|stream| stream.station == station);
+    let prefix = format!("FDSN:{NETWORK}_{station}_{LOCATION}_");
+    input.channels.retain(|source| source.starts_with(&prefix));
+    input.files.retain(|file| {
+        file.kind != ReferenceKind::WaveformObject
+            || file
+                .canonical_source
+                .as_ref()
+                .is_some_and(|source| source.starts_with(&prefix))
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&input)?)?;
+    Ok(path)
+}
+
+/// Opt-in, persistent authored inputs for native policy-panel screenshot review.
+/// Reuse the released session/registry readers and never replace an earlier export.
+fn export_policy_replay_fixture(
+    session_path: &Path,
+    backend: &BackendService,
+    output: &Path,
+) -> Result<(), Box<dyn Error>> {
+    fs::create_dir(output)?;
+    let output = fs::canonicalize(output)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(session_path)?)?;
+    for (index, reference) in descriptor.files.iter_mut().enumerate() {
+        let destination = output.join(format!("input-{index:03}"));
+        fs::copy(&reference.path, &destination)?;
+        reference.path = destination;
+    }
+    let descriptor_path = output.join("session.json");
+    fs::write(&descriptor_path, serde_json::to_vec_pretty(&descriptor)?)?;
+    eew_backend::historical::verify_file_path(&descriptor_path)?;
+    let mut registry = eew_backend::SiteRegistry::load_local_file(
+        output.join("sites.json"),
+        limits().maximum_monitored_sites,
+    )?;
+    for site in backend.site_registry().sites() {
+        let mut draft = site.as_draft();
+        draft.persistence = eew_protocol::SitePersistencePolicy::LocalFile;
+        registry.create(draft, site.created_utc)?;
+    }
+    Ok(())
 }
 
 // Compare the production compact preparation with the original public pipeline
@@ -3607,42 +3788,32 @@ async fn post_event_site_review_recovers_original_cut_refuses_tampering_and_dele
 #[tokio::test]
 async fn private_replay_checkpoint_reconstructs_original_science_and_policy_before_reconnect()
 -> Result<(), Box<dyn Error>> {
-    check_private_replay_reconstruction(false).await
+    check_private_replay_reconstruction(false, false).await
 }
 
 #[tokio::test]
 async fn private_replay_checkpoint_reconstructs_under_pressure_before_reconnect()
 -> Result<(), Box<dyn Error>> {
-    check_private_replay_reconstruction(true).await
+    check_private_replay_reconstruction(true, false).await
+}
+
+#[tokio::test]
+async fn private_replay_rejects_restored_history_exceeding_complete_snapshot_capacity()
+-> Result<(), Box<dyn Error>> {
+    check_private_replay_reconstruction(false, true).await
 }
 
 // Keep both complete recovery scenarios and their original assertions under
 // separate test deadlines; neither is a wall-clock performance measurement.
-async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<dyn Error>> {
+async fn check_private_replay_reconstruction(
+    pressure: bool,
+    narrow_recovery: bool,
+) -> Result<(), Box<dyn Error>> {
     use eew_backend::reconstruction::{ReconstructionCheckpoint, ReconstructionFile};
     use eew_backend::{ClientSession, read_frame, write_frame};
     use eew_protocol::{ClientReducer, LogicalMessage};
     let scratch = Scratch::new("replay-reconstruction")?;
-    let descriptor = write_direct_motion_policy_session(&scratch)?;
-    // Source association is disabled here. One complete authored station
-    // exercises independent motion/recovery without repeating locator inputs.
-    let mut input: HistoricalSession = serde_json::from_slice(&fs::read(&descriptor)?)?;
-    let registry = input
-        .expected_stream_registry
-        .as_mut()
-        .ok_or("stream registry")?;
-    let station = registry.streams.first().ok_or("station")?.station.clone();
-    registry.streams.retain(|stream| stream.station == station);
-    let prefix = format!("FDSN:{NETWORK}_{station}_{LOCATION}_");
-    input.channels.retain(|source| source.starts_with(&prefix));
-    input.files.retain(|file| {
-        file.kind != ReferenceKind::WaveformObject
-            || file
-                .canonical_source
-                .as_ref()
-                .is_some_and(|source| source.starts_with(&prefix))
-    });
-    fs::write(&descriptor, serde_json::to_vec_pretty(&input)?)?;
+    let descriptor = write_one_station_direct_policy_session(&scratch)?;
     let registry_path = scratch
         .directory
         .join(format!("private-sites-{pressure}.json"));
@@ -3651,19 +3822,20 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
         .join(format!("private-replay-{pressure}.json"));
     let producer = service()?.producer().clone();
     let build = producer.build.clone();
-    let construct = |epoch: &str| -> Result<BackendService, Box<dyn Error>> {
+    let construct_with_limits = |epoch: &str, capacity| -> Result<BackendService, Box<dyn Error>> {
         Ok(BackendService::new_with_site_registry(
             "service.test",
             epoch,
             producer.clone(),
             ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
-            limits(),
+            capacity,
             eew_backend::SiteRegistry::load_local_file(
                 &registry_path,
                 limits().maximum_monitored_sites,
             )?,
         )?)
     };
+    let construct = |epoch: &str| construct_with_limits(epoch, limits());
     let mut original = construct("epoch.test")?;
     let epoch = open(&mut original, &descriptor)?;
     let created = original.handle(&command_in(
@@ -3691,7 +3863,11 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
     assert_eq!(created.result.status, CommandStatus::Completed);
     let _ = seek_to(&mut original, &epoch, 49_000_000_000)?;
     if !pressure {
-        original.advance_to(49_000_000_001)?;
+        // Actual visited policy cuts grow original evaluation custody without
+        // changing the native scientific prefix or configuration.
+        for offset in 1..=if narrow_recovery { 10 } else { 1 } {
+            original.advance_to(49_000_000_000 + offset)?;
+        }
     }
     let software = eew_domain::ContentHash::from_bytes([9; 32]);
     let (writer, absent) = ReconstructionFile::open(&checkpoint_path, software)?;
@@ -3755,11 +3931,51 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
             .all(|r| custody.evaluation_for(r.basis.evaluation_sha256).is_some())
     );
     let cursor = original.position_ns();
+    let full_snapshot_bytes = serde_json::to_vec(&original.snapshot())?.len();
+    original.advance_to(120_000_000_000)?;
+    let original_terminal: eew_backend::site::policy::PolicyPreview = serde_json::from_value(
+        original
+            .store()
+            .products()
+            .into_iter()
+            .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+            .ok_or("original terminal policy missing")?
+            .payload
+            .clone(),
+    )?;
+    let terminal_semantics = policy_semantics(&original_terminal)?;
     drop(connected?);
     drop(original);
     drop(writer);
 
     let (writer, checkpoint) = ReconstructionFile::open(&checkpoint_path, software)?;
+    if narrow_recovery {
+        let mut capacity = limits();
+        capacity.maximum_message_bytes = u64::try_from(full_snapshot_bytes - 1)?;
+        let mut fresh = construct_with_limits("epoch.test", capacity)?;
+        let fresh_epoch = open(&mut fresh, &descriptor)?;
+        seek_to(&mut fresh, &fresh_epoch, cursor)?;
+        assert!(
+            serde_json::to_vec(&fresh.snapshot())?.len() + 4096 < full_snapshot_bytes - 1,
+            "fresh seek must fit; only restored visited-state history exceeds capacity"
+        );
+        let mut limited = construct_with_limits("epoch.narrow", capacity)?;
+        let before = limited.snapshot();
+        let refusal = limited.attach_reconstruction_file(writer.clone(), checkpoint);
+        assert!(
+            matches!(refusal, Err(eew_backend::BackendError::Publication { .. })),
+            "oversized restored state must be refused: {refusal:?}"
+        );
+        let after = limited.snapshot();
+        assert_eq!(after.products, before.products);
+        assert_eq!(after.clock, before.clock);
+        assert_eq!(after.mode, before.mode);
+        assert_eq!(after.sequence, before.sequence);
+        assert_eq!(after.stream_epoch, before.stream_epoch);
+        assert!(limited.reconstruction_file().is_none());
+        assert_eq!(fs::read(&checkpoint_path)?, bytes);
+        return Ok(());
+    }
     let mut restarted = construct("epoch.restarted")?;
     let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
     corrupted
@@ -3881,8 +4097,12 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
                 .history
                 .iter()
                 .filter(|r| r.action == eew_core::DecisionAction::Issue)
-                .count(),
-            2
+                .collect::<Vec<_>>(),
+            original_preview
+                .history
+                .iter()
+                .filter(|r| r.action == eew_core::DecisionAction::Issue)
+                .collect::<Vec<_>>()
         );
     }
     let expire = restarted
@@ -3903,6 +4123,15 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
             .any(|r| r.action == eew_core::DecisionAction::Expire)
     );
     assert!(!preview.warning_capability && !preview.protective_action_capability);
+    // Resume the real private checkpoint from T+49 through the terminal cut.
+    // The extra T+70 visit may rebind rows, but must not change semantic episodes.
+    restarted.advance_to(120_000_000_000)?;
+    let policy = |backend: &BackendService| -> Result<eew_backend::site::policy::PolicyPreview, Box<dyn Error>> {
+        Ok(serde_json::from_value(backend.store().products().into_iter()
+            .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+            .ok_or("terminal policy missing")?.payload.clone())?)
+    };
+    assert_eq!(policy_semantics(&policy(&restarted)?)?, terminal_semantics);
     if !pressure {
         let site = restarted.site_registry().sites()[0].clone();
         let mut draft = site.as_draft();
@@ -3980,13 +4209,137 @@ async fn check_private_replay_reconstruction(pressure: bool) -> Result<(), Box<d
     Ok(())
 }
 
+fn policy_semantics(
+    preview: &eew_backend::site::policy::PolicyPreview,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let owner = preview.recorded_owner()?.ok_or("policy cut refused")?;
+    Ok(serde_json::json!({
+        "history":preview.history.iter().filter(|r| r.action != eew_core::DecisionAction::Update)
+            .map(|r| serde_json::json!([r.basis.policy_class, r.action, r.level, r.cause,
+                r.generated_at_monotonic.nanos(), r.expires_at_monotonic.nanos()]))
+            .collect::<Vec<_>>(),
+        "states":owner.records().map(|r| serde_json::json!([
+            r.basis.policy_class, r.state, r.level, r.expires_at_monotonic.nanos()
+        ])).collect::<Vec<_>>(),
+    }))
+}
+
+#[test]
+fn a_terminal_seek_preserves_crossed_observed_policy_episodes() -> Result<(), Box<dyn Error>> {
+    use eew_backend::site::policy::PolicyPreview;
+    use eew_core::{DecisionAction, DecisionPolicyClass};
+    let directory = tempfile::tempdir()?;
+    let scratch = Scratch {
+        directory: directory.path().to_path_buf(),
+    };
+    let path = write_one_station_direct_policy_session(&scratch)?;
+    let mut backend = service()?;
+    let mut epoch = open(&mut backend, &path)?;
+    // The same authored target exists at replay position zero in both runs.
+    let created = backend.handle(&command_in(
+        &epoch,
+        "crossed.policy.site",
+        CommandType::CreateMonitoredSite,
+        CommandArguments {
+            create_monitored_site: Some(eew_protocol::MonitoredSiteDraft {
+                label: "authored fixed policy target".to_owned(),
+                latitude_degrees: 34.0,
+                longitude_degrees: -118.0,
+                elevation_metres: None,
+                horizontal_uncertainty_metres: 50.0,
+                location_source: eew_protocol::LocationSource::Manual,
+                location_provider: None,
+                acquired_utc: ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
+                persistence: eew_protocol::SitePersistencePolicy::SessionOnly,
+                privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                active: true,
+                local_decision_profile_id: None,
+            }),
+            ..Default::default()
+        },
+    )?)?;
+    assert_eq!(created.result.status, CommandStatus::Completed);
+    let mut run = |cuts: &[u64]| -> Result<
+        (Vec<eew_protocol::ProductEnvelope>, PolicyPreview),
+        Box<dyn Error>,
+    > {
+        for &at in cuts {
+            epoch = seek_to(&mut backend, &epoch, at)?;
+            if at == 0 {
+                let preview = backend
+                    .store()
+                    .products()
+                    .into_iter()
+                    .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+                    .ok_or("rewound policy preview missing")?;
+                assert_eq!(
+                    preview.payload["history"],
+                    serde_json::json!([]),
+                    "the terminal-seek route must start without the earlier visited history"
+                );
+            }
+        }
+        assert_eq!(backend.clock().replay_position_ns, Some(120_000_000_000));
+        let products = backend.store().products();
+        let native = products
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.payload_schema_version.as_str(),
+                    eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
+                        | eew_products::station_intensity::STATION_MMI_SCHEMA
+                        | eew_products::direct_motion::SCHEMA
+                )
+            })
+            .map(|p| (*p).clone())
+            .collect();
+        let preview: PolicyPreview = serde_json::from_value(
+            products
+                .iter()
+                .find(|p| p.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA)
+                .ok_or("policy preview missing")?
+                .payload
+                .clone(),
+        )?;
+        preview.recorded_owner()?;
+        Ok((native, preview))
+    };
+    let (fine_native, fine) = run(&[49_000_000_000, 120_000_000_000])?;
+    let (coarse_native, coarse) = run(&[0, 120_000_000_000])?;
+    assert!(!fine_native.is_empty());
+    assert_eq!(coarse_native, fine_native);
+    assert_eq!(policy_semantics(&coarse)?, policy_semantics(&fine)?);
+    for class in [DecisionPolicyClass::Human, DecisionPolicyClass::FixedAsset] {
+        for action in [DecisionAction::Issue, DecisionAction::Expire] {
+            assert!(
+                fine.history
+                    .iter()
+                    .any(|r| r.basis.policy_class == class && r.action == action)
+            );
+            assert!(
+                coarse
+                    .history
+                    .iter()
+                    .any(|r| r.basis.policy_class == class && r.action == action),
+                "terminal seek lost a crossed {class:?} {action:?} episode"
+            );
+        }
+    }
+    // Rewind reuses the immutable prepared archive and a fresh policy namespace.
+    // Exact histories across all servicing cuts still require further checks.
+    assert!(!coarse.warning_capability && !coarse.protective_action_capability);
+    Ok(())
+}
+
 #[tokio::test]
 async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_source()
 -> Result<(), Box<dyn Error>> {
     use eew_products::direct_motion::{DirectMotionNowcast, SCHEMA};
     let scratch = Scratch::new("direct-motion-independent")?;
-    let path = write_direct_motion_policy_session(&scratch)?;
-    let mut backend = service()?;
+    let path = write_one_station_direct_policy_session(&scratch)?;
+    let mut capacity = limits();
+    capacity.maximum_delta_changes = 64;
+    let mut backend = service_with_limits(capacity)?;
     let epoch = open(&mut backend, &path)?;
     assert!(
         backend
@@ -4111,6 +4464,9 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
     if let Ok(path) = std::env::var("EEW_SITE_POLICY_CLIENT_INPUT") {
         fs::write(path, serde_json::to_vec(&backend.store().products())?)?;
     }
+    if let Some(output) = std::env::var_os("EEW_SITE_POLICY_REPLAY_OUTPUT") {
+        export_policy_replay_fixture(&path, &backend, Path::new(&output))?;
+    }
     assert_eq!(products_of_kind(&backend, ProductKind::SourceRevision), 0);
     let products = backend
         .store()
@@ -4133,6 +4489,35 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             envelope.created_utc.unix_nanos()
         );
         assert!(envelope.lineage.iter().all(|l| l.sha256.is_some()));
+        assert_eq!(
+            envelope
+                .expiry_utc
+                .ok_or("direct frame lease")?
+                .unix_nanos(),
+            frame.expiry_unix_nanos
+        );
+        for input in &frame.inputs {
+            assert!(
+                input.expiry_unix_nanos
+                    > backend
+                        .clock()
+                        .data_time_utc
+                        .ok_or("data clock")?
+                        .unix_nanos()
+            );
+            let parent = backend
+                .store()
+                .products()
+                .into_iter()
+                .find(|p| p.product_id.as_str() == input.motion.observation_id)
+                .ok_or("current direct-input parent")?;
+            assert!(parent.lifecycle.is_current());
+            assert_eq!(parent.revision.get(), input.revision);
+            assert_eq!(
+                parent.expiry_utc.ok_or("input lease")?.unix_nanos(),
+                input.expiry_unix_nanos
+            );
+        }
     }
     if let Ok(path) = std::env::var("EEW_DIRECT_MOTION_CLIENT_INPUT") {
         fs::write(path, serde_json::to_vec(&products)?)?;
@@ -4142,12 +4527,13 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             ClientSession, DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame,
         };
         use eew_protocol::{ClientReducer, LogicalMessage};
-        let (server, mut stream) = tokio::io::duplex(1 << 20);
+        let frame_limit = 1 << 20;
+        let (server, mut stream) = tokio::io::duplex(4096);
         let hello = client_hello(
             client,
             products[0].producer.build.clone(),
             ProtocolTimestamp::parse("2026-10-10T00:00:00Z")?,
-            1 << 20,
+            u64::from(frame_limit),
         )?;
         let (mut connection, snapshot, authentication) = if client == "direct.signed" {
             use eew_core::{Clock, SystemClock};
@@ -4163,7 +4549,7 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
             let mut receiver = SignedReceiver::new(
                 vec![TrustedBackendKey::from_hex(&signer.public_key_hex())?],
                 request.session_nonce,
-                1 << 20,
+                frame_limit,
             )?;
             write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES).await?;
             let clock = SystemClock::new();
@@ -4171,7 +4557,7 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
                 let mut messages = Vec::new();
                 for _ in 0..2 {
                     let signed: SignedMessage =
-                        read_frame(&mut stream, signed_frame_limit(1 << 20)?).await?;
+                        read_frame(&mut stream, signed_frame_limit(frame_limit)?).await?;
                     let at = clock.now()?;
                     let VerifiedMessage::New(message) = receiver.verify(
                         &signed,
@@ -4248,14 +4634,14 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
                 ReceiveClock, SignedMessage, VerifiedMessage, signed_frame_limit,
             };
             // Archive advancement releases intervening scientific products, too.
-            // This 1 MiB peer receives one-second intervals through expiry.
+            // The peer receives one-second intervals through expiry.
             for second in 50_u64..=70 {
                 let Some(delta) = backend.advance_to(second * 1_000_000_000 + 1)? else {
                     continue;
                 };
                 let reader = async {
                     let signed: SignedMessage =
-                        read_frame(&mut stream, signed_frame_limit(1 << 20)?).await?;
+                        read_frame(&mut stream, signed_frame_limit(frame_limit)?).await?;
                     let at = clock.now()?;
                     let VerifiedMessage::New(message) = receiver.verify(
                         &signed,
@@ -4318,7 +4704,33 @@ async fn direct_motion_nowcast_revises_expires_reconnects_and_never_requires_a_s
         .filter(|p| p.payload_schema_version == eew_products::motion_envelope::SCHEMA)
         .cloned()
         .collect::<Vec<_>>();
-    assert_eq!(envelope_products, repeated_envelopes);
+    assert_eq!(repeated_envelopes.len(), envelope_products.len());
+    for (original, repeated) in envelope_products.iter().zip(&repeated_envelopes) {
+        let current: eew_products::motion_envelope::NominalMotionEnvelope =
+            serde_json::from_value(repeated.payload.clone())?;
+        current.validate()?;
+        let reference = backend
+            .store()
+            .get(&id(&current.reference_product_id)?)
+            .ok_or("rewound nominal reference")?;
+        let digest = hex(&Sha256::digest(serde_json::to_vec(&reference.payload)?));
+        assert_eq!(current.reference_revision, reference.revision.get());
+        assert_eq!(current.reference_payload_sha256, digest);
+        assert_eq!(repeated.lineage.len(), 1);
+        assert_eq!(repeated.lineage[0].kind, eew_protocol::LineageKind::Product);
+        assert_eq!(repeated.lineage[0].id, reference.product_id);
+        assert_eq!(repeated.lineage[0].sha256, Some(Sha256Hex::parse(&digest)?));
+        // Rewind starts at T+8, so it stages fewer nominal-reference revisions.
+        // Compare every other body/header field and independently bind the new
+        // revision to its actual current reference; native parents match above.
+        let mut rebound = original.clone();
+        rebound.revision = repeated.revision;
+        for key in ["revision", "reference_revision", "reference_payload_sha256"] {
+            rebound.payload[key] = repeated.payload[key].clone();
+        }
+        rebound.lineage.clone_from(&repeated.lineage);
+        assert_eq!(&rebound, repeated);
+    }
 
     let repeated_policy = backend
         .store()
@@ -5075,6 +5487,64 @@ fn system_and_external_source_tracks_coexist_without_shared_ids() -> Result<(), 
                 && p.lifecycle == eew_protocol::Lifecycle::Active)
             .count(),
         4
+    );
+    Ok(())
+}
+
+#[test]
+fn local_magnitude_revision_limit_refuses_prefix_with_complete_cause_counts()
+-> Result<(), Box<dyn Error>> {
+    const MAXIMUM_UPDATES: u64 = 8;
+    let scratch = Scratch::new("local-magnitude-revision-limit")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 120_000_000_000;
+    descriptor.station_motion_development =
+        Some(eew_backend::station_motion::HistoricalMotionConfig {
+            local_magnitude_development: true,
+            ..Default::default()
+        });
+    descriptor
+        .system_source_development
+        .as_mut()
+        .ok_or("source config")?
+        .source
+        .maximum_updates = usize::try_from(MAXIMUM_UPDATES)?;
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut verified = eew_backend::historical::verify_file_path(&path)?;
+    let archive = eew_backend::read_session(&mut verified)?;
+    let producer = service()?.producer().clone();
+    let detection = eew_backend::detection::run(
+        &producer,
+        ProtocolTimestamp::from_utc(verified.span()?.0),
+        verified.descriptor(),
+        &archive,
+    )?;
+    let refusal =
+        eew_backend::source::run_system(&producer, verified.descriptor(), &archive, &detection)
+            .err()
+            .ok_or("revision limit must return an error, with no source-run prefix")?
+            .to_string();
+    assert!(
+        refusal.contains("magnitude revision capacity exceeded; no prefix adopted;"),
+        "{refusal}"
+    );
+    let fields: std::collections::BTreeMap<_, _> = refusal
+        .split(';')
+        .filter_map(|field| field.trim().split_once('='))
+        .collect();
+    let count = |name| -> Result<u64, Box<dyn Error>> {
+        Ok(fields.get(name).ok_or("missing refusal count")?.parse()?)
+    };
+    assert!(count("at_ns")? > 0);
+    assert_eq!(count("maximum_updates")?, MAXIMUM_UPDATES);
+    assert_eq!(count("attempted_revisions")?, MAXIMUM_UPDATES + 1);
+    assert_eq!(
+        count("estimate_changes")?
+            + count("station_result_changes")?
+            + count("other_observation_changes")?,
+        MAXIMUM_UPDATES + 1,
+        "the refused attempt must be counted exactly once"
     );
     Ok(())
 }

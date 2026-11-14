@@ -4553,6 +4553,45 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected}: {text}");
         }
+        let mut quiet_motion = value.input_motion.clone();
+        let peaks = quiet_motion.pga.peaks.as_mut().unwrap();
+        for peak in [
+            &mut peaks.z_up,
+            &mut peaks.north,
+            &mut peaks.east,
+            &mut peaks.horizontal_vector,
+            &mut peaks.three_component_vector,
+        ] {
+            *peak *= 1e-6;
+        }
+        let quiet = StationMmiObservation::from_motion(
+            value.observation_id.clone(),
+            quiet_motion,
+            value.input_motion_revision,
+            value.input_motion_payload_sha256.clone(),
+            value.model_coefficient_bits_sha256.clone(),
+        )
+        .unwrap();
+        let mut quiet_item = item.clone();
+        quiet_item.payload = serde_json::to_value(quiet).unwrap();
+        let quiet_view = Projected::from_envelopes(&[quiet_item]);
+        let quiet_text = crate::a11y::tree_of(|ui| {
+            ui.set_min_size(egui::vec2(1800.0, 4000.0));
+            ui.set_clip_rect(egui::Rect::from_min_size(
+                ui.min_rect().min,
+                egui::vec2(1800.0, 4000.0),
+            ));
+            crate::views::stations(ui, &quiet_view, 0.0);
+        })
+        .nodes
+        .iter()
+        .flat_map(|(_, node)| [node.label(), node.value()])
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+        assert!(quiet_text.contains("MMI from PGA 1.00 (relation clamp)"));
+        assert!(quiet_text.contains(&value.qualification), "{quiet_text}");
+        assert!(!quiet_text.contains("No station reported in this run."));
         for (pointer, new_value) in [
             ("/scale", serde_json::json!("JMA")),
             ("/pga/total_sigma_mmi", serde_json::json!(0.66)),
@@ -4572,7 +4611,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires actual authored backend magnitude envelopes; no acquisition"]
+    #[ignore = "requires supplied actual backend magnitude envelopes; no acquisition"]
     fn actual_source_magnitude_is_accessible_and_rejects_false_precision() {
         let bytes =
             std::fs::read(std::env::var("EEW_LOCAL_MAGNITUDE_CLIENT_INPUT").unwrap()).unwrap();
@@ -4592,7 +4631,13 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1800.0, 8000.0));
-                    crate::views::stations(ui, &projected, 0.0);
+                    crate::views::products(
+                        ui,
+                        &projected,
+                        0.0,
+                        eew_viz::ramp::Measure::Pga,
+                        &eew_viz::layers::LayerSet::default(),
+                    );
                 });
             });
             if let Some(tree) = output.platform_output.accesskit_update {

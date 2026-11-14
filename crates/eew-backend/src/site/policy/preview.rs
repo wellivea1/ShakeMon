@@ -490,17 +490,49 @@ impl Runtime {
         Ok(records)
     }
 
-    /// Candidate state is adopted only after its complete bounded output fits.
-    pub(crate) fn product(
+    fn expire_through(&mut self, clock: ClockReading) -> Result<(), BackendError> {
+        // This owner uses modeled replay UTC/position, so service each known
+        // deadline in that domain before evaluating the next visited input cut.
+        // Host-clock delivery continues to record its actual servicing time.
+        while let Some(deadline) = self
+            .owner
+            .records()
+            .filter(|record| !record.state.is_terminal())
+            .map(|record| record.expires_at_monotonic)
+            .filter(|deadline| *deadline <= clock.monotonic)
+            .min()
+        {
+            let elapsed =
+                i64::try_from(clock.monotonic.nanos() - deadline.nanos()).map_err(error)?;
+            let utc = clock
+                .utc
+                .utc()
+                .unix_nanos()
+                .checked_sub(elapsed)
+                .ok_or_else(|| error("replay expiry UTC overflow"))?;
+            self.apply(
+                DecisionLifecycleCommand::ExpireDue,
+                ClockReading {
+                    utc: ServerReceiptTimestamp::new(
+                        eew_domain::UtcTimestamp::from_unix_nanos(utc).map_err(error)?,
+                    ),
+                    monotonic: deadline,
+                },
+            )?;
+        }
+        self.apply(DecisionLifecycleCommand::ExpireDue, clock)?;
+        Ok(())
+    }
+
+    /// Advance only the bounded owner. The caller must retain a rollback snapshot
+    /// until the final preview and evaluation custody have both been admitted.
+    pub(crate) fn step(
         &mut self,
         store: &ProductStore,
         sites: &[&MonitoredSite],
-        producer: &ProducerIdentity,
         now: ProtocolTimestamp,
         position: u64,
-        budget: usize,
-    ) -> Result<Option<ProductEnvelope>, BackendError> {
-        let mut candidate = self.clone();
+    ) -> Result<Option<Vec<PreviewRow>>, BackendError> {
         // Scientific operators use binary64 seconds; original integer replay
         // stamps remain authoritative for identity and lifecycle deadlines.
         #[allow(clippy::cast_precision_loss)]
@@ -509,7 +541,7 @@ impl Runtime {
             utc: ServerReceiptTimestamp::new(now.utc()),
             monotonic: MonotonicTimestamp::from_nanos(position),
         };
-        candidate.apply(DecisionLifecycleCommand::ExpireDue, clock)?;
+        self.expire_through(clock)?;
         let mut contexts = BTreeMap::new();
         for e in store.products() {
             if !e.lifecycle.is_current() || e.expiry_utc.is_none_or(|t| t <= now) {
@@ -561,7 +593,7 @@ impl Runtime {
             let target =
                 GeoPoint::new(site.latitude_degrees, site.longitude_degrees, 0.0).map_err(error)?;
             let reference_hash = hash(&raw.payload)?.to_hex();
-            for profile in &candidate.config.profiles {
+            for profile in &self.config.profiles {
                 for track in &reference.tracks {
                     let compatible = match profile.rule {
                         PolicyRule::ObservedFiniteWindow => {
@@ -654,6 +686,25 @@ impl Runtime {
                 }
             }
         }
+        if jobs.len() > MAX_EPISODES {
+            Ok(None)
+        } else {
+            self.evaluate_jobs(jobs, clock).map(Some)
+        }
+    }
+
+    /// Candidate state is adopted only after its complete bounded output fits.
+    pub(crate) fn product(
+        &mut self,
+        store: &ProductStore,
+        sites: &[&MonitoredSite],
+        producer: &ProducerIdentity,
+        now: ProtocolTimestamp,
+        position: u64,
+        budget: usize,
+    ) -> Result<Option<ProductEnvelope>, BackendError> {
+        let mut candidate = self.clone();
+        let rows = candidate.step(store, sites, now, position)?;
         let id = identity(&format!(
             "site-policy-preview/{}",
             self.owner.authority_sha256().to_hex()
@@ -681,16 +732,16 @@ impl Runtime {
             protective_action_capability: false,
             qualification: QUALIFICATION.to_owned(),
         };
-        if jobs.len() > MAX_EPISODES {
-            payload.scope = PreviewScope::CapacityExceeded;
-        } else {
-            payload.rows = candidate.evaluate_jobs(jobs, clock)?;
+        if let Some(rows) = rows {
+            payload.rows = rows;
             payload.checkpoint = Some(
                 String::from_utf8(candidate.owner.checkpoint_bytes().map_err(error)?)
                     .map_err(error)?,
             );
             payload.history = candidate.history.clone();
             payload.dropped_history_records = candidate.dropped;
+        } else {
+            payload.scope = PreviewScope::CapacityExceeded;
         }
         let mut envelope = output(producer, now, revision, &payload)?;
         if serde_json::to_vec(&envelope).map_err(error)?.len() > budget {
@@ -814,6 +865,17 @@ impl Runtime {
                 .cloned();
             let live = record.as_ref().filter(|r| !r.state.is_terminal());
             let signal = signal(&profile, &evaluation)?;
+            // Rebinding a current-clock reference is not fresh scientific input.
+            // Preserve its deadline until the parent, site or profile changes.
+            let lease = match (previous.as_ref(), live) {
+                (Some(previous), Some(record)) if previous.signal == signal => lease.min(
+                    record
+                        .expires_at_monotonic
+                        .nanos()
+                        .saturating_sub(clock.monotonic.nanos()),
+                ),
+                _ => lease,
+            };
             let score = if lease > 0 {
                 evaluation.score.value
             } else {

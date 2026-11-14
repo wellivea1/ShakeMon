@@ -108,7 +108,7 @@ fn main() -> eframe::Result<()> {
             let app: Box<dyn eframe::App> = if context_glyph_review {
                 Box::new(ContextGlyphReview::new(&cc.egui_ctx))
             } else {
-                Box::new(Console::new(&cc.egui_ctx))
+                Box::new(Console::new(&cc.egui_ctx, backend_endpoint()?))
             };
             Ok(app)
         }),
@@ -547,14 +547,15 @@ fn backend_trust_arguments(
 /// running a second daemon. There is no network default: a console that could
 /// be pointed at a host would be a console that could be pointed at the wrong
 /// one.
-fn backend_endpoint() -> String {
-    std::env::var("EEW_BACKEND_ENDPOINT").unwrap_or_else(|_| {
-        if cfg!(windows) {
-            r"\\.\pipe\eew-local-client".to_owned()
-        } else {
-            "/tmp/eew-local-client.sock".to_owned()
-        }
-    })
+fn backend_endpoint() -> std::io::Result<String> {
+    match std::env::var("EEW_BACKEND_ENDPOINT") {
+        Ok(endpoint) => Ok(endpoint),
+        Err(std::env::VarError::NotPresent) => eew_backend::local_endpoint::default_endpoint(),
+        Err(std::env::VarError::NotUnicode(_)) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "EEW_BACKEND_ENDPOINT must be UTF-8",
+        )),
+    }
 }
 
 /// Console state.
@@ -654,10 +655,10 @@ impl Console {
     /// The context rather than nothing: the connection worker uses it to ask
     /// for a frame when the backend says something, which is what lets a paused
     /// console draw nothing at all until there is something to draw.
-    fn new(context: &egui::Context) -> Self {
+    fn new(context: &egui::Context, endpoint: String) -> Self {
         Self {
             client: client::BackendClient::connect(
-                backend_endpoint(),
+                endpoint,
                 client::Wake::new(context.clone()),
                 backend_trust_arguments(std::env::args().skip(1)),
             ),

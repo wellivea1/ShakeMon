@@ -73,6 +73,279 @@ fn retained_schedule_preparation_memory_probe() -> Result<(), Box<dyn std::error
 }
 
 #[test]
+#[ignore = "requires a permitted combined session and a new private result path; measures preparation only, with no provider contact or adoption"]
+fn combined_retained_schedule_byte_census() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::replay_schedule::{RETAINED_GZIP_LEVEL, RetainedProduct, ScheduleView};
+    use flate2::{Compression, write::GzEncoder};
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeMap, io::Write, time::Instant};
+
+    #[derive(Default)]
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("encoded count overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let path = std::path::PathBuf::from(std::env::var("EEW_REPLAY_RELEASE_SESSION")?);
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(std::env::var("EEW_REPLAY_RELEASE_RESULT")?)?;
+    // Match historical_source's actual refusing consumer, including every
+    // producer byte that contributes to per-envelope compression.
+    let producer = ProducerIdentity {
+        component: "eew-backend".to_owned(),
+        build: eew_protocol::BuildIdentity {
+            build_id: eew_protocol::OpaqueId::new("test", "build.source")?,
+            commit_sha: "0".repeat(40),
+            version: "test".to_owned(),
+            target: "test".to_owned(),
+            dirty: false,
+        },
+        configuration_sha256: eew_protocol::Sha256Hex::parse(&"0".repeat(64))?,
+    };
+    let started = Instant::now();
+    let mut verified = crate::historical::verify_file_path(&path)?;
+    let archive = crate::archive::read_session(&mut verified)?;
+    let descriptor = verified.descriptor();
+    let origin = ProtocolTimestamp::from_utc(verified.span()?.0);
+    let mut timings = BTreeMap::new();
+    timings.insert("verify_archive", started.elapsed().as_secs_f64());
+    let started = Instant::now();
+    let mut detection =
+        crate::detection::run_prepared(&producer, origin, descriptor, &archive, &|| false)?;
+    timings.insert(
+        "detection_motion_mmi_direct",
+        started.elapsed().as_secs_f64(),
+    );
+    let started = Instant::now();
+    let source = crate::source::run_with_detection_cancellable(
+        &producer,
+        descriptor,
+        &archive,
+        &detection,
+        &|| false,
+    )?;
+    timings.insert("external_source", started.elapsed().as_secs_f64());
+    let started = Instant::now();
+    let system_source = crate::source::run_system_cancellable(
+        &producer,
+        descriptor,
+        &archive,
+        &detection,
+        &|| false,
+    )?;
+    timings.insert("system_source", started.elapsed().as_secs_f64());
+    detection.release_source_inputs();
+    let started = Instant::now();
+    let post_event = crate::post_event::run_products(
+        &producer,
+        descriptor,
+        detection.summary(),
+        detection.schedule_view(),
+        &|| false,
+    )?;
+    timings.insert("post_event", started.elapsed().as_secs_f64());
+    let mut retained = detection.into_schedule();
+    let ScheduleView::Retained(products) = retained.view() else {
+        return Err("production preparation did not retain original bodies".into());
+    };
+    // This mirrors the current guard's charged size, not Vec capacity, DOM
+    // allocation or process working set. The actual guard is exercised below.
+    let capacity = 256 * 1024 * 1024;
+    let base_bytes = 2 * size_of::<usize>();
+    let mut total = base_bytes;
+    let mut rows = BTreeMap::<(String, String), [usize; 4]>::new();
+    let mut original_digest = Sha256::new();
+    let mut alternative_charged = [base_bytes; 2];
+    let mut alternative_seconds = [0.0; 2];
+    let mut compare_levels = |raw: &[u8]| -> std::io::Result<()> {
+        for (index, level) in [3, 6].into_iter().enumerate() {
+            let started = Instant::now();
+            let mut encoder = GzEncoder::new(Counter::default(), Compression::new(level));
+            encoder.write_all(raw)?;
+            alternative_charged[index] += encoder.finish()?.0 + size_of::<RetainedProduct>();
+            alternative_seconds[index] += started.elapsed().as_secs_f64();
+        }
+        Ok(())
+    };
+    for product in products {
+        let (operation, envelope) = product.decode()?;
+        let raw = serde_json::to_vec(&envelope)?;
+        let raw_bytes = raw.len();
+        original_digest.update(product.at_ns.to_le_bytes());
+        original_digest.update(serde_json::to_vec(&operation)?);
+        original_digest.update(&raw);
+        compare_levels(&raw)?;
+        let charged = product.retained_bytes();
+        let encoded = charged - size_of::<RetainedProduct>();
+        let row = rows
+            .entry((
+                "detection_motion_mmi_direct".to_owned(),
+                envelope.payload_schema_version,
+            ))
+            .or_default();
+        row[0] += 1;
+        row[1] += raw_bytes;
+        row[2] += encoded;
+        row[3] += charged;
+        total += charged;
+    }
+    assert!(total <= capacity);
+    let stages = [
+        ("external_source", source.scheduled),
+        ("system_source", system_source.scheduled),
+        ("post_event", post_event.scheduled),
+    ];
+    let mut first_exceed = None;
+    for (stage, products) in &stages {
+        for (index, product) in products.iter().enumerate() {
+            let raw = serde_json::to_vec(&product.envelope)?;
+            assert!(raw.len() <= crate::DEFAULT_MAX_FRAME_BYTES as usize);
+            original_digest.update(product.at_ns.to_le_bytes());
+            original_digest.update(serde_json::to_vec(&product.operation)?);
+            original_digest.update(&raw);
+            compare_levels(&raw)?;
+            // Identical encoder/level/write boundary to push_product, but a
+            // counter holds no additional compressed history.
+            let mut encoder =
+                GzEncoder::new(Counter::default(), Compression::new(RETAINED_GZIP_LEVEL));
+            encoder.write_all(&raw)?;
+            let encoded = encoder.finish()?.0;
+            let charged = encoded + size_of::<RetainedProduct>();
+            let previous = total;
+            total += charged;
+            let row = rows
+                .entry((
+                    (*stage).to_owned(),
+                    product.envelope.payload_schema_version.clone(),
+                ))
+                .or_default();
+            row[0] += 1;
+            row[1] += raw.len();
+            row[2] += encoded;
+            row[3] += charged;
+            if total > capacity && first_exceed.is_none() {
+                first_exceed = Some(serde_json::json!({
+                    "stage":stage,"stage_index":index,
+                    "schema":product.envelope.payload_schema_version,
+                    "product_id":product.envelope.product_id,
+                    "revision":product.envelope.revision,
+                    "previous_charged_bytes":previous,"candidate_charged_bytes":charged,
+                    "candidate_raw_bytes":raw.len(),"candidate_encoded_bytes":encoded,
+                    "would_be_prefix_bytes":total,"source_proxy_bytes":0
+                }));
+            }
+        }
+    }
+    // Exercise the unchanged production admission in its original append order.
+    // The census can count an unadmitted tail without storing it. A fitting
+    // schedule must retain and decode every original append before final sorting.
+    let mut actual_refusal = None;
+    for (stage, products) in stages {
+        if let Err(error) = retained.extend_products(products, &|| false) {
+            actual_refusal = Some((stage, error.to_string()));
+            break;
+        }
+    }
+    let original_digest = format!("{:x}", original_digest.finalize());
+    let mut decoded_digest = None;
+    if let Some(first_exceed) = &first_exceed {
+        let (stage, reason) = actual_refusal
+            .as_ref()
+            .ok_or("production unexpectedly admitted the over-budget census")?;
+        assert_eq!(first_exceed["stage"], *stage);
+        let prefix = first_exceed["would_be_prefix_bytes"]
+            .as_u64()
+            .ok_or("prefix bytes")?;
+        assert_eq!(
+            reason,
+            &format!(
+                "prepared publication refused: retained replay schedule: complete schedule exceeds {capacity} byte capacity (retained {prefix}, source proxy 0, combined {prefix})"
+            )
+        );
+    } else {
+        assert!(actual_refusal.is_none(), "{actual_refusal:?}");
+        assert!(total <= capacity);
+        let ScheduleView::Retained(products) = retained.view() else {
+            return Err("admitted schedule did not retain original bodies".into());
+        };
+        assert_eq!(
+            products.len(),
+            rows.values().map(|row| row[0]).sum::<usize>()
+        );
+        assert_eq!(
+            total,
+            base_bytes
+                + products
+                    .iter()
+                    .map(RetainedProduct::retained_bytes)
+                    .sum::<usize>()
+        );
+        let mut digest = Sha256::new();
+        for product in products {
+            let (operation, envelope) = product.decode()?;
+            digest.update(product.at_ns.to_le_bytes());
+            digest.update(serde_json::to_vec(&operation)?);
+            digest.update(serde_json::to_vec(&envelope)?);
+        }
+        let digest = format!("{:x}", digest.finalize());
+        assert_eq!(digest, original_digest);
+        decoded_digest = Some(digest);
+    }
+    if let Some(index) = [3, 6]
+        .iter()
+        .position(|level| *level == RETAINED_GZIP_LEVEL)
+    {
+        assert_eq!(alternative_charged[index], total);
+    }
+    let mut stage_totals = BTreeMap::<&str, [usize; 4]>::new();
+    for ((stage, _), row) in &rows {
+        let subtotal = stage_totals.entry(stage).or_default();
+        for (sum, value) in subtotal.iter_mut().zip(row) {
+            *sum += value;
+        }
+    }
+    let stage_totals: Vec<_> = stage_totals.into_iter().map(|(stage,[count,raw,encoded,charged])|
+        serde_json::json!({"stage":stage,"products":count,"raw_json_bytes":raw,"encoded_bytes":encoded,"charged_bytes":charged})
+    ).collect();
+    let rows: Vec<_> = rows.into_iter().map(|((stage,schema), [count,raw,encoded,charged])|
+        serde_json::json!({"stage":stage,"schema":schema,"products":count,"raw_json_bytes":raw,"encoded_bytes":encoded,"charged_bytes":charged})
+    ).collect();
+    let alternatives: Vec<_> = [3, 6].into_iter().enumerate().map(|(index, level)|
+        serde_json::json!({"gzip_level":level,"complete_would_be_charged_bytes":alternative_charged[index],"sum_encoding_wall_seconds":alternative_seconds[index],"fits_unchanged_capacity":alternative_charged[index]<=capacity})
+    ).collect();
+    serde_json::to_writer_pretty(
+        &mut output,
+        &serde_json::json!({
+            "scope":"test-only complete schedule accounting; no backend activation, RSS or scientific qualification",
+            "descriptor_sha256":format!("{:x}",Sha256::digest(std::fs::read(&path)?)),
+            "producer":producer,"capacity_bytes":capacity,"base_bytes":base_bytes,
+            "retained_product_metadata_bytes":size_of::<RetainedProduct>(),
+            "rows":rows,"stage_totals":stage_totals,"complete_would_be_charged_bytes":total,
+            "selected_gzip_level":RETAINED_GZIP_LEVEL,
+            "first_exceed":first_exceed,"actual_production_refusal":actual_refusal.map(|(_, reason)|reason),
+            "production_retention_admitted":first_exceed.is_none(),
+            "original_append_order_digest":original_digest,"decoded_append_order_digest":decoded_digest,
+            "preparation_stage_seconds":timings,
+            "alternative_per_body_gzip":alternatives,
+            "limits":"The first exceed follows production append order. Alternative counts use complete original bodies and unchanged per-product metadata, without retaining candidates; summed encoding wall times are not an isolated performance benchmark or deadline qualification. Serialized source proxy was released. Encoded bytes plus metadata are an accounting proxy, not heap or process memory. No grouped encoding, backend activation or whole-process qualification."
+        }),
+    )?;
+    output.flush()?;
+    Ok(())
+}
+
+#[test]
 fn feed_revision_failure_restores_cursor_epoch_store_and_session() {
     let mut backend = service();
     backend.advance_to(7_000_000_000).unwrap();

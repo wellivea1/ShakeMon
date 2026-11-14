@@ -36,3 +36,19 @@ independent historical-command attestation, full site-geometry custody, durable
 external alert delivery, calibrated policy or warning-time accuracy. The existing
 recorded evidence class and clock boundary apply. Warning and protective-action
 capabilities remain false. Post-event review cannot revise these original bodies.
+
+Forward archive playback evaluates each same-time group containing a direct-motion
+or source-prediction field revision, and services known lease deadlines. All bodies
+at one instant form one canonical input state. Intermediate owner work and real
+nominal-reference revisions share the existing publication transaction; only the
+final preview and companion are published as a pair. Refusal adopts no intermediate
+policy prefix. Rebinding unchanged scientific input at an arbitrary visited cut
+cannot renew its lease or resurrect its terminal episode.
+
+Rebind-only updates can still differ with navigation and consume bounded history
+slots. The omitted-record count therefore does not describe a complete semantic
+timeline. Rewind starts a fresh authority at its target; restoring a saved checkpoint
+preserves its recorded evaluations without inventing earlier ones. Existing /1
+readers and original records remain unchanged. Complete cross-navigation history
+equivalence, time-boundary coverage and backward reconstruction remain open;
+native-product replay equivalence alone cannot establish them.

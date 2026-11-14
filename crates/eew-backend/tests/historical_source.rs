@@ -750,6 +750,166 @@ fn retained_development_products_match_step_seek_and_rebuild() -> Result<(), Box
 }
 
 #[test]
+#[ignore = "requires a permitted coincident session with explicit MMI/direct-motion configuration and a new private result path; no provider contact"]
+fn permitted_natural_mmi_and_direct_motion_preserve_original_inputs() -> Result<(), Box<dyn Error>>
+{
+    use eew_products::{
+        direct_motion::{DirectMotionNowcast, SCHEMA as DIRECT_SCHEMA},
+        ground_motion_v2::{STATION_MOTION_SCHEMA, StationMotionObservation},
+        station_intensity::{STATION_MMI_SCHEMA, StationMmiObservation},
+    };
+    use std::io::Write;
+
+    let path = std::path::PathBuf::from(std::env::var("EEW_REPLAY_RELEASE_SESSION")?);
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(std::env::var("EEW_REPLAY_RELEASE_RESULT")?)?;
+    let verified = eew_backend::historical::verify_file_path(&path)?;
+    let config = verified
+        .descriptor()
+        .station_motion_development
+        .as_ref()
+        .ok_or("requires explicit motion configuration")?;
+    assert!(config.mmi_development);
+    let direct_config = config
+        .direct_nowcast
+        .clone()
+        .ok_or("direct configuration")?;
+    let source_independent = verified.descriptor().source_development.is_none()
+        && verified.descriptor().system_source_development.is_none();
+    let mut backend = service()?;
+    let opened = backend.handle(&command(
+        &backend,
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(path.display().to_string()),
+            ..Default::default()
+        },
+        "natural.motion.open",
+    )?)?;
+    assert_eq!(
+        opened.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        opened.result
+    );
+    let mut snapshots = Vec::new();
+    for (label, position_ns) in [
+        ("545s", 545_000_000_000_u64),
+        ("570s", 570_000_000_000),
+        ("900s", 900_000_000_000),
+    ] {
+        seek(
+            &mut backend,
+            position_ns,
+            &format!("natural.motion.cut.{label}"),
+        )?;
+        assert_eq!(backend.clock().replay_position_ns, Some(position_ns));
+        let products = backend.store().products();
+        let replay_utc = backend
+            .clock()
+            .data_time_utc
+            .ok_or("data clock")?
+            .unix_nanos();
+        if source_independent {
+            assert!(!products.iter().any(|p| {
+                p.product_kind == ProductKind::SourceRevision && p.lifecycle.is_current()
+            }));
+        }
+        let check_parent = |motion: &StationMotionObservation,
+                            revision: u64,
+                            payload_hash: &str,
+                            expiry: i64|
+         -> Result<(), Box<dyn Error>> {
+            let original = products
+                .iter()
+                .find(|p| {
+                    p.payload_schema_version == STATION_MOTION_SCHEMA
+                        && p.product_id.as_str() == motion.observation_id
+                        && p.revision.get() == revision
+                })
+                .ok_or("missing original native motion revision")?;
+            assert!(original.lifecycle.is_current());
+            assert!(expiry > replay_utc, "derived input motion lease expired");
+            assert_eq!(
+                payload_hash,
+                format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&original.payload)?)
+                )
+            );
+            let typed: StationMotionObservation = serde_json::from_value(original.payload.clone())?;
+            assert_eq!(motion, &typed);
+            assert_eq!(
+                original.expiry_utc.ok_or("motion lease")?.unix_nanos(),
+                expiry
+            );
+            Ok(())
+        };
+        let mut mmi_count = 0;
+        let mut measures = std::collections::BTreeSet::new();
+        for envelope in products.iter().filter(|p| p.lifecycle.is_current()) {
+            match envelope.payload_schema_version.as_str() {
+                STATION_MMI_SCHEMA => {
+                    let value: StationMmiObservation =
+                        serde_json::from_value(envelope.payload.clone())?;
+                    value.validate()?;
+                    assert!(envelope.expiry_utc.ok_or("MMI lease")?.unix_nanos() > replay_utc);
+                    check_parent(
+                        &value.input_motion,
+                        value.input_motion_revision,
+                        &value.input_motion_payload_sha256,
+                        envelope.expiry_utc.ok_or("MMI lease")?.unix_nanos(),
+                    )?;
+                    assert!(value.pga.total_sigma_mmi.is_none());
+                    assert!(value.pgv.total_sigma_mmi.is_none());
+                    mmi_count += 1;
+                }
+                DIRECT_SCHEMA => {
+                    let value: DirectMotionNowcast =
+                        serde_json::from_value(envelope.payload.clone())?;
+                    value.validate()?;
+                    assert!(value.expiry_unix_nanos > replay_utc);
+                    assert_eq!(
+                        envelope.expiry_utc.ok_or("direct lease")?.unix_nanos(),
+                        value.expiry_unix_nanos
+                    );
+                    assert_eq!(value.config, direct_config);
+                    assert!(value.include_mmi && value.live_timing.is_none());
+                    for input in &value.inputs {
+                        check_parent(
+                            &input.motion,
+                            input.revision,
+                            &input.payload_sha256,
+                            input.expiry_unix_nanos,
+                        )?;
+                    }
+                    assert!(
+                        value
+                            .cells
+                            .iter()
+                            .all(|c| { c.total_sigma_ln.is_none() && c.mmi_total_sigma.is_none() })
+                    );
+                    measures.insert(value.measure.label());
+                }
+                _ => {}
+            }
+        }
+        // Input-span end is a paused replay cut, not the later motion lease
+        // deadline. Do not invent expiry by changing the scientific input span.
+        assert!(mmi_count > 0, "missing current natural MMI observations");
+        assert_eq!(measures, std::collections::BTreeSet::from(["PGA", "PGV"]));
+        snapshots.push(backend.snapshot());
+    }
+    // This is the original snapshot array for independent numerical and client
+    // inspection, not a new product representation or a scientific score.
+    serde_json::to_writer(&mut output, &snapshots)?;
+    output.flush()?;
+    Ok(())
+}
+
+#[test]
 fn revisions_repeat_backwards_seek_and_snapshots_preserve_computed_products()
 -> Result<(), Box<dyn Error>> {
     let (_dir, path, _) = fixture(false)?;
@@ -1009,10 +1169,35 @@ fn permitted_natural_references_with_one_supported_station_do_not_invent_a_locat
 #[ignore = "requires explicitly supplied permitted coincident development session; no provider contact or accuracy claim"]
 fn permitted_coincident_references_produce_separate_conditional_source_products()
 -> Result<(), Box<dyn Error>> {
-    use std::collections::BTreeSet;
-    use std::io::Write;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{BufWriter, Write};
+
+    #[derive(serde::Serialize)]
+    struct ScheduledReport<'a> {
+        at_ns: u64,
+        envelope: &'a eew_protocol::ProductEnvelope,
+    }
+    #[derive(serde::Serialize)]
+    struct Report<'a> {
+        summary: &'a eew_backend::source::SourceRunSummary,
+        detection_summary: &'a Option<eew_backend::detection::DetectionRunSummary>,
+        supported_stations: &'a BTreeSet<(&'a String, &'a String)>,
+        supported_reference_ids: &'a BTreeSet<String>,
+        scheduled: Vec<ScheduledReport<'a>>,
+    }
 
     let path = std::path::PathBuf::from(std::env::var("EEW_SOURCE_DEVELOPMENT_SESSION")?);
+    // Refuse an occupied result path before spending work on the archive.
+    let mut result_writer = std::env::var("EEW_SOURCE_DEVELOPMENT_RESULT")
+        .ok()
+        .map(|result_path| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(result_path)
+                .map(BufWriter::new)
+        })
+        .transpose()?;
     let mut verified = eew_backend::historical::verify_file_path(&path)?;
     let descriptor = verified.descriptor().clone();
     assert_eq!(descriptor.evidence_class, "historical_scientific_replay");
@@ -1040,21 +1225,93 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
         .map(|input| input.observation.reference_id.to_hex())
         .collect();
     let backend = service()?;
-    let source = eew_backend::source::run(backend.producer(), &descriptor, &archive)?;
-    if let Ok(result_path) = std::env::var("EEW_SOURCE_DEVELOPMENT_RESULT") {
-        let report = serde_json::json!({
-            "summary": source.summary,
-            "supported_stations": stations,
-            "supported_reference_ids": reference_ids,
-            "scheduled": source.scheduled.iter().map(|entry| serde_json::json!({
-                "at_ns": entry.at_ns, "envelope": entry.envelope,
-            })).collect::<Vec<_>>(),
-        });
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(result_path)?
-            .write_all(&serde_json::to_vec_pretty(&report)?)?;
+    let magnitude_enabled = descriptor
+        .station_motion_development
+        .as_ref()
+        .is_some_and(|config| config.local_magnitude_development);
+    let mut detection_summary = None;
+    let mut motion_payloads = BTreeMap::new();
+    let source_result = (|| -> Result<_, Box<dyn Error>> {
+        if magnitude_enabled {
+            let detection = eew_backend::detection::run(
+                backend.producer(),
+                ProtocolTimestamp::from_utc(eew_domain::UtcTimestamp::from_unix_nanos(
+                    descriptor.start_unix_nanos,
+                )?),
+                &descriptor,
+                &archive,
+            )?;
+            detection_summary = Some(detection.summary().clone());
+            for entry in detection.scheduled().iter().filter(|entry| {
+                entry.operation == eew_protocol::Operation::Upsert
+                    && entry.envelope.payload_schema_version
+                        == eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
+            }) {
+                // The original payload also carries frame/orientation/health
+                // extensions. The typed motion is its declared projection,
+                // not a byte-for-byte replacement for that original payload.
+                let typed: eew_products::ground_motion_v2::StationMotionObservation =
+                    serde::Deserialize::deserialize(&entry.envelope.payload)?;
+                let _old = motion_payloads.insert(
+                    (
+                        entry.envelope.product_id.as_str().to_owned(),
+                        entry.envelope.revision.get(),
+                    ),
+                    (
+                        format!(
+                            "{:x}",
+                            Sha256::digest(serde_json::to_vec(&entry.envelope.payload)?)
+                        ),
+                        format!("{:x}", Sha256::digest(serde_json::to_vec(&typed)?)),
+                    ),
+                );
+            }
+            Ok(eew_backend::source::run_with_detection(
+                backend.producer(),
+                &descriptor,
+                &archive,
+                &detection,
+            )?)
+        } else {
+            Ok(eew_backend::source::run(
+                backend.producer(),
+                &descriptor,
+                &archive,
+            )?)
+        }
+    })();
+    if let Err(refusal) = &source_result
+        && let Some(writer) = result_writer.as_mut()
+    {
+        serde_json::to_writer_pretty(
+            &mut *writer,
+            &serde_json::json!({
+                "refusal": refusal.to_string(),
+                "detection_summary": detection_summary,
+                "supported_stations": stations,
+                "supported_reference_ids": reference_ids,
+            }),
+        )?;
+        writer.flush()?;
+    }
+    let source = source_result?;
+    if let Some(writer) = result_writer.as_mut() {
+        let report = Report {
+            summary: &source.summary,
+            detection_summary: &detection_summary,
+            supported_stations: &stations,
+            supported_reference_ids: &reference_ids,
+            scheduled: source
+                .scheduled
+                .iter()
+                .map(|entry| ScheduledReport {
+                    at_ns: entry.at_ns,
+                    envelope: &entry.envelope,
+                })
+                .collect(),
+        };
+        serde_json::to_writer_pretty(&mut *writer, &report)?;
+        writer.flush()?;
     }
     assert!(
         source.summary.births > 0,
@@ -1062,9 +1319,13 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
     );
     let mut phases = BTreeSet::new();
     let mut source_count = 0;
+    let mut available_magnitudes = 0;
     for entry in &source.scheduled {
+        entry.envelope.validate()?;
         match entry.envelope.product_kind {
-            ProductKind::SourceRevision => {
+            ProductKind::SourceRevision
+                if entry.envelope.payload_schema_version == SourceRevisionV2::SCHEMA =>
+            {
                 let product: SourceRevisionV2 =
                     serde_json::from_value(entry.envelope.payload.clone())?;
                 product.validate()?;
@@ -1077,6 +1338,51 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
                 );
                 source_count += 1;
             }
+            ProductKind::SourceRevision
+                if entry.envelope.payload_schema_version
+                    == eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA =>
+            {
+                use eew_products::local_magnitude::SourceMagnitudeObservation;
+                let value: SourceMagnitudeObservation =
+                    serde_json::from_value(entry.envelope.payload.clone())?;
+                value.validate()?;
+                for input in value.stations.iter().flat_map(|station| &station.inputs) {
+                    let (original_hash, original_typed_hash) = motion_payloads
+                        .get(&(input.motion_product_id.clone(), input.motion_revision))
+                        .ok_or("magnitude reference missing from actual detection schedule")?;
+                    assert_eq!(&input.motion_payload_sha256, original_hash);
+                    let typed_payload_hash =
+                        format!("{:x}", Sha256::digest(serde_json::to_vec(&input.motion)?));
+                    assert_eq!(&typed_payload_hash, original_typed_hash);
+                }
+                let parent = source
+                    .scheduled
+                    .iter()
+                    .find(|candidate| {
+                        candidate.envelope.product_id.as_str() == value.source_product_id
+                            && candidate.envelope.revision.get() == u64::from(value.source_revision)
+                    })
+                    .ok_or("missing original source revision for magnitude")?;
+                assert_eq!(parent.envelope.expiry_utc, entry.envelope.expiry_utc);
+                assert_eq!(
+                    parent.envelope.payload["magnitude"],
+                    serde_json::to_value(&value.estimate)?
+                );
+                let hash = Sha256Hex::parse(&format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&parent.envelope.payload)?)
+                ))?;
+                assert!(
+                    entry
+                        .envelope
+                        .lineage
+                        .iter()
+                        .any(|reference| reference.sha256.as_ref() == Some(&hash))
+                );
+                if value.estimate.value().is_some() {
+                    available_magnitudes += 1;
+                }
+            }
             ProductKind::ArrivalField => {
                 let product: eew_products::arrival::ArrivalField =
                     serde_json::from_value(entry.envelope.payload.clone())?;
@@ -1088,6 +1394,11 @@ fn permitted_coincident_references_produce_separate_conditional_source_products(
     }
     assert!(source_count > 0);
     assert_eq!(phases, BTreeSet::from(["P", "S"]));
+    if magnitude_enabled {
+        assert!(available_magnitudes > 0, "no supported waveform local ML");
+    } else {
+        assert_eq!(available_magnitudes, 0);
+    }
     Ok(())
 }
 

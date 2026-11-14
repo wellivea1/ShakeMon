@@ -306,6 +306,9 @@ struct Run<'a> {
     magnitude_records: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
     pending_magnitudes: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
     magnitude_revisions: usize,
+    magnitude_estimate_changes: usize,
+    magnitude_station_result_changes: usize,
+    magnitude_other_observation_changes: usize,
     config: HistoricalSourceConfig,
     descriptor: Option<&'a HistoricalSession>,
     producer: ProducerIdentity,
@@ -407,6 +410,9 @@ impl<'a> Run<'a> {
             magnitude_records: BTreeMap::new(),
             pending_magnitudes: BTreeMap::new(),
             magnitude_revisions: 0,
+            magnitude_estimate_changes: 0,
+            magnitude_station_result_changes: 0,
+            magnitude_other_observation_changes: 0,
             config: config.clone(),
             descriptor: None,
             producer: producer.clone(),
@@ -476,15 +482,32 @@ impl<'a> Run<'a> {
                 .ok_or_else(|| error("source lacks magnitude state"))?;
             old.available_at_unix_nanos = candidate.available_at_unix_nanos;
             if old != candidate {
-                changes.push((sequence, candidate));
+                let cause = magnitude::revision_cause(&old, &candidate);
+                changes.push((sequence, candidate, cause));
             }
         }
-        for (sequence, mut candidate) in changes {
+        for (sequence, mut candidate, cause) in changes {
             self.magnitude_revisions += 1;
+            match cause {
+                magnitude::RevisionCause::Estimate => self.magnitude_estimate_changes += 1,
+                magnitude::RevisionCause::StationResult => {
+                    self.magnitude_station_result_changes += 1;
+                }
+                magnitude::RevisionCause::OtherObservation => {
+                    self.magnitude_other_observation_changes += 1;
+                }
+            }
             if self.magnitude_revisions > self.config.maximum_updates {
-                return Err(error(
-                    "magnitude revision capacity exceeded; no prefix adopted",
-                ));
+                return Err(error(format!(
+                    "magnitude revision capacity exceeded; no prefix adopted; \
+                     at_ns={at}; attempted_revisions={}; maximum_updates={}; \
+                     estimate_changes={}; station_result_changes={}; other_observation_changes={}",
+                    self.magnitude_revisions,
+                    self.config.maximum_updates,
+                    self.magnitude_estimate_changes,
+                    self.magnitude_station_result_changes,
+                    self.magnitude_other_observation_changes,
+                )));
             }
             let track = &self.active[&sequence];
             let fit = track.fit.clone();

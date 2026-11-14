@@ -173,6 +173,7 @@ dependencies = [
  "eew-station",
  "flate2",
  "miniseed-rs",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

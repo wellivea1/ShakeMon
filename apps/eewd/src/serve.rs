@@ -38,13 +38,8 @@ const LIMITS: Limits = Limits {
 };
 
 /// The default endpoint, per platform.
-#[must_use]
-pub fn default_endpoint() -> String {
-    if cfg!(windows) {
-        r"\\.\pipe\eew-local-client".to_owned()
-    } else {
-        "/tmp/eew-local-client.sock".to_owned()
-    }
+pub fn default_endpoint() -> io::Result<String> {
+    eew_backend::local_endpoint::default_endpoint()
 }
 
 /// Runs the backend until the process is asked to stop.
@@ -318,11 +313,33 @@ pub async fn run(
         Ok(())
     }
     .await;
-    if !owner_finished {
-        owner.abort();
-        drop(owner.await);
-    }
-    outcome.and(capture_outcome)
+    let owner_outcome = if owner_finished {
+        drop(execution);
+        Ok(())
+    } else {
+        drain_execution_owner(execution, owner).await
+    };
+    outcome.and(capture_outcome).and(owner_outcome)
+}
+
+async fn drain_execution_owner(
+    execution: ExecutionHandle,
+    owner: tokio::task::JoinHandle<BackendService>,
+) -> Result<()> {
+    // Closing admission lets the owner finish an already admitted site write.
+    // Aborting the owner would detach its blocking write, not roll it back.
+    drop(execution);
+    tracing::info!("draining admitted backend work; filesystem I/O can delay orderly shutdown");
+    let mut service = owner.await.context("drain backend execution owner")?;
+    let decisions = service
+        .close_decisions()
+        .await
+        .context("close backend decision owner");
+    let lifecycle = service
+        .close_lifecycle()
+        .await
+        .context("close backend lifecycle owner");
+    decisions.and(lifecycle)
 }
 
 async fn serve_clients(
@@ -331,14 +348,13 @@ async fn serve_clients(
     signer: Option<eew_protocol::signed::DevelopmentSigner>,
 ) -> Result<()> {
     loop {
-        let accepted = listener.accept().await;
-        let stream = match accepted {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::warn!(%error, "a client could not be accepted");
-                continue;
-            }
-        };
+        // An endpoint failure is different from a connected client's failure.
+        // Return through run's worker/owner shutdown rather than spin
+        // on a listener that may no longer be able to accept anything.
+        let stream = listener
+            .accept()
+            .await
+            .context("local endpoint accept failed; stopping the daemon")?;
         // The endpoint still admits one console at a time. Its reads, writes
         // and checkpoint wait never borrow or stop the execution owner.
         match serve_owned(stream, service, signer.clone()).await {
@@ -494,11 +510,48 @@ struct Endpoint {
     #[cfg(windows)]
     name: String,
     #[cfg(windows)]
-    server: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+    server: tokio::net::windows::named_pipe::NamedPipeServer,
+    #[cfg(all(test, windows))]
+    fault: Option<PipeFault>,
+    #[cfg(all(test, windows))]
+    accept_calls: usize,
     #[cfg(not(windows))]
     listener: tokio::net::UnixListener,
     #[cfg(not(windows))]
     path: PathBuf,
+    #[cfg(not(windows))]
+    identity: SocketIdentity,
+}
+
+#[cfg(all(test, windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipeFault {
+    Connect,
+    Replacement,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SocketIdentity {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(not(windows))]
+impl SocketIdentity {
+    fn read(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_socket() {
+            return Err(io::Error::other(
+                "local endpoint path is no longer a socket",
+            ));
+        }
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -512,7 +565,11 @@ impl Endpoint {
             .with_context(|| format!("creating the named pipe {endpoint}"))?;
         Ok(Self {
             name: endpoint.to_owned(),
-            server: Some(server),
+            server,
+            #[cfg(test)]
+            fault: None,
+            #[cfg(test)]
+            accept_calls: 0,
         })
     }
 
@@ -521,17 +578,25 @@ impl Endpoint {
         // A named pipe instance *is* the connection once a client attaches, so
         // the next instance is created before this one is handed out. Creating
         // it afterwards leaves a window where a connecting client is refused.
-        let current = self
-            .server
-            .take()
-            .ok_or_else(|| io::Error::other("the endpoint has no pipe instance"))?;
-        current.connect().await?;
-        self.server = Some(
-            ServerOptions::new()
-                .reject_remote_clients(true)
-                .create(&self.name)?,
-        );
-        Ok(current)
+        #[cfg(test)]
+        {
+            self.accept_calls += 1;
+        }
+        self.server.connect().await?;
+        #[cfg(test)]
+        if self.fault == Some(PipeFault::Connect) {
+            return Err(io::Error::other("injected pipe connect completion failure"));
+        }
+        #[cfg(test)]
+        if self.fault == Some(PipeFault::Replacement) {
+            return Err(io::Error::other(
+                "injected replacement pipe creation failure",
+            ));
+        }
+        let next = ServerOptions::new()
+            .reject_remote_clients(true)
+            .create(&self.name)?;
+        Ok(std::mem::replace(&mut self.server, next))
     }
 }
 
@@ -541,22 +606,29 @@ impl Endpoint {
         use std::os::unix::fs::PermissionsExt;
 
         let path = PathBuf::from(endpoint);
-        // A socket left behind by a previous run would refuse the bind. It is
-        // removed only if nothing is listening on it, so a second daemon does
-        // not silently steal the first one's endpoint.
-        if path.exists() && std::os::unix::net::UnixStream::connect(&path).is_err() {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("removing the stale socket at {endpoint}"))?;
+        eew_backend::local_endpoint::prepare_parent(&path)
+            .context("prepare private local endpoint directory")?;
+        // Connecting cannot prove ownership or staleness. Preserve every
+        // existing entry, including a dead socket, for deliberate operator
+        // cleanup after confirming that no daemon owns it.
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => anyhow::bail!(
+                "local endpoint already exists at {endpoint}; confirm it is unused before explicitly removing a stale socket"
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect local endpoint path"),
         }
         let listener = tokio::net::UnixListener::bind(&path)
             .with_context(|| format!("binding the socket at {endpoint}"))?;
-        if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        {
-            drop(listener);
-            let _removed = std::fs::remove_file(&path);
-            return Err(error).with_context(|| format!("restricting the socket at {endpoint}"));
-        }
-        Ok(Self { listener, path })
+        let identity = SocketIdentity::read(&path).context("identify created local socket")?;
+        let endpoint = Self {
+            listener,
+            path,
+            identity,
+        };
+        std::fs::set_permissions(&endpoint.path, std::fs::Permissions::from_mode(0o600))
+            .context("restrict created local socket")?;
+        Ok(endpoint)
     }
 
     async fn accept(&mut self) -> io::Result<tokio::net::UnixStream> {
@@ -570,9 +642,14 @@ impl Drop for Endpoint {
     fn drop(&mut self) {
         // Best effort: a socket file outliving its listener is confusing to the
         // next run, and failing to remove it is not worth failing shutdown for.
-        let _removed = std::fs::remove_file(&self.path);
+        if SocketIdentity::read(&self.path).is_ok_and(|identity| identity == self.identity) {
+            let _removed = std::fs::remove_file(&self.path);
+        }
     }
 }
+
+#[cfg(test)]
+mod endpoint_tests;
 
 #[cfg(test)]
 mod tests {
@@ -599,7 +676,7 @@ mod tests {
 
     #[test]
     fn the_default_endpoint_is_local_to_the_platform() {
-        let endpoint = default_endpoint();
+        let endpoint = default_endpoint().expect("valid local default");
         if cfg!(windows) {
             assert!(
                 endpoint.starts_with(r"\\.\pipe\"),

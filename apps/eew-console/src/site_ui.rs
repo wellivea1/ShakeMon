@@ -1316,7 +1316,15 @@ pub(crate) fn nominal_site_motion(
                         "Extrapolated",
                         if cell.extrapolated { "yes" } else { "no" },
                     );
-                    exact_field(ui, "Clipping", &format!("{:?}", cell.clipped));
+                    exact_field(
+                        ui,
+                        "Clipping",
+                        match cell.clipped {
+                            Some(true) => "Detected",
+                            Some(false) => "Not detected by declared assessment",
+                            None => "Unknown",
+                        },
+                    );
                     ("Direct observed-motion envelope", cell.value_si)
                 }
                 PointResult::Unavailable { reason: r } => {
@@ -1624,6 +1632,11 @@ pub(crate) fn site_policy_preview(
         let p = &view.product.payload;
         heading(ui, "Recorded development policy preview");
         small(ui, &p.qualification);
+        exact_field(
+            ui,
+            "Playback history",
+            "Forward seeks can retain crossed field revisions and known lease expiries. Older previews may omit crossed changes. Rewind starts a new preview at its target; bounded history and updates can differ with navigation.",
+        );
         exact_field(ui, "Preview scope", &format!("{:?}", p.scope));
         exact_field(ui, "Evidence class", &format!("{:?}", p.evidence_class));
         exact_field(

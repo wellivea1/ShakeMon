@@ -30,12 +30,15 @@ mod prepared;
 mod reconstruction;
 pub(crate) use prepared::PreparedReplay;
 mod replay;
+mod replay_work;
+pub(crate) use replay_work::ReplayWork;
 #[cfg(test)]
 mod replay_tests;
 mod reset;
 #[cfg(test)]
 mod retention_tests;
 mod site_commands;
+pub(crate) use site_commands::{PendingSiteChange, WrittenSiteChange};
 #[cfg(test)]
 mod site_transition_tests;
 #[cfg(test)]
@@ -116,8 +119,11 @@ pub struct BackendService {
     run_state: ClockRunState,
     rate: Rate,
     replay_motor: Option<replay::ReplayMotor>,
+    /// A private forward cut is being computed. Host authorities remain live;
+    /// automatic replay stays at the last committed position until adoption.
+    replay_work_pending: bool,
     /// The open historical session, when one has been verified.
-    session: Option<OpenSession>,
+    session: Option<Arc<OpenSession>>,
     /// Products present at every position in the current archive stream.
     archive_baseline: Vec<eew_protocol::ProductEnvelope>,
     /// Detections from the open session, scheduled at their own instants.
@@ -430,6 +436,7 @@ impl BackendService {
             run_state: ClockRunState::Paused,
             rate: Rate::ORIGINAL,
             replay_motor: None,
+            replay_work_pending: false,
             session: None,
             archive_baseline: Vec::new(),
             archive_detections: Arc::from(Vec::new()),
@@ -740,7 +747,11 @@ impl BackendService {
             None
         };
         ClockState {
-            state: self.run_state,
+            state: if self.replay_work_pending {
+                ClockRunState::Paused
+            } else {
+                self.run_state
+            },
             observed_at_utc: self.origin,
             data_time_utc,
             replay_position_ns: Some(self.position_ns),
@@ -793,6 +804,15 @@ impl BackendService {
     /// Returns [`BackendError`] when a scheduled product is refused by the
     /// store, which would mean the scenario contradicts itself.
     pub fn advance_to(&mut self, position_ns: u64) -> Result<Option<Delta>, BackendError> {
+        self.advance_to_cancellable(position_ns, &|| false)
+    }
+
+    fn advance_to_cancellable(
+        &mut self,
+        position_ns: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Delta>, BackendError> {
+        crate::preparation::checkpoint(cancelled)?;
         let duration = self.replay_duration_ns();
         let target = position_ns.min(duration);
         if target <= self.position_ns {
@@ -816,7 +836,12 @@ impl BackendService {
                     .filter(|scheduled| {
                         scheduled.at_ns > previous_position && scheduled.at_ns <= target
                     })
-                    .map(crate::replay_schedule::RetainedProduct::decode),
+                    .map(|scheduled| {
+                        crate::preparation::checkpoint(cancelled)?;
+                        scheduled
+                            .decode()
+                            .map(|(operation, product)| (scheduled.at_ns, operation, product))
+                    }),
             )
         } else if self.mode == BackendMode::OfflineDemo {
             let due: Vec<_> = self
@@ -908,6 +933,11 @@ impl BackendService {
     }
 
     /// Handles one client command.
+    ///
+    /// This synchronous compatibility surface completes optional site writes on
+    /// its caller, along with historical preparation and explicit replay cuts.
+    /// The daemon uses [`crate::execution::ExecutionHandle`] for bounded site
+    /// writes and paused forward archive work, with the same publication checks.
     ///
     /// # Errors
     ///
@@ -1057,88 +1087,17 @@ impl BackendService {
                     }
                 }
             }
-            CommandType::CreateMonitoredSite => {
-                let Some(draft) = command.arguments.create_monitored_site.clone() else {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "creating a monitored site requires a complete site draft",
-                        Recoverability::RetrySameConnection,
-                    ));
+            CommandType::CreateMonitoredSite
+            | CommandType::ReplaceMonitoredSite
+            | CommandType::DeleteMonitoredSite => {
+                let change = match self.prepare_site_change(command) {
+                    Ok(change) => change,
+                    Err(outcome) => return Ok(*outcome),
                 };
-                if self.reconstruction_file.is_some()
-                    && draft.persistence != eew_protocol::SitePersistencePolicy::LocalFile
-                {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "development replay reconstruction requires persistent private sites",
-                        Recoverability::RetrySameConnection,
-                    ));
-                }
-                match self.sites.prepare_create(draft, command.generated_utc) {
-                    Ok((candidate, site)) => {
-                        artifact = Some(site_artifact(&site.site_id));
-                        match self.commit_site_change(candidate, &site, false) {
-                            Ok(delta) => delta,
-                            Err(error) => return Ok(self.reject_site_change(command, &error)),
-                        }
-                    }
-                    Err(reason) => return Ok(self.reject_site(command, &reason)),
-                }
-            }
-            CommandType::ReplaceMonitoredSite => {
-                let Some(replacement) = command.arguments.replace_monitored_site.clone() else {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "replacing a monitored site requires a complete replacement",
-                        Recoverability::RetrySameConnection,
-                    ));
-                };
-                if self.reconstruction_file.is_some()
-                    && replacement.replacement.persistence
-                        != eew_protocol::SitePersistencePolicy::LocalFile
-                {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "development replay reconstruction requires persistent private sites",
-                        Recoverability::RetrySameConnection,
-                    ));
-                }
-                match self
-                    .sites
-                    .prepare_replace(replacement, command.generated_utc)
-                {
-                    Ok((candidate, site)) => {
-                        artifact = Some(site_artifact(&site.site_id));
-                        match self.commit_site_change(candidate, &site, false) {
-                            Ok(delta) => delta,
-                            Err(error) => return Ok(self.reject_site_change(command, &error)),
-                        }
-                    }
-                    Err(reason) => return Ok(self.reject_site(command, &reason)),
-                }
-            }
-            CommandType::DeleteMonitoredSite => {
-                let Some(deletion) = command.arguments.delete_monitored_site.as_ref() else {
-                    return Ok(self.reject(
-                        command,
-                        ErrorCategory::CommandRejected,
-                        "deleting a monitored site requires its identity and expected revision",
-                        Recoverability::RetrySameConnection,
-                    ));
-                };
-                match self.sites.prepare_delete(deletion) {
-                    Ok((candidate, site)) => {
-                        artifact = Some(site_artifact(&site.site_id));
-                        match self.commit_site_change(candidate, &site, true) {
-                            Ok(delta) => delta,
-                            Err(error) => return Ok(self.reject_site_change(command, &error)),
-                        }
-                    }
-                    Err(reason) => return Ok(self.reject_site(command, &reason)),
+                artifact = Some(site_artifact(&change.site.site_id));
+                match self.commit_site_change(change.candidate, &change.site, change.deletion) {
+                    Ok(delta) => delta,
+                    Err(error) => return Ok(self.reject_site_change(command, &error)),
                 }
             }
             CommandType::SelectSite => {
@@ -1677,8 +1636,8 @@ impl BackendService {
 
     /// The open session, when one has been verified.
     #[must_use]
-    pub const fn session(&self) -> Option<&OpenSession> {
-        self.session.as_ref()
+    pub fn session(&self) -> Option<&OpenSession> {
+        self.session.as_deref()
     }
 
     /// Verifies a session descriptor and reads what it references.
@@ -1973,6 +1932,8 @@ pub(crate) fn same_command(left: &Command, right: &Command) -> bool {
         && left.arguments == right.arguments
 }
 
+#[cfg(test)]
+mod policy_replay_tests;
 #[cfg(test)]
 mod publication_tests;
 
@@ -2780,18 +2741,32 @@ mod tests {
                 .len(),
             1
         );
-        parent.revision = Revision::new(2).unwrap();
-        parent.payload["revision"] = serde_json::json!(2);
-        parent.payload["source"]["revision"] = serde_json::json!(2);
-        parent.payload["source"]["supersedes_revision"] = serde_json::json!(1);
-        service.limits.maximum_message_bytes =
-            u64::try_from(serde_json::to_vec(&parent).unwrap().len() + 8192).unwrap();
-        let delta = service
-            .publish(vec![(Operation::Upsert, parent.clone())])
-            .unwrap()
-            .unwrap();
-        assert_eq!(delta.changes.len(), 1);
+        // Fill the incremental budget with several revisions of the same native
+        // parent, without growing retained state. A budget sized for one parent
+        // alone would already be too small to recover the existing snapshot.
+        let previous_reference = service.store.get(&reference_id).unwrap().clone();
+        let mut native_updates = Vec::new();
+        for revision in 2..=5 {
+            parent.revision = Revision::new(revision).unwrap();
+            parent.payload["revision"] = serde_json::json!(revision);
+            parent.payload["source"]["revision"] = serde_json::json!(revision);
+            parent.payload["source"]["supersedes_revision"] = serde_json::json!(revision - 1);
+            native_updates.push((Operation::Upsert, parent.clone()));
+        }
+        let native_bytes = native_updates
+            .iter()
+            .map(|(_, product)| serde_json::to_vec(product).unwrap().len())
+            .sum::<usize>();
+        service.limits.maximum_message_bytes = u64::try_from(native_bytes + 8192).unwrap();
+        service.validate_snapshot_cut().unwrap();
+        let delta = service.publish(native_updates.clone()).unwrap().unwrap();
+        assert_eq!(delta.changes.len(), native_updates.len());
+        for (change, (_, original)) in delta.changes.iter().zip(&native_updates) {
+            assert_eq!(&change.product, original);
+        }
         assert_eq!(service.store.get(&parent.product_id), Some(&parent));
+        assert_eq!(service.store.get(&reference_id), Some(&previous_reference));
+        service.validate_snapshot_cut().unwrap();
         assert!(
             u64::try_from(serde_json::to_vec(&delta).unwrap().len()).unwrap()
                 <= service.limits.maximum_message_bytes
