@@ -1,0 +1,154 @@
+# Development source and prediction models
+
+[Guides](../README.md) · [Historical replay](../historical-replay.md) ·
+[Station motion](station-motion.md)
+
+Use these optional paths to inspect development source hypotheses and conditional
+model scenarios. Direct station motion remains independent of source association.
+
+| Input / product | Meaning |
+| --- | --- |
+| External phase references | Retrospective provider observations, not system-made picks |
+| System phase picks | Original unselected station products with their own publication clocks |
+| Source estimate | A bounded, fixed-depth development fit with explicit assumptions |
+| Arrival field | Declared velocity sensitivity conditional on that source |
+| Source ground motion / MMI | A reference scenario with its own model, component basis and uncertainty limits |
+
+> [!IMPORTANT]
+> The configuration examples below are authored development choices. They do not
+> select a regional model, calibrate uncertainty or enable warning delivery.
+> JSON examples show fields to add to an existing permitted session/configuration;
+> they are not complete historical-session descriptors.
+
+## Fit sources from external phases
+
+Historical-session schema 4 adds an optional `source_development` configuration.
+It fits available exact `P`/`S` onsets against StationXML receiver geometry, without
+using provider event grouping, source coordinates, quality scores or catalogue
+parameters as inferred answers. Availability is onset plus the declared delay;
+this is a retrospective modeled schedule, not captured latency. The bounded
+constant-velocity search maximizes distinct station support, then observation
+support, then minimizes residual RMS. Depth is assumed; probabilities, calibrated
+origin/location coverage and magnitude are unavailable. Poor station geometry or
+a fit at the search boundary retains a tentative source without arrival fields.
+
+Set the following object on a permitted schema-4 descriptor, then open that
+descriptor with the existing historical session action. These values are an
+authored development example, not a selected Southern California model:
+
+```json
+{
+  "source_development": {
+    "fitting": {
+      "model": {
+        "model_id": "uncalibrated-constant-development/1",
+        "p_velocity_km_s": 6,
+        "s_velocity_km_s": 3.5,
+        "fractional_uncertainty": 0.1
+      },
+      "grid": {
+        "grid_id": "development-scope",
+        "crs": "EPSG:4326",
+        "min_latitude_deg": 34.5,
+        "max_latitude_deg": 35.5,
+        "min_longitude_deg": -118.5,
+        "max_longitude_deg": -117.5,
+        "rows": 21,
+        "columns": 21
+      },
+      "fixed_depth_km": 10,
+      "residual_tolerance_s": 0.3,
+      "minimum_stations": 4,
+      "maximum_hypotheses": 4,
+      "maximum_observations": 64,
+      "maximum_distance_km": 200,
+      "refinement_rounds": 3,
+      "maximum_evaluations": 2000000
+    },
+    "availability_delay_nanos": 200000000,
+    "observation_window_nanos": 30000000000,
+    "event_lease_nanos": 10000000000,
+    "maximum_updates": 64,
+    "maximum_total_evaluations": 20000000
+  }
+}
+```
+
+Source schema 2 preserves unknown origin/location uncertainty as null; the schema-1
+reader remains. Arrival bands show only declared velocity sensitivity conditional
+on the point estimate, excluding source and clock uncertainty. They establish no
+calibrated arrival coverage or warning countdown. The producer records original
+phase, metadata snapshot/epoch and interpreted configuration identities. Work,
+observation, event-owner or preparation-deadline exhaustion refuses the complete
+session before adoption. No source is inferred with fewer than four distinct
+supported stations. Regional calibration, natural multi-station accuracy,
+global fallback and qualified system detection remain open.
+
+## Fit sources from system picks
+
+Historical-session schema 6 additionally accepts `system_source_development`.
+Put the same fitting/retention/work configuration under its `source` field,
+with `availability_delay_nanos` set to zero, and explicitly select compensated
+development station processing. Its `indeterminate_phase` is `exclude` by default;
+`assume_p` permits conditional P interpretation while retaining the original
+indeterminate assessment. S assessments always remain S. Source availability
+follows the original pick publication clock and requires the earlier candidate
+and exact contributing metadata epochs. This consumer accepts the current
+immutable unselected station products; it establishes no picking accuracy.
+
+External and system source configurations can coexist as separate tracks with
+distinct producer/identities and input provenance. The same bounded Rust fitter,
+lifecycle and publisher serve both. The console shows the track basis and phase
+assumptions; unknown calibrated coverage and conditional arrival limits remain.
+Omitting the new configuration preserves schemas 1–5 behavior. Calibrated magnitude,
+regional calibration and operational qualification remain open.
+
+## Inspect conditional ground-motion scenarios
+
+An optional `ground_motion` inside either historical source configuration enables
+named original Boore–Atkinson (2008) reference scenarios for PGA, PGV and up to
+three published SA periods. It requires an explicit WNA active-crust region,
+fault style, grid (at most 256 cells), `point_surface_projection_scenario`
+distance basis and labelled uniform `reference_site` Vs30 scenario. The model
+accepts full Mw 5–8, distance below 200 km and Vs30 180–<1300 m/s; native ML,
+lower bounds, unknown geometry and incompatible inputs yield unavailable cells.
+The existing waveform ML estimate is retained unchanged, so it does not supply
+Mw for this model. Prediction children retain the original source revision,
+payload hash, lease and cancellation; the console shows native-grid medians,
+conditional model scatter and unknown total uncertainty. SA remains available
+in textual inspection. These whole-event GMRotI50 scenarios are separate from
+finite-window observed motion; the model and site response are unselected and
+uncalibrated. The released grid/1 reader remains available. See the exact fields and serialized
+parameter names in [FieldConfig](../../crates/eew-products/src/source_prediction.rs).
+
+## Inspect separate source MMI
+
+For conditional source MMI inspection, add an optional `intensity` alongside
+`ground_motion` in the same source configuration:
+
+```json
+{
+  "intensity": {
+    "component_model_id": "boore-kishida2017-gmroti50-to-larger-horizontal/1",
+    "gmice_model_id": "worden2012-california-bilinear-no-residuals/1",
+    "region": "california",
+    "distance_basis": "point_hypocentral_rupture_scenario"
+  }
+}
+```
+
+Each original PGA/PGV prediction supplies a separate child. Boore–Kishida converts
+GMRotI50 to the larger horizontal component before the existing Worden relation;
+its point-hypocentral rupture-distance scenario is distinct from BA08 Rjb. The
+0.01 km reference floor, component scatter, GMICE scatter and MMI clipping are
+explicit. The console's conditional source-intensity section inspects native
+cells, parent identities, revisions and expiry. Total MMI uncertainty remains
+unknown; these conversions at model medians are unselected reference scenarios.
+Native ML still cannot supply Mw, unavailable/withdrawn predictions have no MMI,
+and neither SA conversion nor PGA/PGV fusion is enabled. See
+[FieldConfig](../../crates/eew-products/src/source_intensity.rs).
+
+For optional waveform-based local magnitude, see
+[station motion](station-motion.md#development-local-magnitude).
+The development ML value does not become Mw merely because a downstream model
+requires Mw.
