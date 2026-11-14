@@ -385,6 +385,9 @@ intensity, interpolation or warning claim. Original units, metadata, health,
 available UTC, valid computation-grid interval and unknown source-clock accuracy
 remain visible. The released station-observation /1 reader remains unchanged;
 /2 distinguishes observed zero, unavailable measurement and unknown uncertainty.
+Station positions use the original admitted metadata even when physical motion
+is unavailable. Missing or conflicting contributing positions withhold the map
+marker; a position alone never supplies a physical measurement or field support.
 
 Native acceleration supplies PGA and native velocity supplies PGV. Fixed 50 Hz
 FIR conversion supplies the other measure: 33-tap differentiation adds 0.32 s

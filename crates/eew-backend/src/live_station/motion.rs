@@ -156,14 +156,7 @@ impl Publisher {
             .nanos()
             .checked_add(LEASE_NANOS)
             .ok_or_else(|| bad("live motion deadline overflow"))?;
-        let location = frame
-            .basis()
-            .and_then(|b| b.inputs.first())
-            .and_then(|i| {
-                self.locations
-                    .get(&(i.canonical_source.clone(), i.metadata_epoch_sha256))
-            })
-            .copied();
+        let location = crate::station_motion::metadata_location(frame, &self.locations);
         let classes: Vec<_> = frame
             .component_window()
             .summary()

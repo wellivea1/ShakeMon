@@ -2849,6 +2849,129 @@ fn system_sources_consume_actual_s_picks_with_no_reclassification_or_future_leak
     Ok(())
 }
 
+#[test]
+fn station_motion_retains_admitted_positions_without_physical_values() -> Result<(), Box<dyn Error>>
+{
+    use eew_products::{geometry::GeoPoint, ground_motion_v2::StationMotionObservation};
+    use eew_protocol::{LineageKind, ProductEnvelope};
+
+    for conflicting in [false, true] {
+        let scratch = Scratch::new("motion-metadata-position")?;
+        let path = write_session(&scratch, true)?;
+        let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+        // A valid metadata document with a deliberately unsupported 3/2 sensor
+        // family. Metadata geometry survives; physical correction must refuse it.
+        let mut xml = metadata_document().replace(
+            "<Zero number=\"1\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
+            "<Zero number=\"1\"><Real>0</Real><Imaginary>0</Imaginary></Zero><Zero number=\"2\"><Real>0</Real><Imaginary>0</Imaginary></Zero>",
+        );
+        if conflicting {
+            let at = xml.find("<Channel code=\"HHN\"").ok_or("HHN metadata")?;
+            let (before, after) = xml.split_at(at);
+            xml = format!(
+                "{before}{}",
+                after.replacen("<Latitude>34</Latitude>", "<Latitude>35</Latitude>", 1)
+            );
+        }
+        let registry = expected_stream_registry(xml.as_bytes())?;
+        let metadata_hash = hex(&Sha256::digest(xml.as_bytes()));
+        let metadata = descriptor
+            .files
+            .iter_mut()
+            .find(|file| file.kind == ReferenceKind::StationMetadata)
+            .ok_or("metadata file")?;
+        fs::write(&metadata.path, &xml)?;
+        metadata.sha256 = metadata_hash.clone();
+        descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+        descriptor.station_processing =
+            Some(HistoricalStationProcessing::CompensatedAnchorV5Development);
+        descriptor.expected_stream_registry = Some(registry.clone());
+        descriptor.station_motion_development = Some(Default::default());
+        fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+
+        let expected_position = if conflicting {
+            None
+        } else {
+            Some(GeoPoint::new(34.0, -118.0, -0.099)?)
+        };
+        let check = |products: &[ProductEnvelope]| -> Result<(), Box<dyn Error>> {
+            let windows: Vec<_> = products
+                .iter()
+                .filter(|p| {
+                    p.product_kind == ProductKind::StationGroundMotion && p.lifecycle.is_current()
+                })
+                .collect();
+            assert!(!windows.is_empty());
+            for product in windows {
+                product.validate()?;
+                let value: StationMotionObservation =
+                    serde_json::from_value(product.payload.clone())?;
+                value.validate()?;
+                assert_eq!(
+                    value.location, expected_position,
+                    "conflicting={conflicting}"
+                );
+                assert!(value.inputs.is_empty());
+                for measurement in [&value.pga, &value.pgv] {
+                    assert!(measurement.peaks.is_none());
+                    assert!(measurement.unavailable_reason.is_some());
+                    assert_eq!(measurement.valid_sample_count, 0);
+                }
+                if expected_position.is_some() {
+                    assert!(product.payload["location_basis"].as_str().is_some());
+                    let metadata: Vec<_> = product
+                        .lineage
+                        .iter()
+                        .filter(|r| r.kind == LineageKind::ProviderObject)
+                        .collect();
+                    assert_eq!(metadata.len(), 3);
+                    for stream in &registry.streams {
+                        let canonical = format!(
+                            "FDSN:{NETWORK}_{STATION}_{LOCATION}_H_H_{}",
+                            &stream.channel[2..]
+                        );
+                        let id = format!("{canonical}:{}", stream.metadata_epoch_sha256);
+                        assert!(metadata.iter().any(|r| {
+                            r.id.as_str() == id
+                                && r.sha256
+                                    .as_ref()
+                                    .is_some_and(|h| h.to_hex() == metadata_hash)
+                        }));
+                    }
+                } else {
+                    assert!(product.payload["location_basis"].is_null());
+                }
+            }
+            Ok(())
+        };
+        let mut backend = service()?;
+        let epoch = open(&mut backend, &path)?;
+        seek_to(&mut backend, &epoch, 30_000_000_000)?;
+        check(
+            &backend
+                .store()
+                .products()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        )?;
+
+        let mut verified = eew_backend::historical::verify_file_path(&path)?;
+        let archive = eew_backend::read_session(&mut verified)?;
+        let mut live = eew_backend::live_station::DevelopmentStationProcessor::new(
+            service()?.producer().clone(),
+        )?;
+        live.enable_motion(
+            "authored.metadata-position",
+            UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+        )?;
+        let products =
+            deadline_station_products(archive.normalized(), &mut live, ORIGIN_NANOS, false)?;
+        check(&products)?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn station_motion_publishes_without_sources_and_preserves_replay_expiry_and_provenance()
 -> Result<(), Box<dyn Error>> {
