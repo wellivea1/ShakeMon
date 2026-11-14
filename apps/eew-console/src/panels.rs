@@ -2274,7 +2274,10 @@ fn edge_label(
 ) -> Option<egui::Rect> {
     let galley = painter.layout_no_wrap(text.to_owned(), font, paint(neutral::TEXT_SECONDARY));
     let rect = align.anchor_size(position, galley.size() + egui::vec2(5.0, 1.0));
-    if !viewport.contains_rect(rect) || excluded.iter().any(|blocked| blocked.intersects(rect)) {
+    if !viewport.contains_rect(rect)
+        || !painter.clip_rect().contains_rect(rect)
+        || excluded.iter().any(|blocked| blocked.intersects(rect))
+    {
         return None;
     }
     painter.rect_filled(
@@ -2373,6 +2376,48 @@ mod tests {
         assert!(
             painted.get().is_none(),
             "a partly clipped coordinate must be omitted"
+        );
+    }
+
+    #[test]
+    fn edge_labels_omit_partial_painter_clipping_after_camera_movement() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        // A panned/zoomed geographic content rectangle can extend beyond the
+        // actual map clip. Containment in that content alone is insufficient.
+        let content = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 150.0));
+        let painted = std::cell::Cell::new(None);
+        let draw = |clip| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    painted.set(edge_label(
+                        &ui.painter().with_clip_rect(clip),
+                        content,
+                        &[],
+                        egui::pos2(20.0, 30.0),
+                        egui::Align2::LEFT_CENTER,
+                        "35\u{b0}N",
+                        FontId::new(10.0, FontFamily::Monospace),
+                    ));
+                });
+            })
+        };
+        drop(draw(content));
+        drop(draw(content));
+        let backing = painted.get().expect("the unclipped coordinate is visible");
+        let clipped = draw(egui::Rect::from_min_max(
+            content.min,
+            egui::pos2(backing.right() - 1.0, content.bottom()),
+        ));
+        assert!(
+            painted.get().is_none(),
+            "even a one-pixel clip must omit the whole coordinate"
+        );
+        assert!(
+            !clipped
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::epaint::Shape::Text(_)))
         );
     }
 
