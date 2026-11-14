@@ -88,6 +88,8 @@ pub enum BackendError {
     PreparationCancelled,
     #[error("development station processing: {reason}")]
     DevelopmentStation { reason: String },
+    #[error("development source track resource refusal: {reason}")]
+    DevelopmentSourceCapacity { reason: String },
     #[error("replay reconstruction: {reason}")]
     Reconstruction { reason: String },
     #[error("the bundled scenario could not build its {part}")]

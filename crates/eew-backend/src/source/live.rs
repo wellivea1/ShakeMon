@@ -69,6 +69,8 @@ pub(crate) struct Publisher {
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
     withdrawal_already_published: bool,
+    disabled: bool,
+    published_heads: BTreeMap<eew_protocol::OpaqueId, ProductEnvelope>,
     pub summary: Summary,
 }
 
@@ -166,6 +168,8 @@ impl Publisher {
             last_monotonic: None,
             invalidated: false,
             withdrawal_already_published: false,
+            disabled: false,
+            published_heads: BTreeMap::new(),
             summary,
         })
     }
@@ -179,6 +183,9 @@ impl Publisher {
         record: &NormalizedWaveformRecord,
         clock: &dyn Clock,
     ) -> Result<(), crate::BackendError> {
+        if self.disabled {
+            return Ok(());
+        }
         let epoch = record.metadata().epoch();
         let key = (epoch.source().canonical().to_owned(), epoch.epoch_sha256());
         if let Some(existing) = self.epochs.get(&key) {
@@ -188,7 +195,7 @@ impl Publisher {
             return Ok(());
         }
         if self.epochs.len() >= MAX_EPOCHS {
-            return Err(error("live source metadata capacity"));
+            return Err(capacity("live source metadata capacity"));
         }
         self.epochs.insert(
             key,
@@ -217,7 +224,7 @@ impl Publisher {
             return Ok(None);
         }
         if self.picks.len() >= MAX_PICKS {
-            return Err(error("live source original pick capacity"));
+            return Err(capacity("live source original pick capacity"));
         }
         self.picks
             .insert(product.product_id.as_str().to_owned(), hash);
@@ -383,13 +390,19 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        if self.disabled {
+            return Ok(Vec::new());
+        }
         let began = Instant::now();
         let started = clock.now()?;
         if self
             .last_monotonic
             .is_some_and(|last| started.monotonic < last)
         {
-            return Err(error("live source processing clock regressed"));
+            return Err(crate::BackendError::PublicationClockMovedBackwards {
+                previous_nanos: self.last_monotonic.map_or(0, |last| last.nanos()),
+                observed_nanos: started.monotonic.nanos(),
+            });
         }
         self.state.actual_clock = Some(started);
         let at = u64::try_from(
@@ -446,7 +459,7 @@ impl Publisher {
                         continue;
                     }
                     if self.candidates.len() >= MAX_CANDIDATES {
-                        return Err(error("live candidate capacity"));
+                        return Err(capacity("live candidate capacity"));
                     }
                     let deadline = MonotonicTimestamp::from_nanos(
                         candidate
@@ -476,7 +489,7 @@ impl Publisher {
             }
         }
         if self.state.observations.len() > self.summary.config.source.fitting.maximum_observations {
-            return Err(error("live source observation capacity"));
+            return Err(capacity("live source observation capacity"));
         }
         let valid: std::collections::BTreeSet<_> = self
             .state
@@ -486,7 +499,7 @@ impl Publisher {
             .collect();
         if changed {
             if self.state.output.summary.updates >= self.summary.config.source.maximum_updates {
-                return Err(error("live source update capacity"));
+                return Err(capacity("live source update capacity"));
             }
             let result = eew_source::associate_with_deadline(
                 &self.state.observations,
@@ -495,7 +508,11 @@ impl Publisher {
                     .checked_add(COMPUTE_BUDGET)
                     .ok_or_else(|| error("source deadline overflow"))?,
             )
-            .map_err(error)?;
+            .map_err(|failure| match failure {
+                eew_source::SourceError::CapacityExceeded
+                | eew_source::SourceError::DeadlineExceeded => capacity(failure),
+                _ => error(failure),
+            })?;
             self.state.output.summary.evaluations = self
                 .state
                 .output
@@ -506,7 +523,11 @@ impl Publisher {
             if self.state.output.summary.evaluations
                 > self.summary.config.source.maximum_total_evaluations
             {
-                return Err(error("live source total work capacity"));
+                return Err(capacity(format!(
+                    "live source total work capacity: attempted cumulative {} evaluations, configured {}",
+                    self.state.output.summary.evaluations,
+                    self.summary.config.source.maximum_total_evaluations
+                )));
             }
             self.state.output.summary.out_of_scope_observations = result.out_of_scope_ids.len();
             self.state.actual_clock = Some(clock.now()?);
@@ -514,13 +535,18 @@ impl Publisher {
             self.state.output.summary.updates += 1;
         }
         let completed = clock.now()?;
-        if completed.monotonic < started.monotonic
-            || began.elapsed() > COMPUTE_BUDGET
+        if completed.monotonic < started.monotonic {
+            return Err(crate::BackendError::PublicationClockMovedBackwards {
+                previous_nanos: started.monotonic.nanos(),
+                observed_nanos: completed.monotonic.nanos(),
+            });
+        }
+        if began.elapsed() > COMPUTE_BUDGET
             || completed.monotonic.nanos() - started.monotonic.nanos()
                 > u64::try_from(COMPUTE_BUDGET.as_nanos()).map_err(error)?
         {
-            return Err(error(
-                "live source computation/publication clock or budget refused",
+            return Err(capacity(
+                "live source computation/publication capacity or deadline refused",
             ));
         }
         let scheduled = std::mem::take(&mut self.state.output.scheduled);
@@ -617,13 +643,33 @@ impl Publisher {
                 scheduled.envelope.payload["warning_capability"] = serde_json::json!(false);
             }
             scheduled.envelope.validate().map_err(error)?;
-            self.summary.withdrawn_products +=
-                u64::from(!scheduled.envelope.lifecycle.is_current());
             output.push(scheduled.envelope);
+        }
+        let mut next_ids: std::collections::BTreeSet<_> = self.published_heads.keys().collect();
+        for product in &output {
+            if product.lifecycle.is_current() {
+                next_ids.insert(&product.product_id);
+            } else {
+                next_ids.remove(&product.product_id);
+            }
+        }
+        if next_ids.len() > MAX_PRODUCTS {
+            return Err(capacity("live source current output capacity"));
+        }
+        for product in &output {
+            if product.lifecycle.is_current() {
+                self.published_heads
+                    .insert(product.product_id.clone(), product.clone());
+            } else {
+                self.published_heads.remove(&product.product_id);
+            }
         }
         self.last_monotonic = Some(completed.monotonic);
         self.summary.source = self.state.output.summary.clone();
         self.summary.active_hypotheses = self.state.active.len();
+        self.summary.withdrawn_products +=
+            u64::try_from(output.iter().filter(|p| !p.lifecycle.is_current()).count())
+                .map_err(error)?;
         self.summary.published_products += output.len() as u64;
         Ok(output)
     }
@@ -634,5 +680,171 @@ impl Publisher {
     pub fn retire_withdrawn(&mut self) {
         self.invalidated = true;
         self.withdrawal_already_published = true;
+        self.published_heads.clear();
+    }
+
+    /// Capacity refusal is terminal for this finite track. Withdraw only the
+    /// last returned current source bodies, including when an unsuccessful fit
+    /// has already changed unpublished internal state. Native station/motion
+    /// processing is independent. Integrity and authority-clock errors never
+    /// enter this path.
+    pub fn disable_after_capacity(
+        &mut self,
+        reason: &str,
+        now: ClockReading,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        if self.disabled {
+            return Ok(Vec::new());
+        }
+        let history: Vec<_> = self.published_heads.values().cloned().collect();
+        let products = crate::live_station::motion::withdrawals(&history, now, reason)?;
+        self.published_heads.clear();
+        self.state.output.scheduled.clear();
+        self.disabled = true;
+        self.summary.onsets.scientific_path_available = false;
+        self.summary.onsets.scientific_path_unavailable_reason = Some(reason.to_owned());
+        self.summary.source.enabled = false;
+        self.summary.source.qualification = Some(format!(
+            "{}; last successful source counters retained; source track disabled after resource capacity/deadline refusal: {reason}",
+            self.summary
+                .source
+                .qualification
+                .as_deref()
+                .unwrap_or("source track")
+        ));
+        self.summary.active_hypotheses = 0;
+        self.summary.withdrawn_products = self
+            .summary
+            .withdrawn_products
+            .saturating_add(u64::try_from(products.len()).unwrap_or(u64::MAX));
+        self.summary.published_products = self
+            .summary
+            .published_products
+            .saturating_add(u64::try_from(products.len()).unwrap_or(u64::MAX));
+        Ok(products)
+    }
+}
+
+fn capacity(reason: impl ToString) -> crate::BackendError {
+    crate::BackendError::DevelopmentSourceCapacity {
+        reason: reason.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eew_protocol::{BuildIdentity, OpaqueId, Revision};
+    use std::error::Error;
+
+    #[test]
+    fn capacity_withdrawal_uses_the_last_returned_body_and_never_pending_work()
+    -> Result<(), Box<dyn Error>> {
+        let producer = ProducerIdentity {
+            component: "source-track-test".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build_id", "source-track-test")?,
+                commit_sha: "0".repeat(40),
+                version: "test".to_owned(),
+                target: "authored".to_owned(),
+                dirty: true,
+            },
+            configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
+        };
+        let config = SystemSourceConfig {
+            source: super::super::HistoricalSourceConfig {
+                fitting: eew_source::SourceConfig {
+                    model: eew_products::arrival::VelocityModel::new("authored/1", 6.0, 3.5, 0.1)?,
+                    grid: eew_products::grid::Grid::new(
+                        "authored", 33.5, 34.5, -118.5, -117.5, 21, 21,
+                    )?,
+                    fixed_depth_km: 10.0,
+                    residual_tolerance_s: 0.3,
+                    minimum_stations: 4,
+                    maximum_hypotheses: 4,
+                    maximum_observations: 64,
+                    maximum_distance_km: 200.0,
+                    refinement_rounds: 3,
+                    maximum_evaluations: 2_000_000,
+                    search_strategy: eew_source::SearchStrategy::CoarseConsensusV1,
+                },
+                availability_delay_nanos: 0,
+                observation_window_nanos: 30_000_000_000,
+                event_lease_nanos: 15_000_000_000,
+                maximum_updates: 64,
+                maximum_total_evaluations: 20_000_000,
+                ground_motion: None,
+                intensity: None,
+            },
+            indeterminate_phase: super::super::IndeterminatePhasePolicy::Exclude,
+        };
+        let origin = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let mut publisher = Publisher::new(
+            &producer,
+            &serde_json::to_vec(&config)?,
+            "authored.source-refusal",
+            origin,
+        )?;
+        // An authored valid source envelope stands in for an already returned
+        // body. This tests recovery ownership, not fitting or native picking.
+        let scenario = crate::scenario::BundledScenario::build(
+            &publisher.state.producer,
+            ProtocolTimestamp::from_utc(origin),
+        )?;
+        let original = scenario
+            .due_through(u64::MAX)
+            .into_iter()
+            .find(|p| {
+                p.envelope.product_kind == ProductKind::SourceRevision
+                    && p.envelope.lifecycle == Lifecycle::Active
+            })
+            .ok_or("authored current source")?
+            .envelope
+            .clone();
+        original.validate()?;
+        publisher
+            .published_heads
+            .insert(original.product_id.clone(), original.clone());
+        let mut pending = original.clone();
+        pending.revision = Revision::new(99)?;
+        pending.status_reason = Some("unreturned work from a failed update".to_owned());
+        publisher.state.output.scheduled.push(ScheduledProduct {
+            at_ns: 1,
+            operation: Operation::Upsert,
+            envelope: pending,
+        });
+        let now = ClockReading {
+            utc: eew_domain::ServerReceiptTimestamp::new(origin),
+            monotonic: MonotonicTimestamp::from_nanos(10),
+        };
+        let changes = publisher.disable_after_capacity("authored source work capacity", now)?;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].product_id, original.product_id);
+        assert_eq!(
+            changes[0].revision,
+            original.revision.next().ok_or("revision")?
+        );
+        assert_eq!(changes[0].payload, original.payload);
+        assert_eq!(changes[0].producer, original.producer);
+        assert_eq!(changes[0].lineage, original.lineage);
+        assert_eq!(changes[0].lifecycle, Lifecycle::Expired);
+        assert!(publisher.state.output.scheduled.is_empty());
+        assert!(!publisher.summary.source.enabled);
+        assert!(!publisher.summary.onsets.scientific_path_available);
+        assert!(
+            publisher
+                .summary
+                .onsets
+                .scientific_path_unavailable_reason
+                .is_some()
+        );
+        assert!(
+            publisher
+                .disable_after_capacity("repeated refusal", now)?
+                .is_empty()
+        );
+        let clock = eew_core::ManualClock::new(now.utc, now.monotonic);
+        assert!(publisher.update(&[], &clock)?.is_empty());
+        Ok(())
     }
 }

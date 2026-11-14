@@ -2596,6 +2596,175 @@ fn live_source_expiry_uses_monotonic_time_across_backwards_utc() -> Result<(), B
 }
 
 #[test]
+fn live_source_work_refusal_keeps_independent_motion_running() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("source-work-refusal-independent-motion")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let mut config = session
+        .descriptor()
+        .system_source_development
+        .as_ref()
+        .ok_or("source config")?
+        .clone();
+    config.source.maximum_total_evaluations = 1;
+    let bytes = serde_json::to_vec(&config)?;
+    let archive = eew_backend::read_session(&mut session)?;
+    let nowcast = serde_json::to_vec(&eew_products::direct_motion::NowcastConfig {
+        grid: eew_products::grid::Grid::new(
+            "authored.source-refusal.grid",
+            33.9,
+            34.1,
+            -118.1,
+            -117.9,
+            2,
+            2,
+        )?,
+        radius_km: 60.0,
+        decay_exponent: 1.2,
+        extrapolation_radius_km: 5.0,
+        maximum_data_age_nanos: 60_000_000_000,
+    })?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    processor.enable_motion(
+        "authored.motion-source-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    processor.enable_direct_nowcast(&nowcast)?;
+    processor.enable_source(
+        &bytes,
+        "authored.source-work-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    let products =
+        deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
+    assert!(processor.summary().failure.is_none());
+    assert_eq!(
+        processor.summary().records_consumed,
+        u64::try_from(archive.normalized().len())?
+    );
+    let motion = processor.motion_summary().ok_or("motion summary")?;
+    assert!(motion.pga_available > 0 && motion.pgv_available > 0);
+    let direct = processor.nowcast_summary().ok_or("direct summary")?;
+    assert!(
+        direct.window_products > 0
+            && direct.pga_supported_cells > 0
+            && direct.pgv_supported_cells > 0
+    );
+    let source = processor.source_summary().ok_or("source summary")?;
+    assert!(!source.source.enabled);
+    assert!(
+        source
+            .source
+            .qualification
+            .as_ref()
+            .is_some_and(|q| q.contains("capacity"))
+    );
+    assert_eq!(source.active_hypotheses, 0);
+    assert!(
+        products
+            .iter()
+            .any(|p| p.product_kind == ProductKind::StationGroundMotion
+                && p.lifecycle == eew_protocol::Lifecycle::Active)
+    );
+    let mut latest = std::collections::BTreeMap::new();
+    for product in &products {
+        if matches!(
+            product.product_kind,
+            ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
+        ) {
+            latest.insert(product.product_id.clone(), product);
+        }
+    }
+    assert!(latest.values().all(|p| !p.lifecycle.is_current()));
+    let mut baseline =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    baseline.enable_motion(
+        "authored.motion-source-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    baseline.enable_direct_nowcast(&nowcast)?;
+    let baseline =
+        deadline_station_products(archive.normalized(), &mut baseline, ORIGIN_NANOS, false)?;
+    let independent = |p: &&eew_protocol::ProductEnvelope| {
+        matches!(
+            p.product_kind,
+            ProductKind::StationGroundMotion | ProductKind::GroundMotionGrid
+        )
+    };
+    assert_eq!(
+        products.iter().filter(independent).collect::<Vec<_>>(),
+        baseline.iter().filter(independent).collect::<Vec<_>>()
+    );
+    exercise_live_station_bridge(
+        archive.normalized(),
+        processor.summary(),
+        &products,
+        Some(motion),
+        Some(direct),
+        Some(source),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn live_source_authority_clock_failure_is_not_a_local_resource_refusal()
+-> Result<(), Box<dyn Error>> {
+    struct FailedClock;
+    impl eew_core::Clock for FailedClock {
+        fn now(&self) -> Result<eew_core::ClockReading, eew_core::ClockError> {
+            Err(eew_core::ClockError::Overflow)
+        }
+    }
+    let scratch = Scratch::new("source-authority-clock-global")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let bytes = serde_json::to_vec(
+        session
+            .descriptor()
+            .system_source_development
+            .as_ref()
+            .ok_or("source config")?,
+    )?;
+    let archive = eew_backend::read_session(&mut session)?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    processor.enable_motion(
+        "authored.motion-clock-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    processor.enable_source(
+        &bytes,
+        "authored.source-clock-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    assert!(
+        processor
+            .ingest(
+                archive.normalized().first().ok_or("normalized input")?,
+                &FailedClock
+            )
+            .is_err()
+    );
+    assert!(processor.summary().failure.is_some());
+    assert!(
+        processor
+            .source_summary()
+            .ok_or("source summary")?
+            .source
+            .enabled
+    );
+    let now = eew_core::ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+            ORIGIN_NANOS + 40_000_000_000,
+        )?),
+        eew_domain::MonotonicTimestamp::from_nanos(40_000_000_000),
+    );
+    assert!(processor.advance(&now).is_err());
+    Ok(())
+}
+
+#[test]
 fn live_source_saved_site_arrivals_use_actual_pipeline_and_deletion_preserves_native_state()
 -> Result<(), Box<dyn Error>> {
     use eew_backend::live_station::view::{Channel, Health, InputMode, View};

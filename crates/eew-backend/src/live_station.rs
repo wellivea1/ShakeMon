@@ -178,9 +178,10 @@ impl DevelopmentStationProcessor {
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         self.ensure_running()?;
+        let mut withdrawals = Vec::new();
         if let Some(source) = self.source.as_mut() {
             let result = source.register(record, clock);
-            self.admit(result)?;
+            withdrawals = self.source_result(result.map(|()| Vec::new()), clock)?;
         }
         if let Some(motion) = self.motion.as_mut() {
             let result = motion.register(record);
@@ -189,7 +190,12 @@ impl DevelopmentStationProcessor {
         let result = self.pipeline.ingest(record, clock);
         let frames = self.admit(result.map(|result| result.into_frames()))?;
         self.summary.records_consumed = self.summary.records_consumed.saturating_add(1);
-        self.observe(frames, clock)
+        let mut products = self.observe(frames, clock)?;
+        if withdrawals.is_empty() {
+            return Ok(products);
+        }
+        withdrawals.append(&mut products);
+        Ok(withdrawals)
     }
 
     pub fn advance(
@@ -223,7 +229,7 @@ impl DevelopmentStationProcessor {
         if let Some(source) = self.source.as_mut() {
             source.invalidate();
             let result = source.update(&[], clock);
-            products.extend(self.admit(result)?);
+            products.extend(self.source_result(result, clock)?);
         }
         Ok(products)
     }
@@ -336,9 +342,28 @@ impl DevelopmentStationProcessor {
         self.project_direct_nowcast(&mut products, clock)?;
         if let Some(source) = self.source.as_mut() {
             let result = source.update(&products, clock);
-            products.extend(self.admit(result)?);
+            products.extend(self.source_result(result, clock)?);
         }
         Ok(products)
+    }
+
+    fn source_result(
+        &mut self,
+        result: Result<Vec<ProductEnvelope>, crate::BackendError>,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        match result {
+            Err(crate::BackendError::DevelopmentSourceCapacity { reason }) => {
+                let now = self.admit(clock.now())?;
+                let source = self
+                    .source
+                    .as_mut()
+                    .ok_or_else(|| failed("source track absent after refusal".to_owned()))?;
+                let result = source.disable_after_capacity(&reason, now);
+                self.admit(result)
+            }
+            other => self.admit(other),
+        }
     }
 
     fn project_direct_nowcast(
