@@ -848,6 +848,17 @@ impl Runtime {
                 .cloned();
             let live = record.as_ref().filter(|r| !r.state.is_terminal());
             let signal = signal(&profile, &evaluation)?;
+            // Rebinding a current-clock reference is not fresh scientific input.
+            // Preserve its deadline until the parent, site or profile changes.
+            let lease = match (previous.as_ref(), live) {
+                (Some(previous), Some(record)) if previous.signal == signal => lease.min(
+                    record
+                        .expires_at_monotonic
+                        .nanos()
+                        .saturating_sub(clock.monotonic.nanos()),
+                ),
+                _ => lease,
+            };
             let score = if lease > 0 {
                 evaluation.score.value
             } else {
