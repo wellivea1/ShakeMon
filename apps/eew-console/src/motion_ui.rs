@@ -134,7 +134,7 @@ pub(crate) fn inspector(
             theme::rule(ui);
             original_inputs(ui, item, selected)
         });
-        keyboard_scroll(ui, &mut output, "Motion observation and original inputs");
+        theme::keyboard_scroll(ui, &mut output, "Motion observation and original inputs");
         return output.inner;
     }
     identity(ui, item);
@@ -154,7 +154,7 @@ pub(crate) fn inspector(
     let mut values = values.show(ui, |ui| {
         qualified_values(ui, &item.payload, projected.is_live_shadow())
     });
-    keyboard_scroll(ui, &mut values, "Motion values and qualifications");
+    theme::keyboard_scroll(ui, &mut values, "Motion values and qualifications");
     theme::rule(ui);
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("motion-inspector-inputs")
@@ -174,64 +174,6 @@ fn identity(ui: &mut egui::Ui, item: &StationProduct<StationMotionObservation>) 
     field(ui, "Component group", &item.payload.component_group);
     field(ui, "Observation", item.product_id.as_str());
     field(ui, "Revision", &item.revision.get().to_string());
-}
-
-fn keyboard_scroll<R>(
-    ui: &mut egui::Ui,
-    values: &mut egui::scroll_area::ScrollAreaOutput<R>,
-    label: &str,
-) {
-    if values.content_size.y > values.inner_rect.height() {
-        let focus = ui.interact(
-            values.inner_rect,
-            values.id.with("keyboard"),
-            egui::Sense::focusable_noninteractive(),
-        );
-        focus.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Panel,
-                true,
-                format!("{label}; use arrow keys or Page Up and Page Down to scroll"),
-            )
-        });
-        if focus.has_focus() {
-            ui.memory_mut(|memory| {
-                memory.set_focus_lock_filter(
-                    focus.id,
-                    egui::EventFilter {
-                        vertical_arrows: true,
-                        ..Default::default()
-                    },
-                );
-            });
-            ui.painter().rect_stroke(
-                values.inner_rect,
-                0.0,
-                ui.visuals().selection.stroke,
-                egui::StrokeKind::Inside,
-            );
-            let delta = ui.input_mut(|input| {
-                let mut delta = 0.0;
-                for (key, distance) in [
-                    (egui::Key::ArrowDown, ui.spacing().interact_size.y),
-                    (egui::Key::ArrowUp, -ui.spacing().interact_size.y),
-                    (egui::Key::PageDown, values.inner_rect.height()),
-                    (egui::Key::PageUp, -values.inner_rect.height()),
-                ] {
-                    if input.consume_key(egui::Modifiers::NONE, key) {
-                        delta += distance;
-                    }
-                }
-                delta
-            });
-            if delta != 0.0 {
-                values.state.offset.y = (values.state.offset.y + delta)
-                    .clamp(0.0, values.content_size.y - values.inner_rect.height());
-                values.state.store(ui.ctx(), values.id);
-                ui.ctx().request_repaint();
-            }
-        }
-    }
 }
 
 fn qualified_values(ui: &mut egui::Ui, motion: &StationMotionObservation, live_shadow: bool) {

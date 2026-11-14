@@ -465,3 +465,67 @@ pub fn rule(ui: &mut Ui) {
         Stroke::new(rhythm::HAIRLINE, paint(neutral::HAIRLINE)),
     );
 }
+
+/// Names overflowing text for keyboard navigation and keeps focus visible.
+pub fn keyboard_scroll<R>(
+    ui: &mut egui::Ui,
+    values: &mut egui::scroll_area::ScrollAreaOutput<R>,
+    label: &str,
+) {
+    if values.content_size.y > values.inner_rect.height() {
+        let focus = ui.interact(
+            values.inner_rect,
+            values.id.with("keyboard"),
+            egui::Sense::focusable_noninteractive(),
+        );
+        focus.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Panel,
+                true,
+                format!("{label}; use arrow keys or Page Up and Page Down to scroll"),
+            )
+        });
+        if focus.has_focus() {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    focus.id,
+                    egui::EventFilter {
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            ui.painter().rect_stroke(
+                values.inner_rect,
+                0.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+            let delta = ui.input_mut(|input| {
+                let mut delta = 0.0;
+                let step = ui
+                    .spacing()
+                    .interact_size
+                    .y
+                    .min(values.inner_rect.height() / 2.0);
+                for (key, distance) in [
+                    (egui::Key::ArrowDown, step),
+                    (egui::Key::ArrowUp, -step),
+                    (egui::Key::PageDown, values.inner_rect.height()),
+                    (egui::Key::PageUp, -values.inner_rect.height()),
+                ] {
+                    if input.consume_key(egui::Modifiers::NONE, key) {
+                        delta += distance;
+                    }
+                }
+                delta
+            });
+            if delta != 0.0 {
+                values.state.offset.y = (values.state.offset.y + delta)
+                    .clamp(0.0, values.content_size.y - values.inner_rect.height());
+                values.state.store(ui.ctx(), values.id);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
