@@ -77,15 +77,26 @@ pub(crate) fn push_marker(
 pub(crate) fn inspector(
     ui: &mut egui::Ui,
     projected: &Projected,
-    selected: &OpaqueId,
+    selected: Option<&OpaqueId>,
 ) -> Option<String> {
-    section(ui, "Selected motion observation");
+    // Navigation belongs to the selected identity, never its revision or values.
+    // Keep only the last rendered target so returning to another observation
+    // starts at its inputs rather than inheriting an old scroll position.
+    let selection_key = ui.id().with("motion-inspector-selection");
+    let Some(selected) = selected else {
+        ui.data_mut(|data| data.remove::<OpaqueId>(selection_key));
+        return None;
+    };
     let Some(item) = projected
         .station_motion()
         .iter()
         .find(|p| &p.product_id == selected)
     else {
-        field(ui, "Observation", selected.as_str());
+        // An absent target has not rendered either scroll area. Reset when it
+        // reappears rather than consuming its first-render reset here.
+        ui.data_mut(|data| data.remove::<OpaqueId>(selection_key));
+        section(ui, "Selected motion observation");
+        stacked_field(ui, "Observation", selected.as_str());
         let reason = projected
             .current()
             .into_iter()
@@ -102,16 +113,131 @@ pub(crate) fn inspector(
         );
         return None;
     };
-    let motion = &item.payload;
-    field(ui, "Station", &motion.station_id);
-    field(ui, "Component group", &motion.component_group);
+    let changed = ui.data_mut(|data| {
+        let previous = data.get_temp::<OpaqueId>(selection_key);
+        data.insert_temp(selection_key, selected.clone());
+        previous.as_ref() != Some(selected)
+    });
+    // At enlarged text scales a fixed summary would leave no usable viewport.
+    // Let the whole observation scroll in that case, including its identity.
+    if ui.available_height() < 240.0 {
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("motion-inspector-short")
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true]);
+        if changed {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        let mut output = scroll.show(ui, |ui| {
+            identity(ui, item);
+            qualified_values(ui, &item.payload, projected.is_live_shadow());
+            theme::rule(ui);
+            original_inputs(ui, item, selected)
+        });
+        keyboard_scroll(ui, &mut output, "Motion observation and original inputs");
+        return output.inner;
+    }
+    identity(ui, item);
+    // Preserve room for the original-input disclosure at the minimum window
+    // height or when the reader expands map controls. At ordinary heights the
+    // complete values/qualifications fit and stay pinned; in a short inspector
+    // they scroll together while the original identity remains fixed.
+    let input_space = 3.0 * ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
+    let mut values = egui::ScrollArea::vertical()
+        .id_salt("motion-inspector-values")
+        .max_height((ui.available_height() - input_space).max(3.0 * ui.spacing().interact_size.y))
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true]);
+    if changed {
+        values = values.vertical_scroll_offset(0.0);
+    }
+    let mut values = values.show(ui, |ui| {
+        qualified_values(ui, &item.payload, projected.is_live_shadow())
+    });
+    keyboard_scroll(ui, &mut values, "Motion values and qualifications");
+    theme::rule(ui);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("motion-inspector-inputs")
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true]);
+    if changed {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll
+        .show(ui, |ui| original_inputs(ui, item, selected))
+        .inner
+}
+
+fn identity(ui: &mut egui::Ui, item: &StationProduct<StationMotionObservation>) {
+    section(ui, "Selected motion observation");
+    field(ui, "Station", &item.payload.station_id);
+    field(ui, "Component group", &item.payload.component_group);
     field(ui, "Observation", item.product_id.as_str());
     field(ui, "Revision", &item.revision.get().to_string());
+}
+
+fn keyboard_scroll<R>(
+    ui: &mut egui::Ui,
+    values: &mut egui::scroll_area::ScrollAreaOutput<R>,
+    label: &str,
+) {
+    if values.content_size.y > values.inner_rect.height() {
+        let focus = ui.interact(
+            values.inner_rect,
+            values.id.with("keyboard"),
+            egui::Sense::focusable_noninteractive(),
+        );
+        focus.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Panel,
+                true,
+                format!("{label}; use arrow keys or Page Up and Page Down to scroll"),
+            )
+        });
+        if focus.has_focus() {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    focus.id,
+                    egui::EventFilter {
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+            ui.painter().rect_stroke(
+                values.inner_rect,
+                0.0,
+                ui.visuals().selection.stroke,
+                egui::StrokeKind::Inside,
+            );
+            let delta = ui.input_mut(|input| {
+                let mut delta = 0.0;
+                for (key, distance) in [
+                    (egui::Key::ArrowDown, ui.spacing().interact_size.y),
+                    (egui::Key::ArrowUp, -ui.spacing().interact_size.y),
+                    (egui::Key::PageDown, values.inner_rect.height()),
+                    (egui::Key::PageUp, -values.inner_rect.height()),
+                ] {
+                    if input.consume_key(egui::Modifiers::NONE, key) {
+                        delta += distance;
+                    }
+                }
+                delta
+            });
+            if delta != 0.0 {
+                values.state.offset.y = (values.state.offset.y + delta)
+                    .clamp(0.0, values.content_size.y - values.inner_rect.height());
+                values.state.store(ui.ctx(), values.id);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+fn qualified_values(ui: &mut egui::Ui, motion: &StationMotionObservation, live_shadow: bool) {
     stacked_field(ui, "PGA", &views::motion_value(&motion.pga));
     stacked_field(ui, "PGV", &views::motion_value(&motion.pgv));
-    stacked_field(ui, "Basis", "Source independent; finite window, 0.5–20 Hz");
-    stacked_field(ui, "Uncertainty", "Unknown calibrated uncertainty");
-    field(ui, "Source-clock accuracy", &motion.source_clock_accuracy);
+    stacked_field(ui, "Source-clock accuracy", &motion.source_clock_accuracy);
     stacked_field(
         ui,
         "Clipping",
@@ -121,16 +247,27 @@ pub(crate) fn inspector(
             None => "Unknown",
         },
     );
-    if projected.is_live_shadow() {
+    stacked_field(ui, "Basis", "Source independent; finite window, 0.5–20 Hz");
+    stacked_field(ui, "Uncertainty", "Unknown calibrated uncertainty");
+    if live_shadow {
         note(
             ui,
             "Development live shadow; original monotonic display lease. Host UTC and source clocks unqualified.",
         );
     }
+}
+
+fn original_inputs(
+    ui: &mut egui::Ui,
+    item: &StationProduct<StationMotionObservation>,
+    selected: &OpaqueId,
+) -> Option<String> {
+    let motion = &item.payload;
     let mut channel = None;
     egui::CollapsingHeader::new("Original window and inputs")
         .id_salt(("motion-selection-details", selected.as_str()))
         .show(ui, |ui| {
+            stacked_field(ui, "Original observation identity", selected.as_str());
             field(ui, "Producer", &item.producer);
             field(ui, "Evidence", &motion.evidence_class);
             field(ui, "Quality", &motion.quality);

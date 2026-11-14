@@ -4119,7 +4119,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1200.0, 800.0));
-                    crate::motion_ui::inspector(ui, view, selected);
+                    crate::motion_ui::inspector(ui, view, Some(selected));
                     crate::motion_ui::selector(ui, view, Some(selected));
                     crate::panels::track_summary(ui, view);
                 });
@@ -4136,6 +4136,298 @@ mod tests {
             }
         }
         readable
+    }
+
+    #[test]
+    fn selected_motion_inputs_remain_visible_in_a_short_or_narrow_inspector() {
+        let original = motion_fixture();
+        let view = Projected::from_envelopes(std::slice::from_ref(&original));
+        for size in [
+            egui::vec2(336.0, 380.0),
+            egui::vec2(280.0, 380.0),
+            egui::vec2(280.0, 260.0),
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            let mut visible = false;
+            let mut pga_visible = false;
+            for _ in 0..3 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            crate::motion_ui::inspector(ui, &view, Some(&original.product_id));
+                        });
+                    },
+                );
+                visible = output.shapes.iter().any(|clipped| {
+                    if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                        text.galley.job.text == "Original window and inputs"
+                            && clipped.clip_rect.contains(text.pos)
+                            && clipped.clip_rect.contains(text.pos + text.galley.size())
+                    } else {
+                        false
+                    }
+                });
+                pga_visible = output.shapes.iter().any(|clipped| {
+                    if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                        text.galley.job.text == "0.000000e0 m/s^2 (three-component vector)"
+                            && clipped.clip_rect.contains(text.pos)
+                            && clipped.clip_rect.contains(text.pos + text.galley.size())
+                    } else {
+                        false
+                    }
+                });
+            }
+            assert!(visible, "original inputs are clipped at {size:?}");
+            assert!(pga_visible, "PGA is clipped at {size:?}; {visible}");
+        }
+    }
+
+    #[test]
+    fn short_motion_values_scroll_from_keyboard_focus_without_replay_actions() {
+        let original = motion_fixture();
+        let view = Projected::from_envelopes(std::slice::from_ref(&original));
+        for (size, area) in [
+            (egui::vec2(280.0, 260.0), "motion-inspector-values"),
+            (egui::vec2(280.0, 260.0) / 1.5, "motion-inspector-short"),
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            let area_id = std::cell::Cell::new(egui::Id::NULL);
+            let draw = |key: Option<egui::Key>| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        events: key
+                            .map(|key| egui::Event::Key {
+                                key,
+                                physical_key: None,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: egui::Modifiers::NONE,
+                            })
+                            .into_iter()
+                            .collect(),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            area_id.set(ui.make_persistent_id(egui::Id::new(area)));
+                            crate::motion_ui::inspector(ui, &view, Some(&original.product_id));
+                        });
+                        assert!(crate::pressed_actions(ctx, None).is_empty());
+                    },
+                )
+            };
+            drop(draw(None));
+            drop(draw(None));
+            let focus_id = area_id.get().with("keyboard");
+            for _ in 0..8 {
+                drop(draw(Some(egui::Key::Tab)));
+                drop(draw(None));
+                if ctx.memory(egui::Memory::focused) == Some(focus_id) {
+                    break;
+                }
+            }
+            assert_eq!(ctx.memory(egui::Memory::focused), Some(focus_id));
+            drop(draw(Some(egui::Key::ArrowDown)));
+            assert!(
+                egui::scroll_area::State::load(&ctx, area_id.get())
+                    .unwrap()
+                    .offset
+                    .y
+                    > 0.0
+            );
+            for _ in 0..10 {
+                drop(draw(Some(egui::Key::PageDown)));
+            }
+            let output = draw(None);
+            assert!(output.shapes.iter().any(|clipped| {
+                if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                    text.galley.job.text == "Unknown calibrated uncertainty"
+                        && clipped.clip_rect.contains(text.pos)
+                        && clipped.clip_rect.contains(text.pos + text.galley.size())
+                } else {
+                    false
+                }
+            }));
+            for _ in 0..10 {
+                drop(draw(Some(egui::Key::PageUp)));
+            }
+            assert_eq!(
+                egui::scroll_area::State::load(&ctx, area_id.get())
+                    .unwrap()
+                    .offset
+                    .y,
+                0.0
+            );
+            drop(draw(Some(egui::Key::Tab)));
+            assert_ne!(ctx.memory(egui::Memory::focused), Some(focus_id));
+        }
+    }
+
+    #[test]
+    fn selected_motion_summary_stays_visible_while_inputs_scroll_and_target_changes_reset() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut first = motion_fixture();
+        let mut second = first.clone();
+        second.product_id = id("motion.second");
+        second.payload["observation_id"] = serde_json::json!(second.product_id.as_str());
+        let scroll_id = std::cell::Cell::new(egui::Id::NULL);
+        let draw = |view: &Projected, selected: Option<&OpaqueId>, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(336.0, 700.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        scroll_id
+                            .set(ui.make_persistent_id(egui::Id::new("motion-inspector-inputs")));
+                        crate::motion_ui::inspector(ui, view, selected);
+                    });
+                },
+            )
+        };
+        let view = Projected::from_envelopes(&[first.clone(), second.clone()]);
+        drop(draw(&view, Some(&first.product_id), vec![]));
+        let output = draw(&view, Some(&first.product_id), vec![]);
+        let inputs = output
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Original window and inputs")).then(|| node.bounds().unwrap())
+            })
+            .expect("the original-input disclosure is keyboard/accessibility reachable");
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "AccessKit bounds within the 336×700 test viewport become egui pointer coordinates"
+        )]
+        let point = egui::pos2(
+            (inputs.x0 + inputs.x1) as f32 / 2.0,
+            (inputs.y0 + inputs.y1) as f32 / 2.0,
+        );
+        drop(draw(
+            &view,
+            Some(&first.product_id),
+            vec![
+                egui::Event::PointerMoved(point),
+                egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        let before = draw(&view, Some(&first.product_id), vec![]);
+        // This is the real wheel input path, over the original-input viewport.
+        drop(draw(
+            &view,
+            Some(&first.product_id),
+            vec![
+                egui::Event::PointerMoved(point + egui::vec2(0.0, 40.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -300.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ));
+        let after = draw(&view, Some(&first.product_id), vec![]);
+        fn visible_text(output: &egui::FullOutput, value: &str) -> egui::Pos2 {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| {
+                    if let egui::epaint::Shape::Text(text) = &clipped.shape
+                        && text.galley.job.text == value
+                        && clipped.clip_rect.contains(text.pos)
+                    {
+                        Some(text.pos)
+                    } else {
+                        None
+                    }
+                })
+                .expect("the summary value remains visibly painted")
+        }
+        for value in [
+            "test.station",
+            "0.000000e0 m/s^2 (three-component vector)",
+            "conversion_warmup",
+        ] {
+            assert_eq!(visible_text(&before, value), visible_text(&after, value));
+        }
+        // Inspect the actual persisted area, rather than inferring scrolling
+        // merely from wheel delivery. One fixed area serves all observations.
+        let scrolled = egui::scroll_area::State::load(&ctx, scroll_id.get()).unwrap();
+        assert!(
+            scrolled.offset.y > 0.0,
+            "the input viewport must actually scroll"
+        );
+        first.revision = Revision::new(2).unwrap();
+        for component in ["east", "horizontal_vector", "three_component_vector"] {
+            first.payload["pga"]["peaks"][component] = serde_json::json!(1.0);
+        }
+        let revised = Projected::from_envelopes(&[first.clone(), second.clone()]);
+        let output = draw(&revised, Some(&first.product_id), vec![]);
+        visible_text(&output, "1.000000e0 m/s^2 (three-component vector)");
+        assert!(
+            egui::scroll_area::State::load(&ctx, scroll_id.get())
+                .unwrap()
+                .offset
+                .y
+                > 0.0
+        );
+        // Changing observation from the Stations selector moves the pointer
+        // outside the input viewport; it must not inherit that area's offset.
+        // The next identity is temporarily absent, then appears. Its reset
+        // must survive the missing-product frame (and reset both areas).
+        let absent = Projected::from_envelopes(std::slice::from_ref(&first));
+        drop(draw(
+            &absent,
+            Some(&second.product_id),
+            vec![egui::Event::PointerGone],
+        ));
+        drop(draw(&revised, Some(&second.product_id), vec![]));
+        assert_eq!(
+            egui::scroll_area::State::load(&ctx, scroll_id.get())
+                .unwrap()
+                .offset
+                .y,
+            0.0
+        );
+        drop(draw(&revised, Some(&first.product_id), vec![]));
+        assert_eq!(
+            egui::scroll_area::State::load(&ctx, scroll_id.get())
+                .unwrap()
+                .offset
+                .y,
+            0.0
+        );
     }
 
     #[test]
