@@ -722,6 +722,13 @@ fn regional_routing_preserves_existing_natural_station_results() -> Result<(), B
     use eew_backend::live_station::DevelopmentStationProcessor;
     use std::collections::BTreeMap;
 
+    let progress = |stage: &str| -> Result<(), Box<dyn Error>> {
+        let output = std::env::var("EEW_REGIONAL_NATURAL_RESULT")?;
+        std::fs::write(format!("{output}.progress"), stage)?;
+        Ok(())
+    };
+
+    progress("verifying pinned session")?;
     let path = std::env::var("EEW_REGIONAL_NATURAL_SESSION")?;
     let mut session = eew_backend::historical::verify_file_path(Path::new(&path))?;
     assert_ne!(
@@ -730,6 +737,7 @@ fn regional_routing_preserves_existing_natural_station_results() -> Result<(), B
     );
     let origin = session.descriptor().start_unix_nanos;
     let descriptor_hash = format!("{:x}", Sha256::digest(std::fs::read(&path)?));
+    progress("reading original archive")?;
     let archive = eew_backend::read_session(&mut session)?;
     assert_eq!(archive.records_not_normalized(), 0);
     assert_eq!(archive.records_beyond_detection_limit(), 0);
@@ -758,6 +766,7 @@ fn regional_routing_preserves_existing_natural_station_results() -> Result<(), B
     });
     assert!(!selected.is_empty());
     let mut baseline = BTreeMap::new();
+    progress("creating independent station baselines")?;
     for record in &selected {
         let source = record.admitted_miniseed().source();
         let key = SeedLinkStationKey::new(source.network(), source.station())?;
@@ -775,7 +784,10 @@ fn regional_routing_preserves_existing_natural_station_results() -> Result<(), B
     let mut actual = Vec::new();
     let mut original_inputs = Sha256::new();
     let mut last = 0_u64;
-    for record in &selected {
+    for (index, record) in selected.iter().enumerate() {
+        if index % 100 == 0 {
+            progress(&format!("processing record {index} of {}", selected.len()))?;
+        }
         let source = record.admitted_miniseed().source();
         let key = SeedLinkStationKey::new(source.network(), source.station())?;
         let end = record.admitted_miniseed().expected_next_sample_time_utc();
@@ -804,13 +816,16 @@ fn regional_routing_preserves_existing_natural_station_results() -> Result<(), B
         )?),
         MonotonicTimestamp::from_nanos(final_mono),
     );
+    progress("finishing station baselines")?;
     for processor in baseline.values_mut() {
         expected.extend(processor.finish(&now)?);
     }
+    progress("finishing regional stations")?;
     for (_, update) in runtime.advance(&now, true)? {
         assert!(update.failure.is_none());
         actual.extend(update.products);
     }
+    progress("comparing original native products and summaries")?;
     assert_eq!(expected, actual);
     let summaries = runtime.summaries();
     for summary in &summaries {
@@ -832,5 +847,6 @@ fn regional_routing_preserves_existing_natural_station_results() -> Result<(), B
         .write(true)
         .open(std::env::var("EEW_REGIONAL_NATURAL_RESULT")?)?;
     serde_json::to_writer_pretty(output, &result)?;
+    progress("complete")?;
     Ok(())
 }
