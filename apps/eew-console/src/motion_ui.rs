@@ -3,7 +3,7 @@
 
 use crate::{
     projection::{Projected, StationProduct},
-    theme::{self, field, note, section},
+    theme::{self, field, note, section, stacked_field},
     views,
 };
 use eew_products::ground_motion_v2::StationMotionObservation;
@@ -107,8 +107,8 @@ pub(crate) fn inspector(
     field(ui, "Component group", &motion.component_group);
     field(ui, "Observation", item.product_id.as_str());
     field(ui, "Revision", &item.revision.get().to_string());
-    field(ui, "PGA", &views::motion_value(&motion.pga));
-    field(ui, "PGV", &views::motion_value(&motion.pgv));
+    stacked_field(ui, "PGA", &views::motion_value(&motion.pga));
+    stacked_field(ui, "PGV", &views::motion_value(&motion.pgv));
     field(ui, "Basis", "Source independent; finite window, 0.5–20 Hz");
     field(ui, "Uncertainty", "Unknown calibrated uncertainty");
     field(ui, "Source-clock accuracy", &motion.source_clock_accuracy);
@@ -135,7 +135,7 @@ pub(crate) fn inspector(
             field(ui, "Evidence", &motion.evidence_class);
             field(ui, "Quality", &motion.quality);
             if let Some(location) = motion.location {
-                field(
+                stacked_field(
                     ui,
                     "Original metadata position",
                     &format!(
@@ -145,7 +145,7 @@ pub(crate) fn inspector(
                     ),
                 );
             } else {
-                field(
+                stacked_field(
                     ui,
                     "Original metadata position",
                     "Unavailable; no map marker",
