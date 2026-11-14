@@ -4139,6 +4139,45 @@ mod tests {
     }
 
     #[test]
+    fn selected_motion_inputs_remain_visible_in_a_short_or_narrow_inspector() {
+        let original = motion_fixture();
+        let view = Projected::from_envelopes(std::slice::from_ref(&original));
+        for size in [
+            egui::vec2(336.0, 380.0),
+            egui::vec2(280.0, 380.0),
+            egui::vec2(280.0, 260.0),
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            let mut visible = false;
+            for _ in 0..3 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            crate::motion_ui::inspector(ui, &view, Some(&original.product_id));
+                        });
+                    },
+                );
+                visible = output.shapes.iter().any(|clipped| {
+                    if let egui::epaint::Shape::Text(text) = &clipped.shape {
+                        text.galley.job.text == "Original window and inputs"
+                            && clipped.clip_rect.contains(text.pos)
+                            && clipped.clip_rect.contains(text.pos + text.galley.size())
+                    } else {
+                        false
+                    }
+                });
+            }
+            assert!(visible, "original inputs are clipped at {size:?}");
+        }
+    }
+
+    #[test]
     fn selected_motion_summary_stays_visible_while_inputs_scroll_and_target_changes_reset() {
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);

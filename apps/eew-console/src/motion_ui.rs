@@ -99,7 +99,7 @@ pub(crate) fn inspector(
         .iter()
         .find(|p| &p.product_id == selected)
     else {
-        field(ui, "Observation", selected.as_str());
+        stacked_field(ui, "Observation", selected.as_str());
         let reason = projected
             .current()
             .into_iter()
@@ -121,6 +121,36 @@ pub(crate) fn inspector(
     field(ui, "Component group", &motion.component_group);
     field(ui, "Observation", item.product_id.as_str());
     field(ui, "Revision", &item.revision.get().to_string());
+    // Preserve room for the original-input disclosure at the minimum window
+    // height or when the reader expands map controls. At ordinary heights the
+    // complete values/qualifications fit and stay pinned; in a short inspector
+    // they scroll together while the original identity remains fixed.
+    let input_space = 3.0 * ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y;
+    let mut values = egui::ScrollArea::vertical()
+        .id_salt("motion-inspector-values")
+        .max_height((ui.available_height() - input_space).max(0.0))
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true]);
+    if changed {
+        values = values.vertical_scroll_offset(0.0);
+    }
+    values.show(ui, |ui| {
+        qualified_values(ui, motion, projected.is_live_shadow())
+    });
+    theme::rule(ui);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("motion-inspector-inputs")
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true]);
+    if changed {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    scroll
+        .show(ui, |ui| original_inputs(ui, item, selected))
+        .inner
+}
+
+fn qualified_values(ui: &mut egui::Ui, motion: &StationMotionObservation, live_shadow: bool) {
     stacked_field(ui, "PGA", &views::motion_value(&motion.pga));
     stacked_field(ui, "PGV", &views::motion_value(&motion.pgv));
     stacked_field(ui, "Basis", "Source independent; finite window, 0.5–20 Hz");
@@ -135,22 +165,12 @@ pub(crate) fn inspector(
             None => "Unknown",
         },
     );
-    if projected.is_live_shadow() {
+    if live_shadow {
         note(
             ui,
             "Development live shadow; original monotonic display lease. Host UTC and source clocks unqualified.",
         );
     }
-    theme::rule(ui);
-    let mut scroll = egui::ScrollArea::vertical()
-        .id_salt("motion-inspector-inputs")
-        .auto_shrink([false, true]);
-    if changed {
-        scroll = scroll.vertical_scroll_offset(0.0);
-    }
-    scroll
-        .show(ui, |ui| original_inputs(ui, item, selected))
-        .inner
 }
 
 fn original_inputs(

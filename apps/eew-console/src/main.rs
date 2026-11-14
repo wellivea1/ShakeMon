@@ -1831,7 +1831,15 @@ impl Console {
                     egui::TopBottomPanel::top(if compact_controls { "side_tabs_compact" } else { "side_tabs" })
                         .default_height(if compact_controls { 52.0 } else { TAB_PANE_H })
                         .min_height(if compact_controls { 52.0 } else { TAB_PANE_MIN_H })
-                        .max_height(if compact_controls { 52.0 } else { f32::INFINITY })
+                        .max_height(if compact_controls {
+                            52.0
+                        } else if self.selected_motion.is_some() {
+                            // Supporting controls cannot consume the selected
+                            // observation inspector at the minimum height.
+                            (ui.available_height() / 3.0).max(TAB_PANE_MIN_H)
+                        } else {
+                            f32::INFINITY
+                        })
                         .resizable(!compact_controls)
                         .frame(
                             egui::Frame::NONE
