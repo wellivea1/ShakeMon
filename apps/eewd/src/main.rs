@@ -34,6 +34,15 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
+    /// Process existing verified regional SeedLink captures without provider contact.
+    /// Processing clocks/order are authored; this is not continuous or latency evidence.
+    #[arg(long, requires = "recorded_regional_output", conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing"])]
+    recorded_regional: Option<PathBuf>,
+
+    /// New JSONL output retaining original input provenance and native station products.
+    #[arg(long, requires = "recorded_regional")]
+    recorded_regional_output: Option<PathBuf>,
+
     /// Execute one explicitly configured finite development provider capture.
     #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
     development_capture: bool,
@@ -164,6 +173,19 @@ fn initialize_tracing() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(path) = &cli.recorded_regional {
+        let output = cli
+            .recorded_regional_output
+            .as_ref()
+            .context("recorded regional output is required")?;
+        let summary = eewd::recorded_regional::run(path, output, serve::development_producer()?)?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&summary)?
+        )?;
+        return Ok(());
+    }
     if cli.serve {
         let live_config = if cli.development_live_shadow {
             let current_directory = env::current_dir().context("determine current directory")?;
@@ -383,6 +405,28 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn recorded_regional_requires_a_new_output_and_excludes_provider_modes() {
+        assert!(Cli::try_parse_from(["eewd", "--recorded-regional", "private.json"]).is_err());
+        assert!(Cli::try_parse_from(["eewd", "--recorded-regional-output", "new.jsonl"]).is_err());
+        let base = [
+            "eewd",
+            "--recorded-regional",
+            "private.json",
+            "--recorded-regional-output",
+            "new.jsonl",
+        ];
+        assert!(Cli::try_parse_from(base).is_ok());
+        for flag in [
+            "--serve",
+            "--development-capture",
+            "--development-station-processing",
+            "--dry-run",
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain([flag])).is_err());
+        }
+    }
 
     #[test]
     fn development_station_processing_requires_explicit_capture() {

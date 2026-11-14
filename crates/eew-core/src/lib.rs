@@ -70,11 +70,16 @@ mod rt0_reference_host;
 mod rt0_windows_host_verification;
 mod runtime;
 mod sample_grid;
+mod seedlink_ingress;
 mod station_motion;
 mod stationxml_refresh;
 mod stationxml_store;
 mod waveform_health;
 mod wood_anderson;
+
+pub use seedlink_ingress::{
+    SeedLinkIngressAdmission, SeedLinkIngressConnection, SeedLinkIngressError,
+};
 
 pub use acquisition::{
     AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,

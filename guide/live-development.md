@@ -6,6 +6,11 @@ This is an advanced development workflow for a **permitted provider**, not the
 default app launch. Start with the [offline demo](getting-started.md) if you just
 want to explore ShakeMon.
 
+For existing local SeedLink captures, use the network-free
+[recorded regional ingress](reference/recorded-regional-ingress.md) to exercise
+multiple connection subscriptions and station-owned processing. Its explicitly
+authored processing clocks do not establish live latency or continuous operation.
+
 ## Choose how far to process a capture
 
 | Mode | Entry point | Requirements / scope |
@@ -33,6 +38,9 @@ actually permitted provider and its terms/retention record, then enable that
 profile. Use a new run directory whose parent already exists outside Git.
 Only exact two-character location and three-character channel data selectors
 are supported, with up to three selectors at one station.
+The schema-4 v4 configuration retains a legacy compact stream/`.D` convention;
+formal v4 SELECT interoperability is not established for that profile. The
+recorded regional consumer uses the FDSN split stream and `.2D`/`.3D` syntax.
 
 ```sh
 cargo run -p eewctl -- --config PRIVATE_CONFIG config validate --json
