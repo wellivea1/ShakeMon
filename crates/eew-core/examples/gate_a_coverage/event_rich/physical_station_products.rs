@@ -58,11 +58,15 @@ pub(super) fn census(
     });
     if diagnostics_enabled {
         result["diagnostic_schema"] = json!(eew_station::STATION_FRAME_DIAGNOSTICS_SCHEMA);
+        result["pick_assessment_inputs_available"] = json!(true);
         result["refusal_numeric_semantics"] = json!(
             "numeric_f64_bits are authoritative little-endian IEEE-754 for every rejection measurement; the ordinary numeric JSON projection is null for nonfinite values"
         );
         result["observation_range_semantics"] = json!(
             "half-open original canonical array indices; actual before/after phase and characteristic availability, returned noise update and detector sample-count advancement; no inferred calibrated readiness or phase truth"
+        );
+        result["pick_assessment_semantics"] = json!(
+            "actual emitted-pick assessment arguments at frame completion; covariance includes the valid suffix and energy is split at the candidate crossing over its retained ring, not at the refined onset; indices are since the last reset, with exact measurement f64 bits; no phase truth or selection claim"
         );
         result["maximum_candidate_and_disposition_records_per_method"] =
             json!(MAX_PRODUCTS_PER_METHOD);
@@ -138,6 +142,7 @@ where
                 .checked_add(diagnostics.declined_picks.len())
                 .and_then(|n| n.checked_add(diagnostics.deferred_picks.len()))
                 .and_then(|n| n.checked_add(diagnostics.discarded_pending_candidates.len()))
+                .and_then(|n| n.checked_add(diagnostics.pick_assessments.len()))
                 .ok_or("physical station disposition count overflow")?;
         }
         if products > MAX_PRODUCTS_PER_METHOD {
