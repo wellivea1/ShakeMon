@@ -20,6 +20,8 @@ pub const BOUNDED_FULL_RESPONSE_COMPLETE_ANCHOR_IDENTITY: &str =
     "eew-core/bounded-rational-fir-full-response-correction/2";
 pub const BOUNDED_FULL_RESPONSE_COMPENSATED_IDENTITY: &str =
     "eew-core/bounded-rational-fir-full-response-correction/3";
+pub const BOUNDED_FULL_RESPONSE_NYQUIST_REGULARIZED_IDENTITY: &str =
+    "eew-core/bounded-rational-fir-full-response-correction/4";
 pub const BOUNDED_FULL_RESPONSE_REFERENCE_IDENTITY: &str =
     "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+lfilter/1.18.0";
 pub const BOUNDED_FULL_RESPONSE_EVALUATION_IDENTITY: &str =
@@ -32,7 +34,10 @@ pub const FULL_RESPONSE_TARGET_DELAY_SAMPLES: usize = 7;
 pub const FULL_RESPONSE_DESIGN_POINTS: usize = 4_097;
 pub const FULL_RESPONSE_VALIDATION_POINTS: usize = 16_385;
 pub const FULL_RESPONSE_MAX_TAPS: usize = 65;
+/// Bound for bounded-design generations /1 through /3; the Nyquist path is separate.
 pub const FULL_RESPONSE_MAX_SOS: usize = 5;
+/// Only the explicit two-origin-zero, six-zero/eleven-pole initializer uses this bound.
+pub const FULL_RESPONSE_NYQUIST_REGULARIZED_MAX_SOS: usize = 7;
 pub const FULL_RESPONSE_TRANSIENT_SAMPLES: usize = 262_144;
 pub const FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES: usize = 4_096;
 pub const FULL_RESPONSE_MINIMUM_STARTUP_SECONDS: f64 = 30.0;
@@ -80,6 +85,11 @@ pub enum BoundedResponseCorrectionRejection {
     UnsupportedRootCardinality {
         zero_count: usize,
         pole_count: usize,
+    },
+    UnsupportedRegularizedRootShape {
+        zero_count: usize,
+        pole_count: usize,
+        origin_zero_count: usize,
     },
     InvalidRoot {
         kind: ResponseRootKind,
@@ -331,26 +341,45 @@ impl ResponseContext<'_> {
 pub(crate) fn design_bounded_full_response(
     request: BoundedResponseDesignRequest<'_>,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
-    design_bounded_full_response_scoped(request, false, false)
+    design_bounded_full_response_scoped(request, DesignGeneration::Original)
 }
 
 pub(crate) fn design_bounded_full_response_v2(
     request: BoundedResponseDesignRequest<'_>,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
-    design_bounded_full_response_scoped(request, true, false)
+    design_bounded_full_response_scoped(request, DesignGeneration::CompleteAnchor)
 }
 
 pub(crate) fn design_bounded_full_response_v3(
     request: BoundedResponseDesignRequest<'_>,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
-    design_bounded_full_response_scoped(request, true, true)
+    design_bounded_full_response_scoped(request, DesignGeneration::Compensated)
+}
+
+pub(crate) fn design_bounded_full_response_v4(
+    request: BoundedResponseDesignRequest<'_>,
+) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
+    design_bounded_full_response_scoped(request, DesignGeneration::NyquistRegularized)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DesignGeneration {
+    Original,
+    CompleteAnchor,
+    Compensated,
+    NyquistRegularized,
 }
 
 fn design_bounded_full_response_scoped(
     request: BoundedResponseDesignRequest<'_>,
-    complete_anchor: bool,
-    compensated: bool,
+    generation: DesignGeneration,
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
+    let regularized = generation == DesignGeneration::NyquistRegularized;
+    let complete_anchor = generation != DesignGeneration::Original;
+    let compensated = matches!(
+        generation,
+        DesignGeneration::Compensated | DesignGeneration::NyquistRegularized
+    );
     let BoundedResponseDesignRequest {
         config,
         sample_rate_hz,
@@ -362,9 +391,13 @@ fn design_bounded_full_response_scoped(
         normalization_factor,
         declared_correction_seconds,
     } = request;
-    if !matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6))
-        && !(complete_anchor && zeros.len() == 2 && poles.len() == 5)
-    {
+    let supported = if regularized {
+        zeros.len() == 6 && poles.len() == 11
+    } else {
+        matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6))
+            || (complete_anchor && zeros.len() == 2 && poles.len() == 5)
+    };
+    if !supported {
         return Err(
             BoundedResponseCorrectionRejection::UnsupportedRootCardinality {
                 zero_count: zeros.len(),
@@ -375,7 +408,14 @@ fn design_bounded_full_response_scoped(
     let analog_zeros = canonical_roots(zeros, ResponseRootKind::Zero)?;
     let analog_poles = canonical_roots(poles, ResponseRootKind::Pole)?;
     let target_sections = fourth_order_target(config, sample_rate_hz)?;
-    let mut base_sections = if complete_anchor && analog_poles.len() == 5 {
+    let mut base_sections = if regularized && analog_poles.len() == 11 {
+        nyquist_regularized_rational_base(
+            &analog_zeros,
+            &analog_poles,
+            &target_sections,
+            sample_rate_hz,
+        )?
+    } else if complete_anchor && analog_poles.len() == 5 {
         odd_rational_base(
             &analog_zeros,
             &analog_poles,
@@ -567,7 +607,9 @@ fn design_bounded_full_response_scoped(
         return Err(BoundedResponseCorrectionRejection::ArithmeticOverflow);
     }
     Ok(BoundedFullResponseCorrectionDesign {
-        identity: if compensated {
+        identity: if generation == DesignGeneration::NyquistRegularized {
+            BOUNDED_FULL_RESPONSE_NYQUIST_REGULARIZED_IDENTITY
+        } else if compensated {
             BOUNDED_FULL_RESPONSE_COMPENSATED_IDENTITY
         } else if complete_anchor {
             BOUNDED_FULL_RESPONSE_COMPLETE_ANCHOR_IDENTITY
@@ -614,6 +656,110 @@ fn design_bounded_full_response_scoped(
             transient_guard_mass_fraction: guard_fraction,
         },
     })
+}
+
+/// Initialize `target / Tustin(sensor) * (1 + z^-1) / 2` for relative degree five.
+/// The averager cancels the one Nyquist pole that the HP4/LP4 target cannot
+/// cancel. Its pole at z=0 is retained; omitting it would advance the response.
+/// The fitted target and direct analog/digital evidence response are unchanged.
+/// The positive sensitivity-anchor normalization supplies the constant scale.
+fn nyquist_regularized_rational_base(
+    zeros: &[ResponseRoot],
+    poles: &[ResponseRoot],
+    target: &[SecondOrderSectionCoefficients],
+    sample_rate_hz: f64,
+) -> Result<Vec<SecondOrderSectionCoefficients>, BoundedResponseCorrectionRejection> {
+    let origin_zero_count = zeros
+        .iter()
+        .filter(|root| root.real == 0.0 && root.imaginary == 0.0)
+        .count();
+    if zeros.len() != 6 || poles.len() != 11 || origin_zero_count != 2 {
+        return Err(
+            BoundedResponseCorrectionRejection::UnsupportedRegularizedRootShape {
+                zero_count: zeros.len(),
+                pole_count: poles.len(),
+                origin_zero_count,
+            },
+        );
+    }
+    pair_roots(zeros, ResponseRootKind::Zero)?;
+    let singleton = poles.iter().position(|root| root.imaginary == 0.0).ok_or(
+        BoundedResponseCorrectionRejection::NonConjugateRoots {
+            kind: ResponseRootKind::Pole,
+        },
+    )?;
+    let paired_poles = poles
+        .iter()
+        .enumerate()
+        .filter_map(|(index, root)| (index != singleton).then_some(*root))
+        .collect::<Vec<_>>();
+    pair_roots(&paired_poles, ResponseRootKind::Pole)?;
+    // Both exact origin poles cancel two target +1 zeros. Four target -1 zeros
+    // and the averager's -1 zero cancel all five sensor degree-fill poles.
+    let mut numerator = poles
+        .iter()
+        .map(|root| {
+            bilinear_root(Complex::from(*root), sample_rate_hz).map(|mapped| ResponseRoot {
+                real: mapped.real,
+                imaginary: mapped.imaginary,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    numerator.extend(
+        [ResponseRoot {
+            real: 1.0,
+            imaginary: 0.0,
+        }; 2],
+    );
+    let mut denominator = Vec::new();
+    for section in target {
+        let pair = denominator_root_pair(*section)?;
+        denominator.extend([pair.first, pair.second].map(|root| ResponseRoot {
+            real: root.real,
+            imaginary: root.imaginary,
+        }));
+    }
+    for zero in zeros
+        .iter()
+        .filter(|root| root.real != 0.0 || root.imaginary != 0.0)
+    {
+        let mapped = bilinear_root(Complex::from(*zero), sample_rate_hz)?;
+        denominator.push(ResponseRoot {
+            real: mapped.real,
+            imaginary: mapped.imaginary,
+        });
+    }
+    denominator.push(ResponseRoot {
+        real: 0.0,
+        imaginary: 0.0,
+    });
+    // The balanced polynomial has thirteen roots on each side. Exact z/z
+    // padding allows the existing even pairing code to represent its first-
+    // order section without changing the transfer or adding/removing delay.
+    for roots in [&mut numerator, &mut denominator] {
+        roots.push(ResponseRoot {
+            real: 0.0,
+            imaginary: 0.0,
+        });
+        roots.sort_by(|left, right| {
+            left.real
+                .total_cmp(&right.real)
+                .then_with(|| left.imaginary.total_cmp(&right.imaginary))
+        });
+    }
+    let numerator = pair_roots(&numerator, ResponseRootKind::Zero)?;
+    let denominator = pair_roots(&denominator, ResponseRootKind::Pole)?;
+    if numerator.len() != denominator.len()
+        || denominator.len() > FULL_RESPONSE_NYQUIST_REGULARIZED_MAX_SOS
+    {
+        return Err(
+            BoundedResponseCorrectionRejection::SectionCapacityExceeded {
+                observed: denominator.len(),
+                maximum: FULL_RESPONSE_NYQUIST_REGULARIZED_MAX_SOS,
+            },
+        );
+    }
+    pair_into_sections(numerator, denominator)
 }
 
 /// Complete the proper target/inverse polynomial before pairing odd roots.

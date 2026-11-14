@@ -81,8 +81,12 @@ def fixture() -> tuple[dict[str, Any], dict[str, Any]]:
     return document, frame
 
 
-def test_expansion_retains_values_basis_resets_and_signed_zero() -> None:
+@pytest.mark.parametrize("generation", [3, 4, 5, 6])
+def test_expansion_retains_values_basis_resets_and_signed_zero(generation: int) -> None:
     document, original = fixture()
+    document["schema_version"] = (
+        f"eew.physical-detector-input-development-production/{generation}"
+    )
     before = copy.deepcopy(document)
     expanded = list(expanded_frames(document))
     assert expanded == [original]
@@ -94,7 +98,7 @@ def test_expansion_retains_values_basis_resets_and_signed_zero() -> None:
     assert document == before
 
 
-@pytest.mark.parametrize("generation", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("generation", [1, 2, 3, 4, 5, 6])
 def test_released_generations_and_unavailable_states_remain_readable(
     generation: int,
 ) -> None:

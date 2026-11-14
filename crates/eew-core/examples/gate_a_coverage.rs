@@ -251,7 +251,7 @@
 //! `--metadata-receipt <prior-receipt-json>`. The waveform receipt must bind
 //! that same prior hash; both receipts and their distinct times are checked.
 //!
-//! Both products modes require explicit configuration /5 and feed all admitted physical frames to
+//! Both products modes require explicit configuration /5 or /6 and feed all admitted physical frames to
 //! independent StationProcessor owners with fixed unselected recursive STA/LTA
 //! and Baer-Kradolfer configurations. Complete products, parent-frame references,
 //! cumulative/per-frame statistics, resets and precision receipts are retained.
@@ -277,6 +277,11 @@
 //! Generation /5 explicitly selects CompensatedAnchorV5 and equalizer /3,
 //! which compensate normal-system sums. Generations /1–/4 retain their prior
 //! arithmetic. The target, candidate registry and acceptance limits stay fixed.
+//! Generation /6 explicitly selects NyquistRegularizedV6 and equalizer /4 for
+//! its restricted six-zero/eleven-pole response family. It retains /5 compact
+//! bases and admitted continuity, without admitting old response families or
+//! activating this profile in the backend. Station input checks and unselected
+//! product/diagnostic modes consume its actual frames under the same bounds.
 //! The optional final run ID selects one of the configuration's declared
 //! isolated or combined station orders. Omission preserves the original ordinal
 //! run and released output layout; undeclared IDs fail before payload admission.
