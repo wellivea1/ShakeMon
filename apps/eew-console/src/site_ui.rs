@@ -1635,7 +1635,7 @@ pub(crate) fn site_policy_preview(
         exact_field(
             ui,
             "Playback history",
-            "Interactive preview of visited playback states. Changing step size, playback speed or seeking can change decisions and their history; rewind starts a new preview.",
+            "Forward archive playback evaluates grouped field revisions and known lease expiries. Rewind starts a new preview at its target. Bounded history and updates at visited cuts can still differ with navigation.",
         );
         exact_field(ui, "Preview scope", &format!("{:?}", p.scope));
         exact_field(ui, "Evidence class", &format!("{:?}", p.evidence_class));

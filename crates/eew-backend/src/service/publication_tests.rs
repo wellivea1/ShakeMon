@@ -15,6 +15,240 @@ fn products(backend: &BackendService) -> Vec<ProductEnvelope> {
     backend.store.products().into_iter().cloned().collect()
 }
 
+fn authored_policy_backend() -> BackendService {
+    use crate::site::policy::{PolicyConfig, PolicyLevel, PolicyProfile, PolicyRule};
+    let directory = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(directory.path()).unwrap();
+    let mut descriptor: crate::HistoricalSession =
+        serde_json::from_slice(&std::fs::read(&written.descriptor).unwrap()).unwrap();
+    descriptor.schema_version = crate::historical::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+    descriptor.station_processing =
+        Some(crate::HistoricalStationProcessing::CompensatedAnchorV5Development);
+    descriptor.station_motion_development = Some(crate::station_motion::HistoricalMotionConfig {
+        direct_nowcast: Some(
+            serde_json::from_value(
+                crate::site::motion::tests::direct_parent(1.1).payload["config"].clone(),
+            )
+            .unwrap(),
+        ),
+        site_policy_development: Some(PolicyConfig {
+            profiles: vec![PolicyProfile {
+                policy_id: "authored.grouped".to_owned(),
+                policy_class: eew_core::DecisionPolicyClass::Human,
+                measure: eew_products::direct_motion::MotionMeasure::Pga,
+                rule: PolicyRule::ObservedFiniteWindow,
+                levels: vec![PolicyLevel {
+                    ordinal: 1,
+                    issue_score: 1.0,
+                    retain_score: 0.8,
+                }],
+                maximum_lease_nanos: 1_000_000_000,
+            }],
+        }),
+        ..Default::default()
+    });
+    std::fs::write(
+        &written.descriptor,
+        serde_json::to_vec(&descriptor).unwrap(),
+    )
+    .unwrap();
+    let mut verified = crate::historical::verify_file_path(&written.descriptor).unwrap();
+    let archive = crate::read_session(&mut verified).unwrap();
+    let mut backend = service();
+    backend.session = Some(super::OpenSession { verified, archive });
+    backend.mode = BackendMode::ArchiveReplay;
+    let target = crate::site::motion::tests::site();
+    backend
+        .sites
+        .create(target.as_draft(), backend.origin)
+        .unwrap();
+    backend.publish(backend.site_projection().unwrap()).unwrap();
+    backend
+}
+
+fn policy_preview(backend: &BackendService) -> crate::site::policy::PolicyPreview {
+    serde_json::from_value(
+        backend
+            .store
+            .products()
+            .into_iter()
+            .find(|p| p.payload_schema_version == crate::site::policy::PREVIEW_SCHEMA)
+            .unwrap()
+            .payload
+            .clone(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn equal_time_policy_parents_form_one_canonical_state() {
+    let mut backend = authored_policy_backend();
+    let first = crate::site::motion::tests::direct_parent(1.1);
+    let mut last = crate::site::motion::tests::direct_parent(0.9);
+    last.revision = Revision::new(2).unwrap();
+    last.payload["revision"] = serde_json::json!(2);
+    backend.archive_detections = crate::replay_schedule::retain(
+        vec![first, last]
+            .into_iter()
+            .map(|envelope| crate::ScheduledProduct {
+                at_ns: 2_000_000_000,
+                operation: Operation::Upsert,
+                envelope,
+            })
+            .collect(),
+        &|| false,
+    )
+    .unwrap();
+    backend.advance_to(4_000_000_000).unwrap();
+    let preview = policy_preview(&backend);
+    preview.recorded_owner().unwrap();
+    assert!(
+        preview.history.is_empty(),
+        "equal-time superseded input issued a decision"
+    );
+    assert_eq!(preview.rows[0].evaluation.parent_revision, 2);
+    assert_eq!(preview.rows[0].evaluation.score.value, Some(0.9));
+}
+
+#[test]
+fn refused_final_policy_cut_discards_intermediate_owner_steps() {
+    use crate::site::motion::tests::instant;
+    let mut backend = authored_policy_backend();
+    let before = policy_preview(&backend);
+    backend.archive_detections = crate::replay_schedule::retain(
+        vec![crate::ScheduledProduct {
+            at_ns: 2_000_000_000,
+            operation: Operation::Upsert,
+            envelope: crate::site::motion::tests::direct_parent(1.1),
+        }],
+        &|| false,
+    )
+    .unwrap();
+    // The native parent fits, but the final paired policy publication has no
+    // product slots. Its earlier in-transaction Issue must be discarded too.
+    backend.limits.maximum_snapshot_products = u32::try_from(backend.store.len() + 1).unwrap();
+    backend.limits.maximum_delta_changes = 1;
+    backend.advance_to(4_000_000_000).unwrap();
+    assert_eq!(
+        serde_json::to_value(policy_preview(&backend)).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    let runtime = backend.site_policy.as_mut().unwrap();
+    assert_eq!(
+        serde_json::to_value(&runtime.recorded_context().unwrap().preview).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    let admitted = runtime
+        .product(
+            &backend.store,
+            &backend.sites.sites(),
+            &backend.producer,
+            instant(4_000_000_000),
+            4_000_000_000,
+            16_777_216,
+        )
+        .unwrap()
+        .unwrap();
+    let preview: crate::site::policy::PolicyPreview =
+        serde_json::from_value(admitted.payload).unwrap();
+    assert_eq!(preview.history.len(), 1);
+    assert_eq!(preview.history[0].action, eew_core::DecisionAction::Issue);
+    assert_eq!(
+        preview.history[0].generated_at_monotonic.nanos(),
+        4_000_000_000
+    );
+}
+
+#[test]
+fn grouped_forward_navigation_preserves_semantic_episodes_and_restored_owner() {
+    use crate::site::policy::Runtime;
+    use eew_core::DecisionAction;
+    let run = |cuts: &[u64], restore_at: Option<u64>| {
+        let mut backend = authored_policy_backend();
+        backend.archive_detections = crate::replay_schedule::retain(
+            [
+                (2_000_000_000, 1.1),
+                (4_000_000_000, 0.1),
+                (6_000_000_000, 1.2),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (at_ns, amplitude))| {
+                let mut envelope = crate::site::motion::tests::direct_parent(amplitude);
+                let revision = u64::try_from(index + 1).unwrap();
+                envelope.revision = Revision::new(revision).unwrap();
+                envelope.payload["revision"] = serde_json::json!(revision);
+                crate::ScheduledProduct {
+                    at_ns,
+                    operation: Operation::Upsert,
+                    envelope,
+                }
+            })
+            .collect(),
+            &|| false,
+        )
+        .unwrap();
+        for &at in cuts {
+            backend.advance_to(at).unwrap();
+            if restore_at == Some(at) {
+                let preview = policy_preview(&backend);
+                let context = backend
+                    .site_policy
+                    .as_ref()
+                    .unwrap()
+                    .recorded_context()
+                    .unwrap()
+                    .clone();
+                let mut restored =
+                    Runtime::restore(preview.config.clone(), &backend.site_policy_epoch, &preview)
+                        .unwrap();
+                restored.retain_recorded_context(context);
+                backend.site_policy = Some(restored);
+            }
+        }
+        let preview = policy_preview(&backend);
+        let history: Vec<_> = preview
+            .history
+            .iter()
+            .filter(|r| r.action != DecisionAction::Update)
+            .map(|r| {
+                (
+                    r.action,
+                    r.level,
+                    r.cause,
+                    r.generated_at_monotonic.nanos(),
+                    r.expires_at_monotonic.nanos(),
+                )
+            })
+            .collect();
+        let states: Vec<_> = preview
+            .recorded_owner()
+            .unwrap()
+            .unwrap()
+            .records()
+            .map(|r| (r.state, r.level, r.expires_at_monotonic.nanos()))
+            .collect();
+        (history, states)
+    };
+    let baseline = run(&[8_000_000_000], None);
+    assert_eq!(baseline.0.len(), 4);
+    assert_eq!(baseline.1.len(), 1);
+    assert_eq!(run(&[5_000_000_000, 8_000_000_000], None), baseline);
+    assert_eq!(
+        run(
+            &[2_000_000_000, 4_000_000_000, 6_000_000_000, 8_000_000_000],
+            None
+        ),
+        baseline
+    );
+    let half_second: Vec<_> = (500_000_000..=8_000_000_000).step_by(500_000_000).collect();
+    assert_eq!(run(&half_second, None), baseline);
+    assert_eq!(
+        run(&[2_000_000_000, 8_000_000_000], Some(2_000_000_000)),
+        baseline
+    );
+}
+
 #[test]
 fn failed_second_mutation_preserves_products_sequence_and_eviction_boundary() {
     let mut backend = service();

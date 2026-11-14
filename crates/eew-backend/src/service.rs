@@ -817,7 +817,11 @@ impl BackendService {
                     .filter(|scheduled| {
                         scheduled.at_ns > previous_position && scheduled.at_ns <= target
                     })
-                    .map(crate::replay_schedule::RetainedProduct::decode),
+                    .map(|scheduled| {
+                        scheduled
+                            .decode()
+                            .map(|(operation, product)| (scheduled.at_ns, operation, product))
+                    }),
             )
         } else if self.mode == BackendMode::OfflineDemo {
             let due: Vec<_> = self

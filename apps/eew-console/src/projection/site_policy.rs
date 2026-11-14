@@ -327,8 +327,8 @@ mod tests {
         assert_eq!(missing, 0, "{text}");
         for phrase in [
             "recorded development policy preview",
-            "interactive preview of visited playback states",
-            "seeking can change decisions and their history",
+            "forward archive playback evaluates grouped field revisions",
+            "bounded history and updates at visited cuts can still differ",
             "backend rule score",
             "recorded timeline",
             "original decision-cut score",

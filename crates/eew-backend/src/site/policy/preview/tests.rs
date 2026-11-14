@@ -405,7 +405,7 @@ fn replay_policy_consumes_actual_tracks_and_hysteresis_actions_without_notificat
 }
 
 #[test]
-fn interactive_preview_retains_only_visited_threshold_excursions() {
+fn owner_requires_each_scientific_input_cut_to_retain_threshold_excursions() {
     let config = PolicyConfig {
         profiles: vec![profile(DecisionPolicyClass::Human)],
     };
@@ -428,9 +428,9 @@ fn interactive_preview_retains_only_visited_threshold_excursions() {
         DecisionAction::Update
     );
 
-    // Publication evaluates the resulting cut once. Crossing the same native
-    // revisions in one step/seek does not evaluate the intermediate excursion.
-    // A rewind likewise starts a fresh preview authority at its target cut.
+    // The owner alone cannot recover a body already replaced in the store.
+    // Forward archive publication must supply each grouped scientific input cut.
+    // Rewind still starts a fresh preview authority at its target cut.
     for epoch in ["visited.epoch", "rewound.epoch"] {
         let mut skipped = Runtime::new(
             config.clone(),

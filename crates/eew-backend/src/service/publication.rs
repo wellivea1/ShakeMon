@@ -73,21 +73,38 @@ impl BackendService {
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch.into_iter().map(Ok), false, SiteCommit::None, false)
+        self.publish_cut(
+            batch.into_iter().map(|(op, p)| Ok((None, op, p))),
+            false,
+            SiteCommit::None,
+            false,
+        )
     }
 
     pub(super) fn publish_replay(
         &mut self,
         batch: impl IntoIterator<Item = (Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch.into_iter().map(Ok), true, SiteCommit::None, false)
+        self.publish_cut(
+            batch.into_iter().map(|(op, p)| Ok((None, op, p))),
+            true,
+            SiteCommit::None,
+            false,
+        )
     }
 
     pub(super) fn publish_replay_try(
         &mut self,
-        batch: impl IntoIterator<Item = Result<(Operation, ProductEnvelope), BackendError>>,
+        batch: impl IntoIterator<Item = Result<(u64, Operation, ProductEnvelope), BackendError>>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch, true, SiteCommit::None, false)
+        self.publish_cut(
+            batch
+                .into_iter()
+                .map(|item| item.map(|(at, op, p)| (Some(at), op, p))),
+            true,
+            SiteCommit::None,
+            false,
+        )
     }
 
     pub(super) fn publish_site_cut(
@@ -95,19 +112,29 @@ impl BackendService {
         batch: Vec<(Operation, ProductEnvelope)>,
         site_commit: SiteCommit,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch.into_iter().map(Ok), false, site_commit, false)
+        self.publish_cut(
+            batch.into_iter().map(|(op, p)| Ok((None, op, p))),
+            false,
+            site_commit,
+            false,
+        )
     }
 
     pub(super) fn publish_viewport_cut(
         &mut self,
         batch: Vec<(Operation, ProductEnvelope)>,
     ) -> Result<Option<Delta>, BackendError> {
-        self.publish_cut(batch.into_iter().map(Ok), false, SiteCommit::None, true)
+        self.publish_cut(
+            batch.into_iter().map(|(op, p)| Ok((None, op, p))),
+            false,
+            SiteCommit::None,
+            true,
+        )
     }
 
     fn publish_cut(
         &mut self,
-        batch: impl IntoIterator<Item = Result<(Operation, ProductEnvelope), BackendError>>,
+        batch: impl IntoIterator<Item = Result<(Option<u64>, Operation, ProductEnvelope), BackendError>>,
         replay: bool,
         site_commit: SiteCommit,
         presentation: bool,
@@ -126,38 +153,40 @@ impl BackendService {
         let previous_policy = self.site_policy.clone();
         let previous_counter = self.message_counter;
         let previous_snapshot = self.pending_resnapshot;
-        let result = self.prepare_publication(batch, replay).and_then(|delta| {
-            if presentation {
-                tracing::debug_span!("viewport_complete_state_preflight")
-                    .in_scope(|| self.validate_current_state_capacity())?;
-            } else {
-                self.validate_current_state_capacity()?;
-            }
-            self.store.validate_batch_commit()?;
-            if site_commit != SiteCommit::None {
-                self.validate_reconstruction_draft()?;
-            }
-            if site_commit == SiteCommit::Preflight {
-                return Ok(delta);
-            }
-            if site_commit == SiteCommit::Persist {
-                self.sites.persist()?;
-            }
-            // No mutation or validation intervenes between preflight and commit.
-            // Defend against a future violation after an external write.
-            let committed = if presentation {
-                self.store.commit_batch_retiring_history()
-            } else {
-                self.store.commit_batch()
-            };
-            if let Err(error) = committed {
-                if matches!(site_commit, SiteCommit::Persist | SiteCommit::Written) {
-                    self.sites.latch_recovery();
+        let result = self
+            .prepare_publication(batch, replay, &previous_policy)
+            .and_then(|delta| {
+                if presentation {
+                    tracing::debug_span!("viewport_complete_state_preflight")
+                        .in_scope(|| self.validate_current_state_capacity())?;
+                } else {
+                    self.validate_current_state_capacity()?;
                 }
-                return Err(error.into());
-            }
-            Ok(delta)
-        });
+                self.store.validate_batch_commit()?;
+                if site_commit != SiteCommit::None {
+                    self.validate_reconstruction_draft()?;
+                }
+                if site_commit == SiteCommit::Preflight {
+                    return Ok(delta);
+                }
+                if site_commit == SiteCommit::Persist {
+                    self.sites.persist()?;
+                }
+                // No mutation or validation intervenes between preflight and commit.
+                // Defend against a future violation after an external write.
+                let committed = if presentation {
+                    self.store.commit_batch_retiring_history()
+                } else {
+                    self.store.commit_batch()
+                };
+                if let Err(error) = committed {
+                    if matches!(site_commit, SiteCommit::Persist | SiteCommit::Written) {
+                        self.sites.latch_recovery();
+                    }
+                    return Err(error.into());
+                }
+                Ok(delta)
+            });
         if result.is_err() || site_commit == SiteCommit::Preflight {
             self.store.abort_batch();
             self.site_policy = previous_policy;
@@ -184,8 +213,9 @@ impl BackendService {
 
     fn prepare_publication(
         &mut self,
-        batch: impl IntoIterator<Item = Result<(Operation, ProductEnvelope), BackendError>>,
+        batch: impl IntoIterator<Item = Result<(Option<u64>, Operation, ProductEnvelope), BackendError>>,
         replay: bool,
+        previous_policy: &Option<crate::site::policy::Runtime>,
     ) -> Result<Option<Delta>, BackendError> {
         let previous_sequence = self.store.sequence();
         let mut changes = Changes {
@@ -194,9 +224,28 @@ impl BackendService {
             snapshot: false,
             replay,
         };
+        let mut group = None;
+        let mut policy_input = false;
+        let mut stepped_policy = false;
         for item in batch {
-            let (operation, product) = item?;
+            let (at, operation, product) = item?;
+            if at != group {
+                if policy_input {
+                    stepped_policy |= self.step_replay_policy(group, &mut changes)?;
+                }
+                group = at;
+                policy_input = false;
+            }
+            policy_input |= at.is_some()
+                && matches!(
+                    product.payload_schema_version.as_str(),
+                    eew_products::direct_motion::SCHEMA
+                        | eew_products::source_prediction::FIELD_SCHEMA
+                );
             self.stage_change(&mut changes, operation, product)?;
+        }
+        if policy_input {
+            stepped_policy |= self.step_replay_policy(group, &mut changes)?;
         }
         let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);
         let ordinary_bytes = if !self.sites.is_empty()
@@ -218,6 +267,17 @@ impl BackendService {
             changes.capacity(self),
         )? {
             self.stage_change(&mut changes, Operation::Upsert, product)?;
+        }
+        // Intermediate owner work is provisional too. A refused final preview
+        // must not silently adopt it behind the last published checkpoint.
+        if stepped_policy
+            && self
+                .site_policy
+                .as_ref()
+                .and_then(|r| r.recorded_context())
+                .is_none_or(|c| c.preview.evaluated_replay_nanos != self.position_ns)
+        {
+            self.site_policy.clone_from(previous_policy);
         }
         if self.post_event_site_review_ready() && changes.capacity(self) > 0 {
             let used = changes.budget(&self.store)?;
@@ -258,6 +318,50 @@ impl BackendService {
             return Err(error);
         }
         Ok(Some(delta))
+    }
+
+    fn step_replay_policy(
+        &mut self,
+        at: Option<u64>,
+        changes: &mut Changes,
+    ) -> Result<bool, BackendError> {
+        let Some(at) = at.filter(|at| *at < self.position_ns) else {
+            return Ok(false);
+        };
+        if self.sites.is_empty() || !self.ensure_site_policy_owner()? {
+            return Ok(false);
+        }
+        let utc = i64::try_from(at)
+            .ok()
+            .and_then(|at| self.origin.unix_nanos().checked_add(at))
+            .and_then(|utc| eew_domain::UtcTimestamp::from_unix_nanos(utc).ok())
+            .ok_or_else(|| error("intermediate replay policy clock overflow"))?;
+        let now = eew_protocol::ProtocolTimestamp::from_utc(utc);
+        let limit = usize::try_from(self.limits.maximum_message_bytes).unwrap_or(usize::MAX);
+        // Stage real reference revisions in the existing transaction. A private
+        // evaluation must never reuse an id/revision with a different body.
+        for (operation, product) in crate::site::motion::products(
+            &self.store,
+            &self.sites.sites(),
+            &self.producer,
+            now,
+            at,
+            limit / 4,
+            self.motion_envelope_config(),
+        )? {
+            self.stage_change(changes, operation, product)?;
+        }
+        let runtime = self
+            .site_policy
+            .as_mut()
+            .ok_or_else(|| error("policy owner missing"))?;
+        if runtime
+            .step(&self.store, &self.sites.sites(), now, at)?
+            .is_none()
+        {
+            return Err(error("intermediate replay policy exceeds episode capacity"));
+        }
+        Ok(true)
     }
 
     fn validate_current_state_capacity(&mut self) -> Result<(), BackendError> {
