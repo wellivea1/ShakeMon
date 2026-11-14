@@ -286,7 +286,11 @@ mod tests {
                     .is_some_and(|evaluation| evaluation.score.value.is_none())
             })
             .count();
-        assert!(p.rows.iter().all(|row| row.evaluation.score.value.is_some()));
+        assert!(
+            p.rows
+                .iter()
+                .all(|row| row.evaluation.score.value.is_some())
+        );
         let now = eew_protocol::ProtocolTimestamp::from_utc(
             eew_domain::UtcTimestamp::from_unix_nanos(p.evaluated_unix_nanos)?,
         );

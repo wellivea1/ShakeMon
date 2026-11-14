@@ -34,6 +34,94 @@ fn scores(preview: &PolicyPreview) -> serde_json::Value {
     )
 }
 
+async fn owner_forward_probe(
+    backend: BackendService,
+    target: u64,
+) -> Result<(BackendService, serde_json::Value), Box<dyn std::error::Error>> {
+    use eew_protocol::{CommandArguments, CommandType, LogicalMessage};
+    let epoch = backend.stream_epoch().clone();
+    let hello = crate::client_hello(
+        "console.1",
+        backend.producer.build.clone(),
+        backend.origin,
+        backend.limits.maximum_message_bytes,
+    )?;
+    let (owner, task) = crate::execution::ExecutionHandle::spawn(backend);
+    let mut connection = owner.connect(hello.clone()).await?;
+    drop(
+        connection
+            .output
+            .recv()
+            .await
+            .ok_or("initial owner output closed")?,
+    );
+    let mut seek = tests::command(
+        "natural.worker.seek",
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(target),
+            ..Default::default()
+        },
+    );
+    seek.expected_stream_epoch = epoch.clone();
+    let started = Instant::now();
+    owner.command(connection.generation, seek.clone()).await?;
+    let mut pause = tests::command(
+        "natural.worker.pause",
+        CommandType::Pause,
+        Default::default(),
+    );
+    pause.expected_stream_epoch = epoch;
+    let control = Instant::now();
+    owner.command(connection.generation, pause.clone()).await?;
+    let paused = tokio::time::timeout(std::time::Duration::from_secs(10), connection.output.recv())
+        .await?
+        .ok_or("pause output closed")?;
+    let pause_seconds = control.elapsed().as_secs_f64();
+    assert!(paused.messages.iter().any(|m| matches!(m, LogicalMessage::CommandResult(r) if r.command_id==pause.command_id && r.status==CommandStatus::Completed)));
+    assert!(
+        paused
+            .messages
+            .iter()
+            .any(|m| matches!(m, LogicalMessage::Delta(d) if d.clock.replay_position_ns==Some(0)))
+    );
+    drop(paused);
+    let reconnect = Instant::now();
+    let mut current =
+        tokio::time::timeout(std::time::Duration::from_secs(10), owner.connect(hello)).await??;
+    let greeting = current
+        .output
+        .recv()
+        .await
+        .ok_or("reconnect output closed")?;
+    let reconnect_seconds = reconnect.elapsed().as_secs_f64();
+    assert!(greeting.messages.iter().any(|m| matches!(m, LogicalMessage::Snapshot(s) if s.clock.replay_position_ns==Some(0) && s.clock.state==ClockRunState::Paused)));
+    drop(greeting);
+    owner.command(current.generation, seek.clone()).await?;
+    let completed =
+        tokio::time::timeout(std::time::Duration::from_secs(180), current.output.recv())
+            .await?
+            .ok_or("worker completion output closed")?;
+    let job_seconds = started.elapsed().as_secs_f64();
+    assert!(
+        matches!(completed.messages.first(), Some(LogicalMessage::Snapshot(s)) if s.clock.replay_position_ns==Some(target))
+    );
+    assert!(completed.messages.iter().any(|m| matches!(m, LogicalMessage::CommandResult(r) if r.command_id==seek.command_id && r.status==CommandStatus::Completed)));
+    drop(completed);
+    drop(current);
+    drop(connection);
+    drop(owner);
+    let backend = task.await?;
+    Ok((
+        backend,
+        serde_json::json!({
+            "paused_forward_job_seconds":job_seconds,"pause_response_seconds":pause_seconds,
+            "reconnect_snapshot_seconds":reconnect_seconds,"control_observed_committed_position":0,
+            "scope":"owner draft-output admission; no pipe, writer acknowledgement, rendering or input-latency qualification",
+        }),
+    ))
+}
+
 #[test]
 #[ignore = "run with --release; requires EEW_REPLAY_RELEASE_SESSION and a new EEW_REPLAY_RELEASE_RESULT path; retained development inputs only, no acquisition or qualification"]
 fn natural_grouped_policy_replay_checks_intervals_and_measures_one_forward_seek()
@@ -183,6 +271,19 @@ fn natural_grouped_policy_replay_checks_intervals_and_measures_one_forward_seek(
     assert!(intervals.len() >= 3);
     backend.advance_to(end)?;
     assert_eq!(scores(&preview(&backend)?), final_scores);
+    backend.seek_to(0)?;
+    let (backend, worker) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(owner_forward_probe(backend, end))?;
+    for (id, original) in &originals {
+        assert_eq!(
+            backend.store.get(id),
+            Some(original),
+            "worker changed original native body: {id}"
+        );
+    }
+    assert_eq!(scores(&preview(&backend)?), final_scores);
     serde_json::to_writer_pretty(
         &mut output,
         &serde_json::json!({
@@ -202,8 +303,15 @@ fn natural_grouped_policy_replay_checks_intervals_and_measures_one_forward_seek(
             "journal_byte_scope":"retained tail only; not all emitted bytes or process RSS",
             "final_rows":terminal.rows.len(),"retained_history":terminal.history.len(),
             "omitted_history":terminal.dropped_history_records,"intervals":intervals,
+            "forward_worker":worker,
         }),
     )?;
     output.write_all(b"\n")?;
+    for metric in ["pause_response_seconds", "reconnect_snapshot_seconds"] {
+        assert!(
+            worker[metric].as_f64().ok_or("missing worker timing")? <= owner_seek_budget_seconds,
+            "owner missed responsiveness budget: {metric}"
+        );
+    }
     Ok(())
 }

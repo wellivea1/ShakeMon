@@ -1,7 +1,8 @@
 //! Daemon execution ownership and bounded per-connection output.
 //!
 //! No socket, checkpoint or durable site write is awaited by this owner.
-//! Historical preparation and site persistence each have one bounded worker.
+//! Historical preparation/paused forward replay share one bounded worker;
+//! site persistence has its separate draining worker.
 
 use std::{io, sync::Arc};
 
@@ -208,8 +209,22 @@ impl ExecutionHandle {
         prepare: Arc<preparing::Prepare>,
         write: Arc<site_writes::Write>,
     ) -> (Self, tokio::task::JoinHandle<BackendService>) {
+        Self::spawn_workers_with_advance(
+            service,
+            prepare,
+            write,
+            Arc::new(crate::service::ReplayWork::advance),
+        )
+    }
+
+    fn spawn_workers_with_advance(
+        service: BackendService,
+        prepare: Arc<preparing::Prepare>,
+        write: Arc<site_writes::Write>,
+        advance: Arc<preparing::Advance>,
+    ) -> (Self, tokio::task::JoinHandle<BackendService>) {
         let (requests, receiver) = mpsc::channel(REQUEST_CAPACITY);
-        let task = tokio::spawn(run(service, receiver, prepare, write));
+        let task = tokio::spawn(run(service, receiver, prepare, write, advance));
         (Self { requests }, task)
     }
 
@@ -254,10 +269,11 @@ async fn run(
     mut requests: mpsc::Receiver<Request>,
     prepare: Arc<preparing::Prepare>,
     write: Arc<site_writes::Write>,
+    advance: Arc<preparing::Advance>,
 ) -> BackendService {
     let mut active: Option<Outbox> = None;
     let mut generation = 0_u64;
-    let mut preparations = Preparations::new(prepare);
+    let mut preparations = Preparations::with_advance(prepare, advance);
     let mut site_writes = SiteWrites::new(write);
     let mut accepting = true;
     let mut tick = tokio::time::interval(session::LIFECYCLE_TICK_INTERVAL);
@@ -307,7 +323,8 @@ async fn run(
                                 continue;
                             }
                         }
-                        if admitted_client && command.command_type == CommandType::OpenVerifiedReplay {
+                        if admitted_client && (command.command_type == CommandType::OpenVerifiedReplay
+                            || service.forward_replay_command(&command)) {
                             let replies = preparations.admit(&mut service, generation, command);
                             deliver_replies(&mut active, &mut service, replies);
                             continue;
@@ -369,6 +386,7 @@ async fn run(
             }
         }
     }
+    service.set_replay_work_pending(false);
     service
 }
 

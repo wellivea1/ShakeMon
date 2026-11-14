@@ -30,6 +30,8 @@ mod prepared;
 mod reconstruction;
 pub(crate) use prepared::PreparedReplay;
 mod replay;
+mod replay_work;
+pub(crate) use replay_work::ReplayWork;
 #[cfg(test)]
 mod replay_tests;
 mod reset;
@@ -117,8 +119,11 @@ pub struct BackendService {
     run_state: ClockRunState,
     rate: Rate,
     replay_motor: Option<replay::ReplayMotor>,
+    /// A private forward cut is being computed. Host authorities remain live;
+    /// automatic replay stays at the last committed position until adoption.
+    replay_work_pending: bool,
     /// The open historical session, when one has been verified.
-    session: Option<OpenSession>,
+    session: Option<Arc<OpenSession>>,
     /// Products present at every position in the current archive stream.
     archive_baseline: Vec<eew_protocol::ProductEnvelope>,
     /// Detections from the open session, scheduled at their own instants.
@@ -431,6 +436,7 @@ impl BackendService {
             run_state: ClockRunState::Paused,
             rate: Rate::ORIGINAL,
             replay_motor: None,
+            replay_work_pending: false,
             session: None,
             archive_baseline: Vec::new(),
             archive_detections: Arc::from(Vec::new()),
@@ -741,7 +747,11 @@ impl BackendService {
             None
         };
         ClockState {
-            state: self.run_state,
+            state: if self.replay_work_pending {
+                ClockRunState::Paused
+            } else {
+                self.run_state
+            },
             observed_at_utc: self.origin,
             data_time_utc,
             replay_position_ns: Some(self.position_ns),
@@ -794,6 +804,15 @@ impl BackendService {
     /// Returns [`BackendError`] when a scheduled product is refused by the
     /// store, which would mean the scenario contradicts itself.
     pub fn advance_to(&mut self, position_ns: u64) -> Result<Option<Delta>, BackendError> {
+        self.advance_to_cancellable(position_ns, &|| false)
+    }
+
+    fn advance_to_cancellable(
+        &mut self,
+        position_ns: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Delta>, BackendError> {
+        crate::preparation::checkpoint(cancelled)?;
         let duration = self.replay_duration_ns();
         let target = position_ns.min(duration);
         if target <= self.position_ns {
@@ -818,6 +837,7 @@ impl BackendService {
                         scheduled.at_ns > previous_position && scheduled.at_ns <= target
                     })
                     .map(|scheduled| {
+                        crate::preparation::checkpoint(cancelled)?;
                         scheduled
                             .decode()
                             .map(|(operation, product)| (scheduled.at_ns, operation, product))
@@ -915,9 +935,9 @@ impl BackendService {
     /// Handles one client command.
     ///
     /// This synchronous compatibility surface completes optional site writes on
-    /// its caller. The daemon uses [`crate::execution::ExecutionHandle`] to run
-    /// those writes independently of scientific execution, with the same
-    /// admission, publication and recovery checks.
+    /// its caller, along with historical preparation and explicit replay cuts.
+    /// The daemon uses [`crate::execution::ExecutionHandle`] for bounded site
+    /// writes and paused forward archive work, with the same publication checks.
     ///
     /// # Errors
     ///
@@ -1616,8 +1636,8 @@ impl BackendService {
 
     /// The open session, when one has been verified.
     #[must_use]
-    pub const fn session(&self) -> Option<&OpenSession> {
-        self.session.as_ref()
+    pub fn session(&self) -> Option<&OpenSession> {
+        self.session.as_deref()
     }
 
     /// Verifies a session descriptor and reads what it references.

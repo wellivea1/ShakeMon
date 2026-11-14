@@ -1,7 +1,11 @@
-//! At most one blocking preparation and one latest queued replacement.
+//! One blocking historical/replay worker and one latest queued replacement.
 
 use super::{Arc, BackendService, Command};
-use crate::{CommandOutcome, preparation::Cancellation, service::PreparedReplay};
+use crate::{
+    CommandOutcome,
+    preparation::Cancellation,
+    service::{PreparedReplay, ReplayWork},
+};
 use eew_protocol::ProducerIdentity;
 use std::path::{Path, PathBuf};
 
@@ -9,17 +13,34 @@ pub(super) type Prepare = dyn Fn(&ProducerIdentity, &Path, &dyn Fn() -> bool) ->
     + Send
     + Sync;
 
+pub(super) type Advance =
+    dyn Fn(ReplayWork, u64, &dyn Fn() -> bool) -> Result<ReplayWork, String> + Send + Sync;
+
+enum Intent {
+    Open {
+        producer: ProducerIdentity,
+        path: PathBuf,
+    },
+    Advance {
+        target: u64,
+    },
+}
+
+pub(super) enum Finished {
+    Open(Box<PreparedReplay>),
+    Advance(Box<ReplayWork>),
+}
+
 struct Pending {
     generation: u64,
     command: Box<Command>,
-    producer: ProducerIdentity,
-    path: PathBuf,
+    intent: Intent,
 }
 
 struct Running {
     request: Option<Pending>,
     cancel: Cancellation,
-    worker: tokio::task::JoinHandle<Result<PreparedReplay, String>>,
+    worker: tokio::task::JoinHandle<Result<Finished, String>>,
 }
 
 pub(super) struct Reply {
@@ -29,14 +50,21 @@ pub(super) struct Reply {
 
 pub(super) struct Preparations {
     prepare: Arc<Prepare>,
+    advance: Arc<Advance>,
     running: Option<Running>,
     queued: Option<Pending>,
 }
 
 impl Preparations {
+    #[cfg(test)]
     pub(super) fn new(prepare: Arc<Prepare>) -> Self {
+        Self::with_advance(prepare, Arc::new(ReplayWork::advance))
+    }
+
+    pub(super) fn with_advance(prepare: Arc<Prepare>, advance: Arc<Advance>) -> Self {
         Self {
             prepare,
+            advance,
             running: None,
             queued: None,
         }
@@ -55,7 +83,16 @@ impl Preparations {
         if let Some(replies) = self.pending_reply(service, generation, &command) {
             return replies;
         }
-        let (producer, path) = match service.admit_preparation(&command) {
+        let intent = if command.command_type == eew_protocol::CommandType::OpenVerifiedReplay {
+            service
+                .admit_preparation(&command)
+                .map(|(producer, path)| Intent::Open { producer, path })
+        } else {
+            service
+                .admit_replay_work(&command)
+                .map(|target| Intent::Advance { target })
+        };
+        let intent = match intent {
             Ok(input) => input,
             Err(outcome) => {
                 return vec![Reply {
@@ -64,14 +101,17 @@ impl Preparations {
                 }];
             }
         };
-        let replies = self.cancel(service);
+        let mut replies = self.cancel(service);
+        let advancing = matches!(intent, Intent::Advance { .. });
         self.queued = Some(Pending {
             generation,
             command,
-            producer,
-            path,
+            intent,
         });
-        self.start();
+        if advancing {
+            service.set_replay_work_pending(true);
+        }
+        replies.extend(self.start(service));
         replies
     }
 
@@ -123,29 +163,62 @@ impl Preparations {
         replies
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, service: &mut BackendService) -> Vec<Reply> {
         if self.running.is_some() {
-            return;
+            return Vec::new();
         }
         let Some(request) = self.queued.take() else {
-            return;
+            return Vec::new();
         };
+        if let Some(outcome) = service.preflight_command(&request.command) {
+            service.set_replay_work_pending(false);
+            return vec![Reply {
+                generation: request.generation,
+                outcome,
+            }];
+        }
         let cancel = Cancellation::default();
         let stopping = cancel.clone();
         let prepare = self.prepare.clone();
-        let producer = request.producer.clone();
-        let path = request.path.clone();
-        let worker = tokio::task::spawn_blocking(move || {
-            prepare(&producer, &path, &|| stopping.cancelled())
-        });
+        let worker = match &request.intent {
+            Intent::Open { producer, path } => {
+                let producer = producer.clone();
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    prepare(&producer, &path, &|| stopping.cancelled())
+                        .map(|p| Finished::Open(Box::new(p)))
+                })
+            }
+            Intent::Advance { target } => {
+                let work = match service.begin_replay_work() {
+                    Ok(work) => work,
+                    Err(error) => {
+                        service.set_replay_work_pending(false);
+                        return vec![Reply {
+                            generation: request.generation,
+                            outcome: service
+                                .finish_replay_work(&request.command, Err(error.to_string())),
+                        }];
+                    }
+                };
+                service.set_replay_work_pending(true);
+                let target = *target;
+                let advance = self.advance.clone();
+                tokio::task::spawn_blocking(move || {
+                    advance(work, target, &|| stopping.cancelled())
+                        .map(|p| Finished::Advance(Box::new(p)))
+                })
+            }
+        };
         self.running = Some(Running {
             request: Some(request),
             cancel,
             worker,
         });
+        Vec::new()
     }
 
-    pub(super) async fn wait(&mut self) -> Result<PreparedReplay, String> {
+    pub(super) async fn wait(&mut self) -> Result<Finished, String> {
         let Some(running) = &mut self.running else {
             return std::future::pending().await;
         };
@@ -157,19 +230,39 @@ impl Preparations {
     pub(super) fn finish(
         &mut self,
         service: &mut BackendService,
-        prepared: Result<PreparedReplay, String>,
+        prepared: Result<Finished, String>,
     ) -> Vec<Reply> {
         let mut replies = Vec::with_capacity(1);
+        service.set_replay_work_pending(false);
         if let Some(running) = self.running.take()
             && let Some(request) = running.request
         {
             replies.push(Reply {
                 generation: request.generation,
-                outcome: service.finish_preparation(&request.command, prepared),
+                outcome: match request.intent {
+                    Intent::Open { .. } => service.finish_preparation(
+                        &request.command,
+                        prepared.and_then(|p| match p {
+                            Finished::Open(p) => Ok(*p),
+                            Finished::Advance(_) => {
+                                Err("unexpected replay worker result".to_owned())
+                            }
+                        }),
+                    ),
+                    Intent::Advance { .. } => service.finish_replay_work(
+                        &request.command,
+                        prepared.and_then(|p| match p {
+                            Finished::Advance(p) => Ok(*p),
+                            Finished::Open(_) => {
+                                Err("unexpected preparation worker result".to_owned())
+                            }
+                        }),
+                    ),
+                },
             });
         }
         // A cancelled worker must actually return before its replacement starts.
-        self.start();
+        replies.extend(self.start(service));
         replies
     }
 }

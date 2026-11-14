@@ -875,6 +875,172 @@ async fn pending_and_completed_open_retries_prepare_once_and_preserve_identity()
 }
 
 #[tokio::test]
+async fn blocked_forward_work_keeps_pause_reconnect_and_retry_delivery_responsive() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let release = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = release.clone();
+    let count = calls.clone();
+    let advance: Arc<preparing::Advance> = Arc::new(move |work, target, stop| {
+        count.fetch_add(1, Ordering::SeqCst);
+        while !gate.load(Ordering::SeqCst) && !stop() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        work.advance(target, stop)
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(dir.path()).unwrap();
+    let mut backend = service();
+    assert_eq!(
+        backend
+            .handle(&open("setup.open", &written.descriptor))
+            .unwrap()
+            .result
+            .status,
+        CommandStatus::Completed
+    );
+    let epoch = backend.stream_epoch().clone();
+    let request = |id, kind| {
+        let mut request = command(id, kind);
+        request.expected_stream_epoch = epoch.clone();
+        request
+    };
+    let (owner, task) = ExecutionHandle::spawn_workers_with_advance(
+        backend,
+        Arc::new(crate::service::PreparedReplay::prepare_cancellable),
+        Arc::new(crate::service::PendingSiteChange::persist),
+        advance,
+    );
+    let mut original = owner.connect(hello()).await.unwrap();
+    drop(next(&mut original).await);
+    let mut seek = request("blocked.seek", CommandType::Seek);
+    seek.arguments.seek_position_ns = Some(7_000_000_000);
+    owner
+        .command(original.generation, seek.clone())
+        .await
+        .unwrap();
+    wait_for(|| calls.load(Ordering::SeqCst) == 1).await;
+    owner
+        .command(
+            original.generation,
+            request("during.pause", CommandType::Pause),
+        )
+        .await
+        .unwrap();
+    let paused = next(&mut original).await;
+    assert!(paused.messages.iter().any(|m| matches!(m, LogicalMessage::CommandResult(r) if r.command_id.as_str()=="during.pause" && r.status==CommandStatus::Completed)));
+    assert!(paused.messages.iter().any(|m| matches!(m, LogicalMessage::Delta(d) if d.clock.replay_position_ns==Some(0) && d.clock.state==eew_protocol::ClockRunState::Paused)));
+    drop(paused);
+    let mut current = owner.connect(hello()).await.unwrap();
+    let initial = next(&mut current).await;
+    assert!(
+        initial.messages.iter().any(
+            |m| matches!(m, LogicalMessage::Snapshot(s) if s.clock.replay_position_ns==Some(0))
+        )
+    );
+    drop(initial);
+    // The pending request is owned by the backend; a reconnect retry only takes
+    // over its terminal receipt and cannot schedule another computation.
+    owner
+        .command(current.generation, seek.clone())
+        .await
+        .unwrap();
+    let mut conflict = seek.clone();
+    conflict.arguments.seek_position_ns = Some(8_000_000_000);
+    owner.command(current.generation, conflict).await.unwrap();
+    let rejected = next(&mut current).await;
+    assert!(
+        matches!(&rejected.messages[0], LogicalMessage::CommandResult(r) if r.status==CommandStatus::Rejected)
+    );
+    drop(rejected);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    release.store(true, Ordering::SeqCst);
+    let completed = next(&mut current).await;
+    assert_eq!(completed.messages.len(), 2);
+    assert!(
+        matches!(&completed.messages[0], LogicalMessage::Snapshot(s) if s.clock.replay_position_ns==Some(7_000_000_000))
+    );
+    assert!(
+        matches!(&completed.messages[1], LogicalMessage::CommandResult(r) if r.command_id==seek.command_id && r.status==CommandStatus::Completed)
+    );
+    drop(completed);
+    owner
+        .command(current.generation, seek.clone())
+        .await
+        .unwrap();
+    let retried = next(&mut current).await;
+    assert!(retried.messages.iter().any(|m| matches!(m, LogicalMessage::CommandResult(r) if r.command_id==seek.command_id && r.status==CommandStatus::Completed)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    drop(retried);
+    drop(original);
+    drop(current);
+    drop(owner);
+    let finished = task.await.unwrap();
+    assert_eq!(finished.position_ns(), 7_000_000_000);
+}
+
+#[tokio::test]
+async fn reset_and_shutdown_cancel_blocked_forward_work_without_late_adoption() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for reset in [true, false] {
+        let started = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let entered = started.clone();
+        let cancelled = stopped.clone();
+        let advance: Arc<preparing::Advance> = Arc::new(move |work, target, stop| {
+            entered.store(true, Ordering::SeqCst);
+            while !stop() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            cancelled.store(true, Ordering::SeqCst);
+            work.advance(target, stop)
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let written = crate::demo_session::write(dir.path()).unwrap();
+        let mut backend = service();
+        assert_eq!(
+            backend
+                .handle(&open("setup.open", &written.descriptor))
+                .unwrap()
+                .result
+                .status,
+            CommandStatus::Completed
+        );
+        let epoch = backend.stream_epoch().clone();
+        let (owner, task) = ExecutionHandle::spawn_workers_with_advance(
+            backend,
+            Arc::new(crate::service::PreparedReplay::prepare_cancellable),
+            Arc::new(crate::service::PendingSiteChange::persist),
+            advance,
+        );
+        let mut connection = owner.connect(hello()).await.unwrap();
+        drop(next(&mut connection).await);
+        let mut seek = command("cancel.seek", CommandType::Seek);
+        seek.expected_stream_epoch = epoch.clone();
+        seek.arguments.seek_position_ns = Some(7_000_000_000);
+        owner.command(connection.generation, seek).await.unwrap();
+        wait_for(|| started.load(Ordering::SeqCst)).await;
+        if reset {
+            let mut request = command("cancel.reset", CommandType::Reset);
+            request.expected_stream_epoch = epoch;
+            owner.command(connection.generation, request).await.unwrap();
+            let superseded = next(&mut connection).await;
+            assert!(superseded.messages.iter().any(|m| matches!(m, LogicalMessage::CommandResult(r) if r.command_id.as_str()=="cancel.seek" && r.status==CommandStatus::Superseded)));
+            drop(superseded);
+            let reset_result = next(&mut connection).await;
+            assert!(reset_result.messages.iter().any(|m| matches!(m, LogicalMessage::CommandResult(r) if r.command_id.as_str()=="cancel.reset" && r.status==CommandStatus::Completed)));
+            drop(reset_result);
+        }
+        drop(connection);
+        drop(owner);
+        let finished = task.await.unwrap();
+        wait_for(|| stopped.load(Ordering::SeqCst)).await;
+        assert_eq!(finished.position_ns(), 0);
+        assert_eq!(finished.clock().state, eew_protocol::ClockRunState::Paused);
+    }
+}
+
+#[tokio::test]
 async fn admitted_open_survives_connection_change_and_new_client_receives_only_new_state() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let started = Arc::new(AtomicBool::new(false));
@@ -919,8 +1085,8 @@ async fn admitted_open_survives_connection_change_and_new_client_receives_only_n
     drop(completed);
     owner.command(current.generation, step).await.unwrap();
     let advanced = next(&mut current).await;
-    let LogicalMessage::Delta(cut) = &advanced.messages[0] else {
-        panic!("native replay advance");
+    let LogicalMessage::Snapshot(cut) = &advanced.messages[0] else {
+        panic!("private replay cut publishes one complete snapshot");
     };
     let (sequence, clock) = (cut.sequence, cut.clock);
     assert_eq!(clock.replay_position_ns, Some(7_000_000_000));

@@ -240,7 +240,7 @@ impl BackendService {
         let mut outcome = self.rejection(
             command,
             ErrorCategory::CommandRejected,
-            "historical preparation superseded before activation",
+            "historical preparation or replay work superseded before adoption",
             Recoverability::RetrySameConnection,
         );
         outcome.result.status = CommandStatus::Superseded;
@@ -305,7 +305,7 @@ impl BackendService {
         self.replay_motor = prior.replay_motor.clone();
         let result = (|| {
             self.mode = BackendMode::ArchiveReplay;
-            self.session = Some(prepared.session);
+            self.session = Some(std::sync::Arc::new(prepared.session));
             self.archive_baseline = prepared.baseline;
             self.archive_detections = prepared.scheduled;
             self.detection_summary = Some(prepared.summary);

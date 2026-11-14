@@ -133,6 +133,15 @@ differ with navigation; rewind starts a fresh preview at its target. Restoring a
 saved checkpoint preserves its recorded evaluations. Complete historical policy
 equivalence, including backward reconstruction, remains unqualified.
 
+Paused forward archive seeks/steps use the same single blocking worker as replay
+preparation, with one latest queued replacement. The owner keeps serving control,
+reconnect and host lease expiry at the last committed replay position. It adopts
+one complete snapshot only if the starting product cut/epoch still matches;
+intervening changes refuse the result for a fresh request. Reset/shutdown cancel
+read-only work. Computation time remains separate from owner responsiveness.
+Running-playback settlement and backward reconstruction still execute on the
+owner and have no responsiveness qualification from this change.
+
 The checkpoint includes private site configuration and must remain private. Only
 persistent sites are supported in this mode; host-clock lifecycle/decision ledger
 options are separate. A software, input, site or state mismatch refuses recovery

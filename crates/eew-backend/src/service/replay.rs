@@ -79,7 +79,9 @@ impl BackendService {
         self.lifecycle.is_some()
             || self.decisions.is_some()
             || self.live_station.is_some()
-            || (self.replay_motor.is_some() && self.run_state == ClockRunState::Running)
+            || (!self.replay_work_pending
+                && self.replay_motor.is_some()
+                && self.run_state == ClockRunState::Running)
     }
 
     /// Service independent authorities and backend replay time in wire order.
@@ -99,6 +101,9 @@ impl BackendService {
     }
 
     fn drive_backend_replay(&mut self) -> Result<Option<Delta>, BackendError> {
+        if self.replay_work_pending {
+            return Ok(None);
+        }
         let Some(motor) = &mut self.replay_motor else {
             return Ok(None);
         };
@@ -164,6 +169,7 @@ impl BackendService {
         }
         let prior = if self.run_state == ClockRunState::Running
             && self.mode != eew_protocol::BackendMode::LiveShadow
+            && !self.replay_work_pending
         {
             match self.advance_to(prepared.target_at(now)) {
                 Ok(delta) => delta.or_else(|| Some(self.clock_delta())),
@@ -187,6 +193,21 @@ impl BackendService {
             motor.rate = self.rate;
             self.replay_motor = Some(motor);
         }
+    }
+
+    pub(super) fn prepare_worker_clock(&mut self) -> Result<Option<ReplayMotor>, BackendError> {
+        let Some(mut motor) = self.replay_motor.clone() else {
+            return Ok(None);
+        };
+        if let Err(error) = motor.rebase(self.position_ns, self.rate) {
+            self.run_state = ClockRunState::Paused;
+            return Err(error);
+        }
+        // Preserve accepted monotonic continuity even if a later adoption fails.
+        if let Some(current) = self.replay_motor.as_mut() {
+            current.last = motor.last;
+        }
+        Ok(Some(motor))
     }
 
     pub(super) fn rebase_replay(&mut self) -> Result<(), BackendError> {

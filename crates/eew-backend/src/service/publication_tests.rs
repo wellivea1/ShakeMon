@@ -15,7 +15,7 @@ fn products(backend: &BackendService) -> Vec<ProductEnvelope> {
     backend.store.products().into_iter().cloned().collect()
 }
 
-fn authored_policy_backend() -> BackendService {
+pub(super) fn authored_policy_backend() -> BackendService {
     use crate::site::policy::{PolicyConfig, PolicyLevel, PolicyProfile, PolicyRule};
     let directory = tempfile::tempdir().unwrap();
     let written = crate::demo_session::write(directory.path()).unwrap();
@@ -55,7 +55,10 @@ fn authored_policy_backend() -> BackendService {
     let mut verified = crate::historical::verify_file_path(&written.descriptor).unwrap();
     let archive = crate::read_session(&mut verified).unwrap();
     let mut backend = service();
-    backend.session = Some(super::OpenSession { verified, archive });
+    backend.session = Some(std::sync::Arc::new(super::OpenSession {
+        verified,
+        archive,
+    }));
     backend.mode = BackendMode::ArchiveReplay;
     let target = crate::site::motion::tests::site();
     backend
