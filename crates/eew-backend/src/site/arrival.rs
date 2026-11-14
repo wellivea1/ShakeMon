@@ -551,6 +551,7 @@ mod tests {
                 maximum_distance_km: 200.0,
                 refinement_rounds: 1,
                 maximum_evaluations: 2_000_000,
+                search_strategy: eew_source::SearchStrategy::CoarseConsensusV1,
             },
             availability_delay_nanos: 0,
             observation_window_nanos: 30_000_000_000,

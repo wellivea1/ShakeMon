@@ -127,7 +127,14 @@ fn error(reason: impl ToString) -> BackendError {
 /// Hash actual interpreted numeric bits, not a re-serialized decimal model.
 fn configuration_hash(config: &HistoricalSourceConfig) -> ContentHash {
     let mut hash = Sha256::new();
-    hash.update(b"eew-source-development-interpreted-config/1\0");
+    match config.fitting.search_strategy {
+        eew_source::SearchStrategy::CoarseConsensusV1 => {
+            hash.update(b"eew-source-development-interpreted-config/1\0");
+        }
+        eew_source::SearchStrategy::RefineSeedBeamV1 => {
+            hash.update(b"eew-source-development-interpreted-config/2\0refine_seed_beam_v1\0");
+        }
+    }
     let f = &config.fitting;
     let g = &f.grid;
     for text in [&f.model.model_id, &g.grid_id] {
@@ -1461,6 +1468,43 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn search_strategy_preserves_legacy_hash_and_binds_the_opt_in_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let original = serde_json::json!({
+            "fitting": {
+                "model": {"model_id":"authored","p_velocity_km_s":6.0,"s_velocity_km_s":3.5,"fractional_uncertainty":0.1},
+                "grid": {"grid_id":"authored","crs":"EPSG:4326","min_latitude_deg":34.0,"max_latitude_deg":36.0,"min_longitude_deg":-119.0,"max_longitude_deg":-117.0,"rows":5,"columns":5},
+                "fixed_depth_km":10.0,"residual_tolerance_s":0.3,"minimum_stations":4,
+                "maximum_hypotheses":4,"maximum_observations":64,"maximum_distance_km":200.0,
+                "refinement_rounds":1,"maximum_evaluations":100_000
+            },
+            "availability_delay_nanos":0,"observation_window_nanos":30_000_000_000_u64,
+            "event_lease_nanos":10_000_000_000_u64,"maximum_updates":64,
+            "maximum_total_evaluations":1_000_000
+        });
+        let mut config: HistoricalSourceConfig = serde_json::from_value(original.clone())?;
+        config.validate()?;
+        assert_eq!(serde_json::to_value(&config)?, original);
+        // Original /1 domain and the declared numeric bit sequence, calculated
+        // independently with SHA-256 and little-endian u64/f64 encodings.
+        let legacy = configuration_hash(&config);
+        assert_eq!(
+            legacy.to_hex(),
+            "e1329772ae2bf490096d0b4ca1d81fb6e5e00b10d7d1ceab784b17425762d86b"
+        );
+        config.fitting.search_strategy = eew_source::SearchStrategy::RefineSeedBeamV1;
+        assert_ne!(configuration_hash(&config), legacy);
+        let bytes = serde_json::to_vec(&config)?;
+        let restored: HistoricalSourceConfig = serde_json::from_slice(&bytes)?;
+        assert_eq!(restored, config);
+        assert_eq!(configuration_hash(&restored), configuration_hash(&config));
+        config.fitting.search_strategy = eew_source::SearchStrategy::CoarseConsensusV1;
+        assert_eq!(configuration_hash(&config), legacy);
+        assert_eq!(serde_json::to_value(&config)?, original);
+        Ok(())
+    }
+
+    #[test]
     fn assignment_overlap_drives_split_merge_cancel_and_expiry_without_resurrection()
     -> Result<(), Box<dyn std::error::Error>> {
         let point = GeoPoint::new(35.0, -118.0, 10.0)?;
@@ -1478,6 +1522,7 @@ mod tests {
                 maximum_distance_km: 200.0,
                 refinement_rounds: 1,
                 maximum_evaluations: 100_000,
+                search_strategy: eew_source::SearchStrategy::CoarseConsensusV1,
             },
             availability_delay_nanos: 0,
             observation_window_nanos: 30_000_000_000,

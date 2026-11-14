@@ -21,6 +21,22 @@ use eew_products::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Versioned search behavior; omission preserves the released coarse gate.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchStrategy {
+    #[default]
+    CoarseConsensusV1,
+    /// A bounded exploratory beam may refine points that are not yet accepted.
+    RefineSeedBeamV1,
+}
+
+impl SearchStrategy {
+    fn is_legacy(&self) -> bool {
+        *self == Self::CoarseConsensusV1
+    }
+}
+
 /// Explicit development model, scope, support and work limits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +51,9 @@ pub struct SourceConfig {
     pub maximum_distance_km: f64,
     pub refinement_rounds: u32,
     pub maximum_evaluations: u64,
+    /// Explicit opt-in; the legacy serialized configuration remains unchanged.
+    #[serde(default, skip_serializing_if = "SearchStrategy::is_legacy")]
+    pub search_strategy: SearchStrategy,
 }
 
 impl SourceConfig {
@@ -162,13 +181,13 @@ fn relative_seconds(time: UtcTimestamp, anchor: UtcTimestamp) -> f64 {
     (time.unix_nanos() - anchor.unix_nanos()) as f64 / 1_000_000_000.0
 }
 
-fn consensus(
+fn inferred_origins(
     position: GeoPoint,
     observations: &[&Observation],
     anchor: UtcTimestamp,
     config: &SourceConfig,
     evaluations: &mut u64,
-) -> Result<Option<Candidate>, SourceError> {
+) -> Result<Vec<(f64, usize)>, SourceError> {
     let mut origins = Vec::new();
     for (index, observation) in observations.iter().enumerate() {
         *evaluations = evaluations
@@ -194,6 +213,15 @@ fn consensus(
         a.0.total_cmp(&b.0)
             .then_with(|| observations[a.1].id.cmp(&observations[b.1].id))
     });
+    Ok(origins)
+}
+
+fn consensus(
+    position: GeoPoint,
+    observations: &[&Observation],
+    origins: &[(f64, usize)],
+    config: &SourceConfig,
+) -> Option<Candidate> {
     let mut best = None;
     for start in 0..origins.len() {
         let end = origins.partition_point(|entry| {
@@ -254,11 +282,107 @@ fn consensus(
             break;
         }
     }
-    Ok(best)
+    best
 }
 
 fn count_f64(count: usize) -> f64 {
     f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+// Part of RefineSeedBeamV1's declared algorithm, not an acceptance threshold.
+const EXPLORATORY_BEAM_WIDTH: usize = 4;
+
+#[derive(Clone)]
+struct ExplorationSeed {
+    position: GeoPoint,
+    spread: f64,
+    rms: f64,
+}
+
+fn seed_order(a: &ExplorationSeed, b: &ExplorationSeed) -> std::cmp::Ordering {
+    a.spread
+        .total_cmp(&b.spread)
+        .then_with(|| a.rms.total_cmp(&b.rms))
+        .then_with(|| {
+            a.position
+                .latitude_deg()
+                .total_cmp(&b.position.latitude_deg())
+        })
+        .then_with(|| {
+            a.position
+                .longitude_deg()
+                .total_cmp(&b.position.longitude_deg())
+        })
+}
+
+/// Find a promising origin cluster without claiming that it passes consensus.
+/// One representative per station prevents repeated channels/phases from
+/// manufacturing seed support. This ranking guides exploration only; the
+/// unchanged consensus function is the sole acceptance boundary.
+fn exploration_seed(
+    position: GeoPoint,
+    observations: &[&Observation],
+    origins: &[(f64, usize)],
+    minimum_stations: usize,
+) -> Option<ExplorationSeed> {
+    let mut best = None;
+    for start in 0..origins.len() {
+        let mut stations = BTreeSet::new();
+        let mut end = start;
+        while end < origins.len() && stations.len() < minimum_stations {
+            stations.insert(observations[origins[end].1].station_id.as_str());
+            end += 1;
+        }
+        if stations.len() < minimum_stations {
+            break;
+        }
+        let middle = (origins[start].0 + origins[end - 1].0) / 2.0;
+        let mut chosen: BTreeMap<&str, f64> = BTreeMap::new();
+        for &(origin, index) in &origins[start..end] {
+            let station = observations[index].station_id.as_str();
+            if chosen
+                .get(station)
+                .is_none_or(|old| (origin - middle).abs() < (*old - middle).abs())
+            {
+                chosen.insert(station, origin);
+            }
+        }
+        let mean = chosen.values().sum::<f64>() / count_f64(chosen.len());
+        let lower = chosen.values().copied().fold(f64::INFINITY, f64::min);
+        let upper = chosen.values().copied().fold(f64::NEG_INFINITY, f64::max);
+        let seed = ExplorationSeed {
+            position,
+            spread: upper - lower,
+            rms: (chosen
+                .values()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / count_f64(chosen.len()))
+            .sqrt(),
+        };
+        if best
+            .as_ref()
+            .is_none_or(|old| seed_order(&seed, old).is_lt())
+        {
+            best = Some(seed);
+        }
+    }
+    best
+}
+
+fn retain_seed(seeds: &mut Vec<ExplorationSeed>, seed: ExplorationSeed) {
+    if seeds.iter().any(|old| old.position == seed.position) {
+        return;
+    }
+    seeds.push(seed);
+    seeds.sort_by(seed_order);
+    seeds.truncate(EXPLORATORY_BEAM_WIDTH);
+}
+
+#[derive(Default)]
+struct SearchResult {
+    accepted: Option<Candidate>,
+    seeds: Vec<ExplorationSeed>,
 }
 
 fn search(
@@ -268,8 +392,9 @@ fn search(
     config: &SourceConfig,
     evaluations: &mut u64,
     deadline: Option<Instant>,
-) -> Result<Option<Candidate>, SourceError> {
-    let mut best = None;
+    collect_seeds: bool,
+) -> Result<SearchResult, SourceError> {
+    let mut result = SearchResult::default();
     for point in grid
         .cell_centers()
         .map_err(|_| SourceError::InvalidConfig("grid centers"))?
@@ -283,13 +408,101 @@ fn search(
             config.fixed_depth_km,
         )
         .map_err(|_| SourceError::InvalidConfig("source geometry"))?;
-        if let Some(candidate) = consensus(position, observations, anchor, config, evaluations)?
-            && best.as_ref().is_none_or(|old| better(&candidate, old))
+        let origins = inferred_origins(position, observations, anchor, config, evaluations)?;
+        if let Some(candidate) = consensus(position, observations, &origins, config)
+            && result
+                .accepted
+                .as_ref()
+                .is_none_or(|old| better(&candidate, old))
         {
-            best = Some(candidate);
+            result.accepted = Some(candidate);
+        }
+        if collect_seeds
+            && let Some(seed) =
+                exploration_seed(position, observations, &origins, config.minimum_stations)
+        {
+            retain_seed(&mut result.seeds, seed);
         }
     }
-    Ok(best)
+    Ok(result)
+}
+
+fn refinement_grid(
+    position: &GeoPoint,
+    lat_step: f64,
+    lon_step: f64,
+    config: &SourceConfig,
+) -> Result<Grid, SourceError> {
+    Grid::new(
+        "source-refinement",
+        (position.latitude_deg() - lat_step).max(config.grid.min_latitude_deg()),
+        (position.latitude_deg() + lat_step).min(config.grid.max_latitude_deg()),
+        (position.longitude_deg() - lon_step).max(config.grid.min_longitude_deg()),
+        (position.longitude_deg() + lon_step).min(config.grid.max_longitude_deg()),
+        11,
+        11,
+    )
+    .map_err(|_| SourceError::InvalidConfig("refinement grid"))
+}
+
+struct RefinedCandidate {
+    candidate: Candidate,
+    steps: (f64, f64),
+    rounds: u32,
+}
+
+/// Bounded heuristic fallback, not exhaustive search or calibrated coverage.
+/// At most four exploratory seeds survive each round; no seed is published.
+/// Every visited point shares the same charged origin calculation and exact
+/// acceptance test as legacy search. Exhausted work/deadlines propagate rather
+/// than returning an accepted prefix from an incomplete search round.
+fn refine_seeds(
+    mut seeds: Vec<ExplorationSeed>,
+    observations: &[&Observation],
+    anchor: UtcTimestamp,
+    config: &SourceConfig,
+    evaluations: &mut u64,
+    deadline: Option<Instant>,
+    mut steps: (f64, f64),
+) -> Result<Option<RefinedCandidate>, SourceError> {
+    for round in 0..config.refinement_rounds {
+        let mut accepted = None;
+        let mut next = Vec::new();
+        for seed in seeds {
+            let grid = refinement_grid(&seed.position, steps.0, steps.1, config)?;
+            let result = search(
+                &grid,
+                observations,
+                anchor,
+                config,
+                evaluations,
+                deadline,
+                true,
+            )?;
+            if let Some(candidate) = result.accepted
+                && accepted.as_ref().is_none_or(|old| better(&candidate, old))
+            {
+                accepted = Some(candidate);
+            }
+            for seed in result.seeds {
+                retain_seed(&mut next, seed);
+            }
+        }
+        steps.0 *= 2.0 / 11.0;
+        steps.1 *= 2.0 / 11.0;
+        if let Some(candidate) = accepted {
+            return Ok(Some(RefinedCandidate {
+                candidate,
+                steps,
+                rounds: round + 1,
+            }));
+        }
+        if next.is_empty() {
+            break;
+        }
+        seeds = next;
+    }
+    Ok(None)
 }
 
 #[expect(
@@ -417,32 +630,43 @@ fn associate_impl(
     while result.hypotheses.len() < config.maximum_hypotheses
         && available.len() >= config.minimum_stations
     {
-        let Some(mut best) = search(
+        let explore = config.search_strategy == SearchStrategy::RefineSeedBeamV1
+            && config.refinement_rounds > 0;
+        let coarse = search(
             &config.grid,
             &available,
             anchor,
             config,
             &mut result.evaluations,
             deadline,
-        )?
-        else {
-            break;
-        };
+            explore,
+        )?;
         let mut lat_step = (config.grid.max_latitude_deg() - config.grid.min_latitude_deg())
             / f64::from(config.grid.rows());
         let mut lon_step = (config.grid.max_longitude_deg() - config.grid.min_longitude_deg())
             / f64::from(config.grid.columns());
-        for _ in 0..config.refinement_rounds {
-            let grid = Grid::new(
-                "source-refinement",
-                (best.position.latitude_deg() - lat_step).max(config.grid.min_latitude_deg()),
-                (best.position.latitude_deg() + lat_step).min(config.grid.max_latitude_deg()),
-                (best.position.longitude_deg() - lon_step).max(config.grid.min_longitude_deg()),
-                (best.position.longitude_deg() + lon_step).min(config.grid.max_longitude_deg()),
-                11,
-                11,
-            )
-            .map_err(|_| SourceError::InvalidConfig("refinement grid"))?;
+        let (mut best, first_round) = if let Some(best) = coarse.accepted {
+            (best, 0)
+        } else if explore {
+            let Some(refined) = refine_seeds(
+                coarse.seeds,
+                &available,
+                anchor,
+                config,
+                &mut result.evaluations,
+                deadline,
+                (lat_step, lon_step),
+            )?
+            else {
+                break;
+            };
+            (lat_step, lon_step) = refined.steps;
+            (refined.candidate, refined.rounds)
+        } else {
+            break;
+        };
+        for _ in first_round..config.refinement_rounds {
+            let grid = refinement_grid(&best.position, lat_step, lon_step, config)?;
             if let Some(refined) = search(
                 &grid,
                 &available,
@@ -450,7 +674,10 @@ fn associate_impl(
                 config,
                 &mut result.evaluations,
                 deadline,
-            )? && better(&refined, &best)
+                false,
+            )?
+            .accepted
+                && better(&refined, &best)
             {
                 best = refined;
             }

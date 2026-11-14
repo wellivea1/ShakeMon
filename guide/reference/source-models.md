@@ -20,6 +20,36 @@ model scenarios. Direct station motion remains independent of source association
 > JSON examples show fields to add to an existing permitted session/configuration;
 > they are not complete historical-session descriptors.
 
+## Choose a development search strategy
+
+The default `coarse_consensus_v1` strategy refines only after a coarse grid point
+passes consensus. A valid source between coarse points can therefore remain
+undiscovered even when a finer search would satisfy the same acceptance rules.
+
+To explore that case, set this field **inside the existing `fitting` object**:
+
+```json
+{
+  "search_strategy": "refine_seed_beam_v1"
+}
+```
+
+This opt-in strategy keeps at most four promising exploratory positions and
+refines them within the existing round, evaluation and deadline limits. An
+exploratory position is never a published hypothesis: the original distinct-
+station, residual and distance tests still decide acceptance. Exhausted work
+refuses the complete result rather than publishing a partially searched answer.
+
+The option reaches the existing historical external-phase, historical system-pick
+and finite live source consumers. Omitting it preserves the legacy algorithm,
+serialized configuration and interpreted configuration hash. Selecting the new
+strategy produces different configuration authority; older readers reject an
+explicit strategy field they do not understand.
+
+The bounded search is a heuristic, not exhaustive coverage. An authored off-grid
+case demonstrates the repaired search behavior; it does not establish natural-
+event accuracy, false-event rates, calibration or an operational model choice.
+
 ## Fit sources from external phases
 
 Historical-session schema 4 adds an optional `source_development` configuration.

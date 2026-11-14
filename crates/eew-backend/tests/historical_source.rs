@@ -80,6 +80,7 @@ fn config() -> Result<HistoricalSourceConfig, Box<dyn Error>> {
             maximum_distance_km: 200.0,
             refinement_rounds: 3,
             maximum_evaluations: 2_000_000,
+            search_strategy: eew_source::SearchStrategy::CoarseConsensusV1,
         },
         availability_delay_nanos: 200_000_000,
         observation_window_nanos: 30_000_000_000,
@@ -204,6 +205,74 @@ fn fixture(
     fs::write(&path, serde_json::to_vec(&descriptor)?)?;
     Ok((dir, path, actual))
 }
+#[test]
+fn historical_source_consumes_opt_in_search_without_changing_legacy_admission()
+-> Result<(), Box<dyn Error>> {
+    let (_dir, path, actual) = fixture(false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    let fitting = &mut descriptor
+        .source_development
+        .as_mut()
+        .ok_or("source config")?
+        .fitting;
+    fitting.grid = Grid::new("source-authored", 34.5, 35.5, -118.5, -117.5, 2, 2)?;
+    fitting.refinement_rounds = 4;
+    for strategy in [
+        eew_source::SearchStrategy::CoarseConsensusV1,
+        eew_source::SearchStrategy::RefineSeedBeamV1,
+    ] {
+        descriptor
+            .source_development
+            .as_mut()
+            .ok_or("source config")?
+            .fitting
+            .search_strategy = strategy;
+        fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+        let mut backend = service()?;
+        let opened = backend.handle(&command(
+            &backend,
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some(path.display().to_string()),
+                ..Default::default()
+            },
+            "open-search-profile",
+        )?)?;
+        assert_eq!(
+            opened.result.status,
+            CommandStatus::Completed,
+            "{:?}",
+            opened.result
+        );
+        seek(&mut backend, 9_000_000_000, "seek-search-profile")?;
+        let products = backend.store().products();
+        let sources: Vec<_> = products
+            .iter()
+            .filter(|product| {
+                product.product_kind == ProductKind::SourceRevision
+                    && product.lifecycle.is_current()
+            })
+            .collect();
+        if strategy == eew_source::SearchStrategy::CoarseConsensusV1 {
+            assert!(
+                sources.is_empty(),
+                "legacy coarse grid has no accepted source"
+            );
+        } else {
+            assert_eq!(sources.len(), 1);
+            let source: SourceRevisionV2 = serde_json::from_value(sources[0].payload.clone())?;
+            assert!(
+                great_circle_km(source.geometry.hypocenter().ok_or("hypocenter")?, &actual) < 0.2
+            );
+            assert!(source.horizontal_uncertainty_km.is_none());
+            assert!(sources[0].lineage.iter().any(|input| input.kind
+                == eew_protocol::LineageKind::Configuration
+                && input.sha256.is_some()));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn backend_publishes_computed_source_at_modeled_availability_then_expires()
 -> Result<(), Box<dyn Error>> {
