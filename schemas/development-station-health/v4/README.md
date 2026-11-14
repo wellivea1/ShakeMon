@@ -1,4 +1,11 @@
-# Development live source health /4
+# Live development health: source processing (v4)
+
+[Contract index](../../../guide/reference/README.md) ·
+[Live-development guide](../../../guide/live-development.md)
+
+Use this payload to inspect the finite live source consumer's configuration,
+input support, work and publication state. Health counters describe the run;
+they do not establish source accuracy or qualified delivery latency.
 
 `eew.product.development-station-health/4` is used only when the explicit finite
 live source consumer is enabled. The

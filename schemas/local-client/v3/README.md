@@ -1,19 +1,27 @@
 # Local client protocol, version 3
 
-Version 3 is the bounded SC-RA-07 successor to the frozen version-1 and
-version-2 contracts. It adds one required backend publication boundary to each
-snapshot and delta. It changes no scientific payload or product-envelope
-schema, and it does not reinterpret any earlier message.
+[Contract index](../../../guide/reference/README.md) ·
+[Local-service guide](../../../guide/reference/local-service.md)
 
-The canonical prior schemas and vectors remain under `../v1/` and `../v2/`.
+This is the message format used by ShakeMon's background service and native
+console. Version 3 adds a required backend publication boundary to each snapshot
+and delta: it records when the prepared state message is admitted to the local
+writer, along with the clock's qualification.
+
+It is the bounded SC-RA-07 successor to the frozen version-1 and version-2
+contracts. Scientific payloads and the product envelope are unchanged; earlier
+messages keep their original meaning.
+
+The canonical prior schemas and vectors remain under [v1](../v1/README.md) and
+[v2](../v2/README.md).
 The Rust conformance suite executes all three versions. Current backend/console
 sessions use version 3; an older peer is refused during negotiation rather than
 being sent a field under an identity it already understands differently.
 
-```text
-protocol.schema.json        the messages, as JSON Schema 2020-12
-conformance-vectors.json    positive, negative, and reducer vectors
-```
+| Artifact | Contents |
+| --- | --- |
+| [protocol.schema.json](protocol.schema.json) | Messages in JSON Schema 2020-12 |
+| [conformance-vectors.json](conformance-vectors.json) | Positive, negative and reducer vectors |
 
 Both files are canonical. `crates/eew-protocol` implements them, and its
 conformance tests load the artifacts from this directory.
@@ -23,12 +31,12 @@ conformance tests load the artifacts from this directory.
 Each version-3 snapshot and delta requires
 `eew.local-client.backend-publication/1`:
 
-```text
-boundary       local_state_message_writer_admission
-at_utc         backend host UTC reading
-at_monotonic   process-monotonic reading from the backend service timeline
-utc_clock      qualification of UTC offset, uncertainty, and sync source
-```
+| Field | Meaning |
+| --- | --- |
+| `boundary` | `local_state_message_writer_admission` |
+| `at_utc` | Backend host UTC reading |
+| `at_monotonic` | Process-monotonic reading from the backend service timeline |
+| `utc_clock` | Qualification of UTC offset, uncertainty and synchronization source |
 
 The current daemon emits `host_unqualified`, with no estimated offset,
 uncertainty, or synchronization source. A `disciplined` clock is schema-valid
@@ -46,8 +54,9 @@ monotonic values or a client's local timer.
 
 ## What this does not measure
 
-This remains a local, unsigned protocol. The boundary is not the signed
-external `t_pub` defined by the evaluation plan. With unmonitored backend and
+The base protocol is local and unsigned; optional
+[development signing](../signed-v1/README.md) is a separate contract. This
+boundary is not a signed external publication timestamp. With unmonitored backend and
 client clocks, the console retains both UTC observations but reports one-way
 delivery as explicitly unavailable. It must not subtract the values or display
 a latency number.
