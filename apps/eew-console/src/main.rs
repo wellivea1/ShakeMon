@@ -602,6 +602,7 @@ struct Console {
     /// selection that meant something different depending on where it was made
     /// is a selection a user cannot rely on.
     selected_channel: Option<String>,
+    reveal_waveform_channel: bool,
     /// Exact original window identity; expiry does not leave its values visible.
     selected_motion: Option<eew_protocol::OpaqueId>,
     /// Original field identity and a held geographic point, independent of the
@@ -671,6 +672,7 @@ impl Console {
             presentations: Vec::new(),
             requests: requests::UiRequests::new(session_argument()),
             selected_channel: None,
+            reveal_waveform_channel: false,
             selected_motion: None,
             selected_field: None,
             field_pinned: None,
@@ -1945,6 +1947,7 @@ impl Console {
                         }
                         if let Some(channel) = motion_ui::inspector(ui, &self.projected, self.selected_motion.as_ref()) {
                             self.selected_channel = Some(channel);
+                            self.reveal_waveform_channel = true;
                             self.view = View::Waveforms;
                         }
                         if self.selected_motion.is_some() {
@@ -2113,61 +2116,7 @@ impl Console {
                     })
                 })
         });
-        let marker_status = waveform_view::marker_status_text(&markers, &traces, cursor);
-        ui.label(
-            RichText::new(format!("WAVEFORM MARKERS \u{2014} {marker_status}"))
-                .size(theme::SMALL_PT)
-                .color(paint(if markers.notices().is_empty() {
-                    neutral::TEXT_SECONDARY
-                } else {
-                    status::WARN
-                })),
-        );
-        ui.add_space(rhythm::LABEL_GAP);
-
-        let available = ui.available_rect_before_wrap();
-
-        let plot = VizRect::new(
-            available.min.x,
-            available.min.y,
-            available.width(),
-            waveform_view::required_height(traces.len()).max(available.height()),
-        );
-        // Reserve the canvas, then give each lane its own named interaction.
-        // Painter-only lanes otherwise emit no AccessKit nodes, and one canvas
-        // node cannot tell a keyboard or screen-reader user which channel its
-        // marker belongs to.
-        let focused_lane = waveform_view::interact_lanes(
-            ui,
-            available,
-            &traces,
-            &markers,
-            cursor,
-            &mut self.selected_channel,
-        );
-
-        let scene = waveform_view::build(
-            &traces,
-            &markers,
-            plot,
-            cursor,
-            self.selected_channel.as_deref(),
-        );
-        paint::paint_scene(ui.painter(), &scene);
-        if let Some(rect) = focused_lane {
-            ui.painter().rect_stroke(
-                rect.shrink(1.0),
-                0.0,
-                egui::Stroke::new(2.0_f32, paint(neutral::ACCENT)),
-                egui::StrokeKind::Inside,
-            );
-        }
-
-        // A provenance strip along the bottom, as the reference consoles put
-        // projection, sources, and version along theirs. Every surface in this
-        // console states the basis of its numbers; for a waveform that is the
-        // session it came from and the class of evidence that session is.
-        if let Some(session) = self.projected.session() {
+        let footer = self.projected.session().map(|session| {
             let evidence = session
                 .get("evidence_class")
                 .and_then(serde_json::Value::as_str)
@@ -2190,73 +2139,17 @@ impl Console {
                 // reported, not discovered by them.
                 strip.push_str(&format!(" \u{b7} {refused} record(s) refused"));
             }
-            ui.painter_at(available).text(
-                egui::pos2(available.min.x + 8.0, available.max.y - 6.0),
-                egui::Align2::LEFT_BOTTOM,
-                strip,
-                FontId::new(theme::SMALL_PT, FontFamily::Proportional),
-                paint(neutral::TEXT_SECONDARY),
-            );
-        }
-
-        // Labels in the reserved inset: channel, units, and what the trace
-        // actually is. A trace without its units is a shape, not a measurement.
-        let painter = ui.painter_at(available);
-        for (index, trace) in traces.iter().enumerate() {
-            let top = available.min.y + waveform_view::lane_top(index);
-            let selected = self.selected_channel.as_deref() == Some(trace.canonical_source);
-            painter.text(
-                egui::pos2(available.min.x + 8.0, top + 4.0),
-                egui::Align2::LEFT_TOP,
-                trace.canonical_source,
-                FontId::new(theme::SMALL_PT, FontFamily::Monospace),
-                paint(if selected {
-                    neutral::ACCENT
-                } else {
-                    neutral::TEXT_PRIMARY
-                }),
-            );
-            painter.text(
-                egui::pos2(available.min.x + 8.0, top + 20.0),
-                egui::Align2::LEFT_TOP,
-                format!(
-                    "{} \u{b7} {}",
-                    trace.viewport.units.as_deref().unwrap_or("unknown units"),
-                    match trace.viewport.reduction {
-                        eew_backend::Reduction::ExactSamples => "exact samples",
-                        eew_backend::Reduction::MinMaxEnvelope => "min/max envelope",
-                    }
-                ),
-                FontId::new(theme::SMALL_PT, FontFamily::Proportional),
-                paint(neutral::TEXT_SECONDARY),
-            );
-            if !trace.viewport.gaps.is_empty() {
-                painter.text(
-                    egui::pos2(available.min.x + 8.0, top + 36.0),
-                    egui::Align2::LEFT_TOP,
-                    format!("{} gap(s)", trace.viewport.gaps.len()),
-                    FontId::new(theme::SMALL_PT, FontFamily::Proportional),
-                    paint(status::WARN),
-                );
-            }
-            let visible = markers.visible_for(trace, cursor);
-            let detections = visible
-                .iter()
-                .filter(|marker| matches!(marker.kind, waveform_view::MarkerKind::Detection { .. }))
-                .count();
-            let picks = visible.len().saturating_sub(detections);
-            painter.text(
-                egui::pos2(available.min.x + 8.0, top + 52.0),
-                egui::Align2::LEFT_TOP,
-                format!("{detections} crossing \u{b7} {picks} pick onset"),
-                FontId::new(theme::SMALL_PT, FontFamily::Proportional),
-                paint(if visible.is_empty() {
-                    neutral::TEXT_TERTIARY
-                } else {
-                    status::INFO
-                }),
-            );
-        }
+            strip
+        });
+        waveform_view::show(
+            ui,
+            &traces,
+            &markers,
+            cursor,
+            &mut self.selected_channel,
+            &mut self.reveal_waveform_channel,
+            footer.as_deref(),
+        );
     }
 
     /// Admit each channel independently and retain unqueued display intent.
