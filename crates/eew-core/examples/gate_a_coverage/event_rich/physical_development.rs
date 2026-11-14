@@ -40,11 +40,18 @@ pub(super) const CONFIGURATION_IDENTITIES_V5: (&str, &str, &str) = (
     "eew-core/physical-detector-input-development/5",
     "eew.physical-detector-input-development-production/5",
 );
+pub(super) const CONFIGURATION_IDENTITIES_V6: (&str, &str, &str) = (
+    "eew.physical-detector-input-development-run-configuration/6",
+    "eew-core/physical-detector-input-development/6",
+    "eew.physical-detector-input-development-production/6",
+);
 
 pub(super) fn identities(
     configuration: &EventRichConfiguration,
 ) -> (&'static str, &'static str, &'static str) {
-    if configuration.schema_version == CONFIGURATION_IDENTITIES_V5.0 {
+    if configuration.schema_version == CONFIGURATION_IDENTITIES_V6.0 {
+        CONFIGURATION_IDENTITIES_V6
+    } else if configuration.schema_version == CONFIGURATION_IDENTITIES_V5.0 {
         CONFIGURATION_IDENTITIES_V5
     } else if configuration.schema_version == CONFIGURATION_IDENTITIES_V4.0 {
         CONFIGURATION_IDENTITIES_V4
@@ -72,6 +79,7 @@ pub(super) fn response_profile(
     match identities(configuration) {
         CONFIGURATION_IDENTITIES => eew_core::ResponseCorrectionProfile::LegacyV3,
         CONFIGURATION_IDENTITIES_V5 => eew_core::ResponseCorrectionProfile::CompensatedAnchorV5,
+        CONFIGURATION_IDENTITIES_V6 => eew_core::ResponseCorrectionProfile::NyquistRegularizedV6,
         _ => eew_core::ResponseCorrectionProfile::CompleteAnchorV4,
     }
 }
@@ -79,14 +87,17 @@ pub(super) fn response_profile(
 pub(super) fn uses_admitted_continuity(configuration: &EventRichConfiguration) -> bool {
     matches!(
         identities(configuration),
-        CONFIGURATION_IDENTITIES_V4 | CONFIGURATION_IDENTITIES_V5
+        CONFIGURATION_IDENTITIES_V4 | CONFIGURATION_IDENTITIES_V5 | CONFIGURATION_IDENTITIES_V6
     )
 }
 
 fn uses_compact_bases(configuration: &EventRichConfiguration) -> bool {
     matches!(
         identities(configuration),
-        CONFIGURATION_IDENTITIES_V3 | CONFIGURATION_IDENTITIES_V4 | CONFIGURATION_IDENTITIES_V5
+        CONFIGURATION_IDENTITIES_V3
+            | CONFIGURATION_IDENTITIES_V4
+            | CONFIGURATION_IDENTITIES_V5
+            | CONFIGURATION_IDENTITIES_V6
     )
 }
 
@@ -152,10 +163,13 @@ fn export_impl(
     let (configuration, configuration_sha256) =
         load_physical_development_configuration(&PathBuf::from(&fields[2]), &fields[3])?;
     if matches!(mode, ExportMode::Products | ExportMode::Diagnostics)
-        && identities(&configuration) != CONFIGURATION_IDENTITIES_V5
+        && !matches!(
+            identities(&configuration),
+            CONFIGURATION_IDENTITIES_V5 | CONFIGURATION_IDENTITIES_V6
+        )
     {
         return Err(
-            "physical station products require explicit development configuration /5".into(),
+            "physical station products require explicit development configuration /5 or /6".into(),
         );
     }
     let selected_run = if let Some(run_id) = fields.get(7) {
