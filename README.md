@@ -126,11 +126,12 @@ commands, rechecks the original descriptor and referenced bytes on restart, and
 resumes paused with a fresh transport epoch. Original scientific products, replay
 policy identities, hysteresis and expiry clocks retain their meanings.
 
-Policy history records the playback states actually visited. Changing step size,
-playback speed or seeking can change decisions and history; rewind starts a fresh
-preview. Restoring a saved checkpoint preserves its recorded evaluations. This
-interactive preview does not establish deterministic historical policy evaluation
-or reconstruct transitions that were never evaluated.
+Forward archive policy playback evaluates grouped field revisions and known lease
+deadlines, including those crossed by a seek. Visiting unchanged scientific input
+cannot renew its lease. Updates at arbitrary cuts and bounded history can still
+differ with navigation; rewind starts a fresh preview at its target. Restoring a
+saved checkpoint preserves its recorded evaluations. Complete historical policy
+equivalence, including backward reconstruction, remains unqualified.
 
 The checkpoint includes private site configuration and must remain private. Only
 persistent sites are supported in this mode; host-clock lifecycle/decision ledger

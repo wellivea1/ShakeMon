@@ -1913,6 +1913,8 @@ pub(crate) fn same_command(left: &Command, right: &Command) -> bool {
 }
 
 #[cfg(test)]
+mod policy_replay_tests;
+#[cfg(test)]
 mod publication_tests;
 
 mod publication;

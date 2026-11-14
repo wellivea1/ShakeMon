@@ -1635,7 +1635,7 @@ pub(crate) fn site_policy_preview(
         exact_field(
             ui,
             "Playback history",
-            "Forward archive playback evaluates grouped field revisions and known lease expiries. Rewind starts a new preview at its target. Bounded history and updates at visited cuts can still differ with navigation.",
+            "Forward seeks can retain crossed field revisions and known lease expiries. Older previews may omit crossed changes. Rewind starts a new preview at its target; bounded history and updates can differ with navigation.",
         );
         exact_field(ui, "Preview scope", &format!("{:?}", p.scope));
         exact_field(ui, "Evidence class", &format!("{:?}", p.evidence_class));

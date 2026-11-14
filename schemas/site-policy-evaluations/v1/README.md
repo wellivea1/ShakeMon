@@ -37,12 +37,18 @@ external alert delivery, calibrated policy or warning-time accuracy. The existin
 recorded evidence class and clock boundary apply. Warning and protective-action
 capabilities remain false. Post-event review cannot revise these original bodies.
 
-The current policy consumer is an interactive preview of visited playback states.
-It evaluates each published cut, including its retained hysteresis, rather than
-every scientific transition crossed by a step or seek. Step size, playback speed
-and navigation can therefore change both decisions and their recorded history;
-rewind starts a new preview authority. Restoring an explicitly saved checkpoint
-preserves its recorded evaluations; it does not reconstruct unevaluated earlier
-states. Native-product replay equivalence is not policy-history equivalence.
-Deterministic historical policy evaluation requires a separate domain timeline
-and cross-step/seek/cadence evidence and remains unimplemented.
+Forward archive playback evaluates each same-time group containing a direct-motion
+or source-prediction field revision, and services known lease deadlines. All bodies
+at one instant form one canonical input state. Intermediate owner work and real
+nominal-reference revisions share the existing publication transaction; only the
+final preview and companion are published as a pair. Refusal adopts no intermediate
+policy prefix. Rebinding unchanged scientific input at an arbitrary visited cut
+cannot renew its lease or resurrect its terminal episode.
+
+Rebind-only updates can still differ with navigation and consume bounded history
+slots. The omitted-record count therefore does not describe a complete semantic
+timeline. Rewind starts a fresh authority at its target; restoring a saved checkpoint
+preserves its recorded evaluations without inventing earlier ones. Existing /1
+readers and original records remain unchanged. Complete cross-navigation history
+equivalence, time-boundary coverage and backward reconstruction remain open;
+native-product replay equivalence alone cannot establish them.
