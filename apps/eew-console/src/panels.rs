@@ -171,29 +171,36 @@ pub fn map_notices(
     );
     let bottom = footer.response.rect.top() - rhythm::CONTROL_GAP;
     let top = (occupied_bottom + rhythm::CONTROL_GAP).min(bottom);
+    let height_id = ui.id().with("map-notice-content-height");
+    let measured_height = ui.data(|data| data.get_temp::<f32>(height_id));
+    let height = measured_height.unwrap_or(bottom - top).min(bottom - top);
     let notices = egui::Rect::from_min_max(
-        egui::pos2(chrome.left(), top),
+        egui::pos2(chrome.left(), bottom - height),
         egui::pos2(chrome.right(), bottom),
     );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(notices)
-            .layout(Layout::bottom_up(Align::LEFT)),
-        |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(notices));
-            let mut output = egui::ScrollArea::vertical()
-                .id_salt("map-notices")
-                .min_scrolled_height(0.0)
-                .max_height(notices.height())
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.with_layout(Layout::top_down(Align::LEFT), contents);
-                });
-            theme::keyboard_scroll(ui, &mut output, "Map notices");
-            output
-        },
-    )
-    .inner
+    let output = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(notices)
+                .layout(Layout::top_down(Align::LEFT)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(notices));
+                let mut output = egui::ScrollArea::vertical()
+                    .id_salt("map-notices")
+                    .min_scrolled_height(0.0)
+                    .max_height(notices.height())
+                    .auto_shrink([false, true])
+                    .show(ui, contents);
+                theme::keyboard_scroll(ui, &mut output, "Map notices");
+                output
+            },
+        )
+        .inner;
+    if measured_height != Some(output.content_size.y) {
+        ui.data_mut(|data| data.insert_temp(height_id, output.content_size.y));
+        ui.ctx().request_repaint();
+    }
+    output
 }
 
 /// States station products the map is holding but cannot place.
@@ -2399,6 +2406,23 @@ mod tests {
             for fixed in ["FIT", "1.00×", "EXPERIMENTAL", "DIRECT OBSERVED NOWCAST"] {
                 assert!(visible(&initial, fixed), "{fixed} clips at {size:?}");
             }
+            let watermark = initial
+                .shapes
+                .iter()
+                .find_map(|clipped| {
+                    if let egui::epaint::Shape::Text(text) = &clipped.shape
+                        && text.galley.job.text == "EXPERIMENTAL"
+                    {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or("missing experimental label")?;
+            assert!(
+                (notices.get().bottom() + rhythm::CONTROL_GAP - watermark.top()).abs() < 8.0,
+                "map notices lost their bottom alignment at {size:?}"
+            );
             if size.y > 300.0 {
                 for notice in [camera, context, unplaced] {
                     assert!(visible(&initial, notice), "{notice} clips at {size:?}");
