@@ -563,6 +563,60 @@ impl DetectorInputPipeline {
         self.assembler.has_pending(group)
     }
 
+    /// Explicit opt-in retirement of old quiescent metadata groups. Per-source
+    /// response/health/resampling state and the current group remain intact.
+    pub fn retire_superseded_metadata(
+        &mut self,
+        current: &ComponentGroupKey,
+    ) -> Result<Vec<crate::ComponentGroupRetirement>, DetectorInputPipelineError> {
+        if self.poisoned {
+            return Err(DetectorInputPipelineError::Poisoned);
+        }
+        let result = (|| {
+            let retired = self.assembler.retire_superseded_metadata(current)?;
+            for old in &retired {
+                self.coherence.reset_group(&old.group)?;
+            }
+            Ok(retired)
+        })();
+        if result.is_err() {
+            self.record_hard_failure()?;
+        }
+        result
+    }
+
+    /// Actual loss discards only this pipeline's pending/scientific state while
+    /// retaining closed sample progress and processing-clock ordering.
+    pub fn reset_preserving_closed_progress(
+        &mut self,
+    ) -> Result<usize, DetectorInputPipelineError> {
+        let result = (|| {
+            let discarded = self.assembler.reset_preserving_closed_progress()?;
+            self.health.reset()?;
+            self.correction.reset()?;
+            self.resampling.reset()?;
+            self.coherence.reset()?;
+            Ok(discarded)
+        })();
+        if result.is_err() {
+            self.record_hard_failure()?;
+        } else {
+            self.poisoned = false;
+        }
+        result
+    }
+
+    pub fn closed_progress(
+        &self,
+    ) -> Result<Vec<crate::ComponentGroupRetirement>, DetectorInputPipelineError> {
+        Ok(self.assembler.closed_progress()?)
+    }
+
+    #[must_use]
+    pub fn retirement_statistics(&self) -> (u64, usize) {
+        self.assembler.retirement_statistics()
+    }
+
     /// Flushes every pending component interval. The injected clock records both
     /// processing start and the completion instant visible to a downstream
     /// detector or picker.

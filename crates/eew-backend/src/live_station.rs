@@ -20,6 +20,9 @@ pub mod motion;
 pub mod nowcast;
 pub mod view;
 
+#[cfg(test)]
+mod retirement_natural;
+
 pub fn native_operation(product: &ProductEnvelope) -> eew_protocol::Operation {
     if product.lifecycle == eew_protocol::Lifecycle::Expired {
         eew_protocol::Operation::Expire
@@ -54,18 +57,44 @@ pub struct DevelopmentStationProcessor {
     motion: Option<motion::Publisher>,
     nowcast: Option<nowcast::Publisher>,
     source: Option<crate::source::live::Publisher>,
+    working_retirement: bool,
+    last_input_observation: Option<eew_core::ComponentInputObservation>,
 }
 
 impl DevelopmentStationProcessor {
-    pub fn new(mut producer: ProducerIdentity) -> Result<Self, crate::BackendError> {
+    pub fn new(producer: ProducerIdentity) -> Result<Self, crate::BackendError> {
+        Self::new_profile(producer, false)
+    }
+
+    pub fn new_with_working_retirement(
+        producer: ProducerIdentity,
+    ) -> Result<Self, crate::BackendError> {
+        Self::new_profile(producer, true)
+    }
+
+    fn new_profile(
+        mut producer: ProducerIdentity,
+        working_retirement: bool,
+    ) -> Result<Self, crate::BackendError> {
         let config = configuration()?;
-        let bytes = serde_json::to_vec(&(
-            "eew-backend/development-station-deadline/1",
-            config,
-            "component_release_policy:deadline",
-            StationProcessorConfig::unselected(),
-            eew_detect::recursive_sta_lta::Config::unselected(),
-        ))
+        let bytes = if working_retirement {
+            serde_json::to_vec(&(
+                "eew-backend/development-station-working-state/1",
+                config,
+                "component_release_policy:deadline",
+                "retire_superseded_metadata_and_preserve_closed_progress_v1",
+                StationProcessorConfig::unselected(),
+                eew_detect::recursive_sta_lta::Config::unselected(),
+            ))
+        } else {
+            serde_json::to_vec(&(
+                "eew-backend/development-station-deadline/1",
+                config,
+                "component_release_policy:deadline",
+                StationProcessorConfig::unselected(),
+                eew_detect::recursive_sta_lta::Config::unselected(),
+            ))
+        }
         .map_err(|error| failed(error.to_string()))?;
         let digest = format!("{:x}", Sha256::digest(bytes));
         producer.configuration_sha256 =
@@ -77,6 +106,8 @@ impl DevelopmentStationProcessor {
             motion: None,
             nowcast: None,
             source: None,
+            working_retirement,
+            last_input_observation: None,
             summary: Summary {
                 configuration_sha256: digest,
                 records_consumed: 0,
@@ -96,6 +127,11 @@ impl DevelopmentStationProcessor {
         authority: &str,
         start: eew_domain::UtcTimestamp,
     ) -> Result<(), crate::BackendError> {
+        if self.working_retirement {
+            return Err(failed(
+                "native working-state profile has no motion retirement consumer".to_owned(),
+            ));
+        }
         if self.motion.is_some() || self.summary.records_consumed != 0 {
             return Err(failed(
                 "motion requires a fresh station processor".to_owned(),
@@ -152,6 +188,11 @@ impl DevelopmentStationProcessor {
         authority: &str,
         start: eew_domain::UtcTimestamp,
     ) -> Result<(), crate::BackendError> {
+        if self.working_retirement {
+            return Err(failed(
+                "native working-state profile has no source retirement consumer".to_owned(),
+            ));
+        }
         if self.source.is_some() || self.summary.records_consumed != 0 {
             return Err(failed(
                 "source requires a fresh station processor".to_owned(),
@@ -177,6 +218,7 @@ impl DevelopmentStationProcessor {
         record: &Arc<NormalizedWaveformRecord>,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.last_input_observation = None;
         self.ensure_running()?;
         let mut withdrawals = Vec::new();
         if let Some(source) = self.source.as_mut() {
@@ -188,7 +230,11 @@ impl DevelopmentStationProcessor {
             self.admit(result)?;
         }
         let result = self.pipeline.ingest(record, clock);
-        let frames = self.admit(result.map(|result| result.into_frames()))?;
+        let admitted = self.admit(result)?;
+        if self.working_retirement {
+            self.last_input_observation = Some(admitted.observation().clone());
+        }
+        let frames = admitted.into_frames();
         self.summary.records_consumed = self.summary.records_consumed.saturating_add(1);
         let mut products = self.observe(frames, clock)?;
         if withdrawals.is_empty() {
@@ -237,6 +283,10 @@ impl DevelopmentStationProcessor {
     /// Discards pending component and detector/refinement state together.
     /// Original returned products remain immutable caller-owned records.
     pub fn invalidate(&mut self) -> Result<(), crate::BackendError> {
+        if self.working_retirement {
+            self.invalidate_preserving_closed_progress()?;
+            return Ok(());
+        }
         self.pipeline = DetectorInputPipeline::new(configuration()?);
         self.processor = station_processor()?;
         if let Some(motion) = self.motion.as_mut() {
@@ -251,6 +301,77 @@ impl DevelopmentStationProcessor {
         self.summary.failure = None;
         self.summary.continuity_resets = self.summary.continuity_resets.saturating_add(1);
         Ok(())
+    }
+
+    /// Opt-in native-only working-state owner. Motion/source tracks retain
+    /// their separate finite readers and require their own retirement consumer.
+    pub fn retire_superseded_metadata(
+        &mut self,
+        current: &eew_core::ComponentGroupKey,
+    ) -> Result<Vec<(eew_core::ComponentGroupRetirement, usize)>, crate::BackendError> {
+        if !self.working_retirement {
+            return Err(failed(
+                "native retirement requires its explicit working-state profile".to_owned(),
+            ));
+        }
+        if self.motion.is_some() || self.nowcast.is_some() || self.source.is_some() {
+            return Err(failed(
+                "native working-state retirement does not retire motion/source tracks".to_owned(),
+            ));
+        }
+        self.ensure_running()?;
+        let result = self.pipeline.retire_superseded_metadata(current);
+        let retired = self.admit(result)?;
+        Ok(retired
+            .into_iter()
+            .map(|old| {
+                let discarded = self.processor.retire_group(&old.group).unwrap_or(0);
+                (old, discarded)
+            })
+            .collect())
+    }
+
+    pub fn invalidate_preserving_closed_progress(&mut self) -> Result<usize, crate::BackendError> {
+        if !self.working_retirement {
+            return Err(failed(
+                "native progress-preserving reset requires its explicit working-state profile"
+                    .to_owned(),
+            ));
+        }
+        if self.motion.is_some() || self.nowcast.is_some() || self.source.is_some() {
+            return Err(failed(
+                "native working-state reset does not retire motion/source tracks".to_owned(),
+            ));
+        }
+        let result = self.pipeline.reset_preserving_closed_progress();
+        let discarded = self.admit(result)?;
+        self.processor = station_processor()?;
+        self.last_input_observation = None;
+        self.summary.failure = None;
+        self.summary.continuity_resets = self.summary.continuity_resets.saturating_add(1);
+        Ok(discarded)
+    }
+
+    pub fn closed_progress(
+        &self,
+    ) -> Result<Vec<eew_core::ComponentGroupRetirement>, crate::BackendError> {
+        self.pipeline
+            .closed_progress()
+            .map_err(|error| failed(error.to_string()))
+    }
+
+    pub fn working_state_statistics(&self) -> (u64, usize, usize, usize) {
+        let (retired, watermarks) = self.pipeline.retirement_statistics();
+        (
+            retired,
+            watermarks,
+            self.pipeline.statistics().component_assembly.tracked_groups,
+            self.processor.statistics().tracked_stations,
+        )
+    }
+
+    pub fn last_input_observation(&self) -> Option<&eew_core::ComponentInputObservation> {
+        self.last_input_observation.as_ref()
     }
 
     /// Resets after the daemon withdrew its admitted native motion cut.

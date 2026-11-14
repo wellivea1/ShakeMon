@@ -183,7 +183,56 @@ pub struct ComponentGroupKey {
     metadata_endpoint: EndpointId,
 }
 
+// A retirement frontier covers one delivery-bound instrument across metadata
+// documents. It does not establish equivalence across providers or responses.
+type DeliveryInstrumentKey = (
+    ProviderId,
+    EndpointId,
+    String,
+    String,
+    String,
+    String,
+    ProviderId,
+    EndpointId,
+);
+
+/// Closed sample-window progress retained after a metadata group is retired.
+/// The full original group is provenance; its whole-document hash is excluded
+/// from the bounded frontier key so a document refresh cannot reopen old time.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ComponentGroupRetirement {
+    pub group: ComponentGroupKey,
+    pub finalized_through: WindowIndex,
+    pub finalized_through_start_utc: UtcTimestamp,
+}
+
 impl ComponentGroupKey {
+    /// Delivery-bound instrument match, excluding metadata document packaging.
+    /// This is not a cross-provider physical or response equivalence decision.
+    #[must_use]
+    pub fn same_delivery_instrument(&self, other: &Self) -> bool {
+        self.waveform_provider == other.waveform_provider
+            && self.waveform_endpoint == other.waveform_endpoint
+            && self.network == other.network
+            && self.station == other.station
+            && self.location == other.location
+            && self.channel_family == other.channel_family
+            && self.metadata_provider == other.metadata_provider
+            && self.metadata_endpoint == other.metadata_endpoint
+    }
+
+    fn delivery_instrument(&self) -> DeliveryInstrumentKey {
+        (
+            self.waveform_provider.clone(),
+            self.waveform_endpoint.clone(),
+            self.network.clone(),
+            self.station.clone(),
+            self.location.clone(),
+            self.channel_family.clone(),
+            self.metadata_provider.clone(),
+            self.metadata_endpoint.clone(),
+        )
+    }
     /// The group a record belongs to.
     ///
     /// # Errors
@@ -1283,6 +1332,8 @@ pub struct ComponentAssembler {
     tracked_groups: BTreeSet<ComponentGroupKey>,
     tracked_streams: BTreeSet<ChannelStreamKey>,
     finalized_through: BTreeMap<ComponentGroupKey, FinalizedWindow>,
+    closed_progress: BTreeMap<DeliveryInstrumentKey, ComponentGroupRetirement>,
+    retired_groups: u64,
     stream_state: BTreeMap<ChannelStreamKey, StreamContinuityState>,
     recent_record_ids: BTreeSet<String>,
     recent_record_order: VecDeque<String>,
@@ -1311,6 +1362,8 @@ impl ComponentAssembler {
             tracked_groups: BTreeSet::new(),
             tracked_streams: BTreeSet::new(),
             finalized_through: BTreeMap::new(),
+            closed_progress: BTreeMap::new(),
+            retired_groups: 0,
             stream_state: BTreeMap::new(),
             recent_record_ids: BTreeSet::new(),
             recent_record_order: VecDeque::new(),
@@ -1412,7 +1465,23 @@ impl ComponentAssembler {
         // starting inside an already-finalized window used to pass this check
         // because its start was after the window's start, and it would then
         // reopen a window that had already been emitted.
-        let finalized = self.finalized_through.get(&group).copied();
+        let local = self.finalized_through.get(&group).copied();
+        let closed = self
+            .closed_progress
+            .get(&group.delivery_instrument())
+            .map(|progress| FinalizedWindow {
+                index: progress.finalized_through,
+                selected_start_utc: progress.finalized_through_start_utc,
+            });
+        let finalized = match (local, closed) {
+            (Some(local), Some(closed)) => Some(if local.index > closed.index {
+                local
+            } else {
+                closed
+            }),
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        };
         let remaining = match finalized {
             Some(finalized) => coverage
                 .into_iter()
@@ -1652,6 +1721,129 @@ impl ComponentAssembler {
         self.pending.keys().any(|key| &key.group == group)
     }
 
+    /// Retires only finalized, quiescent predecessors of an admitted replacement.
+    /// Keeps per-source continuity and the replacement's live state untouched.
+    /// Closed progress rejects old windows even after recent record IDs expire.
+    /// Callers must separately retire their downstream group-owned state.
+    pub fn retire_superseded_metadata(
+        &mut self,
+        current: &ComponentGroupKey,
+    ) -> Result<Vec<ComponentGroupRetirement>, ComponentAssemblyError> {
+        if !self.tracked_groups.contains(current) {
+            return Ok(Vec::new());
+        }
+        let retired: Vec<_> = self
+            .finalized_through
+            .iter()
+            .filter(|(group, _)| {
+                *group != current
+                    && group.same_delivery_instrument(current)
+                    && !self.has_pending(group)
+            })
+            .map(|(group, window)| ComponentGroupRetirement {
+                group: group.clone(),
+                finalized_through: window.index,
+                finalized_through_start_utc: window.selected_start_utc,
+            })
+            .collect();
+        if retired.is_empty() {
+            return Ok(retired);
+        }
+        let key = current.delivery_instrument();
+        if !self.closed_progress.contains_key(&key)
+            && self.closed_progress.len() >= self.config.max_tracked_groups
+        {
+            return Err(ComponentAssemblyError::TrackedGroupCapacityExceeded {
+                capacity: self.config.max_tracked_groups,
+            });
+        }
+        let count = self
+            .retired_groups
+            .checked_add(
+                u64::try_from(retired.len())
+                    .map_err(|_| ComponentAssemblyError::CounterOverflow)?,
+            )
+            .ok_or(ComponentAssemblyError::CounterOverflow)?;
+        for retirement in &retired {
+            Self::retain_closed(&mut self.closed_progress, retirement.clone());
+            self.tracked_groups.remove(&retirement.group);
+            self.finalized_through.remove(&retirement.group);
+        }
+        self.retired_groups = count;
+        Ok(retired)
+    }
+
+    /// Compact closed progress for a future replay/restart boundary. Pending
+    /// windows are absent: they have not produced finalized scientific evidence.
+    pub fn closed_progress(&self) -> Result<Vec<ComponentGroupRetirement>, ComponentAssemblyError> {
+        Ok(self.compact_closed_progress()?.into_values().collect())
+    }
+
+    #[must_use]
+    pub fn retirement_statistics(&self) -> (u64, usize) {
+        (self.retired_groups, self.closed_progress.len())
+    }
+
+    /// Explicit loss reset preserving finalized progress, counters and clock
+    /// ordering. Returns the number of discarded pending backing records.
+    /// This is not periodic healthy-state retirement or automatic restart.
+    pub fn reset_preserving_closed_progress(&mut self) -> Result<usize, ComponentAssemblyError> {
+        let progress = self.compact_closed_progress()?;
+        let resets = self
+            .counters
+            .state_resets
+            .checked_add(1)
+            .ok_or(ComponentAssemblyError::CounterOverflow)?;
+        let discarded = self.pending_record_window_refs.len();
+        self.closed_progress = progress;
+        self.pending.clear();
+        self.pending_record_window_refs.clear();
+        self.tracked_groups.clear();
+        self.tracked_streams.clear();
+        self.finalized_through.clear();
+        self.stream_state.clear();
+        self.recent_record_ids.clear();
+        self.recent_record_order.clear();
+        self.counters.state_resets = resets;
+        Ok(discarded)
+    }
+
+    fn retain_closed(
+        progress: &mut BTreeMap<DeliveryInstrumentKey, ComponentGroupRetirement>,
+        next: ComponentGroupRetirement,
+    ) {
+        let key = next.group.delivery_instrument();
+        if progress
+            .get(&key)
+            .is_none_or(|old| next.finalized_through > old.finalized_through)
+        {
+            progress.insert(key, next);
+        }
+    }
+
+    fn compact_closed_progress(
+        &self,
+    ) -> Result<BTreeMap<DeliveryInstrumentKey, ComponentGroupRetirement>, ComponentAssemblyError>
+    {
+        let mut progress = self.closed_progress.clone();
+        for (group, window) in &self.finalized_through {
+            Self::retain_closed(
+                &mut progress,
+                ComponentGroupRetirement {
+                    group: group.clone(),
+                    finalized_through: window.index,
+                    finalized_through_start_utc: window.selected_start_utc,
+                },
+            );
+            if progress.len() > self.config.max_tracked_groups {
+                return Err(ComponentAssemblyError::TrackedGroupCapacityExceeded {
+                    capacity: self.config.max_tracked_groups,
+                });
+            }
+        }
+        Ok(progress)
+    }
+
     /// Explicitly clears all continuity/deduplication state while preserving counters.
     ///
     /// A caller must surface this reset because records seen before it can no longer
@@ -1668,6 +1860,7 @@ impl ComponentAssembler {
         self.tracked_groups.clear();
         self.tracked_streams.clear();
         self.finalized_through.clear();
+        self.closed_progress.clear();
         self.stream_state.clear();
         self.recent_record_ids.clear();
         self.recent_record_order.clear();
@@ -4865,6 +5058,176 @@ mod tests {
         assert!(!channel.continuous_processing_eligible());
         assert!(channel.original_values().is_none());
         assert!(channel.physical_values().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn working_retirement_reuses_capacity_but_never_reopens_evicted_record_time()
+    -> Result<(), Box<dyn Error>> {
+        let config = ComponentAssemblyConfig::new(250_000_000, 16, 16, 8, 2, 3, 1)?;
+        let mut finite = ComponentAssembler::new(config);
+        let mut working = ComponentAssembler::new(config);
+        let mut original = None;
+        let mut finite_failed = false;
+        for second in 3..11_u8 {
+            let metadata = snapshot("RET01", &format!("document-{second}"), &zne_specs())?;
+            let record = normalized_record_in_second(
+                &metadata,
+                "RET01",
+                "HHZ",
+                second,
+                0,
+                100.0,
+                (0..100).collect(),
+                u64::from(second),
+                "retirement-test",
+            )?;
+            original.get_or_insert_with(|| record.clone());
+            let now = MonotonicTimestamp::from_nanos(u64::from(second) * 1_000_000_000);
+            if !finite_failed {
+                match finite.ingest(&record, now) {
+                    Ok(_) => {
+                        finite.finish()?;
+                    }
+                    Err(ComponentAssemblyError::TrackedGroupCapacityExceeded { capacity: 2 }) => {
+                        finite_failed = true
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            working.ingest(&record, now)?;
+            working.finish()?;
+            let current = ComponentGroupKey::for_record(&record)?;
+            working.retire_superseded_metadata(&current)?;
+            assert_eq!(working.statistics().tracked_groups, 1);
+            assert!(working.retirement_statistics().1 <= 1);
+        }
+        assert!(finite_failed, "the original lifetime cap must be exercised");
+        assert_eq!(working.retirement_statistics(), (7, 1));
+        let original = original.ok_or("original record")?;
+        assert!(
+            !working
+                .recent_record_ids
+                .contains(&original.capture().record_id)
+        );
+        let replay = working.ingest(&original, MonotonicTimestamp::from_nanos(20_000_000_000))?;
+        assert!(matches!(
+            replay.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert!(replay.emitted().is_empty());
+        assert_eq!(working.statistics().tracked_groups, 1);
+        // A different metadata document and fresh transport identity cannot make
+        // the same retired sample window fresh evidence either.
+        let metadata = snapshot("RET01", "fresh-document-old-time", &zne_specs())?;
+        let old_time = normalized_record_in_second(
+            &metadata,
+            "RET01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            900,
+            "new-session",
+        )?;
+        let replay = working.ingest(&old_time, MonotonicTimestamp::from_nanos(21_000_000_000))?;
+        assert!(matches!(
+            replay.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert_eq!(working.statistics().tracked_groups, 1);
+        let other_metadata = snapshot("OTHER", "independent-old-time", &zne_specs())?;
+        let other = normalized_record_in_second(
+            &other_metadata,
+            "OTHER",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            901,
+            "new-session",
+        )?;
+        let independent = working.ingest(&other, MonotonicTimestamp::from_nanos(22_000_000_000))?;
+        assert_eq!(
+            independent.observation().disposition,
+            ComponentInputDisposition::AcceptedPending
+        );
+        assert_eq!(working.statistics().tracked_groups, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_waits_for_pending_windows_and_loss_reset_preserves_only_closed_time()
+    -> Result<(), Box<dyn Error>> {
+        let config = ComponentAssemblyConfig::new(250_000_000, 16, 16, 8, 2, 6, 1)?;
+        let first_metadata = snapshot("RET02", "first", &zne_specs())?;
+        let next_metadata = snapshot("RET02", "next", &zne_specs())?;
+        let first = normalized_record_in_second(
+            &first_metadata,
+            "RET02",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            1,
+            "retirement",
+        )?;
+        let next = normalized_record_in_second(
+            &next_metadata,
+            "RET02",
+            "HHZ",
+            4,
+            0,
+            100.0,
+            (0..100).collect(),
+            2,
+            "retirement",
+        )?;
+        let mut assembler = ComponentAssembler::new(config);
+        assembler.ingest(&first, MonotonicTimestamp::from_nanos(0))?;
+        assembler.ingest(&next, MonotonicTimestamp::from_nanos(0))?;
+        let current = ComponentGroupKey::for_record(&next)?;
+        assert!(assembler.retire_superseded_metadata(&current)?.is_empty());
+        assert_eq!(assembler.statistics().pending_windows, 2);
+        assembler.advance_to(MonotonicTimestamp::from_nanos(250_000_000))?;
+        assert_eq!(assembler.retire_superseded_metadata(&current)?.len(), 1);
+        let pending = normalized_record_in_second(
+            &next_metadata,
+            "RET02",
+            "HHZ",
+            5,
+            0,
+            100.0,
+            (0..100).collect(),
+            3,
+            "retirement",
+        )?;
+        assembler.ingest(&pending, MonotonicTimestamp::from_nanos(300_000_000))?;
+        assert_eq!(assembler.reset_preserving_closed_progress()?, 1);
+        assert_eq!(assembler.statistics().tracked_groups, 0);
+        let progress = assembler.closed_progress()?;
+        assert_eq!(progress.len(), 1);
+        assert_eq!(
+            progress[0].finalized_through_start_utc,
+            next.admitted_miniseed().start_time_utc()
+        );
+        let replay = assembler.ingest(&first, MonotonicTimestamp::from_nanos(400_000_000))?;
+        assert!(matches!(
+            replay.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        let not_closed = assembler.ingest(&pending, MonotonicTimestamp::from_nanos(500_000_000))?;
+        assert_eq!(
+            not_closed.observation().disposition,
+            ComponentInputDisposition::AcceptedPending
+        );
+        assert!(matches!(
+            assembler.advance_to(MonotonicTimestamp::from_nanos(499_000_000)),
+            Err(ComponentAssemblyError::ProcessingClockMovedBackwards { .. })
+        ));
         Ok(())
     }
 

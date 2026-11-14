@@ -281,6 +281,7 @@ struct StationWorker {
     clock: Arc<AuthorityClock>,
     journal: Journal,
     authority: Arc<Authority>,
+    working_retirement: bool,
 }
 
 impl StationWorker {
@@ -290,7 +291,11 @@ impl StationWorker {
             self.runtime.invalidate_connection(&self.selected)?;
             self.observed_generation = generation;
             self.counters.generation_resets += 1;
-            self.journal.emit(json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":generation}));
+            let mut event = json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":generation});
+            if self.working_retirement {
+                event["closed_progress_snapshot"] = json!(self.runtime.summaries());
+            }
+            self.journal.emit(event);
         }
         Ok(())
     }
@@ -378,7 +383,14 @@ impl StationWorker {
             _ => self.counters.withheld_redundant += 1,
         }
         self.counters.native_products += update.products.len() as u64;
-        self.journal.emit(json!({"record_type":"station_delivery", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "normalization":normalization, "generation":self.observed_generation, "processing_started_at":started, "queue_residence_nanos":queue_age, "receipt_to_processing_nanos":receipt_to_processing, "sequence":admission.sequence, "disposition":update.disposition, "failure":update.failure, "products":update.products}));
+        for (retirement, discarded) in &update.retired_groups {
+            self.journal.emit(json!({"record_type":"metadata_group_retired","network":self.key.network(),"station":self.key.station(),"closed_progress":retirement,"pending_refinements_discarded":discarded}));
+        }
+        let mut event = json!({"record_type":"station_delivery", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "normalization":normalization, "generation":self.observed_generation, "processing_started_at":started, "queue_residence_nanos":queue_age, "receipt_to_processing_nanos":receipt_to_processing, "sequence":admission.sequence, "disposition":update.disposition, "failure":update.failure, "products":update.products});
+        if self.working_retirement {
+            event["input_observation"] = json!(update.input_observation);
+        }
+        self.journal.emit(event);
         Ok(())
     }
 
@@ -396,6 +408,9 @@ impl StationWorker {
         }
         if self.authority.failure().is_none() {
             for (_, update) in updates {
+                for (retirement, discarded) in &update.retired_groups {
+                    self.journal.emit(json!({"record_type":"metadata_group_retired","network":self.key.network(),"station":self.key.station(),"closed_progress":retirement,"pending_refinements_discarded":discarded}));
+                }
                 if finish || !update.products.is_empty() || update.failure.is_some() {
                     self.counters.native_products += update.products.len() as u64;
                     self.journal.emit(json!({"record_type":if finish {"station_finished"} else {"station_advanced"}, "network":self.key.network(), "station":self.key.station(), "generation":generation, "failure":update.failure, "products":update.products}));
@@ -558,6 +573,7 @@ fn prepare(
     config: &RegionalConfig,
     context: &ConfigValidationContext,
     started_at: ClockReading,
+    working_retirement: bool,
 ) -> Result<Vec<PreparedConnection>> {
     validate_shape(config)?;
     let mut ids = BTreeSet::new();
@@ -676,11 +692,12 @@ fn prepare(
         for (index, bytes) in originals.iter().enumerate() {
             diagnostics.write_immutable(&format!("station-profile-{index}.toml"), bytes)?;
         }
-        persist(
-            diagnostics.as_ref(),
-            "start.json",
-            &json!({"schema_version":"eew.development-regional.start/1", "execution_mode":"development_regional_provider", "connection":id, "started_at":started_at, "descriptor_sha256":hash(descriptor), "original_profile_sha256":originals.iter().map(|b|hash(b)).collect::<Vec<_>>(), "provider_id":profile.provider_id(), "endpoint_id":profile.endpoint_id(), "subscriptions":profile.session().subscriptions().iter().map(|s|json!({"station":wire_station(s.key()),"selectors":s.selectors()})).collect::<Vec<_>>(), "capture_root_owner":"first original profile in this connection; other original run paths are not created", "receipt_clock_quality":"unqualified_host_utc", "raw_record_evidence_class":"component_only", "complete_exposure":false, "warning_capability":false, "restart_policy":"new run directories required; durable resume within this run only"}),
-        )?;
+        let mut start = json!({"schema_version":"eew.development-regional.start/1", "execution_mode":"development_regional_provider", "connection":id, "started_at":started_at, "descriptor_sha256":hash(descriptor), "original_profile_sha256":originals.iter().map(|b|hash(b)).collect::<Vec<_>>(), "provider_id":profile.provider_id(), "endpoint_id":profile.endpoint_id(), "subscriptions":profile.session().subscriptions().iter().map(|s|json!({"station":wire_station(s.key()),"selectors":s.selectors()})).collect::<Vec<_>>(), "capture_root_owner":"first original profile in this connection; other original run paths are not created", "receipt_clock_quality":"unqualified_host_utc", "raw_record_evidence_class":"component_only", "complete_exposure":false, "warning_capability":false, "restart_policy":"new run directories required; durable resume within this run only"});
+        if working_retirement {
+            start["schema_version"] = json!("eew.development-regional.start/2");
+            start["working_state_policy"] = json!("retire_superseded_metadata_v1");
+        }
+        persist(diagnostics.as_ref(), "start.json", &start)?;
         let storage = Arc::new(FilesystemCaptureStorage::new(
             configs[0].capture_directory(),
         )?);
@@ -824,7 +841,19 @@ pub async fn run(
     context: &ConfigValidationContext,
     producer: ProducerIdentity,
     clock: Arc<dyn Clock>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Value> {
+    run_selected(path, context, producer, clock, shutdown, false).await
+}
+
+/// Explicit native retirement, without checkpoint or same-authority restart.
+pub async fn run_selected(
+    path: &Path,
+    context: &ConfigValidationContext,
+    producer: ProducerIdentity,
+    clock: Arc<dyn Clock>,
     mut shutdown: watch::Receiver<bool>,
+    working_retirement: bool,
 ) -> Result<Value> {
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
@@ -841,7 +870,13 @@ pub async fn run(
         authority: authority.clone(),
     });
     let started_at = clock.now()?;
-    let groups = prepare(&descriptor, &config, context, started_at)?;
+    let groups = prepare(
+        &descriptor,
+        &config,
+        context,
+        started_at,
+        working_retirement,
+    )?;
     let primary = groups[0].diagnostics.clone();
     // Retain original metadata bytes alongside their pinned descriptor provenance.
     for (index, metadata) in config.metadata.iter().enumerate() {
@@ -872,7 +907,12 @@ pub async fn run(
         minimum_free,
         authority.clone(),
     )?;
-    journal.emit(json!({"record_type":"header", "schema_version":DEVELOPMENT_REGIONAL_SCHEMA, "descriptor_sha256":hash(&descriptor), "started_at":started_at, "scientific_workers":SCIENTIFIC_WORKERS, "station_queue_capacity":config.station_queue_capacity, "clock_boundary":"real host receipt and processing monotonic boundaries; UTC unqualified", "evidence_class":"component_only", "continuous_runtime":false, "warning_capability":false}));
+    let mut header = json!({"record_type":"header", "schema_version":DEVELOPMENT_REGIONAL_SCHEMA, "descriptor_sha256":hash(&descriptor), "started_at":started_at, "scientific_workers":SCIENTIFIC_WORKERS, "station_queue_capacity":config.station_queue_capacity, "clock_boundary":"real host receipt and processing monotonic boundaries; UTC unqualified", "evidence_class":"component_only", "continuous_runtime":false, "warning_capability":false});
+    if working_retirement {
+        header["schema_version"] = json!("eew.development-regional/2");
+        header["working_state_policy"] = json!("retire_superseded_metadata_v1");
+    }
+    journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes = BTreeMap::new();
     let mut workers = Vec::new();
@@ -889,10 +929,12 @@ pub async fn run(
                 Err(error) => Some(Err(error)),
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let runtime = RegionalStationRuntime::new(
-            vec![(key.clone(), station.selected_connection.clone())],
-            producer.clone(),
-        )?;
+        let assignments = vec![(key.clone(), station.selected_connection.clone())];
+        let runtime = if working_retirement {
+            RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?
+        } else {
+            RegionalStationRuntime::new(assignments, producer.clone())?
+        };
         let worker = StationWorker {
             key: key.clone(),
             selected: station.selected_connection.clone(),
@@ -906,6 +948,7 @@ pub async fn run(
             clock: clock.clone(),
             journal: journal.clone(),
             authority: authority.clone(),
+            working_retirement,
         };
         routes.insert(
             wire_station(&key),
@@ -992,7 +1035,11 @@ pub async fn run(
     } else {
         "stopped"
     };
-    let result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    if working_retirement {
+        result["schema_version"] = json!("eew.development-regional.result/2");
+        result["working_state_policy"] = json!("retire_superseded_metadata_v1");
+    }
     let persisted = result.clone();
     tokio::task::spawn_blocking(move || persist(primary.as_ref(), "result.json", &persisted))
         .await??;

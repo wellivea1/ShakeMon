@@ -20,6 +20,7 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 mod serve;
 
 #[derive(Debug, Parser)]
+#[command(group(clap::ArgGroup::new("regional_input").args(["recorded_regional", "development_regional"])))]
 #[command(
     name = "eewd",
     version,
@@ -47,6 +48,11 @@ struct Cli {
     /// Real transport clocks remain unqualified; no warning delivery or restart resume.
     #[arg(long, conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
     development_regional: Option<PathBuf>,
+
+    /// Retire closed superseded native metadata groups and preserve late-input
+    /// frontiers across loss resets. Still finite; no checkpoint restart support.
+    #[arg(long, requires = "regional_input")]
+    regional_working_state: bool,
 
     /// Execute one explicitly configured finite development provider capture.
     #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
@@ -190,12 +196,13 @@ async fn run(cli: Cli) -> Result<()> {
                 stop.send_replace(true);
             }
         });
-        let result = eewd::development_regional::run(
+        let result = eewd::development_regional::run_selected(
             path,
             &context,
             serve::development_producer()?,
             Arc::new(eew_core::SystemClock::new()),
             shutdown,
+            cli.regional_working_state,
         )
         .await;
         interrupt.abort();
@@ -216,7 +223,12 @@ async fn run(cli: Cli) -> Result<()> {
             .recorded_regional_output
             .as_ref()
             .context("recorded regional output is required")?;
-        let summary = eewd::recorded_regional::run(path, output, serve::development_producer()?)?;
+        let summary = eewd::recorded_regional::run_selected(
+            path,
+            output,
+            serve::development_producer()?,
+            cli.regional_working_state,
+        )?;
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -443,6 +455,35 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn working_retirement_requires_an_explicit_regional_consumer() {
+        assert!(Cli::try_parse_from(["eewd", "--regional-working-state"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--development-regional",
+                "private.json",
+                "--regional-working-state"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--recorded-regional",
+                "private.json",
+                "--recorded-regional-output",
+                "new.jsonl",
+                "--regional-working-state"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["eewd", "--development-capture", "--regional-working-state"])
+                .is_err()
+        );
+    }
 
     #[test]
     fn regional_provider_mode_is_explicit_and_excludes_other_daemon_modes() {

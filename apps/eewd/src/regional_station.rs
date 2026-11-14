@@ -23,6 +23,99 @@ struct Station {
     processor: DevelopmentStationProcessor,
     latest: BTreeMap<String, Arc<NormalizedWaveformRecord>>,
     failure: Option<String>,
+    working: Option<WorkingState>,
+}
+
+#[derive(Default)]
+struct WorkingState {
+    current: Vec<(eew_core::ComponentGroupKey, eew_domain::UtcTimestamp)>,
+    discarded_refinements: u64,
+    discarded_pending_records: u64,
+    late_or_duplicate_inputs_withheld: u64,
+}
+
+impl Station {
+    fn observe_group(&mut self, record: &NormalizedWaveformRecord) -> Result<()> {
+        let Some(working) = &mut self.working else {
+            return Ok(());
+        };
+        if self
+            .processor
+            .last_input_observation()
+            .is_some_and(|observation| {
+                matches!(
+                    observation.disposition,
+                    eew_core::ComponentInputDisposition::Late { .. }
+                        | eew_core::ComponentInputDisposition::Duplicate
+                )
+            })
+        {
+            working.late_or_duplicate_inputs_withheld =
+                working.late_or_duplicate_inputs_withheld.saturating_add(1);
+            return Ok(());
+        }
+        let group = eew_core::ComponentGroupKey::for_record(record)?;
+        let end = record.admitted_miniseed().expected_next_sample_time_utc();
+        if let Some((current, last)) = working
+            .current
+            .iter_mut()
+            .find(|(current, _)| current.same_delivery_instrument(&group))
+        {
+            if end > *last {
+                *current = group;
+                *last = end;
+            }
+        } else {
+            ensure!(
+                working.current.len() < MAX_STATION_CHANNELS,
+                "station current instrument capacity"
+            );
+            working.current.push((group, end));
+        }
+        Ok(())
+    }
+
+    fn retire_metadata(&mut self) -> Result<Vec<(eew_core::ComponentGroupRetirement, usize)>> {
+        let Some(working) = &mut self.working else {
+            return Ok(Vec::new());
+        };
+        let mut retired = Vec::new();
+        for (current, _) in &working.current {
+            let result = self.processor.retire_superseded_metadata(current)?;
+            working.discarded_refinements = working.discarded_refinements.saturating_add(
+                result
+                    .iter()
+                    .map(|(_, pending)| *pending as u64)
+                    .sum::<u64>(),
+            );
+            retired.extend(result);
+        }
+        Ok(retired)
+    }
+
+    fn invalidate(&mut self) -> Result<()> {
+        if let Some(working) = &mut self.working {
+            let discarded = self.processor.invalidate_preserving_closed_progress()?;
+            working.discarded_pending_records = working
+                .discarded_pending_records
+                .saturating_add(discarded as u64);
+            working.current.clear();
+        } else {
+            self.processor.invalidate()?;
+        }
+        Ok(())
+    }
+
+    fn working_summary(&self) -> Option<serde_json::Value> {
+        self.working.as_ref().map(|working| {
+            let (retired,watermarks,component_groups,groups) = self.processor.working_state_statistics();
+            let (closed,failure) = match self.processor.closed_progress() {
+                Ok(progress) => (Some(progress),None),
+                Err(error) => (None,Some(error.to_string())),
+            };
+            serde_json::json!({"policy":"retire_superseded_metadata_v1", "retired_metadata_groups":retired,"retained_watermarks":watermarks,"tracked_component_groups":component_groups,"tracked_station_groups":groups,"discarded_pending_refinements":working.discarded_refinements,"discarded_pending_records":working.discarded_pending_records,"late_or_duplicate_inputs_withheld":working.late_or_duplicate_inputs_withheld,"last_input_observation":self.processor.last_input_observation(),"closed_progress":closed,"progress_failure":failure,"restart_supported":false})
+        })
+    }
 }
 
 pub struct RegionalStationRuntime {
@@ -45,12 +138,22 @@ pub struct RegionalStationUpdate {
     pub disposition: RegionalDeliveryDisposition,
     pub products: Vec<ProductEnvelope>,
     pub failure: Option<String>,
+    pub retired_groups: Vec<(eew_core::ComponentGroupRetirement, usize)>,
+    pub input_observation: Option<eew_core::ComponentInputObservation>,
 }
 
 impl RegionalStationRuntime {
     pub fn new(
         assignments: Vec<(SeedLinkStationKey, String)>,
         producer: ProducerIdentity,
+    ) -> Result<Self> {
+        Self::new_profile(assignments, producer, false)
+    }
+
+    fn new_profile(
+        assignments: Vec<(SeedLinkStationKey, String)>,
+        producer: ProducerIdentity,
+        working_retirement: bool,
     ) -> Result<Self> {
         ensure!(
             !assignments.is_empty() && assignments.len() <= MAX_REGIONAL_STATIONS,
@@ -67,9 +170,14 @@ impl RegionalStationRuntime {
                 key,
                 Station {
                     connection,
-                    processor: DevelopmentStationProcessor::new(producer.clone())?,
+                    processor: if working_retirement {
+                        DevelopmentStationProcessor::new_with_working_retirement(producer.clone())?
+                    } else {
+                        DevelopmentStationProcessor::new(producer.clone())?
+                    },
                     latest: BTreeMap::new(),
                     failure: None,
+                    working: working_retirement.then(WorkingState::default),
                 },
             );
         }
@@ -78,6 +186,15 @@ impl RegionalStationRuntime {
             last_clock: None,
             authority_failure: None,
         })
+    }
+
+    /// Explicit native-only working policy; the finite constructor is unchanged.
+    /// Original raw captures/products remain caller-owned immutable history.
+    pub fn new_with_working_retirement(
+        assignments: Vec<(SeedLinkStationKey, String)>,
+        producer: ProducerIdentity,
+    ) -> Result<Self> {
+        Self::new_profile(assignments, producer, true)
     }
 
     fn observe_clock(&mut self, clock: &dyn Clock) -> Result<()> {
@@ -147,6 +264,8 @@ impl RegionalStationRuntime {
                 disposition,
                 products: Vec::new(),
                 failure: None,
+                retired_groups: Vec::new(),
+                input_observation: None,
             });
         }
         if !station.latest.contains_key(&channel) && station.latest.len() >= MAX_STATION_CHANNELS {
@@ -157,11 +276,28 @@ impl RegionalStationRuntime {
         } else {
             match station.processor.ingest(&record, &clock) {
                 Ok(products) => {
-                    station.latest.insert(channel, record);
-                    RegionalStationUpdate {
-                        disposition: RegionalDeliveryDisposition::Processed,
-                        products,
-                        failure: None,
+                    match station
+                        .observe_group(&record)
+                        .and_then(|()| station.retire_metadata())
+                    {
+                        Ok(retired_groups) => {
+                            station.latest.insert(channel, record);
+                            RegionalStationUpdate {
+                                disposition: RegionalDeliveryDisposition::Processed,
+                                products,
+                                failure: None,
+                                retired_groups,
+                                input_observation: station
+                                    .processor
+                                    .last_input_observation()
+                                    .cloned(),
+                            }
+                        }
+                        Err(error) => {
+                            station.failure = Some(error.to_string());
+                            station.latest.clear();
+                            station_failure(&error.to_string())
+                        }
                     }
                 }
                 Err(error) => {
@@ -183,7 +319,7 @@ impl RegionalStationRuntime {
             .values_mut()
             .filter(|s| s.connection == connection)
         {
-            station.processor.invalidate()?;
+            station.invalidate()?;
             station.latest.clear();
             station.failure = None;
         }
@@ -210,10 +346,19 @@ impl RegionalStationRuntime {
                     station.processor.advance(&clock)
                 };
                 let update = match result {
-                    Ok(products) => RegionalStationUpdate {
-                        disposition: RegionalDeliveryDisposition::Processed,
-                        products,
-                        failure: None,
+                    Ok(products) => match station.retire_metadata() {
+                        Ok(retired_groups) => RegionalStationUpdate {
+                            disposition: RegionalDeliveryDisposition::Processed,
+                            products,
+                            failure: None,
+                            retired_groups,
+                            input_observation: None,
+                        },
+                        Err(error) => {
+                            station.failure = Some(error.to_string());
+                            station.latest.clear();
+                            station_failure(&error.to_string())
+                        }
                     },
                     Err(error) => {
                         station.failure = Some(error.to_string());
@@ -237,6 +382,7 @@ impl RegionalStationRuntime {
                 selected_connection: station.connection.clone(),
                 processing: station.processor.summary().clone(),
                 runtime_failure: station.failure.clone(),
+                working_state: station.working_summary(),
             })
             .collect()
     }
@@ -249,6 +395,8 @@ pub struct RegionalStationSummary {
     pub selected_connection: String,
     pub processing: eew_backend::live_station::Summary,
     pub runtime_failure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_state: Option<serde_json::Value>,
 }
 
 fn station_failure(reason: &str) -> RegionalStationUpdate {
@@ -256,6 +404,8 @@ fn station_failure(reason: &str) -> RegionalStationUpdate {
         disposition: RegionalDeliveryDisposition::StationFailed,
         products: Vec::new(),
         failure: Some(reason.to_owned()),
+        retired_groups: Vec::new(),
+        input_observation: None,
     }
 }
 

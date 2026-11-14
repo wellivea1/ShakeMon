@@ -154,6 +154,16 @@ fn frames(stations: &[&str], seconds: u8) -> Result<Vec<Vec<u8>>, Box<dyn Error>
 #[tokio::test]
 async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failure()
 -> Result<(), Box<dyn Error>> {
+    run_daemon_case(false).await
+}
+
+#[tokio::test]
+async fn explicit_working_policy_uses_the_actual_provider_consumer_without_restart_authority()
+-> Result<(), Box<dyn Error>> {
+    run_daemon_case(true).await
+}
+
+async fn run_daemon_case(working_retirement: bool) -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -184,16 +194,25 @@ async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failur
     });
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
     let (_stop, shutdown) = watch::channel(false);
-    let result = eewd::development_regional::run(
+    let result = eewd::development_regional::run_selected(
         &path,
         &context,
         producer()?,
         Arc::new(SystemClock::new()),
         shutdown,
+        working_retirement,
     )
     .await?;
     assert_eq!(result["status"], "stopped", "{result:#}");
     assert!(result["authority_failure"].is_null());
+    assert_eq!(
+        result["schema_version"],
+        if working_retirement {
+            "eew.development-regional.result/2"
+        } else {
+            "eew.development-regional.result/1"
+        }
+    );
     let a_commands = tokio::time::timeout(std::time::Duration::from_secs(5), a_peer)
         .await??
         .map_err(|e| e.to_string())?;
@@ -230,6 +249,10 @@ async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failur
         );
     }
     for station in result["stations"].as_array().ok_or("stations")? {
+        assert_eq!(
+            station["runtime"]["working_state"].is_object(),
+            working_retirement
+        );
         assert_eq!(station["counters"]["queue_drops"], 0);
         if station["selected_connection"] == "b" {
             assert_eq!(station["counters"]["processed_records"], 6);
@@ -261,6 +284,22 @@ async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failur
         lines.last().ok_or("journal end")?["record_type"],
         "finalization"
     );
+    assert_eq!(
+        lines[0]["schema_version"],
+        if working_retirement {
+            "eew.development-regional/2"
+        } else {
+            DEVELOPMENT_REGIONAL_SCHEMA
+        }
+    );
+    if working_retirement {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["record_type"] == "station_delivery"
+                    && line["input_observation"].is_object())
+        );
+    }
     assert!(lines.iter().any(|l| {
         l["record_type"] == "station_delivery"
             && l["normalization"]["metadata_epoch_sha256"]

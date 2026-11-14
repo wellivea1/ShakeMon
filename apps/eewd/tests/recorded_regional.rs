@@ -287,6 +287,246 @@ fn redundant_equivalence_conflicts_and_provider_faults_are_explicit() -> Result<
 }
 
 #[test]
+fn metadata_retirement_exceeds_the_original_cap_without_resetting_an_independent_station()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let a = Arc::new(FilesystemCaptureStorage::new(root.path().join("a"))?);
+    let b = Arc::new(FilesystemCaptureStorage::new(root.path().join("b"))?);
+    let snapshots = (0..40)
+        .map(|i| snapshot(&metadata("2000", &format!("authored-document-{i}"))))
+        .collect::<Result<Vec<_>, _>>()?;
+    let a_key = SeedLinkStationKey::new("XF", "REG01")?;
+    let b_key = SeedLinkStationKey::new("XF", "REG02")?;
+    let assignments = vec![
+        (a_key.clone(), "a".to_owned()),
+        (b_key.clone(), "b".to_owned()),
+    ];
+    let mut finite = RegionalStationRuntime::new(assignments.clone(), producer()?)?;
+    let mut working =
+        RegionalStationRuntime::new_with_working_retirement(assignments, producer()?)?;
+    let mut baseline = RegionalStationRuntime::new_with_working_retirement(
+        vec![(b_key.clone(), "b".to_owned())],
+        producer()?,
+    )?;
+    let mut a_ingress = connection("a", a.root())?.ingress()?;
+    let mut b_ingress = connection("b", b.root())?.ingress()?;
+    let mut finite_failed_at = None;
+    let mut control_expected = Vec::new();
+    let mut control_actual = Vec::new();
+    let mut retirements = 0;
+    for second in 0..40_u8 {
+        let reading = clock(u64::from(second) * 1_000_000_000)?;
+        let now = ManualClock::new(reading.utc, reading.monotonic);
+        for (id, station, storage, ingress, metadata_index) in [
+            ("a", "REG01", &a, &mut a_ingress, usize::from(second)),
+            ("b", "REG02", &b, &mut b_ingress, 0),
+        ] {
+            for (index, channel) in CHANNELS.iter().enumerate() {
+                let sequence = u64::from(second) * 3 + index as u64 + 1;
+                let captured = capture(
+                    storage,
+                    id,
+                    station,
+                    sequence,
+                    frame(station, channel, second, sequence, 0)?,
+                    "original-session",
+                )?;
+                let record = Arc::new(
+                    ingress
+                        .admit_verified(&captured, &[&snapshots[metadata_index]])?
+                        .record,
+                );
+                if finite_failed_at.is_none() {
+                    let update = finite.ingest(id, record.clone(), &now)?;
+                    if update.disposition == RegionalDeliveryDisposition::StationFailed {
+                        assert_eq!(id, "a");
+                        finite_failed_at = Some(second);
+                    }
+                }
+                if id == "b" {
+                    control_expected.extend(baseline.ingest(id, record.clone(), &now)?.products);
+                }
+                let update = working.ingest(id, record, &now)?;
+                assert!(update.failure.is_none(), "{:?}", update.failure);
+                retirements += update.retired_groups.len();
+                if id == "b" {
+                    control_actual.extend(update.products);
+                }
+            }
+        }
+        let reading = clock(u64::from(second) * 1_000_000_000 + 500_000_000)?;
+        let now = ManualClock::new(reading.utc, reading.monotonic);
+        for (key, update) in working.advance(&now, false)? {
+            assert!(update.failure.is_none());
+            retirements += update.retired_groups.len();
+            if key == b_key {
+                control_actual.extend(update.products);
+            }
+        }
+        for (_, update) in baseline.advance(&now, false)? {
+            control_expected.extend(update.products);
+        }
+        let summaries = working.summaries();
+        let a_summary = summaries
+            .iter()
+            .find(|s| s.station == "REG01")
+            .ok_or("a summary")?;
+        let state = a_summary.working_state.as_ref().ok_or("working state")?;
+        assert_eq!(state["tracked_component_groups"], 1);
+        assert!(state["retained_watermarks"].as_u64().ok_or("watermarks")? <= 1);
+        assert!(
+            state["tracked_station_groups"]
+                .as_u64()
+                .ok_or("station groups")?
+                <= 1
+        );
+    }
+    assert_eq!(
+        finite_failed_at,
+        Some(32),
+        "exercise the unchanged actual /5 group capacity"
+    );
+    assert_eq!(retirements, 39);
+    let reading = clock(45_000_000_000)?;
+    let now = ManualClock::new(reading.utc, reading.monotonic);
+    for (key, update) in working.advance(&now, true)? {
+        if key == b_key {
+            control_actual.extend(update.products);
+        }
+    }
+    for (_, update) in baseline.advance(&now, true)? {
+        control_expected.extend(update.products);
+    }
+    assert!(
+        !control_expected.is_empty(),
+        "the independent station must produce actual native products"
+    );
+    assert_eq!(control_actual, control_expected);
+    let before = working
+        .summaries()
+        .into_iter()
+        .find(|s| s.station == "REG01")
+        .ok_or("before reset")?;
+    working.invalidate_connection("a")?;
+    let old = capture(
+        &a,
+        "a",
+        "REG01",
+        1000,
+        frame("REG01", "HHZ", 0, 1000, 0)?,
+        "after-loss-session",
+    )?;
+    let old = Arc::new(a_ingress.admit_verified(&old, &[&snapshots[0]])?.record);
+    let update = working.ingest("a", old, &now)?;
+    assert!(update.failure.is_none());
+    assert!(update.products.is_empty());
+    assert!(matches!(
+        update.input_observation.as_ref().map(|o| &o.disposition),
+        Some(eew_core::ComponentInputDisposition::Late { .. })
+    ));
+    let after = working.summaries();
+    let a_after = after
+        .iter()
+        .find(|s| s.station == "REG01")
+        .ok_or("after reset")?;
+    let b_after = after
+        .iter()
+        .find(|s| s.station == "REG02")
+        .ok_or("control after reset")?;
+    assert_eq!(
+        a_after.processing.frames_consumed,
+        before.processing.frames_consumed
+    );
+    assert_eq!(
+        a_after.working_state.as_ref().ok_or("working state")?["tracked_component_groups"],
+        0
+    );
+    assert_eq!(a_after.processing.continuity_resets, 1);
+    assert_eq!(
+        a_after.working_state.as_ref().ok_or("working state")?["late_or_duplicate_inputs_withheld"],
+        1
+    );
+    assert_eq!(b_after.processing, baseline.summaries()[0].processing);
+    assert_eq!(b_after.processing.continuity_resets, 0);
+    Ok(())
+}
+
+#[test]
+fn actual_pending_overload_recovers_with_closed_progress_and_explicit_discard_count()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let a = Arc::new(FilesystemCaptureStorage::new(root.path())?);
+    let mut ingress = connection("a", a.root())?.ingress()?;
+    let key = SeedLinkStationKey::new("XF", "REG01")?;
+    let mut runtime = RegionalStationRuntime::new_with_working_retirement(
+        vec![(key, "a".to_owned())],
+        producer()?,
+    )?;
+    let reading = clock(0)?;
+    let now = ManualClock::new(reading.utc, reading.monotonic);
+    let mut failed = false;
+    for second in 0..33_u8 {
+        let metadata = snapshot(&metadata("2000", &format!("authored-burst-{second}")))?;
+        let sequence = u64::from(second) + 1;
+        let captured = capture(
+            &a,
+            "a",
+            "REG01",
+            sequence,
+            frame("REG01", "HHZ", second, sequence, 0)?,
+            "burst",
+        )?;
+        let record = Arc::new(ingress.admit_verified(&captured, &[&metadata])?.record);
+        let update = runtime.ingest("a", record, &now)?;
+        failed = update.failure.is_some();
+        assert_eq!(
+            failed,
+            second == 32,
+            "a full active horizon remains a refusal"
+        );
+    }
+    assert!(failed);
+    runtime.invalidate_connection("a")?;
+    let after_loss = runtime.summaries();
+    let state = after_loss[0]
+        .working_state
+        .as_ref()
+        .ok_or("working state")?;
+    assert_eq!(state["discarded_pending_records"], 32);
+    assert_eq!(state["tracked_component_groups"], 0);
+    assert_eq!(
+        state["closed_progress"]
+            .as_array()
+            .ok_or("closed progress")?
+            .len(),
+        0
+    );
+    let metadata = snapshot(&metadata("2000", "authored-after-burst"))?;
+    let captured = capture(
+        &a,
+        "a",
+        "REG01",
+        100,
+        frame("REG01", "HHZ", 33, 100, 0)?,
+        "after-burst",
+    )?;
+    let record = Arc::new(ingress.admit_verified(&captured, &[&metadata])?.record);
+    let reading = clock(1_000_000_000)?;
+    let now = ManualClock::new(reading.utc, reading.monotonic);
+    assert!(runtime.ingest("a", record, &now)?.failure.is_none());
+    let reading = clock(2_000_000_000)?;
+    let now = ManualClock::new(reading.utc, reading.monotonic);
+    assert!(
+        runtime
+            .advance(&now, false)?
+            .iter()
+            .all(|(_, update)| update.failure.is_none())
+    );
+    assert_eq!(runtime.summaries()[0].processing.continuity_resets, 1);
+    Ok(())
+}
+
+#[test]
 fn subscription_identity_and_sequence_refusals_do_not_advance_other_stations()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;

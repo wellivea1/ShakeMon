@@ -150,3 +150,7 @@ complete exposure, continuous operation and operational qualification are false.
 Historical sample UTC does not turn a real provider run into synthetic input.
 Retention remains operator-owned, with no automatic deletion, upload or public
 redistribution authority.
+
+The separate explicit [native working-state option](native-working-state.md)
+retires closed superseded metadata groups and preserves finalized progress across
+loss resets. It emits v2 execution records; the default v1 path above remains.

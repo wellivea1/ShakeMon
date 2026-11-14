@@ -294,6 +294,16 @@ pub(crate) fn load_snapshots(metadata: &[Metadata]) -> Result<Vec<AdmittedStatio
 /// Produces a fresh JSONL file, retaining each original normalization and native
 /// output. Missing finalization means incomplete processing. No provider is opened.
 pub fn run(path: &Path, output: &Path, producer: ProducerIdentity) -> Result<serde_json::Value> {
+    run_selected(path, output, producer, false)
+}
+
+/// Opt-in native retirement; still finite and without restart authority.
+pub fn run_selected(
+    path: &Path,
+    output: &Path,
+    producer: ProducerIdentity,
+    working_retirement: bool,
+) -> Result<serde_json::Value> {
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config: RecordedRegionalConfig = serde_json::from_slice(&descriptor)?;
     config.validate()?;
@@ -321,7 +331,16 @@ pub fn run(path: &Path, output: &Path, producer: ProducerIdentity) -> Result<ser
             ))
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut runtime = RegionalStationRuntime::new(assignments, producer)?;
+    let mut runtime = if working_retirement {
+        RegionalStationRuntime::new_with_working_retirement(assignments, producer)?
+    } else {
+        RegionalStationRuntime::new(assignments, producer)?
+    };
+    let output_schema = if working_retirement {
+        "eew.recorded-regional-ingress/2"
+    } else {
+        RECORDED_REGIONAL_SCHEMA
+    };
     let mut output = BufWriter::new(
         OpenOptions::new()
             .create_new(true)
@@ -330,7 +349,7 @@ pub fn run(path: &Path, output: &Path, producer: ProducerIdentity) -> Result<ser
     );
     write_line(
         &mut output,
-        &json!({"record_type":"header", "schema_version":RECORDED_REGIONAL_SCHEMA, "descriptor_sha256":hash(&descriptor), "clock_boundary":"authored processing clocks; original transport clocks retained; no captured-latency claim", "provider_contacted":false, "warning_capability":false, "experimental":true}),
+        &json!({"record_type":"header", "schema_version":output_schema, "descriptor_sha256":hash(&descriptor), "clock_boundary":"authored processing clocks; original transport clocks retained; no captured-latency claim", "provider_contacted":false, "warning_capability":false, "experimental":true}),
     )?;
     let mut refused = 0_u64;
     let mut redundant = 0_u64;
@@ -372,11 +391,19 @@ pub fn run(path: &Path, output: &Path, producer: ProducerIdentity) -> Result<ser
                         RegionalDeliveryDisposition::EquivalentRedundant => redundant += 1,
                         _ => refused += 1,
                     }
+                    for (retirement, discarded) in &update.retired_groups {
+                        write_line(
+                            &mut output,
+                            &json!({"record_type":"metadata_group_retired","connection":delivery.connection,"closed_progress":retirement,"pending_refinements_discarded":discarded}),
+                        )?;
+                    }
                 }
-                write_line(
-                    &mut output,
-                    &json!({"record_type":"delivery", "index":index, "connection":delivery.connection, "capture":receipt, "normalization":normalization, "sequence":admission.sequence, "processing_clock":delivery.processing_clock, "transport_overlap_withheld":overlap, "disposition":update.as_ref().map(|u|u.disposition), "failure":update.as_ref().and_then(|u|u.failure.as_ref()), "products":update.as_ref().map(|u|&u.products)}),
-                )?;
+                let mut event = json!({"record_type":"delivery", "index":index, "connection":delivery.connection, "capture":receipt, "normalization":normalization, "sequence":admission.sequence, "processing_clock":delivery.processing_clock, "transport_overlap_withheld":overlap, "disposition":update.as_ref().map(|u|u.disposition), "failure":update.as_ref().and_then(|u|u.failure.as_ref()), "products":update.as_ref().map(|u|&u.products)});
+                if working_retirement {
+                    event["input_observation"] =
+                        json!(update.as_ref().and_then(|u| u.input_observation.as_ref()));
+                }
+                write_line(&mut output, &event)?;
             }
             Err(error) => {
                 refused += 1;
@@ -392,6 +419,12 @@ pub fn run(path: &Path, output: &Path, producer: ProducerIdentity) -> Result<ser
         if update.failure.is_some() {
             refused += 1;
         }
+        for (retirement, discarded) in &update.retired_groups {
+            write_line(
+                &mut output,
+                &json!({"record_type":"metadata_group_retired","closed_progress":retirement,"pending_refinements_discarded":discarded}),
+            )?;
+        }
         write_line(
             &mut output,
             &json!({"record_type":"station_finished", "network":station.network(), "station":station.station(), "processing_clock":config.finish_clock, "failure":update.failure, "products":update.products}),
@@ -400,7 +433,7 @@ pub fn run(path: &Path, output: &Path, producer: ProducerIdentity) -> Result<ser
     let cursors: Vec<_> = connections.iter().flat_map(|(id, (connection, _))| {
         connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
     }).collect();
-    let summary = json!({"record_type":"finalization", "schema_version":RECORDED_REGIONAL_SCHEMA, "deliveries":config.deliveries.len(), "refused":refused, "equivalent_redundant":redundant, "transport_overlaps_withheld":overlaps, "stations":runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false});
+    let summary = json!({"record_type":"finalization", "schema_version":output_schema, "deliveries":config.deliveries.len(), "refused":refused, "equivalent_redundant":redundant, "transport_overlaps_withheld":overlaps, "stations":runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false});
     write_line(&mut output, &summary)?;
     output.flush()?;
     output.get_ref().sync_all()?;

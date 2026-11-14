@@ -619,6 +619,13 @@ where
         statistics
     }
 
+    /// Removes a finalized superseded metadata group after its upstream windows
+    /// have been delivered. Returns the number of unfinished refinements
+    /// explicitly discarded; no candidate or pick is rewritten or fabricated.
+    pub fn retire_group(&mut self, group: &ComponentGroupKey) -> Option<usize> {
+        self.stations.remove(group).map(|state| state.pending.len())
+    }
+
     /// Consumes one detector-input frame.
     ///
     /// # Errors

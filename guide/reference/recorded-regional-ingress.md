@@ -1,5 +1,9 @@
 # Recorded regional ingress
 
+The separate [native working-state option](native-working-state.md) selects
+explicit superseded-group retirement and closed input progress, with v2 execution
+records. The default v1 behavior below remains.
+
 [Guides](../README.md) · [Bounded live development](../live-development.md)
 
 The daemon can process an explicitly ordered set of existing, verified SeedLink
