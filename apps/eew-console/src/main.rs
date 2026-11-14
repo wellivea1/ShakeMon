@@ -1828,15 +1828,16 @@ impl Console {
                     // would make hovering the map show nothing.
                     let has_selection = self.selected_field.is_some() || self.selected_motion.is_some();
                     let compact_controls = has_selection && !self.field_map_controls;
+                    let motion_controls_height = ui.available_height() / 3.0;
                     egui::TopBottomPanel::top(if compact_controls { "side_tabs_compact" } else { "side_tabs" })
                         .default_height(if compact_controls { 52.0 } else { TAB_PANE_H })
-                        .min_height(if compact_controls { 52.0 } else { TAB_PANE_MIN_H })
+                        .min_height(if compact_controls { 52.0 } else if self.selected_motion.is_some() { TAB_PANE_MIN_H.min(motion_controls_height) } else { TAB_PANE_MIN_H })
                         .max_height(if compact_controls {
                             52.0
                         } else if self.selected_motion.is_some() {
                             // Supporting controls cannot consume the selected
                             // observation inspector at the minimum height.
-                            (ui.available_height() / 3.0).max(TAB_PANE_MIN_H)
+                            motion_controls_height
                         } else {
                             f32::INFINITY
                         })
@@ -2005,6 +2006,9 @@ impl Console {
                         &console.projected,
                         console.selected_motion.as_ref(),
                     ) {
+                        if console.selected_motion.as_ref() != Some(&selected) {
+                            console.field_map_controls = false;
+                        }
                         console.selected_motion = Some(selected);
                         console.inspector_visible = true;
                         console.pinned = None;
@@ -2377,6 +2381,9 @@ impl Console {
                 && self.layers.is_on(Layer::Stations)
                 && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
             {
+                if self.selected_motion.as_ref() != Some(&id) {
+                    self.field_map_controls = false;
+                }
                 self.selected_motion = Some(id);
                 self.field_pinned = None;
                 self.inspector_visible = true;

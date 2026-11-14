@@ -47,9 +47,12 @@ Select an original motion observation in **Stations** or its admitted map marker
 to open the observation inspector. The station identity and revision stay visible
 while **Original window and inputs** scrolls separately. At ordinary heights,
 PGA/PGV and their qualifications also stay visible; short windows let that value
-block scroll so the original inputs remain reachable. The disclosure includes the
-full observation identity, original component peaks, UTC windows and explicit
-waveform choices. The map's **Layers +** and **Legend +** tabs expand supporting
+block scroll so the original inputs remain reachable. Tab to the values block,
+then use Up/Down or Page Up/Page Down to scroll its qualifications. At enlarged
+text scales with very little vertical space, the whole observation scrolls.
+The disclosure includes the full observation identity, original component peaks,
+UTC windows and explicit waveform choices. The map's **Layers +** and **Legend +**
+tabs expand supporting
 controls while keeping the motion selection.
 
 ## Use replay controls
