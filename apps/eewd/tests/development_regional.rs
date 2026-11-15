@@ -238,8 +238,9 @@ async fn daemon_process(
     .await??;
     assert!(
         status.success(),
-        "daemon {status}: {}",
-        fs::read_to_string(stderr_path)?
+        "daemon {status}: {} {}",
+        fs::read_to_string(stderr_path)?,
+        fs::read_to_string(stdout_path)?
     );
     Ok(())
 }
@@ -254,7 +255,7 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
     let mut previous_descriptor = original;
     let mut previous_prefix = None;
     let mut predecessor: Option<(std::path::PathBuf, String)> = None;
-    for (stage, prefix) in [None, Some("continued"), Some("third")]
+    for (stage, prefix) in [None, Some("continued"), Some("third"), Some("fourth")]
         .into_iter()
         .enumerate()
     {
@@ -263,24 +264,92 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
         } else {
             previous_descriptor.clone()
         };
-        if stage == 1 {
+        if stage > 0 && stage < 3 {
             let (previous, original_hash) = predecessor.as_ref().ok_or("predecessor")?;
             let genuine: Value = serde_json::from_slice(&fs::read(previous)?)?;
-            for fault in [
-                "pin",
-                "status",
-                "configuration",
-                "future_window",
-                "duplicate",
-                "metadata_provider",
-                "missing_progress",
-                "runtime_station",
-                "current_disabled",
-                "current_pin",
-                "metadata_change",
-            ] {
+            let faults: &[&str] = if stage == 1 {
+                &[
+                    "pin",
+                    "status",
+                    "configuration",
+                    "future_window",
+                    "duplicate",
+                    "metadata_provider",
+                    "missing_progress",
+                    "runtime_station",
+                    "current_disabled",
+                    "current_pin",
+                    "metadata_change",
+                ]
+            } else {
+                &[
+                    "witness_missing",
+                    "witness_count",
+                    "witness_duplicate",
+                    "witness_progress",
+                    "witness_receipt",
+                    "witness_relative",
+                    "witness_unavailable",
+                    "witness_wrong_record",
+                    "witness_future",
+                ]
+            };
+            for &fault in faults {
                 let mut altered = genuine.clone();
                 match fault {
+                    "witness_missing" => {
+                        altered
+                            .as_object_mut()
+                            .ok_or("result object")?
+                            .remove("closed_progress_witnesses");
+                    }
+                    "witness_count" => altered["closed_progress_witnesses"] = json!([]),
+                    "witness_duplicate" => {
+                        altered["closed_progress_witnesses"][1] =
+                            altered["closed_progress_witnesses"][0].clone()
+                    }
+                    "witness_progress" => {
+                        altered["closed_progress_witnesses"][0]["frontier"]["finalized_through"] =
+                            json!(0)
+                    }
+                    "witness_receipt" => {
+                        altered["closed_progress_witnesses"][0]["capture"]["payload_sha256"] =
+                            json!("0".repeat(64))
+                    }
+                    "witness_relative" => {
+                        altered["closed_progress_witnesses"][0]["raw_directory"] =
+                            json!("relative/raw")
+                    }
+                    "witness_unavailable" => {
+                        altered["closed_progress_witnesses"][0]["raw_directory"] =
+                            json!(root.path().join("missing-raw"))
+                    }
+                    "witness_wrong_record" => {
+                        altered["closed_progress_witnesses"][0]["capture"] =
+                            altered["closed_progress_witnesses"][1]["capture"].clone()
+                    }
+                    "witness_future" => {
+                        let frontier = &mut altered["closed_progress_witnesses"][0]["frontier"];
+                        frontier["finalized_through"] =
+                            json!(frontier["finalized_through"].as_i64().ok_or("window")? + 60);
+                        let time: UtcTimestamp = serde_json::from_value(
+                            frontier["finalized_through_start_utc"].clone(),
+                        )?;
+                        frontier["finalized_through_start_utc"] = json!(
+                            UtcTimestamp::from_unix_nanos(time.unix_nanos() + 60_000_000_000)?
+                        );
+                        let changed = frontier.clone();
+                        for station in altered["stations"].as_array_mut().ok_or("stations")? {
+                            for frontier in station["runtime"]["working_state"]["closed_progress"]
+                                .as_array_mut()
+                                .ok_or("progress")?
+                            {
+                                if frontier["group"] == changed["group"] {
+                                    *frontier = changed.clone();
+                                }
+                            }
+                        }
+                    }
                     "missing_progress" => {
                         altered["stations"][0]["runtime"]["working_state"]["closed_progress"] =
                             json!([])
@@ -367,6 +436,15 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
                 .await
                 .expect_err("unverified progress must not initialize a provider run");
                 let expected = match fault {
+                    "witness_missing" => "closed progress witnesses are missing",
+                    "witness_count" => "frontier witness count differs",
+                    "witness_duplicate" => "duplicate predecessor frontier witness",
+                    "witness_progress" => "frontier witness progress differs",
+                    "witness_receipt" => "frontier witness capture receipt differs",
+                    "witness_relative" => "witness raw directory must be absolute",
+                    "witness_unavailable" | "witness_wrong_record" | "witness_future" => {
+                        "frontier witness"
+                    }
                     "pin" => "result SHA-256 mismatch",
                     "status" => "did not stop",
                     "configuration" => "native configuration",
@@ -379,8 +457,17 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
                     _ => "no verified raw-coverage witness",
                 };
                 assert!(error.to_string().contains(expected), "{fault}: {error:#}");
-                assert!(!root.path().join("runs/continued-a").exists());
-                assert!(!root.path().join("runs/continued-b").exists());
+                for connection in ["a", "b"] {
+                    assert!(
+                        !root
+                            .path()
+                            .join(format!(
+                                "runs/{}-{connection}",
+                                prefix.ok_or("successor prefix")?
+                            ))
+                            .exists()
+                    );
+                }
                 assert!(
                     tokio::time::timeout(std::time::Duration::from_millis(20), a.accept())
                         .await
@@ -398,7 +485,7 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
             }
         }
         if stage == 2 {
-            // v3 retains every provider root, so its immutable profile copies
+            // Cold results retain every provider root, so immutable profile copies
             // remain readable when the old external input paths disappear.
             let old: Value = serde_json::from_slice(&fs::read(&previous_descriptor)?)?;
             for (connection_index, connection) in old["connections"]
@@ -422,8 +509,15 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
             }
         }
         let mut peers = Vec::new();
-        for (listener, stations) in [(a.clone(), &STATIONS[..3]), (b.clone(), &STATIONS[3..])] {
-            let input = if stage == 0 {
+        for (provider_index, (listener, stations)) in
+            [(a.clone(), &STATIONS[..3]), (b.clone(), &STATIONS[3..])]
+                .into_iter()
+                .enumerate()
+        {
+            let quiet = stage == 1 && provider_index == 0;
+            let input = if quiet {
+                Vec::new()
+            } else if stage == 0 {
                 frames(stations, 2)?
             } else {
                 let mut input = Vec::new();
@@ -443,10 +537,13 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
                 input
             };
             peers.push(tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await?;
-                let commands = negotiate(&mut stream).await?;
-                for frame in input {
-                    stream.write_all(&frame).await?;
+                let mut commands = Vec::new();
+                for _ in 0..if quiet { 3 } else { 1 } {
+                    let (mut stream, _) = listener.accept().await?;
+                    commands = negotiate(&mut stream).await?;
+                    for frame in &input {
+                        stream.write_all(frame).await?;
+                    }
                 }
                 Ok::<_, PeerError>(commands)
             }));
@@ -471,15 +568,22 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
             if stage == 0 {
                 "eew.development-regional.result/2"
             } else {
-                "eew.development-regional.result/3"
+                "eew.development-regional.result/4"
             }
         );
         assert_eq!(result["status"], "stopped");
         assert_eq!(result["warning_capability"], false);
         for station in result["stations"].as_array().ok_or("stations")? {
+            let quiet = stage == 1 && station["selected_connection"] == "a";
             assert_eq!(
                 station["runtime"]["processing"]["frames_consumed"],
-                if stage == 0 { 2 } else { 1 }
+                if quiet {
+                    0
+                } else if stage == 0 {
+                    2
+                } else {
+                    1
+                }
             );
             assert!(station["runtime"]["processing"]["failure"].is_null());
             let working = &station["runtime"]["working_state"];
@@ -493,16 +597,45 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
             if stage > 0 {
                 assert_eq!(working["restored_frontiers"], 1);
                 assert_eq!(working["signal_history_restored"], false);
-                assert_eq!(working["late_or_duplicate_inputs_withheld"], 3);
+                assert_eq!(
+                    working["late_or_duplicate_inputs_withheld"],
+                    if quiet { 0 } else { 3 }
+                );
             }
         }
         if let Some((previous, hash)) = &predecessor {
             assert_eq!(format!("{:x}", Sha256::digest(fs::read(previous)?)), *hash);
             assert_eq!(result["predecessor"]["restored_frontiers"], 6);
-            assert_eq!(result["predecessor"]["verified_raw_records"], 36);
+            assert_eq!(
+                result["predecessor"]["verified_raw_records"],
+                if stage == 2 { 18 } else { 36 }
+            );
             assert_eq!(result["predecessor"]["old_monotonic_clock_restored"], false);
             assert_eq!(result["predecessor"]["provider_resume_restored"], false);
             assert_eq!(result["predecessor"]["crash_tail_recovered"], false);
+            let witnesses = result["closed_progress_witnesses"]
+                .as_array()
+                .ok_or("witnesses")?;
+            assert_eq!(witnesses.len(), 6);
+            for witness in witnesses {
+                let station = witness["frontier"]["group"]["station"]
+                    .as_str()
+                    .ok_or("witness station")?;
+                let selected = if STATIONS[..3].contains(&station) {
+                    "a"
+                } else {
+                    "b"
+                };
+                let witness_run = if stage == 1 && selected == "a" {
+                    "a".to_owned()
+                } else {
+                    format!("{}-{selected}", prefix.ok_or("prefix")?)
+                };
+                assert_eq!(
+                    witness["raw_directory"],
+                    json!(root.path().join("runs").join(witness_run).join("raw"))
+                );
+            }
             let journal = fs::read_to_string(
                 result_path
                     .parent()
@@ -520,10 +653,25 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
                         |line| line["input_observation"]["disposition"]["disposition"] == "late"
                     )
                     .count(),
-                18
+                if stage == 1 { 9 } else { 18 }
             );
         }
-        predecessor = Some((result_path, format!("{:x}", Sha256::digest(&bytes))));
+        predecessor = if stage == 2 {
+            // Authored v3 compatibility snapshot: this generation has a current
+            // raw witness for every frontier, as the released reader requires.
+            let mut legacy = result.clone();
+            legacy["schema_version"] = json!("eew.development-regional.result/3");
+            legacy
+                .as_object_mut()
+                .ok_or("legacy object")?
+                .remove("closed_progress_witnesses");
+            let legacy_path = result_path.with_file_name("authored-legacy-v3-result.json");
+            let legacy_bytes = serde_json::to_vec(&legacy)?;
+            fs::write(&legacy_path, &legacy_bytes)?;
+            Some((legacy_path, format!("{:x}", Sha256::digest(&legacy_bytes))))
+        } else {
+            Some((result_path, format!("{:x}", Sha256::digest(&bytes))))
+        };
         previous_descriptor = path;
         previous_prefix = prefix;
     }

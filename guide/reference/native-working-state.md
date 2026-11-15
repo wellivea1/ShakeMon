@@ -88,7 +88,7 @@ refinements/pending records, closed progress and any progress failure. The exist
 native scientific configuration and input lineage remain visible.
 
 A provider run can explicitly initialize a cold successor from a pinned,
-successfully finalized `eew.development-regional.result/2` or `/3`:
+successfully finalized `eew.development-regional.result/2`, `/3` or `/4`:
 
 ```text
 eewd --development-regional /data/next-regional.json --regional-working-state \
@@ -112,13 +112,25 @@ reading, filter history, pending refinement or provider resume cursor is adopted
 All scientific stages start cold with their ordinary visible warmup. Old input
 remains late, including with a new transport identity or metadata document.
 
-Cold successors emit `/3` regional, connection-start and result identities,
-retain predecessor provenance and every provider root, and journal
+Cold successors emit `/4` regional, connection-start and result identities,
+retain predecessor provenance, every provider root and one direct original raw
+receipt reference per frontier, and journal
 `closed_progress_restored`. The original v1/default and v2/fresh-run outputs remain
 unchanged. A v2 predecessor additionally needs the original first-profile path
 for each secondary provider to locate its retained root. A v3 predecessor uses
-its pinned root index and immutable profile copies. Original capture-root
-locations must remain available; relocating them is unsupported.
+its pinned root index and immutable profile copies. Both legacy formats require
+a covering raw record in that predecessor's own capture; inherited progress from
+an entirely quiet provider can be insufficient evidence in v3.
+
+A v4 successor carries an unchanged frontier's original witness across quiet
+runs. Advancing a frontier replaces its witness with a covering current raw
+record. This retains at most the existing 32 frontiers per station, independent
+of the number of restarts, without traversing a growing chain of results. Every
+receipt field, manifest, chunk, full delivery/metadata group and exact window
+coverage is verified before recovery. Missing, duplicate, altered or unavailable
+witnesses refuse recovery before creating run directories or contacting a
+provider. Results have an 8 MiB reader/writer bound. Original capture-root and
+witness locations must remain available; relocating them is unsupported.
 
 This is finalized-predecessor recovery. Interrupted tails, exact replay of prior
 live clock reads, automatic provider resume and continuous operation remain
@@ -128,6 +140,8 @@ protective-action delivery authority in this mode.
 Authored checks exercise the original 32-group failure, 40 metadata documents,
 bounded active state, independent-station native equality, duplicate-cache
 eviction, fresh-identity old input, pending-window deferral, loss/reset replay and
-actual active-horizon overload. Natural unchanged-metadata numerical preservation
+actual active-horizon overload. Separate daemon processes exercise a quiet middle
+provider, retained original witnesses, old-input refusal and legacy v3 reads.
+Natural unchanged-metadata numerical preservation
 has a separate opt-in retained-input check. Its result must be read independently;
 an ignored test supplies no passing evidence.

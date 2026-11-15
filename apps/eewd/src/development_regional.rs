@@ -50,6 +50,7 @@ pub const DEVELOPMENT_REGIONAL_SCHEMA: &str = "eew.development-regional/1";
 const MAX_CONNECTIONS: usize = 8;
 const MAX_PROFILES: usize = 128;
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const JOURNAL_QUEUE_CAPACITY: usize = 128;
 const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JOURNAL_LINE_BYTES: usize = 8 * 1024 * 1024;
@@ -719,7 +720,7 @@ fn prepare(
             start["working_state_policy"] = json!("retire_superseded_metadata_v1");
         }
         if let Some(predecessor) = predecessor {
-            start["schema_version"] = json!("eew.development-regional.start/3");
+            start["schema_version"] = json!("eew.development-regional.start/4");
             start["predecessor"] = predecessor.clone();
         }
         persist(diagnostics.as_ref(), "start.json", &start)?;
@@ -949,6 +950,21 @@ pub async fn run_with_predecessor(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
+    let capture_sources = groups
+        .iter()
+        .map(|group| {
+            Ok(predecessor::CaptureSource {
+                connection: group.id.clone(),
+                raw_directory: group.configs[0].capture_directory().to_path_buf(),
+                maximum: usize::try_from(
+                    group.configs[0]
+                        .capture_run_policy()
+                        .context("regional capture policy")?
+                        .max_records(),
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let primary = groups[0].diagnostics.clone();
     // Retain original metadata bytes alongside their pinned descriptor provenance.
     for (index, metadata) in config.metadata.iter().enumerate() {
@@ -985,7 +1001,7 @@ pub async fn run_with_predecessor(
         header["working_state_policy"] = json!("retire_superseded_metadata_v1");
     }
     if let Some(predecessor) = predecessor_provenance {
-        header["schema_version"] = json!("eew.development-regional/3");
+        header["schema_version"] = json!("eew.development-regional/4");
         header["predecessor"] = predecessor.clone();
     }
     journal.emit(header);
@@ -1096,6 +1112,26 @@ pub async fn run_with_predecessor(
             }
         }
     }
+    let mut closed_progress_witnesses = Vec::new();
+    if let Some(restored) = &restored
+        && authority.failure().is_none()
+        && connection_results
+            .iter()
+            .all(|connection| connection["failure"].is_null())
+    {
+        let summaries = station_results.clone();
+        let metadata = snapshots.clone();
+        let inherited = restored.witnesses.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            predecessor::retain_witnesses(&summaries, &capture_sources, &metadata, &inherited)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(witnesses)) => closed_progress_witnesses = witnesses,
+            Ok(Err(error)) => authority.fail(format!("regional closed progress witness: {error}")),
+            Err(_) => authority.fail("regional closed progress witness outcome unknown"),
+        }
+    }
     let completed_at = clock.now().ok();
     journal.emit(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
     journal.sealed.store(true, Ordering::Release);
@@ -1114,11 +1150,16 @@ pub async fn run_with_predecessor(
         result["working_state_policy"] = json!("retire_superseded_metadata_v1");
     }
     if let Some(predecessor) = predecessor_provenance {
-        result["schema_version"] = json!("eew.development-regional.result/3");
+        result["schema_version"] = json!("eew.development-regional.result/4");
         result["predecessor"] = predecessor.clone();
         result["capture_roots"] = json!(capture_roots);
+        result["closed_progress_witnesses"] = json!(closed_progress_witnesses);
         result["qualification"] = json!(
             "finite unselected native processing after cold finalized-predecessor recovery; original configuration, metadata and raw coverage verified; new real clock domain and warmup; no provider resume, crash-tail, continuous, phase, source, latency or warning qualification"
+        );
+        ensure!(
+            serde_json::to_vec(&result)?.len() <= MAX_RESULT_BYTES,
+            "regional result exceeds its byte bound"
         );
     }
     let persisted = result.clone();

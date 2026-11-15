@@ -5,20 +5,23 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
-use eew_capture::{FilesystemCaptureStorage, verify_capture_directory_bounded};
+use eew_capture::{
+    CaptureReceiptReference, FilesystemCaptureStorage, VerifiedCapture,
+    verify_capture_directory_bounded, verify_manifest_file,
+};
 use eew_core::{
     ComponentGroupKey, ComponentGroupRetirement, ConfigValidationContext, ValidatedConfig,
     WindowIndex, normalize_verified_seedlink_capture,
 };
 use eew_domain::UtcTimestamp;
-use eew_ingest::{SeedLinkProtocol, SeedLinkStationKey};
+use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkProtocol, SeedLinkStationKey};
 use eew_protocol::ProducerIdentity;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_CONFIGURATION_BYTES, MAX_DESCRIPTOR_BYTES, RegionalConfig, hash, load_snapshots,
-    read_bounded, validate_shape,
+    MAX_CONFIGURATION_BYTES, MAX_DESCRIPTOR_BYTES, MAX_RESULT_BYTES, RegionalConfig, hash,
+    load_snapshots, read_bounded, validate_shape,
 };
 
 pub struct PredecessorInput {
@@ -29,14 +32,76 @@ pub struct PredecessorInput {
 pub(super) struct RestoredProgress {
     pub stations: BTreeMap<SeedLinkStationKey, Vec<ComponentGroupRetirement>>,
     pub provenance: Value,
+    pub witnesses: Vec<ClosedProgressWitness>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct FrontierInput {
     group: Value,
     finalized_through: i64,
     finalized_through_start_utc: UtcTimestamp,
+}
+
+/// One original raw object per retained frontier, independent of run depth.
+/// This proves input coverage, not the producer's reported scientific result.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ClosedProgressWitness {
+    frontier: FrontierInput,
+    raw_directory: PathBuf,
+    capture: CaptureReceiptReference,
+}
+
+#[derive(Clone)]
+pub(super) struct CaptureSource {
+    pub connection: String,
+    pub raw_directory: PathBuf,
+    pub maximum: usize,
+}
+
+fn prove_coverage(
+    frontier: &FrontierInput,
+    capture: &VerifiedCapture,
+    snapshots: &[&AdmittedStationXmlSnapshot],
+) -> Result<Option<ComponentGroupRetirement>> {
+    let Ok(record) = normalize_verified_seedlink_capture(capture, SeedLinkProtocol::V4, snapshots)
+    else {
+        return Ok(None);
+    };
+    let group = ComponentGroupKey::for_record(&record)?;
+    if serde_json::to_value(&group)? != frontier.group {
+        return Ok(None);
+    }
+    let progress = ComponentGroupRetirement {
+        group,
+        finalized_through: WindowIndex::from_index(frontier.finalized_through),
+        finalized_through_start_utc: frontier.finalized_through_start_utc,
+    };
+    Ok(progress.is_covered_by(&record)?.then_some(progress))
+}
+
+impl ClosedProgressWitness {
+    fn verify(
+        &self,
+        snapshots: &[&AdmittedStationXmlSnapshot],
+    ) -> Result<ComponentGroupRetirement> {
+        ensure!(
+            self.raw_directory.is_absolute(),
+            "frontier witness raw directory must be absolute"
+        );
+        let expected = self.capture.clone().into_capture_receipt()?;
+        let storage = FilesystemCaptureStorage::open_existing(&self.raw_directory)
+            .context("frontier witness raw capture unavailable or corrupt")?;
+        let capture = verify_manifest_file(&storage, &expected.manifest_file)
+            .context("frontier witness raw capture unavailable or corrupt")?;
+        ensure!(
+            capture.receipt() == &expected,
+            "frontier witness capture receipt differs"
+        );
+        prove_coverage(&self.frontier, &capture, snapshots)?
+            .context("frontier witness has no verified raw-coverage witness")
+    }
 }
 
 pub(super) fn load(
@@ -50,7 +115,7 @@ pub(super) fn load(
         "predecessor result must be absolute"
     );
     eew_protocol::Sha256Hex::parse(&input.sha256).map_err(anyhow::Error::msg)?;
-    let bytes = read_bounded(&input.result, MAX_DESCRIPTOR_BYTES)?;
+    let bytes = read_bounded(&input.result, MAX_RESULT_BYTES)?;
     ensure!(
         hash(&bytes) == input.sha256,
         "predecessor result SHA-256 mismatch"
@@ -59,7 +124,11 @@ pub(super) fn load(
     ensure!(
         matches!(
             result["schema_version"].as_str(),
-            Some("eew.development-regional.result/2" | "eew.development-regional.result/3")
+            Some(
+                "eew.development-regional.result/2"
+                    | "eew.development-regional.result/3"
+                    | "eew.development-regional.result/4"
+            )
         ),
         "predecessor requires a native working-state result"
     );
@@ -226,7 +295,36 @@ pub(super) fn load(
         connection_results.len() == previous.connections.len(),
         "predecessor connection result count differs"
     );
+    let direct_witnesses = if result["schema_version"] == "eew.development-regional.result/4" {
+        let entries = result["closed_progress_witnesses"]
+            .as_array()
+            .context("predecessor closed progress witnesses are missing")?;
+        ensure!(
+            entries.len() == wanted.len(),
+            "predecessor frontier witness count differs"
+        );
+        let mut witnesses = BTreeMap::new();
+        for entry in entries {
+            let witness: ClosedProgressWitness = serde_json::from_value(entry.clone())?;
+            let encoded = serde_json::to_string(&witness.frontier.group)?;
+            let (_, frontier) = wanted
+                .get(&encoded)
+                .context("unknown predecessor frontier witness")?;
+            ensure!(
+                frontier == &witness.frontier,
+                "predecessor frontier witness progress differs"
+            );
+            ensure!(
+                witnesses.insert(encoded, witness).is_none(),
+                "duplicate predecessor frontier witness"
+            );
+        }
+        Some(witnesses)
+    } else {
+        None
+    };
     let mut verified_records = 0_usize;
+    let mut witnesses = Vec::new();
     for (connection_index, old) in previous.connections.iter().enumerate() {
         let new = current
             .connections
@@ -338,7 +436,7 @@ pub(super) fn load(
             .provider()
             .seedlink()
             .context("predecessor provider")?;
-        for capture in captures {
+        for capture in &captures {
             ensure!(
                 capture.record().metadata().identity().provider() == provider.provider_id()
                     && capture.record().metadata().identity().endpoint() == provider.endpoint_id(),
@@ -346,8 +444,11 @@ pub(super) fn load(
             );
             // Unrouted or previously refused input remains verified raw evidence;
             // it cannot witness any native closed frontier.
+            if direct_witnesses.is_some() {
+                continue;
+            }
             let Ok(record) =
-                normalize_verified_seedlink_capture(&capture, SeedLinkProtocol::V4, &snapshot_refs)
+                normalize_verified_seedlink_capture(capture, SeedLinkProtocol::V4, &snapshot_refs)
             else {
                 continue;
             };
@@ -364,12 +465,43 @@ pub(super) fn load(
                     finalized_through_start_utc: requested.finalized_through_start_utc,
                 };
                 if frontier.is_covered_by(&record)? {
+                    witnesses.push(ClosedProgressWitness {
+                        frontier: requested.clone(),
+                        raw_directory: original.capture_directory().to_path_buf(),
+                        capture: capture.receipt().into(),
+                    });
                     stations
                         .get_mut(key)
                         .context("predecessor station owner")?
                         .push(frontier);
                     wanted.remove(&encoded);
                 }
+            }
+        }
+        if let Some(direct) = &direct_witnesses {
+            let selected: Vec<_> = wanted
+                .iter()
+                .filter(|(_, (key, _))| assignments.get(key) == Some(&old.id))
+                .map(|(group, (key, _))| (group.clone(), key.clone()))
+                .collect();
+            for (group, key) in selected {
+                let witness = direct
+                    .get(&group)
+                    .context("missing predecessor frontier witness")?;
+                let frontier = witness.verify(&snapshot_refs)?;
+                // The normalized full group retains waveform and metadata delivery
+                // identity. It must belong to the selected current connection.
+                ensure!(
+                    frontier.group.waveform_provider() == provider.provider_id()
+                        && frontier.group.waveform_endpoint() == provider.endpoint_id(),
+                    "predecessor frontier witness delivery identity differs"
+                );
+                stations
+                    .get_mut(&key)
+                    .context("predecessor witness station owner")?
+                    .push(frontier);
+                witnesses.push(witness.clone());
+                wanted.remove(&group);
             }
         }
     }
@@ -385,6 +517,89 @@ pub(super) fn load(
     let frontier_count: usize = stations.values().map(Vec::len).sum();
     Ok(RestoredProgress {
         stations,
+        witnesses,
         provenance: json!({"result":input.result,"result_sha256":input.sha256,"verified_raw_records":verified_records,"restored_frontiers":frontier_count,"mode":"cold_finalized_predecessor","signal_history_restored":false,"old_monotonic_clock_restored":false,"provider_resume_restored":false,"pending_refinements_recovered":false,"crash_tail_recovered":false,"qualification":"pinned producer-reported finalized progress with verified original configuration, metadata and raw coverage; no replay certification or continuous/latency qualification"}),
     })
+}
+
+/// Retain only a direct proof for each current frontier. Old proofs are reused
+/// only for unchanged progress; advancing progress needs a current raw witness.
+pub(super) fn retain_witnesses(
+    station_results: &[Value],
+    sources: &[CaptureSource],
+    snapshots: &[AdmittedStationXmlSnapshot],
+    inherited: &[ClosedProgressWitness],
+) -> Result<Vec<ClosedProgressWitness>> {
+    let snapshot_refs: Vec<_> = snapshots.iter().collect();
+    let mut wanted = BTreeMap::new();
+    for station in station_results {
+        let selected = station["selected_connection"]
+            .as_str()
+            .context("frontier owner")?;
+        let frontiers = station["runtime"]["working_state"]["closed_progress"]
+            .as_array()
+            .context("finalized native progress")?;
+        ensure!(
+            frontiers.len() <= 32,
+            "finalized native frontier bound exceeded"
+        );
+        for frontier in frontiers {
+            let frontier: FrontierInput = serde_json::from_value(frontier.clone())?;
+            let encoded = serde_json::to_string(&frontier.group)?;
+            ensure!(
+                wanted
+                    .insert(encoded, (selected.to_owned(), frontier))
+                    .is_none(),
+                "duplicate finalized native frontier"
+            );
+        }
+    }
+    let mut witnesses = Vec::new();
+    for witness in inherited {
+        let encoded = serde_json::to_string(&witness.frontier.group)?;
+        if wanted
+            .get(&encoded)
+            .is_some_and(|(_, frontier)| frontier == &witness.frontier)
+        {
+            witness.verify(&snapshot_refs)?;
+            wanted.remove(&encoded);
+            witnesses.push(witness.clone());
+        }
+    }
+    for source in sources {
+        if !wanted
+            .values()
+            .any(|(selected, _)| selected == &source.connection)
+        {
+            continue;
+        }
+        let storage = FilesystemCaptureStorage::open_existing(&source.raw_directory)?;
+        for capture in verify_capture_directory_bounded(&storage, source.maximum)? {
+            let Ok(record) =
+                normalize_verified_seedlink_capture(&capture, SeedLinkProtocol::V4, &snapshot_refs)
+            else {
+                continue;
+            };
+            let group = serde_json::to_string(&serde_json::to_value(
+                ComponentGroupKey::for_record(&record)?,
+            )?)?;
+            if let Some((selected, frontier)) = wanted.get(&group)
+                && selected == &source.connection
+                && prove_coverage(frontier, &capture, &snapshot_refs)?.is_some()
+            {
+                witnesses.push(ClosedProgressWitness {
+                    frontier: frontier.clone(),
+                    raw_directory: source.raw_directory.clone(),
+                    capture: capture.receipt().into(),
+                });
+                wanted.remove(&group);
+            }
+        }
+    }
+    ensure!(
+        wanted.is_empty(),
+        "finalized native progress has no verified raw-coverage witness"
+    );
+    witnesses.sort_by(|left, right| left.capture.record_id.cmp(&right.capture.record_id));
+    Ok(witnesses)
 }
