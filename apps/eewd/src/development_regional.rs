@@ -39,7 +39,7 @@ use eew_protocol::ProducerIdentity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::{
     recorded_regional::{Metadata, Station, load_snapshots, read_bounded},
@@ -166,11 +166,29 @@ struct JournalSummary {
     failure: Option<String>,
 }
 
+fn spawn_journal_writer(
+    operation: impl FnOnce() -> JournalSummary + Send + 'static,
+) -> Result<oneshot::Receiver<JournalSummary>> {
+    let (completed, completion) = oneshot::channel();
+    let worker = thread::Builder::new()
+        .name("eew-regional-journal".to_owned())
+        .spawn(move || {
+            // The operation drops its output file before acknowledging completion.
+            // A deadline may discard this receiver; a late success stays unknown.
+            let summary = operation();
+            completed.send(summary).unwrap_or(());
+        })?;
+    // Waiting for this OS thread in Tokio's blocking pool would make runtime
+    // shutdown wait for it even after the asynchronous drain deadline expired.
+    drop(worker);
+    Ok(completion)
+}
+
 fn start_journal(
     path: &Path,
     minimum_free_bytes: u64,
     authority: Arc<Authority>,
-) -> Result<(Journal, thread::JoinHandle<JournalSummary>)> {
+) -> Result<(Journal, oneshot::Receiver<JournalSummary>)> {
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let directory = path
         .parent()
@@ -184,56 +202,54 @@ fn start_journal(
         authority: authority.clone(),
     };
     // A dedicated writer never occupies an async executor or a scientific slot.
-    let worker = thread::Builder::new()
-        .name("eew-regional-journal".to_owned())
-        .spawn(move || {
-            let mut output = BufWriter::new(file);
-            let mut summary = JournalSummary {
-                lines_written: 0,
-                bytes_written: 0,
-                failure: None,
-            };
-            let outcome = (|| -> Result<()> {
-                loop {
-                    let value = match receiver.recv_timeout(Duration::from_millis(100)) {
-                        Ok(value) => value,
-                        Err(synchronous::RecvTimeoutError::Timeout)
-                            if !sealed.load(Ordering::Acquire) =>
-                        {
-                            continue;
-                        }
-                        Err(_) => break,
-                    };
-                    let mut bytes = serde_json::to_vec(&value)?;
-                    bytes.push(b'\n');
-                    ensure!(
-                        bytes.len() <= MAX_JOURNAL_LINE_BYTES,
-                        "regional journal line capacity"
-                    );
-                    ensure!(
-                        summary.bytes_written.saturating_add(bytes.len()) <= MAX_JOURNAL_BYTES,
-                        "regional journal byte capacity"
-                    );
-                    ensure!(
-                        fs4::available_space(&directory)?
-                            >= minimum_free_bytes.saturating_add(bytes.len() as u64),
-                        "regional journal storage pressure"
-                    );
-                    output.write_all(&bytes)?;
-                    output.flush()?;
-                    summary.bytes_written += bytes.len();
-                    summary.lines_written += 1;
-                }
+    let worker = spawn_journal_writer(move || {
+        let mut output = BufWriter::new(file);
+        let mut summary = JournalSummary {
+            lines_written: 0,
+            bytes_written: 0,
+            failure: None,
+        };
+        let outcome = (|| -> Result<()> {
+            loop {
+                let value = match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(value) => value,
+                    Err(synchronous::RecvTimeoutError::Timeout)
+                        if !sealed.load(Ordering::Acquire) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let mut bytes = serde_json::to_vec(&value)?;
+                bytes.push(b'\n');
+                ensure!(
+                    bytes.len() <= MAX_JOURNAL_LINE_BYTES,
+                    "regional journal line capacity"
+                );
+                ensure!(
+                    summary.bytes_written.saturating_add(bytes.len()) <= MAX_JOURNAL_BYTES,
+                    "regional journal byte capacity"
+                );
+                ensure!(
+                    fs4::available_space(&directory)?
+                        >= minimum_free_bytes.saturating_add(bytes.len() as u64),
+                    "regional journal storage pressure"
+                );
+                output.write_all(&bytes)?;
                 output.flush()?;
-                output.get_ref().sync_all()?;
-                Ok(())
-            })();
-            if let Err(error) = outcome {
-                summary.failure = Some(error.to_string());
-                authority.fail("regional journal write failed");
+                summary.bytes_written += bytes.len();
+                summary.lines_written += 1;
             }
-            summary
-        })?;
+            output.flush()?;
+            output.get_ref().sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            summary.failure = Some(error.to_string());
+            authority.fail("regional journal write failed");
+        }
+        summary
+    })?;
     Ok((journal, worker))
 }
 
@@ -1084,18 +1100,7 @@ pub async fn run_with_predecessor(
     journal.emit(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
     journal.sealed.store(true, Ordering::Release);
     drop(journal);
-    let journal = match tokio::time::timeout(
-        DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
-        tokio::task::spawn_blocking(move || writer.join()),
-    )
-    .await
-    {
-        Ok(Ok(Ok(summary))) => Some(summary),
-        _ => {
-            authority.fail("regional journal drain outcome unknown");
-            None
-        }
-    };
+    let journal = finish_journal(writer, &authority, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT).await;
     let status = if authority.failure().is_some()
         || connection_results.iter().any(|c| !c["failure"].is_null())
     {
@@ -1126,6 +1131,20 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+async fn finish_journal(
+    writer: oneshot::Receiver<JournalSummary>,
+    authority: &Authority,
+    deadline: Duration,
+) -> Option<JournalSummary> {
+    match tokio::time::timeout(deadline, writer).await {
+        Ok(Ok(summary)) => Some(summary),
+        _ => {
+            authority.fail("regional journal drain outcome unknown");
+            None
+        }
+    }
+}
+
 fn persist(storage: &FilesystemCaptureStorage, name: &str, value: &Value) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
     ensure!(
@@ -1152,6 +1171,62 @@ mod tests {
             failure: Mutex::new(None),
             stop,
         })
+    }
+
+    #[test]
+    fn journal_deadline_does_not_hold_tokio_runtime_shutdown() -> Result<()> {
+        let (entered, started) = synchronous::channel();
+        let (release, gate) = synchronous::channel::<()>();
+        let writer = spawn_journal_writer(move || {
+            entered.send(()).unwrap_or(());
+            gate.recv().unwrap_or(());
+            JournalSummary {
+                lines_written: 0,
+                bytes_written: 0,
+                failure: None,
+            }
+        })?;
+        started.recv_timeout(Duration::from_secs(2))?;
+        let authority = authority();
+        let owner_authority = authority.clone();
+        let (drained, observed) = synchronous::channel();
+        let (closed, returned) = synchronous::channel();
+        let owner = thread::spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let summary = runtime.block_on(finish_journal(
+                writer,
+                &owner_authority,
+                Duration::from_millis(20),
+            ));
+            ensure!(
+                summary.is_none(),
+                "a blocked journal outcome cannot be reported as known"
+            );
+            drained.send(()).unwrap_or(());
+            drop(runtime);
+            closed.send(()).unwrap_or(());
+            Ok(())
+        });
+        let timed_out = observed.recv_timeout(Duration::from_secs(5)).is_ok();
+        let bounded = timed_out && returned.recv_timeout(Duration::from_secs(2)).is_ok();
+        // Always release the authored blocking operation before reporting the
+        // regression, including with the old runtime-joining implementation.
+        drop(release);
+        owner
+            .join()
+            .map_err(|_| anyhow::anyhow!("runtime owner panicked"))??;
+        assert!(timed_out, "journal deadline did not return");
+        assert!(
+            bounded,
+            "runtime shutdown still waited for the journal writer after its deadline"
+        );
+        assert_eq!(
+            authority.failure().as_deref(),
+            Some("regional journal drain outcome unknown")
+        );
+        Ok(())
     }
 
     fn receipt() -> CaptureReceipt {
@@ -1291,8 +1366,8 @@ mod tests {
         journal.emit(json!({"record_type":"finalization"}));
         journal.sealed.store(true, Ordering::Release);
         let summary = writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("journal panicked"))?;
+            .blocking_recv()
+            .context("journal completion unavailable")?;
         assert_eq!(summary.lines_written, 1);
         assert!(summary.failure.is_none());
         assert!(healthy.failure().is_none());
