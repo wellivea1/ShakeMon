@@ -71,7 +71,7 @@ accepted, duplicate or late disposition with the original record/time identity.
 Working summaries count late/duplicate input withheld and expose the last actual
 admission result. An empty native-product list does not conceal a late decision.
 
-## Retained format and restart limit
+## Retained format and cold restart
 
 The input descriptor remains its original v1 format; the explicit command-line
 selection is retained in the output. Selected recorded runs emit
@@ -87,13 +87,43 @@ groups, retained frontier count, current component/detector group counts, discar
 refinements/pending records, closed progress and any progress failure. The existing
 native scientific configuration and input lineage remain visible.
 
-These records are **not a restart checkpoint**. Same-authority process restart,
-automatic resume and reconstruction of original live clock reads are unsupported;
-the application still refuses retained run directories and marks interrupted
-evidence incomplete. A future restart consumer must verify original raw history,
-admission order, clocks and finalized progress before accepting further input.
-It must not treat an empty cache after restart as permission to reuse old evidence.
-There is no warning or protective-action delivery authority in this mode.
+A provider run can explicitly initialize a cold successor from a pinned,
+successfully finalized `eew.development-regional.result/2` or `/3`:
+
+```text
+eewd --development-regional /data/next-regional.json --regional-working-state \
+  --regional-predecessor /data/previous-run/result.json \
+  --regional-predecessor-sha256 <exact-result-sha256>
+```
+
+Use absolute paths for the platform. The successor requires new run directories,
+the same selected provider/endpoint/subscription identities, exact metadata pins
+and provenance, and the same native scientific configuration identity. Original
+profile and metadata copies and every retained raw capture are checked before
+reservation or provider contact. Each frontier must have an original raw record
+covering its exact delivery/metadata group and closed window. Duplicate,
+out-of-bound, unwitnessed, failed or incomplete progress is refused.
+
+The result pin identifies a trusted producer's finalized snapshot. Coverage
+witnesses do not re-execute or independently certify its prior scientific work.
+The reader restores only bounded finalized-window frontiers into fresh native
+state. New real host clocks start their own monotonic domain; no old monotonic
+reading, filter history, pending refinement or provider resume cursor is adopted.
+All scientific stages start cold with their ordinary visible warmup. Old input
+remains late, including with a new transport identity or metadata document.
+
+Cold successors emit `/3` regional, connection-start and result identities,
+retain predecessor provenance and every provider root, and journal
+`closed_progress_restored`. The original v1/default and v2/fresh-run outputs remain
+unchanged. A v2 predecessor additionally needs the original first-profile path
+for each secondary provider to locate its retained root. A v3 predecessor uses
+its pinned root index and immutable profile copies. Original capture-root
+locations must remain available; relocating them is unsupported.
+
+This is finalized-predecessor recovery. Interrupted tails, exact replay of prior
+live clock reads, automatic provider resume and continuous operation remain
+unsupported. Interrupted evidence stays incomplete. There is no warning or
+protective-action delivery authority in this mode.
 
 Authored checks exercise the original 32-group failure, 40 metadata documents,
 bounded active state, independent-station native equality, duplicate-cache

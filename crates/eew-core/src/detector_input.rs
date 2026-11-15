@@ -612,6 +612,21 @@ impl DetectorInputPipeline {
         Ok(self.assembler.closed_progress()?)
     }
 
+    /// Restores only verified finalized-input frontiers into a cold pipeline.
+    /// Every scientific stage retains its fresh zero state and visible warmup.
+    pub fn restore_closed_progress(
+        &mut self,
+        progress: &[crate::ComponentGroupRetirement],
+    ) -> Result<(), DetectorInputPipelineError> {
+        if self.poisoned {
+            return Err(DetectorInputPipelineError::Poisoned);
+        }
+        if self.last_processing_completion.is_some() {
+            return Err(ComponentAssemblyError::RestoreRequiresFreshState.into());
+        }
+        Ok(self.assembler.restore_closed_progress(progress)?)
+    }
+
     #[must_use]
     pub fn retirement_statistics(&self) -> (u64, usize) {
         self.assembler.retirement_statistics()

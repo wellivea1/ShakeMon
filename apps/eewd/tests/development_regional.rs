@@ -151,6 +151,385 @@ fn frames(stations: &[&str], seconds: u8) -> Result<Vec<Vec<u8>>, Box<dyn Error>
     Ok(frames)
 }
 
+fn continued_descriptor(
+    root: &Path,
+    previous: &Path,
+    previous_prefix: Option<&str>,
+    prefix: &str,
+) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    let mut config: Value = serde_json::from_slice(&fs::read(previous)?)?;
+    for connection in config["connections"].as_array_mut().ok_or("connections")? {
+        let id = connection["id"].as_str().ok_or("connection id")?.to_owned();
+        let previous_run =
+            previous_prefix.map_or_else(|| id.clone(), |prefix| format!("{prefix}-{id}"));
+        let old_directory = root
+            .join("runs")
+            .join(previous_run)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let next_directory = root
+            .join("runs")
+            .join(format!("{prefix}-{id}"))
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (index, profile) in connection["profiles"]
+            .as_array_mut()
+            .ok_or("profiles")?
+            .iter_mut()
+            .enumerate()
+        {
+            let original = fs::read_to_string(profile["path"].as_str().ok_or("profile path")?)?;
+            let continued = original.replace(&old_directory, &next_directory);
+            assert_ne!(original, continued, "new run directory required");
+            let path = root.join(format!("{prefix}-{id}-{index}.toml"));
+            fs::write(&path, &continued)?;
+            *profile =
+                json!({"path":path,"sha256":format!("{:x}",Sha256::digest(continued.as_bytes()))});
+        }
+    }
+    let path = root.join(format!("{prefix}.json"));
+    fs::write(&path, serde_json::to_vec_pretty(&config)?)?;
+    Ok(path)
+}
+
+async fn daemon_process(
+    descriptor: &Path,
+    predecessor: Option<(&Path, &str)>,
+    log: &Path,
+) -> Result<(), Box<dyn Error>> {
+    let descriptor = descriptor.to_path_buf();
+    let predecessor = predecessor.map(|(path, hash)| (path.to_path_buf(), hash.to_owned()));
+    let stdout_path = log.with_extension("stdout.json");
+    let stderr_path = log.with_extension("stderr.txt");
+    let stdout = fs::File::create_new(&stdout_path)?;
+    let stderr = fs::File::create_new(&stderr_path)?;
+    let status = tokio::task::spawn_blocking(move || -> Result<_, std::io::Error> {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_eewd"));
+        command
+            .arg("--development-regional")
+            .arg(descriptor)
+            .arg("--regional-working-state")
+            .stdout(stdout)
+            .stderr(stderr);
+        if let Some((result, hash)) = predecessor {
+            command
+                .arg("--regional-predecessor")
+                .arg(result)
+                .arg("--regional-predecessor-sha256")
+                .arg(hash);
+        }
+        let mut child = command.spawn()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "authored regional daemon process deadline",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    })
+    .await??;
+    assert!(
+        status.success(),
+        "daemon {status}: {}",
+        fs::read_to_string(stderr_path)?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn separate_daemon_processes_restore_verified_closed_time_without_old_clocks()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let b = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let original = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
+    let mut previous_descriptor = original;
+    let mut previous_prefix = None;
+    let mut predecessor: Option<(std::path::PathBuf, String)> = None;
+    for (stage, prefix) in [None, Some("continued"), Some("third")]
+        .into_iter()
+        .enumerate()
+    {
+        let path = if let Some(prefix) = prefix {
+            continued_descriptor(root.path(), &previous_descriptor, previous_prefix, prefix)?
+        } else {
+            previous_descriptor.clone()
+        };
+        if stage == 1 {
+            let (previous, original_hash) = predecessor.as_ref().ok_or("predecessor")?;
+            let genuine: Value = serde_json::from_slice(&fs::read(previous)?)?;
+            for fault in [
+                "pin",
+                "status",
+                "configuration",
+                "future_window",
+                "duplicate",
+                "metadata_provider",
+                "missing_progress",
+                "runtime_station",
+                "current_disabled",
+                "current_pin",
+                "metadata_change",
+            ] {
+                let mut altered = genuine.clone();
+                match fault {
+                    "missing_progress" => {
+                        altered["stations"][0]["runtime"]["working_state"]["closed_progress"] =
+                            json!([])
+                    }
+                    "runtime_station" => {
+                        altered["stations"][0]["runtime"]["station"] = json!("WRONG")
+                    }
+                    "status" => altered["status"] = json!("failed"),
+                    "configuration" => {
+                        altered["stations"][0]["runtime"]["processing"]["configuration_sha256"] =
+                            json!("0".repeat(64))
+                    }
+                    "future_window" => {
+                        let frontier = &mut altered["stations"][0]["runtime"]["working_state"]["closed_progress"]
+                            [0];
+                        frontier["finalized_through"] =
+                            json!(frontier["finalized_through"].as_i64().ok_or("window")? + 60);
+                        let time: UtcTimestamp = serde_json::from_value(
+                            frontier["finalized_through_start_utc"].clone(),
+                        )?;
+                        frontier["finalized_through_start_utc"] = json!(
+                            UtcTimestamp::from_unix_nanos(time.unix_nanos() + 60_000_000_000)?
+                        );
+                    }
+                    "duplicate" => {
+                        let frontiers =
+                            altered["stations"][0]["runtime"]["working_state"]["closed_progress"]
+                                .as_array_mut()
+                                .ok_or("frontiers")?;
+                        frontiers.push(frontiers[0].clone());
+                    }
+                    "metadata_provider" => {
+                        altered["stations"][0]["runtime"]["working_state"]["closed_progress"][0]["group"]
+                            ["metadata_provider"] = json!("unproved-provider")
+                    }
+                    _ => {}
+                }
+                let altered_path = previous.with_file_name(format!("authored-{fault}-result.json"));
+                let bytes = serde_json::to_vec_pretty(&altered)?;
+                fs::write(&altered_path, &bytes)?;
+                let hash = if fault == "pin" {
+                    "0".repeat(64)
+                } else {
+                    format!("{:x}", Sha256::digest(&bytes))
+                };
+                let mut attempted = path.clone();
+                if matches!(
+                    fault,
+                    "current_disabled" | "current_pin" | "metadata_change"
+                ) {
+                    let mut current: Value = serde_json::from_slice(&fs::read(&path)?)?;
+                    if fault == "current_disabled" {
+                        let profile = &mut current["connections"][0]["profiles"][0];
+                        let text = fs::read_to_string(
+                            profile["path"].as_str().ok_or("current profile path")?,
+                        )?
+                        .replacen("enabled = true", "enabled = false", 1);
+                        let disabled_path = root.path().join("disabled-current.toml");
+                        fs::write(&disabled_path, &text)?;
+                        *profile = json!({"path":disabled_path,"sha256":format!("{:x}",Sha256::digest(text.as_bytes()))});
+                    } else if fault == "current_pin" {
+                        current["connections"][0]["profiles"][0]["sha256"] = json!("0".repeat(64));
+                    } else {
+                        current["metadata"][0]["sha256"] = json!("0".repeat(64));
+                    }
+                    attempted = root.path().join(format!("rejected-{fault}.json"));
+                    fs::write(&attempted, serde_json::to_vec_pretty(&current)?)?;
+                }
+                let context =
+                    ConfigValidationContext::new(None, root.path().join("unused-platform"));
+                let (_stop, shutdown) = watch::channel(false);
+                let error = eewd::development_regional::run_with_predecessor(
+                    &attempted,
+                    &context,
+                    producer()?,
+                    Arc::new(SystemClock::new()),
+                    shutdown,
+                    true,
+                    Some(eewd::development_regional::PredecessorInput {
+                        result: altered_path,
+                        sha256: hash,
+                    }),
+                )
+                .await
+                .expect_err("unverified progress must not initialize a provider run");
+                let expected = match fault {
+                    "pin" => "result SHA-256 mismatch",
+                    "status" => "did not stop",
+                    "configuration" => "native configuration",
+                    "duplicate" => "duplicate predecessor group",
+                    "missing_progress" => "frame progress is missing",
+                    "runtime_station" => "runtime station differs",
+                    "current_disabled" => "current provider disabled",
+                    "current_pin" => "profile SHA-256 mismatch",
+                    "metadata_change" => "metadata pins or provenance differ",
+                    _ => "no verified raw-coverage witness",
+                };
+                assert!(error.to_string().contains(expected), "{fault}: {error:#}");
+                assert!(!root.path().join("runs/continued-a").exists());
+                assert!(!root.path().join("runs/continued-b").exists());
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(20), a.accept())
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(20), b.accept())
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    format!("{:x}", Sha256::digest(fs::read(previous)?)),
+                    *original_hash
+                );
+            }
+        }
+        if stage == 2 {
+            // v3 retains every provider root, so its immutable profile copies
+            // remain readable when the old external input paths disappear.
+            let old: Value = serde_json::from_slice(&fs::read(&previous_descriptor)?)?;
+            for (connection_index, connection) in old["connections"]
+                .as_array()
+                .ok_or("connections")?
+                .iter()
+                .enumerate()
+            {
+                for (index, profile) in connection["profiles"]
+                    .as_array()
+                    .ok_or("profiles")?
+                    .iter()
+                    .enumerate()
+                {
+                    fs::rename(
+                        profile["path"].as_str().ok_or("profile path")?,
+                        root.path()
+                            .join(format!("moved-{connection_index}-{index}.toml")),
+                    )?;
+                }
+            }
+        }
+        let mut peers = Vec::new();
+        for (listener, stations) in [(a.clone(), &STATIONS[..3]), (b.clone(), &STATIONS[3..])] {
+            let input = if stage == 0 {
+                frames(stations, 2)?
+            } else {
+                let mut input = Vec::new();
+                for (ordinal, second) in [0, u8::try_from(stage + 1)?].into_iter().enumerate() {
+                    for station in stations {
+                        for (index, channel) in CHANNELS.iter().enumerate() {
+                            input.push(frame(
+                                station,
+                                channel,
+                                second,
+                                u64::try_from(ordinal * 3 + index + 1)?,
+                                0,
+                            )?);
+                        }
+                    }
+                }
+                input
+            };
+            peers.push(tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await?;
+                let commands = negotiate(&mut stream).await?;
+                for frame in input {
+                    stream.write_all(&frame).await?;
+                }
+                Ok::<_, PeerError>(commands)
+            }));
+        }
+        daemon_process(
+            &path,
+            predecessor
+                .as_ref()
+                .map(|(path, hash)| (path.as_path(), hash.as_str())),
+            &root.path().join(format!("process-{stage}")),
+        )
+        .await?;
+        for peer in peers {
+            peer.await?.map_err(|error| error.to_string())?;
+        }
+        let run_name = prefix.map_or_else(|| "a".to_owned(), |prefix| format!("{prefix}-a"));
+        let result_path = root.path().join("runs").join(run_name).join("result.json");
+        let bytes = fs::read(&result_path)?;
+        let result: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            result["schema_version"],
+            if stage == 0 {
+                "eew.development-regional.result/2"
+            } else {
+                "eew.development-regional.result/3"
+            }
+        );
+        assert_eq!(result["status"], "stopped");
+        assert_eq!(result["warning_capability"], false);
+        for station in result["stations"].as_array().ok_or("stations")? {
+            assert_eq!(
+                station["runtime"]["processing"]["frames_consumed"],
+                if stage == 0 { 2 } else { 1 }
+            );
+            assert!(station["runtime"]["processing"]["failure"].is_null());
+            let working = &station["runtime"]["working_state"];
+            assert_eq!(
+                working["closed_progress"]
+                    .as_array()
+                    .ok_or("progress")?
+                    .len(),
+                1
+            );
+            if stage > 0 {
+                assert_eq!(working["restored_frontiers"], 1);
+                assert_eq!(working["signal_history_restored"], false);
+                assert_eq!(working["late_or_duplicate_inputs_withheld"], 3);
+            }
+        }
+        if let Some((previous, hash)) = &predecessor {
+            assert_eq!(format!("{:x}", Sha256::digest(fs::read(previous)?)), *hash);
+            assert_eq!(result["predecessor"]["restored_frontiers"], 6);
+            assert_eq!(result["predecessor"]["verified_raw_records"], 36);
+            assert_eq!(result["predecessor"]["old_monotonic_clock_restored"], false);
+            assert_eq!(result["predecessor"]["provider_resume_restored"], false);
+            assert_eq!(result["predecessor"]["crash_tail_recovered"], false);
+            let journal = fs::read_to_string(
+                result_path
+                    .parent()
+                    .ok_or("run root")?
+                    .join("regional.jsonl"),
+            )?;
+            let lines = journal
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(
+                        |line| line["input_observation"]["disposition"]["disposition"] == "late"
+                    )
+                    .count(),
+                18
+            );
+        }
+        predecessor = Some((result_path, format!("{:x}", Sha256::digest(&bytes))));
+        previous_descriptor = path;
+        previous_prefix = prefix;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failure()
 -> Result<(), Box<dyn Error>> {

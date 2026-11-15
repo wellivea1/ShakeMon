@@ -360,6 +360,28 @@ impl DevelopmentStationProcessor {
             .map_err(|error| failed(error.to_string()))
     }
 
+    /// A durable regional consumer may initialize only a fresh native working
+    /// processor. This does not restore motion/source tracks or old clocks.
+    pub fn restore_closed_progress(
+        &mut self,
+        progress: &[eew_core::ComponentGroupRetirement],
+    ) -> Result<(), crate::BackendError> {
+        if !self.working_retirement
+            || self.summary.records_consumed != 0
+            || self.motion.is_some()
+            || self.nowcast.is_some()
+            || self.source.is_some()
+        {
+            return Err(failed(
+                "closed progress requires a fresh native working-state processor".to_owned(),
+            ));
+        }
+        self.ensure_running()?;
+        self.pipeline
+            .restore_closed_progress(progress)
+            .map_err(|error| failed(error.to_string()))
+    }
+
     pub fn working_state_statistics(&self) -> (u64, usize, usize, usize) {
         let (retired, watermarks) = self.pipeline.retirement_statistics();
         (

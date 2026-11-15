@@ -206,6 +206,23 @@ pub struct ComponentGroupRetirement {
     pub finalized_through_start_utc: UtcTimestamp,
 }
 
+impl ComponentGroupRetirement {
+    /// A retained raw-input witness for this delivery/metadata group and closed
+    /// window. This proves coverage, not that a caller actually finalized it.
+    pub fn is_covered_by(
+        &self,
+        record: &NormalizedWaveformRecord,
+    ) -> Result<bool, ComponentAssemblyError> {
+        if self.group != ComponentGroupKey::for_record(record)? {
+            return Ok(false);
+        }
+        let (_, coverage) = ComponentAssembler::coverage_for(record)?;
+        Ok(coverage
+            .iter()
+            .any(|part| part.window == self.finalized_through))
+    }
+}
+
 impl ComponentGroupKey {
     /// Delivery-bound instrument match, excluding metadata document packaging.
     /// This is not a cross-provider physical or response equivalence decision.
@@ -1316,6 +1333,10 @@ pub enum ComponentAssemblyError {
     CounterOverflow,
     #[error("component pending-state invariant failed")]
     PendingStateInvariant,
+    #[error("closed component progress can only initialize a fresh assembler")]
+    RestoreRequiresFreshState,
+    #[error("invalid closed component progress: {reason}")]
+    InvalidClosedProgress { reason: &'static str },
     #[error("component state cannot reset while {pending_records} record(s) remain pending")]
     ResetWithPendingRecords { pending_records: usize },
 }
@@ -1459,7 +1480,7 @@ impl ComponentAssembler {
 
         // ADR-0034: the record fans out across every window its samples cover,
         // on the grid its own instrument defines.
-        let (grid, coverage) = self.coverage_for(record)?;
+        let (grid, coverage) = Self::coverage_for(record)?;
 
         // Lateness is decided per window, not by the record's start. A record
         // starting inside an already-finalized window used to pass this check
@@ -1631,7 +1652,6 @@ impl ComponentAssembler {
     /// what it is. A rate the grid cannot represent exactly is a refusal rather
     /// than a rounding.
     fn coverage_for(
-        &self,
         record: &NormalizedWaveformRecord,
     ) -> Result<(SampleGrid, Vec<crate::sample_grid::WindowCoverage>), ComponentAssemblyError> {
         let admitted = record.admitted_miniseed();
@@ -1777,6 +1797,51 @@ impl ComponentAssembler {
     /// windows are absent: they have not produced finalized scientific evidence.
     pub fn closed_progress(&self) -> Result<Vec<ComponentGroupRetirement>, ComponentAssemblyError> {
         Ok(self.compact_closed_progress()?.into_values().collect())
+    }
+
+    /// Initializes a cold process from caller-verified closed progress. No
+    /// signal, pending-window, duplicate-cache or old monotonic state is restored.
+    /// The durable consumer must verify the original configuration and captures;
+    /// this boundary validates capacity, unique instruments and window arithmetic.
+    pub fn restore_closed_progress(
+        &mut self,
+        progress: &[ComponentGroupRetirement],
+    ) -> Result<(), ComponentAssemblyError> {
+        if self.last_processing_time.is_some()
+            || self.counters.input_records != 0
+            || self.counters.state_resets != 0
+            || !self.closed_progress.is_empty()
+        {
+            return Err(ComponentAssemblyError::RestoreRequiresFreshState);
+        }
+        if progress.len() > self.config.max_tracked_groups {
+            return Err(ComponentAssemblyError::TrackedGroupCapacityExceeded {
+                capacity: self.config.max_tracked_groups,
+            });
+        }
+        let mut restored = BTreeMap::new();
+        for frontier in progress {
+            if frontier
+                .finalized_through_start_utc
+                .unix_nanos()
+                .div_euclid(crate::sample_grid::WINDOW_DURATION_NANOS)
+                != frontier.finalized_through.get()
+            {
+                return Err(ComponentAssemblyError::InvalidClosedProgress {
+                    reason: "window ordinal and selected UTC start disagree",
+                });
+            }
+            if restored
+                .insert(frontier.group.delivery_instrument(), frontier.clone())
+                .is_some()
+            {
+                return Err(ComponentAssemblyError::InvalidClosedProgress {
+                    reason: "duplicate delivery-bound instrument",
+                });
+            }
+        }
+        self.closed_progress = restored;
+        Ok(())
     }
 
     #[must_use]
@@ -5155,6 +5220,129 @@ mod tests {
             ComponentInputDisposition::AcceptedPending
         );
         assert_eq!(working.statistics().tracked_groups, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_frontier_restore_keeps_old_time_late_and_future_windows_fresh()
+    -> Result<(), Box<dyn Error>> {
+        let config = ComponentAssemblyConfig::new(0, 16, 16, 8, 1, 6, 1)?;
+        let metadata = snapshot("RST01", "original", &zne_specs())?;
+        let original = normalized_record_in_second(
+            &metadata,
+            "RST01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            1,
+            "before-restart",
+        )?;
+        let mut previous = ComponentAssembler::new(config);
+        previous.ingest(&original, MonotonicTimestamp::from_nanos(9_000_000_000))?;
+        previous.finish()?;
+        let progress = previous.closed_progress()?;
+        assert_eq!(progress.len(), 1);
+        assert!(progress[0].is_covered_by(&original)?);
+        let mut unwitnessed = progress[0].clone();
+        unwitnessed.finalized_through = unwitnessed.finalized_through.next()?;
+        unwitnessed.finalized_through_start_utc = UtcTimestamp::from_unix_nanos(
+            unwitnessed.finalized_through_start_utc.unix_nanos() + 1_000_000_000,
+        )?;
+        assert!(!unwitnessed.is_covered_by(&original)?);
+        let mut restarted = ComponentAssembler::new(config);
+        restarted.restore_closed_progress(&progress)?;
+        assert_eq!(restarted.retirement_statistics(), (0, 1));
+        assert_eq!(
+            restarted.restore_closed_progress(&progress),
+            Err(ComponentAssemblyError::RestoreRequiresFreshState)
+        );
+        let changed_metadata = snapshot("RST01", "new-document", &zne_specs())?;
+        let replay = normalized_record_in_second(
+            &changed_metadata,
+            "RST01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            2,
+            "after-restart",
+        )?;
+        // The new process has a new monotonic origin. No old monotonic reading
+        // is restored or compared across processes.
+        let old = restarted.ingest(&replay, MonotonicTimestamp::from_nanos(0))?;
+        assert!(matches!(
+            old.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert!(old.emitted().is_empty());
+        let future = normalized_record_in_second(
+            &changed_metadata,
+            "RST01",
+            "HHZ",
+            4,
+            0,
+            100.0,
+            (100..200).collect(),
+            3,
+            "after-restart",
+        )?;
+        let actual = restarted.ingest(&future, MonotonicTimestamp::from_nanos(1))?;
+        let mut fresh = ComponentAssembler::new(config);
+        let expected = fresh.ingest(&future, MonotonicTimestamp::from_nanos(1))?;
+        assert_eq!(actual, expected);
+        assert!(!actual.emitted().is_empty());
+        assert_eq!(restarted.statistics().late_records, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_frontier_validation_is_bounded_atomic_and_rejects_used_state()
+    -> Result<(), Box<dyn Error>> {
+        let config = ComponentAssemblyConfig::new(0, 16, 16, 8, 2, 6, 1)?;
+        let metadata = snapshot("RST02", "original", &zne_specs())?;
+        let record = normalized_record_in_second(
+            &metadata,
+            "RST02",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            1,
+            "original",
+        )?;
+        let mut previous = ComponentAssembler::new(config);
+        previous.ingest(&record, MonotonicTimestamp::from_nanos(1))?;
+        previous.finish()?;
+        let progress = previous.closed_progress()?.remove(0);
+        let mut cold = ComponentAssembler::new(config);
+        let before = cold.statistics();
+        let mut wrong_time = progress.clone();
+        wrong_time.finalized_through_start_utc = UtcTimestamp::from_unix_nanos(
+            wrong_time.finalized_through_start_utc.unix_nanos() + 1_000_000_000,
+        )?;
+        assert!(matches!(
+            cold.restore_closed_progress(&[wrong_time]),
+            Err(ComponentAssemblyError::InvalidClosedProgress { .. })
+        ));
+        assert!(matches!(
+            cold.restore_closed_progress(&[progress.clone(), progress.clone()]),
+            Err(ComponentAssemblyError::InvalidClosedProgress { .. })
+        ));
+        assert_eq!(
+            cold.restore_closed_progress(&[progress.clone(), progress.clone(), progress.clone()]),
+            Err(ComponentAssemblyError::TrackedGroupCapacityExceeded { capacity: 2 })
+        );
+        assert_eq!(cold.statistics(), before);
+        assert!(cold.closed_progress()?.is_empty());
+        previous.reset_state()?;
+        assert_eq!(
+            previous.restore_closed_progress(&[progress]),
+            Err(ComponentAssemblyError::RestoreRequiresFreshState)
+        );
         Ok(())
     }
 

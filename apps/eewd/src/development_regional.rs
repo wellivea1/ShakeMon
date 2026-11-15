@@ -1,7 +1,11 @@
 //! Explicit finite regional development ingress. Original enabled station
 //! profiles retain their provider/rights/storage limits; compatible subscriptions
 //! share one v4 connection. Durable capture precedes bounded station dispatch.
-//! This is neither continuous qualification nor a restart checkpoint.
+//! Default runs remain finite. Explicit cold recovery accepts only a pinned,
+//! finalized predecessor; crash-tail and continuous qualification remain open.
+
+mod predecessor;
+pub use predecessor::PredecessorInput;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -574,6 +578,7 @@ fn prepare(
     context: &ConfigValidationContext,
     started_at: ClockReading,
     working_retirement: bool,
+    predecessor: Option<&Value>,
 ) -> Result<Vec<PreparedConnection>> {
     validate_shape(config)?;
     let mut ids = BTreeSet::new();
@@ -696,6 +701,10 @@ fn prepare(
         if working_retirement {
             start["schema_version"] = json!("eew.development-regional.start/2");
             start["working_state_policy"] = json!("retire_superseded_metadata_v1");
+        }
+        if let Some(predecessor) = predecessor {
+            start["schema_version"] = json!("eew.development-regional.start/3");
+            start["predecessor"] = predecessor.clone();
         }
         persist(diagnostics.as_ref(), "start.json", &start)?;
         let storage = Arc::new(FilesystemCaptureStorage::new(
@@ -846,18 +855,51 @@ pub async fn run(
     run_selected(path, context, producer, clock, shutdown, false).await
 }
 
-/// Explicit native retirement, without checkpoint or same-authority restart.
+/// Explicit native retirement in a fresh finite run. Pinned cold initialization
+/// is available separately through `run_with_predecessor`.
 pub async fn run_selected(
+    path: &Path,
+    context: &ConfigValidationContext,
+    producer: ProducerIdentity,
+    clock: Arc<dyn Clock>,
+    shutdown: watch::Receiver<bool>,
+    working_retirement: bool,
+) -> Result<Value> {
+    run_with_predecessor(
+        path,
+        context,
+        producer,
+        clock,
+        shutdown,
+        working_retirement,
+        None,
+    )
+    .await
+}
+
+/// Cold initialization from an explicitly pinned finalized native result.
+/// Every new capture uses fresh real clocks; no interrupted tail is adopted.
+pub async fn run_with_predecessor(
     path: &Path,
     context: &ConfigValidationContext,
     producer: ProducerIdentity,
     clock: Arc<dyn Clock>,
     mut shutdown: watch::Receiver<bool>,
     working_retirement: bool,
+    predecessor: Option<PredecessorInput>,
 ) -> Result<Value> {
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
     validate_shape(&config)?;
+    ensure!(
+        predecessor.is_none() || working_retirement,
+        "regional predecessor requires native working-state mode"
+    );
+    let restored = predecessor
+        .as_ref()
+        .map(|input| predecessor::load(input, &config, context, &producer))
+        .transpose()?;
+    let predecessor_provenance = restored.as_ref().map(|restored| &restored.provenance);
     let snapshots: Arc<[AdmittedStationXmlSnapshot]> = load_snapshots(&config.metadata)?.into();
     let (stop, _) = watch::channel(false);
     let authority = Arc::new(Authority {
@@ -876,7 +918,21 @@ pub async fn run_selected(
         context,
         started_at,
         working_retirement,
+        predecessor_provenance,
     )?;
+    let capture_roots = groups
+        .iter()
+        .map(|group| {
+            Ok((
+                group.id.clone(),
+                group.configs[0]
+                    .development_capture()
+                    .context("regional capture root")?
+                    .run_directory()
+                    .to_path_buf(),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
     let primary = groups[0].diagnostics.clone();
     // Retain original metadata bytes alongside their pinned descriptor provenance.
     for (index, metadata) in config.metadata.iter().enumerate() {
@@ -912,6 +968,10 @@ pub async fn run_selected(
         header["schema_version"] = json!("eew.development-regional/2");
         header["working_state_policy"] = json!("retire_superseded_metadata_v1");
     }
+    if let Some(predecessor) = predecessor_provenance {
+        header["schema_version"] = json!("eew.development-regional/3");
+        header["predecessor"] = predecessor.clone();
+    }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes = BTreeMap::new();
@@ -930,11 +990,19 @@ pub async fn run_selected(
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let assignments = vec![(key.clone(), station.selected_connection.clone())];
-        let runtime = if working_retirement {
+        let mut runtime = if working_retirement {
             RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?
         } else {
             RegionalStationRuntime::new(assignments, producer.clone())?
         };
+        if let Some(restored) = &restored {
+            let progress = restored
+                .stations
+                .get(&key)
+                .context("missing restored station")?;
+            runtime.restore_closed_progress(&key, progress)?;
+            journal.emit(json!({"record_type":"closed_progress_restored","network":key.network(),"station":key.station(),"closed_progress":progress,"signal_history_restored":false,"old_monotonic_clock_restored":false}));
+        }
         let worker = StationWorker {
             key: key.clone(),
             selected: station.selected_connection.clone(),
@@ -1039,6 +1107,14 @@ pub async fn run_selected(
     if working_retirement {
         result["schema_version"] = json!("eew.development-regional.result/2");
         result["working_state_policy"] = json!("retire_superseded_metadata_v1");
+    }
+    if let Some(predecessor) = predecessor_provenance {
+        result["schema_version"] = json!("eew.development-regional.result/3");
+        result["predecessor"] = predecessor.clone();
+        result["capture_roots"] = json!(capture_roots);
+        result["qualification"] = json!(
+            "finite unselected native processing after cold finalized-predecessor recovery; original configuration, metadata and raw coverage verified; new real clock domain and warmup; no provider resume, crash-tail, continuous, phase, source, latency or warning qualification"
+        );
     }
     let persisted = result.clone();
     tokio::task::spawn_blocking(move || persist(primary.as_ref(), "result.json", &persisted))

@@ -50,9 +50,18 @@ struct Cli {
     development_regional: Option<PathBuf>,
 
     /// Retire closed superseded native metadata groups and preserve late-input
-    /// frontiers across loss resets. Still finite; no checkpoint restart support.
+    /// frontiers across loss resets. Still finite; cold restart requires a pinned predecessor.
     #[arg(long, requires = "regional_input")]
     regional_working_state: bool,
+
+    /// Pinned finalized native regional result for cold progress recovery.
+    /// Requires the original capture roots and a new run directory; no crash-tail resume.
+    #[arg(long, requires_all = ["regional_working_state", "development_regional", "regional_predecessor_sha256"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    regional_predecessor: Option<PathBuf>,
+
+    /// Exact SHA-256 of the finalized predecessor result supplied above.
+    #[arg(long, requires = "regional_predecessor", conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    regional_predecessor_sha256: Option<String>,
 
     /// Execute one explicitly configured finite development provider capture.
     #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
@@ -196,13 +205,25 @@ async fn run(cli: Cli) -> Result<()> {
                 stop.send_replace(true);
             }
         });
-        let result = eewd::development_regional::run_selected(
+        let result = eewd::development_regional::run_with_predecessor(
             path,
             &context,
             serve::development_producer()?,
             Arc::new(eew_core::SystemClock::new()),
             shutdown,
             cli.regional_working_state,
+            cli.regional_predecessor
+                .as_ref()
+                .map(|result| {
+                    Ok::<_, anyhow::Error>(eewd::development_regional::PredecessorInput {
+                        result: result.clone(),
+                        sha256: cli
+                            .regional_predecessor_sha256
+                            .clone()
+                            .context("regional predecessor SHA-256 required")?,
+                    })
+                })
+                .transpose()?,
         )
         .await;
         interrupt.abort();
@@ -675,7 +696,10 @@ mod tests {
         for flag in ["--lifecycle-root", "--decision-root"] {
             let mut arguments = base.to_vec();
             arguments.extend([flag, "private-ledger"]);
-            assert!(Cli::try_parse_from(arguments).is_err());
+            assert!(
+                Cli::try_parse_from(arguments.clone()).is_err(),
+                "{arguments:?}"
+            );
         }
     }
 
@@ -716,6 +740,51 @@ mod tests {
                 "--decision-root",
                 "private",
                 "--decision-demo"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn regional_predecessor_requires_provider_working_mode_and_explicit_pin() {
+        let hash = "a".repeat(64);
+        for arguments in [
+            vec!["eewd", "--regional-predecessor", "old/result.json"],
+            vec!["eewd", "--regional-predecessor-sha256", hash.as_str()],
+            vec![
+                "eewd",
+                "--development-regional",
+                "input.json",
+                "--regional-predecessor",
+                "old/result.json",
+                "--regional-predecessor-sha256",
+                hash.as_str(),
+            ],
+            vec![
+                "eewd",
+                "--recorded-regional",
+                "input.json",
+                "--recorded-regional-output",
+                "out.jsonl",
+                "--regional-working-state",
+                "--regional-predecessor",
+                "old/result.json",
+                "--regional-predecessor-sha256",
+                hash.as_str(),
+            ],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--development-regional",
+                "input.json",
+                "--regional-working-state",
+                "--regional-predecessor",
+                "old/result.json",
+                "--regional-predecessor-sha256",
+                hash.as_str()
             ])
             .is_ok()
         );

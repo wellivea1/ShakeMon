@@ -143,7 +143,7 @@ application, persistence, authority or drain failure. Missing result or journal
 finalization means incomplete evidence. Run start, journal and result bind the
 original descriptor; native scientific producer configuration identities remain.
 
-This is a finite development consumer, not continuous state retirement, restart
+The default path is a finite development consumer, without continuous retirement, restart
 reconstruction, automatic failover, source association, policy, delivery or live
 client integration. Receipt UTC remains `unqualified_host_utc`; data age,
 complete exposure, continuous operation and operational qualification are false.
@@ -153,4 +153,6 @@ redistribution authority.
 
 The separate explicit [native working-state option](native-working-state.md)
 retires closed superseded metadata groups and preserves finalized progress across
-loss resets. It emits v2 execution records; the default v1 path above remains.
+loss resets. Fresh selected runs emit v2 execution records. Its explicit pinned
+finalized-predecessor option initializes a cold native successor and emits v3;
+crash-tail recovery remains unsupported. The default v1 path above remains.

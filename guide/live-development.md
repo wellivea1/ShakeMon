@@ -14,8 +14,10 @@ authored processing clocks do not establish live latency or continuous operation
 The explicit [regional provider adapter](reference/development-regional-ingress.md)
 pools compatible enabled finite profiles into one v4 connection per provider and
 dispatches real verified receipts to bounded station workers. It uses pinned local
-metadata and requires new run directories; it has no continuous/restart or warning
-qualification.
+metadata and requires new run directories. The separate
+[native working-state option](reference/native-working-state.md) supports explicit
+cold initialization from a pinned finalized predecessor; interrupted tails remain
+unsupported. Neither path has continuous-operation, latency or warning qualification.
 
 ## Choose how far to process a capture
 

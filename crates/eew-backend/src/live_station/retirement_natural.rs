@@ -9,6 +9,215 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 #[test]
+#[ignore = "permitted original development session; set EEW_REGIONAL_NATURAL_SESSION and EEW_COLD_NATURAL_RESULT; no acquisition"]
+fn retained_frames_after_cold_frontier_restore_match_an_explicit_loss_reset()
+-> Result<(), Box<dyn Error>> {
+    let output = std::env::var("EEW_COLD_NATURAL_RESULT")?;
+    let progress = |stage: &str| std::fs::write(format!("{output}.progress"), stage);
+    progress("verifying original pinned natural files")?;
+    let path = std::env::var("EEW_REGIONAL_NATURAL_SESSION")?;
+    let mut session = crate::historical::verify_file_path(Path::new(&path))?;
+    assert_ne!(
+        session.descriptor().evidence_class,
+        "synthetic_fault_injection"
+    );
+    let origin = session.descriptor().start_unix_nanos;
+    let descriptor_sha256 = format!("{:x}", Sha256::digest(std::fs::read(&path)?));
+    let archive = crate::read_session(&mut session)?;
+    assert_eq!(archive.records_not_normalized(), 0);
+    let mut selected: Vec<_> = archive
+        .normalized()
+        .iter()
+        .filter(|record| {
+            record.admitted_miniseed().start_time_utc().unix_nanos() >= origin
+                && record
+                    .admitted_miniseed()
+                    .expected_next_sample_time_utc()
+                    .unix_nanos()
+                    <= origin + 120_000_000_000
+        })
+        .cloned()
+        .collect();
+    selected.sort_by(|a, b| {
+        let (a, b) = (a.admitted_miniseed(), b.admitted_miniseed());
+        (
+            a.expected_next_sample_time_utc(),
+            a.source().source().canonical(),
+            a.start_time_utc(),
+        )
+            .cmp(&(
+                b.expected_next_sample_time_utc(),
+                b.source().source().canonical(),
+                b.start_time_utc(),
+            ))
+    });
+    let config = super::configuration()?;
+    let clock = |mono: u64| -> Result<ManualClock, Box<dyn Error>> {
+        Ok(ManualClock::new(
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                origin + i64::try_from(mono)?,
+            )?),
+            MonotonicTimestamp::from_nanos(mono),
+        ))
+    };
+    let key = |record: &eew_core::NormalizedWaveformRecord| {
+        let source = record.admitted_miniseed().source();
+        SeedLinkStationKey::new(source.network(), source.station())
+    };
+    let cut = 60_000_000_000_u64;
+    let mut baselines = BTreeMap::new();
+    for record in &selected {
+        baselines
+            .entry(key(record)?)
+            .or_insert_with(|| DetectorInputPipeline::new(config));
+    }
+    assert_eq!(baselines.len(), 6);
+    progress("processing and finalizing the original prefix")?;
+    let mut prefix_records = 0;
+    for record in &selected {
+        let mono = u64::try_from(
+            record
+                .admitted_miniseed()
+                .expected_next_sample_time_utc()
+                .unix_nanos()
+                - origin,
+        )?;
+        if mono <= cut {
+            baselines
+                .get_mut(&key(record)?)
+                .ok_or("prefix station")?
+                .ingest(record, &clock(mono)?)?;
+            prefix_records += 1;
+        }
+    }
+    let mut stations = BTreeMap::new();
+    let mut restored_frontiers = 0;
+    let mut old_inputs_late = 0;
+    for (station, mut baseline) in baselines {
+        baseline.finish(&clock(cut)?)?;
+        let closed = baseline.closed_progress()?;
+        for frontier in &closed {
+            let mut witnessed = false;
+            for record in &selected {
+                if record
+                    .admitted_miniseed()
+                    .expected_next_sample_time_utc()
+                    .unix_nanos()
+                    <= origin + i64::try_from(cut)?
+                    && frontier.is_covered_by(record)?
+                {
+                    witnessed = true;
+                    break;
+                }
+            }
+            assert!(
+                witnessed,
+                "natural closed window has no original raw-coverage witness"
+            );
+        }
+        restored_frontiers += closed.len();
+        assert_eq!(
+            baseline.reset_preserving_closed_progress()?,
+            0,
+            "finalized predecessor has no pending component records"
+        );
+        let mut cold = DetectorInputPipeline::new(config);
+        cold.restore_closed_progress(&closed)?;
+        assert_eq!(cold.closed_progress()?, baseline.closed_progress()?);
+        if let Some(old) = selected.iter().find(|record| {
+            let source = record.admitted_miniseed().source();
+            source.network() == station.network()
+                && source.station() == station.station()
+                && record
+                    .admitted_miniseed()
+                    .expected_next_sample_time_utc()
+                    .unix_nanos()
+                    <= origin + 60_000_000_000
+        }) {
+            let expected = baseline.ingest(old, &clock(cut)?)?;
+            let actual = cold.ingest(old, &clock(cut)?)?;
+            assert_eq!(expected.observation(), actual.observation());
+            assert!(matches!(
+                actual.observation().disposition,
+                eew_core::ComponentInputDisposition::Late { .. }
+            ));
+            assert!(expected.frames().is_empty() && actual.frames().is_empty());
+            old_inputs_late += 1;
+        }
+        stations.insert(station, (baseline, cold));
+    }
+    progress("comparing all post-restore original frame arrays")?;
+    let mut digest = Sha256::new();
+    let mut frames = 0;
+    let mut available = 0;
+    let mut corrected_frames = 0;
+    let mut last = cut;
+    for record in &selected {
+        let mono = u64::try_from(
+            record
+                .admitted_miniseed()
+                .expected_next_sample_time_utc()
+                .unix_nanos()
+                - origin,
+        )?;
+        if mono <= cut {
+            continue;
+        }
+        let (baseline, cold) = stations.get_mut(&key(record)?).ok_or("restored station")?;
+        let expected = baseline.ingest(record, &clock(mono)?)?;
+        let actual = cold.ingest(record, &clock(mono)?)?;
+        assert_eq!(expected.observation(), actual.observation());
+        compare_frames(
+            expected.frames(),
+            actual.frames(),
+            &mut digest,
+            &mut frames,
+            &mut available,
+        )?;
+        corrected_frames += actual
+            .frames()
+            .iter()
+            .filter(|frame| {
+                frame
+                    .response_correction()
+                    .channels()
+                    .iter()
+                    .any(|channel| channel.corrected().is_some())
+            })
+            .count();
+        last = mono;
+    }
+    for (baseline, cold) in stations.values_mut() {
+        let expected = baseline.finish(&clock(last + 10_000_000_000)?)?;
+        let actual = cold.finish(&clock(last + 10_000_000_000)?)?;
+        compare_frames(&expected, &actual, &mut digest, &mut frames, &mut available)?;
+        corrected_frames += actual
+            .iter()
+            .filter(|frame| {
+                frame
+                    .response_correction()
+                    .channels()
+                    .iter()
+                    .any(|channel| channel.corrected().is_some())
+            })
+            .count();
+        assert_eq!(cold.closed_progress()?, baseline.closed_progress()?);
+    }
+    assert!(
+        frames > 0 && corrected_frames > 0,
+        "natural recovery check must retain real corrected arrays"
+    );
+    let result = json!({"schema_version":"eew.native-cold-progress-natural-check/1","evidence_class":"historical_scientific_replay","descriptor_sha256":descriptor_sha256,"records":selected.len(),"prefix_records":prefix_records,"stations":stations.len(),"cut_seconds":60,"restored_frontiers":restored_frontiers,"original_old_inputs_late":old_inputs_late,"post_restore_frames":frames,"corrected_frames":corrected_frames,"canonical_frames":available,"frame_lineage_and_value_hashes_sha256":format!("{:x}",digest.finalize()),"literal_retained_frames_equal_to_explicit_loss_reset":true,"processing_clocks":"same authored sample-end sequence in both numerical paths; original input clocks unchanged; actual new-process clock isolation tested separately","external_provider_contacted":false,"warning_capability":false,"qualification":"cold-progress numerical preservation against an explicit loss reset; no claim of uninterrupted state, phase accuracy, source performance, live-clock replay, latency or crash-tail recovery"});
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&output)?;
+    serde_json::to_writer_pretty(file, &result)?;
+    progress("complete")?;
+    Ok(())
+}
+
+#[test]
 fn working_profile_preserves_the_legacy_hash_and_refuses_unimplemented_tracks()
 -> Result<(), Box<dyn Error>> {
     let producer = eew_protocol::ProducerIdentity {
@@ -28,11 +237,13 @@ fn working_profile_preserves_the_legacy_hash_and_refuses_unimplemented_tracks()
         "38dc54bd6e8e8bea0d349a6f1d4a502d0063a01d65924c3a8d96098a91faee35"
     );
     assert!(finite.invalidate_preserving_closed_progress().is_err());
+    assert!(finite.restore_closed_progress(&[]).is_err());
     let mut working = super::DevelopmentStationProcessor::new_with_working_retirement(producer)?;
     assert_ne!(
         working.summary().configuration_sha256,
         finite.summary().configuration_sha256
     );
+    working.restore_closed_progress(&[])?;
     let start = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
     assert!(working.enable_motion("authored", start).is_err());
     let source_error = working

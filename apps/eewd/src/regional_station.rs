@@ -32,6 +32,7 @@ struct WorkingState {
     discarded_refinements: u64,
     discarded_pending_records: u64,
     late_or_duplicate_inputs_withheld: u64,
+    restored_frontiers: Option<usize>,
 }
 
 impl Station {
@@ -113,7 +114,15 @@ impl Station {
                 Ok(progress) => (Some(progress),None),
                 Err(error) => (None,Some(error.to_string())),
             };
-            serde_json::json!({"policy":"retire_superseded_metadata_v1", "retired_metadata_groups":retired,"retained_watermarks":watermarks,"tracked_component_groups":component_groups,"tracked_station_groups":groups,"discarded_pending_refinements":working.discarded_refinements,"discarded_pending_records":working.discarded_pending_records,"late_or_duplicate_inputs_withheld":working.late_or_duplicate_inputs_withheld,"last_input_observation":self.processor.last_input_observation(),"closed_progress":closed,"progress_failure":failure,"restart_supported":false})
+            let mut summary = serde_json::json!({"policy":"retire_superseded_metadata_v1", "retired_metadata_groups":retired,"retained_watermarks":watermarks,"tracked_component_groups":component_groups,"tracked_station_groups":groups,"discarded_pending_refinements":working.discarded_refinements,"discarded_pending_records":working.discarded_pending_records,"late_or_duplicate_inputs_withheld":working.late_or_duplicate_inputs_withheld,"last_input_observation":self.processor.last_input_observation(),"closed_progress":closed,"progress_failure":failure,"restart_supported":false});
+            if let Some(restored) = working.restored_frontiers {
+                summary["restart_supported"] = serde_json::json!(true);
+                summary["restart_policy"] = serde_json::json!("cold_finalized_predecessor_only");
+                summary["restored_frontiers"] = serde_json::json!(restored);
+                summary["signal_history_restored"] = serde_json::json!(false);
+                summary["crash_tail_recovered"] = serde_json::json!(false);
+            }
+            summary
         })
     }
 }
@@ -195,6 +204,39 @@ impl RegionalStationRuntime {
         producer: ProducerIdentity,
     ) -> Result<Self> {
         Self::new_profile(assignments, producer, true)
+    }
+
+    pub fn restore_closed_progress(
+        &mut self,
+        key: &SeedLinkStationKey,
+        progress: &[eew_core::ComponentGroupRetirement],
+    ) -> Result<()> {
+        ensure!(
+            self.last_clock.is_none() && self.authority_failure.is_none(),
+            "regional restore requires fresh clock authority"
+        );
+        ensure!(
+            progress
+                .iter()
+                .all(|frontier| frontier.group.network() == key.network()
+                    && frontier.group.station() == key.station()),
+            "regional progress belongs to another station"
+        );
+        let station = self
+            .stations
+            .get_mut(key)
+            .ok_or_else(|| anyhow::anyhow!("unknown regional restore station"))?;
+        let working = station
+            .working
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("regional restore requires working-state profile"))?;
+        ensure!(
+            working.restored_frontiers.is_none() && station.latest.is_empty(),
+            "regional station was already initialized"
+        );
+        station.processor.restore_closed_progress(progress)?;
+        working.restored_frontiers = Some(progress.len());
+        Ok(())
     }
 
     fn observe_clock(&mut self, clock: &dyn Clock) -> Result<()> {
