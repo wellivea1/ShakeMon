@@ -68,8 +68,9 @@ The independent source worker admits receiver epochs only from selected,
 verified captures and takes original native candidate and pick revisions after
 ordered station journal admission. Its bounded queue and
 `regional-source.journal` are separate from the grid projector. Loss of a
-selected station generation invalidates current source support. Source
-pressure is visible and withdraws the last source and arrival heads while
+selected station generation drops its pending candidates and observations and
+closes hypotheses that used them. The withdrawal records the affected network
+and station. Source pressure withdraws the last source and arrival heads while
 station processing and observed motion continue. Native picking and source
 accuracy remain unselected.
 

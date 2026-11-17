@@ -508,6 +508,10 @@ impl StationWorker {
         let Some(source) = &self.source else {
             return;
         };
+        let reset = update
+            .failure
+            .as_ref()
+            .map(|_| (source::Reset::StationProcessingFailed, self.key.clone()));
         let record = record.filter(|record| {
             if source.failed()
                 || update.failure.is_some()
@@ -531,10 +535,7 @@ impl StationWorker {
             record,
             &update.products,
             &update.retired_groups,
-            update
-                .failure
-                .as_ref()
-                .map(|_| source::Reset::StationProcessingFailed),
+            reset,
         );
     }
 
@@ -571,7 +572,7 @@ impl StationWorker {
                     None,
                     &[],
                     &[],
-                    Some(source::Reset::SelectedGenerationChanged),
+                    Some((source::Reset::SelectedGenerationChanged, self.key.clone())),
                 );
             }
         }

@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eew_core::{Clock, ClockReading, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT};
 use eew_domain::MonotonicTimestamp;
+use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{OpaqueId, ProductEnvelope};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -41,7 +42,7 @@ pub(super) fn declaration(directory: &str) -> Value {
 
 pub(super) trait Input: Send + 'static {
     fn accounted_bytes(&self) -> Result<usize>;
-    fn withdrawal_trigger(&self) -> Option<&'static str> {
+    fn withdrawal_trigger(&self) -> Option<(&'static str, &SeedLinkStationKey)> {
         None
     }
 }
@@ -322,7 +323,7 @@ impl<Engine: Track> Worker<Engine> {
         &mut self,
         products: Vec<ProductEnvelope>,
         offered_at: Option<ClockReading>,
-        withdrawal_trigger: Option<&'static str>,
+        withdrawal_trigger: Option<(&'static str, &SeedLinkStationKey)>,
     ) -> Result<()> {
         if products.is_empty() {
             return Ok(());
@@ -336,8 +337,11 @@ impl<Engine: Track> Worker<Engine> {
             "record_type":Engine::UPDATE,"station_admission_clock":offered_at,
             "products":products,"warning_capability":false,
         });
-        if let Some(trigger) = withdrawal_trigger {
+        if let Some((trigger, station)) = withdrawal_trigger {
             update["withdrawal_trigger"] = json!(trigger);
+            update["withdrawal_station"] = json!({
+                "network": station.network(), "station": station.station(),
+            });
         }
         let mut prospective: BTreeMap<_, _> = self.heads.iter().collect();
         for product in &products {

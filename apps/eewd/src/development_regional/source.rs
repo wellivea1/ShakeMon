@@ -5,6 +5,7 @@ use std::{path::Path, sync::Arc};
 use anyhow::{Result, ensure};
 use eew_backend::{live_station::motion, source::live::Publisher};
 use eew_core::{Clock, ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord};
+use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProductKind, Sha256Hex};
 use serde_json::{Value, json};
 
@@ -32,7 +33,7 @@ pub(super) struct Work {
     record: Option<Arc<NormalizedWaveformRecord>>,
     products: Vec<ProductEnvelope>,
     retirements: Vec<ComponentGroupRetirement>,
-    reset: Option<Reset>,
+    reset: Option<(Reset, SeedLinkStationKey)>,
 }
 
 #[derive(Clone, Copy)]
@@ -46,7 +47,7 @@ pub(super) fn offer(
     record: Option<Arc<NormalizedWaveformRecord>>,
     products: &[ProductEnvelope],
     retirements: &[(ComponentGroupRetirement, usize)],
-    reset: Option<Reset>,
+    reset: Option<(Reset, SeedLinkStationKey)>,
 ) {
     let products = products.iter().filter(|product| {
         matches!(
@@ -119,10 +120,13 @@ impl derived::Input for Work {
             .saturating_add(serde_json::to_vec(&self.retirements)?.len()))
     }
 
-    fn withdrawal_trigger(&self) -> Option<&'static str> {
-        self.reset.map(|reset| match reset {
-            Reset::SelectedGenerationChanged => "selected_station_generation_changed",
-            Reset::StationProcessingFailed => "station_processing_failure",
+    fn withdrawal_trigger(&self) -> Option<(&'static str, &SeedLinkStationKey)> {
+        self.reset.as_ref().map(|(reset, station)| {
+            let trigger = match reset {
+                Reset::SelectedGenerationChanged => "selected_station_generation_changed",
+                Reset::StationProcessingFailed => "station_processing_failure",
+            };
+            (trigger, station)
         })
     }
 }
@@ -140,9 +144,8 @@ impl derived::Track for Source {
         for retirement in &work.retirements {
             self.0.retire_regional_receiver_group(retirement);
         }
-        if work.reset.is_some() {
-            self.0.invalidate();
-            return Ok(self.0.update(&[], clock)?);
+        if let Some((_, station)) = &work.reset {
+            return Ok(self.0.reset_regional_station(station, clock)?);
         }
         if let Some(record) = &work.record {
             ensure!(

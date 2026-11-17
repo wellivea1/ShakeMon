@@ -1849,6 +1849,19 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
             } else {
                 assert!(heads.remove(&product.product_id).is_some());
                 if row["withdrawal_trigger"] == "selected_station_generation_changed" {
+                    let station = row["withdrawal_station"]["station"]
+                        .as_str()
+                        .ok_or("source withdrawal lost-station code")?;
+                    assert_eq!(row["withdrawal_station"]["network"], "XF");
+                    assert!(STATIONS[..3].contains(&station));
+                    if product.product_kind == ProductKind::EventHypothesis {
+                        assert!(product.payload["input_provenance"].as_array().is_some_and(
+                            |inputs| inputs.iter().any(|input| {
+                                input["stream"]["network"] == "XF"
+                                    && input["stream"]["station"] == station
+                            })
+                        ));
+                    }
                     loss_withdrawals += 1;
                     source_withdrawn_at_loss |= product.product_kind == ProductKind::SourceRevision;
                     arrival_withdrawn_at_loss |= product.product_kind == ProductKind::ArrivalField;

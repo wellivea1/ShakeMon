@@ -10,7 +10,7 @@ use eew_core::{
     ManualClock, NormalizedWaveformRecord,
 };
 use eew_domain::{ContentHash, EvidenceClass, MonotonicTimestamp, UtcTimestamp};
-use eew_ingest::AdmittedChannelEpoch;
+use eew_ingest::{AdmittedChannelEpoch, SeedLinkStationKey};
 use eew_products::{
     arrival::Phase,
     detection::DetectionCandidate,
@@ -176,7 +176,7 @@ impl Publisher {
             Sha256::digest(
                 serde_json::to_vec(&(
                     if regional_working_retention {
-                        "eew-backend/live-system-source/5/regional-work-window"
+                        "eew-backend/live-system-source/6/regional-station-loss"
                     } else {
                         "eew-backend/live-system-source/1"
                     },
@@ -534,6 +534,28 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.update_source(parents, clock, None)
+    }
+
+    /// Closes hypotheses that used the lost station and clears its pending
+    /// candidate context before it can contribute new admitted input.
+    pub fn reset_regional_station(
+        &mut self,
+        station: &SeedLinkStationKey,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        if self.regional_work.is_none() {
+            return Err(error("station loss requires the regional source profile"));
+        }
+        self.update_source(&[], clock, Some(station))
+    }
+
+    fn update_source(
+        &mut self,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+        lost_station: Option<&SeedLinkStationKey>,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         if self.disabled {
             return Ok(Vec::new());
         }
@@ -570,6 +592,9 @@ impl Publisher {
             }
         }
         self.state.expire_through(at)?;
+        if let Some(station) = lost_station {
+            self.withdraw_station_support(station, at)?;
+        }
         let before = self.state.observations.len();
         let inputs = &self.state.inputs;
         self.state.observations.retain(|obs| {
@@ -825,6 +850,47 @@ impl Publisher {
                 .map_err(error)?;
         self.summary.published_products += output.len() as u64;
         Ok(output)
+    }
+
+    fn withdraw_station_support(
+        &mut self,
+        station: &SeedLinkStationKey,
+        at: u64,
+    ) -> Result<(), crate::BackendError> {
+        let station_id = format!("{}.{}", station.network(), station.station());
+        let removed: std::collections::BTreeSet<_> = self
+            .state
+            .observations
+            .iter()
+            .filter(|observation| observation.station_id == station_id)
+            .map(|observation| observation.id.as_str())
+            .collect();
+        if !removed.is_empty() {
+            let evicted = removed.len();
+            let remaining = self
+                .state
+                .active
+                .values()
+                .filter(|track| {
+                    !track
+                        .fit
+                        .observation_ids
+                        .iter()
+                        .any(|id| removed.contains(id.as_str()))
+                })
+                .map(|track| track.fit.clone())
+                .collect();
+            self.state.revise(remaining, at)?;
+            self.state.output.summary.observations_evicted += evicted;
+            self.state
+                .observations
+                .retain(|observation| observation.station_id != station_id);
+        }
+        self.candidates.retain(|_, candidate| {
+            let stream = &candidate.payload.stream;
+            stream.network != station.network() || stream.station != station.station()
+        });
+        Ok(())
     }
 
     fn fit_observations(
@@ -1097,6 +1163,146 @@ mod tests {
                 .to_string()
                 .contains("evaluation capacity")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn regional_station_loss_closes_only_hypotheses_that_used_its_observations()
+    -> Result<(), Box<dyn Error>> {
+        use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+
+        let config = fixture_config()?;
+        let producer = crate::test_support::producer();
+        let start = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(start),
+            MonotonicTimestamp::from_nanos(0),
+        );
+        let mut publisher = Publisher::new_regional(
+            &producer,
+            &serde_json::to_vec(&config)?,
+            "regional.station-loss",
+            start,
+        )?;
+        let ready_at = 25_000_000_000;
+        let lease = MonotonicTimestamp::from_nanos(ready_at + 30_000_000_000);
+        let mut event_inputs = [Vec::new(), Vec::new()];
+        for (index, (latitude, offset)) in [(33.85, 1_000_000_000), (34.15, 21_000_000_000)]
+            .into_iter()
+            .enumerate()
+        {
+            let source = GeoPoint::new(latitude, -118.0, 10.0)?;
+            for (station, (lat, lon)) in [
+                (latitude - 0.06, -118.06),
+                (latitude - 0.06, -117.94),
+                (latitude + 0.06, -118.06),
+                (latitude + 0.06, -117.94),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = format!("{:064x}", 1 + index * 4 + station);
+                let station_id = format!("XF.S{index}{station}");
+                let receiver = GeoPoint::new(lat, lon, 0.0)?;
+                let travel =
+                    config
+                        .source
+                        .fitting
+                        .model
+                        .travel_time_s(Phase::P, &source, &receiver);
+                let arrival =
+                    offset + i64::try_from(Duration::try_from_secs_f64(travel)?.as_nanos())?;
+                publisher.state.observations.push(Observation {
+                    id: id.clone(),
+                    station_id,
+                    onset_utc: UtcTimestamp::from_unix_nanos(start.unix_nanos() + arrival)?,
+                    phase: Phase::P,
+                    receiver,
+                });
+                event_inputs[index].push(id.clone());
+                publisher.state.inputs.insert(
+                    id.clone(),
+                    InputProvenance {
+                        original_id: id,
+                        lineage: Vec::new(),
+                        payload: serde_json::json!({"basis": "authored observation"}),
+                        expires_monotonic: Some(lease),
+                    },
+                );
+            }
+        }
+
+        clock.advance(DurationNanos::from_nanos(ready_at))?;
+        let reading = clock.now()?;
+        publisher.state.actual_clock = Some(reading);
+        let fitted =
+            publisher.fit_observations(reading.monotonic, Instant::now() + COMPUTE_BUDGET)?;
+        assert_eq!(fitted.hypotheses.len(), 2);
+        let lost = fitted
+            .hypotheses
+            .iter()
+            .find(|fit| fit.observation_ids == event_inputs[0])
+            .ok_or("authored hypothesis using station XF.S00")?
+            .clone();
+        publisher.state.revise(fitted.hypotheses, ready_at)?;
+        let published = publisher.update(&[], &clock)?;
+        assert_eq!(publisher.summary.active_hypotheses, 2);
+        let lost_sequence = publisher
+            .state
+            .active
+            .iter()
+            .find(|(_, track)| track.fit == lost)
+            .ok_or("lost source")?
+            .0;
+        let kept_sequence = publisher
+            .state
+            .active
+            .iter()
+            .find(|(_, track)| track.fit.observation_ids == event_inputs[1])
+            .ok_or("independent source")?
+            .0;
+        let kept_sequence = *kept_sequence;
+        let lost_suffix = format!(".{lost_sequence}.");
+        let kept_suffix = format!(".{kept_sequence}.");
+        let expected = published
+            .iter()
+            .filter(|product| product.product_id.as_str().contains(&lost_suffix))
+            .map(|product| (product.product_id.clone(), product.revision))
+            .collect::<BTreeMap<_, _>>();
+        let kept = publisher
+            .published_heads
+            .iter()
+            .filter(|(id, _)| id.as_str().contains(&kept_suffix))
+            .map(|(id, product)| (id.clone(), product.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(expected.len(), 4);
+        assert_eq!(kept.len(), 4);
+
+        clock.advance(DurationNanos::from_nanos(1_000_000))?;
+        let station = SeedLinkStationKey::new("XF", "S00")?;
+        let terminal = publisher.reset_regional_station(&station, &clock)?;
+        assert_eq!(terminal.len(), expected.len());
+        for product in terminal {
+            assert_eq!(product.lifecycle, Lifecycle::Cancelled);
+            assert_eq!(expected[&product.product_id].next(), Some(product.revision));
+        }
+        assert_eq!(publisher.published_heads, kept);
+        assert_eq!(publisher.summary.active_hypotheses, 1);
+        assert_eq!(
+            publisher.state.active[&kept_sequence]
+                .record
+                .identity
+                .revision,
+            1
+        );
+        assert_eq!(publisher.state.observations.len(), 7);
+        assert!(!publisher.state.inputs.contains_key(&event_inputs[0][0]));
+        assert!(
+            publisher
+                .reset_regional_station(&station, &clock)?
+                .is_empty()
+        );
+        assert_eq!(publisher.published_heads, kept);
         Ok(())
     }
 
