@@ -293,6 +293,192 @@ fn recorded_direct_projection_closes_current_grids_without_stopping_station_moti
             }));
         }
     }
+    check_recorded_observed_policy(root)?;
+    Ok(())
+}
+
+fn check_recorded_observed_policy(root: &Path) -> Result<(), Box<dyn Error>> {
+    use eew_backend::site::policy::{
+        EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview,
+    };
+    use eew_core::{DecisionAction, DecisionLifecycleState};
+    use eew_protocol::{
+        MONITORED_SITE_STATE_SCHEMA, ProductEnvelope, ProductKind, ProtocolTimestamp,
+    };
+
+    let original = fs::read_to_string(root.join("complete.jsonl"))?;
+    let (header, tail) = original.split_once('\n').ok_or("index header")?;
+    let files = [
+        "segment-00000000.jsonl",
+        "segment-00000001.jsonl",
+        "finalization.jsonl",
+    ];
+    for (name, lease) in [
+        ("policy-loss", 3_000_000_000_u64),
+        ("policy-expiry", 100_000_000),
+    ] {
+        let time = ProtocolTimestamp::from_utc(clock(0)?.utc.utc());
+        let config = serde_json::to_vec(&json!({
+            "site":{
+                "schema_version":MONITORED_SITE_STATE_SCHEMA, "site_id":"authored.target", "revision":1,
+                "label":"Private authored target", "latitude_degrees":34.0, "longitude_degrees":-118.0,
+                "horizontal_uncertainty_metres":0.0, "location_source":"manual", "acquired_utc":time,
+                "persistence":"session_only", "privacy":"private_local_exact", "active":true,
+                "local_decision_profile_id":"authored.peak", "created_utc":time, "updated_utc":time,
+            },
+            "policy":{"profiles":[{
+                "policy_id":"authored.peak", "policy_class":"human", "measure":"pga",
+                "rule":{"kind":"observed_finite_window"},
+                "levels":[{"ordinal":1,"issue_score":0.000001,"retain_score":0.0000008}],
+                "maximum_lease_nanos":lease,
+            }]},
+            "evidence_class":"synthetic_fault_injection",
+        }))?;
+        let path = root.join(format!("{name}-config.json"));
+        fs::write(&path, &config)?;
+        let mut header: Value = serde_json::from_str(header)?;
+        header["native_observed_policy"] = json!({
+            "path":path, "sha256":format!("{:x}", Sha256::digest(&config)),
+            "authority":"authored.regional.policy",
+        });
+        let index = root.join(format!("{name}.jsonl"));
+        let explicit_advance = name == "policy-expiry";
+        if explicit_advance {
+            let (first, rest) = tail.split_once('\n').ok_or("first segment")?;
+            let mut first: Value = serde_json::from_str(first)?;
+            first["clock_advances"] = json!([{
+                "after_delivery_count":63, "processing_clock":clock(20_200_000_010)?,
+            }]);
+            fs::write(&index, format!("{header}\n{first}\n{rest}"))?;
+        } else {
+            fs::write(&index, format!("{header}\n{tail}"))?;
+        }
+        let out = root.join(name);
+        let result = run_series(&index, &out, producer()?)?;
+        assert_eq!(
+            result["native_observed_policy"]["warning_capability"],
+            false
+        );
+
+        let mut final_preview = None;
+        let mut withdrawal = None;
+        let mut advanced_expiry = false;
+        for file in files {
+            let unchanged = [
+                "delivery",
+                "connection_loss",
+                "native_direct_motion_update",
+                "station_finished",
+            ];
+            if !explicit_advance {
+                assert_eq!(
+                    rows(&root.join("complete").join(file), &unchanged)?,
+                    rows(&out.join(file), &unchanged)?,
+                );
+            }
+            let mut loss = None;
+            let mut advance = None;
+            for row in rows(
+                &out.join(file),
+                &[
+                    "connection_loss",
+                    "native_observed_policy_update",
+                    "delivery",
+                    "clock_advanced",
+                ],
+            )? {
+                let row: Value = serde_json::from_str(&row)?;
+                if row["record_type"] == "connection_loss" {
+                    loss = Some(row["processing_clock"].clone());
+                }
+                if row["record_type"] == "delivery" {
+                    loss = None;
+                    advance = None;
+                }
+                if row["record_type"] == "clock_advanced" {
+                    advance = Some(row["processing_clock"].clone());
+                }
+                if row["record_type"] != "native_observed_policy_update" {
+                    continue;
+                }
+                let products: Vec<ProductEnvelope> =
+                    serde_json::from_value(row["products"].clone())?;
+                let preview = products
+                    .iter()
+                    .find(|p| p.payload_schema_version == PREVIEW_SCHEMA)
+                    .ok_or("policy preview")?;
+                assert_eq!(preview.product_kind, ProductKind::ExperimentalDecision);
+                let preview: PolicyPreview = serde_json::from_value(preview.payload.clone())?;
+                let custody = products
+                    .iter()
+                    .find(|p| p.payload_schema_version == EVALUATIONS_SCHEMA)
+                    .ok_or("policy evaluation custody")?;
+                let custody = EvaluationHistory::from_envelope(custody, &preview)?;
+                assert!(custody.missing_evaluation_sha256.is_empty());
+                assert!(!preview.warning_capability && !preview.protective_action_capability);
+                assert!(
+                    preview.rows.iter().all(|r| r.evaluation.parent_schema
+                        == eew_backend::live_station::nowcast::SCHEMA)
+                );
+                if loss.as_ref() == Some(&row["processing_clock"]) {
+                    withdrawal = preview
+                        .history
+                        .last()
+                        .filter(|r| {
+                            r.action == DecisionAction::Cancel
+                                && r.generated_at_monotonic.nanos()
+                                    == preview.evaluated_replay_nanos
+                        })
+                        .cloned();
+                }
+                if advance.as_ref() == Some(&row["processing_clock"]) {
+                    advanced_expiry |= preview.history.last().is_some_and(|revision| {
+                        revision.action == DecisionAction::Expire
+                            && revision.generated_at_monotonic.nanos() == 20_100_000_010
+                    });
+                }
+                final_preview = Some(preview);
+            }
+        }
+        let preview = final_preview.ok_or("policy finalization")?;
+        let owner = preview.recorded_owner()?.ok_or("policy owner")?;
+        assert!(
+            owner
+                .records()
+                .all(|r| r.state != DecisionLifecycleState::Active)
+        );
+        let issued = preview
+            .history
+            .iter()
+            .find(|r| r.action == DecisionAction::Issue)
+            .ok_or("positive observed-motion issue")?;
+        assert!(issued.basis.event_refs.is_empty());
+        assert_eq!(issued.basis.evidence_refs.len(), 2);
+        if name == "policy-loss" {
+            assert!(
+                preview
+                    .history
+                    .iter()
+                    .any(|r| r.action == DecisionAction::Update)
+            );
+            assert!(
+                withdrawal.is_some(),
+                "loss must close the current decision before later raw"
+            );
+        } else {
+            let expired = preview
+                .history
+                .iter()
+                .find(|r| r.action == DecisionAction::Expire)
+                .ok_or("short lease expiry")?;
+            assert_eq!(expired.generated_at_monotonic, issued.expires_at_monotonic);
+            assert_eq!(expired.identity.decision_id, issued.identity.decision_id);
+            assert!(
+                advanced_expiry,
+                "clock advance must expose expiry before any later raw"
+            );
+        }
+    }
     Ok(())
 }
 

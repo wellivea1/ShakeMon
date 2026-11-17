@@ -220,6 +220,26 @@ Reason-coded projection resource refusal withdraws the last published grids
 while station motion and source processing continue. The grids retain
 unsupported cells, original input references and authored availability clocks.
 
+### Experimental observed-motion site policy
+
+With direct motion selected, the series header can select
+`"native_observed_policy": {"path": "ABSOLUTE_CONFIG_PATH", "sha256":
+"ORIGINAL_CONFIG_SHA256", "authority": "RECORDED_RUN_AUTHORITY"}`. The pinned
+JSON contains one private `site` (the existing monitored-site state), a
+`policy` with one `human` profile using `observed_finite_window`, and the
+matching source `evidence_class` (`component_only` or
+`synthetic_fault_injection`). Select PGA or PGV with explicit thresholds in
+SI units, hysteresis and maximum lease.
+
+`native_observed_policy_update` emits the original nominal-site reference
+when it changes, the experimental decision preview and its evaluation custody.
+Each record includes the authored processing clock and delivery count. The
+policy carries exact grid revisions and payload hashes, services decision
+expiry on the recorded monotonic timeline, and closes active decisions when
+their support is withdrawn. Use a consistent offset between authored UTC and
+monotonic time. The decision preview is for audit and has warning and protective
+action disabled.
+
 The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
 files and promotes `finalization.jsonl` after processing the terminal row. Each
 segment journal pins the source descriptor and the original index prefix.

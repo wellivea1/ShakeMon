@@ -106,9 +106,9 @@ impl Track {
         reading: ClockReading,
         deliveries: u64,
         output: &mut impl RecordOutput,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.failure.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let clock = ManualClock::new(reading.utc, reading.monotonic);
         let products = match self.publisher.update(parents, &clock) {
@@ -130,8 +130,13 @@ impl Track {
                 }
             }
             self.emit(products, reading, deliveries, output)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    pub fn current_products(&self) -> impl Iterator<Item = ProductEnvelope> + '_ {
+        self.heads.values().cloned()
     }
 
     pub fn finish(

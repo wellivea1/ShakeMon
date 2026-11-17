@@ -131,7 +131,10 @@ impl NominalSiteMotion {
             }
             let motion_schema = track.parent_schema == crate::source_prediction::FIELD_SCHEMA;
             let mmi_schema = track.parent_schema == crate::source_intensity::FIELD_SCHEMA;
-            let direct_schema = track.parent_schema == crate::direct_motion::SCHEMA;
+            let direct_schema = matches!(
+                track.parent_schema.as_str(),
+                crate::direct_motion::SCHEMA | crate::direct_motion::LIVE_SCHEMA
+            );
             if !(motion_schema || mmi_schema || direct_schema)
                 || track.units
                     != if mmi_schema {

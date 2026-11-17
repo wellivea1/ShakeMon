@@ -6,6 +6,7 @@
 
 mod direct_motion;
 mod failover;
+mod policy;
 mod series;
 mod source;
 pub use series::run_series;
@@ -375,6 +376,7 @@ struct RecordedHost {
     failover: Option<failover::ColdFailover>,
     source: Option<source::Track>,
     direct_motion: Option<direct_motion::Track>,
+    observed_policy: Option<policy::Track>,
 }
 
 impl RecordedHost {
@@ -401,6 +403,7 @@ impl RecordedHost {
             failover: None,
             source: None,
             direct_motion: None,
+            observed_policy: None,
         })
     }
 
@@ -598,7 +601,13 @@ impl RecordedHost {
         let Some(track) = &mut self.direct_motion else {
             return Ok(());
         };
-        track.observe(parents, reading, self.deliveries, output)
+        let changed = track.observe(parents, reading, self.deliveries, output)?;
+        if let Some(policy) = &mut self.observed_policy
+            && (changed || policy.expiry_due(reading))
+        {
+            policy.observe(track.current_products(), reading, self.deliveries, output)?;
+        }
+        Ok(())
     }
 
     fn finish(
@@ -641,6 +650,9 @@ impl RecordedHost {
         if let Some(track) = &mut self.direct_motion {
             track.finish(finish_clock, self.deliveries, output)?;
         }
+        if let Some(track) = &mut self.observed_policy {
+            track.observe([], finish_clock, self.deliveries, output)?;
+        }
         let cursors: Vec<_> = self.topology.connections.iter().flat_map(|(id, (_, connection))| {
             connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
         }).collect();
@@ -650,6 +662,9 @@ impl RecordedHost {
         }
         if let Some(track) = &self.direct_motion {
             result["native_direct_motion"] = track.summary();
+        }
+        if let Some(track) = &self.observed_policy {
+            result["native_observed_policy"] = track.summary();
         }
         Ok(result)
     }

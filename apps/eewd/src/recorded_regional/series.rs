@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use super::failover::{ColdFailover, Replacement};
 use super::{
     MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
-    direct_motion, hash, read_bounded, record_frame_observations, source,
+    direct_motion, hash, policy, read_bounded, record_frame_observations, source,
 };
 
 const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
@@ -44,6 +44,8 @@ enum IndexEntry {
         native_station_motion: Option<MotionSelection>,
         #[serde(default)]
         native_direct_motion: Option<direct_motion::Selection>,
+        #[serde(default)]
+        native_observed_policy: Option<policy::Selection>,
     },
     Segment {
         path: PathBuf,
@@ -116,6 +118,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         native_source,
         native_station_motion,
         native_direct_motion,
+        native_observed_policy,
     }) = index.next_entry()?
     else {
         bail!("recorded series requires a first header row");
@@ -138,7 +141,17 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         native_direct_motion.is_none() || native_station_motion.is_some(),
         "recorded direct motion requires selected station motion"
     );
+    ensure!(
+        native_observed_policy.is_none() || native_direct_motion.is_some(),
+        "recorded observed policy requires selected direct motion"
+    );
     let direct_config = native_direct_motion
+        .map(|selected| {
+            let bytes = selected.read()?;
+            Ok::<_, anyhow::Error>((selected, bytes))
+        })
+        .transpose()?;
+    let policy_config = native_observed_policy
         .map(|selected| {
             let bytes = selected.read()?;
             Ok::<_, anyhow::Error>((selected, bytes))
@@ -221,6 +234,14 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                             &new_host, &producer, selection, bytes, start,
                         )?);
                     }
+                    if let Some((selection, bytes)) = &policy_config {
+                        new_host.observed_policy = Some(policy::Track::new(
+                            producer.clone(),
+                            selection,
+                            bytes,
+                            start,
+                        )?);
+                    }
                     host.insert(new_host)
                 };
                 host.advance_clock(start.monotonic)?;
@@ -263,6 +284,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 }
                 if let Some(track) = &host.direct_motion {
                     header["native_direct_motion"] = track.declaration();
+                }
+                if let Some(track) = &host.observed_policy {
+                    header["native_observed_policy"] = track.declaration().clone();
                 }
                 file.record(&header)?;
                 let mut selected_connection_lost = false;
