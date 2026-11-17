@@ -3,10 +3,6 @@ use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
 use std::error::Error;
 pub const STATIONS: [&str; 6] = ["REG01", "REG02", "REG03", "REG04", "REG05", "REG06"];
 pub const CHANNELS: [&str; 3] = ["HHZ", "HHN", "HHE"];
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "the authored bounded waveform is intentionally quantized to digital i32 counts"
-)]
 pub fn frame(
     station: &str,
     channel: &str,
@@ -14,9 +10,26 @@ pub fn frame(
     sequence: u64,
     change: i32,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    frame_at(station, channel, u32::from(second), sequence, change)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the authored bounded waveform is intentionally quantized to digital i32 counts"
+)]
+pub fn frame_at(
+    station: &str,
+    channel: &str,
+    second_of_day: u32,
+    sequence: u64,
+    change: i32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if second_of_day >= 86_400 {
+        return Err("authored regional waveform test exceeds one UTC day".into());
+    }
     let values = (0..100_u32)
         .map(|index| {
-            let age = u32::from(second) * 100 + index;
+            let age = second_of_day * 100 + index;
             let noise = match index % 5 {
                 0 => 2,
                 1 => -1,
@@ -38,9 +51,9 @@ pub fn frame(
             .with_start_time(NanoTime {
                 year: 2017,
                 day: 10,
-                hour: 0,
-                minute: 0,
-                second,
+                hour: u8::try_from(second_of_day / 3_600)?,
+                minute: u8::try_from(second_of_day / 60 % 60)?,
+                second: u8::try_from(second_of_day % 60)?,
                 nanosecond: 0,
             })
             .with_sample_rate(100.0)

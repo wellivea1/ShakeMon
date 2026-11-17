@@ -44,6 +44,11 @@ struct Cli {
     #[arg(long, requires = "recorded_regional")]
     recorded_regional_output: Option<PathBuf>,
 
+    /// Interpret the recorded regional input as a segmented series index.
+    /// Provide a new output directory for its separate journals.
+    #[arg(long, requires = "recorded_regional")]
+    recorded_regional_series: bool,
+
     /// Explicit finite regional provider run using enabled profiles and pinned metadata.
     /// Real transport clocks remain unqualified; no warning delivery or restart resume.
     #[arg(long, conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
@@ -258,12 +263,17 @@ async fn run(cli: Cli) -> Result<()> {
             .recorded_regional_output
             .as_ref()
             .context("recorded regional output is required")?;
-        let summary = eewd::recorded_regional::run_selected(
-            path,
-            output,
-            serve::development_producer()?,
-            cli.regional_working_state,
-        )?;
+        let producer = serve::development_producer()?;
+        let summary = if cli.recorded_regional_series {
+            eewd::recorded_regional::run_series(path, output, producer)?
+        } else {
+            eewd::recorded_regional::run_selected(
+                path,
+                output,
+                producer,
+                cli.regional_working_state,
+            )?
+        };
         writeln!(
             io::stdout().lock(),
             "{}",
@@ -524,6 +534,10 @@ mod tests {
     fn regional_provider_mode_is_explicit_and_excludes_other_daemon_modes() {
         let base = ["eewd", "--development-regional", "private.json"];
         assert!(Cli::try_parse_from(base).is_ok());
+        assert!(Cli::try_parse_from(["eewd", "--recorded-regional-series"]).is_err());
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--recorded-regional-series"])).is_ok()
+        );
         for flag in [
             "--serve",
             "--dry-run",

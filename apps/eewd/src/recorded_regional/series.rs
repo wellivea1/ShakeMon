@@ -1,0 +1,239 @@
+//! Run one recorded regional host across independently pinned, bounded files.
+
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use eew_capture::ImmutableObjectWriter;
+use eew_core::ClockReading;
+use eew_protocol::ProducerIdentity;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig, hash, read_bounded,
+};
+
+const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
+const MAX_INDEX_LINE_BYTES: u64 = 64 * 1024;
+const MAX_OUTPUT_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_OUTPUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(tag = "record_type", rename_all = "snake_case", deny_unknown_fields)]
+enum IndexEntry {
+    Header {
+        schema_version: String,
+        maximum_segments: u64,
+        maximum_output_bytes: u64,
+        minimum_free_bytes: u64,
+    },
+    Segment {
+        path: PathBuf,
+        sha256: String,
+    },
+    Finish {
+        processing_clock: ClockReading,
+    },
+}
+
+struct SeriesIndex {
+    input: BufReader<File>,
+    digest: Sha256,
+}
+
+impl SeriesIndex {
+    fn next_entry(&mut self) -> Result<Option<IndexEntry>> {
+        let mut bytes = Vec::new();
+        if self
+            .input
+            .by_ref()
+            .take(MAX_INDEX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut bytes)?
+            == 0
+        {
+            return Ok(None);
+        }
+        ensure!(
+            u64::try_from(bytes.len())? <= MAX_INDEX_LINE_BYTES && bytes.ends_with(b"\n"),
+            "recorded series index row exceeds its byte ceiling or lacks a newline"
+        );
+        self.digest.update(&bytes);
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+}
+
+/// Locally consume a sequence of existing recorded descriptors. This checks
+/// state continuity across file boundaries with authored processing clocks.
+pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Result<Value> {
+    let mut index = SeriesIndex {
+        input: BufReader::new(File::open(index)?),
+        digest: Sha256::new(),
+    };
+    let Some(IndexEntry::Header {
+        schema_version,
+        maximum_segments,
+        maximum_output_bytes,
+        minimum_free_bytes,
+    }) = index.next_entry()?
+    else {
+        bail!("recorded series requires a first header row");
+    };
+    ensure!(
+        schema_version == SERIES_SCHEMA,
+        "unsupported recorded series schema"
+    );
+    ensure!(
+        maximum_segments > 0 && maximum_output_bytes > 0,
+        "recorded series requires positive output bounds"
+    );
+    fs::create_dir(output).context("reserve a fresh recorded series output directory")?;
+    let mut quota = Quota {
+        root: output,
+        maximum_output_bytes,
+        minimum_free_bytes,
+        bytes_written: 0,
+    };
+    let mut host: Option<RecordedHost> = None;
+    let mut segments = 0_u64;
+    loop {
+        match index
+            .next_entry()?
+            .context("recorded series ended without an explicit finish")?
+        {
+            IndexEntry::Header { .. } => bail!("unexpected second recorded series header"),
+            IndexEntry::Segment { path, sha256 } => {
+                ensure!(
+                    segments < maximum_segments,
+                    "recorded series segment capacity"
+                );
+                ensure!(
+                    path.is_absolute(),
+                    "recorded series descriptor path must be absolute"
+                );
+                eew_domain::ContentHash::from_hex(&sha256)?;
+                let bytes = read_bounded(&path, MAX_DESCRIPTOR_BYTES)?;
+                ensure!(
+                    hash(&bytes) == sha256,
+                    "recorded series segment SHA-256 mismatch"
+                );
+                let cfg: RecordedRegionalConfig = serde_json::from_slice(&bytes)?;
+                let topology = cfg.validate()?;
+                let host = if let Some(running) = &mut host {
+                    running.check_topology(&topology)?;
+                    running
+                } else {
+                    host.insert(RecordedHost::new(topology, producer.clone(), true)?)
+                };
+                host.advance_clock(
+                    cfg.deliveries
+                        .first()
+                        .context("validated segment is empty")?
+                        .processing_clock
+                        .monotonic,
+                )?;
+                let snapshots = cfg.snapshots()?;
+                let storages = cfg.capture_storages()?;
+                let mut file = quota.open(&format!("segment-{segments:08}.jsonl"))?;
+                file.record(&json!({
+                    "record_type": "segment_header", "schema_version": SERIES_SCHEMA, "segment": segments,
+                    "descriptor_sha256": sha256, "first_delivery_index": host.deliveries,
+                    "index_prefix_sha256": format!("{:x}", index.digest.clone().finalize()),
+                    "clock_boundary": "authored processing clocks; original transport stamps retained",
+                    "warning_capability": false,
+                }))?;
+                host.deliver(&cfg.deliveries, &storages, &snapshots, &mut file)?;
+                file.record(&json!({
+                    "record_type": "segment_consumed", "deliveries": cfg.deliveries.len(),
+                    "next_delivery_index": host.deliveries,
+                }))?;
+                file.promote()?;
+                segments += 1;
+            }
+            IndexEntry::Finish { processing_clock } => {
+                ensure!(
+                    index.next_entry()?.is_none(),
+                    "extra recorded series entries follow finish"
+                );
+                let mut host = host.context("recorded series requires at least one segment")?;
+                host.advance_clock(processing_clock.monotonic)?;
+                let index_sha256 = format!("{:x}", index.digest.finalize());
+                let bytes_before_finalization = quota.bytes_written;
+                let mut file = quota.open("finalization.jsonl")?;
+                let mut summary = host.finish(processing_clock, SERIES_SCHEMA, &mut file)?;
+                summary["index_sha256"] = json!(index_sha256);
+                summary["segments"] = json!(segments);
+                summary["segment_output_bytes"] = json!(bytes_before_finalization);
+                file.record(&summary)?;
+                file.promote()?;
+                return Ok(summary);
+            }
+        }
+    }
+}
+
+struct Quota<'a> {
+    root: &'a Path,
+    maximum_output_bytes: u64,
+    minimum_free_bytes: u64,
+    bytes_written: u64,
+}
+
+impl<'root> Quota<'root> {
+    fn open<'quota>(&'quota mut self, name: &str) -> Result<SegmentFile<'quota, 'root>> {
+        self.ensure_capacity(1)?;
+        let output = ImmutableObjectWriter::create(self.root, name)?;
+        Ok(SegmentFile {
+            quota: self,
+            output,
+        })
+    }
+
+    fn ensure_capacity(&self, bytes: u64) -> Result<()> {
+        ensure!(
+            bytes <= self.maximum_output_bytes - self.bytes_written,
+            "recorded series total output byte capacity"
+        );
+        ensure!(
+            fs4::available_space(self.root)? >= self.minimum_free_bytes.saturating_add(bytes),
+            "recorded series output storage pressure"
+        );
+        Ok(())
+    }
+}
+
+struct SegmentFile<'quota, 'root> {
+    quota: &'quota mut Quota<'root>,
+    output: ImmutableObjectWriter,
+}
+
+impl SegmentFile<'_, '_> {
+    fn promote(self) -> Result<()> {
+        self.output.promote()?;
+        Ok(())
+    }
+}
+
+impl RecordOutput for SegmentFile<'_, '_> {
+    fn record(&mut self, value: &Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(value)?;
+        bytes.push(b'\n');
+        ensure!(
+            bytes.len() <= MAX_OUTPUT_LINE_BYTES,
+            "recorded series output line capacity"
+        );
+        let length = u64::try_from(bytes.len())?;
+        ensure!(
+            self.output.bytes_written().saturating_add(length) <= MAX_OUTPUT_FILE_BYTES,
+            "recorded series output file capacity"
+        );
+        self.quota.ensure_capacity(length)?;
+        self.output.write(&bytes)?;
+        self.quota.bytes_written += length;
+        Ok(())
+    }
+}

@@ -4,6 +4,9 @@
 //! clocks, raw receipts and metadata provenance are never rewritten. This finite
 //! adapter establishes the regional consumer, not continuous or latency evidence.
 
+mod series;
+pub use series::run_series;
+
 use std::{
     collections::BTreeMap,
     fs::OpenOptions,
@@ -16,7 +19,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eew_capture::{FilesystemCaptureStorage, verify_manifest_file};
 use eew_core::{ClockReading, ManualClock, SeedLinkIngressConnection};
-use eew_domain::{EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId};
+use eew_domain::{
+    EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
+};
 use eew_ingest::{
     AdmittedStationXmlSnapshot, FrameLimits, SeedLinkEndpoint, SeedLinkProtocol,
     SeedLinkSessionConfig, SeedLinkStationKey, SeedLinkStationSubscription,
@@ -25,7 +30,7 @@ use eew_ingest::{
 };
 use eew_protocol::ProducerIdentity;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::regional_station::{
@@ -167,8 +172,13 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+struct Topology {
+    connections: BTreeMap<String, (String, SeedLinkIngressConnection)>,
+    assignments: BTreeMap<SeedLinkStationKey, String>,
+}
+
 impl RecordedRegionalConfig {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<Topology> {
         ensure!(
             self.schema_version == RECORDED_REGIONAL_SCHEMA,
             "unsupported recorded regional schema"
@@ -198,19 +208,24 @@ impl RecordedRegionalConfig {
             );
             ensure!(
                 connections
-                    .insert(connection.id.as_str(), connection.ingress()?)
+                    .insert(
+                        connection.id.clone(),
+                        (connection.provider_id.clone(), connection.ingress()?),
+                    )
                     .is_none(),
                 "duplicate connection identity"
             );
         }
-        let mut assigned = std::collections::BTreeSet::new();
+        let mut assignments = BTreeMap::new();
         for station in &self.stations {
             let key = SeedLinkStationKey::new(&station.network, &station.station)?;
             ensure!(
-                assigned.insert(key.clone()),
+                assignments
+                    .insert(key.clone(), station.selected_connection.clone())
+                    .is_none(),
                 "duplicate regional station assignment"
             );
-            let connection = connections
+            let (_, connection) = connections
                 .get(station.selected_connection.as_str())
                 .context("unknown selected connection")?;
             ensure!(
@@ -222,13 +237,13 @@ impl RecordedRegionalConfig {
                 "selected connection does not subscribe to its assigned station"
             );
         }
-        for connection in connections.values() {
+        for (_, connection) in connections.values() {
             ensure!(
                 connection
                     .session()
                     .subscriptions()
                     .iter()
-                    .all(|s| assigned.contains(s.key())),
+                    .all(|s| assignments.contains_key(s.key())),
                 "subscription has no regional station assignment"
             );
         }
@@ -253,11 +268,26 @@ impl RecordedRegionalConfig {
             previous.is_none_or(|last| self.finish_clock.monotonic >= last),
             "finish clock precedes a delivery"
         );
-        Ok(())
+        Ok(Topology {
+            connections,
+            assignments,
+        })
     }
 
     fn snapshots(&self) -> Result<Vec<AdmittedStationXmlSnapshot>> {
         load_snapshots(&self.metadata)
+    }
+
+    fn capture_storages(&self) -> Result<BTreeMap<String, FilesystemCaptureStorage>> {
+        self.connections
+            .iter()
+            .map(|connection| {
+                Ok((
+                    connection.id.clone(),
+                    FilesystemCaptureStorage::open_existing(&connection.capture_directory)?,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -306,36 +336,10 @@ pub fn run_selected(
 ) -> Result<serde_json::Value> {
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config: RecordedRegionalConfig = serde_json::from_slice(&descriptor)?;
-    config.validate()?;
+    let topology = config.validate()?;
     let snapshots = config.snapshots()?;
-    let mut connections = config
-        .connections
-        .iter()
-        .map(|connection| {
-            Ok((
-                connection.id.clone(),
-                (
-                    connection.ingress()?,
-                    FilesystemCaptureStorage::open_existing(&connection.capture_directory)?,
-                ),
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let assignments = config
-        .stations
-        .iter()
-        .map(|s| {
-            Ok((
-                SeedLinkStationKey::new(&s.network, &s.station)?,
-                s.selected_connection.clone(),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut runtime = if working_retirement {
-        RegionalStationRuntime::new_with_working_retirement(assignments, producer)?
-    } else {
-        RegionalStationRuntime::new(assignments, producer)?
-    };
+    let storages = config.capture_storages()?;
+    let mut host = RecordedHost::new(topology, producer, working_retirement)?;
     let output_schema = if working_retirement {
         "eew.recorded-regional-ingress/2"
     } else {
@@ -347,17 +351,107 @@ pub fn run_selected(
             .write(true)
             .open(output)?,
     );
-    write_line(
-        &mut output,
-        &json!({"record_type":"header", "schema_version":output_schema, "descriptor_sha256":hash(&descriptor), "clock_boundary":"authored processing clocks; original transport clocks retained; no captured-latency claim", "provider_contacted":false, "warning_capability":false, "experimental":true}),
-    )?;
-    let mut refused = 0_u64;
-    let mut redundant = 0_u64;
-    let mut overlaps = 0_u64;
-    for (index, delivery) in config.deliveries.iter().enumerate() {
-        let (connection, storage) = connections
+    output.record(&json!({"record_type":"header", "schema_version":output_schema, "descriptor_sha256":hash(&descriptor), "clock_boundary":"authored processing clocks; original transport clocks retained; no captured-latency claim", "provider_contacted":false, "warning_capability":false, "experimental":true}))?;
+    host.deliver(&config.deliveries, &storages, &snapshots, &mut output)?;
+    let summary = host.finish(config.finish_clock, output_schema, &mut output)?;
+    output.record(&summary)?;
+    output.flush()?;
+    output.get_ref().sync_all()?;
+    Ok(summary)
+}
+
+struct RecordedHost {
+    topology: Topology,
+    runtime: RegionalStationRuntime,
+    working_retirement: bool,
+    last_clock: Option<MonotonicTimestamp>,
+    deliveries: u64,
+    refused: u64,
+    redundant: u64,
+    overlaps: u64,
+}
+
+impl RecordedHost {
+    fn new(
+        topology: Topology,
+        producer: ProducerIdentity,
+        working_retirement: bool,
+    ) -> Result<Self> {
+        let assignments = topology.assignments.clone().into_iter().collect();
+        let runtime = if working_retirement {
+            RegionalStationRuntime::new_with_working_retirement(assignments, producer)?
+        } else {
+            RegionalStationRuntime::new(assignments, producer)?
+        };
+        Ok(Self {
+            topology,
+            runtime,
+            working_retirement,
+            last_clock: None,
+            deliveries: 0,
+            refused: 0,
+            redundant: 0,
+            overlaps: 0,
+        })
+    }
+
+    fn check_topology(&self, topology: &Topology) -> Result<()> {
+        ensure!(
+            self.topology.assignments == topology.assignments,
+            "recorded segment changed station assignments"
+        );
+        let current = &self.topology.connections;
+        ensure!(
+            current.len() == topology.connections.len()
+                && topology
+                    .connections
+                    .iter()
+                    .all(|(id, (provider, ingress))| {
+                        current
+                            .get(id)
+                            .is_some_and(|(expected_provider, expected_ingress)| {
+                                provider == expected_provider
+                                    && ingress.session() == expected_ingress.session()
+                            })
+                    }),
+            "recorded segment changed connection identity or subscriptions"
+        );
+        Ok(())
+    }
+
+    fn deliver(
+        &mut self,
+        deliveries: &[Delivery],
+        storages: &BTreeMap<String, FilesystemCaptureStorage>,
+        snapshots: &[AdmittedStationXmlSnapshot],
+        output: &mut impl RecordOutput,
+    ) -> Result<()> {
+        for delivery in deliveries {
+            self.deliver_one(delivery, storages, snapshots, output)?;
+        }
+        Ok(())
+    }
+
+    fn deliver_one(
+        &mut self,
+        delivery: &Delivery,
+        storages: &BTreeMap<String, FilesystemCaptureStorage>,
+        snapshots: &[AdmittedStationXmlSnapshot],
+        output: &mut impl RecordOutput,
+    ) -> Result<()> {
+        self.advance_clock(delivery.processing_clock.monotonic)?;
+        let index = self.deliveries;
+        self.deliveries = index
+            .checked_add(1)
+            .context("recorded regional delivery count overflow")?;
+        let (_, connection) = self
+            .topology
+            .connections
             .get_mut(&delivery.connection)
             .context("validated connection disappeared")?;
+        let storage = storages
+            .get(&delivery.connection)
+            .context("validated capture root disappeared")?;
         let verified = verify_manifest_file(storage, &delivery.manifest_file)?;
         ensure!(
             verified.receipt().manifest_sha256 == delivery.manifest_sha256,
@@ -372,14 +466,14 @@ pub fn run_selected(
                     SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. }
                 );
                 let update = if overlap {
-                    overlaps += 1;
+                    self.overlaps += 1;
                     None
                 } else {
                     let clock = ManualClock::new(
                         delivery.processing_clock.utc,
                         delivery.processing_clock.monotonic,
                     );
-                    Some(runtime.ingest(
+                    Some(self.runtime.ingest(
                         &delivery.connection,
                         Arc::new(admission.record),
                         &clock,
@@ -388,60 +482,71 @@ pub fn run_selected(
                 if let Some(update) = &update {
                     match update.disposition {
                         RegionalDeliveryDisposition::Processed => {}
-                        RegionalDeliveryDisposition::EquivalentRedundant => redundant += 1,
-                        _ => refused += 1,
+                        RegionalDeliveryDisposition::EquivalentRedundant => self.redundant += 1,
+                        _ => self.refused += 1,
                     }
                     for (retirement, discarded) in &update.retired_groups {
-                        write_line(
-                            &mut output,
-                            &json!({"record_type":"metadata_group_retired","connection":delivery.connection,"closed_progress":retirement,"pending_refinements_discarded":discarded}),
-                        )?;
+                        output.record(&json!({"record_type":"metadata_group_retired","connection":delivery.connection,"closed_progress":retirement,"pending_refinements_discarded":discarded}))?;
                     }
                 }
                 let mut event = json!({"record_type":"delivery", "index":index, "connection":delivery.connection, "capture":receipt, "normalization":normalization, "sequence":admission.sequence, "processing_clock":delivery.processing_clock, "transport_overlap_withheld":overlap, "disposition":update.as_ref().map(|u|u.disposition), "failure":update.as_ref().and_then(|u|u.failure.as_ref()), "products":update.as_ref().map(|u|&u.products)});
-                if working_retirement {
+                if self.working_retirement {
                     event["input_observation"] =
                         json!(update.as_ref().and_then(|u| u.input_observation.as_ref()));
                 }
-                write_line(&mut output, &event)?;
+                output.record(&event)?;
             }
             Err(error) => {
-                refused += 1;
-                write_line(
-                    &mut output,
-                    &json!({"record_type":"delivery_refused", "index":index, "connection":delivery.connection, "capture":receipt, "processing_clock":delivery.processing_clock, "reason":error.to_string()}),
-                )?;
+                self.refused += 1;
+                output.record(&json!({"record_type":"delivery_refused", "index":index, "connection":delivery.connection, "capture":receipt, "processing_clock":delivery.processing_clock, "reason":error.to_string()}))?;
             }
         }
+        Ok(())
     }
-    let clock = ManualClock::new(config.finish_clock.utc, config.finish_clock.monotonic);
-    for (station, update) in runtime.advance(&clock, true)? {
-        if update.failure.is_some() {
-            refused += 1;
-        }
-        for (retirement, discarded) in &update.retired_groups {
-            write_line(
-                &mut output,
-                &json!({"record_type":"metadata_group_retired","closed_progress":retirement,"pending_refinements_discarded":discarded}),
-            )?;
-        }
-        write_line(
-            &mut output,
-            &json!({"record_type":"station_finished", "network":station.network(), "station":station.station(), "processing_clock":config.finish_clock, "failure":update.failure, "products":update.products}),
-        )?;
+
+    fn advance_clock(&mut self, monotonic: MonotonicTimestamp) -> Result<()> {
+        ensure!(
+            self.last_clock.is_none_or(|last| monotonic >= last),
+            "processing clock regressed across recorded deliveries"
+        );
+        self.last_clock = Some(monotonic);
+        Ok(())
     }
-    let cursors: Vec<_> = connections.iter().flat_map(|(id, (connection, _))| {
-        connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
-    }).collect();
-    let summary = json!({"record_type":"finalization", "schema_version":output_schema, "deliveries":config.deliveries.len(), "refused":refused, "equivalent_redundant":redundant, "transport_overlaps_withheld":overlaps, "stations":runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false});
-    write_line(&mut output, &summary)?;
-    output.flush()?;
-    output.get_ref().sync_all()?;
-    Ok(summary)
+
+    fn finish(
+        &mut self,
+        finish_clock: ClockReading,
+        output_schema: &str,
+        output: &mut impl RecordOutput,
+    ) -> Result<Value> {
+        self.advance_clock(finish_clock.monotonic)?;
+        let clock = ManualClock::new(finish_clock.utc, finish_clock.monotonic);
+        for (station, update) in self.runtime.advance(&clock, true)? {
+            if update.failure.is_some() {
+                self.refused += 1;
+            }
+            for (retirement, discarded) in &update.retired_groups {
+                output.record(&json!({"record_type":"metadata_group_retired","closed_progress":retirement,"pending_refinements_discarded":discarded}))?;
+            }
+            output.record(&json!({"record_type":"station_finished", "network":station.network(), "station":station.station(), "processing_clock":finish_clock, "failure":update.failure, "products":update.products}))?;
+        }
+        let cursors: Vec<_> = self.topology.connections.iter().flat_map(|(id, (_, connection))| {
+            connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
+        }).collect();
+        Ok(
+            json!({"record_type":"finalization", "schema_version":output_schema, "deliveries":self.deliveries, "refused":self.refused, "equivalent_redundant":self.redundant, "transport_overlaps_withheld":self.overlaps, "stations":self.runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false}),
+        )
+    }
 }
 
-fn write_line(output: &mut impl Write, value: &serde_json::Value) -> Result<()> {
-    serde_json::to_writer(&mut *output, value)?;
-    output.write_all(b"\n")?;
-    Ok(())
+trait RecordOutput {
+    fn record(&mut self, value: &Value) -> Result<()>;
+}
+
+impl RecordOutput for BufWriter<std::fs::File> {
+    fn record(&mut self, value: &Value) -> Result<()> {
+        serde_json::to_writer(&mut *self, value)?;
+        self.write_all(b"\n")?;
+        Ok(())
+    }
 }

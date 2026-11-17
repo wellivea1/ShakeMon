@@ -116,3 +116,44 @@ processing-authority clock failure is global and latched. No regional associatio
 warning decision, external delivery or protective action is enabled by this mode.
 Continuous retirement, restart, asynchronous persistence, broader reconciliation
 and independent signed shadow delivery remain separate implementation work.
+
+## Recorded segment series
+
+Use a series to exercise one regional station host across several existing
+recorded descriptors. Input files keep the same descriptor format and limits.
+The host carries transport cursors, pending component windows, signal history
+and closed-window progress across segment boundaries. Pinned metadata and
+capture roots can vary by segment. Station assignments and connection identities,
+including their exact subscriptions, must agree throughout the series.
+
+```sh
+cargo run -p eewd -- --recorded-regional PRIVATE_INDEX.jsonl --recorded-regional-series --recorded-regional-output NEW_DIRECTORY
+```
+
+The index is newline-delimited JSON. The first row declares the schema and
+storage limits. Each segment row pins the exact bytes of an existing descriptor.
+One terminal row supplies the authored final processing clock.
+
+```json
+{"record_type":"header","schema_version":"eew.recorded-regional-series/1","maximum_segments":32,"maximum_output_bytes":268435456,"minimum_free_bytes":8388608}
+{"record_type":"segment","path":"ABSOLUTE_DESCRIPTOR_PATH","sha256":"ORIGINAL_DESCRIPTOR_SHA256"}
+{"record_type":"finish","processing_clock":{"utc":1800000005000000000,"monotonic":5000000000}}
+```
+
+Each index row has a 64 KiB limit. Only one segment descriptor and its selected
+metadata are loaded at a time. Delivery clocks must be nondecreasing across the
+whole series. Each input descriptor still needs a valid `finish_clock` for its
+ordinary reader. The series uses the terminal index row to finish all stations.
+An absent terminal row or content after it leaves the series incomplete.
+
+The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
+files and promotes `finalization.jsonl` after processing the terminal row. Each
+segment journal pins the source descriptor and the original index prefix.
+Delivery ordinals span the series. Each output file has a 64 MiB limit with
+8 MiB per line. The header bounds segment count, total output bytes including
+finalization, and the disk free-space floor. A failed read, integrity check, or
+output write leaves earlier completed segments available for inspection.
+Finalization binds the complete index and preserves the original transport
+clocks. The mode uses authored timing and live in-process state. Independent
+restart, continuous provider operation and captured latency remain outside its
+scope.

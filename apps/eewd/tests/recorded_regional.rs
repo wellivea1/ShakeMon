@@ -28,6 +28,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const ORIGIN: i64 = 1_484_006_400_000_000_000;
 #[path = "common/regional.rs"]
 mod regional_fixture;
+#[path = "common/recorded_series.rs"]
+mod series;
 use regional_fixture::{CHANNELS, STATIONS, frame, metadata};
 
 fn clock(nanos: u64) -> Result<ClockReading, Box<dyn Error>> {
