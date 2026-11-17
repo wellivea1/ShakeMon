@@ -109,8 +109,7 @@ impl SeedLinkIngressConnection {
         let station_id = format!("{}_{}", station.network(), station.station());
         let sequence_number = capture.record().metadata().identity().sequence().get();
         let payload = ContentHash::from_bytes(Sha256::digest(capture.record().payload()).into());
-        let mut sequences = self.sequences.clone();
-        let sequence = sequences.observe(&station_id, sequence_number)?;
+        let sequence = self.sequences.classify(&station_id, sequence_number)?;
         if matches!(sequence, SequenceDisposition::Duplicate { .. })
             && self.latest_payload.get(&station) != Some(&payload)
         {
@@ -124,7 +123,7 @@ impl SeedLinkIngressConnection {
                 .set_cursor(&self.session, &station, sequence_number)?;
             self.latest_payload.insert(station.clone(), payload);
         }
-        self.sequences = sequences;
+        self.sequences.observe(&station_id, sequence_number)?;
         Ok(SeedLinkIngressAdmission {
             station,
             sequence,

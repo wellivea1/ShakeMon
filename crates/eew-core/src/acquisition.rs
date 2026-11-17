@@ -1225,7 +1225,6 @@ where
         }
         // Keep the confirmed tracker intact across every refusal, including
         // a storage stop or cancelled wait before the capture was attempted.
-        let mut observed = sequences.clone();
         let station_key = if profile.is_multiplexed_development() {
             profile
                 .session()
@@ -1244,7 +1243,7 @@ where
             .map(|s| format!("{}_{}", s.network(), s.station()));
         let disposition = station_id
             .as_ref()
-            .map(|s| observed.observe(s, frame.sequence()))
+            .map(|s| sequences.classify(s, frame.sequence()))
             .transpose()?;
         let overlap = matches!(
             disposition,
@@ -1339,10 +1338,12 @@ where
         };
         let capture = capture_sink.capture_record(record, context).await?;
         if let (Some(key), Some(station_id)) = (&station_key, &station_id) {
-            let cursor = observed
-                .highest_seen(station_id)
-                .ok_or(SequenceError::InvalidStationId)?;
+            let cursor = match disposition {
+                Some(SequenceDisposition::Reordered { highest_seen, .. }) => highest_seen,
+                _ => frame.sequence(),
+            };
             resume.set_cursor(profile.session(), key, cursor)?;
+            sequences.observe(station_id, frame.sequence())?;
             if profile.is_multiplexed_development() {
                 if !overlap {
                     latest_payload.insert(station_id.clone(), payload_hash);
@@ -1354,7 +1355,6 @@ where
                 summary.durable_resume_sequence = Some(cursor);
             }
         }
-        *sequences = observed;
         summary.captured_frames = summary.captured_frames.checked_add(1).ok_or(
             AcquisitionError::RunAccountingOverflow {
                 field: "captured_frames",

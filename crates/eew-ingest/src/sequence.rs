@@ -68,9 +68,10 @@ impl SequenceTracker {
         })
     }
 
-    /// Classifies and records a sequence without labeling discontinuities as loss.
-    pub fn observe(
-        &mut self,
+    /// Classifies an input against the current station frontier without
+    /// accepting it. Capture admission can fail or be cancelled after this check.
+    pub fn classify(
+        &self,
         station_id: &str,
         current: u64,
     ) -> Result<SequenceDisposition, SequenceError> {
@@ -88,8 +89,6 @@ impl SequenceTracker {
                     capacity: self.capacity,
                 });
             }
-            self.highest_by_station
-                .insert(station_id.to_owned(), current);
             return Ok(SequenceDisposition::First { current });
         };
 
@@ -100,13 +99,9 @@ impl SequenceTracker {
             && previous == SEEDLINK_V3_MAX_SEQUENCE
             && current == 0
         {
-            self.highest_by_station
-                .insert(station_id.to_owned(), current);
             return Ok(SequenceDisposition::LegacyV3Wrap { previous, current });
         }
         if current == 0 {
-            self.highest_by_station
-                .insert(station_id.to_owned(), current);
             return Ok(SequenceDisposition::Reset { previous, current });
         }
         if current < previous {
@@ -116,8 +111,6 @@ impl SequenceTracker {
             });
         }
 
-        self.highest_by_station
-            .insert(station_id.to_owned(), current);
         if previous.checked_add(1) == Some(current) {
             Ok(SequenceDisposition::Contiguous { previous, current })
         } else {
@@ -127,6 +120,30 @@ impl SequenceTracker {
                 skipped_values: current.saturating_sub(previous).saturating_sub(1),
             })
         }
+    }
+
+    /// Records an observation. Reordered and repeated packets keep the
+    /// station's existing frontier. A numerical gap alone does not establish loss.
+    pub fn observe(
+        &mut self,
+        station_id: &str,
+        current: u64,
+    ) -> Result<SequenceDisposition, SequenceError> {
+        let disposition = self.classify(station_id, current)?;
+        match disposition {
+            SequenceDisposition::First { .. } => {
+                self.highest_by_station
+                    .insert(station_id.to_owned(), current);
+            }
+            SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. } => {}
+            _ => {
+                *self
+                    .highest_by_station
+                    .get_mut(station_id)
+                    .ok_or(SequenceError::InvalidStationId)? = current;
+            }
+        }
+        Ok(disposition)
     }
 
     /// Highest in-order sequence retained for a station, suitable for resume state.
@@ -191,6 +208,29 @@ mod tests {
             }
         );
         assert_eq!(tracker.highest_seen("FR_ABJF"), Some(14));
+        Ok(())
+    }
+
+    #[test]
+    fn preview_can_be_abandoned_and_never_claims_a_station_slot_or_cursor()
+    -> Result<(), SequenceError> {
+        let mut tracker = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        assert_eq!(
+            tracker.classify("A", 99)?,
+            SequenceDisposition::First { current: 99 }
+        );
+        assert_eq!(tracker.station_count(), 0);
+        tracker.observe("B", 7)?;
+        assert!(matches!(
+            tracker.classify("A", 100),
+            Err(SequenceError::CapacityExceeded { .. })
+        ));
+        for input in [8, 15, 15, 9, 0, 1] {
+            let before = tracker.highest_seen("B");
+            let preview = tracker.classify("B", input)?;
+            assert_eq!(tracker.highest_seen("B"), before);
+            assert_eq!(tracker.observe("B", input)?, preview);
+        }
         Ok(())
     }
 
