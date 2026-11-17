@@ -667,11 +667,14 @@ fn build_scenario(input: ScenarioInput<'_>) -> Result<ScenarioOutput, TaskError>
             .map_err(|error| fixture_error(format!("fixture normalization failed: {error}")))?,
         );
         let epoch = normalized_record.metadata().epoch();
+        let capture = normalized_record.capture().ok_or_else(|| {
+            fixture_error("fixture normalization did not bind a verified receipt")
+        })?;
         admitted_records.push(AdmittedRecord {
             relative_path: record.relative_path.clone(),
             source_fixture: record.source_fixture.clone(),
             raw_record_sha256: admitted.raw_sha256().to_hex(),
-            capture_record_id: normalized_record.capture().record_id.clone(),
+            capture_record_id: capture.record_id.clone(),
             normalized_profile_id: admitted.normalized_header_profile_sha256().to_hex(),
             start_time_unix_nanos: admitted.start_time_utc().unix_nanos(),
             end_exclusive_time_unix_nanos: admitted.expected_next_sample_time_utc().unix_nanos(),
