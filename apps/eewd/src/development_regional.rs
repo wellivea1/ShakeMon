@@ -25,7 +25,7 @@ use std::{
         mpsc as synchronous,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -491,6 +491,43 @@ struct StationWorker {
     checkpoint_progress: Option<Value>,
     unknown_tail: Vec<predecessor::UnknownTailFloor>,
     standby: Option<StationStandby>,
+    activity: Arc<StationActivity>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StationStage {
+    WaitingForInput,
+    WaitingForWorker,
+    Resetting,
+    VerifyingCapture,
+    Normalizing,
+    ProcessingInput,
+    Advancing,
+    Finishing,
+    Publishing,
+}
+
+struct StationActivity(Mutex<(StationStage, Instant)>);
+
+impl StationActivity {
+    fn new() -> Self {
+        Self(Mutex::new((StationStage::WaitingForInput, Instant::now())))
+    }
+
+    fn enter(&self, stage: StationStage) {
+        if let Ok(mut current) = self.0.lock() {
+            *current = (stage, Instant::now());
+        }
+    }
+
+    fn snapshot(&self) -> Option<Value> {
+        let (stage, entered) = *self.0.lock().ok()?;
+        Some(json!({
+            "stage": stage,
+            "host_elapsed_nanos": u64::try_from(entered.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        }))
+    }
 }
 
 impl StationWorker {
@@ -515,6 +552,7 @@ impl StationWorker {
         Some(snapshot)
     }
     fn publish(&mut self, row: Value, products: &[ProductEnvelope]) -> Result<bool> {
+        self.activity.enter(StationStage::Publishing);
         let admitted = self.journal.try_emit(row);
         if admitted || !self.station_motion {
             self.counters.native_products = self
@@ -635,6 +673,7 @@ impl StationWorker {
     fn reset_if_needed(&mut self) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
         if generation != self.observed_generation {
+            self.activity.enter(StationStage::Resetting);
             if self.station_motion {
                 let withdrawals = self.runtime.withdraw_connection_motion(
                     &self.selected,
@@ -707,6 +746,7 @@ impl StationWorker {
             .context("regional queue clock regression")?;
         self.counters.maximum_queue_residence_nanos =
             self.counters.maximum_queue_residence_nanos.max(queue_age);
+        self.activity.enter(StationStage::VerifyingCapture);
         let ingress = self
             .ingress
             .get_mut(&delivery.connection)
@@ -731,6 +771,7 @@ impl StationWorker {
             .maximum_receipt_to_processing_nanos
             .max(receipt_to_processing);
         let snapshots: Vec<_> = self.metadata.iter().collect();
+        self.activity.enter(StationStage::Normalizing);
         let admission = match ingress.connection.admit_verified(&verified, &snapshots) {
             Ok(admission) => admission,
             Err(error) => {
@@ -816,6 +857,7 @@ impl StationWorker {
                 "capture":delivery.receipt,"normalization":normalization,"withheld":reason}));
             return Ok(());
         }
+        self.activity.enter(StationStage::ProcessingInput);
         let update =
             self.runtime
                 .ingest(&delivery.connection, record.clone(), self.clock.as_ref())?;
@@ -872,6 +914,11 @@ impl StationWorker {
             return Ok(());
         }
         let generation = self.observed_generation;
+        self.activity.enter(if finish {
+            StationStage::Finishing
+        } else {
+            StationStage::Advancing
+        });
         let updates = self.runtime.advance(self.clock.as_ref(), finish)?;
         if self.generation.load(Ordering::Acquire) != generation {
             self.counters.stale_generation_withheld += 1;
@@ -936,6 +983,7 @@ async fn run_station(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        worker.activity.enter(StationStage::WaitingForInput);
         let work = tokio::select! {
             delivery = receiver.recv() => match delivery {
                 Some(delivery) => StationWork::Delivery(Box::new(delivery)),
@@ -944,6 +992,7 @@ async fn run_station(
             _ = tick.tick() => StationWork::Advance(false),
         };
         let finish = matches!(work, StationWork::Advance(true));
+        worker.activity.enter(StationStage::WaitingForWorker);
         let permit = slots.clone().acquire_owned().await?;
         worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1834,6 +1883,7 @@ pub async fn run_with_options(
                 clock.clone(),
             )?);
         }
+        let activity = Arc::new(StationActivity::new());
         let worker = StationWorker {
             key: key.clone(),
             selected: station.selected_connection.clone(),
@@ -1871,6 +1921,7 @@ pub async fn run_with_options(
                 proof: ColdFailover::default(),
                 observed_generation: 0,
             }),
+            activity: activity.clone(),
         };
         routes.insert(
             wire_station(&key),
@@ -1885,6 +1936,7 @@ pub async fn run_with_options(
         workers.push((
             wire_station(&key),
             tokio::spawn(run_station(worker, receiver, slots.clone())),
+            activity,
         ));
     }
     if options.checkpoint {
@@ -1931,14 +1983,15 @@ pub async fn run_with_options(
     let shadow_finish = shadow.map(|shadow| tokio::spawn(shadow.finish()));
     let mut station_results = Vec::new();
     let deadline = tokio::time::Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
-    for (key, mut worker) in workers {
+    for (key, mut worker, activity) in workers {
         match tokio::time::timeout_at(deadline, &mut worker).await {
             Ok(Ok(Ok(summary))) => station_results.push(summary),
             _ => {
                 worker.abort();
                 authority.fail("regional station drain outcome unknown");
-                station_results
-                    .push(json!({"station":key,"outcome":"unknown; native completion withheld"}));
+                station_results.push(json!({"station":key,
+                    "outcome":"unknown; native completion withheld",
+                    "last_observed_work":activity.snapshot()}));
             }
         }
     }

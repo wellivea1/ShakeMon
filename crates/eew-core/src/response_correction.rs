@@ -1183,7 +1183,7 @@ pub struct CausalResponseCorrectionAnalyzer {
     config: CausalPassbandConfig,
     profile: ResponseCorrectionProfile,
     streams: BTreeMap<StreamKey, StreamCorrectionState>,
-    design_results: BTreeMap<StreamKey, Arc<RetainedDesignResult>>,
+    design_results: BTreeMap<String, Arc<RetainedDesignResult>>,
     counters: Counters,
 }
 
@@ -1222,8 +1222,8 @@ impl CausalResponseCorrectionAnalyzer {
                 .entry(key.clone())
                 .or_insert_with(|| self.streams.get(&key).cloned());
             prior_design_results
-                .entry(key.clone())
-                .or_insert_with(|| self.design_results.get(&key).cloned());
+                .entry(key.canonical_source)
+                .or_insert_with_key(|source| self.design_results.get(source).cloned());
         }
         let prior_counters = self.counters.clone();
         match self.process_window_inner(window, health) {
@@ -1532,9 +1532,10 @@ impl CausalResponseCorrectionAnalyzer {
             .then(|| state.design.clone())
         });
         let frequency = physical.basis().sensitivity_frequency_hz();
+        let source = &key.canonical_source;
         let retained = self
             .design_results
-            .get(&key)
+            .get(source)
             .filter(|retained| retained.matches(epoch, sample_rate_hz, frequency, physical.unit()));
         let design_result = if let Some(retained) = retained {
             if retained.result.is_ok() {
@@ -1570,13 +1571,14 @@ impl CausalResponseCorrectionAnalyzer {
                 Err(ResponseCorrectionUnavailableReason::MissingResponseModel)
             }
             .map(Arc::new);
-            // One latest epoch per source, with the existing stream bound.
-            // New sources recompute if full; no eviction or new refusal occurs.
-            if self.design_results.contains_key(&key)
+            // Keep one exact design request per physical channel. The epoch
+            // and numerical inputs must all match for reuse. Filter histories
+            // remain keyed by the originating delivery path.
+            if self.design_results.contains_key(source)
                 || self.design_results.len() < self.config.max_tracked_streams()
             {
                 self.design_results.insert(
-                    key.clone(),
+                    source.clone(),
                     Arc::new(RetainedDesignResult {
                         epoch: Arc::new(epoch.clone()),
                         sample_rate_bits: sample_rate_hz.to_bits(),
@@ -2676,6 +2678,34 @@ mod tests {
         channel: &str,
         sample_rate_hz: f64,
     ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
+        let subscription = "SEEDLINK:XF_DIF01:00HH?.D";
+        let delivery = RecordIdentity::new(
+            ProviderId::new("waveform-provider")?,
+            EndpointId::new("waveform-endpoint")?,
+            TransportSessionId::new("waveform-session")?,
+            SourceIdentity::new(subscription, subscription)?,
+            RecordSequence::new(sequence)?,
+        );
+        normalized_record_from_delivery(
+            metadata,
+            second,
+            nanosecond,
+            samples,
+            channel,
+            sample_rate_hz,
+            delivery,
+        )
+    }
+
+    fn normalized_record_from_delivery(
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        second: u8,
+        nanosecond: u32,
+        samples: Vec<f64>,
+        channel: &str,
+        sample_rate_hz: f64,
+        delivery: RecordIdentity,
+    ) -> Result<Arc<NormalizedWaveformRecord>, Box<dyn Error>> {
         let record = MseedRecord::new_v3()
             .with_nslc("XF", "DIF01", "00", channel)
             .with_start_time(NanoTime {
@@ -2691,15 +2721,9 @@ mod tests {
             .with_samples(Samples::Double(samples));
         let bytes = encode(&record)?;
         let admitted = admit_miniseed(&bytes, MiniSeedLimits::default())?;
-        let subscription = "SEEDLINK:XF_DIF01:00HH?.D";
+        let sequence = delivery.sequence().get();
         let raw_transport = RawRecordMetadata::new(
-            RecordIdentity::new(
-                ProviderId::new("waveform-provider")?,
-                EndpointId::new("waveform-endpoint")?,
-                TransportSessionId::new("waveform-session")?,
-                SourceIdentity::new(subscription, subscription)?,
-                RecordSequence::new(sequence)?,
-            ),
+            delivery,
             ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
                 1_786_669_324_000_000_000 + i64::try_from(sequence)?,
             )?),
@@ -4177,6 +4201,59 @@ mod tests {
         }
         assert_eq!(analyzer.statistics().design_derivations, 1);
         assert_eq!(analyzer.statistics().design_reuses, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn identical_epoch_reuses_response_design_across_delivery_paths_with_fresh_signal_history()
+    -> Result<(), Box<dyn Error>> {
+        let snapshot = admitted_response(&bounded_full_response_stationxml())?;
+        let first = normalized_record_at(&snapshot, 3, 0, vec![2_000.0; 100], 1)?;
+        let alternate = normalized_record_from_delivery(
+            &snapshot,
+            4,
+            0,
+            vec![500.0; 100],
+            "HHZ",
+            100.0,
+            RecordIdentity::new(
+                ProviderId::new("alternate-provider")?,
+                EndpointId::new("alternate-endpoint")?,
+                TransportSessionId::new("alternate-session")?,
+                first.raw_transport().identity().source().clone(),
+                RecordSequence::new(2)?,
+            ),
+        )?;
+        assert_eq!(first.metadata().epoch(), alternate.metadata().epoch());
+        assert_ne!(stream_key(&first), stream_key(&alternate));
+        let mut assembler = assembler()?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let mut analyzer = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        let first = emit_one(&mut assembler, &first, 1)?;
+        let first_health = health.assess_window(&first)?;
+        assert!(
+            analyzer.process_window(&first, &first_health)?.channels()[0]
+                .corrected()
+                .is_some()
+        );
+
+        let window = emit_one(&mut assembler, &alternate, 2)?;
+        let assessed = health.assess_window(&window)?;
+        let cached = analyzer.process_window(&window, &assessed)?;
+        let mut fresh = CausalResponseCorrectionAnalyzer::new(test_config()?);
+        assert_eq!(cached, fresh.process_window(&window, &assessed)?);
+        assert_eq!(analyzer.statistics().design_derivations, 1);
+        assert_eq!(analyzer.statistics().design_reuses, 1);
+        assert_eq!(analyzer.statistics().tracked_streams, 2);
+        assert_eq!(
+            cached.channels()[0]
+                .summary()
+                .validity
+                .as_ref()
+                .ok_or("alternate validity")?
+                .samples_before_record,
+            0
+        );
         Ok(())
     }
 
