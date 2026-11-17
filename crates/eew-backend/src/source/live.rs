@@ -59,7 +59,8 @@ struct Candidate {
     deadline: MonotonicTimestamp,
 }
 
-pub(crate) struct Publisher {
+/// Experimental source track consuming original station products and admitted receiver epochs.
+pub struct Publisher {
     state: Run<'static>,
     bytes: Vec<u8>,
     pipeline: String,

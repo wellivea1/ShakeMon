@@ -6,6 +6,7 @@
 
 mod failover;
 mod series;
+mod source;
 pub use series::run_series;
 
 use std::{
@@ -371,6 +372,7 @@ struct RecordedHost {
     redundant: u64,
     overlaps: u64,
     failover: Option<failover::ColdFailover>,
+    source: Option<source::Track>,
 }
 
 impl RecordedHost {
@@ -395,6 +397,7 @@ impl RecordedHost {
             redundant: 0,
             overlaps: 0,
             failover: None,
+            source: None,
         })
     }
 
@@ -479,6 +482,7 @@ impl RecordedHost {
                 } else {
                     None
                 };
+                let mut source_record = None;
                 let update = if overlap {
                     self.overlaps += 1;
                     None
@@ -490,11 +494,9 @@ impl RecordedHost {
                         delivery.processing_clock.utc,
                         delivery.processing_clock.monotonic,
                     );
-                    let update = self.runtime.ingest(
-                        &delivery.connection,
-                        Arc::new(admission.record),
-                        &clock,
-                    )?;
+                    let record = Arc::new(admission.record);
+                    source_record = self.source.is_some().then(|| record.clone());
+                    let update = self.runtime.ingest(&delivery.connection, record, &clock)?;
                     if let Some(failover) = &mut self.failover {
                         failover.observe(
                             &self.runtime,
@@ -532,6 +534,12 @@ impl RecordedHost {
                         self.deliveries,
                         output,
                     )?;
+                    self.observe_source(
+                        source_record.as_deref(),
+                        update,
+                        delivery.processing_clock,
+                        output,
+                    )?;
                 }
             }
             Err(error) => {
@@ -552,6 +560,19 @@ impl RecordedHost {
         );
         self.last_clock = Some(monotonic);
         Ok(())
+    }
+
+    fn observe_source(
+        &mut self,
+        record: Option<&eew_core::NormalizedWaveformRecord>,
+        update: &crate::regional_station::RegionalStationUpdate,
+        reading: ClockReading,
+        output: &mut impl RecordOutput,
+    ) -> Result<()> {
+        let Some(source) = &mut self.source else {
+            return Ok(());
+        };
+        source.observe(record, update, reading, self.deliveries, output)
     }
 
     fn finish(
@@ -576,13 +597,24 @@ impl RecordedHost {
                 self.deliveries,
                 output,
             )?;
+            self.observe_source(None, &update, finish_clock, output)?;
+        }
+        if let Some(source) = &mut self.source {
+            source.withdraw(
+                finish_clock,
+                self.deliveries,
+                "end_of_recorded_input",
+                output,
+            )?;
         }
         let cursors: Vec<_> = self.topology.connections.iter().flat_map(|(id, (_, connection))| {
             connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
         }).collect();
-        Ok(
-            json!({"record_type":"finalization", "schema_version":output_schema, "deliveries":self.deliveries, "refused":self.refused, "equivalent_redundant":self.redundant, "transport_overlaps_withheld":self.overlaps, "stations":self.runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false}),
-        )
+        let mut result = json!({"record_type":"finalization", "schema_version":output_schema, "deliveries":self.deliveries, "refused":self.refused, "equivalent_redundant":self.redundant, "transport_overlaps_withheld":self.overlaps, "stations":self.runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false});
+        if let Some(source) = &self.source {
+            result["native_source"] = json!(source.summary());
+        }
+        Ok(result)
     }
 }
 

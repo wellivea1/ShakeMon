@@ -114,6 +114,223 @@ fn rows(path: &Path, types: &[&str]) -> Result<Vec<String>, Box<dyn Error>> {
     Ok(result)
 }
 
+fn source_config() -> Value {
+    json!({
+        "source":{
+            "fitting":{
+                "model":{"model_id":"authored-regional-km-s","p_velocity_km_s":6.0,"s_velocity_km_s":3.5,"fractional_uncertainty":0.1},
+                "grid":{"grid_id":"authored-regional-grid","crs":"EPSG:4326","min_latitude_deg":33.9,"max_latitude_deg":34.1,
+                    "min_longitude_deg":-118.05,"max_longitude_deg":-117.95,"rows":9,"columns":9},
+                "fixed_depth_km":10.0,"residual_tolerance_s":0.3,"minimum_stations":4,"maximum_hypotheses":4,
+                "maximum_observations":64,"maximum_distance_km":200.0,"refinement_rounds":2,"maximum_evaluations":200000,
+            },
+            "availability_delay_nanos":0,"observation_window_nanos":30_000_000_000_u64,
+            "event_lease_nanos":15_000_000_000_u64,"maximum_updates":64,"maximum_total_evaluations":2_000_000,
+        },
+        "indeterminate_phase":"assume_p",
+    })
+}
+
+fn write_source_index(
+    baseline: &Path,
+    selected: &Path,
+    source: &Path,
+    hash: &str,
+) -> Result<(), Box<dyn Error>> {
+    let original = fs::read_to_string(baseline)?;
+    let (header, tail) = original.split_once('\n').ok_or("index header")?;
+    let mut header: Value = serde_json::from_str(header)?;
+    header["native_source"] =
+        json!({"path":source,"sha256":hash,"authority":"authored.recorded.regional.source"});
+    fs::write(selected, format!("{header}\n{tail}"))?;
+    Ok(())
+}
+
+#[test]
+fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut first = fixture(root, 29)?;
+    let raw = Arc::new(FilesystemCaptureStorage::open_existing(root.join("raw"))?);
+    first["connections"] = json!([connection_json("a", raw.root())]);
+    first["stations"] = json!(
+        STATIONS
+            .iter()
+            .map(|station| json!({"network":"XF","station":station,"selected_connection":"a"}))
+            .collect::<Vec<_>>()
+    );
+    let mut all = first["deliveries"]
+        .as_array()
+        .ok_or("first station deliveries")?
+        .clone();
+    for station in &STATIONS[1..] {
+        all.extend(station_deliveries(&raw, "a", station, 0..29, 0)?);
+    }
+    all.sort_by_key(delivery_clock);
+    let cut = all.partition_point(|delivery| {
+        delivery_clock(delivery).is_some_and(|clock| clock < 25_000_000_000)
+    });
+    first["deliveries"] = json!(&all[..cut]);
+    let mut second = first.clone();
+    second["deliveries"] = json!(&all[cut..]);
+    let one = pin(&root.join("before-loss.json"), &first)?;
+    let mut two = pin(&root.join("after-loss.json"), &second)?;
+    two["lost_connections"] = json!(["a"]);
+    let terminal = json!({"record_type":"finish","processing_clock":second["finish_clock"]});
+    let plain = root.join("plain.jsonl");
+    index(&plain, &[one, two, terminal], 2, 32 * 1024 * 1024)?;
+
+    let source_ref = root.join("original-source.json");
+    let source_bytes = serde_json::to_vec_pretty(&source_config())?;
+    fs::write(&source_ref, &source_bytes)?;
+    let sha = format!("{:x}", Sha256::digest(&source_bytes));
+    let source_index = root.join("with-source.jsonl");
+    write_source_index(&plain, &source_index, &source_ref, &sha)?;
+    let invalid = root.join("invalid-source.jsonl");
+    write_source_index(&plain, &invalid, &source_ref, &"0".repeat(64))?;
+    let invalid_output = root.join("invalid");
+    let refusal = run_series(&invalid, &invalid_output, producer()?)
+        .expect_err("mismatched original configuration cannot initialize source work");
+    assert!(refusal.to_string().contains("configuration SHA-256"));
+    assert!(!invalid_output.exists());
+
+    let plain_output = root.join("plain");
+    let source_output = root.join("selected");
+    let base = run_series(&plain, &plain_output, producer()?)?;
+    let result = run_series(&source_index, &source_output, producer()?)?;
+    let mut limited_config = source_config();
+    limited_config["source"]["maximum_total_evaluations"] = json!(1);
+    let limited_source = root.join("limited-source.json");
+    let limited_bytes = serde_json::to_vec(&limited_config)?;
+    fs::write(&limited_source, &limited_bytes)?;
+    let limited_index = root.join("limited.jsonl");
+    write_source_index(
+        &plain,
+        &limited_index,
+        &limited_source,
+        &format!("{:x}", Sha256::digest(&limited_bytes)),
+    )?;
+    let limited_output = root.join("limited");
+    let limited = run_series(&limited_index, &limited_output, producer()?)?;
+    assert_eq!(limited["native_source"]["source"]["enabled"], false);
+    assert_eq!(
+        limited["native_source"]["onsets"]["scientific_path_available"],
+        false
+    );
+    assert_eq!(limited["stations"], base["stations"]);
+    assert_eq!(limited["cursors"], base["cursors"]);
+    assert!(base.get("native_source").is_none());
+    assert_eq!(result["stations"], base["stations"]);
+    assert_eq!(result["cursors"], base["cursors"]);
+    let science = &result["native_source"];
+    assert_eq!(science["original_config_sha256"], sha);
+    assert_eq!(science["registered_epochs"], 18);
+    assert!(
+        science["onsets"]["picks_observed"]
+            .as_u64()
+            .is_some_and(|count| count >= 4),
+        "{science:#}"
+    );
+    assert!(
+        science["source"]["births"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{science:#}"
+    );
+    assert_eq!(science["active_hypotheses"], 0);
+
+    for name in [
+        "segment-00000000.jsonl",
+        "segment-00000001.jsonl",
+        "finalization.jsonl",
+    ] {
+        let kinds = ["delivery", "station_finished", "metadata_group_retired"];
+        assert_eq!(
+            rows(&plain_output.join(name), &kinds)?,
+            rows(&source_output.join(name), &kinds)?
+        );
+        assert_eq!(
+            rows(&plain_output.join(name), &kinds)?,
+            rows(&limited_output.join(name), &kinds)?
+        );
+    }
+    let active = rows(
+        &source_output.join("segment-00000000.jsonl"),
+        &["native_source_update"],
+    )?
+    .iter()
+    .map(|row| serde_json::from_str::<Value>(row))
+    .collect::<Result<Vec<_>, _>>()?;
+    let outputs = active
+        .iter()
+        .filter_map(|row| row["products"].as_array())
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(
+        outputs
+            .iter()
+            .any(|item| item["product_kind"] == "source_revision" && item["lifecycle"] == "active"),
+        "{active:#?}"
+    );
+    let mut heads = std::collections::BTreeMap::new();
+    for item in outputs {
+        let product: eew_protocol::ProductEnvelope = serde_json::from_value(item.clone())?;
+        product.validate()?;
+        if product.lifecycle.is_current() {
+            heads.insert(product.product_id, product.revision);
+        } else {
+            heads.remove(&product.product_id);
+        }
+    }
+    let after = rows(
+        &source_output.join("segment-00000001.jsonl"),
+        &["connection_loss", "native_source_update", "delivery"],
+    )?;
+    let first: Value = serde_json::from_str(&after[0])?;
+    let update: Value = serde_json::from_str(&after[1])?;
+    assert_eq!(first["record_type"], "connection_loss");
+    assert_eq!(update["record_type"], "native_source_update");
+    assert_eq!(update["withdrawal_trigger"], "selected_connection_loss");
+    assert_eq!(update["processing_clock"], first["processing_clock"]);
+    assert!(update["products"].as_array().is_some_and(|products| {
+        !products.is_empty()
+            && products
+                .iter()
+                .all(|item| item["lifecycle"] == "expired" || item["lifecycle"] == "cancelled")
+    }));
+    assert_eq!(update["warning_capability"], false);
+    for body in update["products"]
+        .as_array()
+        .ok_or("withdrawn source products")?
+    {
+        let product: eew_protocol::ProductEnvelope = serde_json::from_value(body.clone())?;
+        product.validate()?;
+        assert!(
+            product.revision
+                > heads
+                    .remove(&product.product_id)
+                    .ok_or("missing original source head")?
+        );
+    }
+    assert!(heads.is_empty());
+    let failures = rows(
+        &limited_output.join("segment-00000000.jsonl"),
+        &["native_source_update"],
+    )?;
+    assert!(
+        failures
+            .iter()
+            .map(|row| serde_json::from_str::<Value>(row))
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|row| row["source_failure"]
+                .as_str()
+                .is_some_and(|error| error.contains("capacity")))
+    );
+    Ok(())
+}
+
 #[test]
 fn selected_native_diagnostics_link_actual_frames_without_changing_original_products()
 -> Result<(), Box<dyn Error>> {

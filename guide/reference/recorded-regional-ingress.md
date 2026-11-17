@@ -172,6 +172,23 @@ consume the same output budget as deliveries. This option observes the
 unselected native methods and leaves their scientific configuration and original
 product envelopes intact.
 
+### Native source diagnostics
+
+The index header can select `"native_source": {"path": "ABSOLUTE_CONFIG_PATH",
+"sha256": "ORIGINAL_CONFIG_SHA256", "authority": "RECORDED_RUN_AUTHORITY"}`.
+Use the existing [system source configuration](source-models.md). The declared
+authority and both configuration hashes are recorded in each segment header.
+The source track consumes original native candidate and pick products with
+admitted receiver epochs. Recorded advances drive its source lifetime. The
+track keeps its configured station minimum, phase admission and source bounds.
+
+`native_source_update` rows carry the original source/arrival products and
+their authored availability clocks. Declared loss of a selected connection
+withdraws source output before later input is admitted. A source capacity refusal
+withdraws the track and leaves native station processing available. This is a
+recorded development consumer with unselected station inputs and no warning
+authority. Output still needs the terminal index row to confirm the run ended.
+
 The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
 files and promotes `finalization.jsonl` after processing the terminal row. Each
 segment journal pins the source descriptor and the original index prefix.

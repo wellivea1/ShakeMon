@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use super::failover::{ColdFailover, Replacement};
 use super::{
     MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
-    hash, read_bounded, record_frame_observations,
+    hash, read_bounded, record_frame_observations, source,
 };
 
 const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
@@ -38,6 +38,8 @@ enum IndexEntry {
         allow_cold_failover: bool,
         #[serde(default)]
         native_station_diagnostics: bool,
+        #[serde(default)]
+        native_source: Option<source::Selection>,
     },
     Segment {
         path: PathBuf,
@@ -101,6 +103,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         minimum_free_bytes,
         allow_cold_failover,
         native_station_diagnostics,
+        native_source,
     }) = index.next_entry()?
     else {
         bail!("recorded series requires a first header row");
@@ -113,6 +116,12 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         maximum_segments > 0 && maximum_output_bytes > 0,
         "recorded series requires positive output bounds"
     );
+    let source_config = native_source
+        .map(|selected| {
+            let bytes = selected.read()?;
+            Ok::<_, anyhow::Error>((selected.authority, bytes))
+        })
+        .transpose()?;
     fs::create_dir(output).context("reserve a fresh recorded series output directory")?;
     let mut quota = Quota {
         root: output,
@@ -151,6 +160,11 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 );
                 let cfg: RecordedRegionalConfig = serde_json::from_slice(&bytes)?;
                 let topology = cfg.validate()?;
+                let start = cfg
+                    .deliveries
+                    .first()
+                    .context("validated segment is empty")?
+                    .processing_clock;
                 let host = if let Some(running) = &mut host {
                     running.check_topology(&topology)?;
                     running
@@ -166,13 +180,17 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                     if native_station_diagnostics {
                         new_host.runtime.enable_frame_observations();
                     }
+                    if let Some((authority, bytes)) = &source_config {
+                        new_host.source = Some(source::Track::new(
+                            &new_host,
+                            producer.clone(),
+                            bytes,
+                            authority,
+                            start,
+                        )?);
+                    }
                     host.insert(new_host)
                 };
-                let start = cfg
-                    .deliveries
-                    .first()
-                    .context("validated segment is empty")?
-                    .processing_clock;
                 host.advance_clock(start.monotonic)?;
                 validate_losses(host, &lost_connections)?;
                 ensure!(
@@ -201,16 +219,33 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 if native_station_diagnostics {
                     header["native_station_diagnostics"] = json!(true);
                 }
+                if let Some(source) = &host.source {
+                    header["native_source"] = json!({
+                        "authority":source.authority,
+                        "original_config_sha256":source.summary().original_config_sha256,
+                        "configuration_sha256":source.summary().configuration_sha256,
+                    });
+                }
                 file.record(&header)?;
+                let mut selected_connection_lost = false;
                 for connection in &lost_connections {
                     let affected: Vec<_> = host.runtime.selected_stations(connection)
                         .map(|station| json!({"network":station.network(),"station":station.station()}))
                         .collect();
+                    selected_connection_lost |= !affected.is_empty();
                     file.record(&json!({
                         "record_type": "connection_loss", "connection": connection, "processing_clock": start,
                         "affected_stations": affected, "closed_progress_preserved": true,
                         "sample_loss": "unknown", "evidence_class": "authored",
                     }))?;
+                }
+                if selected_connection_lost && let Some(source) = &mut host.source {
+                    source.withdraw(
+                        start,
+                        host.deliveries,
+                        "selected_connection_loss",
+                        &mut file,
+                    )?;
                 }
                 if let Some(failover) = &mut host.failover {
                     for request in &replacements {
@@ -294,7 +329,7 @@ fn advance_stations(
         "after_delivery_count":host.deliveries,
     }))?;
     for (key, update) in host.runtime.advance(&clock, false)? {
-        for (retirement, discarded) in update.retired_groups {
+        for (retirement, discarded) in &update.retired_groups {
             file.record(&json!({
                 "record_type":"metadata_group_retired", "closed_progress":retirement,
                 "pending_refinements_discarded":discarded,
@@ -308,6 +343,7 @@ fn advance_stations(
             }))?;
         }
         record_frame_observations(&update.frame_observations, reading, host.deliveries, file)?;
+        host.observe_source(None, &update, reading, file)?;
     }
     Ok(())
 }
