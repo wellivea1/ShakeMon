@@ -146,6 +146,12 @@ whole series. Each input descriptor still needs a valid `finish_clock` for its
 ordinary reader. The series uses the terminal index row to finish all stations.
 An absent terminal row or content after it leaves the series incomplete.
 
+A segment row can declare `"lost_connections": ["CONNECTION_ID"]`. Before its
+first delivery, the host drops pending state for stations selected from those
+connections and preserves their closed sample progress. The other stations
+continue through the boundary. The journal records the declared loss at the first
+delivery's authored clock. It leaves the number of lost samples unknown.
+
 The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
 files and promotes `finalization.jsonl` after processing the terminal row. Each
 segment journal pins the source descriptor and the original index prefix.

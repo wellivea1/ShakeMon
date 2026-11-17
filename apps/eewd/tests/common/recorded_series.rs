@@ -1,4 +1,4 @@
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fs, ops::Range, path::Path, sync::Arc};
 
 use eewd::recorded_regional::{run_selected, run_series};
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ use super::{
 };
 
 fn fixture(root: &Path, seconds: u32) -> Result<Value, Box<dyn Error>> {
-    let storage = super::Arc::new(FilesystemCaptureStorage::new(root.join("raw"))?);
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.join("raw"))?);
     let xml = metadata("2000", "Authored segmented regional stream");
     let xml_path = root.join("original.xml");
     fs::write(&xml_path, &xml)?;
@@ -21,27 +21,7 @@ fn fixture(root: &Path, seconds: u32) -> Result<Value, Box<dyn Error>> {
         .ok_or("subscriptions")?
         .truncate(1);
     let station = STATIONS[0];
-    let mut deliveries = Vec::new();
-    for second in 0..seconds {
-        for (channel_index, channel) in CHANNELS.iter().enumerate() {
-            let sequence = u64::from(second) * 3 + u64::try_from(channel_index)? + 1;
-            let input = capture(
-                &storage,
-                "a",
-                station,
-                sequence,
-                frame_at(station, channel, second, sequence, 0)?,
-                "authored-recorded-series",
-            )?;
-            deliveries.push(json!({
-                "connection": "a",
-                "manifest_file": input.receipt().manifest_file,
-                "manifest_sha256": input.receipt().manifest_sha256,
-                "metadata_index": 0,
-                "processing_clock": clock(u64::from(second) * 1_000_000_000 + 10)?,
-            }));
-        }
-    }
+    let deliveries = station_deliveries(&storage, "a", station, 0..seconds, 0)?;
     Ok(json!({
         "schema_version": RECORDED_REGIONAL_SCHEMA, "connections": [connection],
         "stations": [{"network":"XF","station":station,"selected_connection":"a"}],
@@ -53,6 +33,38 @@ fn fixture(root: &Path, seconds: u32) -> Result<Value, Box<dyn Error>> {
         }],
         "deliveries": deliveries, "finish_clock": clock((u64::from(seconds) + 10) * 1_000_000_000)?,
     }))
+}
+
+fn station_deliveries(
+    storage: &Arc<FilesystemCaptureStorage>,
+    connection: &str,
+    station: &str,
+    seconds: Range<u32>,
+    sequence_offset: u64,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let mut deliveries = Vec::new();
+    for second in seconds {
+        for (channel_index, channel) in CHANNELS.iter().enumerate() {
+            let sequence =
+                sequence_offset + u64::from(second) * 3 + u64::try_from(channel_index)? + 1;
+            let input = capture(
+                storage,
+                connection,
+                station,
+                sequence,
+                frame_at(station, channel, second, sequence, 0)?,
+                "authored-recorded-series",
+            )?;
+            deliveries.push(json!({
+                "connection": connection,
+                "manifest_file": input.receipt().manifest_file,
+                "manifest_sha256": input.receipt().manifest_sha256,
+                "metadata_index": 0,
+                "processing_clock": clock(u64::from(second) * 1_000_000_000 + 10)?,
+            }));
+        }
+    }
+    Ok(deliveries)
 }
 
 fn pin(path: &Path, descriptor: &Value) -> Result<Value, Box<dyn Error>> {
@@ -89,6 +101,153 @@ fn rows(path: &Path, types: &[&str]) -> Result<Vec<String>, Box<dyn Error>> {
         }
     }
     Ok(result)
+}
+
+#[test]
+fn declared_loss_keeps_healthy_state_and_withholds_old_samples_on_recovery()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut first = fixture(root, 3)?;
+    let a = Arc::new(FilesystemCaptureStorage::open_existing(root.join("raw"))?);
+    let b = Arc::new(FilesystemCaptureStorage::new(root.join("second-raw"))?);
+    let mut second_connection = connection_json("b", b.root());
+    second_connection["subscriptions"]
+        .as_array_mut()
+        .ok_or("subscriptions")?
+        .truncate(2);
+    second_connection["subscriptions"]
+        .as_array_mut()
+        .ok_or("subscriptions")?
+        .remove(0);
+    first["connections"]
+        .as_array_mut()
+        .ok_or("connections")?
+        .push(second_connection);
+    first["stations"]
+        .as_array_mut()
+        .ok_or("stations")?
+        .push(json!({"network":"XF","station":STATIONS[1],"selected_connection":"b"}));
+    let deliveries = first["deliveries"].as_array_mut().ok_or("deliveries")?;
+    deliveries.extend(station_deliveries(&b, "b", STATIONS[1], 0..3, 0)?);
+    deliveries.sort_by_key(|delivery| delivery["processing_clock"]["monotonic"].as_u64());
+
+    let late = capture(
+        &a,
+        "a",
+        STATIONS[0],
+        10,
+        frame_at(STATIONS[0], CHANNELS[0], 0, 10, 0)?,
+        "authored-recorded-series",
+    )?;
+    let mut deliveries = vec![json!({
+        "connection":"a", "manifest_file":late.receipt().manifest_file,
+        "manifest_sha256":late.receipt().manifest_sha256, "metadata_index":0,
+        "processing_clock":clock(3_000_000_010)?,
+    })];
+    deliveries.extend(station_deliveries(&a, "a", STATIONS[0], 3..5, 1)?);
+    deliveries.extend(station_deliveries(&b, "b", STATIONS[1], 3..5, 0)?);
+    deliveries.sort_by_key(|delivery| delivery["processing_clock"]["monotonic"].as_u64());
+    let mut second = first.clone();
+    second["deliveries"] = json!(deliveries);
+    let first_control = pin(&root.join("first.json"), &first)?;
+    let second_control = pin(&root.join("second.json"), &second)?;
+    let finish = json!({"record_type":"finish","processing_clock":second["finish_clock"]});
+    let healthy_index = root.join("healthy.jsonl");
+    index(
+        &healthy_index,
+        &[
+            first_control.clone(),
+            second_control.clone(),
+            finish.clone(),
+        ],
+        2,
+        512_000,
+    )?;
+    let healthy_output = root.join("healthy");
+    let healthy = run_series(&healthy_index, &healthy_output, producer()?)?;
+    let mut loss_control = second_control.clone();
+    loss_control["lost_connections"] = json!(["a"]);
+    let loss_index = root.join("loss.jsonl");
+    index(
+        &loss_index,
+        &[first_control.clone(), loss_control, finish.clone()],
+        2,
+        512_000,
+    )?;
+    let loss_output = root.join("loss");
+    let recovered = run_series(&loss_index, &loss_output, producer()?)?;
+    assert_eq!(
+        recovered["stations"][0]["processing"]["continuity_resets"],
+        1
+    );
+    assert_eq!(recovered["stations"][1], healthy["stations"][1]);
+    assert_eq!(recovered["cursors"], healthy["cursors"]);
+    assert_eq!(recovered["refused"], 0);
+
+    let segment = "segment-00000001.jsonl";
+    let selected_stream = |folder: &Path| -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(rows(&folder.join(segment), &["delivery"])?
+            .into_iter()
+            .filter(|line| line.contains(r#""connection":"b""#))
+            .collect())
+    };
+    assert_eq!(
+        selected_stream(&loss_output)?,
+        selected_stream(&healthy_output)?
+    );
+    let loss = rows(&loss_output.join(segment), &["connection_loss"])?;
+    assert_eq!(loss.len(), 1);
+    let evidence: Value = serde_json::from_str(&loss[0])?;
+    assert_eq!(evidence["sample_loss"], "unknown");
+    assert_eq!(
+        evidence["affected_stations"],
+        json!([{"network":"XF","station":STATIONS[0]}])
+    );
+    let replay = rows(&loss_output.join(segment), &["delivery"])?;
+    let old: Value = serde_json::from_str(&replay[0])?;
+    assert_eq!(
+        old["capture"]["manifest_sha256"],
+        late.receipt().manifest_sha256
+    );
+    assert_eq!(
+        old["input_observation"]["disposition"]["disposition"],
+        "late"
+    );
+
+    for (number, (connections, expected)) in [
+        (
+            json!(["missing"]),
+            "unknown recorded series loss connection",
+        ),
+        (
+            json!(["a", "a"]),
+            "duplicate recorded series loss connection",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut invalid = second_control.clone();
+        invalid["lost_connections"] = connections;
+        let path = root.join(format!("invalid-{number}.jsonl"));
+        let output = root.join(format!("invalid-{number}"));
+        index(
+            &path,
+            &[first_control.clone(), invalid, finish.clone()],
+            2,
+            512_000,
+        )?;
+        assert_eq!(
+            run_series(&path, &output, producer()?)
+                .expect_err("invalid loss controls")
+                .to_string(),
+            expected
+        );
+        assert!(!output.join(segment).exists());
+        assert!(!output.join("finalization.jsonl").exists());
+    }
+    Ok(())
 }
 
 #[test]

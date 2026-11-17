@@ -1,6 +1,7 @@
 //! Run one recorded regional host across independently pinned, bounded files.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -15,7 +16,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig, hash, read_bounded,
+    MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
+    hash, read_bounded,
 };
 
 const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
@@ -35,6 +37,8 @@ enum IndexEntry {
     Segment {
         path: PathBuf,
         sha256: String,
+        #[serde(default)]
+        lost_connections: Vec<String>,
     },
     Finish {
         processing_clock: ClockReading,
@@ -106,7 +110,11 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
             .context("recorded series ended without an explicit finish")?
         {
             IndexEntry::Header { .. } => bail!("unexpected second recorded series header"),
-            IndexEntry::Segment { path, sha256 } => {
+            IndexEntry::Segment {
+                path,
+                sha256,
+                lost_connections,
+            } => {
                 ensure!(
                     segments < maximum_segments,
                     "recorded series segment capacity"
@@ -129,13 +137,13 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 } else {
                     host.insert(RecordedHost::new(topology, producer.clone(), true)?)
                 };
-                host.advance_clock(
-                    cfg.deliveries
-                        .first()
-                        .context("validated segment is empty")?
-                        .processing_clock
-                        .monotonic,
-                )?;
+                let start = cfg
+                    .deliveries
+                    .first()
+                    .context("validated segment is empty")?
+                    .processing_clock;
+                host.advance_clock(start.monotonic)?;
+                validate_losses(host, &lost_connections)?;
                 let snapshots = cfg.snapshots()?;
                 let storages = cfg.capture_storages()?;
                 let mut file = quota.open(&format!("segment-{segments:08}.jsonl"))?;
@@ -146,6 +154,18 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                     "clock_boundary": "authored processing clocks; original transport stamps retained",
                     "warning_capability": false,
                 }))?;
+                for connection in lost_connections {
+                    host.runtime.invalidate_connection(&connection)?;
+                    let affected: Vec<_> = host.topology.assignments.iter()
+                        .filter(|(_, selected)| **selected == connection)
+                        .map(|(station, _)| json!({"network":station.network(),"station":station.station()}))
+                        .collect();
+                    file.record(&json!({
+                        "record_type": "connection_loss", "connection": connection, "processing_clock": start,
+                        "affected_stations": affected, "closed_progress_preserved": true,
+                        "sample_loss": "unknown", "evidence_class": "authored",
+                    }))?;
+                }
                 host.deliver(&cfg.deliveries, &storages, &snapshots, &mut file)?;
                 file.record(&json!({
                     "record_type": "segment_consumed", "deliveries": cfg.deliveries.len(),
@@ -174,6 +194,25 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
             }
         }
     }
+}
+
+fn validate_losses(host: &RecordedHost, connections: &[String]) -> Result<()> {
+    ensure!(
+        connections.len() <= MAX_CONNECTIONS,
+        "recorded series connection loss count exceeds capacity"
+    );
+    let mut seen = BTreeSet::new();
+    for connection in connections {
+        ensure!(
+            host.topology.connections.contains_key(connection),
+            "unknown recorded series loss connection"
+        );
+        ensure!(
+            seen.insert(connection),
+            "duplicate recorded series loss connection"
+        );
+    }
+    Ok(())
 }
 
 struct Quota<'a> {
