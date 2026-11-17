@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use eew_core::{
-    AssembledComponentWindowSummary, Clock, DetectorInputFrame, DetectorInputFrameSummary,
-    DetectorInputPipeline, NormalizedWaveformRecord,
+    AssembledComponentWindowSummary, CanonicalOrientationValidity, Clock, DetectorInputFrame,
+    DetectorInputFrameSummary, DetectorInputPipeline, NormalizedWaveformRecord,
 };
 use eew_detect::recursive_sta_lta::Detector;
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
@@ -58,6 +58,8 @@ pub struct Summary {
 pub struct StationFrameObservation {
     pub components: AssembledComponentWindowSummary,
     pub detector_input: DetectorInputFrameSummary,
+    pub canonical_validity: Option<CanonicalOrientationValidity>,
+    pub valid_samples_offered: u64,
     pub station_frame_diagnostics: StationFrameDiagnostics,
     pub resets: Vec<FrameResetReason>,
 }
@@ -483,7 +485,10 @@ impl DevelopmentStationProcessor {
                 let result = motion.observe(&frame, clock);
                 products.extend(self.admit(result)?);
             }
-            let result = if observations.is_some() {
+            let samples_before = observations
+                .is_some()
+                .then(|| self.processor.statistics().samples_observed);
+            let result = if samples_before.is_some() {
                 self.processor.observe_with_diagnostics(&frame, clock)
             } else {
                 self.processor.observe(&frame, clock)
@@ -517,12 +522,15 @@ impl DevelopmentStationProcessor {
                 products.push(self.admit(result)?);
                 self.summary.picks = self.summary.picks.saturating_add(1);
             }
-            if let Some(observations) = &mut observations
+            if let (Some(observations), Some(samples_before)) = (&mut observations, samples_before)
                 && let Some(diagnostics) = outcome.diagnostics()
             {
                 observations.push(StationFrameObservation {
                     components: frame.component_window().summary().clone(),
                     detector_input: frame.summary().clone(),
+                    canonical_validity: frame.validity().cloned(),
+                    valid_samples_offered: self.processor.statistics().samples_observed
+                        - samples_before,
                     station_frame_diagnostics: diagnostics.clone(),
                     resets: outcome.resets().to_vec(),
                 });

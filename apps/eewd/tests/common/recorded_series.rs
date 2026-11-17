@@ -170,9 +170,14 @@ fn selected_native_diagnostics_link_actual_frames_without_changing_original_prod
                 == row["processing_clock"]["monotonic"]
     }));
     assert!(observed_frames.iter().any(|row| {
-        row["observation"]["station_frame_diagnostics"]["method_ranges"]
+        let observation = &row["observation"];
+        observation["station_frame_diagnostics"]["method_ranges"]
             .as_array()
             .is_some_and(|ranges| !ranges.is_empty())
+            && observation["canonical_validity"].is_object()
+            && observation["valid_samples_offered"]
+                .as_u64()
+                .is_some_and(|samples| samples > 0)
     }));
     Ok(())
 }

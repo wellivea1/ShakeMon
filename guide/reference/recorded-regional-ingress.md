@@ -165,6 +165,7 @@ deliveries. This reproduces the explicitly authored availability sequence.
 Set `"native_station_diagnostics": true` in the index header to retain the actual
 component, timing, detector and refinement observations for station frames. The
 `station_frame_observed` rows keep the existing frame diagnostics, including
+canonical validity, the count of valid samples offered to the station processor,
 deferred and declined refinements, reset reasons and phase assessment inputs.
 Use the authored clock and delivery count to locate each observation. The rows
 consume the same output budget as deliveries. This option observes the
