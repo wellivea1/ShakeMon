@@ -711,13 +711,41 @@ fn series_refuses_bad_storage_pins_clocks_and_terminal_inputs_without_completion
 
 #[test]
 #[ignore = "explicit sustained local check over more than one descriptor's delivery ceiling"]
-fn series_processes_more_than_4096_unique_records_without_resetting_the_station()
--> Result<(), Box<dyn Error>> {
+fn series_processes_more_than_4096_unique_records_across_six_stations() -> Result<(), Box<dyn Error>>
+{
     let fixture_root = TempDir::new()?;
     let root = fixture_root.path();
-    let mut whole = fixture(root, 1_370)?;
-    let deliveries = whole["deliveries"].take();
-    let deliveries = deliveries.as_array().ok_or("deliveries")?;
+    const SECONDS: u32 = 230;
+    let mut whole = fixture(root, SECONDS)?;
+    let a = Arc::new(FilesystemCaptureStorage::open_existing(root.join("raw"))?);
+    let b = Arc::new(FilesystemCaptureStorage::new(root.join("second-raw"))?);
+    let mut selected_a = connection_json("a", a.root());
+    selected_a["subscriptions"]
+        .as_array_mut()
+        .ok_or("subscriptions")?
+        .truncate(3);
+    let mut selected_b = connection_json("b", b.root());
+    selected_b["subscriptions"]
+        .as_array_mut()
+        .ok_or("subscriptions")?
+        .drain(1..3);
+    whole["connections"] = json!([selected_a, selected_b]);
+    whole["stations"] = json!(STATIONS.iter().enumerate().map(|(index, station)| {
+        json!({"network":"XF","station":station,"selected_connection":if index < 3 {"a"} else {"b"}})
+    }).collect::<Vec<_>>());
+    let mut deliveries: Vec<Value> = serde_json::from_value(whole["deliveries"].take())?;
+    for (offset, station) in STATIONS[1..].iter().enumerate() {
+        let (connection, storage) = if offset < 2 { ("a", &a) } else { ("b", &b) };
+        deliveries.extend(station_deliveries(
+            storage,
+            connection,
+            station,
+            0..SECONDS,
+            0,
+        )?);
+    }
+    deliveries.extend(station_deliveries(&b, "b", STATIONS[0], 0..4, 0)?);
+    deliveries.sort_by_key(delivery_clock);
     let mut controls = Vec::new();
     for (part, chunk) in deliveries.chunks(901).enumerate() {
         let mut selected = chunk.to_vec();
@@ -731,17 +759,23 @@ fn series_processes_more_than_4096_unique_records_without_resetting_the_station(
     let path = root.join("index.jsonl");
     index(&path, &controls, 5, 64 * 1024 * 1024)?;
     let summary = run_series(&path, &root.join("series"), producer()?)?;
-    assert_eq!(summary["deliveries"], 4_111);
+    assert_eq!(summary["deliveries"], 4_153);
     assert_eq!(summary["transport_overlaps_withheld"], 1);
-    let processing = &summary["stations"][0]["processing"];
-    assert_eq!(processing["records_consumed"], 4_110);
-    assert_eq!(processing["continuity_resets"], 0);
-    assert!(
-        processing["frames_available"]
-            .as_u64()
-            .ok_or("available frames")?
-            > 1_300
-    );
-    assert!(processing["candidates"].as_u64().ok_or("candidates")? > 0);
+    assert_eq!(summary["equivalent_redundant"], 12);
+    assert_eq!(summary["refused"], 0);
+    let stations = summary["stations"].as_array().ok_or("stations")?;
+    assert_eq!(stations.len(), STATIONS.len());
+    for station in stations {
+        let processing = &station["processing"];
+        assert_eq!(processing["records_consumed"], 690);
+        assert_eq!(processing["continuity_resets"], 0);
+        assert!(
+            processing["frames_available"]
+                .as_u64()
+                .ok_or("available frames")?
+                > 200
+        );
+        assert!(processing["candidates"].as_u64().ok_or("candidates")? > 0);
+    }
     Ok(())
 }
