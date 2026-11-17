@@ -151,6 +151,11 @@ struct Cli {
     /// PKCS#8 Ed25519 development key; signed local messages only, no delivery authority.
     #[arg(long, requires = "serve")]
     development_signing_key: Option<PathBuf>,
+    /// Relay pinned recorded-regional policy files over signed local IPC. Repeat
+    /// for each segment in order, then its finalization file and original hash.
+    #[arg(long, num_args=2,value_names=["PATH","SHA256"],action=clap::ArgAction::Append,
+        requires_all=["serve","development_signing_key"],conflicts_with_all=["dry_run","development_live_shadow","development_capture","development_regional","recorded_regional","site_registry","lifecycle_root","decision_root","development_replay_checkpoint","lifecycle_demo"])]
+    recorded_policy_file: Vec<String>,
     /// Private development replay checkpoint; requires explicit persistent sites.
     #[arg(long, requires_all = ["serve", "site_registry"], conflicts_with_all = ["lifecycle_root", "decision_root"])]
     development_replay_checkpoint: Option<PathBuf>,
@@ -292,6 +297,21 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     if cli.serve {
+        if !cli.recorded_policy_file.is_empty() {
+            let endpoint = match cli.endpoint {
+                Some(endpoint) => endpoint,
+                None => serve::default_endpoint()?,
+            };
+            return serve::run_recorded_policy(
+                &cli.recorded_policy_file,
+                &endpoint,
+                cli.development_signing_key
+                    .as_deref()
+                    .context("signed recorded policy requires a development key")?,
+                cli.service_instance_id.as_deref(),
+            )
+            .await;
+        }
         let live_config = if cli.development_live_shadow {
             let current_directory = env::current_dir().context("determine current directory")?;
             let context =

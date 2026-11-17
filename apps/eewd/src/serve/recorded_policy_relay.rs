@@ -1,0 +1,610 @@
+//! Read-only signed replay of the original recorded regional policy cuts.
+//! Source processing time and current test-transport clocks have separate owners.
+
+use anyhow::{Context, Result, ensure};
+use eew_backend::{
+    DEFAULT_MAX_FRAME_BYTES, read_frame,
+    site::policy::{EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview},
+    write_frame,
+};
+use eew_core::{Clock, ClockReading, SystemClock};
+use eew_protocol::{
+    BackendMode, BackendPublication, Capabilities, ClockRunState, ClockState, DELTA_SCHEMA, Delta,
+    HelloDirection, Lifecycle, Limits, LogicalMessage, OpaqueId, Operation, PROTOCOL_VERSION,
+    ProductEnvelope, ProductKind, ProductStore, ProtocolTimestamp, Rate, RevisionJournal,
+    SERVER_HELLO_SCHEMA, SNAPSHOT_SCHEMA, Sequence, ServerHello, Snapshot,
+    signed::{DevelopmentSigner, SignedSender, SignedSessionRequest, signed_frame_limit},
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::Semaphore,
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+const MAX_LINE: u64 = 8 * 1024 * 1024;
+const MAX_RETAINED: usize = 64 * 1024 * 1024;
+const NOMINAL: &str = "eew.product.nominal-site-motion/1";
+const IO_DEADLINE: Duration = Duration::from_secs(5);
+const HEARTBEAT: Duration = Duration::from_secs(5);
+const QUALIFICATION: &str = "experimental recorded regional policy replay; original decisions retain authored clocks; current signed local test transport uses unqualified host clocks; warning and protective-action capability disabled";
+
+struct Cut {
+    clock: ClockReading,
+    after: u64,
+    sequence: Sequence,
+    products: Vec<ProductEnvelope>,
+}
+struct Timeline {
+    cuts: Vec<Cut>,
+    instance: OpaqueId,
+    epoch: OpaqueId,
+    caps: Capabilities,
+    started: OnceLock<Instant>,
+    clock: SystemClock,
+}
+
+fn number(row: &Value, field: &str) -> Result<u64> {
+    row[field]
+        .as_u64()
+        .with_context(|| format!("missing recorded {field}"))
+}
+
+impl Timeline {
+    fn load(inputs: &[String], instance_id: Option<&str>) -> Result<Self> {
+        ensure!(
+            (4..=130).contains(&inputs.len()) && inputs.len().is_multiple_of(2),
+            "supply 1..=64 original segment path/hash pairs followed by the finalization path/hash"
+        );
+        let instance = OpaqueId::new(
+            "service_instance_id",
+            instance_id.map_or_else(|| super::runtime_identity("policy-relay"), str::to_owned),
+        )?;
+        let mut hash = Sha256::new();
+        hash.update(b"recorded-regional-policy-relay/1\0");
+        for pair in inputs.chunks_exact(2) {
+            let digest = &pair[1];
+            ensure!(
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid file SHA-256"
+            );
+            hash.update(digest.as_bytes());
+        }
+        let epoch = OpaqueId::new(
+            "stream_epoch",
+            format!("recorded-policy.{:x}", hash.finalize()),
+        )?;
+        let mut store =
+            ProductStore::new(RevisionJournal::new(instance.clone(), epoch.clone(), 1)?);
+        let mut cuts: Vec<Cut> = Vec::new();
+        let mut declaration: Option<Value> = None;
+        let mut after = 0;
+        let mut retained = 0_usize;
+        let mut buffer = Vec::new();
+        for (index, pair) in inputs.chunks_exact(2).enumerate() {
+            let final_file = index + 1 == inputs.len() / 2;
+            let file = File::open(&pair[0]).context("open pinned policy input")?;
+            ensure!(
+                file.metadata()?.is_file() && file.metadata()?.len() <= MAX_FILE,
+                "regional input file exceeds the file bound or is not regular"
+            );
+            let mut input = BufReader::new(file);
+            let mut digest = Sha256::new();
+            let mut bytes = 0;
+            let initial_delivery_count = after;
+            let mut first = true;
+            let mut terminal = false;
+            loop {
+                buffer.clear();
+                let read = input
+                    .by_ref()
+                    .take(MAX_LINE + 1)
+                    .read_until(b'\n', &mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                bytes += u64::try_from(read)?;
+                ensure!(
+                    bytes <= MAX_FILE
+                        && u64::try_from(read)? <= MAX_LINE
+                        && buffer.last() == Some(&b'\n')
+                        && !terminal,
+                    "invalid recorded line or trailing bytes"
+                );
+                digest.update(&buffer);
+                let row: Value = serde_json::from_slice(&buffer)?;
+                let kind = row["record_type"]
+                    .as_str()
+                    .context("missing recorded row type")?;
+                if first && !final_file {
+                    ensure!(
+                        kind == "segment_header"
+                            && row["schema_version"] == "eew.recorded-regional-series/1"
+                            && number(&row, "segment")? == u64::try_from(index)?
+                            && number(&row, "first_delivery_index")? == after
+                            && row["warning_capability"] == false
+                            && row["native_observed_policy"].is_object(),
+                        "recorded policy segment identity/order/selection mismatch"
+                    );
+                }
+                if first && !final_file {
+                    let selected = &row["native_observed_policy"];
+                    if let Some(previous) = &declaration {
+                        ensure!(
+                            previous == selected,
+                            "recorded policy declaration changed between segments"
+                        );
+                    } else {
+                        declaration = Some(selected.clone());
+                    }
+                }
+                match kind {
+                    "segment_header" => ensure!(first && !final_file, "unexpected segment header"),
+                    "delivery" | "delivery_refused" => {
+                        ensure!(!final_file, "delivery in finalization");
+                        after += 1;
+                    }
+                    "native_observed_policy_update" => {
+                        ensure!(
+                            row["warning_capability"] == false
+                                && number(&row, "after_delivery_count")? == after,
+                            "policy disagrees with actual delivery prefix"
+                        );
+                        let clock: ClockReading =
+                            serde_json::from_value(row["processing_clock"].clone())?;
+                        ensure!(
+                            cuts.last()
+                                .is_none_or(|prior| prior.clock.monotonic <= clock.monotonic),
+                            "policy processing clock regressed"
+                        );
+                        let products: Vec<ProductEnvelope> =
+                            serde_json::from_value(row["products"].clone())?;
+                        ensure!(
+                            !products.is_empty() && products.len() <= 32,
+                            "invalid policy batch size"
+                        );
+                        for p in products {
+                            ensure!(
+                                matches!(
+                                    (p.product_kind, p.payload_schema_version.as_str()),
+                                    (
+                                        ProductKind::ExperimentalDecision,
+                                        PREVIEW_SCHEMA | EVALUATIONS_SCHEMA
+                                    ) | (ProductKind::SiteImpact, NOMINAL)
+                                ),
+                                "unsupported product in recorded policy batch"
+                            );
+                            ensure!(
+                                store.get(&p.product_id).is_some() || store.len() < 64,
+                                "recorded policy head limit"
+                            );
+                            let op = match p.lifecycle {
+                                Lifecycle::Active => Operation::Upsert,
+                                Lifecycle::Final => Operation::Finalize,
+                                Lifecycle::Cancelled => Operation::Cancel,
+                                Lifecycle::Expired => Operation::Expire,
+                            };
+                            store.apply(op, p)?;
+                        }
+                        validate_policy(&store, clock)?;
+                        let products: Vec<_> = store.products().into_iter().cloned().collect();
+                        retained = retained
+                            .checked_add(serde_json::to_vec(&products)?.len())
+                            .context("policy byte count overflow")?;
+                        ensure!(
+                            retained <= MAX_RETAINED && cuts.len() < 4096,
+                            "recorded policy replay exceeds its bounded working set"
+                        );
+                        cuts.push(Cut {
+                            clock,
+                            after,
+                            sequence: store.sequence(),
+                            products,
+                        });
+                    }
+                    "segment_consumed" => {
+                        ensure!(
+                            !final_file && number(&row, "next_delivery_index")? == after,
+                            "incomplete segment"
+                        );
+                        ensure!(
+                            number(&row, "deliveries")? == after - initial_delivery_count,
+                            "recorded segment delivery count mismatch"
+                        );
+                        terminal = true;
+                    }
+                    "finalization" => {
+                        ensure!(
+                            final_file
+                                && number(&row, "segments")? == u64::try_from(index)?
+                                && number(&row, "deliveries")? == after
+                                && row["schema_version"] == "eew.recorded-regional-series/1"
+                                && row["experimental"] == true
+                                && row["warning_capability"] == false
+                                && row["native_observed_policy"].is_object(),
+                            "incorrect regional policy finalization"
+                        );
+                        let policy = &row["native_observed_policy"];
+                        ensure!(
+                            policy.get("declaration") == declaration.as_ref()
+                                && number(policy, "cuts")? == u64::try_from(cuts.len())?,
+                            "finalization differs from original policy selection or update count"
+                        );
+                        terminal = true;
+                    }
+                    _ => {}
+                }
+                first = false;
+            }
+            ensure!(
+                terminal && format!("{:x}", digest.finalize()) == pair[1],
+                "incomplete input or recorded file SHA-256 mismatch"
+            );
+        }
+        ensure!(!cuts.is_empty(), "no recorded policy updates");
+        let caps = Capabilities {
+            protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
+            product_schema_versions: vec![
+                NOMINAL.to_owned(),
+                PREVIEW_SCHEMA.to_owned(),
+                EVALUATIONS_SCHEMA.to_owned(),
+            ],
+            commands: Vec::new(),
+            modes: vec![BackendMode::ArchiveReplay],
+            limits: Limits {
+                maximum_message_bytes: u64::from(DEFAULT_MAX_FRAME_BYTES),
+                maximum_snapshot_products: 64,
+                maximum_delta_changes: 32,
+                maximum_waveform_viewport_samples: 1,
+                journal_capacity: 1,
+                maximum_monitored_sites: 1,
+            },
+        };
+        Ok(Self {
+            cuts,
+            instance,
+            epoch,
+            caps,
+            started: OnceLock::new(),
+            clock: SystemClock::new(),
+        })
+    }
+    fn offset(&self, index: usize) -> Duration {
+        Duration::from_nanos(
+            self.cuts[index].clock.monotonic.nanos() - self.cuts[0].clock.monotonic.nanos(),
+        )
+    }
+    fn current(&self, start: Instant) -> usize {
+        let elapsed = start.elapsed().as_nanos();
+        self.cuts
+            .partition_point(|cut| {
+                u128::from(cut.clock.monotonic.nanos() - self.cuts[0].clock.monotonic.nanos())
+                    <= elapsed
+            })
+            .saturating_sub(1)
+    }
+    async fn session<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: S,
+        signer: &DevelopmentSigner,
+    ) -> Result<()> {
+        let request: SignedSessionRequest = timeout(
+            IO_DEADLINE,
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES),
+        )
+        .await??;
+        request.validate()?;
+        ensure!(
+            request
+                .hello
+                .supported_protocol_versions
+                .iter()
+                .any(|p| p == PROTOCOL_VERSION),
+            "receiver does not support logical /3"
+        );
+        let maximum = u32::try_from(
+            request
+                .hello
+                .maximum_message_bytes
+                .min(u64::from(DEFAULT_MAX_FRAME_BYTES)),
+        )?;
+        let mut sender = signer.session(request.session_nonce);
+        let at = self.clock.now()?;
+        let now = ProtocolTimestamp::from_utc(at.utc.utc());
+        let hello = ServerHello {
+            schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            direction: HelloDirection::ServerToClient,
+            message_id: OpaqueId::new("message_id", "recorded-policy.hello")?,
+            generated_utc: now,
+            service_instance_id: self.instance.clone(),
+            stream_epoch: self.epoch.clone(),
+            mode: BackendMode::ArchiveReplay,
+            build: super::development_producer()?.build,
+            selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+            capabilities: self.caps.clone(),
+            resnapshot_required: true,
+        };
+        hello.validate()?;
+        send(
+            &mut stream,
+            &mut sender,
+            LogicalMessage::ServerHello(Box::new(hello)),
+            now,
+            maximum,
+        )
+        .await?;
+        let mut first = false;
+        let start = *self.started.get_or_init(|| {
+            first = true;
+            Instant::now()
+        });
+        let mut index = if first { 0 } else { self.current(start) };
+        let mut heartbeat = false;
+        let mut ordinal = 0_u64;
+        loop {
+            let cut = &self.cuts[index];
+            let at = self.clock.now()?;
+            let now = ProtocolTimestamp::from_utc(at.utc.utc());
+            let publication = Some(BackendPublication::host_unqualified(now, at.monotonic));
+            let audit = ProtocolTimestamp::from_utc(cut.clock.utc.utc());
+            let clock = ClockState {
+                state: ClockRunState::Paused,
+                observed_at_utc: now,
+                data_time_utc: Some(audit),
+                replay_position_ns: Some(cut.clock.monotonic.nanos()),
+                clock_uncertainty_ns: 0,
+                rate: Rate::ORIGINAL,
+            };
+            ordinal += 1;
+            let id = OpaqueId::new(
+                "message_id",
+                format!("policy.row.{index}.after.{}.message.{ordinal}", cut.after),
+            )?;
+            let message = if heartbeat {
+                let delta = Delta {
+                    schema_version: DELTA_SCHEMA.to_owned(),
+                    protocol_version: PROTOCOL_VERSION.to_owned(),
+                    message_id: id,
+                    generated_utc: now,
+                    backend_publication: publication,
+                    service_instance_id: self.instance.clone(),
+                    stream_epoch: self.epoch.clone(),
+                    previous_sequence: cut.sequence,
+                    sequence: cut.sequence,
+                    clock,
+                    coalesced: false,
+                    coalesced_from_sequence: None,
+                    changes: Vec::new(),
+                };
+                delta.validate(self.caps.limits)?;
+                LogicalMessage::Delta(Box::new(delta))
+            } else {
+                let snapshot = Snapshot {
+                    schema_version: SNAPSHOT_SCHEMA.to_owned(),
+                    protocol_version: PROTOCOL_VERSION.to_owned(),
+                    message_id: id,
+                    generated_utc: now,
+                    backend_publication: publication,
+                    service_instance_id: self.instance.clone(),
+                    stream_epoch: self.epoch.clone(),
+                    mode: BackendMode::ArchiveReplay,
+                    sequence: cut.sequence,
+                    earliest_journal_sequence_available: cut.sequence,
+                    clock,
+                    capabilities: self.caps.clone(),
+                    products: cut.products.clone(),
+                    qualification: Some(QUALIFICATION.to_owned()),
+                };
+                snapshot.validate(self.caps.limits)?;
+                LogicalMessage::Snapshot(Box::new(snapshot))
+            };
+            send(&mut stream, &mut sender, message, now, maximum).await?;
+            if index + 1 == self.cuts.len() {
+                return Ok(());
+            }
+            let due = start
+                .checked_add(self.offset(index + 1))
+                .context("replay deadline overflow")?;
+            let next = Instant::now() + HEARTBEAT;
+            heartbeat = next < due;
+            tokio::time::sleep_until(next.min(due)).await;
+            if !heartbeat {
+                index += 1;
+            }
+        }
+    }
+}
+
+fn validate_policy(store: &ProductStore, clock: ClockReading) -> Result<()> {
+    let mut previews = 0;
+    for p in store
+        .products()
+        .into_iter()
+        .filter(|p| p.payload_schema_version == PREVIEW_SCHEMA && p.lifecycle == Lifecycle::Active)
+    {
+        let preview: PolicyPreview = serde_json::from_value(p.payload.clone())?;
+        ensure!(
+            p.product_id.as_str() == preview.product_id
+                && p.revision.get() == preview.revision
+                && p.effective_utc.unix_nanos() == preview.evaluated_unix_nanos
+                && p.created_utc == p.effective_utc
+                && p.expiry_utc.is_none()
+                && p.producer.configuration_sha256.to_hex() == preview.configuration_sha256,
+            "original policy preview binding mismatch"
+        );
+        ensure!(
+            preview.evaluated_replay_nanos == clock.monotonic.nanos()
+                && preview.evaluated_unix_nanos == clock.utc.utc().unix_nanos(),
+            "original policy and availability clocks disagree"
+        );
+        let owner = preview.recorded_owner()?;
+        if owner.is_some() {
+            let suffix = preview
+                .product_id
+                .strip_prefix("site-policy-preview/")
+                .context("recorded policy authority")?;
+            let id = OpaqueId::new("history", format!("site-policy-evaluations/{suffix}"))?;
+            EvaluationHistory::from_envelope(
+                store
+                    .get(&id)
+                    .context("missing original evaluation history")?,
+                &preview,
+            )?;
+        }
+        previews += 1;
+    }
+    ensure!(previews != 0, "recorded batch lacks a policy preview");
+    Ok(())
+}
+
+async fn send<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    sender: &mut SignedSender,
+    message: LogicalMessage,
+    now: ProtocolTimestamp,
+    maximum: u32,
+) -> Result<()> {
+    let signed = sender.sign(&message, now, maximum)?;
+    timeout(
+        IO_DEADLINE,
+        write_frame(stream, &signed, signed_frame_limit(maximum)?),
+    )
+    .await??;
+    Ok(())
+}
+
+pub(crate) async fn run(
+    inputs: &[String],
+    endpoint: &str,
+    key: &Path,
+    instance_id: Option<&str>,
+) -> Result<()> {
+    let timeline = Arc::new(Timeline::load(inputs, instance_id)?);
+    let signer = super::load_development_signer(key)?;
+    let mut bound = super::Endpoint::bind(endpoint)?;
+    let maximum_clients = Arc::new(Semaphore::new(4));
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            stop=tokio::signal::ctrl_c()=>{stop?;return Ok(());}
+            Some(result)=clients.join_next(), if !clients.is_empty()=>{if let Err(error)=result{tracing::warn!(%error,"recorded policy receiver task ended");}}
+            stream=bound.accept()=>{
+                let stream=stream?;
+                let Ok(permit)=maximum_clients.clone().try_acquire_owned() else {tracing::warn!("recorded policy receiver capacity");continue};
+                let source=timeline.clone();let signing=signer.clone();
+                clients.spawn(async move{let _permit=permit;if let Err(error)=source.session(stream,&signing).await{tracing::warn!(%error,"recorded policy transport ended");}});
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eew_backend::site::policy::RecordedObservedPolicy;
+    use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+    use serde_json::json;
+
+    fn write_input(path: &Path, rows: &[Value]) -> Result<Vec<String>> {
+        let mut bytes = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut bytes, row)?;
+            bytes.push(b'\n');
+        }
+        std::fs::write(path, &bytes)?;
+        Ok(vec![
+            path.to_string_lossy().into_owned(),
+            format!("{:x}", Sha256::digest(bytes)),
+        ])
+    }
+    #[test]
+    fn relay_pins_order_selection_and_actual_availability_before_serving() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let utc = UtcTimestamp::from_unix_nanos(1_500_000_000_000_000_000)?;
+        let reading = ClockReading {
+            utc: ServerReceiptTimestamp::new(utc),
+            monotonic: MonotonicTimestamp::from_nanos(0),
+        };
+        let time = ProtocolTimestamp::from_utc(utc);
+        let cfg = serde_json::to_vec(&json!({
+            "site":{"schema_version":eew_protocol::MONITORED_SITE_STATE_SCHEMA,"site_id":"test.origin","revision":1,
+                "label":"Example","latitude_degrees":0.0,"longitude_degrees":0.0,"horizontal_uncertainty_metres":0.0,
+                "location_source":"manual","acquired_utc":time,"persistence":"session_only","privacy":"private_local_exact",
+                "active":true,"local_decision_profile_id":"test.profile","created_utc":time,"updated_utc":time},
+            "policy":{"profiles":[{"policy_id":"test.profile","policy_class":"human","measure":"pga","rule":{"kind":"observed_finite_window"},
+                "levels":[{"ordinal":1,"issue_score":0.1,"retain_score":0.08}],"maximum_lease_nanos":1_000_000_000}]},
+            "evidence_class":"synthetic_fault_injection"}))?;
+        let selected = json!({"authority":"test.relay","original_config_sha256":format!("{:x}",Sha256::digest(&cfg))});
+        let mut policy = RecordedObservedPolicy::new(
+            super::super::development_producer()?,
+            &cfg,
+            "test.relay",
+            reading,
+        )?;
+        let products = policy.update(Vec::new(), reading)?;
+        ensure!(!products.is_empty());
+        let mut segment = vec![
+            json!({"record_type":"segment_header","schema_version":"eew.recorded-regional-series/1","segment":0,"first_delivery_index":0,
+                "warning_capability":false,"native_observed_policy":selected}),
+            json!({"record_type":"native_observed_policy_update","warning_capability":false,"processing_clock":reading,"after_delivery_count":0,
+                "products":products}),
+            json!({"record_type":"segment_consumed","deliveries":0,"next_delivery_index":0}),
+        ];
+        let mut finalization = vec![
+            json!({"record_type":"finalization","segments":1,"deliveries":0,"schema_version":"eew.recorded-regional-series/1",
+            "experimental":true,"warning_capability":false,"native_observed_policy":{"declaration":selected,"cuts":1}}),
+        ];
+        let path = root.path().join("part.jsonl");
+        let tail = root.path().join("finish.jsonl");
+        let mut inputs = write_input(&path, &segment)?;
+        inputs.extend(write_input(&tail, &finalization)?);
+        let replay = Timeline::load(&inputs, None)?;
+        assert_eq!(replay.cuts.len(), 1);
+        assert_eq!(replay.cuts[0].clock, reading);
+        assert_eq!(replay.cuts[0].after, 0);
+        assert_eq!(replay.cuts[0].products.len(), products.len());
+        let expected: std::collections::BTreeMap<_, _> = products
+            .into_iter()
+            .map(|p| (p.product_id.clone(), p))
+            .collect();
+        for p in &replay.cuts[0].products {
+            assert_eq!(expected.get(&p.product_id), Some(p));
+        }
+        let mut wrong = inputs.clone();
+        wrong[1] = "0".repeat(64);
+        assert!(Timeline::load(&wrong, None).is_err());
+        wrong = inputs.clone();
+        wrong.rotate_left(2);
+        assert!(Timeline::load(&wrong, None).is_err());
+        finalization[0]["native_observed_policy"]["cuts"] = json!(2);
+        inputs.splice(2..4, write_input(&tail, &finalization)?);
+        assert!(Timeline::load(&inputs, None).is_err());
+        finalization[0]["native_observed_policy"]["cuts"] = json!(1);
+        inputs.splice(2..4, write_input(&tail, &finalization)?);
+        segment[1]["after_delivery_count"] = json!(1);
+        inputs.splice(0..2, write_input(&path, &segment)?);
+        assert!(Timeline::load(&inputs, None).is_err());
+        segment[1]["after_delivery_count"] = json!(0);
+        segment[1]["products"]
+            .as_array_mut()
+            .context("products")?
+            .retain(|p| p["payload_schema_version"] != EVALUATIONS_SCHEMA);
+        inputs.splice(0..2, write_input(&path, &segment)?);
+        assert!(Timeline::load(&inputs, None).is_err());
+        Ok(())
+    }
+}

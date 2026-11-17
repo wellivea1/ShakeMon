@@ -1,3 +1,5 @@
+#[path = "recorded_policy_receiver.rs"]
+mod recorded_policy_receiver;
 use std::{error::Error, fs, ops::Range, path::Path, sync::Arc};
 
 use eewd::recorded_regional::{run_selected, run_series};
@@ -158,6 +160,18 @@ fn select_motion(base: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
 #[test]
 fn recorded_direct_projection_closes_current_grids_without_stopping_station_motion()
 -> Result<(), Box<dyn Error>> {
+    recorded_direct_case(None)
+}
+
+#[test]
+#[ignore = "separate signed test receiver: set EEW_TEST_SHADOW_RECEIVER to an eewctl binary built from this source"]
+fn signed_receiver_observes_original_issue_update_cancel_and_expiry() -> Result<(), Box<dyn Error>>
+{
+    let bin = std::env::var_os("EEW_TEST_SHADOW_RECEIVER").ok_or("missing receiver binary")?;
+    recorded_direct_case(Some(Path::new(&bin)))
+}
+
+fn recorded_direct_case(receiver: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
     let root = temp.path();
     let mut first = fixture(root, 24)?;
@@ -293,11 +307,14 @@ fn recorded_direct_projection_closes_current_grids_without_stopping_station_moti
             }));
         }
     }
-    check_recorded_observed_policy(root)?;
+    check_recorded_observed_policy(root, receiver)?;
     Ok(())
 }
 
-fn check_recorded_observed_policy(root: &Path) -> Result<(), Box<dyn Error>> {
+fn check_recorded_observed_policy(
+    root: &Path,
+    receiver: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
     use eew_backend::site::policy::{
         EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview,
     };
@@ -355,6 +372,19 @@ fn check_recorded_observed_policy(root: &Path) -> Result<(), Box<dyn Error>> {
         }
         let out = root.join(name);
         let result = run_series(&index, &out, producer()?)?;
+        if let Some(receiver) = receiver {
+            recorded_policy_receiver::check(
+                receiver,
+                &out,
+                &files,
+                if name == "policy-loss" {
+                    "cancel"
+                } else {
+                    "expire"
+                },
+            )?;
+        }
+
         assert_eq!(
             result["native_observed_policy"]["warning_capability"],
             false

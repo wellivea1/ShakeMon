@@ -25,7 +25,9 @@ use eew_protocol::{
 use sha2::{Digest, Sha256};
 
 mod decision;
+mod recorded_policy_relay;
 pub use decision::DecisionOptions;
+pub(crate) use recorded_policy_relay::run as run_recorded_policy;
 
 /// Bounds this backend will not exceed, stated to every client that connects.
 const LIMITS: Limits = Limits {

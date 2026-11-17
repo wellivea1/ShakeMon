@@ -167,7 +167,7 @@ fn decision_cut(reducer: &ClientReducer) -> Result<Vec<Value>> {
             "recorded_expires_at_monotonic":r.expires_at_monotonic,"recorded_clock_epoch_sha256":r.clock_epoch_sha256
         })).collect();
         cuts.push(json!({"product_id":envelope.product_id,"revision":envelope.revision,"recorded_replay_nanos":preview.evaluated_replay_nanos,
-            "recorded_unix_nanos":preview.evaluated_unix_nanos,"evaluation_custody":custody,"recorded_heads":heads}));
+            "recorded_unix_nanos":preview.evaluated_unix_nanos,"evaluation_custody":custody,"recorded_heads":heads,"recorded_history":preview.history,"dropped_history_records":preview.dropped_history_records}));
     }
     Ok(cuts)
 }

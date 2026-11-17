@@ -1,0 +1,180 @@
+//! A separately built eewctl process checks the original authored policy output.
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fs,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+fn command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+struct Relay(Child);
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub(super) fn check(
+    receiver: &Path,
+    root: &Path,
+    files: &[&str],
+    terminal: &str,
+) -> Result<(), Box<dyn Error>> {
+    let key = root.join("local-test.pk8");
+    let out = command(receiver)
+        .args(["--json", "development-signing-key", "--output"])
+        .arg(&key)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let public: Value = serde_json::from_slice(&out.stdout)?;
+    #[cfg(windows)]
+    let endpoint = format!(
+        r"\\.\pipe\eew-policy-fixture-{}-{terminal}",
+        std::process::id()
+    );
+    #[cfg(unix)]
+    let socket_root = tempfile::tempdir()?;
+    #[cfg(unix)]
+    let endpoint = socket_root
+        .path()
+        .join("relay.sock")
+        .to_str()
+        .ok_or("socket path")?
+        .to_owned();
+    let mut cmd = command(Path::new(env!("CARGO_BIN_EXE_eewd")));
+    cmd.args([
+        "--serve",
+        "--endpoint",
+        &endpoint,
+        "--development-signing-key",
+    ])
+    .arg(key);
+    let mut expected = Vec::new();
+    let mut heads = BTreeMap::new();
+    for file in files {
+        let path = root.join(file);
+        let bytes = fs::read(&path)?;
+        cmd.arg("--recorded-policy-file")
+            .arg(&path)
+            .arg(format!("{:x}", Sha256::digest(&bytes)));
+        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let row: Value = serde_json::from_slice(line)?;
+            if row["record_type"] == "native_observed_policy_update" {
+                for p in row["products"].as_array().ok_or("policy products")? {
+                    heads.insert(
+                        p["product_id"].as_str().ok_or("product id")?.to_owned(),
+                        p.clone(),
+                    );
+                }
+                expected.push((row["processing_clock"].clone(), heads.clone()));
+            }
+        }
+    }
+    let log = root.join("relay.log");
+    let mut relay = Relay(
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(&log)?))
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        #[cfg(windows)]
+        let ready = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&endpoint)
+            .is_ok();
+        #[cfg(unix)]
+        let ready = std::os::unix::net::UnixStream::connect(&endpoint).is_ok();
+        if ready {
+            break;
+        }
+        if relay.0.try_wait()?.is_some() || Instant::now() >= deadline {
+            return Err(format!("relay not ready: {}", fs::read_to_string(&log)?).into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let transcript = root.join("independent-receiver.jsonl");
+    let out = command(receiver)
+        .args([
+            "--json",
+            "decision",
+            "receive-shadow",
+            "--endpoint",
+            &endpoint,
+            "--trusted-key",
+            public["public_key_hex"].as_str().ok_or("public pin")?,
+            "--output",
+        ])
+        .arg(&transcript)
+        .args([
+            "--maximum-updates",
+            &expected.len().to_string(),
+            "--deadline-millis",
+            "90000",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows = fs::read_to_string(transcript)?;
+    let mut observed = 0;
+    let mut actions = std::collections::BTreeSet::new();
+    for line in rows.lines() {
+        let received: Value = serde_json::from_str(line)?;
+        if received["adopted"] != true {
+            continue;
+        }
+        let msg: Value =
+            serde_json::from_str(received["wire"]["message_utf8"].as_str().ok_or("wire")?)?;
+        let (clock, original) = expected.get(observed).ok_or("extra cut")?;
+        let wire = msg["products"]
+            .as_array()
+            .ok_or("snapshot products")?
+            .iter()
+            .map(|p| Ok((p["product_id"].as_str().ok_or("id")?.to_owned(), p.clone())))
+            .collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+        assert_eq!(&wire, original);
+        assert_eq!(msg["clock"]["replay_position_ns"], clock["monotonic"]);
+        let preview = original
+            .values()
+            .find(|p| p["payload_schema_version"] == eew_backend::site::policy::PREVIEW_SCHEMA)
+            .ok_or("preview")?;
+        let projection = &received["recorded_policy"][0];
+        assert_eq!(
+            projection["recorded_history"],
+            preview["payload"]["history"]
+        );
+        assert_eq!(projection["evaluation_custody"], "complete");
+        for record in projection["recorded_history"].as_array().ok_or("records")? {
+            actions.insert(record["action"].as_str().ok_or("action")?.to_owned());
+        }
+        observed += 1;
+    }
+    assert_eq!(observed, expected.len());
+    assert!(
+        actions.contains("issue") && actions.contains(terminal),
+        "{actions:?}"
+    );
+    Ok(())
+}
