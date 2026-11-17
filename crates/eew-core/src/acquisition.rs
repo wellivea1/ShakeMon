@@ -1,3 +1,5 @@
+mod buffered;
+
 use std::{collections::BTreeMap, future::Future, process, sync::Arc, time::Duration};
 
 use eew_capture::{CaptureReceipt, CaptureStorageMonitor};
@@ -29,6 +31,10 @@ use crate::{
 
 const MAX_CAPTURE_COMMAND_FRAMES: u64 = 4_096;
 const MAX_SUMMARY_STREAMS: usize = 256;
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
 
 fn zero_u64(value: &u64) -> bool {
     *value == 0
@@ -151,6 +157,15 @@ pub enum SeedLinkCaptureEvent {
         session_id: String,
         wire_sequence: u64,
         original_payload_bytes: usize,
+    },
+    /// Intake stopped reading while accepted raw inputs occupy the finite
+    /// pending window or its conservative byte/file reservation.
+    ShadowIntakeWaiting {
+        session_id: String,
+        reason: &'static str,
+        pending_inputs: usize,
+        pending_payload_bytes: u64,
+        oldest_pending_nanos: u64,
     },
     /// One preflight, periodic, pre-write, or post-write capacity observation.
     StorageHealth {
@@ -293,6 +308,14 @@ pub struct SeedLinkCaptureSummary {
     pub transport_failures: u64,
     pub reconnects_scheduled: u64,
     pub durable_resume_sequence: Option<u64>,
+    /// Selected bounded shadow intake. The head includes the active disk operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_pending_limit: Option<usize>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub maximum_shadow_pending: usize,
+    /// Local monotonic duration from admission to observed persistence outcome.
+    #[serde(skip_serializing_if = "zero_u64")]
+    pub maximum_shadow_ack_wait_nanos: u64,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub durable_resume_sequences: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "zero_u64")]
@@ -359,6 +382,9 @@ impl SeedLinkCaptureSummary {
             transport_failures: 0,
             reconnects_scheduled: 0,
             durable_resume_sequence: None,
+            shadow_pending_limit: None,
+            maximum_shadow_pending: 0,
+            maximum_shadow_ack_wait_nanos: 0,
             durable_resume_sequences: BTreeMap::new(),
             unrouted_captured_frames: 0,
             retained_unproved_overlap_frames: 0,
@@ -462,6 +488,18 @@ impl AcquisitionCaptureSink for SingleUnresolvedCaptureTeeIngress {
         )
         .await
     }
+}
+
+type NoShadow = fn(
+    Option<&eew_ingest::SeedLinkStationKey>,
+    Option<&SequenceDisposition>,
+    &crate::PreparedRawInput,
+    &crate::InputPersistence,
+);
+
+struct ShadowWindow<H> {
+    limit: usize,
+    observer: H,
 }
 
 struct RegionalShadowSink<'a, H> {
@@ -700,7 +738,7 @@ where
     run_seedlink_capture_inner(
         profile,
         pipeline,
-        pipeline.clone(),
+        None::<ShadowWindow<NoShadow>>,
         clock,
         safety,
         limit,
@@ -737,7 +775,7 @@ where
     run_seedlink_capture_inner(
         profile,
         pipeline,
-        pipeline.clone(),
+        None::<ShadowWindow<NoShadow>>,
         clock,
         SeedLinkCaptureRunSafety::new(policy, storage_monitor),
         SeedLinkCaptureLimit::continuous(),
@@ -768,7 +806,7 @@ where
         configs,
         format,
         pipeline,
-        pipeline.clone(),
+        None::<NoShadow>,
         clock,
         storage_monitor,
         shutdown,
@@ -778,9 +816,11 @@ where
 }
 
 /// Offers each policy-admitted, once-stamped frame to the finite capture worker.
-/// The nonblocking observer sees a pending offer followed by its terminal
-/// outcome, or just the refusal when the bounded offer fails. The next
-/// transport read and durable resume progress still require acknowledgement.
+/// For multi-slot profiles, pending means accepted by the bounded raw intake.
+/// It may receive further packets while the FIFO head awaits storage. Each
+/// write still needs its own storage checks. A refused staged packet is
+/// explicitly known unwritten. Only an acknowledged head advances resume.
+/// A one-slot profile keeps the original serial capture-worker offer contract.
 /// A station observer must validate the decoded exact subscription before DSP.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_development_regional_seedlink_capture_with_shadow<F, H>(
@@ -802,15 +842,11 @@ where
         &crate::InputPersistence,
     ),
 {
-    let sink = RegionalShadowSink {
-        capture: pipeline,
-        observe: shadow,
-    };
     run_regional_capture(
         configs,
         format,
         pipeline,
-        sink,
+        Some(shadow),
         clock,
         storage_monitor,
         shutdown,
@@ -820,16 +856,24 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_regional_capture(
+async fn run_regional_capture<H>(
     configs: &[crate::ValidatedConfig],
     format: crate::DevelopmentSeedLinkFormat,
     pipeline: &PipelineClient,
-    sink: impl AcquisitionCaptureSink,
+    shadow: Option<H>,
     clock: &dyn Clock,
     storage_monitor: Arc<dyn CaptureStorageMonitor>,
     shutdown: watch::Receiver<bool>,
     observe: impl FnMut(&SeedLinkCaptureEvent),
-) -> Result<SeedLinkCaptureSummary, AcquisitionError> {
+) -> Result<SeedLinkCaptureSummary, AcquisitionError>
+where
+    H: FnMut(
+        Option<&eew_ingest::SeedLinkStationKey>,
+        Option<&SequenceDisposition>,
+        &crate::PreparedRawInput,
+        &crate::InputPersistence,
+    ),
+{
     let profile = ValidatedSeedLinkProvider::multiplexed_development(configs, format)?;
     let policy = *configs[0]
         .capture_run_policy()
@@ -837,7 +881,10 @@ async fn run_regional_capture(
     run_seedlink_capture_inner(
         &profile,
         pipeline,
-        sink,
+        shadow.map(|observer| ShadowWindow {
+            limit: configs[0].channel_capacity(),
+            observer,
+        }),
         clock,
         SeedLinkCaptureRunSafety::new(policy, storage_monitor),
         SeedLinkCaptureLimit::continuous(),
@@ -849,10 +896,10 @@ async fn run_regional_capture(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_seedlink_capture_inner<F>(
+async fn run_seedlink_capture_inner<F, H>(
     profile: &ValidatedSeedLinkProvider,
     pipeline: &PipelineClient,
-    mut capture_sink: impl AcquisitionCaptureSink,
+    mut shadow: Option<ShadowWindow<H>>,
     clock: &dyn Clock,
     safety: SeedLinkCaptureRunSafety,
     limit: SeedLinkCaptureLimit,
@@ -862,6 +909,12 @@ async fn run_seedlink_capture_inner<F>(
 ) -> Result<SeedLinkCaptureSummary, AcquisitionError>
 where
     F: FnMut(&SeedLinkCaptureEvent),
+    H: FnMut(
+        Option<&eew_ingest::SeedLinkStationKey>,
+        Option<&SequenceDisposition>,
+        &crate::PreparedRawInput,
+        &crate::InputPersistence,
+    ),
 {
     if profile.is_multiplexed_development() && !development {
         return Err(AcquisitionError::DevelopmentConfigurationRequired);
@@ -1012,23 +1065,32 @@ where
         };
 
         let captured_before = summary.captured_frames;
-        let end = capture_session(
+        let args = SessionArgs {
             profile,
-            &mut capture_sink,
             clock,
             limit,
-            &session_id,
-            &mut session,
-            &mut resume,
-            &mut sequences,
-            &mut latest_payload,
-            &mut summary,
-            &mut shutdown,
-            &mut timers,
-            &mut guard,
-            &mut observe,
-        )
-        .await?;
+            session_id: &session_id,
+            session: &mut session,
+            resume: &mut resume,
+            sequences: &mut sequences,
+            latest_payload: &mut latest_payload,
+            summary: &mut summary,
+            shutdown: &mut shutdown,
+            timers: &mut timers,
+            guard: &mut guard,
+            observe: &mut observe,
+        };
+        let end = match &mut shadow {
+            Some(window) if window.limit > 1 => buffered::run(args, pipeline, window).await?,
+            Some(window) => {
+                args.serial(&mut RegionalShadowSink {
+                    capture: pipeline,
+                    observe: &mut window.observer,
+                })
+                .await?
+            }
+            None => args.serial(&mut pipeline.clone()).await?,
+        };
         match end {
             SessionEnd::FrameLimit => {
                 return Ok(finish_summary(
@@ -1136,6 +1198,47 @@ fn finish_from_session_end(
     }
 }
 
+struct SessionArgs<'a, S, F> {
+    profile: &'a ValidatedSeedLinkProvider,
+    clock: &'a dyn Clock,
+    limit: SeedLinkCaptureLimit,
+    session_id: &'a TransportSessionId,
+    session: &'a mut SeedLinkSession<S>,
+    resume: &'a mut ResumeState,
+    sequences: &'a mut SequenceTracker,
+    latest_payload: &'a mut BTreeMap<String, [u8; 32]>,
+    summary: &'a mut SeedLinkCaptureSummary,
+    shutdown: &'a mut watch::Receiver<bool>,
+    timers: &'a mut CaptureRunTimers,
+    guard: &'a mut CaptureRunGuard,
+    observe: &'a mut F,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin, F: FnMut(&SeedLinkCaptureEvent)> SessionArgs<'_, S, F> {
+    async fn serial(
+        self,
+        sink: &mut impl AcquisitionCaptureSink,
+    ) -> Result<SessionEnd, AcquisitionError> {
+        capture_session(
+            self.profile,
+            sink,
+            self.clock,
+            self.limit,
+            self.session_id,
+            self.session,
+            self.resume,
+            self.sequences,
+            self.latest_payload,
+            self.summary,
+            self.shutdown,
+            self.timers,
+            self.guard,
+            self.observe,
+        )
+        .await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn capture_session<S, F, C>(
     profile: &ValidatedSeedLinkProvider,
@@ -1225,40 +1328,9 @@ where
         }
         // Keep the confirmed tracker intact across every refusal, including
         // a storage stop or cancelled wait before the capture was attempted.
-        let station_key = if profile.is_multiplexed_development() {
-            profile
-                .session()
-                .subscriptions()
-                .iter()
-                .find(|s| {
-                    frame.station_id()
-                        == Some(format!("{}_{}", s.key().network(), s.key().station()).as_str())
-                })
-                .map(|s| s.key().clone())
-        } else {
-            Some(profile.station_key().clone())
-        };
-        let station_id = station_key
-            .as_ref()
-            .map(|s| format!("{}_{}", s.network(), s.station()));
-        let disposition = station_id
-            .as_ref()
-            .map(|s| sequences.classify(s, frame.sequence()))
-            .transpose()?;
-        let overlap = matches!(
-            disposition,
-            Some(SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. })
-        );
-        let payload_hash: [u8; 32] = Sha256::digest(frame.raw_bytes()).into();
-        let proved_repeat = matches!(disposition, Some(SequenceDisposition::Duplicate { .. }))
-            && station_id.as_ref().and_then(|s| latest_payload.get(s)) == Some(&payload_hash);
-        if overlap && (!profile.is_multiplexed_development() || proved_repeat) {
-            summary.skipped_overlaps = summary.skipped_overlaps.saturating_add(1);
-            observe(&SeedLinkCaptureEvent::OverlapSkipped {
-                session_id: session_id.as_str().to_owned(),
-                wire_sequence: frame.sequence(),
-                sequence: disposition.ok_or(SequenceError::InvalidStationId)?,
-            });
+        let order = FrameOrder::classify(profile, &frame, sequences, latest_payload)?;
+        if let Some(sequence) = order.skip {
+            record_skipped(summary, session_id, frame.sequence(), sequence, observe);
             continue;
         }
 
@@ -1303,33 +1375,11 @@ where
             return Ok(SessionEnd::RunSafety(reason));
         }
 
-        let source_identity = if !profile.is_multiplexed_development() {
-            profile.source_identity().clone()
-        } else if let Some(key) = &station_key {
-            profile.subscription_identity(key)?
-        } else {
-            let source = format!("SEEDLINK_UNROUTED:{:x}", Sha256::digest(frame.raw_bytes()));
-            eew_domain::SourceIdentity::new(&source, &source)?
-        };
-        let identity = RecordIdentity::new(
-            profile.provider_id().clone(),
-            profile.endpoint_id().clone(),
-            session_id.clone(),
-            source_identity.clone(),
-            RecordSequence::new(frame.sequence())?,
-        );
-        let record = RawTransportRecord::new(
-            RawRecordMetadata::new(
-                identity,
-                reading.utc,
-                reading.monotonic,
-                EvidenceClass::ComponentOnly,
-            ),
-            frame.raw_bytes().to_vec(),
-        )?;
+        let record = order.stamp(profile, session_id, reading, &frame)?;
+        let source_identity = record.metadata().identity().source().clone();
         let context = CaptureContext {
-            station: station_key.as_ref(),
-            sequence: disposition.as_ref(),
+            station: order.station_key.as_ref(),
+            sequence: order.disposition.as_ref(),
             deadline: summary.development.as_ref().map(|_| {
                 timers
                     .deadline
@@ -1337,16 +1387,171 @@ where
             }),
         };
         let capture = capture_sink.capture_record(record, context).await?;
-        if let (Some(key), Some(station_id)) = (&station_key, &station_id) {
-            let cursor = match disposition {
+        order.confirm(
+            profile,
+            session_id,
+            &frame,
+            reading.utc,
+            &source_identity,
+            capture,
+            resume,
+            sequences,
+            latest_payload,
+            summary,
+            observe,
+        )?;
+        match guard
+            .check_storage(summary.captured_frames, timers.deadline)
+            .await
+        {
+            Ok(check) => {
+                if let Some(reason) =
+                    record_storage_check(summary, guard, check, "after_capture", observe)
+                {
+                    return Ok(SessionEnd::RunSafety(reason));
+                }
+            }
+            Err(error) => {
+                let reason = record_probe_failure(summary, &error, "after_capture", observe);
+                return Ok(SessionEnd::RunSafety(reason));
+            }
+        }
+    }
+}
+
+fn is_overlap(disposition: Option<SequenceDisposition>) -> bool {
+    matches!(
+        disposition,
+        Some(SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. })
+    )
+}
+
+fn record_skipped(
+    summary: &mut SeedLinkCaptureSummary,
+    session: &TransportSessionId,
+    sequence: u64,
+    disposition: SequenceDisposition,
+    observe: &mut impl FnMut(&SeedLinkCaptureEvent),
+) {
+    summary.skipped_overlaps = summary.skipped_overlaps.saturating_add(1);
+    observe(&SeedLinkCaptureEvent::OverlapSkipped {
+        session_id: session.as_str().to_owned(),
+        wire_sequence: sequence,
+        sequence: disposition,
+    });
+}
+
+struct FrameOrder {
+    station_key: Option<eew_ingest::SeedLinkStationKey>,
+    station_id: Option<String>,
+    disposition: Option<SequenceDisposition>,
+    payload_hash: [u8; 32],
+    skip: Option<SequenceDisposition>,
+}
+
+impl FrameOrder {
+    fn classify(
+        profile: &ValidatedSeedLinkProvider,
+        frame: &ExactSeedLinkFrame,
+        sequences: &SequenceTracker,
+        latest_payload: &BTreeMap<String, [u8; 32]>,
+    ) -> Result<Self, AcquisitionError> {
+        let station_key = if profile.is_multiplexed_development() {
+            profile
+                .session()
+                .subscriptions()
+                .iter()
+                .find(|s| {
+                    frame.station_id()
+                        == Some(format!("{}_{}", s.key().network(), s.key().station()).as_str())
+                })
+                .map(|s| s.key().clone())
+        } else {
+            Some(profile.station_key().clone())
+        };
+        let station_id = station_key
+            .as_ref()
+            .map(|s| format!("{}_{}", s.network(), s.station()));
+        let disposition = station_id
+            .as_ref()
+            .map(|s| sequences.classify(s, frame.sequence()))
+            .transpose()?;
+        let overlap = is_overlap(disposition);
+        let payload_hash: [u8; 32] = Sha256::digest(frame.raw_bytes()).into();
+        let proved_repeat = matches!(disposition, Some(SequenceDisposition::Duplicate { .. }))
+            && station_id.as_ref().and_then(|s| latest_payload.get(s)) == Some(&payload_hash);
+        let skip = disposition
+            .filter(|_| overlap && (!profile.is_multiplexed_development() || proved_repeat));
+        Ok(Self {
+            station_key,
+            station_id,
+            disposition,
+            payload_hash,
+            skip,
+        })
+    }
+
+    fn stamp(
+        &self,
+        profile: &ValidatedSeedLinkProvider,
+        session_id: &TransportSessionId,
+        reading: crate::ClockReading,
+        frame: &ExactSeedLinkFrame,
+    ) -> Result<RawTransportRecord, AcquisitionError> {
+        let source_identity = if !profile.is_multiplexed_development() {
+            profile.source_identity().clone()
+        } else if let Some(key) = &self.station_key {
+            profile.subscription_identity(key)?
+        } else {
+            let source = format!(
+                "SEEDLINK_UNROUTED:{}",
+                eew_domain::ContentHash::from_bytes(self.payload_hash)
+            );
+            eew_domain::SourceIdentity::new(&source, &source)?
+        };
+        let identity = RecordIdentity::new(
+            profile.provider_id().clone(),
+            profile.endpoint_id().clone(),
+            session_id.clone(),
+            source_identity,
+            RecordSequence::new(frame.sequence())?,
+        );
+        Ok(RawTransportRecord::new(
+            RawRecordMetadata::new(
+                identity,
+                reading.utc,
+                reading.monotonic,
+                EvidenceClass::ComponentOnly,
+            ),
+            frame.raw_bytes().to_vec(),
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn confirm(
+        &self,
+        profile: &ValidatedSeedLinkProvider,
+        session_id: &TransportSessionId,
+        frame: &ExactSeedLinkFrame,
+        receipt_utc: eew_domain::ServerReceiptTimestamp,
+        source_identity: &eew_domain::SourceIdentity,
+        capture: CaptureReceipt,
+        resume: &mut ResumeState,
+        sequences: &mut SequenceTracker,
+        latest_payload: &mut BTreeMap<String, [u8; 32]>,
+        summary: &mut SeedLinkCaptureSummary,
+        observe: &mut impl FnMut(&SeedLinkCaptureEvent),
+    ) -> Result<(), AcquisitionError> {
+        if let (Some(key), Some(station_id)) = (&self.station_key, &self.station_id) {
+            let cursor = match self.disposition {
                 Some(SequenceDisposition::Reordered { highest_seen, .. }) => highest_seen,
                 _ => frame.sequence(),
             };
             resume.set_cursor(profile.session(), key, cursor)?;
             sequences.observe(station_id, frame.sequence())?;
             if profile.is_multiplexed_development() {
-                if !overlap {
-                    latest_payload.insert(station_id.clone(), payload_hash);
+                if !is_overlap(self.disposition) {
+                    latest_payload.insert(station_id.clone(), self.payload_hash);
                 }
                 summary
                     .durable_resume_sequences
@@ -1360,17 +1565,21 @@ where
                 field: "captured_frames",
             },
         )?;
-        if overlap {
+        if is_overlap(self.disposition) {
             summary.retained_unproved_overlap_frames =
                 summary.retained_unproved_overlap_frames.saturating_add(1);
         }
         summary.captured_original_payload_bytes = summary
             .captured_original_payload_bytes
-            .checked_add(original_payload_bytes)
+            .checked_add(u64::try_from(frame.raw_bytes().len()).map_err(|_| {
+                AcquisitionError::RunAccountingOverflow {
+                    field: "original_payload_bytes",
+                }
+            })?)
             .ok_or(AcquisitionError::RunAccountingOverflow {
                 field: "captured_original_payload_bytes",
             })?;
-        match disposition {
+        match self.disposition {
             Some(SequenceDisposition::Discontinuity { .. }) => {
                 summary.sequence_discontinuities =
                     summary.sequence_discontinuities.saturating_add(1);
@@ -1389,8 +1598,8 @@ where
                     summary.unrouted_captured_frames.saturating_add(1);
             }
         }
-        if let Some(sequence) = disposition {
-            let waveform = observe_waveform(profile, &frame, reading.utc, summary);
+        if let Some(sequence) = self.disposition {
+            let waveform = observe_waveform(profile, frame, receipt_utc, summary);
             observe(&SeedLinkCaptureEvent::Captured {
                 provider_id: profile.provider_id().as_str().to_owned(),
                 endpoint_id: profile.endpoint_id().as_str().to_owned(),
@@ -1412,22 +1621,7 @@ where
                 capture: Box::new(capture),
             });
         }
-        match guard
-            .check_storage(summary.captured_frames, timers.deadline)
-            .await
-        {
-            Ok(check) => {
-                if let Some(reason) =
-                    record_storage_check(summary, guard, check, "after_capture", observe)
-                {
-                    return Ok(SessionEnd::RunSafety(reason));
-                }
-            }
-            Err(error) => {
-                let reason = record_probe_failure(summary, &error, "after_capture", observe);
-                return Ok(SessionEnd::RunSafety(reason));
-            }
-        }
+        Ok(())
     }
 }
 

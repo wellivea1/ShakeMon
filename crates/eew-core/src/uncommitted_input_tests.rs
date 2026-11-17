@@ -566,3 +566,149 @@ fn changed_payload_under_the_same_transport_identity_is_never_an_exact_duplicate
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn negotiated_station_emits_canonical_samples_before_the_first_blocked_write_completes()
+-> Result<(), Box<dyn Error>> {
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        sync::{mpsc, watch},
+    };
+
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let original = include_str!("../../../config/development_capture.example.toml")
+        .replacen("enabled = false", "enabled = true", 1)
+        .replace("provider.invalid", "127.0.0.1")
+        .replace(
+            "port = 18000",
+            &format!("port = {}", listener.local_addr()?.port()),
+        )
+        .replace(
+            r#"protocol = "v3""#,
+            concat!(
+                r#"protocol = "v4""#,
+                "\n",
+                r#"user_agent = "authored-shadow/1""#
+            ),
+        )
+        .replace(r#"network = "FR""#, r#"network = "XF""#)
+        .replace(r#"station = "ABJF""#, r#"station = "PRE01""#)
+        .replace(r#"["00HHZ.D"]"#, r#"["00_HHZ.D", "00_HHN.D", "00_HHE.D"]"#)
+        .replace("max_records = 8", "max_records = 3")
+        .replace("max_duration_millis = 60000", "max_duration_millis = 5000");
+    let configs = [crate::ValidatedConfig::from_toml_bytes(
+        original.as_bytes(),
+        &crate::ConfigValidationContext::new(None, root.path().to_owned()),
+    )?];
+    let format = crate::DevelopmentSeedLinkFormat::MiniSeed3;
+    let profile = crate::ValidatedSeedLinkProvider::multiplexed_development(&configs, format)?;
+    let ingress = crate::SeedLinkIngressConnection::new(
+        profile.provider_id().clone(),
+        profile.endpoint_id().clone(),
+        profile.session().clone(),
+    )?;
+    let raw = Arc::new(FilesystemCaptureStorage::new(
+        configs[0].capture_directory(),
+    )?);
+    let (blocked, release) = crate::pipeline::tests::BlockingStorage::new(
+        FilesystemCaptureStorage::new(configs[0].capture_directory())?,
+    );
+    let lane = GroundworkPipeline::start(blocked.clone(), 4, 2048)?;
+    let values = source_waveform(100);
+    let wires: Vec<_> = (0..3)
+        .map(|channel| input(0, channel, &values).map(|packet| packet.record().payload().to_vec()))
+        .collect::<Result<_, _>>()?;
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut stream = BufReader::new(stream);
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await? == 0 {
+                return Err("peer closed during negotiation".into());
+            }
+            match line.trim_end() {
+                "HELLO" => stream.get_mut().write_all(b"SeedLink v4.0 (fixture) :: SLPROTO:4.0 SLPROTO:3.1\r\nFixture network\r\n").await?,
+                "END" => break,
+                _ => stream.get_mut().write_all(b"OK\r\n").await?,
+            }
+        }
+        stream.get_mut().write_all(&wires[0]).await?;
+        tokio::time::timeout(Duration::from_secs(4), blocked.wait_for_first_write()).await?;
+        for bytes in &wires[1..] {
+            stream.get_mut().write_all(bytes).await?;
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    });
+    let metadata = snapshot("PRE01")?;
+    let mut science = ShadowDetectorInputPipeline::new(config()?);
+    let (tx, mut rx) = mpsc::channel::<PreparedRawInput>(3);
+    let mut dispatch_error = None;
+    let (_stop, shutdown) = watch::channel(false);
+    let client = lane.client();
+    let receipt_clock = clock(1)?;
+    let producer = crate::run_development_regional_seedlink_capture_with_shadow(
+        &configs,
+        format,
+        &client,
+        &receipt_clock,
+        raw.clone(),
+        shutdown,
+        |_| {},
+        |_, _, item, truth| {
+            if matches!(truth, InputPersistence::Pending)
+                && let Err(error) = tx.try_send(item.clone())
+            {
+                dispatch_error = Some(error.to_string());
+            }
+        },
+    );
+    let station = async {
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let item = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await?
+                .ok_or("missing pending station input")?;
+            frames.extend(
+                ingress
+                    .ingest_shadow(&mut science, &item, &[&metadata], &clock(1)?)?
+                    .1,
+            );
+        }
+        frames.extend(science.advance(&clock(2)?)?);
+        assert_eq!(frames.len(), 1);
+        let samples = frames[0]
+            .canonical()
+            .ok_or("physical shadow frame unavailable")?;
+        assert!(!samples.values().is_empty());
+        assert!(
+            raw.list_file_names()?.is_empty(),
+            "station must finish before first raw write"
+        );
+        drop(release);
+        Ok::<_, Box<dyn Error>>(frames)
+    };
+    let (summary, frames) = tokio::join!(producer, station);
+    let frames = frames?;
+    let summary = summary?;
+    assert!(dispatch_error.is_none());
+    assert_eq!(summary.maximum_shadow_pending, 3);
+    assert_eq!(summary.durable_resume_sequences.get("XF_PRE01"), Some(&3));
+    peer.await?.map_err(|e| e.to_string())?;
+    lane.shutdown().await?;
+    let mut captures = verify_capture_directory(raw.as_ref())?;
+    captures.sort_by_key(|c| c.record().metadata().identity().sequence().get());
+    assert_eq!(captures.len(), 3);
+    let mut durable = DetectorInputPipeline::new(config()?);
+    for capture in captures {
+        let record = Arc::new(normalize_verified_seedlink_capture(
+            &capture,
+            SeedLinkProtocol::V4,
+            &[&metadata],
+        )?);
+        assert!(durable.ingest(&record, &clock(1)?)?.frames().is_empty());
+    }
+    assert_eq!(compare_values(&durable.advance(&clock(2)?)?, &frames)?, 1);
+    Ok(())
+}

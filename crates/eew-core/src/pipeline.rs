@@ -135,6 +135,9 @@ pub enum PipelineError {
     /// The worker dropped a per-record response unexpectedly.
     #[error("capture worker closed the record response channel")]
     ResponseClosed,
+    /// An input staged for an ordered write was refused before that write began.
+    #[error("staged input did not start persistence: {reason}")]
+    StagedInputNotWritten { reason: String },
     /// The caller stopped waiting for this accepted record. The writer may still finish.
     #[error("capture acknowledgement deadline elapsed")]
     AcknowledgementDeadline,
@@ -162,7 +165,7 @@ impl PipelineError {
                 PipelineErrorCategory::ChannelClosed
             }
             Self::PayloadTooLarge { .. } => PipelineErrorCategory::Validation,
-            Self::Capture(_) => PipelineErrorCategory::Capture,
+            Self::Capture(_) | Self::StagedInputNotWritten { .. } => PipelineErrorCategory::Capture,
             Self::WorkerStart(_) | Self::WorkerJoin { .. } => PipelineErrorCategory::Worker,
             Self::SubmissionPoisoned | Self::HealthPoisoned => PipelineErrorCategory::Internal,
             Self::AcknowledgementDeadline => PipelineErrorCategory::Deadline,
@@ -192,7 +195,7 @@ struct HealthState {
     last_error_category: Option<String>,
 }
 
-/// Observation of a single capture attempt. Refusal before admission is failed.
+/// Observation of one capture attempt. A known refusal before its write is failed.
 /// An error after admission leaves the durable outcome unknown. Only a matched worker
 /// receipt acknowledges the prepared input.
 #[derive(Debug)]
@@ -559,6 +562,10 @@ pub(crate) mod tests {
     }
 
     impl BlockingStorage {
+        pub(crate) async fn wait_for_first_write(&self) {
+            self.entered.notified().await;
+        }
+
         // Dropping the sender releases the writer, including on test failure.
         pub(crate) fn new(inner: FilesystemCaptureStorage) -> (Arc<Self>, mpsc::Sender<()>) {
             let (release, gate) = mpsc::channel();

@@ -36,6 +36,8 @@ pub enum CaptureRunStopReason {
     FileCountLimit,
     /// Original transport bytes reached the registered run ceiling.
     OriginalPayloadByteLimit,
+    /// A known staged frame did not start its write after its connection stopped.
+    CaptureIntakeStopped,
     /// The flat format-1 inventory did not match the durable record count.
     StorageInventoryMismatch,
 }
