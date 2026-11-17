@@ -526,6 +526,12 @@ impl RecordedHost {
                 if let Some(withheld) = withheld {
                     event["failover_withheld"] = withheld;
                 }
+                if let Some(failure) = update
+                    .as_ref()
+                    .and_then(|item| item.motion_failure.as_ref())
+                {
+                    event["motion_failure"] = json!(failure);
+                }
                 output.record(&event)?;
                 if let Some(update) = &update {
                     record_frame_observations(
@@ -590,7 +596,11 @@ impl RecordedHost {
             for (retirement, discarded) in &update.retired_groups {
                 output.record(&json!({"record_type":"metadata_group_retired","closed_progress":retirement,"pending_refinements_discarded":discarded}))?;
             }
-            output.record(&json!({"record_type":"station_finished", "network":station.network(), "station":station.station(), "processing_clock":finish_clock, "failure":update.failure, "products":update.products}))?;
+            let mut event = json!({"record_type":"station_finished", "network":station.network(), "station":station.station(), "processing_clock":finish_clock, "failure":update.failure, "products":update.products});
+            if let Some(failure) = &update.motion_failure {
+                event["motion_failure"] = json!(failure);
+            }
+            output.record(&event)?;
             record_frame_observations(
                 &update.frame_observations,
                 finish_clock,

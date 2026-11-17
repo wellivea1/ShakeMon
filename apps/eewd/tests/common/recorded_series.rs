@@ -146,6 +146,15 @@ fn write_source_index(
     Ok(())
 }
 
+fn select_motion(base: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+    let original = fs::read_to_string(base)?;
+    let (header, tail) = original.split_once('\n').ok_or("index header")?;
+    let mut header: Value = serde_json::from_str(header)?;
+    header["native_station_motion"] = json!({"authority":"authored.recorded.regional.motion"});
+    fs::write(output, format!("{header}\n{tail}"))?;
+    Ok(())
+}
+
 #[test]
 fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss()
 -> Result<(), Box<dyn Error>> {
@@ -328,6 +337,63 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
                 .as_str()
                 .is_some_and(|error| error.contains("capacity")))
     );
+    let motion_index = root.join("motion-only.jsonl");
+    let combined_index = root.join("motion-and-limited-source.jsonl");
+    select_motion(&plain, &motion_index)?;
+    select_motion(&limited_index, &combined_index)?;
+    let motion_output = root.join("motion-only");
+    let combined_output = root.join("motion-and-limited-source");
+    let motion = run_series(&motion_index, &motion_output, producer()?)?;
+    let combined = run_series(&combined_index, &combined_output, producer()?)?;
+    assert_eq!(combined["native_source"]["source"]["enabled"], false);
+    assert_eq!(motion["stations"], combined["stations"]);
+    assert!(
+        motion["stations"].as_array().is_some_and(|stations| {
+            stations.iter().all(|station| {
+                station["motion"]["pga_available"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+                    && station["motion"].get("failure").is_none()
+            })
+        }),
+        "{:#}",
+        motion["stations"]
+    );
+    for name in [
+        "segment-00000000.jsonl",
+        "segment-00000001.jsonl",
+        "finalization.jsonl",
+    ] {
+        let kinds = [
+            "delivery",
+            "connection_loss",
+            "station_advanced",
+            "station_finished",
+        ];
+        assert_eq!(
+            rows(&motion_output.join(name), &kinds)?,
+            rows(&combined_output.join(name), &kinds)?
+        );
+    }
+    let boundary = rows(
+        &combined_output.join("segment-00000001.jsonl"),
+        &["connection_loss", "delivery"],
+    )?;
+    let loss: Value = serde_json::from_str(&boundary[0])?;
+    assert_eq!(loss["record_type"], "connection_loss");
+    let products = loss["terminal_motion_products"]
+        .as_array()
+        .ok_or("motion withdrawals")?;
+    assert!(!products.is_empty());
+    for body in products {
+        let product: eew_protocol::ProductEnvelope = serde_json::from_value(body.clone())?;
+        product.validate()?;
+        assert_eq!(
+            product.product_kind,
+            eew_protocol::ProductKind::StationGroundMotion
+        );
+        assert!(!product.lifecycle.is_current());
+    }
     Ok(())
 }
 

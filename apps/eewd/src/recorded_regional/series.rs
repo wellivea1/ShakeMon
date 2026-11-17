@@ -40,6 +40,8 @@ enum IndexEntry {
         native_station_diagnostics: bool,
         #[serde(default)]
         native_source: Option<source::Selection>,
+        #[serde(default)]
+        native_station_motion: Option<MotionSelection>,
     },
     Segment {
         path: PathBuf,
@@ -54,6 +56,12 @@ enum IndexEntry {
     Finish {
         processing_clock: ClockReading,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MotionSelection {
+    authority: String,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +112,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         allow_cold_failover,
         native_station_diagnostics,
         native_source,
+        native_station_motion,
     }) = index.next_entry()?
     else {
         bail!("recorded series requires a first header row");
@@ -180,6 +189,11 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                     if native_station_diagnostics {
                         new_host.runtime.enable_frame_observations();
                     }
+                    if let Some(selection) = &native_station_motion {
+                        new_host
+                            .runtime
+                            .enable_recorded_motion(&selection.authority, start.utc.utc())?;
+                    }
                     if let Some((authority, bytes)) = &source_config {
                         new_host.source = Some(source::Track::new(
                             &new_host,
@@ -226,6 +240,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         "configuration_sha256":source.summary().configuration_sha256,
                     });
                 }
+                if let Some(selection) = &native_station_motion {
+                    header["native_station_motion"] = json!({"authority":selection.authority});
+                }
                 file.record(&header)?;
                 let mut selected_connection_lost = false;
                 for connection in &lost_connections {
@@ -233,11 +250,17 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         .map(|station| json!({"network":station.network(),"station":station.station()}))
                         .collect();
                     selected_connection_lost |= !affected.is_empty();
-                    file.record(&json!({
+                    let mut loss = json!({
                         "record_type": "connection_loss", "connection": connection, "processing_clock": start,
                         "affected_stations": affected, "closed_progress_preserved": true,
                         "sample_loss": "unknown", "evidence_class": "authored",
-                    }))?;
+                    });
+                    if native_station_motion.is_some() {
+                        let clock = ManualClock::new(start.utc, start.monotonic);
+                        loss["terminal_motion_products"] =
+                            json!(host.runtime.withdraw_recorded_motion(connection, &clock)?);
+                    }
+                    file.record(&loss)?;
                 }
                 if selected_connection_lost && let Some(source) = &mut host.source {
                     source.withdraw(
@@ -309,6 +332,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 if native_station_diagnostics {
                     summary["native_station_diagnostics"] = json!(true);
                 }
+                if let Some(selection) = &native_station_motion {
+                    summary["native_station_motion"] = json!({"authority":selection.authority});
+                }
                 file.record(&summary)?;
                 file.promote()?;
                 return Ok(summary);
@@ -335,12 +361,20 @@ fn advance_stations(
                 "pending_refinements_discarded":discarded,
             }))?;
         }
-        if update.frames_consumed > 0 || !update.products.is_empty() || update.failure.is_some() {
-            file.record(&json!({
+        if update.frames_consumed > 0
+            || !update.products.is_empty()
+            || update.failure.is_some()
+            || update.motion_failure.is_some()
+        {
+            let mut event = json!({
                 "record_type":"station_advanced", "network":key.network(), "station":key.station(),
                 "processing_clock":reading, "frames_consumed":update.frames_consumed,
                 "products":update.products, "failure":update.failure,
-            }))?;
+            });
+            if let Some(failure) = &update.motion_failure {
+                event["motion_failure"] = json!(failure);
+            }
+            file.record(&event)?;
         }
         record_frame_observations(&update.frame_observations, reading, host.deliveries, file)?;
         host.observe_source(None, &update, reading, file)?;

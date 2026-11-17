@@ -189,6 +189,20 @@ withdraws the track and leaves native station processing available. This is a
 recorded development consumer with unselected station inputs and no warning
 authority. Output still needs the terminal index row to confirm the run ended.
 
+### Independent station motion
+
+Set `"native_station_motion": {"authority": "RECORDED_RUN_AUTHORITY"}` in the
+index header to retain independent observed station motion. This runs the
+existing finite-window PGA/PGV observer with bounded station working state.
+Station summaries expose its configuration identity, window counters and local
+failures. Motion envelopes retain their original physical units and leases.
+
+A declared connection loss records terminal motion products for affected
+stations before a replacement is selected. Other selected stations continue
+processing. Source association and fit capacity are independent of this track.
+All clocks in this adapter are authored, and its products describe experimental
+station observations.
+
 The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
 files and promotes `finalization.jsonl` after processing the terminal row. Each
 segment journal pins the source descriptor and the original index prefix.
