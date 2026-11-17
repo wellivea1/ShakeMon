@@ -1223,7 +1223,9 @@ where
                 .received_bytes
                 .saturating_add(u64::try_from(frame.raw_bytes().len()).unwrap_or(u64::MAX));
         }
-        let tracker_before = sequences.clone();
+        // Keep the confirmed tracker intact across every refusal, including
+        // a storage stop or cancelled wait before the capture was attempted.
+        let mut observed = sequences.clone();
         let station_key = if profile.is_multiplexed_development() {
             profile
                 .session()
@@ -1242,7 +1244,7 @@ where
             .map(|s| format!("{}_{}", s.network(), s.station()));
         let disposition = station_id
             .as_ref()
-            .map(|s| sequences.observe(s, frame.sequence()))
+            .map(|s| observed.observe(s, frame.sequence()))
             .transpose()?;
         let overlap = matches!(
             disposition,
@@ -1335,16 +1337,9 @@ where
                     .min(Instant::now() + crate::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT)
             }),
         };
-        let captured = capture_sink.capture_record(record, context).await;
-        let capture = match captured {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                *sequences = tracker_before;
-                return Err(error);
-            }
-        };
+        let capture = capture_sink.capture_record(record, context).await?;
         if let (Some(key), Some(station_id)) = (&station_key, &station_id) {
-            let cursor = sequences
+            let cursor = observed
                 .highest_seen(station_id)
                 .ok_or(SequenceError::InvalidStationId)?;
             resume.set_cursor(profile.session(), key, cursor)?;
@@ -1359,6 +1354,7 @@ where
                 summary.durable_resume_sequence = Some(cursor);
             }
         }
+        *sequences = observed;
         summary.captured_frames = summary.captured_frames.checked_add(1).ok_or(
             AcquisitionError::RunAccountingOverflow {
                 field: "captured_frames",
@@ -2984,6 +2980,9 @@ mod tests {
         ));
         assert_eq!(summary.received_frames, 1);
         assert_eq!(summary.captured_frames, 0);
+        assert_eq!(sequences.highest_seen("FR_ABJF"), None);
+        assert_eq!(resume.cursor(profile.station_key()), None);
+        assert!(latest_payload.is_empty());
         assert_eq!(summary.excluded_frames, 1);
         assert_eq!(
             summary.excluded_original_payload_bytes,
