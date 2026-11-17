@@ -10,6 +10,7 @@ mod failover;
 mod policy;
 mod series;
 mod source;
+mod vertical_counts;
 pub use series::run_series;
 pub(crate) use source::Selection as SourceSelection;
 
@@ -379,6 +380,7 @@ struct RecordedHost {
     source: Option<source::Track>,
     direct_motion: Option<direct_motion::Track>,
     observed_policy: Option<policy::Track>,
+    vertical_counts: Option<vertical_counts::Track>,
 }
 
 impl RecordedHost {
@@ -406,6 +408,7 @@ impl RecordedHost {
             source: None,
             direct_motion: None,
             observed_policy: None,
+            vertical_counts: None,
         })
     }
 
@@ -490,7 +493,7 @@ impl RecordedHost {
                 } else {
                     None
                 };
-                let mut source_record = None;
+                let mut retained_record = None;
                 let update = if overlap {
                     self.overlaps += 1;
                     None
@@ -503,7 +506,8 @@ impl RecordedHost {
                         delivery.processing_clock.monotonic,
                     );
                     let record = Arc::new(admission.record);
-                    source_record = self.source.is_some().then(|| record.clone());
+                    retained_record = (self.source.is_some() || self.vertical_counts.is_some())
+                        .then(|| record.clone());
                     let update = self.runtime.ingest(&delivery.connection, record, &clock)?;
                     if let Some(failover) = &mut self.failover {
                         failover.observe(
@@ -548,13 +552,27 @@ impl RecordedHost {
                         self.deliveries,
                         output,
                     )?;
+                    if self.runtime.selected_connection(&admission.station)
+                        == Some(delivery.connection.as_str())
+                        && let (Some(track), Some(record)) =
+                            (&mut self.vertical_counts, retained_record.as_ref())
+                    {
+                        track.ingest(
+                            &admission.station,
+                            &delivery.connection,
+                            record,
+                            delivery.processing_clock,
+                            self.deliveries,
+                            output,
+                        )?;
+                    }
                     self.observe_direct_motion(
                         &update.products,
                         delivery.processing_clock,
                         output,
                     )?;
                     self.observe_source(
-                        source_record.as_deref(),
+                        retained_record.as_deref(),
                         update,
                         delivery.processing_clock,
                         output,
@@ -567,6 +585,21 @@ impl RecordedHost {
                     failover.clear_loss(&self.runtime, &delivery.connection);
                 }
                 output.record(&json!({"record_type":"delivery_refused", "index":index, "connection":delivery.connection, "capture":receipt, "processing_clock":delivery.processing_clock, "reason":error.to_string()}))?;
+                if let Some(track) = &mut self.vertical_counts {
+                    let frame = eew_ingest::parse_exact_frame(
+                        connection.session().protocol(),
+                        verified.record().payload(),
+                        connection.session().frame_limits(),
+                    )
+                    .ok();
+                    track.refused(
+                        &delivery.connection,
+                        frame.as_ref(),
+                        delivery.processing_clock,
+                        self.deliveries,
+                        output,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -655,6 +688,9 @@ impl RecordedHost {
         if let Some(track) = &mut self.observed_policy {
             track.observe([], finish_clock, self.deliveries, output)?;
         }
+        if let Some(track) = &mut self.vertical_counts {
+            track.advance(finish_clock, self.deliveries, true, output)?;
+        }
         let cursors: Vec<_> = self.topology.connections.iter().flat_map(|(id, (_, connection))| {
             connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
         }).collect();
@@ -667,6 +703,9 @@ impl RecordedHost {
         }
         if let Some(track) = &self.observed_policy {
             result["native_observed_policy"] = track.summary();
+        }
+        if let Some(track) = &self.vertical_counts {
+            result["qualified_vertical_counts"] = track.summary();
         }
         Ok(result)
     }

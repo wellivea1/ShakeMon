@@ -277,3 +277,29 @@ metadata pins. Other stations keep their own state and connection. This
 recorded mode exercises declared loss and explicit selection under authored
 clocks. It provides no automatic choice, seamless handover, or live latency
 qualification.
+
+## Qualified vertical counts
+
+Set `"qualified_vertical_counts": true` in the recorded **series header** to
+inspect count-domain candidates for `FDSN:CI_PASC_00_H_H_Z` and
+`FDSN:CI_GSC__H_N_Z`. The declaration lists the configured station assignments
+and the digest of the selected processing configuration. A series with neither
+station reports an empty stream list.
+
+The count processor consumes the selected connection's verified vertical
+records at 100 Hz. Other selected deliveries for that station and explicit
+clock advances can release pending windows at the existing assembly deadline.
+Each count frame preserves its source-sample ownership, metadata basis,
+health, input and output value digests, validity interval and detector resets.
+Candidate envelopes carry the count processor's identity and the unselected
+recursive STA/LTA configuration. These candidates appear in the count-frame
+journal rows. Native picks, source fitting, physical motion and policy continue
+to use their existing inputs.
+
+A declared connection loss discards pending count work and clears filter and
+detector history. Closed sample progress survives the loss. An approved cold
+replacement withholds any packet that overlaps the last closed count window.
+Reset, late-input and refusal rows identify the affected stream. The final
+summary reports frames, valid samples, candidates, resets and any outstanding
+failure. Counts retain their digital units. This development path supplies no
+phase identification, calibrated detector performance or warning authority.

@@ -39,6 +39,8 @@ enum IndexEntry {
         #[serde(default)]
         native_station_diagnostics: bool,
         #[serde(default)]
+        qualified_vertical_counts: bool,
+        #[serde(default)]
         native_source: Option<source::Selection>,
         #[serde(default)]
         native_station_motion: Option<MotionSelection>,
@@ -115,6 +117,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         minimum_free_bytes,
         allow_cold_failover,
         native_station_diagnostics,
+        qualified_vertical_counts,
         native_source,
         native_station_motion,
         native_direct_motion,
@@ -212,6 +215,12 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         new_host.runtime.enable_recorded_failover();
                         new_host.failover = Some(ColdFailover::default());
                     }
+                    if qualified_vertical_counts {
+                        new_host.vertical_counts = Some(super::vertical_counts::Track::new(
+                            &new_host.topology,
+                            &producer,
+                        )?);
+                    }
                     if native_station_diagnostics {
                         new_host.runtime.enable_frame_observations();
                     }
@@ -269,6 +278,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 if allow_cold_failover {
                     header["cold_failover_policy"] = json!("explicit_cold_replacement_v1");
                 }
+                if let Some(track) = &host.vertical_counts {
+                    header["qualified_vertical_counts"] = track.declaration();
+                }
                 if native_station_diagnostics {
                     header["native_station_diagnostics"] = json!(true);
                 }
@@ -309,6 +321,17 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         Vec::new()
                     };
                     file.record(&loss)?;
+                    if let Some(track) = &mut host.vertical_counts {
+                        track.loss(
+                            connection,
+                            start,
+                            host.deliveries,
+                            "declared_connection_loss",
+                            None,
+                            &mut file,
+                        )?;
+                    }
+
                     host.observe_direct_motion(&terminal, start, &mut file)?;
                 }
                 if selected_connection_lost && let Some(source) = &mut host.source {
@@ -321,12 +344,26 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 }
                 if let Some(failover) = &mut host.failover {
                     for request in &replacements {
-                        file.record(&failover.select(
-                            &host.topology,
-                            &mut host.runtime,
-                            request,
-                            start,
-                        )?)?;
+                        let event =
+                            failover.select(&host.topology, &mut host.runtime, request, start)?;
+                        file.record(&event)?;
+                        if let Some(track) = &mut host.vertical_counts {
+                            let key = eew_ingest::SeedLinkStationKey::new(
+                                &request.network,
+                                &request.station,
+                            )?;
+                            if host.runtime.selected_connection(&key)
+                                == Some(request.connection.as_str())
+                            {
+                                track.select(
+                                    &key,
+                                    &request.connection,
+                                    start,
+                                    host.deliveries,
+                                    &mut file,
+                                )?;
+                            }
+                        }
                     }
                 }
                 for connection in lost_connections {
@@ -428,6 +465,9 @@ fn advance_stations(
         record_frame_observations(&update.frame_observations, reading, host.deliveries, file)?;
         host.observe_direct_motion(&update.products, reading, file)?;
         host.observe_source(None, &update, reading, file)?;
+    }
+    if let Some(track) = &mut host.vertical_counts {
+        track.advance(reading, host.deliveries, false, file)?;
     }
     Ok(())
 }

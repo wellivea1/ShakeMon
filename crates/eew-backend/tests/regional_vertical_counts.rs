@@ -52,6 +52,7 @@ fn compare(
     let mut reasons = BTreeMap::<String, u64>::new();
     let mut valid_frames = 0;
     let mut numerical = Sha256::new();
+    let mut trace = Sha256::new();
     let mut candidates = Vec::new();
     let mut observe = |windows: Vec<AssembledComponentWindow>,
                        clock: &ManualClock|
@@ -68,6 +69,18 @@ fn compare(
                         && !summary.warning_capability
                 );
 
+                trace.update(serde_json::to_vec(&(
+                    summary.output_start_utc.unix_nanos(),
+                    summary.input_sample_count,
+                    summary.output_sample_count,
+                    &summary.input_count_bits_sha256,
+                    &summary.output_value_bits_sha256,
+                    summary
+                        .validity
+                        .as_ref()
+                        .and_then(|v| v.valid_from_sample_index),
+                ))?);
+                trace.update(b"\n");
                 let reason = serde_json::to_string(&summary.availability)?;
                 *reasons.entry(reason).or_default() += 1;
                 if let Some(values) = frame.valid_values().filter(|v| !v.is_empty()) {
@@ -134,7 +147,7 @@ fn compare(
         "original_vertical_packet_identity_sha256":format!("{:x}",original.finalize()),"physical_frames":physical.summary().frames_consumed,
         "physical_valid_samples_offered":physical_valid,"physical_valid_grid_duration_nanos":physical_valid.checked_mul(20_000_000).ok_or("50 Hz grid duration")?,"physical_configuration_sha256":physical.summary().configuration_sha256,"physical_candidates":physical.summary().candidates,"physical_picks":physical.summary().picks,
         "count_valid_grid_duration_nanos":count_station.valid_samples_observed.checked_mul(10_000_000).ok_or("100 Hz grid duration")?,"count_inputs_late":late,"count_input":counts.statistics(),"count_station":count_station,"count_configuration_sha256":format!("{:x}",Sha256::digest(serde_json::to_vec(&(count_config,station_config,Config::unselected()))?)),"count_frames_with_valid_samples":valid_frames,
-        "count_valid_sample_bits_sha256":format!("{:x}",numerical.finalize()),"count_availability":reasons,"count_candidates":candidates}),
+        "ordered_count_frame_values_and_validity_sha256":format!("{:x}",trace.finalize()),"count_valid_sample_bits_sha256":format!("{:x}",numerical.finalize()),"count_availability":reasons,"count_candidates":candidates}),
     )
 }
 

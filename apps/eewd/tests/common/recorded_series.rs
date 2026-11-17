@@ -1,5 +1,7 @@
 #[path = "recorded_policy_receiver.rs"]
 mod recorded_policy_receiver;
+#[path = "recorded_counts.rs"]
+mod registered_counts;
 use std::{error::Error, fs, ops::Range, path::Path, sync::Arc};
 
 use eewd::recorded_regional::{run_selected, run_series};
