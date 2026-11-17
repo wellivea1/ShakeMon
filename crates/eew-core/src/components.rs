@@ -1533,11 +1533,24 @@ impl ComponentAssembler {
         if let ComponentReleasePolicy::CompleteChannelOrDeadline {
             canonical_source: expected,
         } = &self.release_policy
-            && canonical_source(record) != expected
         {
-            return Err(ComponentAssemblyError::InvalidConfig {
-                reason: "single-channel release received a different canonical source",
+            if canonical_source(record) != expected {
+                return Err(ComponentAssemblyError::InvalidConfig {
+                    reason: "single-channel release received a different canonical source",
+                });
+            }
+            let bound = self.tracked_groups.first().or_else(|| {
+                self.closed_progress
+                    .first_key_value()
+                    .map(|(_, cut)| &cut.group)
             });
+            if let Some(bound) = bound
+                && !bound.same_delivery_instrument(&ComponentGroupKey::from_record(record)?)
+            {
+                return Err(ComponentAssemblyError::InvalidConfig {
+                    reason: "single-channel release received a different delivery route",
+                });
+            }
         }
         let id = record.input_record_id();
         let payload = payload_digest(record)?;
@@ -1956,6 +1969,15 @@ impl ComponentAssembler {
         if progress.len() > self.config.max_tracked_groups {
             return Err(ComponentAssemblyError::TrackedGroupCapacityExceeded {
                 capacity: self.config.max_tracked_groups,
+            });
+        }
+        if matches!(
+            self.release_policy,
+            ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
+        ) && progress.len() > 1
+        {
+            return Err(ComponentAssemblyError::InvalidClosedProgress {
+                reason: "a single-channel assembler can restore only one delivery route",
             });
         }
         let mut restored = BTreeMap::new();

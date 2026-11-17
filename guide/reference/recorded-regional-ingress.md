@@ -295,7 +295,8 @@ Boolean `true` selects the original 250 ms deadline.
 
 Coverage release requires disjoint slices on one exact grid that cover every
 sample in the named channel's one-second window. It processes pending windows
-in source-time order. A partial head waits for more input or its original
+in source-time order within the selected delivery route. Another route requires
+a verified cold replacement. A partial head waits for more input or its original
 deadline. An expired later window can force that older head to close first.
 The comparison journals each frame's release reason, first observation,
 deadline and window identity. The row's processing clock records when the

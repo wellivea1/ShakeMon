@@ -441,6 +441,29 @@ fn replacement_and_refusals_reset_only_the_count_input_they_affect() -> Result<(
     };
     let reading = clock(69_000_000_000)?;
     let now = eew_core::ManualClock::new(reading.utc, reading.monotonic);
+    use eew_backend::live_station::vertical_counts::{CountAssembly, CountRelease};
+    let mut covered = eew_backend::live_station::vertical_counts::Station::with_assembly(
+        "FDSN:CI_PASC_00_H_H_Z",
+        producer()?,
+        CountAssembly {
+            release: CountRelease::CompleteChannelOrDeadline,
+            maximum_wait_nanos: 5_000_000_000,
+        },
+    )?;
+    covered.ingest(&normalized(0, &a, &first[first.len() - 2])?, &now)?;
+    let future = clock(100_000_000_000)?;
+    let future = eew_core::ManualClock::new(future.utc, future.monotonic);
+    let spare = normalized(1, &b, &second[1])?;
+    let refusal = covered
+        .ingest(&spare, &future)
+        .err()
+        .ok_or("unexpected route accepted")?;
+    assert!(refusal.to_string().contains("different delivery route"));
+    // The refused route did not advance the selected clock. A verified cold
+    // handover installs a fresh delivery owner with the existing closed floor.
+    covered.advance(&now, false)?;
+    covered.reset(true)?;
+    assert!(covered.ingest(&spare, &now)?.observation.is_some());
     let mut owner = eew_backend::live_station::vertical_counts::Station::new(
         "FDSN:CI_PASC_00_H_H_Z",
         producer()?,
