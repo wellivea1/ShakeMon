@@ -25,6 +25,8 @@ pub struct Summary {
     pub pgv_available: u64,
     pub expiry_products: u64,
     pub conversion_resets: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 struct Group {
@@ -42,6 +44,7 @@ pub(super) struct Publisher {
     groups: BTreeMap<String, Group>,
     pub summary: Summary,
     invalidated: bool,
+    working: bool,
 }
 
 impl Publisher {
@@ -53,10 +56,15 @@ impl Publisher {
         pipeline: &str,
         authority: &str,
         start: UtcTimestamp,
+        working: bool,
     ) -> Result<Self, crate::BackendError> {
         eew_protocol::OpaqueId::new("live_motion_authority", authority)?;
         let configuration = serde_json::to_vec(&(
-            "eew-backend/live-station-motion/1",
+            if working {
+                "eew-backend/working-station-motion/1"
+            } else {
+                "eew-backend/live-station-motion/1"
+            },
             StationMotionObserver::kernel_identity(),
             pipeline,
             MAX_GROUPS,
@@ -83,6 +91,7 @@ impl Publisher {
             locations: BTreeMap::new(),
             groups: BTreeMap::new(),
             invalidated: false,
+            working,
             summary: Summary {
                 configuration_sha256: digest,
                 windows: 0,
@@ -90,6 +99,7 @@ impl Publisher {
                 pgv_available: 0,
                 expiry_products: 0,
                 conversion_resets: 0,
+                failure: None,
             },
         })
     }
@@ -98,17 +108,16 @@ impl Publisher {
         &mut self,
         record: &NormalizedWaveformRecord,
     ) -> Result<(), crate::BackendError> {
+        if self.working {
+            // Working frames retain the exact admitted epochs for all contributors.
+            return Ok(());
+        }
         let epoch = record.metadata().epoch();
         let key = (epoch.source().canonical().to_owned(), epoch.epoch_sha256());
         if !self.locations.contains_key(&key) && self.locations.len() >= 256 {
             return Err(bad("live motion metadata capacity"));
         }
-        let point = GeoPoint::new(
-            epoch.latitude_degrees(),
-            epoch.longitude_degrees(),
-            (epoch.depth_meters() - epoch.elevation_meters()) / 1000.0,
-        )
-        .map_err(bad)?;
+        let point = epoch_location(epoch)?;
         self.locations.insert(key, point);
         Ok(())
     }
@@ -132,12 +141,27 @@ impl Publisher {
             episode: 0,
             active: None,
         });
-        let id = format!(
-            "live-station-motion.{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&(self.namespace, &key, state.episode)).map_err(bad)?
-            )
-        );
+        let id = if let Some((product, _)) = &state.active {
+            product.product_id.as_str().to_owned()
+        } else {
+            let identity = if self.working {
+                // The closed-progress frontier prevents a retired window reopening.
+                // Bind a fresh episode to its first actual window, without tombstones.
+                serde_json::to_vec(&(
+                    self.namespace,
+                    &key,
+                    frame
+                        .component_window()
+                        .summary()
+                        .window_timing_basis
+                        .window_index,
+                ))
+            } else {
+                serde_json::to_vec(&(self.namespace, &key, state.episode))
+            }
+            .map_err(bad)?;
+            format!("live-station-motion.{:x}", Sha256::digest(identity))
+        };
         let revision = state.active.as_ref().map_or(Ok(1), |(p, _)| {
             p.revision
                 .get()
@@ -156,7 +180,21 @@ impl Publisher {
             .nanos()
             .checked_add(LEASE_NANOS)
             .ok_or_else(|| bad("live motion deadline overflow"))?;
-        let location = crate::station_motion::metadata_location(frame, &self.locations);
+        let location = if self.working {
+            let mut point = None;
+            for record in frame.component_window().records() {
+                let epoch = record.metadata().epoch();
+                let observed = epoch_location(epoch)?;
+                if point.is_some_and(|previous| previous != observed) {
+                    point = None;
+                    break;
+                }
+                point = Some(observed);
+            }
+            point
+        } else {
+            crate::station_motion::metadata_location(frame, &self.locations)
+        };
         let classes: Vec<_> = frame
             .component_window()
             .summary()
@@ -207,6 +245,42 @@ impl Publisher {
         Ok(products)
     }
 
+    pub fn has_active(&self) -> bool {
+        self.groups.values().any(|g| g.active.is_some())
+    }
+
+    pub fn retire_metadata(
+        &mut self,
+        group: &eew_core::ComponentGroupKey,
+        now: ClockReading,
+    ) -> Result<Option<ProductEnvelope>, crate::BackendError> {
+        let key = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(group).map_err(bad)?)
+        );
+        self.observer.reset(group);
+        let Some((mut product, _)) = self.groups.remove(&key).and_then(|g| g.active) else {
+            return Ok(None);
+        };
+        product.revision = product
+            .revision
+            .next()
+            .ok_or_else(|| bad("motion expiry revision exhausted"))?;
+        self.summary.expiry_products += 1;
+        Ok(Some(terminal(
+            product,
+            now,
+            "superseded station metadata retired",
+        )))
+    }
+
+    pub fn clear_working_after_withdrawal(&mut self) -> Result<(), crate::BackendError> {
+        self.invalidate()?;
+        self.groups.clear();
+        self.invalidated = false;
+        Ok(())
+    }
+
     pub fn invalidate(&mut self) -> Result<(), crate::BackendError> {
         self.observer = StationMotionObserver::new(MAX_GROUPS).map_err(bad)?;
         self.invalidated = true;
@@ -252,27 +326,43 @@ impl Publisher {
                     .episode
                     .checked_add(1)
                     .ok_or_else(|| bad("motion episode exhausted"))?;
-                product.lifecycle = Lifecycle::Expired;
-                product.created_utc = ProtocolTimestamp::from_utc(now.utc.utc());
-                product.effective_utc = product.created_utc;
-                product.expiry_utc = Some(product.created_utc);
-                product.status_reason = Some(
-                    if self.invalidated {
-                        "known input loss invalidated live station motion"
-                    } else if finished {
-                        "finite live station capture finished"
-                    } else {
-                        "monotonic live station motion lease expired"
-                    }
-                    .to_owned(),
-                );
-                products.push(product);
+                let reason = if self.invalidated {
+                    "known input loss invalidated live station motion"
+                } else if finished {
+                    "finite live station capture finished"
+                } else {
+                    "monotonic live station motion lease expired"
+                };
+                products.push(terminal(product, now, reason));
                 self.summary.expiry_products += 1;
             }
+        }
+        if self.working {
+            self.groups.retain(|_, group| group.active.is_some());
         }
         self.invalidated = false;
         Ok(products)
     }
+}
+
+fn epoch_location(
+    epoch: &eew_ingest::AdmittedChannelEpoch,
+) -> Result<GeoPoint, crate::BackendError> {
+    GeoPoint::new(
+        epoch.latitude_degrees(),
+        epoch.longitude_degrees(),
+        (epoch.depth_meters() - epoch.elevation_meters()) / 1000.0,
+    )
+    .map_err(bad)
+}
+
+fn terminal(mut product: ProductEnvelope, now: ClockReading, reason: &str) -> ProductEnvelope {
+    product.lifecycle = Lifecycle::Expired;
+    product.created_utc = ProtocolTimestamp::from_utc(now.utc.utc());
+    product.effective_utc = product.created_utc;
+    product.expiry_utc = Some(product.created_utc);
+    product.status_reason = Some(reason.to_owned());
+    product
 }
 
 fn bad(reason: impl std::fmt::Display) -> crate::BackendError {

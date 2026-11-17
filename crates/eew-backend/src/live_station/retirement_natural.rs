@@ -245,7 +245,8 @@ fn working_profile_preserves_the_legacy_hash_and_refuses_unimplemented_tracks()
     );
     working.restore_closed_progress(&[])?;
     let start = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
-    assert!(working.enable_motion("authored", start).is_err());
+    working.enable_motion("authored", start)?;
+    assert!(working.enable_direct_nowcast(b"{}").is_err());
     let source_error = working
         .enable_source(b"{}", "authored", start)
         .expect_err("no source consumer exists for this profile");
@@ -404,5 +405,145 @@ fn retained_primary_frames_are_unchanged_when_working_retirement_has_no_supersed
         .open(&output)?;
     serde_json::to_writer_pretty(file, &result)?;
     progress("complete")?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "original development archive; set EEW_REGIONAL_NATURAL_SESSION and EEW_WORKING_MOTION_RESULT"]
+fn working_motion_matches_finite_measurements_and_lineage_on_original_records()
+-> Result<(), Box<dyn Error>> {
+    use super::DevelopmentStationProcessor;
+    use eew_protocol::{
+        BuildIdentity, Lifecycle, OpaqueId, ProducerIdentity, ProductKind, Sha256Hex,
+    };
+    let path = std::env::var("EEW_REGIONAL_NATURAL_SESSION")?;
+    let output = std::env::var("EEW_WORKING_MOTION_RESULT")?;
+    let descriptor = format!("{:x}", Sha256::digest(std::fs::read(&path)?));
+    let mut session = crate::historical::verify_file_path(Path::new(&path))?;
+    assert_ne!(
+        session.descriptor().evidence_class,
+        "synthetic_fault_injection"
+    );
+    let origin = session.descriptor().start_unix_nanos;
+    let start = UtcTimestamp::from_unix_nanos(origin)?;
+    let archive = crate::read_session(&mut session)?;
+    let mut selected: Vec<_> = archive
+        .normalized()
+        .iter()
+        .filter(|record| {
+            let admitted = record.admitted_miniseed();
+            admitted.start_time_utc().unix_nanos() >= origin
+                && admitted.expected_next_sample_time_utc().unix_nanos() <= origin + 45_000_000_000
+        })
+        .collect();
+    selected.sort_by_cached_key(|r| {
+        (
+            r.admitted_miniseed().expected_next_sample_time_utc(),
+            r.summary().canonical_source,
+        )
+    });
+    let make_clock = |elapsed: i64| -> Result<ManualClock, Box<dyn Error>> {
+        // Authored 20x delivery schedule for conformance with original sample times.
+        let elapsed = elapsed / 20;
+        Ok(ManualClock::new(
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                origin + 60_000_000_000 + elapsed,
+            )?),
+            MonotonicTimestamp::from_nanos(u64::try_from(elapsed)?),
+        ))
+    };
+    let producer = ProducerIdentity {
+        component: "retained.stations".to_owned(),
+        build: BuildIdentity {
+            build_id: OpaqueId::new("build_id", "working.motion")?,
+            commit_sha: "0".repeat(40),
+            version: "check".to_owned(),
+            target: "local".to_owned(),
+            dirty: true,
+        },
+        configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
+    };
+    let mut stations = BTreeMap::new();
+    let mut comparisons = 0;
+    let mut available = [0; 2];
+    let mut digest = Sha256::new();
+    let mut compare = |expected: Vec<eew_protocol::ProductEnvelope>,
+                       actual: Vec<eew_protocol::ProductEnvelope>|
+     -> Result<(), Box<dyn Error>> {
+        let motion = |products: Vec<eew_protocol::ProductEnvelope>| {
+            products
+                .into_iter()
+                .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+                .collect::<Vec<_>>()
+        };
+        let expected = motion(expected);
+        let actual = motion(actual);
+        assert_eq!(expected.len(), actual.len());
+        for (expected, actual) in expected.into_iter().zip(actual) {
+            assert_eq!(expected.lifecycle, actual.lifecycle);
+            assert_eq!(expected.revision, actual.revision);
+            assert_eq!(expected.created_utc, actual.created_utc);
+            assert_eq!(expected.expiry_utc, actual.expiry_utc);
+            assert_eq!(expected.lineage, actual.lineage);
+            assert_ne!(expected.product_id, actual.product_id);
+            let mut reference = expected.payload;
+            let mut observed = actual.payload;
+            for field in ["observation_id", "pipeline_configuration_sha256"] {
+                assert_ne!(
+                    reference
+                        .as_object_mut()
+                        .ok_or("finite motion object")?
+                        .remove(field),
+                    observed
+                        .as_object_mut()
+                        .ok_or("working motion object")?
+                        .remove(field)
+                );
+            }
+            assert_eq!(reference, observed);
+            if actual.lifecycle == Lifecycle::Active {
+                comparisons += 1;
+                available[0] += usize::from(observed["pga"]["peaks"].is_object());
+                available[1] += usize::from(observed["pgv"]["peaks"].is_object());
+                digest.update(serde_json::to_vec(&observed)?);
+            }
+        }
+        Ok(())
+    };
+    for r in &selected {
+        let admitted = r.admitted_miniseed();
+        let source = admitted.source();
+        let key = SeedLinkStationKey::new(source.network(), source.station())?;
+        let (finite, working) = match stations.entry(key) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let mut finite = DevelopmentStationProcessor::new(producer.clone())?;
+                let mut working =
+                    DevelopmentStationProcessor::new_with_working_retirement(producer.clone())?;
+                finite.enable_motion("retained.motion", start)?;
+                working.enable_motion("retained.motion", start)?;
+                e.insert((finite, working))
+            }
+        };
+        let clock = make_clock(admitted.expected_next_sample_time_utc().unix_nanos() - origin)?;
+        compare(finite.ingest(r, &clock)?, working.ingest(r, &clock)?)?;
+    }
+    let now = make_clock(60_000_000_000)?;
+    for (finite, working) in stations.values_mut() {
+        compare(finite.finish(&now)?, working.finish(&now)?)?;
+    }
+    assert_eq!(stations.len(), 6);
+    assert!(
+        available.iter().all(|n| *n > 0),
+        "available counts {available:?}"
+    );
+    let file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(output)?;
+    serde_json::to_writer_pretty(
+        file,
+        &json!({"source_descriptor_sha256":descriptor,"stations":stations.len(),"records":selected.len(),"motion_windows":comparisons,"pga_available":available[0],"pgv_available":available[1],"comparable_motion_payloads_sha256":format!("{:x}",digest.finalize()),"evidence_class":"historical_scientific_replay","clock_boundary":"authored 20x delivery progression beginning 60 s after the archive origin; original sample and transport times retained","comparison":"Equal complete payload except explicitly distinct observation ID and station pipeline configuration identity. Same source lineage, publication/expiry times, revision and lifecycle.","provider_contacted":false,"warning_capability":false}),
+    )?;
     Ok(())
 }

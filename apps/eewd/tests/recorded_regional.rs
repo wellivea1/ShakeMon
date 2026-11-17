@@ -459,6 +459,208 @@ fn metadata_retirement_exceeds_the_original_cap_without_resetting_an_independent
 }
 
 #[test]
+fn working_motion_withdraws_only_the_selected_cut_and_reopens_retired_metadata_at_new_time()
+-> Result<(), Box<dyn Error>> {
+    use eew_protocol::{Lifecycle, ProductKind};
+    let root = TempDir::new()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.path())?);
+    let mut ingress = connection("a", root.path())?.ingress()?;
+    let assignments = vec![(SeedLinkStationKey::new("XF", "REG01")?, "a".to_owned())];
+    let mut runtime =
+        RegionalStationRuntime::new_with_working_retirement(assignments, producer()?)?;
+    runtime.enable_recorded_motion("recorded.motion", UtcTimestamp::from_unix_nanos(ORIGIN)?)?;
+    let mut history = std::collections::BTreeMap::new();
+    // Return to the initial metadata after the finite publisher's 64-group capacity.
+    for second in 0..70_u8 {
+        let reading = clock((u64::from(second) + 1) * 1_000_000_000)?;
+        let now = ManualClock::new(reading.utc, reading.monotonic);
+        let document = if second >= 67 { 0 } else { second };
+        let snapshot = snapshot(&metadata("2000", &format!("authored-epoch-{document}")))?;
+        let mut products = Vec::new();
+        for (index, channel) in CHANNELS.iter().enumerate() {
+            let sequence = u64::from(second) * 3 + u64::try_from(index)? + 1;
+            let captured = capture(
+                &storage,
+                "a",
+                "REG01",
+                sequence,
+                frame("REG01", channel, second, sequence, 0)?,
+                "motion-run",
+            )?;
+            let record = Arc::new(ingress.admit_verified(&captured, &[&snapshot])?.record);
+            let update = runtime.ingest("a", record, &now)?;
+            assert!(update.failure.is_none(), "{:?}", update.failure);
+            products.extend(update.products);
+        }
+        let reading = clock((u64::from(second) + 1) * 1_000_000_000 + 500_000_000)?;
+        let tick = ManualClock::new(reading.utc, reading.monotonic);
+        for (_, update) in runtime.advance(&tick, false)? {
+            assert!(update.failure.is_none(), "{:?}", update.failure);
+            products.extend(update.products);
+        }
+        if second == 68 {
+            assert!(runtime.invalidate_connection("a").is_err());
+            assert!(runtime.withdraw_recorded_motion("b", &tick)?.is_empty());
+            let withdrawn = runtime.withdraw_recorded_motion("a", &tick)?;
+            assert_eq!(withdrawn.len(), 1);
+            assert!(
+                withdrawn[0]
+                    .status_reason
+                    .as_ref()
+                    .is_some_and(|s| s.contains("connection loss"))
+            );
+            products.extend(withdrawn);
+            assert!(runtime.withdraw_recorded_motion("a", &tick)?.is_empty());
+            runtime.invalidate_connection("a")?;
+        }
+        if second == 69 {
+            for (_, update) in runtime.advance(&tick, true)? {
+                assert!(update.failure.is_none());
+                products.extend(update.products);
+            }
+        }
+        for p in products
+            .into_iter()
+            .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        {
+            assert!(p.payload["location"].is_object());
+            assert_eq!(p.payload["warning_capability"], false);
+            if let Some(prior) = history.insert(p.product_id.clone(), p.clone()) {
+                assert_eq!(prior.lifecycle, Lifecycle::Active);
+                assert_eq!(prior.revision.next(), Some(p.revision));
+                if p.lifecycle == Lifecycle::Expired {
+                    assert_eq!(prior.payload, p.payload);
+                }
+            } else {
+                assert_eq!(p.revision.get(), 1);
+                assert_eq!(p.lifecycle, Lifecycle::Active);
+            }
+        }
+        assert_eq!(
+            history
+                .values()
+                .filter(|p| p.lifecycle == Lifecycle::Active)
+                .count(),
+            usize::from(second < 68)
+        );
+    }
+    assert_eq!(
+        runtime.summaries()[0]
+            .motion
+            .as_ref()
+            .ok_or("motion summary")?
+            .expiry_products,
+        69
+    );
+    assert_eq!(history.len(), 69);
+    assert_eq!(
+        history
+            .values()
+            .filter(|p| p.status_reason.as_deref() == Some("superseded station metadata retired"))
+            .count(),
+        67
+    );
+    assert_eq!(runtime.summaries()[0].processing.continuity_resets, 1);
+    Ok(())
+}
+
+#[test]
+fn a_refused_motion_batch_withdraws_the_last_returned_revision_and_preserves_the_other_station()
+-> Result<(), Box<dyn Error>> {
+    use eew_protocol::{Lifecycle, ProductKind};
+    let root = TempDir::new()?;
+    let snapshot = snapshot(&metadata("2000", "motion-causal-boundary"))?;
+    let mut runtime = RegionalStationRuntime::new_with_working_retirement(
+        vec![
+            (SeedLinkStationKey::new("XF", "REG01")?, "a".to_owned()),
+            (SeedLinkStationKey::new("XF", "REG02")?, "b".to_owned()),
+        ],
+        producer()?,
+    )?;
+    runtime.enable_recorded_motion("authored.fault", UtcTimestamp::from_unix_nanos(ORIGIN)?)?;
+    let mut inputs = Vec::new();
+    for (id, station) in [("a", "REG01"), ("b", "REG02")] {
+        let storage = Arc::new(FilesystemCaptureStorage::new(root.path().join(id))?);
+        let ingress = connection(id, storage.root())?.ingress()?;
+        inputs.push((id, station, storage, ingress));
+    }
+    let mut heads = std::collections::BTreeMap::new();
+    let mut refusals = 0;
+    for turn in 0..4_u8 {
+        let reading = clock((u64::from(turn) + 2) * 1_000_000_000)?;
+        let now = ManualClock::new(reading.utc, reading.monotonic);
+        for (id, station, storage, ingress) in &mut inputs {
+            // An actual future sample makes motion publication causally impossible.
+            let second = if *id == "a" && turn == 3 { 40 } else { turn };
+            for (index, channel) in CHANNELS.iter().enumerate() {
+                let seq = u64::from(turn) * 3 + u64::try_from(index)? + 1;
+                let cap = capture(
+                    storage,
+                    id,
+                    station,
+                    seq,
+                    frame(station, channel, second, seq, 0)?,
+                    "original",
+                )?;
+                let update = runtime.ingest(
+                    id,
+                    Arc::new(ingress.admit_verified(&cap, &[&snapshot])?.record),
+                    &now,
+                )?;
+                assert!(update.failure.is_none(), "{:?}", update.failure);
+            }
+        }
+        let reading = clock((u64::from(turn) + 2) * 1_000_000_000 + 500_000_000)?;
+        let now = ManualClock::new(reading.utc, reading.monotonic);
+        for (key, update) in runtime.advance(&now, false)? {
+            assert!(update.failure.is_none());
+            if let Some(reason) = update.motion_failure {
+                assert_eq!(turn, 3);
+                assert_eq!(key.station(), "REG01");
+                assert!(reason.contains("precede"), "{reason}");
+                refusals += 1;
+                let terminal = update
+                    .products
+                    .first()
+                    .ok_or("failed cut has no terminal")?;
+                let prior: &eew_protocol::ProductEnvelope =
+                    heads.get(key.station()).ok_or("missing active head")?;
+                assert_eq!(update.products.len(), 1);
+                assert_eq!(terminal.product_id, prior.product_id);
+                assert_eq!(Some(terminal.revision), prior.revision.next());
+                assert_eq!(terminal.payload, prior.payload);
+                assert_eq!(terminal.lifecycle, Lifecycle::Expired);
+            } else {
+                for product in update
+                    .products
+                    .into_iter()
+                    .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+                {
+                    assert_eq!(product.lifecycle, Lifecycle::Active);
+                    heads.insert(key.station().to_owned(), product);
+                }
+            }
+        }
+    }
+    assert_eq!(refusals, 1);
+    assert!(
+        runtime
+            .summaries()
+            .iter()
+            .all(|s| s.processing.frames_consumed == 4 && s.runtime_failure.is_none())
+    );
+    assert_eq!(heads["REG02"].revision.get(), 4);
+    let reading = clock(7_000_000_000)?;
+    let now = ManualClock::new(reading.utc, reading.monotonic);
+    assert!(runtime.withdraw_recorded_motion("a", &now)?.is_empty());
+    runtime.invalidate_connection("a")?;
+    let b = runtime.withdraw_recorded_motion("b", &now)?;
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].payload, heads["REG02"].payload);
+    Ok(())
+}
+
+#[test]
 fn actual_pending_overload_recovers_with_closed_progress_and_explicit_discard_count()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
@@ -669,6 +871,18 @@ fn a_clock_failure_inside_a_station_kernel_is_global() -> Result<(), Box<dyn Err
     );
     let now = ManualClock::new(clock(10)?.utc, clock(10)?.monotonic);
     assert!(runtime.advance(&now, false).is_err());
+    let mut motion_runtime = RegionalStationRuntime::new_with_working_retirement(
+        vec![(SeedLinkStationKey::new("XF", "REG01")?, "a".to_owned())],
+        producer()?,
+    )?;
+    motion_runtime
+        .enable_recorded_motion("clock.refusal", UtcTimestamp::from_unix_nanos(ORIGIN)?)?;
+    assert!(
+        motion_runtime
+            .withdraw_recorded_motion("a", &FailsInside(std::sync::atomic::AtomicU64::new(0)))
+            .is_err()
+    );
+    assert!(motion_runtime.advance(&now, false).is_err());
     Ok(())
 }
 

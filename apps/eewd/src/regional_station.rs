@@ -24,6 +24,10 @@ struct Station {
     latest: BTreeMap<String, Arc<NormalizedWaveformRecord>>,
     failure: Option<String>,
     working: Option<WorkingState>,
+    // At most one current head per bounded publisher group. A failed batch
+    // must withdraw the last returned revision, including its original body.
+    admitted_motion: BTreeMap<eew_protocol::OpaqueId, ProductEnvelope>,
+    returned_motion_expiries: u64,
 }
 
 #[derive(Default)]
@@ -77,13 +81,19 @@ impl Station {
         Ok(())
     }
 
-    fn retire_metadata(&mut self) -> Result<Vec<(eew_core::ComponentGroupRetirement, usize)>> {
+    fn retire_metadata(
+        &mut self,
+        clock: &dyn Clock,
+        products: &mut Vec<ProductEnvelope>,
+    ) -> Result<Vec<(eew_core::ComponentGroupRetirement, usize)>> {
         let Some(working) = &mut self.working else {
             return Ok(Vec::new());
         };
         let mut retired = Vec::new();
         for (current, _) in &working.current {
-            let result = self.processor.retire_superseded_metadata(current)?;
+            let result = self
+                .processor
+                .retire_superseded_metadata_at(current, clock, products)?;
             working.discarded_refinements = working.discarded_refinements.saturating_add(
                 result
                     .iter()
@@ -95,7 +105,58 @@ impl Station {
         Ok(retired)
     }
 
+    fn observe_motion_cut(
+        &mut self,
+        update: &mut RegionalStationUpdate,
+        clock: &dyn Clock,
+    ) -> Result<()> {
+        let Some(motion) = self.processor.motion_summary() else {
+            return Ok(());
+        };
+        update.motion_failure.clone_from(&motion.failure);
+        if let Some(reason) = update.failure.as_ref().or(update.motion_failure.as_ref()) {
+            update
+                .products
+                .retain(|p| p.product_kind != eew_protocol::ProductKind::StationGroundMotion);
+            if !self.admitted_motion.is_empty() {
+                update.products.extend(self.withdraw_motion(clock, reason)?);
+            } else {
+                self.processor.clear_withdrawn_working_motion()?;
+            }
+            return Ok(());
+        }
+        for p in &update.products {
+            if p.product_kind == eew_protocol::ProductKind::StationGroundMotion {
+                if p.lifecycle == eew_protocol::Lifecycle::Active {
+                    self.admitted_motion.insert(p.product_id.clone(), p.clone());
+                } else {
+                    self.admitted_motion.remove(&p.product_id);
+                    self.returned_motion_expiries = self.returned_motion_expiries.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn withdraw_motion(&mut self, clock: &dyn Clock, reason: &str) -> Result<Vec<ProductEnvelope>> {
+        if self.processor.motion_summary().is_none() {
+            return Ok(Vec::new());
+        }
+        let cut: Vec<_> = self.admitted_motion.values().cloned().collect();
+        let terminals = eew_backend::live_station::motion::withdrawals(&cut, clock.now()?, reason)?;
+        self.processor.clear_withdrawn_working_motion()?;
+        self.admitted_motion.clear();
+        self.returned_motion_expiries = self
+            .returned_motion_expiries
+            .saturating_add(u64::try_from(terminals.len())?);
+        Ok(terminals)
+    }
+
     fn invalidate(&mut self) -> Result<()> {
+        ensure!(
+            self.admitted_motion.is_empty(),
+            "active recorded motion requires a clocked withdrawal before reset"
+        );
         if let Some(working) = &mut self.working {
             let discarded = self.processor.invalidate_preserving_closed_progress()?;
             working.discarded_pending_records = working
@@ -150,6 +211,7 @@ pub enum RegionalDeliveryDisposition {
 pub struct RegionalStationUpdate {
     pub disposition: RegionalDeliveryDisposition,
     pub products: Vec<ProductEnvelope>,
+    pub motion_failure: Option<String>,
     pub failure: Option<String>,
     pub retired_groups: Vec<(eew_core::ComponentGroupRetirement, usize)>,
     pub input_observation: Option<eew_core::ComponentInputObservation>,
@@ -193,6 +255,8 @@ impl RegionalStationRuntime {
                     latest: BTreeMap::new(),
                     failure: None,
                     working: working_retirement.then(WorkingState::default),
+                    admitted_motion: BTreeMap::new(),
+                    returned_motion_expiries: 0,
                 },
             );
         }
@@ -221,6 +285,50 @@ impl RegionalStationRuntime {
         for station in self.stations.values_mut() {
             station.processor.enable_frame_observations();
         }
+    }
+
+    /// Select independently observed motion once for a fresh recorded series.
+    pub fn enable_recorded_motion(
+        &mut self,
+        authority: &str,
+        start: eew_domain::UtcTimestamp,
+    ) -> Result<()> {
+        ensure!(
+            self.last_clock.is_none()
+                && self.authority_failure.is_none()
+                && self.stations.values().all(|s| s.working.is_some()
+                    && s.processor.motion_summary().is_none()
+                    && s.processor.summary().records_consumed == 0),
+            "recorded motion requires fresh working station processors"
+        );
+        for station in self.stations.values_mut() {
+            station.processor.enable_motion(authority, start)?;
+        }
+        Ok(())
+    }
+
+    /// Publish terminal revisions at the declared loss boundary, while the
+    /// selected connection's exact overlap witnesses still exist for failover.
+    pub fn withdraw_recorded_motion(
+        &mut self,
+        connection: &str,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>> {
+        let clock = ProcessingClock::new(clock, self.last_clock);
+        self.observe_clock(&clock)?;
+        let result = self
+            .stations
+            .values_mut()
+            .filter(|s| s.connection == connection)
+            .try_fold(Vec::new(), |mut products, station| -> Result<_> {
+                products.extend(station.withdraw_motion(
+                    &clock,
+                    "recorded connection loss invalidated station motion",
+                )?);
+                Ok(products)
+            });
+        self.complete_clock(&clock)?;
+        result
     }
 
     pub(crate) fn selected_connection(&self, key: &SeedLinkStationKey) -> Option<&str> {
@@ -392,6 +500,7 @@ impl RegionalStationRuntime {
                 _ => RegionalDeliveryDisposition::UnprovedRedundant,
             };
             return Ok(RegionalStationUpdate {
+                motion_failure: None,
                 disposition,
                 products: Vec::new(),
                 failure: None,
@@ -404,15 +513,15 @@ impl RegionalStationRuntime {
         if !station.latest.contains_key(&channel) && station.latest.len() >= MAX_STATION_CHANNELS {
             station.failure = Some("station channel capacity".to_owned());
         }
-        let update = if let Some(reason) = &station.failure {
+        let mut update = if let Some(reason) = &station.failure {
             station_failure(reason)
         } else {
             let frames_before = station.processor.summary().frames_consumed;
             match station.processor.ingest(&record, &clock) {
-                Ok(products) => {
+                Ok(mut products) => {
                     match station
                         .observe_group(&record)
-                        .and_then(|()| station.retire_metadata())
+                        .and_then(|()| station.retire_metadata(&clock, &mut products))
                     {
                         Ok(retired_groups) => {
                             let observation = station.processor.last_input_observation().cloned();
@@ -434,6 +543,7 @@ impl RegionalStationRuntime {
                                 station.latest.insert(channel, record);
                             }
                             RegionalStationUpdate {
+                                motion_failure: None,
                                 disposition: RegionalDeliveryDisposition::Processed,
                                 products,
                                 failure: None,
@@ -458,13 +568,22 @@ impl RegionalStationRuntime {
                 }
             }
         };
+        let cut = station.observe_motion_cut(&mut update, &clock);
         self.complete_clock(&clock)?;
+        cut?;
         Ok(update)
     }
 
     /// A delivery failure invalidates only stations selected from that connection.
     /// This is not automatic failover: an unproved secondary cannot replace it.
     pub fn invalidate_connection(&mut self, connection: &str) -> Result<()> {
+        ensure!(
+            self.stations
+                .values()
+                .filter(|s| s.connection == connection)
+                .all(|s| s.admitted_motion.is_empty()),
+            "active recorded motion requires a clocked withdrawal before reset"
+        );
         for station in self
             .stations
             .values_mut()
@@ -489,7 +608,9 @@ impl RegionalStationRuntime {
             .iter_mut()
             .map(|(key, station)| {
                 if let Some(reason) = &station.failure {
-                    return (key.clone(), station_failure(reason));
+                    let mut failed = station_failure(reason);
+                    station.observe_motion_cut(&mut failed, &clock)?;
+                    return Ok((key.clone(), failed));
                 }
                 let frames_before = station.processor.summary().frames_consumed;
                 let result = if finish {
@@ -497,9 +618,10 @@ impl RegionalStationRuntime {
                 } else {
                     station.processor.advance(&clock)
                 };
-                let update = match result {
-                    Ok(products) => match station.retire_metadata() {
+                let mut update = match result {
+                    Ok(mut products) => match station.retire_metadata(&clock, &mut products) {
                         Ok(retired_groups) => RegionalStationUpdate {
+                            motion_failure: None,
                             disposition: RegionalDeliveryDisposition::Processed,
                             products,
                             failure: None,
@@ -521,11 +643,12 @@ impl RegionalStationRuntime {
                         station_failure(&error.to_string())
                     }
                 };
-                (key.clone(), update)
+                station.observe_motion_cut(&mut update, &clock)?;
+                Ok((key.clone(), update))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>();
         self.complete_clock(&clock)?;
-        Ok(updates)
+        updates
     }
 
     pub fn summaries(&self) -> Vec<RegionalStationSummary> {
@@ -537,6 +660,14 @@ impl RegionalStationRuntime {
                 selected_connection: station.connection.clone(),
                 processing: station.processor.summary().clone(),
                 runtime_failure: station.failure.clone(),
+                motion: station
+                    .processor
+                    .motion_summary()
+                    .cloned()
+                    .map(|mut summary| {
+                        summary.expiry_products = station.returned_motion_expiries;
+                        summary
+                    }),
                 working_state: station.working_summary(),
             })
             .collect()
@@ -551,12 +682,15 @@ pub struct RegionalStationSummary {
     pub processing: eew_backend::live_station::Summary,
     pub runtime_failure: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<eew_backend::live_station::motion::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub working_state: Option<serde_json::Value>,
 }
 
 fn station_failure(reason: &str) -> RegionalStationUpdate {
     RegionalStationUpdate {
         disposition: RegionalDeliveryDisposition::StationFailed,
+        motion_failure: None,
         products: Vec::new(),
         failure: Some(reason.to_owned()),
         retired_groups: Vec::new(),

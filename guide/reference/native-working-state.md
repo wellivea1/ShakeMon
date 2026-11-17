@@ -7,8 +7,16 @@ Add `--regional-working-state` to an explicit `--recorded-regional` or
 `--development-regional` run to select `retire_superseded_metadata_v1`. It requires
 one of those consumers and remains disabled by default. Provider authorization,
 finite run limits, original raw capture and scientific thresholds are unchanged.
-This is native station processing only; motion, nowcast and source retirement
-are separate unfinished consumers.
+The native profile owns component and station state. The recorded regional
+runtime also supports an explicitly selected independent observed-motion track.
+Each motion frame uses the exact retained contributor epochs for its location.
+An active episode ends with an ordered terminal revision when its metadata
+group retires, its monotonic lease expires, the selected connection is lost,
+or the series finishes. Returning to an earlier document starts an episode
+bound to the first newly admitted sample window. A recorded motion refusal
+withdraws that station's last admitted motion revisions and exposes the reason.
+Native station processing continues. This working profile has no direct
+nowcast retirement consumer.
 
 The selected native producer configuration uses the distinct
 `eew-backend/development-station-working-state/1` domain, original scientific

@@ -146,11 +146,6 @@ impl DevelopmentStationProcessor {
         authority: &str,
         start: eew_domain::UtcTimestamp,
     ) -> Result<(), crate::BackendError> {
-        if self.working_retirement {
-            return Err(failed(
-                "native working-state profile has no motion retirement consumer".to_owned(),
-            ));
-        }
         if self.motion.is_some() || self.summary.records_consumed != 0 {
             return Err(failed(
                 "motion requires a fresh station processor".to_owned(),
@@ -161,6 +156,7 @@ impl DevelopmentStationProcessor {
             &self.summary.configuration_sha256,
             authority,
             start,
+            self.working_retirement,
         )?);
         Ok(())
     }
@@ -170,6 +166,11 @@ impl DevelopmentStationProcessor {
     }
 
     pub fn enable_direct_nowcast(&mut self, bytes: &[u8]) -> Result<(), crate::BackendError> {
+        if self.working_retirement {
+            return Err(failed(
+                "working-state direct nowcast requires a retirement consumer".to_owned(),
+            ));
+        }
         if self.nowcast.is_some() || self.summary.records_consumed != 0 {
             return Err(failed(
                 "direct nowcast requires a fresh station processor".to_owned(),
@@ -296,15 +297,7 @@ impl DevelopmentStationProcessor {
         let result = self.pipeline.finish(clock);
         let frames = self.admit(result)?;
         let mut products = self.observe(frames, clock)?;
-        if self.motion.is_some() {
-            let now = self.admit(clock.now())?;
-            let result = self
-                .motion
-                .as_mut()
-                .map(|motion| motion.expire(now, true))
-                .transpose();
-            products.extend(self.admit(result)?.into_iter().flatten());
-        }
+        self.expire_motion(clock, true, &mut products)?;
         self.project_direct_nowcast(&mut products, clock)?;
         if let Some(source) = self.source.as_mut() {
             source.invalidate();
@@ -338,20 +331,49 @@ impl DevelopmentStationProcessor {
         Ok(())
     }
 
-    /// Opt-in native-only working-state owner. Motion/source tracks retain
-    /// their separate finite readers and require their own retirement consumer.
+    /// Retire native-only metadata. A motion consumer must collect its terminal
+    /// products using the clocked retirement boundary.
     pub fn retire_superseded_metadata(
         &mut self,
         current: &eew_core::ComponentGroupKey,
     ) -> Result<Vec<(eew_core::ComponentGroupRetirement, usize)>, crate::BackendError> {
-        if !self.working_retirement {
+        if self.motion.is_some() {
             return Err(failed(
-                "native retirement requires its explicit working-state profile".to_owned(),
+                "motion metadata retirement requires its publication clock".to_owned(),
             ));
         }
-        if self.motion.is_some() || self.nowcast.is_some() || self.source.is_some() {
+        self.retire_native_metadata(current)
+    }
+
+    /// Retain the final revision of every retiring motion episode in the
+    /// caller's ordered batch. Other stations and current epochs keep history.
+    pub fn retire_superseded_metadata_at(
+        &mut self,
+        current: &eew_core::ComponentGroupKey,
+        clock: &dyn Clock,
+        products: &mut Vec<ProductEnvelope>,
+    ) -> Result<Vec<(eew_core::ComponentGroupRetirement, usize)>, crate::BackendError> {
+        let retired = self.retire_native_metadata(current)?;
+        if !retired.is_empty()
+            && let Some(motion) = self.motion.as_mut().filter(|m| m.summary.failure.is_none())
+        {
+            let now = clock.now()?;
+            let result = retired
+                .iter()
+                .filter_map(|(old, _)| motion.retire_metadata(&old.group, now).transpose())
+                .collect();
+            self.collect_motion(result, products)?;
+        }
+        Ok(retired)
+    }
+
+    fn retire_native_metadata(
+        &mut self,
+        current: &eew_core::ComponentGroupKey,
+    ) -> Result<Vec<(eew_core::ComponentGroupRetirement, usize)>, crate::BackendError> {
+        if !self.working_retirement || self.nowcast.is_some() || self.source.is_some() {
             return Err(failed(
-                "native working-state retirement does not retire motion/source tracks".to_owned(),
+                "metadata retirement requires a supported working-state processor".to_owned(),
             ));
         }
         self.ensure_running()?;
@@ -374,18 +396,42 @@ impl DevelopmentStationProcessor {
                     .to_owned(),
             ));
         }
-        if self.motion.is_some() || self.nowcast.is_some() || self.source.is_some() {
+        if self.nowcast.is_some()
+            || self.source.is_some()
+            || self
+                .motion
+                .as_ref()
+                .is_some_and(motion::Publisher::has_active)
+        {
             return Err(failed(
-                "native working-state reset does not retire motion/source tracks".to_owned(),
+                "working-state reset requires prior track withdrawal".to_owned(),
             ));
         }
+        self.clear_withdrawn_working_motion()?;
         let result = self.pipeline.reset_preserving_closed_progress();
         let discarded = self.admit(result)?;
         self.processor = station_processor()?;
+        if let Some(motion) = self.motion.as_mut() {
+            motion.summary.failure = None;
+        }
         self.last_input_observation = None;
         self.summary.failure = None;
         self.summary.continuity_resets = self.summary.continuity_resets.saturating_add(1);
         Ok(discarded)
+    }
+
+    /// The regional consumer has withdrawn its last successfully admitted cut.
+    /// Discard unpublished revisions and conversion history after the same loss.
+    pub fn clear_withdrawn_working_motion(&mut self) -> Result<(), crate::BackendError> {
+        if !self.working_retirement {
+            return Err(failed(
+                "motion cut withdrawal requires working retirement".to_owned(),
+            ));
+        }
+        if let Some(motion) = self.motion.as_mut() {
+            motion.clear_working_after_withdrawal()?;
+        }
+        Ok(())
     }
 
     pub fn closed_progress(
@@ -436,6 +482,10 @@ impl DevelopmentStationProcessor {
     /// Discards unadmitted motion revisions and starts a new episode without
     /// emitting a conflicting second withdrawal for the previous identity.
     pub fn invalidate_after_output_withdrawal(&mut self) -> Result<(), crate::BackendError> {
+        if self.working_retirement {
+            self.clear_withdrawn_working_motion()?;
+            return self.invalidate();
+        }
         self.invalidate()?;
         if let Some(motion) = self.motion.as_mut() {
             motion.retire_withdrawn()?;
@@ -481,9 +531,9 @@ impl DevelopmentStationProcessor {
         let mut products = Vec::new();
         let mut observations = self.frame_observations.is_some().then(Vec::new);
         for frame in frames {
-            if let Some(motion) = self.motion.as_mut() {
+            if let Some(motion) = self.motion.as_mut().filter(|m| m.summary.failure.is_none()) {
                 let result = motion.observe(&frame, clock);
-                products.extend(self.admit(result)?);
+                self.collect_motion(result, &mut products)?;
             }
             let samples_before = observations
                 .is_some()
@@ -536,15 +586,7 @@ impl DevelopmentStationProcessor {
                 });
             }
         }
-        if self.motion.is_some() {
-            let now = self.admit(clock.now())?;
-            let result = self
-                .motion
-                .as_mut()
-                .map(|motion| motion.expire(now, false))
-                .transpose();
-            products.extend(self.admit(result)?.into_iter().flatten());
-        }
+        self.expire_motion(clock, false, &mut products)?;
         self.project_direct_nowcast(&mut products, clock)?;
         if let Some(source) = self.source.as_mut() {
             let result = source.update(&products, clock);
@@ -552,6 +594,45 @@ impl DevelopmentStationProcessor {
         }
         self.frame_observations = observations;
         Ok(products)
+    }
+
+    fn expire_motion(
+        &mut self,
+        clock: &dyn Clock,
+        finished: bool,
+        products: &mut Vec<ProductEnvelope>,
+    ) -> Result<(), crate::BackendError> {
+        if self
+            .motion
+            .as_ref()
+            .is_some_and(|m| m.summary.failure.is_none())
+        {
+            let now = self.admit(clock.now())?;
+            if let Some(motion) = self.motion.as_mut() {
+                let result = motion.expire(now, finished);
+                self.collect_motion(result, products)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_motion(
+        &mut self,
+        result: Result<Vec<ProductEnvelope>, crate::BackendError>,
+        products: &mut Vec<ProductEnvelope>,
+    ) -> Result<(), crate::BackendError> {
+        match result {
+            Err(error) if self.working_retirement => {
+                if let Some(motion) = self.motion.as_mut() {
+                    motion.summary.failure = Some(error.to_string());
+                }
+                // A failed batch cannot replace any previously returned revision.
+                products
+                    .retain(|p| p.product_kind != eew_protocol::ProductKind::StationGroundMotion);
+            }
+            other => products.extend(self.admit(other)?),
+        }
+        Ok(())
     }
 
     fn source_result(
