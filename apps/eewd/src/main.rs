@@ -49,6 +49,10 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
     development_regional: Option<PathBuf>,
 
+    /// Run bounded station DSP on provisional regional inputs and retain its private diagnostics.
+    #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
+    regional_shadow_dsp: bool,
+
     /// Retire closed superseded native metadata groups and preserve late-input
     /// frontiers across loss resets. Still finite; cold restart requires a pinned predecessor.
     #[arg(long, requires = "regional_input")]
@@ -219,6 +223,7 @@ async fn run(cli: Cli) -> Result<()> {
             eewd::development_regional::RegionalRunOptions {
                 working_retirement: cli.regional_working_state,
                 checkpoint: cli.regional_checkpoint,
+                shadow_dsp: cli.regional_shadow_dsp,
                 predecessor: cli
                     .regional_predecessor
                     .as_ref()

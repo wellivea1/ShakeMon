@@ -162,3 +162,32 @@ retaining bounded original raw witnesses across quiet runs. The additional
 journal-prefix checkpoints. It restores confirmed frontiers into cold science
 and explicitly withholds captured input whose prior outcome is unknown; it does
 not replay an interrupted tail. The default v1 path above remains.
+
+## Optional provisional DSP
+
+Add `--regional-shadow-dsp` to a fresh `--development-regional` run to compute
+station DSP from once-stamped input while raw capture is pending. This uses the
+same /5 DSP configuration, exact selected connection and pinned metadata as the
+durable station path. It is incompatible with checkpoint and predecessor modes.
+The connector still waits for each acknowledgement before reading the next
+frame. Native station products and durable resume still depend on verified
+capture.
+
+`shadow-dsp.jsonl` records provisional frames and capture observations joined by
+the planned raw record ID. Pending means the capture worker accepted the offer.
+Committed includes the actual matching receipt. Failed means the writer was
+never offered the input. Outcome unknown means an offer could not be confirmed,
+including after the acknowledgement deadline. Missing finalization or an
+unmatched pending observation leaves the outcome unresolved. A later committed
+receipt does not upgrade the provisional frames to native products.
+
+Each shadow station has a bounded queue, with a shared queued-payload budget and
+two DSP workers. Queue overflow, queue residence over 250 ms, selected delivery
+loss and unverifiable capture outcomes invalidate that station's generation.
+The worker discards stale-generation results and resets signal history while
+preserving closed sample progress. Diagnostics include processing and
+acknowledgement observations from the local monotonic clock. The separate
+diagnostic journal has its own bounded queue and storage limits. Its failure is
+visible in the shadow summary. A shared clock or raw integrity failure can
+invalidate the whole run. No provisional output can issue warnings or drive
+protective action.

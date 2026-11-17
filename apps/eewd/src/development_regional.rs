@@ -6,6 +6,7 @@
 
 mod checkpoint;
 mod predecessor;
+mod shadow;
 pub use predecessor::PredecessorInput;
 
 use std::{
@@ -32,6 +33,7 @@ use eew_core::{
     DevelopmentCaptureObservations, DevelopmentSeedLinkFormat, GroundworkPipeline,
     MAX_CONFIGURATION_BYTES, SeedLinkCaptureEvent, SeedLinkIngressConnection, ValidatedConfig,
     ValidatedSeedLinkProvider, find_repository_root, run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_ingest::{
     AdmittedStationXmlSnapshot, SeedLinkSessionConfig, SeedLinkStationKey, SequenceDisposition,
@@ -606,6 +608,15 @@ fn wire_station(key: &SeedLinkStationKey) -> String {
     format!("{}_{}", key.network(), key.station())
 }
 
+fn disrupts_continuity(event: &SeedLinkCaptureEvent) -> bool {
+    matches!(
+        event,
+        SeedLinkCaptureEvent::TransportFailure { .. }
+            | SeedLinkCaptureEvent::ExposureExcluded { .. }
+            | SeedLinkCaptureEvent::StorageProbeFailure { .. }
+    )
+}
+
 fn dispatch(
     id: &str,
     event: &SeedLinkCaptureEvent,
@@ -614,12 +625,7 @@ fn dispatch(
     journal: &Journal,
 ) {
     journal.emit(json!({"record_type":"capture_event", "connection":id, "capture_event":event}));
-    if matches!(
-        event,
-        SeedLinkCaptureEvent::TransportFailure { .. }
-            | SeedLinkCaptureEvent::ExposureExcluded { .. }
-            | SeedLinkCaptureEvent::StorageProbeFailure { .. }
-    ) {
+    if disrupts_continuity(event) {
         for route in routes
             .values()
             .filter(|route| route.selected_connection == id)
@@ -900,6 +906,7 @@ async fn run_connection(
     clock: Arc<AuthorityClock>,
     journal: Journal,
     authority: Arc<Authority>,
+    shadow: Option<Arc<shadow::Dispatch>>,
 ) -> Result<Value> {
     let first = &group.configs[0];
     let pipeline = GroundworkPipeline::start(
@@ -908,24 +915,47 @@ async fn run_connection(
         first.max_payload_bytes(),
     )?;
     let mut observations = DevelopmentCaptureObservations::default();
-    let acquisition = run_development_regional_seedlink_capture(
-        &group.configs,
-        format,
-        &pipeline.client(),
-        clock.as_ref(),
-        group.storage.clone(),
-        authority.stop.subscribe(),
-        |event| {
-            observations.observe(event);
-            dispatch(&group.id, event, &routes, &clock, &journal);
-        },
-    )
-    .await;
+    let observe = |event: &SeedLinkCaptureEvent| {
+        observations.observe(event);
+        dispatch(&group.id, event, &routes, &clock, &journal);
+        if let Some(shadow) = &shadow {
+            shadow.transport_event(&group.id, event);
+        }
+    };
+    let acquisition = if let Some(shadow) = &shadow {
+        run_development_regional_seedlink_capture_with_shadow(
+            &group.configs,
+            format,
+            &pipeline.client(),
+            clock.as_ref(),
+            group.storage.clone(),
+            authority.stop.subscribe(),
+            observe,
+            |station, sequence, input, persistence| {
+                shadow.observe(&group.id, station, sequence, input, persistence);
+            },
+        )
+        .await
+    } else {
+        run_development_regional_seedlink_capture(
+            &group.configs,
+            format,
+            &pipeline.client(),
+            clock.as_ref(),
+            group.storage.clone(),
+            authority.stop.subscribe(),
+            observe,
+        )
+        .await
+    };
     if matches!(&acquisition, Err(eew_core::AcquisitionError::Clock(_))) {
         authority.fail("regional acquisition authority clock failed");
     }
     // EOF/error in this connection invalidates only its selected stations.
     if acquisition.is_err() {
+        if let Some(shadow) = &shadow {
+            shadow.invalidate_connection(&group.id);
+        }
         for route in routes
             .values()
             .filter(|r| r.selected_connection == group.id)
@@ -1042,6 +1072,7 @@ pub async fn run_with_predecessor(
             working_retirement,
             predecessor,
             checkpoint: false,
+            shadow_dsp: false,
         },
     )
     .await
@@ -1052,6 +1083,7 @@ pub struct RegionalRunOptions {
     pub working_retirement: bool,
     pub predecessor: Option<PredecessorInput>,
     pub checkpoint: bool,
+    pub shadow_dsp: bool,
 }
 
 pub async fn run_with_options(
@@ -1074,6 +1106,10 @@ pub async fn run_with_options(
     ensure!(
         !options.checkpoint || working_retirement,
         "regional checkpoint requires native working-state mode"
+    );
+    ensure!(
+        !options.shadow_dsp || (!options.checkpoint && predecessor.is_none()),
+        "regional shadow DSP requires a fresh run without checkpoint or predecessor"
     );
     let restored = predecessor
         .as_ref()
@@ -1161,6 +1197,20 @@ pub async fn run_with_options(
         .development_capture()
         .context("regional development root")?
         .run_directory();
+    let shadow = options
+        .shadow_dsp
+        .then(|| {
+            shadow::Run::start(
+                &config,
+                &groups,
+                run_directory,
+                minimum_free,
+                snapshots.clone(),
+                clock.clone(),
+                &descriptor,
+            )
+        })
+        .transpose()?;
     let checkpoint = options.checkpoint.then(|| checkpoint::Writer::new(
         run_directory.join("checkpoint.json"),
         json!({"descriptor_sha256":hash(&descriptor), "capture_roots":capture_roots,
@@ -1294,6 +1344,7 @@ pub async fn run_with_options(
             clock.clone(),
             journal.clone(),
             authority.clone(),
+            shadow.as_ref().map(|shadow| shadow.dispatch.clone()),
         ));
     }
     drop(routes);
@@ -1310,6 +1361,7 @@ pub async fn run_with_options(
         }
     }
     external_stop.abort();
+    let shadow_finish = shadow.map(|shadow| tokio::spawn(shadow.finish()));
     let mut station_results = Vec::new();
     let deadline = tokio::time::Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
     for (key, mut worker) in workers {
@@ -1362,6 +1414,13 @@ pub async fn run_with_options(
             Err(_) => authority.fail("regional closed progress witness outcome unknown"),
         }
     }
+    let shadow_result = if let Some(finish) = shadow_finish {
+        Some(finish.await.unwrap_or_else(
+            |error| json!({"file":"shadow-dsp.jsonl", "shadow_failure":error.to_string()}),
+        ))
+    } else {
+        None
+    };
     let completed_at = clock.now().ok();
     journal.emit(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
     journal.sealed.store(true, Ordering::Release);
@@ -1375,6 +1434,9 @@ pub async fn run_with_options(
         "stopped"
     };
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    if let Some(shadow_result) = shadow_result {
+        result["shadow_dsp"] = shadow_result;
+    }
     if working_retirement {
         result["schema_version"] = json!("eew.development-regional.result/2");
         result["working_state_policy"] = json!("retire_superseded_metadata_v1");

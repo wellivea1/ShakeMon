@@ -76,7 +76,7 @@ impl DevelopmentStationProcessor {
         mut producer: ProducerIdentity,
         working_retirement: bool,
     ) -> Result<Self, crate::BackendError> {
-        let config = configuration()?;
+        let config = development_input_config()?;
         let bytes = if working_retirement {
             serde_json::to_vec(&(
                 "eew-backend/development-station-working-state/1",
@@ -287,7 +287,7 @@ impl DevelopmentStationProcessor {
             self.invalidate_preserving_closed_progress()?;
             return Ok(());
         }
-        self.pipeline = DetectorInputPipeline::new(configuration()?);
+        self.pipeline = DetectorInputPipeline::new(development_input_config()?);
         self.processor = station_processor()?;
         if let Some(motion) = self.motion.as_mut() {
             motion.invalidate()?;
@@ -522,7 +522,9 @@ impl DevelopmentStationProcessor {
     }
 }
 
-fn configuration() -> Result<eew_core::DetectorInputPipelineConfig, crate::BackendError> {
+/// Exact /5 DSP profile shared by the finite daemon's durable and shadow stations.
+pub fn development_input_config()
+-> Result<eew_core::DetectorInputPipelineConfig, crate::BackendError> {
     crate::detection::detector_input_config(Some(
         crate::HistoricalStationProcessing::CompensatedAnchorV5Development,
     ))

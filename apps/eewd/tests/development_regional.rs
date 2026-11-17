@@ -405,6 +405,7 @@ async fn interrupted_checkpoint_case(
         eewd::development_regional::RegionalRunOptions {
             working_retirement: true,
             checkpoint: true,
+            shadow_dsp: false,
             predecessor: Some(eewd::development_regional::PredecessorInput {
                 result: selected.clone(),
                 sha256: selected_hash.clone(),
@@ -516,6 +517,7 @@ async fn interrupted_checkpoint_case(
             eewd::development_regional::RegionalRunOptions {
                 working_retirement: true,
                 checkpoint: true,
+                shadow_dsp: false,
                 predecessor: Some(eewd::development_regional::PredecessorInput {
                     result: path,
                     sha256: format!("{:x}", Sha256::digest(&altered)),
@@ -1120,16 +1122,22 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
 #[tokio::test]
 async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failure()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false).await
+    run_daemon_case(false, false).await
 }
 
 #[tokio::test]
 async fn explicit_working_policy_uses_the_actual_provider_consumer_without_restart_authority()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(true).await
+    run_daemon_case(true, false).await
 }
 
-async fn run_daemon_case(working_retirement: bool) -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn real_acquisition_reports_shadow_dsp_and_real_capture_outcomes()
+-> Result<(), Box<dyn Error>> {
+    run_daemon_case(false, true).await
+}
+
+async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -1160,13 +1168,17 @@ async fn run_daemon_case(working_retirement: bool) -> Result<(), Box<dyn Error>>
     });
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
     let (_stop, shutdown) = watch::channel(false);
-    let result = eewd::development_regional::run_selected(
+    let result = eewd::development_regional::run_with_options(
         &path,
         &context,
         producer()?,
         Arc::new(SystemClock::new()),
         shutdown,
-        working_retirement,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement,
+            shadow_dsp,
+            ..Default::default()
+        },
     )
     .await?;
     assert_eq!(result["status"], "stopped", "{result:#}");
@@ -1275,6 +1287,55 @@ async fn run_daemon_case(working_retirement: bool) -> Result<(), Box<dyn Error>>
     assert_eq!(result["warning_capability"], false);
     assert_eq!(result["continuous_runtime"], false);
     assert_eq!(result["data_age_qualified"], false);
+    let shadow_path = root.path().join("runs/a/shadow-dsp.jsonl");
+    if shadow_dsp {
+        assert!(result["shadow_dsp"]["shadow_failure"].is_null());
+        assert_eq!(
+            result["shadow_dsp"]["persistence"],
+            json!({
+                "offered": 27, "committed": 27, "failed_before_offer": 0,
+                "outcome_unknown": 0, "offered_without_terminal_observation": 0,
+            })
+        );
+        let shadow = fs::read_to_string(shadow_path)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut offered = std::collections::BTreeMap::new();
+        for entry in &shadow {
+            if entry["record_type"] == "capture_persistence" {
+                let id = entry["planned_record_id"]
+                    .as_str()
+                    .ok_or("prepared input identity")?;
+                let payload = &entry["raw_payload_sha256"];
+                let outcome = &entry["outcome"];
+                if outcome["state"] == "pending" {
+                    assert!(offered.insert(id, payload).is_none());
+                } else {
+                    assert_eq!(outcome["state"], "committed");
+                    assert_eq!(offered.remove(id), Some(payload));
+                    assert_eq!(outcome["receipt"]["payload_sha256"], *payload);
+                    assert_eq!(outcome["receipt"]["record_id"], id);
+                }
+            }
+        }
+        assert!(offered.is_empty());
+        assert!(
+            shadow
+                .iter()
+                .any(|entry| entry["record_type"] == "shadow_dsp_frame"
+                    && entry["frame"]["schema_version"]
+                        == "eew.shadow-detector-input-frame.summary/1")
+        );
+        assert_eq!(
+            shadow.last().ok_or("shadow finalization")?["record_type"],
+            "finalization"
+        );
+    } else {
+        assert!(result.get("shadow_dsp").is_none());
+        assert!(!shadow_path.exists());
+    }
+    assert!(!journal.contains("shadow-detector-input-frame"));
     // A retained run is never reused, including by a second application call.
     let (_stop, shutdown) = watch::channel(false);
     assert!(

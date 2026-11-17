@@ -51,7 +51,7 @@ fn retained_frames_after_cold_frontier_restore_match_an_explicit_loss_reset()
                 b.start_time_utc(),
             ))
     });
-    let config = super::configuration()?;
+    let config = super::development_input_config()?;
     let clock = |mono: u64| -> Result<ManualClock, Box<dyn Error>> {
         Ok(ManualClock::new(
             ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
@@ -328,7 +328,7 @@ fn retained_primary_frames_are_unchanged_when_working_retirement_has_no_supersed
             ))
     });
     assert!(!selected.is_empty());
-    let config = super::configuration()?;
+    let config = super::development_input_config()?;
     let mut stations = BTreeMap::new();
     let mut digest = Sha256::new();
     let mut frames = 0;
