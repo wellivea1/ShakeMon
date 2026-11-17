@@ -54,6 +54,23 @@ admitted grids while station processing continues. The run reports an
 unconfirmed terminal state if the clock or grid journal cannot confirm closure.
 Data-age qualification, warnings and protective action remain disabled.
 
+## Native source and arrivals
+
+With `--regional-working-state`, the descriptor can include
+`"verified_source": {"path": "ABSOLUTE_CONFIG_PATH", "sha256":
+"ORIGINAL_CONFIG_SHA256", "authority": "FINITE_RUN_AUTHORITY"}`. Supply the
+existing system-source configuration and its explicit phase policy. The
+original bytes are retained in the primary run directory.
+
+The independent source worker admits receiver epochs only from selected,
+verified captures and takes original native candidate and pick revisions after
+ordered station journal admission. Its bounded queue and
+`regional-source.journal` are separate from the grid projector. Loss of a
+selected station generation invalidates current source support. Source
+pressure is visible and withdraws the last source and arrival heads while
+station processing and observed motion continue. Native picking and source
+accuracy remain unselected.
+
 ## Descriptor
 
 The strict JSON schema identity is `eew.development-regional/1`. Unknown fields

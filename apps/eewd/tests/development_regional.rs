@@ -1267,6 +1267,254 @@ async fn verified_regional_direct_motion_retains_station_lineage_and_scopes_pres
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "explicit sustained authored six-station source fit through the regional transport"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the opt-in run reports counted engineering evidence"
+)]
+async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
+-> Result<(), Box<dyn Error>> {
+    use eew_core::{Clock, ClockError, ClockReading};
+    use eew_domain::MonotonicTimestamp;
+    use eew_protocol::{ProductEnvelope, ProductKind};
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    const SECONDS: u8 = 25;
+    const ORIGIN: i64 = 1_484_006_400_000_000_000;
+    struct LoopbackClock(Instant);
+    impl Clock for LoopbackClock {
+        fn now(&self) -> Result<ClockReading, ClockError> {
+            let elapsed =
+                i64::try_from(self.0.elapsed().as_nanos()).map_err(|_| ClockError::Overflow)?;
+            Ok(ClockReading {
+                utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                    ORIGIN + 25_000_000_000 + elapsed,
+                )?),
+                monotonic: MonotonicTimestamp::from_nanos(
+                    u64::try_from(elapsed).map_err(|_| ClockError::Overflow)?,
+                ),
+            })
+        }
+    }
+    let root = TempDir::new()?;
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let path = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
+    replace_profile_limits(&path, "max_records = 18", "max_records = 230")?;
+    replace_profile_limits(&path, "max_file_count = 64", "max_file_count = 512")?;
+    replace_profile_limits(
+        &path,
+        "max_original_payload_bytes = 32768",
+        "max_original_payload_bytes = 1048576",
+    )?;
+    replace_profile_limits(
+        &path,
+        "max_duration_millis = 5000",
+        "max_duration_millis = 60000",
+    )?;
+    replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 15000")?;
+    let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let receivers = regional_fixture::metadata_with_locations(
+        "2000",
+        "Authored daemon regional test",
+        [
+            (34.02, -118.0),
+            (34.01, -117.98),
+            (33.99, -117.98),
+            (33.98, -118.0),
+            (33.99, -118.02),
+            (34.01, -118.02),
+        ],
+    );
+    let metadata = descriptor["metadata"][0]["path"]
+        .as_str()
+        .ok_or("original station metadata path")?;
+    fs::write(metadata, &receivers)?;
+    descriptor["metadata"][0]["sha256"] =
+        json!(format!("{:x}", Sha256::digest(receivers.as_bytes())));
+    let source_bytes = serde_json::to_vec(&regional_fixture::source_config())?;
+    let source_config = root.path().join("authored-source.json");
+    fs::write(&source_config, &source_bytes)?;
+    descriptor["verified_source"] = json!({
+        "path":source_config,"sha256":format!("{:x}",Sha256::digest(source_bytes)),
+        "authority":"authored.regional.source.loopback",
+    });
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let clock = Arc::new(LoopbackClock(Instant::now()));
+    let station_journal = root.path().join("runs/a/regional.jsonl");
+    let peer_journal = station_journal.clone();
+    let input_a = frames(&STATIONS[..3], SECONDS)?;
+    let input_b = frames(&STATIONS[3..], SECONDS)?;
+    let (stop, shutdown) = watch::channel(false);
+    let peer = tokio::spawn(async move {
+        let (accepted_a, accepted_b) = tokio::try_join!(a.accept(), b.accept())?;
+        let (mut stream_a, _) = accepted_a;
+        let (mut stream_b, _) = accepted_b;
+        tokio::try_join!(negotiate(&mut stream_a), negotiate(&mut stream_b))?;
+        for (index, (packets_a, packets_b)) in input_a
+            .chunks_exact(9)
+            .zip(input_b.chunks_exact(9))
+            .enumerate()
+        {
+            for (a, b) in packets_a.iter().zip(packets_b) {
+                tokio::try_join!(stream_a.write_all(a), stream_b.write_all(b))?;
+            }
+            let observed = (index + 1) * 18;
+            tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    let journal = fs::read(&peer_journal).unwrap_or_default();
+                    let pattern = b"\"record_type\":\"station_delivery\"";
+                    if journal
+                        .windows(pattern.len())
+                        .filter(|slice| *slice == pattern)
+                        .count()
+                        >= observed
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .map_err(|_| format!("station journal did not reach {observed} deliveries"))?;
+        }
+        stream_a.shutdown().await?;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let journal = fs::read_to_string(&peer_journal).unwrap_or_default();
+                if journal
+                    .lines()
+                    .filter(|line| line.contains("\"record_type\":\"station_reset\""))
+                    .count()
+                    >= 3
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| "station journal did not record the three lost generations")?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        clock,
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    peer.await?.map_err(|error| error.to_string())?;
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    let source = &result["verified_source"];
+    assert!(source["failure"].is_null(), "{source:#}");
+    assert_eq!(source["journal_terminal_state"], "closed");
+    assert_eq!(source["processing"]["registered_epochs"], 18);
+    for connection in result["connections"].as_array().ok_or("connections")? {
+        assert_eq!(
+            connection["read_back_verified_records"],
+            u64::from(SECONDS) * 9
+        );
+    }
+    assert!(
+        source["processing"]["source"]["births"]
+            .as_u64()
+            .is_some_and(|n| n > 0),
+        "{source:#}"
+    );
+    let rows = journal_rows(
+        &root.path().join("runs/a/regional-source.jsonl"),
+        &source["journal"],
+        Some(8 * 1024 * 1024),
+    )?;
+    let station = fs::read_to_string(station_journal)?;
+    let station_picks: BTreeMap<_, _> = station
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(|mut row| {
+            row["products"]
+                .take()
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|product| product["product_kind"] == "phase_pick")
+        .map(|raw| {
+            let product: ProductEnvelope = serde_json::from_value(raw)?;
+            let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&product)?));
+            Ok::<_, serde_json::Error>((product.product_id, digest))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut heads = BTreeMap::new();
+    let mut source_revisions = 0;
+    let mut arrival_revisions = 0;
+    let mut loss_withdrawals = 0;
+    let mut source_withdrawn_at_loss = false;
+    let mut arrival_withdrawn_at_loss = false;
+    for row in rows
+        .iter()
+        .filter(|row| row["record_type"] == "native_source_update")
+    {
+        for raw in row["products"].as_array().ok_or("source products")? {
+            let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
+            product.validate()?;
+            if product.lifecycle.is_current() {
+                if product.product_kind == ProductKind::SourceRevision {
+                    source_revisions += 1;
+                    let mut picks = 0;
+                    for pin in &product.lineage {
+                        if let Some(original) = station_picks.get(&pin.id) {
+                            assert_eq!(pin.sha256.as_ref().ok_or("pick hash")?.to_hex(), *original);
+                            picks += 1;
+                        }
+                    }
+                    assert!(picks >= 4, "source must bind the original picks");
+                } else if product.product_kind == ProductKind::ArrivalField {
+                    arrival_revisions += 1;
+                }
+                heads.insert(product.product_id.clone(), product.revision);
+            } else {
+                assert!(heads.remove(&product.product_id).is_some());
+                if row["withdrawal_trigger"] == "selected_station_generation_changed" {
+                    loss_withdrawals += 1;
+                    source_withdrawn_at_loss |= product.product_kind == ProductKind::SourceRevision;
+                    arrival_withdrawn_at_loss |= product.product_kind == ProductKind::ArrivalField;
+                }
+            }
+        }
+    }
+    assert!(
+        source_revisions > 0
+            && arrival_revisions > 0
+            && source_withdrawn_at_loss
+            && arrival_withdrawn_at_loss
+            && heads.is_empty(),
+        "{source_revisions} source revisions, {arrival_revisions} arrival revisions, {loss_withdrawals} loss withdrawals, {} remaining heads",
+        heads.len()
+    );
+    println!(
+        "{}",
+        json!({
+            "raw_records":u64::from(SECONDS)*18,"original_picks":station_picks.len(),
+            "source_revisions":source_revisions,"arrival_revisions":arrival_revisions,
+            "loss_withdrawals":loss_withdrawals,"source_births":source["processing"]["source"]["births"],
+            "registered_epochs":source["processing"]["registered_epochs"],
+            "clock_boundary":"authored UTC anchor with actual monotonic elapsed time",
+            "provider_contacted":false,"warning_capability":false,
+        })
+    );
+    Ok(())
+}
+
 async fn wait_for_station_motion(journal: &Path, stations: &[&str]) -> Result<(), PeerError> {
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
         loop {
@@ -1405,6 +1653,13 @@ async fn run_daemon_case(
         descriptor["verified_direct_motion"] = json!({
             "path":original,"sha256":format!("{:x}",Sha256::digest(&bytes)),
             "authority":"authored.regional.direct","maximum_cell_comparisons":maximum_cell_comparisons,
+        });
+        let source_bytes = serde_json::to_vec(&regional_fixture::source_config())?;
+        let source_config = root.path().join("authored-source.json");
+        fs::write(&source_config, &source_bytes)?;
+        descriptor["verified_source"] = json!({
+            "path":source_config,"sha256":format!("{:x}",Sha256::digest(&source_bytes)),
+            "authority":"authored.regional.source",
         });
         fs::write(&path, serde_json::to_vec(&descriptor)?)?;
     }
@@ -1591,6 +1846,21 @@ async fn run_daemon_case(
     }
     if let Some(limit) = direct_comparisons {
         check_direct_motion(root.path(), &result, &lines, limit)?;
+        let configured_source = &result["verified_source"];
+        assert_eq!(configured_source["journal_terminal_state"], "closed");
+        assert!(
+            configured_source["failure"].is_null(),
+            "{configured_source:#}"
+        );
+        assert_eq!(configured_source["refused_batches"], 0);
+        assert_eq!(configured_source["unprocessed_accepted_batches"], 0);
+        assert_eq!(configured_source["processing"]["registered_epochs"], 18);
+        assert_eq!(configured_source["processing"]["source"]["births"], 0);
+        assert!(
+            root.path()
+                .join("runs/a/regional-source.journal/finalization.jsonl")
+                .is_file()
+        );
     } else {
         assert!(result.get("verified_direct_motion").is_none());
     }

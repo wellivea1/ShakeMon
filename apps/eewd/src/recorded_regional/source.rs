@@ -14,7 +14,7 @@ use crate::regional_station::RegionalStationUpdate;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     path: PathBuf,
     sha256: String,
     pub authority: String,

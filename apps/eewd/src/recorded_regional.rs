@@ -11,6 +11,7 @@ mod policy;
 mod series;
 mod source;
 pub use series::run_series;
+pub(crate) use source::Selection as SourceSelection;
 
 use std::{
     collections::BTreeMap,

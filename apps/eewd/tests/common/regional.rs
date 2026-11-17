@@ -3,6 +3,27 @@ use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
 use std::error::Error;
 pub const STATIONS: [&str; 6] = ["REG01", "REG02", "REG03", "REG04", "REG05", "REG06"];
 pub const CHANNELS: [&str; 3] = ["HHZ", "HHN", "HHE"];
+
+#[allow(
+    dead_code,
+    reason = "the source integration tests consume this shared fixture"
+)]
+pub fn source_config() -> serde_json::Value {
+    serde_json::json!({
+        "source":{
+            "fitting":{
+                "model":{"model_id":"authored-regional-km-s","p_velocity_km_s":6.0,"s_velocity_km_s":3.5,"fractional_uncertainty":0.1},
+                "grid":{"grid_id":"authored-regional-grid","crs":"EPSG:4326","min_latitude_deg":33.9,"max_latitude_deg":34.1,
+                    "min_longitude_deg":-118.05,"max_longitude_deg":-117.95,"rows":9,"columns":9},
+                "fixed_depth_km":10.0,"residual_tolerance_s":0.3,"minimum_stations":4,"maximum_hypotheses":4,
+                "maximum_observations":64,"maximum_distance_km":200.0,"refinement_rounds":2,"maximum_evaluations":200000,
+            },
+            "availability_delay_nanos":0,"observation_window_nanos":30_000_000_000_u64,
+            "event_lease_nanos":15_000_000_000_u64,"maximum_updates":64,"maximum_total_evaluations":2_000_000,
+        },
+        "indeterminate_phase":"assume_p",
+    })
+}
 pub fn frame(
     station: &str,
     channel: &str,
@@ -70,16 +91,35 @@ pub fn frame_at(
     Ok(bytes)
 }
 pub fn metadata(sensitivity: &str, source: &str) -> String {
-    let stations = STATIONS.iter().zip([34.0,34.01,34.02,34.03,34.04,34.05]).map(|(station, latitude)| {
+    metadata_with_locations(
+        sensitivity,
+        source,
+        [
+            (34.0, -118.0),
+            (34.01, -118.0),
+            (34.02, -118.0),
+            (34.03, -118.0),
+            (34.04, -118.0),
+            (34.05, -118.0),
+        ],
+    )
+}
+
+pub fn metadata_with_locations(
+    sensitivity: &str,
+    source: &str,
+    locations: [(f64, f64); 6],
+) -> String {
+    let stations = STATIONS.iter().zip(locations).map(|(station, (latitude, longitude))| {
         let channels = CHANNELS.iter().map(|channel| {
             let (azimuth,dip) = match *channel { "HHZ" => (0,-90), "HHN" => (0,0), _ => (90,0) };
-            format!(r#"<Channel code="{channel}" locationCode="00" startDate="2016-01-01T00:00:00Z"><Latitude>{latitude}</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation><Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip><SampleRate>100</SampleRate><Response>
+            format!(r#"<Channel code="{channel}" locationCode="00" startDate="2016-01-01T00:00:00Z"><Latitude>{latitude}</Latitude><Longitude>{longitude}</Longitude><Elevation>100</Elevation><Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip><SampleRate>100</SampleRate><Response>
 <InstrumentSensitivity><Value>{sensitivity}</Value><Frequency>10</Frequency><InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits></InstrumentSensitivity>
 <Stage number="1"><PolesZeros><InputUnits><Name>M/S</Name></InputUnits><OutputUnits><Name>V</Name></OutputUnits><PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType><NormalizationFactor>1.0007860909905932</NormalizationFactor><NormalizationFrequency>10</NormalizationFrequency><Zero number="0"><Real>0</Real><Imaginary>0</Imaginary></Zero><Zero number="1"><Real>0</Real><Imaginary>0</Imaginary></Zero><Pole number="2"><Real>-8.884</Real><Imaginary>-8.887</Imaginary></Pole><Pole number="3"><Real>-8.884</Real><Imaginary>8.887</Imaginary></Pole></PolesZeros><StageGain><Value>2</Value><Frequency>10</Frequency></StageGain></Stage>
 <Stage number="2"><PolesZeros><InputUnits><Name>V</Name></InputUnits><OutputUnits><Name>COUNTS</Name></OutputUnits><PzTransferFunctionType>LAPLACE (RADIANS/SECOND)</PzTransferFunctionType><NormalizationFactor>1</NormalizationFactor><NormalizationFrequency>1</NormalizationFrequency></PolesZeros><StageGain><Value>1000</Value><Frequency>10</Frequency></StageGain></Stage>
 </Response></Channel>"#)
         }).collect::<String>();
-        format!(r#"<Station code="{station}" startDate="2016-01-01T00:00:00Z"><Latitude>{latitude}</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation><Site><Name>Authored regional fixture</Name></Site>{channels}</Station>"#)
+        format!(r#"<Station code="{station}" startDate="2016-01-01T00:00:00Z"><Latitude>{latitude}</Latitude><Longitude>{longitude}</Longitude><Elevation>100</Elevation><Site><Name>Authored regional fixture</Name></Site>{channels}</Station>"#)
     }).collect::<String>();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2"><Source>{source}</Source><Created>2017-01-01T00:00:00Z</Created><Network code="XF" startDate="2016-01-01T00:00:00Z">{stations}</Network></FDSNStationXML>"#

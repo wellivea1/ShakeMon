@@ -5,10 +5,12 @@
 //! finalized predecessor; crash-tail and continuous qualification remain open.
 
 mod checkpoint;
+mod derived;
 mod journal_segments;
 mod nowcast;
 mod predecessor;
 mod shadow;
+mod source;
 pub use predecessor::PredecessorInput;
 
 use std::{
@@ -31,10 +33,11 @@ use eew_capture::{
     verify_manifest_file,
 };
 use eew_core::{
-    Clock, ClockError, ClockReading, ConfigValidationContext, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
-    DevelopmentCaptureObservations, DevelopmentSeedLinkFormat, GroundworkPipeline,
-    MAX_CONFIGURATION_BYTES, SeedLinkCaptureEvent, SeedLinkIngressConnection, ValidatedConfig,
-    ValidatedSeedLinkProvider, find_repository_root, run_development_regional_seedlink_capture,
+    Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
+    DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
+    GroundworkPipeline, MAX_CONFIGURATION_BYTES, SeedLinkCaptureEvent, SeedLinkIngressConnection,
+    ValidatedConfig, ValidatedSeedLinkProvider, find_repository_root,
+    run_development_regional_seedlink_capture,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_ingest::{
@@ -47,7 +50,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::{
-    recorded_regional::{DirectMotionSelection, Metadata, Station, load_snapshots, read_bounded},
+    recorded_regional::{
+        DirectMotionSelection, Metadata, SourceSelection, Station, load_snapshots, read_bounded,
+    },
     regional_station::{RegionalDeliveryDisposition, RegionalStationRuntime},
 };
 
@@ -73,6 +78,8 @@ pub struct RegionalConfig {
     pub station_queue_capacity: usize,
     #[serde(default)]
     verified_direct_motion: Option<DirectMotionSelection>,
+    #[serde(default)]
+    verified_source: Option<SourceSelection>,
 }
 
 #[derive(Deserialize)]
@@ -446,6 +453,8 @@ struct StationWorker {
     working_retirement: bool,
     station_motion: bool,
     direct_motion: Option<nowcast::Dispatch>,
+    source: Option<source::Dispatch>,
+    offered_receiver_epochs: BTreeSet<(String, eew_domain::ContentHash)>,
     reported_motion_failure: bool,
     checkpoint_progress: Option<Value>,
     unknown_tail: Vec<predecessor::UnknownTailFloor>,
@@ -472,7 +481,7 @@ impl StationWorker {
         self.checkpoint_progress = Some(progress);
         Some(snapshot)
     }
-    fn publish(&mut self, row: Value, products: &[ProductEnvelope]) -> Result<()> {
+    fn publish(&mut self, row: Value, products: &[ProductEnvelope]) -> Result<bool> {
         let admitted = self.journal.try_emit(row);
         if admitted || !self.station_motion {
             self.counters.native_products = self
@@ -483,10 +492,10 @@ impl StationWorker {
         if admitted && self.station_motion {
             self.runtime.admit_journal_motion(&self.key, products)?;
             if let Some(direct_motion) = &self.direct_motion {
-                direct_motion.offer(products);
+                nowcast::offer(direct_motion, products);
             }
         }
-        Ok(())
+        Ok(admitted)
     }
 
     fn reset_if_needed(&mut self) -> Result<()> {
@@ -514,7 +523,16 @@ impl StationWorker {
             if self.working_retirement {
                 event["closed_progress_snapshot"] = json!(self.runtime.summaries());
             }
-            self.journal.emit(event);
+            if self.journal.try_emit(event)
+                && let Some(source) = &self.source
+            {
+                source::offer(
+                    source,
+                    None,
+                    &[],
+                    Some(source::Reset::SelectedGenerationChanged),
+                );
+            }
         }
         Ok(())
     }
@@ -592,11 +610,10 @@ impl StationWorker {
             }
         }
         let normalization = admission.record.summary();
-        let update = self.runtime.ingest(
-            &delivery.connection,
-            Arc::new(admission.record),
-            self.clock.as_ref(),
-        )?;
+        let record = Arc::new(admission.record);
+        let update =
+            self.runtime
+                .ingest(&delivery.connection, record.clone(), self.clock.as_ref())?;
         if self.generation.load(Ordering::Acquire) != self.observed_generation {
             self.counters.stale_generation_withheld += 1;
             self.reset_if_needed()?;
@@ -626,7 +643,31 @@ impl StationWorker {
             self.reported_motion_failure = true;
             event["motion_failure"] = json!(reason);
         }
-        self.publish(event, &update.products)?;
+        if self.publish(event, &update.products)?
+            && let Some(source) = &self.source
+        {
+            let epoch = record.metadata().epoch();
+            let register = !source.failed()
+                && update.failure.is_none()
+                && update.input_observation.as_ref().is_some_and(|input| {
+                    matches!(
+                        input.disposition,
+                        ComponentInputDisposition::AcceptedPending
+                    )
+                })
+                && self
+                    .offered_receiver_epochs
+                    .insert((epoch.source().canonical().to_owned(), epoch.epoch_sha256()));
+            source::offer(
+                source,
+                register.then_some(record),
+                &update.products,
+                update
+                    .failure
+                    .as_ref()
+                    .map(|_| source::Reset::StationProcessingFailed),
+            );
+        }
         Ok(())
     }
 
@@ -662,7 +703,19 @@ impl StationWorker {
                         self.reported_motion_failure = true;
                         event["motion_failure"] = json!(reason);
                     }
-                    self.publish(event, &update.products)?;
+                    if self.publish(event, &update.products)?
+                        && let Some(source) = &self.source
+                    {
+                        source::offer(
+                            source,
+                            None,
+                            &update.products,
+                            update
+                                .failure
+                                .as_ref()
+                                .map(|_| source::Reset::StationProcessingFailed),
+                        );
+                    }
                 }
             }
         }
@@ -1261,6 +1314,15 @@ pub async fn run_with_options(
         .map(|selection| selection.read().map(|bytes| (selection, bytes)))
         .transpose()?;
     ensure!(
+        config.verified_source.is_none() || working_retirement,
+        "verified regional source requires native working-state mode"
+    );
+    let source_config = config
+        .verified_source
+        .as_ref()
+        .map(|selection| selection.read().map(|bytes| (selection, bytes)))
+        .transpose()?;
+    ensure!(
         predecessor.is_none() || working_retirement,
         "regional predecessor requires native working-state mode"
     );
@@ -1343,6 +1405,9 @@ pub async fn run_with_options(
     let primary = groups[0].diagnostics.clone();
     if let Some((_, bytes)) = &direct_config {
         primary.write_immutable(nowcast::CONFIG_NAME, bytes)?;
+    }
+    if let Some((_, bytes)) = &source_config {
+        primary.write_immutable(source::CONFIG_NAME, bytes)?;
     }
     // Retain original metadata bytes alongside their pinned descriptor provenance.
     for (index, metadata) in config.metadata.iter().enumerate() {
@@ -1439,11 +1504,15 @@ pub async fn run_with_options(
     if let Some((selection, bytes)) = &direct_config {
         header["verified_direct_motion"] = nowcast::declaration(selection, bytes);
     }
+    if let Some((selection, bytes)) = &source_config {
+        header["verified_source"] = source::declaration(selection, bytes);
+    }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes = BTreeMap::new();
     let mut workers = Vec::new();
     let mut regional_direct = None;
+    let mut regional_source = None;
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
         let (sender, receiver) = mpsc::channel(config.station_queue_capacity);
@@ -1491,7 +1560,7 @@ pub async fn run_with_options(
                 .pop()
                 .and_then(|station| station.motion)
                 .context("verified regional station motion configuration unavailable")?;
-            regional_direct = Some(nowcast::Run::start(
+            regional_direct = Some(nowcast::start(
                 run_directory,
                 minimum_free,
                 &producer,
@@ -1499,6 +1568,24 @@ pub async fn run_with_options(
                 bytes,
                 started_at,
                 &summary.configuration_sha256,
+                clock.clone(),
+            )?);
+        }
+        if let Some((selection, bytes)) = &source_config
+            && regional_source.is_none()
+        {
+            let summary = runtime
+                .summaries()
+                .pop()
+                .context("verified regional source requires native station processing")?;
+            regional_source = Some(source::start(
+                run_directory,
+                minimum_free,
+                producer.clone(),
+                selection,
+                bytes,
+                started_at,
+                &summary.processing.configuration_sha256,
                 clock.clone(),
             )?);
         }
@@ -1518,6 +1605,8 @@ pub async fn run_with_options(
             working_retirement,
             station_motion: options.station_motion,
             direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
+            source: regional_source.as_ref().map(|run| run.dispatch.clone()),
+            offered_receiver_epochs: BTreeSet::new(),
             reported_motion_failure: false,
             checkpoint_progress: initial_snapshot
                 .map(|snapshot| snapshot["runtime"]["working_state"]["closed_progress"].clone()),
@@ -1603,6 +1692,7 @@ pub async fn run_with_options(
         }
     }
     let direct_finish = regional_direct.map(|run| tokio::spawn(run.finish()));
+    let source_finish = regional_source.map(|run| tokio::spawn(run.finish()));
     let mut closed_progress_witnesses = Vec::new();
     let mut unknown_tail_witnesses = restored.as_ref().map_or_else(Vec::new, |progress| {
         progress
@@ -1716,6 +1806,14 @@ pub async fn run_with_options(
         result["verified_direct_motion"] = finish.await.unwrap_or_else(|_| {
             json!({
                 "failure":"regional direct motion finalization outcome unknown",
+                "journal_terminal_state":"unconfirmed","warning_capability":false,
+            })
+        });
+    }
+    if let Some(finish) = source_finish {
+        result["verified_source"] = finish.await.unwrap_or_else(|_| {
+            json!({
+                "failure":"regional source finalization outcome unknown",
                 "journal_terminal_state":"unconfirmed","warning_capability":false,
             })
         });

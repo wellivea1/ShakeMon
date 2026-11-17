@@ -6,7 +6,7 @@ use eewd::recorded_regional::{run_selected, run_series};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::regional_fixture::frame_at;
+use super::regional_fixture::{frame_at, source_config};
 use super::{
     CHANNELS, FilesystemCaptureStorage, RECORDED_REGIONAL_SCHEMA, STATIONS, TempDir, capture,
     clock, connection_json, metadata, producer, snapshot,
@@ -114,23 +114,6 @@ fn rows(path: &Path, types: &[&str]) -> Result<Vec<String>, Box<dyn Error>> {
         }
     }
     Ok(result)
-}
-
-fn source_config() -> Value {
-    json!({
-        "source":{
-            "fitting":{
-                "model":{"model_id":"authored-regional-km-s","p_velocity_km_s":6.0,"s_velocity_km_s":3.5,"fractional_uncertainty":0.1},
-                "grid":{"grid_id":"authored-regional-grid","crs":"EPSG:4326","min_latitude_deg":33.9,"max_latitude_deg":34.1,
-                    "min_longitude_deg":-118.05,"max_longitude_deg":-117.95,"rows":9,"columns":9},
-                "fixed_depth_km":10.0,"residual_tolerance_s":0.3,"minimum_stations":4,"maximum_hypotheses":4,
-                "maximum_observations":64,"maximum_distance_km":200.0,"refinement_rounds":2,"maximum_evaluations":200000,
-            },
-            "availability_delay_nanos":0,"observation_window_nanos":30_000_000_000_u64,
-            "event_lease_nanos":15_000_000_000_u64,"maximum_updates":64,"maximum_total_evaluations":2_000_000,
-        },
-        "indeterminate_phase":"assume_p",
-    })
 }
 
 fn write_source_index(
