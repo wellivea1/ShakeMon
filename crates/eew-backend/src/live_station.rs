@@ -23,8 +23,8 @@ use sha2::{Digest, Sha256};
 type Processor = StationProcessor<Detector, fn(f64) -> Result<Detector, StationError>>;
 
 pub mod motion;
-pub mod vertical_counts;
 pub mod nowcast;
+pub mod vertical_counts;
 pub mod view;
 
 #[cfg(test)]
