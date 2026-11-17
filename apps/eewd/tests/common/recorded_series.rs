@@ -644,6 +644,11 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     assert_eq!(first["record_type"], "connection_loss");
     assert_eq!(update["record_type"], "native_source_update");
     assert_eq!(update["withdrawal_trigger"], "selected_connection_loss");
+    assert_eq!(update["withdrawal_stations"], first["affected_stations"]);
+    let affected = update["withdrawal_stations"]
+        .as_array()
+        .ok_or("source loss stations")?;
+    assert!(!affected.is_empty());
     assert_eq!(update["processing_clock"], first["processing_clock"]);
     assert!(update["products"].as_array().is_some_and(|products| {
         !products.is_empty()
@@ -658,6 +663,22 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     {
         let product: eew_protocol::ProductEnvelope = serde_json::from_value(body.clone())?;
         product.validate()?;
+        if product.product_kind == eew_protocol::ProductKind::EventHypothesis
+            && product.lifecycle == eew_protocol::Lifecycle::Cancelled
+        {
+            assert!(
+                product.payload["input_provenance"]
+                    .as_array()
+                    .is_some_and(|inputs| {
+                        inputs.iter().any(|input| {
+                            affected.iter().any(|station| {
+                                input["stream"]["network"] == station["network"]
+                                    && input["stream"]["station"] == station["station"]
+                            })
+                        })
+                    })
+            );
+        }
         assert!(
             product.revision
                 > heads

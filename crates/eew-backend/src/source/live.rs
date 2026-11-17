@@ -26,7 +26,7 @@ use eew_source::Observation;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -124,6 +124,13 @@ pub struct Publisher {
     pub summary: Summary,
 }
 
+#[derive(Clone, Copy)]
+enum Profile {
+    Legacy,
+    Recorded,
+    Regional,
+}
+
 fn digest(product: &ProductEnvelope) -> Result<ContentHash, crate::BackendError> {
     Ok(ContentHash::from_bytes(
         Sha256::digest(serde_json::to_vec(product).map_err(error)?).into(),
@@ -142,7 +149,17 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_working_retention(producer, bytes, authority, start, false)
+        Self::with_profile(producer, bytes, authority, start, Profile::Legacy)
+    }
+
+    /// Selects the finite recorded source profile with scoped station loss.
+    pub fn new_recorded(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: &str,
+        start: UtcTimestamp,
+    ) -> Result<Self, crate::BackendError> {
+        Self::with_profile(producer, bytes, authority, start, Profile::Recorded)
     }
 
     pub fn new_regional(
@@ -151,15 +168,15 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_working_retention(producer, bytes, authority, start, true)
+        Self::with_profile(producer, bytes, authority, start, Profile::Regional)
     }
 
-    fn with_working_retention(
+    fn with_profile(
         producer: &ProducerIdentity,
         bytes: &[u8],
         authority: &str,
         start: UtcTimestamp,
-        regional_working_retention: bool,
+        profile: Profile,
     ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES || authority.is_empty() || authority.len() > 256 {
             return Err(error("live source configuration/authority capacity"));
@@ -175,10 +192,14 @@ impl Publisher {
         let hash = ContentHash::from_bytes(
             Sha256::digest(
                 serde_json::to_vec(&(
-                    if regional_working_retention {
-                        "eew-backend/live-system-source/6/regional-station-loss"
-                    } else {
-                        "eew-backend/live-system-source/1"
+                    match profile {
+                        Profile::Regional => {
+                            "eew-backend/live-system-source/6/regional-station-loss"
+                        }
+                        Profile::Recorded => {
+                            "eew-backend/live-system-source/recorded/1/station-loss"
+                        }
+                        Profile::Legacy => "eew-backend/live-system-source/1",
                     },
                     &original_config_sha256,
                     super::configuration_hash(&config.source),
@@ -237,7 +258,7 @@ impl Publisher {
             pipeline,
             candidates: BTreeMap::new(),
             picks: BTreeMap::new(),
-            regional_work: regional_working_retention.then(FittingWorkWindow::default),
+            regional_work: matches!(profile, Profile::Regional).then(FittingWorkWindow::default),
             epochs: BTreeMap::new(),
             last_monotonic: None,
             invalidated: false,
@@ -534,27 +555,24 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
-        self.update_source(parents, clock, None)
+        self.update_source(parents, clock, &[])
     }
 
-    /// Closes hypotheses that used the lost station and clears its pending
-    /// candidate context before it can contribute new admitted input.
-    pub fn reset_regional_station(
+    /// Closes hypotheses that used the specified stations and clears their
+    /// pending candidate contexts before they can contribute new admitted input.
+    pub fn reset_stations(
         &mut self,
-        station: &SeedLinkStationKey,
+        stations: &[SeedLinkStationKey],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
-        if self.regional_work.is_none() {
-            return Err(error("station loss requires the regional source profile"));
-        }
-        self.update_source(&[], clock, Some(station))
+        self.update_source(&[], clock, stations)
     }
 
     fn update_source(
         &mut self,
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
-        lost_station: Option<&SeedLinkStationKey>,
+        lost_stations: &[SeedLinkStationKey],
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         if self.disabled {
             return Ok(Vec::new());
@@ -592,8 +610,8 @@ impl Publisher {
             }
         }
         self.state.expire_through(at)?;
-        if let Some(station) = lost_station {
-            self.withdraw_station_support(station, at)?;
+        if !lost_stations.is_empty() {
+            self.withdraw_station_support(lost_stations, at)?;
         }
         let before = self.state.observations.len();
         let inputs = &self.state.inputs;
@@ -854,15 +872,18 @@ impl Publisher {
 
     fn withdraw_station_support(
         &mut self,
-        station: &SeedLinkStationKey,
+        stations: &[SeedLinkStationKey],
         at: u64,
     ) -> Result<(), crate::BackendError> {
-        let station_id = format!("{}.{}", station.network(), station.station());
-        let removed: std::collections::BTreeSet<_> = self
+        let station_ids: BTreeSet<_> = stations
+            .iter()
+            .map(|station| format!("{}.{}", station.network(), station.station()))
+            .collect();
+        let removed: BTreeSet<_> = self
             .state
             .observations
             .iter()
-            .filter(|observation| observation.station_id == station_id)
+            .filter(|observation| station_ids.contains(&observation.station_id))
             .map(|observation| observation.id.as_str())
             .collect();
         if !removed.is_empty() {
@@ -884,11 +905,13 @@ impl Publisher {
             self.state.output.summary.observations_evicted += evicted;
             self.state
                 .observations
-                .retain(|observation| observation.station_id != station_id);
+                .retain(|observation| !station_ids.contains(&observation.station_id));
         }
         self.candidates.retain(|_, candidate| {
             let stream = &candidate.payload.stream;
-            stream.network != station.network() || stream.station != station.station()
+            !stations.iter().any(|station| {
+                stream.network == station.network() && stream.station == station.station()
+            })
         });
         Ok(())
     }
@@ -1279,8 +1302,11 @@ mod tests {
         assert_eq!(kept.len(), 4);
 
         clock.advance(DurationNanos::from_nanos(1_000_000))?;
-        let station = SeedLinkStationKey::new("XF", "S00")?;
-        let terminal = publisher.reset_regional_station(&station, &clock)?;
+        let stations = [
+            SeedLinkStationKey::new("XF", "S00")?,
+            SeedLinkStationKey::new("XF", "S01")?,
+        ];
+        let terminal = publisher.reset_stations(&stations, &clock)?;
         assert_eq!(terminal.len(), expected.len());
         for product in terminal {
             assert_eq!(product.lifecycle, Lifecycle::Cancelled);
@@ -1295,13 +1321,10 @@ mod tests {
                 .revision,
             1
         );
-        assert_eq!(publisher.state.observations.len(), 7);
+        assert_eq!(publisher.state.observations.len(), 6);
         assert!(!publisher.state.inputs.contains_key(&event_inputs[0][0]));
-        assert!(
-            publisher
-                .reset_regional_station(&station, &clock)?
-                .is_empty()
-        );
+        assert!(!publisher.state.inputs.contains_key(&event_inputs[0][1]));
+        assert!(publisher.reset_stations(&stations, &clock)?.is_empty());
         assert_eq!(publisher.published_heads, kept);
         Ok(())
     }

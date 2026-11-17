@@ -572,6 +572,7 @@ impl RecordedHost {
                         output,
                     )?;
                     self.observe_source(
+                        &admission.station,
                         retained_record.as_deref(),
                         update,
                         delivery.processing_clock,
@@ -616,6 +617,7 @@ impl RecordedHost {
 
     fn observe_source(
         &mut self,
+        station: &SeedLinkStationKey,
         record: Option<&eew_core::NormalizedWaveformRecord>,
         update: &crate::regional_station::RegionalStationUpdate,
         reading: ClockReading,
@@ -624,7 +626,7 @@ impl RecordedHost {
         let Some(source) = &mut self.source else {
             return Ok(());
         };
-        source.observe(record, update, reading, self.deliveries, output)
+        source.observe(station, record, update, reading, self.deliveries, output)
     }
 
     fn observe_direct_motion(
@@ -672,7 +674,7 @@ impl RecordedHost {
                 output,
             )?;
             self.observe_direct_motion(&update.products, finish_clock, output)?;
-            self.observe_source(None, &update, finish_clock, output)?;
+            self.observe_source(&station, None, &update, finish_clock, output)?;
         }
         if let Some(source) = &mut self.source {
             source.withdraw(

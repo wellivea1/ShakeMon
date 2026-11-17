@@ -183,11 +183,12 @@ admitted receiver epochs. Recorded advances drive its source lifetime. The
 track keeps its configured station minimum, phase admission and source bounds.
 
 `native_source_update` rows carry the original source/arrival products and
-their authored availability clocks. Declared loss of a selected connection
-withdraws source output before later input is admitted. A source capacity refusal
-withdraws the track and leaves native station processing available. This is a
-recorded development consumer with unselected station inputs and no warning
-authority. Output still needs the terminal index row to confirm the run ended.
+their authored availability clocks. Declared selected-connection loss closes
+only hypotheses that used its affected stations before later input is admitted.
+The source update records the affected network and station codes. A source
+capacity refusal withdraws the track and leaves native station processing
+available. This recorded development consumer uses unselected station inputs
+and has no warning authority. The terminal index row confirms the run ended.
 
 ### Independent station motion
 

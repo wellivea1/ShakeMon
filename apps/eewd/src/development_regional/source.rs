@@ -145,7 +145,9 @@ impl derived::Track for Source {
             self.0.retire_regional_receiver_group(retirement);
         }
         if let Some((_, station)) = &work.reset {
-            return Ok(self.0.reset_regional_station(station, clock)?);
+            return Ok(self
+                .0
+                .reset_stations(std::slice::from_ref(station), clock)?);
         }
         if let Some(record) = &work.record {
             ensure!(

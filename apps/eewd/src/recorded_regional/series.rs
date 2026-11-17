@@ -301,12 +301,18 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                     header["native_observed_policy"] = track.declaration().clone();
                 }
                 file.record(&header)?;
-                let mut selected_connection_lost = false;
+                let mut source_loss_stations = Vec::new();
                 for connection in &lost_connections {
-                    let affected: Vec<_> = host.runtime.selected_stations(connection)
+                    let stations: Vec<_> = host
+                        .runtime
+                        .selected_stations(connection)
+                        .cloned()
+                        .collect();
+                    let affected: Vec<_> = stations
+                        .iter()
                         .map(|station| json!({"network":station.network(),"station":station.station()}))
                         .collect();
-                    selected_connection_lost |= !affected.is_empty();
+                    source_loss_stations.extend(stations);
                     let mut loss = json!({
                         "record_type": "connection_loss", "connection": connection, "processing_clock": start,
                         "affected_stations": affected, "closed_progress_preserved": true,
@@ -334,8 +340,11 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
 
                     host.observe_direct_motion(&terminal, start, &mut file)?;
                 }
-                if selected_connection_lost && let Some(source) = &mut host.source {
-                    source.withdraw(
+                if !source_loss_stations.is_empty()
+                    && let Some(source) = &mut host.source
+                {
+                    source.withdraw_stations(
+                        &source_loss_stations,
                         start,
                         host.deliveries,
                         "selected_connection_loss",
@@ -464,7 +473,7 @@ fn advance_stations(
         }
         record_frame_observations(&update.frame_observations, reading, host.deliveries, file)?;
         host.observe_direct_motion(&update.products, reading, file)?;
-        host.observe_source(None, &update, reading, file)?;
+        host.observe_source(&key, None, &update, reading, file)?;
     }
     if let Some(track) = &mut host.vertical_counts {
         track.advance(reading, host.deliveries, false, file)?;

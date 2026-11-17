@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use eew_backend::{BackendError, source::live};
 use eew_core::{ClockReading, ComponentInputDisposition, ManualClock, NormalizedWaveformRecord};
+use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{ProducerIdentity, ProductEnvelope, Sha256Hex};
 use serde::Deserialize;
 use serde_json::json;
@@ -52,7 +53,7 @@ impl Track {
             .context("recorded station owner")?;
         producer.configuration_sha256 = Sha256Hex::parse(&station.processing.configuration_sha256)
             .map_err(anyhow::Error::msg)?;
-        let source = live::Publisher::new(&producer, bytes, authority, reading.utc.utc())?;
+        let source = live::Publisher::new_recorded(&producer, bytes, authority, reading.utc.utc())?;
         Ok(Self {
             source,
             authority: authority.to_owned(),
@@ -65,6 +66,7 @@ impl Track {
 
     pub fn observe(
         &mut self,
+        station: &SeedLinkStationKey,
         record: Option<&NormalizedWaveformRecord>,
         update: &RegionalStationUpdate,
         reading: ClockReading,
@@ -72,7 +74,13 @@ impl Track {
         output: &mut impl RecordOutput,
     ) -> Result<()> {
         if update.failure.is_some() {
-            return self.withdraw(reading, deliveries, "station_processing_failure", output);
+            return self.withdraw_stations(
+                std::slice::from_ref(station),
+                reading,
+                deliveries,
+                "station_processing_failure",
+                output,
+            );
         }
         let clock = ManualClock::new(reading.utc, reading.monotonic);
         let result = (|| {
@@ -98,7 +106,26 @@ impl Track {
         self.source.invalidate();
         let clock = ManualClock::new(reading.utc, reading.monotonic);
         let result = self.source.update(&[], &clock);
-        self.record(result, reading, deliveries, Some(reason), output)
+        self.record(result, reading, deliveries, Some((reason, &[])), output)
+    }
+
+    pub fn withdraw_stations(
+        &mut self,
+        stations: &[SeedLinkStationKey],
+        reading: ClockReading,
+        deliveries: u64,
+        reason: &str,
+        output: &mut impl RecordOutput,
+    ) -> Result<()> {
+        let clock = ManualClock::new(reading.utc, reading.monotonic);
+        let result = self.source.reset_stations(stations, &clock);
+        self.record(
+            result,
+            reading,
+            deliveries,
+            Some((reason, stations)),
+            output,
+        )
     }
 
     fn record(
@@ -106,7 +133,7 @@ impl Track {
         result: Result<Vec<ProductEnvelope>, BackendError>,
         reading: ClockReading,
         deliveries: u64,
-        reason: Option<&str>,
+        withdrawal: Option<(&str, &[SeedLinkStationKey])>,
         output: &mut impl RecordOutput,
     ) -> Result<()> {
         let (products, failure) = match result {
@@ -118,11 +145,24 @@ impl Track {
             Err(error) => return Err(error.into()),
         };
         if !products.is_empty() || failure.is_some() {
-            output.record(&json!({
+            let mut row = json!({
                 "record_type":"native_source_update", "processing_clock":reading,
-                "after_delivery_count":deliveries, "withdrawal_trigger":reason,
+                "after_delivery_count":deliveries, "withdrawal_trigger":withdrawal.map(|(reason, _)| reason),
                 "source_failure":failure, "products":products, "warning_capability":false,
-            }))?;
+            });
+            if let Some((_, stations)) = withdrawal
+                && !stations.is_empty()
+            {
+                row["withdrawal_stations"] = json!(
+                    stations
+                        .iter()
+                        .map(|station| json!({
+                            "network":station.network(), "station":station.station(),
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
+            output.record(&row)?;
         }
         Ok(())
     }
