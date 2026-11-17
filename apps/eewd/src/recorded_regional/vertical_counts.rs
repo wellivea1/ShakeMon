@@ -45,7 +45,7 @@ impl Lane {
             self.valid += frame.valid_samples_offered;
             self.candidates += u64::try_from(frame.candidates.len())?;
             output.record(&json!({"record_type":"qualified_vertical_count_frame","canonical_source":self.source,"selected_connection":self.connection,
-                "after_delivery_count":after,"processing_clock":reading,"input":frame.input,"valid_samples_offered":frame.valid_samples_offered,
+                "after_delivery_count":after,"processing_clock":reading,"input":frame.input,"valid_samples_offered":frame.valid_samples_offered,"detector_observations":frame.diagnostics,
                 "detector_resets":frame.detector_resets,"candidate_products":frame.candidates,"warning_capability":false}))?;
         }
         Ok(())

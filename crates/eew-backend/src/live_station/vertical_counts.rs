@@ -12,7 +12,7 @@ use eew_detect::recursive_sta_lta::{Config, Detector};
 use eew_domain::UtcTimestamp;
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
 use eew_station::{
-    QualifiedCountStationError, QualifiedCountStationProcessor,
+    QualifiedCountDetectorDiagnostics, QualifiedCountStationError, QualifiedCountStationProcessor,
     QualifiedCountStationProcessorConfig,
 };
 use serde::Serialize;
@@ -41,6 +41,7 @@ fn fail(error: impl std::fmt::Display) -> crate::BackendError {
 pub struct Frame {
     pub input: QualifiedCountDetectorInputFrameSummary,
     pub valid_samples_offered: u64,
+    pub diagnostics: QualifiedCountDetectorDiagnostics,
     pub candidates: Vec<ProductEnvelope>,
     pub detector_resets: Vec<eew_station::QualifiedCountStationResetReason>,
 }
@@ -217,7 +218,10 @@ impl Station {
                 .map_err(fail)?
             {
                 let before = self.detector.statistics().valid_samples_observed;
-                let outcome = self.detector.observe(&frame, clock).map_err(fail)?;
+                let (outcome, diagnostics) = self
+                    .detector
+                    .observe_with_diagnostics(&frame, clock)
+                    .map_err(fail)?;
                 let candidates = outcome
                     .candidates()
                     .iter()
@@ -235,6 +239,7 @@ impl Station {
                     input: frame.summary().clone(),
                     valid_samples_offered: self.detector.statistics().valid_samples_observed
                         - before,
+                    diagnostics,
                     candidates,
                     detector_resets: outcome.resets().to_vec(),
                 });

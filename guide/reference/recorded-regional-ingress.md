@@ -292,6 +292,11 @@ records at 100 Hz. Other selected deliveries for that station and explicit
 clock advances can release pending windows at the existing assembly deadline.
 Each count frame preserves its source-sample ownership, metadata basis,
 health, input and output value digests, validity interval and detector resets.
+The frame's `detector_observations` counts the samples the detector consumed,
+its warmup and noise updates, and the times it tested and crossed its opening
+threshold. The first test offset starts at the first sample of the valid suffix.
+The peak ratio covers those opening tests. It is absent when there were none.
+An opening can end before the detector's minimum duration for a candidate.
 Candidate envelopes carry the count processor's identity and the unselected
 recursive STA/LTA configuration. These candidates appear in the count-frame
 journal rows. Native picks, source fitting, physical motion and policy continue

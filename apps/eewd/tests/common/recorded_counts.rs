@@ -166,6 +166,8 @@ fn qualified_counts_emit_independent_candidates_and_preserve_closed_input_after_
     );
     let mut inputs = 0;
     let mut candidates = 0;
+    let mut openings = 0;
+    let mut threshold_tests = 0;
     let mut late = 0;
     let mut resets = 0;
     for file in [
@@ -200,6 +202,22 @@ fn qualified_counts_emit_independent_candidates_and_preserve_closed_input_after_
                     let frame = &row["input"];
                     assert_eq!(frame["sensitivity_applied"], false);
                     assert_eq!(frame["response_removed"], false);
+                    let observed = &row["detector_observations"];
+                    assert_eq!(row["valid_samples_offered"], observed["samples_observed"]);
+                    let tests = observed["opening_threshold_tests"]
+                        .as_u64()
+                        .ok_or("opening tests")?;
+                    let crosses = observed["opening_threshold_crossings"]
+                        .as_u64()
+                        .ok_or("opening crossings")?;
+                    assert!(crosses <= tests);
+                    assert_eq!(tests > 0, observed["peak_tested_ratio"].is_number());
+                    assert_eq!(
+                        tests > 0,
+                        observed["first_test_offset_in_valid_suffix"].is_number()
+                    );
+                    threshold_tests += tests;
+                    openings += crosses;
                     for candidate in row["candidate_products"]
                         .as_array()
                         .ok_or("candidate products")?
@@ -228,6 +246,7 @@ fn qualified_counts_emit_independent_candidates_and_preserve_closed_input_after_
     assert_eq!(resets, 1);
     assert_eq!(json!(candidates), summary["candidates"]);
     assert!(candidates > 0, "{summary}");
+    assert!(threshold_tests > openings && openings >= candidates);
     assert!(
         rows(
             &chosen.join("segment-00000000.jsonl"),

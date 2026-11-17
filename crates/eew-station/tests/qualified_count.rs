@@ -223,31 +223,33 @@ fn qualified_count_frame_reaches_unselected_recursive_sta_lta_candidate()
     assert_eq!(baseline_onsets, onset_indices(&valid_values, 2.0)?);
     assert_eq!(baseline_onsets, onset_indices(&valid_values, -1.0)?);
 
-    let detector_config = detector_config();
-    let mut processor = QualifiedCountStationProcessor::new(
-        QualifiedCountStationProcessorConfig::new(8)?,
-        move |rate_hz| {
-            StaLtaDetector::new(detector_config.clone(), rate_hz).map_err(|error| {
-                QualifiedCountStationError::UnusableDetector {
-                    rate_hz,
-                    detail: error.to_string(),
-                }
-            })
-        },
-    );
+    let make_detector = |rate_hz| {
+        StaLtaDetector::new(detector_config(), rate_hz).map_err(|error| {
+            QualifiedCountStationError::UnusableDetector {
+                rate_hz,
+                detail: error.to_string(),
+            }
+        })
+    };
+    let config = QualifiedCountStationProcessorConfig::new(8)?;
+    let mut processor = QualifiedCountStationProcessor::new(config, make_detector);
+    let mut observed = QualifiedCountStationProcessor::new(config, make_detector);
     let clock = clock()?;
     let mut candidates = Vec::new();
+    let mut samples = 0;
+    let mut crossings = 0;
     for frame in &frames {
         clock.advance(DurationNanos::from_nanos(1))?;
-        candidates.extend(
-            processor
-                .observe(frame, &clock)?
-                .candidates()
-                .iter()
-                .cloned(),
-        );
+        let plain = processor.observe(frame, &clock)?;
+        let (instrumented, diagnostics) = observed.observe_with_diagnostics(frame, &clock)?;
+        assert_eq!(instrumented, plain);
+        samples += diagnostics.samples_observed;
+        crossings += diagnostics.opening_threshold_crossings;
+        candidates.extend(plain.candidates().iter().cloned());
     }
-    assert!(!candidates.is_empty());
+    assert_eq!(observed.statistics(), processor.statistics());
+    assert_eq!(samples, valid_values.len());
+    assert!(!candidates.is_empty() && crossings >= candidates.len());
     for candidate in &candidates {
         candidate.validate()?;
         assert_eq!(
