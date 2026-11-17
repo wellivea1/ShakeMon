@@ -195,7 +195,8 @@ fn recorded_direct_case(receiver: Option<&Path>) -> Result<(), Box<dyn Error>> {
     selected(&plain_index, &invalid_index, 100_000)?;
     let invalid = root.join("invalid");
     let refused = run_series(&invalid_index, &invalid, producer()?)
-        .expect_err("a direct projection without original motion must be refused");
+        .err()
+        .ok_or("a direct projection without original motion must be refused")?;
     assert!(
         refused
             .to_string()

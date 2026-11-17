@@ -23,8 +23,8 @@ fn command(program: &Path) -> Command {
 struct Relay(Child);
 impl Drop for Relay {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _killed = self.0.kill();
+        let _waited = self.0.wait();
     }
 }
 
@@ -112,36 +112,41 @@ pub(super) fn check(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let transcript = root.join("independent-receiver.jsonl");
-    let out = command(receiver)
-        .args([
-            "--json",
-            "decision",
-            "receive-shadow",
-            "--endpoint",
-            &endpoint,
-            "--trusted-key",
-            public["public_key_hex"].as_str().ok_or("public pin")?,
-            "--output",
-        ])
-        .arg(&transcript)
-        .args([
-            "--maximum-updates",
-            &expected.len().to_string(),
-            "--deadline-millis",
-            "90000",
-        ])
-        .output()?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let rows = fs::read_to_string(transcript)?;
+    let receive = |file: &str, updates: usize| -> Result<Vec<Value>, Box<dyn Error>> {
+        let transcript = root.join(file);
+        let out = command(receiver)
+            .args([
+                "--json",
+                "decision",
+                "receive-shadow",
+                "--endpoint",
+                &endpoint,
+                "--trusted-key",
+                public["public_key_hex"].as_str().ok_or("public pin")?,
+                "--output",
+            ])
+            .arg(&transcript)
+            .args([
+                "--maximum-updates",
+                &updates.to_string(),
+                "--deadline-millis",
+                "90000",
+            ])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(fs::read_to_string(transcript)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?)
+    };
+    let rows = receive("independent-receiver.jsonl", expected.len())?;
     let mut observed = 0;
     let mut actions = std::collections::BTreeSet::new();
-    for line in rows.lines() {
-        let received: Value = serde_json::from_str(line)?;
+    for received in &rows {
         if received["adopted"] != true {
             continue;
         }
@@ -175,6 +180,24 @@ pub(super) fn check(
     assert!(
         actions.contains("issue") && actions.contains(terminal),
         "{actions:?}"
+    );
+    // A new process joins the already-finalized source. Its first fresh
+    // snapshot must include the original final cancellation or expiry history.
+    let restarted = receive("restarted-receiver.jsonl", 1)?;
+    let last = rows
+        .iter()
+        .rev()
+        .find(|r| r["adopted"] == true)
+        .ok_or("final cut")?;
+    let recovered = restarted
+        .iter()
+        .find(|r| r["adopted"] == true)
+        .ok_or("reconstructed cut")?;
+    assert_eq!(last["recorded_policy"], recovered["recorded_policy"]);
+    assert_eq!(last["logical_sequence"], recovered["logical_sequence"]);
+    assert_ne!(
+        last["wire"]["session_nonce"],
+        recovered["wire"]["session_nonce"]
     );
     Ok(())
 }
