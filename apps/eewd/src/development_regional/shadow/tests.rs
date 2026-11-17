@@ -249,6 +249,47 @@ fn dsp_processes_before_any_acknowledgement_and_keeps_the_planned_binding() -> T
 }
 
 #[test]
+fn a_known_unwritten_offer_closes_its_persistence_account_without_a_receipt() -> TestResult {
+    let fixture = Fixture::new(1)?;
+    let staged = fixture.input(1)?;
+    fixture.observe(&staged, &InputPersistence::Pending);
+    fixture.observe(
+        &staged,
+        &InputPersistence::Failed(PipelineError::StagedInputNotWritten {
+            reason: "authored storage refusal".to_owned(),
+        }),
+    );
+    let other = fixture.input(2)?;
+    fixture.observe(
+        &other,
+        &InputPersistence::Failed(PipelineError::Backpressure { capacity: 1 }),
+    );
+    assert_eq!(
+        fixture.dispatch.persistence.summary(),
+        serde_json::json!({
+            "offered": 1, "committed": 0, "failed_before_offer": 1, "offered_not_written": 1,
+            "outcome_unknown": 0, "offered_without_terminal_observation": 0,
+        })
+    );
+    let events = fixture.events();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["outcome"]["state"], "pending");
+    assert_eq!(
+        events[0]["planned_record_id"],
+        events[1]["planned_record_id"]
+    );
+    assert_eq!(
+        events[0]["planned_manifest_sha256"],
+        events[1]["planned_manifest_sha256"]
+    );
+    assert_eq!(events[1]["outcome"]["state"], "failed");
+    assert_eq!(events[1]["outcome"]["was_offered"], true);
+    assert!(events[1]["outcome"].get("receipt").is_none());
+    assert_eq!(events[2]["outcome"]["was_offered"], false);
+    Ok(())
+}
+
+#[test]
 fn pressure_age_and_unknown_capture_invalidate_only_the_selected_station() -> TestResult {
     let mut fixture = Fixture::new(1)?;
     let first = fixture.input(1)?;

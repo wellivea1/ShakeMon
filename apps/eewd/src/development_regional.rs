@@ -773,7 +773,7 @@ fn prepare(
     options: &RegionalRunOptions,
     predecessor: Option<&Value>,
     authority: &Arc<Authority>,
-) -> Result<Vec<PreparedConnection>> {
+) -> Result<(Vec<PreparedConnection>, Option<Value>)> {
     let working_retirement = options.working_retirement;
     validate_shape(config)?;
     let mut ids = BTreeSet::new();
@@ -880,6 +880,14 @@ fn prepare(
             "a subscribed station has no physical owner"
         );
     }
+    let shadow_selection = options.shadow_dsp.then(|| {
+        shadow::selection(
+            options.journal_segment_bytes,
+            groups
+                .iter()
+                .map(|(id, configs, _, _)| (id.as_str(), configs[0].channel_capacity())),
+        )
+    });
     let mut prepared = Vec::new();
     for (id, configs, profile, originals) in groups {
         let run = configs[0]
@@ -916,8 +924,8 @@ fn prepare(
             start["schema_version"] = json!("eew.development-regional.start/5");
             start["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
         }
-        if options.shadow_dsp {
-            start["shadow_dsp"] = shadow::selection(options.journal_segment_bytes);
+        if let Some(selection) = &shadow_selection {
+            start["shadow_dsp"] = selection.clone();
         }
         if let Some(segment_bytes) = options.journal_segment_bytes {
             start["segmented_journal"] =
@@ -937,7 +945,7 @@ fn prepare(
             storage,
         });
     }
-    Ok(prepared)
+    Ok((prepared, shadow_selection))
 }
 
 fn station_ingress(
@@ -1212,7 +1220,7 @@ pub async fn run_with_options(
         authority: authority.clone(),
     });
     let started_at = clock.now()?;
-    let groups = prepare(
+    let (groups, shadow_selection) = prepare(
         &descriptor,
         &config,
         context,
@@ -1278,17 +1286,17 @@ pub async fn run_with_options(
         minimum_free_bytes: minimum_free,
         segment_bytes: options.journal_segment_bytes,
     };
-    let shadow = options
-        .shadow_dsp
-        .then(|| {
+    let shadow = shadow_selection
+        .as_ref()
+        .map(|selection| {
             shadow::Run::start(
                 &config,
                 &groups,
-                run_directory,
                 journal_storage,
                 snapshots.clone(),
                 clock.clone(),
                 &descriptor,
+                selection,
             )
         })
         .transpose()?;
@@ -1319,8 +1327,8 @@ pub async fn run_with_options(
         header["schema_version"] = json!("eew.development-regional/5");
         header["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
     }
-    if options.shadow_dsp {
-        header["shadow_dsp"] = shadow::selection(options.journal_segment_bytes);
+    if let Some(selection) = &shadow_selection {
+        header["shadow_dsp"] = selection.clone();
     }
     if let Some(segment_bytes) = options.journal_segment_bytes {
         header["segmented_journal"] =
@@ -1521,7 +1529,8 @@ pub async fn run_with_options(
         "stopped"
     };
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
-    if let Some(shadow_result) = shadow_result {
+    if let Some(mut shadow_result) = shadow_result {
+        shadow_result["selection"] = json!(shadow_selection);
         result["shadow_dsp"] = shadow_result;
         result["qualification"] = json!(
             "finite development transport; verified capture gates native station processing and durable resume; separate bounded provisional DSP diagnostics may run before acknowledgement; host receipt UTC unqualified and disconnect loss unknown; no continuous, failover, phase, source, latency or warning qualification"

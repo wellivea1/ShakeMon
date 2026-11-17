@@ -1406,6 +1406,21 @@ async fn run_daemon_case(
         );
     }
     if shadow_dsp {
+        let selection = &lines[0]["shadow_dsp"];
+        assert_eq!(
+            selection["pending_intake_limits_by_connection"],
+            json!({"a":4,"b":4})
+        );
+        for connection in result["connections"].as_array().ok_or("connections")? {
+            let acquisition = &connection["acquisition"];
+            assert_eq!(acquisition["shadow_pending_limit"], 4);
+            assert!(
+                acquisition["maximum_shadow_pending"]
+                    .as_u64()
+                    .is_some_and(|observed| (1..=4).contains(&observed))
+            );
+        }
+        assert_eq!(result["shadow_dsp"]["selection"], *selection);
         if let Some(segment_bytes) = journal_segment_bytes {
             assert_eq!(lines[0]["shadow_dsp"]["journal"], "shadow-dsp.journal");
             assert_eq!(
@@ -1415,11 +1430,12 @@ async fn run_daemon_case(
             assert_eq!(result["shadow_dsp"]["directory"], "shadow-dsp.journal");
         } else {
             assert_eq!(
-                lines[0]["shadow_dsp"],
+                *selection,
                 json!({
-                    "policy":"provisional_selected_station_dsp_v1", "journal":"shadow-dsp.jsonl",
-                    "journal_schema":"eew.development-regional.shadow-dsp/1",
-                    "journal_location":"primary_run_directory"
+                    "policy":"provisional_selected_station_dsp_v2", "journal":"shadow-dsp.jsonl",
+                    "journal_schema":"eew.development-regional.shadow-dsp/2",
+                    "journal_location":"primary_run_directory",
+                    "pending_intake_limits_by_connection":{"a":4,"b":4}
                 })
             );
         }
@@ -1436,7 +1452,7 @@ async fn run_daemon_case(
         assert_eq!(
             result["shadow_dsp"]["persistence"],
             json!({
-                "offered": 27, "committed": 27, "failed_before_offer": 0,
+                "offered": 27, "committed": 27, "failed_before_offer": 0, "offered_not_written": 0,
                 "outcome_unknown": 0, "offered_without_terminal_observation": 0,
             })
         );
@@ -1445,6 +1461,7 @@ async fn run_daemon_case(
             &result["shadow_dsp"]["journal"],
             journal_segment_bytes,
         )?;
+        assert_eq!(shadow[0]["selection"], *selection);
         let mut offered = std::collections::BTreeMap::new();
         for entry in &shadow {
             if entry["record_type"] == "capture_persistence" {

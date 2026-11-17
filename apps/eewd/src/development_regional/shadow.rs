@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -39,14 +38,18 @@ mod tests;
 const MAX_QUEUE_RESIDENCE_NANOS: u64 = eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS;
 const JOURNAL_FILE: &str = "shadow-dsp.jsonl";
 const JOURNAL_DIRECTORY: &str = "shadow-dsp.journal";
-const JOURNAL_SCHEMA: &str = "eew.development-regional.shadow-dsp/1";
+const JOURNAL_SCHEMA: &str = "eew.development-regional.shadow-dsp/2";
 
-pub(super) fn selection(segment_bytes: Option<usize>) -> Value {
+pub(super) fn selection<'a>(
+    segment_bytes: Option<usize>,
+    limits: impl Iterator<Item = (&'a str, usize)>,
+) -> Value {
     let mut selection = json!({
-        "policy": "provisional_selected_station_dsp_v1",
+        "policy": "provisional_selected_station_dsp_v2",
         "journal": JOURNAL_FILE,
         "journal_schema": JOURNAL_SCHEMA,
         "journal_location": "primary_run_directory",
+        "pending_intake_limits_by_connection": limits.collect::<BTreeMap<_, _>>(),
     });
     if let Some(segment_bytes) = segment_bytes {
         selection["journal"] = json!(JOURNAL_DIRECTORY);
@@ -109,7 +112,8 @@ struct QueuedInput {
 struct PersistenceCounters {
     pending: AtomicU64,
     committed: AtomicU64,
-    failed: AtomicU64,
+    failed_before_offer: AtomicU64,
+    offered_not_written: AtomicU64,
     outcome_unknown: AtomicU64,
 }
 
@@ -117,12 +121,15 @@ impl PersistenceCounters {
     fn summary(&self) -> Value {
         let pending = self.pending.load(Ordering::Acquire);
         let committed = self.committed.load(Ordering::Acquire);
+        let offered_not_written = self.offered_not_written.load(Ordering::Acquire);
         let outcome_unknown = self.outcome_unknown.load(Ordering::Acquire);
         json!({
             "offered": pending, "committed": committed,
-            "failed_before_offer": self.failed.load(Ordering::Acquire),
+            "failed_before_offer": self.failed_before_offer.load(Ordering::Acquire),
+            "offered_not_written": offered_not_written,
             "outcome_unknown": outcome_unknown,
-            "offered_without_terminal_observation": pending.saturating_sub(committed + outcome_unknown),
+            "offered_without_terminal_observation":
+                pending.saturating_sub(committed + offered_not_written + outcome_unknown),
         })
     }
 }
@@ -131,11 +138,11 @@ impl Run {
     pub(super) fn start(
         config: &RegionalConfig,
         groups: &[PreparedConnection],
-        root: &Path,
         storage: JournalStoragePolicy,
         metadata: Arc<[AdmittedStationXmlSnapshot]>,
         clock: Arc<AuthorityClock>,
         descriptor: &[u8],
+        selection: &Value,
     ) -> Result<Self> {
         let dsp_config = eew_backend::live_station::development_input_config()?;
         let configuration_sha256 = hash(&serde_json::to_vec(&dsp_config)?);
@@ -145,10 +152,15 @@ impl Run {
             stop,
             leases: Mutex::new(Vec::new()),
         });
+        let root = groups[0].configs[0]
+            .development_capture()
+            .context("primary regional development profile")?
+            .run_directory();
         let (journal, writer) =
             start_selected_journal(&root.join(JOURNAL_FILE), storage, shadow_authority, None)?;
         journal.emit(json!({
             "record_type": "header", "schema_version": JOURNAL_SCHEMA,
+            "selection": selection,
             "descriptor_sha256": hash(descriptor), "dsp_configuration_sha256": configuration_sha256,
             "station_queue_capacity": config.station_queue_capacity,
             "queued_payload_byte_limit": eew_core::MAX_QUEUED_PAYLOAD_BYTES,
@@ -309,13 +321,23 @@ impl Dispatch {
                         .authority
                         .fail(format!("shadow capture integrity: {error}"));
                 }
-                let (state, counter) = if matches!(persistence, InputPersistence::Failed(_)) {
-                    ("failed", &self.persistence.failed)
-                } else {
-                    ("outcome_unknown", &self.persistence.outcome_unknown)
+                let (state, counter, was_offered) = match persistence {
+                    InputPersistence::Failed(PipelineError::StagedInputNotWritten { .. }) => {
+                        ("failed", &self.persistence.offered_not_written, Some(true))
+                    }
+                    InputPersistence::Failed(_) => {
+                        ("failed", &self.persistence.failed_before_offer, Some(false))
+                    }
+                    _ => ("outcome_unknown", &self.persistence.outcome_unknown, None),
                 };
                 counter.fetch_add(1, Ordering::AcqRel);
-                json!({"state": state, "category": error.category().as_str(), "reason": error.to_string()})
+                let mut outcome = json!({
+                    "state": state, "category": error.category().as_str(), "reason": error.to_string(),
+                });
+                if let Some(was_offered) = was_offered {
+                    outcome["was_offered"] = json!(was_offered);
+                }
+                outcome
             }
         };
         if self.journal.authority.failure().is_some() {
