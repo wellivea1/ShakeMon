@@ -631,6 +631,14 @@ pub enum ComponentInputDisposition {
     },
 }
 
+/// Leading source samples in a partially admitted record that belong to
+/// already finalized windows. The original capture still owns these samples.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ClosedComponentPrefix {
+    pub sample_count: u32,
+    pub finalized_through_start_utc: UtcTimestamp,
+}
+
 /// Value-free observation returned for every non-error input.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ComponentInputObservation {
@@ -638,6 +646,10 @@ pub struct ComponentInputObservation {
     pub canonical_source: String,
     pub record_start_utc: UtcTimestamp,
     pub disposition: ComponentInputDisposition,
+    /// Present only when assembly accepts a suffix of this record. A wholly
+    /// late or duplicate record already has its own disposition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_prefix: Option<ClosedComponentPrefix>,
 }
 
 /// Why an assembled interval was emitted.
@@ -1511,6 +1523,7 @@ impl ComponentAssembler {
                     canonical_source,
                     record_start_utc,
                     disposition: ComponentInputDisposition::Duplicate,
+                    closed_prefix: None,
                 },
                 emitted,
             });
@@ -1557,6 +1570,7 @@ impl ComponentAssembler {
                     capture_record_id,
                     canonical_source,
                     record_start_utc,
+                    closed_prefix: None,
                     disposition: ComponentInputDisposition::Late {
                         finalized_through_start_utc: finalized
                             .map(|window| window.selected_start_utc)
@@ -1568,6 +1582,14 @@ impl ComponentAssembler {
         }
         self.ensure_capacity(record, &group)?;
 
+        let closed_prefix = finalized
+            .zip(remaining.first())
+            .and_then(|(closed, first)| {
+                (first.source_first_index > 0).then_some(ClosedComponentPrefix {
+                    sample_count: first.source_first_index,
+                    finalized_through_start_utc: closed.selected_start_utc,
+                })
+            });
         if remaining.len() > self.config.max_windows_per_record {
             bump(&mut self.counters.overload_rejections)?;
             return Err(ComponentAssemblyError::RecordWindowCapacityExceeded {
@@ -1684,6 +1706,7 @@ impl ComponentAssembler {
                 canonical_source,
                 record_start_utc,
                 disposition: ComponentInputDisposition::AcceptedPending,
+                closed_prefix,
             },
             emitted,
         })
@@ -3870,10 +3893,44 @@ mod tests {
             } if finalized_through_start_utc.unix_nanos()
                 == records[0].summary().record_start_utc.unix_nanos()
         ));
+        assert!(first.observation().closed_prefix.is_none());
+        assert!(duplicate.observation().closed_prefix.is_none());
+        assert!(late.observation().closed_prefix.is_none());
+        let spanning = normalized_record(
+            &metadata,
+            "DIF01",
+            "HHZ",
+            750_000_000,
+            100.0,
+            window_samples(),
+            71,
+            "session-a",
+        )?;
+        let partial = assembler.ingest(&spanning, MonotonicTimestamp::from_nanos(5))?;
+        let observation = partial.observation();
+        assert_eq!(
+            observation.disposition,
+            ComponentInputDisposition::AcceptedPending
+        );
+        assert_eq!(observation.capture_record_id, spanning.input_record_id());
+        let prefix = observation
+            .closed_prefix
+            .as_ref()
+            .ok_or("missing partial late prefix")?;
+        assert_eq!(prefix.sample_count, 25);
+        assert_eq!(
+            prefix.finalized_through_start_utc,
+            records[0].summary().record_start_utc
+        );
+        let tail = assembler.finish()?;
+        assert_eq!(tail.len(), 1);
+        let channel = &tail[0].channels()[0];
+        assert_eq!(channel.slices().len(), 1);
+        assert_eq!(channel.slices()[0].source_range(), 25..100);
         let stats = assembler.statistics();
         assert_eq!(stats.duplicate_records, 1);
         assert_eq!(stats.late_records, 1);
-        assert_eq!(stats.emitted_windows, 1);
+        assert_eq!(stats.emitted_windows, 2);
         Ok(())
     }
 

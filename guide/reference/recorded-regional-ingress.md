@@ -290,6 +290,10 @@ station reports an empty stream list.
 The count processor consumes the selected connection's verified vertical
 records at 100 Hz. Other selected deliveries for that station and explicit
 clock advances can release pending windows at the existing assembly deadline.
+An accepted component input can carry a `closed_prefix` when only a suffix
+of its original packet reached open windows. Its sample count starts at source
+index zero. The recorded cutoff is the start of the last finalized window.
+This observation also applies to the native station assembler.
 Each count frame preserves its source-sample ownership, metadata basis,
 health, input and output value digests, validity interval and detector resets.
 The frame's `detector_observations` counts the samples the detector consumed,

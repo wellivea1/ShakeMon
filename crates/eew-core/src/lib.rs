@@ -228,7 +228,7 @@ pub use component_coherence::{
 pub use components::{
     AssembledComponentWindow, AssembledComponentWindowSummary,
     COMPONENT_ORIENTATION_TOLERANCE_DEGREES, COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY,
-    ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyError,
+    ClosedComponentPrefix, ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyError,
     ComponentAssemblyStatistics, ComponentChannelProcessingSummary, ComponentChannelWindow,
     ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentGroupRetirement,
     ComponentIngestResult, ComponentInputDisposition, ComponentInputObservation,
