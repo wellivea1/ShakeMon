@@ -53,7 +53,9 @@ use crate::{
     recorded_regional::{
         DirectMotionSelection, Metadata, SourceSelection, Station, load_snapshots, read_bounded,
     },
-    regional_station::{RegionalDeliveryDisposition, RegionalStationRuntime},
+    regional_station::{
+        RegionalDeliveryDisposition, RegionalStationRuntime, RegionalStationUpdate,
+    },
 };
 
 pub const DEVELOPMENT_REGIONAL_SCHEMA: &str = "eew.development-regional/1";
@@ -454,7 +456,7 @@ struct StationWorker {
     station_motion: bool,
     direct_motion: Option<nowcast::Dispatch>,
     source: Option<source::Dispatch>,
-    offered_receiver_epochs: BTreeSet<(String, eew_domain::ContentHash)>,
+    offered_receiver_epochs: BTreeMap<String, (eew_domain::ContentHash, eew_domain::ContentHash)>,
     reported_motion_failure: bool,
     checkpoint_progress: Option<Value>,
     unknown_tail: Vec<predecessor::UnknownTailFloor>,
@@ -498,6 +500,44 @@ impl StationWorker {
         Ok(admitted)
     }
 
+    fn offer_source(
+        &mut self,
+        record: Option<Arc<eew_core::NormalizedWaveformRecord>>,
+        update: &RegionalStationUpdate,
+    ) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let record = record.filter(|record| {
+            if source.failed()
+                || update.failure.is_some()
+                || !update.input_observation.as_ref().is_some_and(|input| {
+                    matches!(
+                        input.disposition,
+                        ComponentInputDisposition::AcceptedPending
+                    )
+                })
+            {
+                return false;
+            }
+            let epoch = record.metadata().epoch();
+            let witness = (epoch.snapshot_sha256(), epoch.epoch_sha256());
+            self.offered_receiver_epochs
+                .insert(epoch.source().canonical().to_owned(), witness)
+                != Some(witness)
+        });
+        source::offer(
+            source,
+            record,
+            &update.products,
+            &update.retired_groups,
+            update
+                .failure
+                .as_ref()
+                .map(|_| source::Reset::StationProcessingFailed),
+        );
+    }
+
     fn reset_if_needed(&mut self) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
         if generation != self.observed_generation {
@@ -529,6 +569,7 @@ impl StationWorker {
                 source::offer(
                     source,
                     None,
+                    &[],
                     &[],
                     Some(source::Reset::SelectedGenerationChanged),
                 );
@@ -639,34 +680,12 @@ impl StationWorker {
         if let Some(snapshot) = self.checkpoint_snapshot() {
             event["checkpoint_station"] = snapshot;
         }
-        if let Some(reason) = update.motion_failure {
+        if let Some(reason) = &update.motion_failure {
             self.reported_motion_failure = true;
             event["motion_failure"] = json!(reason);
         }
-        if self.publish(event, &update.products)?
-            && let Some(source) = &self.source
-        {
-            let epoch = record.metadata().epoch();
-            let register = !source.failed()
-                && update.failure.is_none()
-                && update.input_observation.as_ref().is_some_and(|input| {
-                    matches!(
-                        input.disposition,
-                        ComponentInputDisposition::AcceptedPending
-                    )
-                })
-                && self
-                    .offered_receiver_epochs
-                    .insert((epoch.source().canonical().to_owned(), epoch.epoch_sha256()));
-            source::offer(
-                source,
-                register.then_some(record),
-                &update.products,
-                update
-                    .failure
-                    .as_ref()
-                    .map(|_| source::Reset::StationProcessingFailed),
-            );
+        if self.publish(event, &update.products)? {
+            self.offer_source(Some(record), &update);
         }
         Ok(())
     }
@@ -691,6 +710,7 @@ impl StationWorker {
                 let snapshot = self.checkpoint_snapshot();
                 if finish
                     || !update.products.is_empty()
+                    || (!update.retired_groups.is_empty() && self.source.is_some())
                     || update.failure.is_some()
                     || (update.motion_failure.is_some() && !self.reported_motion_failure)
                     || snapshot.is_some()
@@ -699,22 +719,12 @@ impl StationWorker {
                     if let Some(snapshot) = snapshot {
                         event["checkpoint_station"] = snapshot;
                     }
-                    if let Some(reason) = update.motion_failure {
+                    if let Some(reason) = &update.motion_failure {
                         self.reported_motion_failure = true;
                         event["motion_failure"] = json!(reason);
                     }
-                    if self.publish(event, &update.products)?
-                        && let Some(source) = &self.source
-                    {
-                        source::offer(
-                            source,
-                            None,
-                            &update.products,
-                            update
-                                .failure
-                                .as_ref()
-                                .map(|_| source::Reset::StationProcessingFailed),
-                        );
+                    if self.publish(event, &update.products)? {
+                        self.offer_source(None, &update);
                     }
                 }
             }
@@ -1606,7 +1616,7 @@ pub async fn run_with_options(
             station_motion: options.station_motion,
             direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
             source: regional_source.as_ref().map(|run| run.dispatch.clone()),
-            offered_receiver_epochs: BTreeSet::new(),
+            offered_receiver_epochs: BTreeMap::new(),
             reported_motion_failure: false,
             checkpoint_progress: initial_snapshot
                 .map(|snapshot| snapshot["runtime"]["working_state"]["closed_progress"].clone()),

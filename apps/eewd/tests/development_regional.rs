@@ -1492,6 +1492,137 @@ async fn finite_provider_workers_keep_all_supported_physical_stations() -> Resul
 }
 
 #[tokio::test]
+async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wire()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"]
+        .as_array_mut()
+        .ok_or("connections")?
+        .truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .ok_or("profiles")?
+        .truncate(1);
+    config["stations"]
+        .as_array_mut()
+        .ok_or("stations")?
+        .truncate(1);
+
+    let epochs = [
+        (
+            "original",
+            r#"startDate="2016-01-01T00:00:00Z" endDate="2017-01-10T00:00:01Z""#,
+        ),
+        ("successor", r#"startDate="2017-01-10T00:00:01Z""#),
+    ];
+    let mut metadata_refs = Vec::new();
+    for (name, epoch) in epochs {
+        let xml = metadata("2000", name).replace(
+            r#"locationCode="00" startDate="2016-01-01T00:00:00Z""#,
+            &format!(r#"locationCode="00" {epoch}"#),
+        );
+        let original = root.path().join(format!("{name}.xml"));
+        fs::write(&original, &xml)?;
+        let mut entry = config["metadata"][0].clone();
+        entry["path"] = json!(original);
+        entry["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
+        metadata_refs.push(entry);
+    }
+    config["metadata"] = json!(metadata_refs);
+    let source_config = root.path().join("source.json");
+    let bytes = serde_json::to_vec(&regional_fixture::source_config())?;
+    fs::write(&source_config, &bytes)?;
+    config["verified_source"] = json!({
+        "path":source_config,"sha256":format!("{:x}",Sha256::digest(bytes)),
+        "authority":"authored.regional.receiver-transition",
+    });
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+
+    let packets = frames(&STATIONS[..1], 2)?;
+    let late = frame(STATIONS[0], "HHZ", 0, 7, 0)?;
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let observed = journal.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        for packet in &packets[..3] {
+            stream.write_all(packet).await?;
+        }
+        wait_for_station_motion(&observed, &STATIONS[..1]).await?;
+        for packet in &packets[3..] {
+            stream.write_all(packet).await?;
+        }
+        stream.write_all(&late).await?;
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let rows = fs::read_to_string(&observed).unwrap_or_default();
+                if rows
+                    .lines()
+                    .filter(|line| line.contains("\"record_type\":\"station_delivery\""))
+                    .count()
+                    == 7
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            station_motion: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    let source = &result["verified_source"];
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(result["connections"][0]["read_back_verified_records"], 7);
+    assert_eq!(source["processing"]["registered_epochs"], 3);
+    assert_eq!(source["journal_terminal_state"], "closed");
+    assert_eq!(source["refused_batches"], 0);
+    assert!(source["failure"].is_null());
+    let journal = fs::read_to_string(journal)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        journal
+            .iter()
+            .filter(|entry| entry["record_type"] == "metadata_group_retired")
+            .count(),
+        1
+    );
+    let late = journal
+        .iter()
+        .find(|entry| entry["normalization"]["transport_sequence"] == 7)
+        .ok_or("late verified input")?;
+    assert_eq!(
+        late["input_observation"]["disposition"]["disposition"],
+        "late"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "explicit sustained authored six-station source fit through the regional transport"]
 #[expect(
     clippy::print_stdout,

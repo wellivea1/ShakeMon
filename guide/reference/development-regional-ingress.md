@@ -75,6 +75,9 @@ The regional source worker retains exact pick witnesses for the configured
 observation window starting at each original pick's monotonic availability.
 Picks whose original windows have closed are withheld. The current witness
 count, fitting work and finite run retain their configured bounds.
+The worker drops receiver context when the native station closes the exact
+superseded metadata group. Already admitted source observations retain their
+original metadata pins, and other stations keep their receiver context.
 
 ## Descriptor
 

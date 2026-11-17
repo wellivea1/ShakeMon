@@ -5,7 +5,9 @@ use super::{
     error,
 };
 use crate::scenario::ScheduledProduct;
-use eew_core::{Clock, ClockReading, NormalizedWaveformRecord};
+use eew_core::{
+    Clock, ClockReading, ComponentGroupKey, ComponentGroupRetirement, NormalizedWaveformRecord,
+};
 use eew_domain::{ContentHash, EvidenceClass, MonotonicTimestamp, UtcTimestamp};
 use eew_ingest::AdmittedChannelEpoch;
 use eew_products::{
@@ -52,6 +54,7 @@ struct Epoch {
     admitted: AdmittedChannelEpoch,
     registered: ClockReading,
     normalization: serde_json::Value,
+    regional_group: Option<ComponentGroupKey>,
 }
 struct Candidate {
     product: ProductEnvelope,
@@ -71,7 +74,7 @@ pub struct Publisher {
     pipeline: String,
     candidates: BTreeMap<String, Candidate>,
     picks: BTreeMap<String, PickWitness>,
-    bounded_regional_picks: bool,
+    regional_input_retention: bool,
     epochs: BTreeMap<(String, ContentHash), Epoch>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
@@ -99,7 +102,7 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_pick_retention(producer, bytes, authority, start, false)
+        Self::with_input_retention(producer, bytes, authority, start, false)
     }
 
     pub fn new_regional(
@@ -108,15 +111,15 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_pick_retention(producer, bytes, authority, start, true)
+        Self::with_input_retention(producer, bytes, authority, start, true)
     }
 
-    fn with_pick_retention(
+    fn with_input_retention(
         producer: &ProducerIdentity,
         bytes: &[u8],
         authority: &str,
         start: UtcTimestamp,
-        bounded_regional_picks: bool,
+        regional_input_retention: bool,
     ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES || authority.is_empty() || authority.len() > 256 {
             return Err(error("live source configuration/authority capacity"));
@@ -132,8 +135,8 @@ impl Publisher {
         let hash = ContentHash::from_bytes(
             Sha256::digest(
                 serde_json::to_vec(&(
-                    if bounded_regional_picks {
-                        "eew-backend/live-system-source/2/regional-pick-window"
+                    if regional_input_retention {
+                        "eew-backend/live-system-source/3/regional-closed-receiver-groups"
                     } else {
                         "eew-backend/live-system-source/1"
                     },
@@ -194,7 +197,7 @@ impl Publisher {
             pipeline,
             candidates: BTreeMap::new(),
             picks: BTreeMap::new(),
-            bounded_regional_picks,
+            regional_input_retention,
             epochs: BTreeMap::new(),
             last_monotonic: None,
             invalidated: false,
@@ -219,13 +222,18 @@ impl Publisher {
         }
         let epoch = record.metadata().epoch();
         let key = (epoch.source().canonical().to_owned(), epoch.epoch_sha256());
+        let regional_group = self
+            .regional_input_retention
+            .then(|| ComponentGroupKey::for_record(record).map_err(error))
+            .transpose()?;
         if let Some(existing) = self.epochs.get(&key) {
             if existing.admitted != *epoch {
                 return Err(error("live source metadata epoch rewrite"));
             }
-            return Ok(());
-        }
-        if self.epochs.len() >= MAX_EPOCHS {
+            if existing.regional_group == regional_group {
+                return Ok(());
+            }
+        } else if self.epochs.len() >= MAX_EPOCHS {
             return Err(capacity("live source metadata capacity"));
         }
         self.epochs.insert(
@@ -234,10 +242,35 @@ impl Publisher {
                 admitted: epoch.clone(),
                 registered: clock.now()?,
                 normalization: serde_json::to_value(record.summary()).map_err(error)?,
+                regional_group,
             },
         );
         self.summary.registered_epochs = self.epochs.len();
         Ok(())
+    }
+
+    /// Retire receiver context tied to the station's exact closed metadata
+    /// group. Accepted source observations retain their original typed pins.
+    pub fn retire_regional_receiver_group(&mut self, retirement: &ComponentGroupRetirement) {
+        let mut removed = std::collections::BTreeSet::new();
+        self.epochs.retain(|(source, hash), epoch| {
+            if epoch.regional_group.as_ref() == Some(&retirement.group) {
+                removed.insert((source.clone(), hash.to_hex()));
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            self.candidates.retain(|_, candidate| {
+                let stream = &candidate.payload.stream;
+                !removed.contains(&(
+                    stream.canonical_source.clone(),
+                    stream.metadata_epoch.clone(),
+                ))
+            });
+        }
+        self.summary.registered_epochs = self.epochs.len();
     }
 
     fn admit_pick(
@@ -254,12 +287,12 @@ impl Publisher {
             self.state.output.summary.duplicate_references += 1;
             return Ok(None);
         }
-        if !self.bounded_regional_picks && self.picks.len() >= MAX_PICKS {
+        if !self.regional_input_retention && self.picks.len() >= MAX_PICKS {
             return Err(capacity("live source original pick capacity"));
         }
         let pick: PhasePick = serde_json::from_value(product.payload.clone()).map_err(error)?;
         pick.validate().map_err(error)?;
-        let retain_until = if self.bounded_regional_picks {
+        let retain_until = if self.regional_input_retention {
             let timing = pick
                 .timing
                 .as_ref()
@@ -508,7 +541,7 @@ impl Publisher {
         self.state.output.summary.observations_evicted += before - self.state.observations.len();
         self.candidates
             .retain(|_, c| started.monotonic < c.deadline);
-        if self.bounded_regional_picks {
+        if self.regional_input_retention {
             self.picks.retain(|_, pick| {
                 pick.retain_until
                     .is_none_or(|deadline| started.monotonic < deadline)

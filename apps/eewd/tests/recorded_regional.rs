@@ -459,6 +459,103 @@ fn metadata_retirement_exceeds_the_original_cap_without_resetting_an_independent
 }
 
 #[test]
+#[ignore = "explicit authored source receiver retirement beyond the original epoch limit"]
+fn source_receiver_epochs_follow_closed_native_metadata_groups() -> Result<(), Box<dyn Error>> {
+    use eew_backend::source::live::Publisher;
+
+    const DOCUMENTS: u8 = 87;
+    let root = TempDir::new()?;
+    let a = Arc::new(FilesystemCaptureStorage::new(root.path().join("a"))?);
+    let b = Arc::new(FilesystemCaptureStorage::new(root.path().join("b"))?);
+    let original = snapshot(&metadata("2000", "independent original document"))?;
+    let assignments = vec![
+        (SeedLinkStationKey::new("XF", STATIONS[0])?, "a".to_owned()),
+        (SeedLinkStationKey::new("XF", STATIONS[1])?, "b".to_owned()),
+    ];
+    let producer = producer()?;
+    let mut native =
+        RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?;
+    let config = serde_json::to_vec(&regional_fixture::source_config())?;
+    let origin = clock(0)?.utc.utc();
+    let mut source =
+        Publisher::new_regional(&producer, &config, "authored.regional.retirement", origin)?;
+    let mut legacy = Publisher::new(&producer, &config, "authored.regional.retirement", origin)?;
+    let mut a_ingress = connection("a", a.root())?.ingress()?;
+    let mut b_ingress = connection("b", b.root())?.ingress()?;
+    let mut original_witnesses = Vec::new();
+    let mut previous_modes_refused = false;
+    let mut retired = 0;
+    for second in 0..DOCUMENTS {
+        let current = snapshot(&metadata("2000", &format!("authored-doc-{second}")))?;
+        let cut = clock(u64::from(second) * 1_000_000_000)?;
+        let reading = ManualClock::new(cut.utc, cut.monotonic);
+        for (id, station, storage, ingress, xml) in [
+            ("a", STATIONS[0], &a, &mut a_ingress, &current),
+            ("b", STATIONS[1], &b, &mut b_ingress, &original),
+        ] {
+            if id == "b" && second > 0 {
+                continue;
+            }
+            for (index, channel) in CHANNELS.iter().enumerate() {
+                let seq = u64::from(second) * 3 + u64::try_from(index)? + 1;
+                let input = capture(
+                    storage,
+                    id,
+                    station,
+                    seq,
+                    frame(station, channel, second, seq, 0)?,
+                    "authored-receiver-epochs",
+                )?;
+                let record = Arc::new(ingress.admit_verified(&input, &[xml])?.record);
+                let update = native.ingest(id, record.clone(), &reading)?;
+                assert!(update.failure.is_none());
+                assert!(matches!(
+                    update.input_observation.as_ref().map(|o| &o.disposition),
+                    Some(eew_core::ComponentInputDisposition::AcceptedPending)
+                ));
+                for (closed, _) in &update.retired_groups {
+                    assert_eq!(closed.group.station(), STATIONS[0]);
+                    source.retire_regional_receiver_group(closed);
+                    retired += 1;
+                }
+                source.register(&record, &reading)?;
+                if !previous_modes_refused && let Err(error) = legacy.register(&record, &reading) {
+                    assert!(matches!(
+                        error,
+                        eew_backend::BackendError::DevelopmentSourceCapacity { .. }
+                    ));
+                    previous_modes_refused = true;
+                }
+                if id == "b" {
+                    original_witnesses.push(record);
+                }
+            }
+        }
+        let release = clock(u64::from(second) * 1_000_000_000 + 500_000_000)?;
+        let reading = ManualClock::new(release.utc, release.monotonic);
+        for (_, update) in native.advance(&reading, false)? {
+            assert!(update.failure.is_none());
+            for (closed, _) in &update.retired_groups {
+                assert_eq!(closed.group.station(), STATIONS[0]);
+                source.retire_regional_receiver_group(closed);
+                retired += 1;
+            }
+        }
+        assert_eq!(source.summary.registered_epochs, 6);
+    }
+    assert!(previous_modes_refused);
+    assert_eq!(legacy.summary.registered_epochs, 256);
+    assert_eq!(retired, usize::from(DOCUMENTS) - 1);
+    let end = clock(u64::from(DOCUMENTS) * 1_000_000_000)?;
+    let end = ManualClock::new(end.utc, end.monotonic);
+    for original in original_witnesses {
+        source.register(&original, &end)?;
+        assert_eq!(source.summary.registered_epochs, 6);
+    }
+    Ok(())
+}
+
+#[test]
 fn working_motion_withdraws_only_the_selected_cut_and_reopens_retired_metadata_at_new_time()
 -> Result<(), Box<dyn Error>> {
     use eew_protocol::{Lifecycle, ProductKind};

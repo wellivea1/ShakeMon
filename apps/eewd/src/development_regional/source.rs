@@ -4,7 +4,7 @@ use std::{path::Path, sync::Arc};
 
 use anyhow::{Result, ensure};
 use eew_backend::{live_station::motion, source::live::Publisher};
-use eew_core::{Clock, ClockReading, NormalizedWaveformRecord};
+use eew_core::{Clock, ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord};
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProductKind, Sha256Hex};
 use serde_json::{Value, json};
 
@@ -31,6 +31,7 @@ pub(super) type Run = derived::Run<Source>;
 pub(super) struct Work {
     record: Option<Arc<NormalizedWaveformRecord>>,
     products: Vec<ProductEnvelope>,
+    retirements: Vec<ComponentGroupRetirement>,
     reset: Option<Reset>,
 }
 
@@ -44,6 +45,7 @@ pub(super) fn offer(
     dispatch: &Dispatch,
     record: Option<Arc<NormalizedWaveformRecord>>,
     products: &[ProductEnvelope],
+    retirements: &[(ComponentGroupRetirement, usize)],
     reset: Option<Reset>,
 ) {
     let products = products.iter().filter(|product| {
@@ -52,10 +54,18 @@ pub(super) fn offer(
             ProductKind::DetectionObservation | ProductKind::PhasePick
         )
     });
-    if reset.is_some() || record.is_some() || products.clone().next().is_some() {
+    if reset.is_some()
+        || record.is_some()
+        || !retirements.is_empty()
+        || products.clone().next().is_some()
+    {
         dispatch.offer(Work {
             record,
             products: products.cloned().collect(),
+            retirements: retirements
+                .iter()
+                .map(|(closed, _)| closed.clone())
+                .collect(),
             reset,
         });
     }
@@ -104,7 +114,9 @@ impl derived::Input for Work {
                 .len()
                 .saturating_add(record.original_samples().len().saturating_mul(16))
         });
-        Ok(record_bytes.saturating_add(derived::product_bytes(&self.products)?))
+        Ok(record_bytes
+            .saturating_add(derived::product_bytes(&self.products)?)
+            .saturating_add(serde_json::to_vec(&self.retirements)?.len()))
     }
 
     fn withdrawal_trigger(&self) -> Option<&'static str> {
@@ -125,6 +137,9 @@ impl derived::Track for Source {
         let Some(work) = work else {
             return Ok(self.0.update(&[], clock)?);
         };
+        for retirement in &work.retirements {
+            self.0.retire_regional_receiver_group(retirement);
+        }
         if work.reset.is_some() {
             self.0.invalidate();
             return Ok(self.0.update(&[], clock)?);
