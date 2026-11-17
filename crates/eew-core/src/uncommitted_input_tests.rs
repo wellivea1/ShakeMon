@@ -247,9 +247,10 @@ fn planned_input_has_no_receipt_and_default_dsp_refusal_preserves_state()
 async fn shadow_dsp_before_any_capture_matches_later_verified_values_and_stays_uncommitted()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
-    let storage = Arc::new(FilesystemCaptureStorage::new(root.path().join("raw"))?);
-    // This current-thread runtime polls the capture worker only when the test
-    // yields. All bounded offers and real DSP complete before the first write.
+    // Hold the first real disk write while the independent DSP lane advances.
+    let (storage, release) = crate::pipeline::tests::BlockingStorage::new(
+        FilesystemCaptureStorage::new(root.path().join("raw"))?,
+    );
     let capture_lane = GroundworkPipeline::start(storage.clone(), 96, 2048)?;
     let client = capture_lane.client();
     let mut attempts = Vec::new();
@@ -305,6 +306,7 @@ async fn shadow_dsp_before_any_capture_matches_later_verified_values_and_stays_u
         storage.list_file_names()?.is_empty(),
         "no capture may precede the shadow DSP result"
     );
+    drop(release);
     for attempt in &mut attempts {
         let plan = attempt.plan().clone();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
