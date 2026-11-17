@@ -30,6 +30,30 @@ closed. An interrupted or failed drain leaves the terminal state unconfirmed.
 An absent result also leaves completion unknown. Cold native progress can start
 a fresh motion episode with a new run authority and fresh signal history.
 
+## Regional observed-motion grids
+
+With verified station motion selected, the descriptor can also include
+`"verified_direct_motion": {"path": "ABSOLUTE_CONFIG_PATH", "sha256":
+"ORIGINAL_CONFIG_SHA256", "authority": "FINITE_RUN_AUTHORITY",
+"maximum_cell_comparisons": 50000000}`. Use the existing direct-motion grid
+configuration for spatial support and data-age bounds. The comparison bound is
+positive and at most 50 million. The daemon retains the original configuration
+bytes in the primary run directory.
+
+The projector takes station-motion revisions after admission to the ordered
+station journal and uses the same run's monotonic clock. The raw records have
+already passed capture verification. Journal admission precedes final durable
+confirmation of station products. Each grid retains its original station
+product identities and payload hashes.
+
+Projection runs off the station workers with 16 pending batches, one in flight,
+a 16 MiB shared payload budget and a two-second queue residence ceiling. The
+separate `regional-direct-motion.journal` retains grid revisions and final
+withdrawals. Projection pressure stops this track and withdraws its last
+admitted grids while station processing continues. The run reports an
+unconfirmed terminal state if the clock or grid journal cannot confirm closure.
+Data-age qualification, warnings and protective action remain disabled.
+
 ## Descriptor
 
 The strict JSON schema identity is `eew.development-regional/1`. Unknown fields

@@ -5,6 +5,7 @@
 //! adapter establishes the regional consumer, not continuous or latency evidence.
 
 mod direct_motion;
+pub(crate) use direct_motion::Selection as DirectMotionSelection;
 mod failover;
 mod policy;
 mod series;

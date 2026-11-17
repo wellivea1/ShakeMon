@@ -6,6 +6,7 @@
 
 mod checkpoint;
 mod journal_segments;
+mod nowcast;
 mod predecessor;
 mod shadow;
 pub use predecessor::PredecessorInput;
@@ -46,7 +47,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::{
-    recorded_regional::{Metadata, Station, load_snapshots, read_bounded},
+    recorded_regional::{DirectMotionSelection, Metadata, Station, load_snapshots, read_bounded},
     regional_station::{RegionalDeliveryDisposition, RegionalStationRuntime},
 };
 
@@ -70,6 +71,8 @@ pub struct RegionalConfig {
     pub metadata: Vec<Metadata>,
     pub metadata_rights_reference: String,
     pub station_queue_capacity: usize,
+    #[serde(default)]
+    verified_direct_motion: Option<DirectMotionSelection>,
 }
 
 #[derive(Deserialize)]
@@ -442,6 +445,7 @@ struct StationWorker {
     authority: Arc<Authority>,
     working_retirement: bool,
     station_motion: bool,
+    direct_motion: Option<nowcast::Dispatch>,
     reported_motion_failure: bool,
     checkpoint_progress: Option<Value>,
     unknown_tail: Vec<predecessor::UnknownTailFloor>,
@@ -478,6 +482,9 @@ impl StationWorker {
         }
         if admitted && self.station_motion {
             self.runtime.admit_journal_motion(&self.key, products)?;
+            if let Some(direct_motion) = &self.direct_motion {
+                direct_motion.offer(products);
+            }
         }
         Ok(())
     }
@@ -1245,6 +1252,15 @@ pub async fn run_with_options(
         "verified regional station motion requires native working-state mode"
     );
     ensure!(
+        config.verified_direct_motion.is_none() || options.station_motion,
+        "verified regional direct motion requires selected verified station motion"
+    );
+    let direct_config = config
+        .verified_direct_motion
+        .as_ref()
+        .map(|selection| selection.read().map(|bytes| (selection, bytes)))
+        .transpose()?;
+    ensure!(
         predecessor.is_none() || working_retirement,
         "regional predecessor requires native working-state mode"
     );
@@ -1325,6 +1341,9 @@ pub async fn run_with_options(
         })
         .collect::<Result<Vec<_>>>()?;
     let primary = groups[0].diagnostics.clone();
+    if let Some((_, bytes)) = &direct_config {
+        primary.write_immutable(nowcast::CONFIG_NAME, bytes)?;
+    }
     // Retain original metadata bytes alongside their pinned descriptor provenance.
     for (index, metadata) in config.metadata.iter().enumerate() {
         let bytes = read_bounded(
@@ -1417,10 +1436,14 @@ pub async fn run_with_options(
     if let Some(authority) = &motion_authority {
         header["verified_station_motion"] = json!({"authority":authority,"input":"verified original capture","publication":"station generation and ordered journal acceptance","clock":"finite host UTC and monotonic processing, source accuracy unknown"});
     }
+    if let Some((selection, bytes)) = &direct_config {
+        header["verified_direct_motion"] = nowcast::declaration(selection, bytes);
+    }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes = BTreeMap::new();
     let mut workers = Vec::new();
+    let mut regional_direct = None;
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
         let (sender, receiver) = mpsc::channel(config.station_queue_capacity);
@@ -1460,6 +1483,25 @@ pub async fn run_with_options(
         if let Some(authority) = &motion_authority {
             runtime.enable_journal_motion(authority, started_at.utc.utc())?;
         }
+        if let Some((selection, bytes)) = &direct_config
+            && regional_direct.is_none()
+        {
+            let summary = runtime
+                .summaries()
+                .pop()
+                .and_then(|station| station.motion)
+                .context("verified regional station motion configuration unavailable")?;
+            regional_direct = Some(nowcast::Run::start(
+                run_directory,
+                minimum_free,
+                &producer,
+                selection,
+                bytes,
+                started_at,
+                &summary.configuration_sha256,
+                clock.clone(),
+            )?);
+        }
         let worker = StationWorker {
             key: key.clone(),
             selected: station.selected_connection.clone(),
@@ -1475,6 +1517,7 @@ pub async fn run_with_options(
             authority: authority.clone(),
             working_retirement,
             station_motion: options.station_motion,
+            direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
             reported_motion_failure: false,
             checkpoint_progress: initial_snapshot
                 .map(|snapshot| snapshot["runtime"]["working_state"]["closed_progress"].clone()),
@@ -1559,6 +1602,7 @@ pub async fn run_with_options(
             }
         }
     }
+    let direct_finish = regional_direct.map(|run| tokio::spawn(run.finish()));
     let mut closed_progress_witnesses = Vec::new();
     let mut unknown_tail_witnesses = restored.as_ref().map_or_else(Vec::new, |progress| {
         progress
@@ -1667,6 +1711,14 @@ pub async fn run_with_options(
             "journal_terminal_state":if all_heads_closed {"closed"} else {"unconfirmed"},
             "motion_state_restored":false,
             "warning_capability":false});
+    }
+    if let Some(finish) = direct_finish {
+        result["verified_direct_motion"] = finish.await.unwrap_or_else(|_| {
+            json!({
+                "failure":"regional direct motion finalization outcome unknown",
+                "journal_terminal_state":"unconfirmed","warning_capability":false,
+            })
+        });
     }
     if options.checkpoint || predecessor_provenance.is_some() || options.station_motion {
         ensure!(

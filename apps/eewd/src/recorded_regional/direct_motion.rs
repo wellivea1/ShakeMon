@@ -15,11 +15,11 @@ use super::{RecordOutput, RecordedHost, read_track_configuration};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     path: PathBuf,
     sha256: String,
-    authority: String,
-    maximum_cell_comparisons: u64,
+    pub(crate) authority: String,
+    pub(crate) maximum_cell_comparisons: u64,
 }
 
 impl Selection {
@@ -68,7 +68,7 @@ impl Track {
         );
         let authority =
             ContentHash::from_bytes(Sha256::digest(selection.authority.as_bytes()).into());
-        let publisher = nowcast::Publisher::new_recorded(
+        let publisher = nowcast::Publisher::new_bounded_regional(
             producer,
             bytes,
             authority,
@@ -158,7 +158,7 @@ impl Track {
             .collect::<Vec<_>>();
         Ok(self
             .publisher
-            .withdraw_recorded(&confirmed, reading, reason)?)
+            .withdraw_published(&confirmed, reading, reason)?)
     }
 
     fn emit(

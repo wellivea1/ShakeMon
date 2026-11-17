@@ -1231,31 +1231,40 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
 #[tokio::test]
 async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failure()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false, false, None, false).await
+    run_daemon_case(false, false, None, false, None).await
 }
 
 #[tokio::test]
 async fn explicit_working_policy_uses_the_actual_provider_consumer_without_restart_authority()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(true, false, None, false).await
+    run_daemon_case(true, false, None, false, None).await
 }
 
 #[tokio::test]
 async fn real_acquisition_reports_shadow_dsp_and_real_capture_outcomes()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false, true, None, false).await
+    run_daemon_case(false, true, None, false, None).await
 }
 
 #[tokio::test]
 async fn both_regional_journals_rotate_without_changing_capture_or_science_routes()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false, true, Some(64 * 1024), false).await
+    run_daemon_case(false, true, Some(64 * 1024), false, None).await
 }
 
 #[tokio::test]
 async fn verified_motion_journal_withdraws_the_confirmed_generation_only()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(true, false, None, true).await
+    run_daemon_case(true, false, None, true, None).await
+}
+
+#[tokio::test]
+async fn verified_regional_direct_motion_retains_station_lineage_and_scopes_pressure()
+-> Result<(), Box<dyn Error>> {
+    for comparisons in [100_000, 18] {
+        run_daemon_case(true, false, None, true, Some(comparisons)).await?;
+    }
+    Ok(())
 }
 
 async fn wait_for_station_motion(journal: &Path, stations: &[&str]) -> Result<(), PeerError> {
@@ -1376,11 +1385,29 @@ async fn run_daemon_case(
     shadow_dsp: bool,
     journal_segment_bytes: Option<usize>,
     station_motion: bool,
+    direct_comparisons: Option<u64>,
 ) -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
     let path = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
+    if let Some(maximum_cell_comparisons) = direct_comparisons {
+        let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let original = root.path().join("original-nowcast.json");
+        let bytes = serde_json::to_vec(&json!({
+            "grid": {"grid_id":"authored-live-nowcast","crs":"EPSG:4326","rows":3,"columns":3,
+                "min_latitude_deg":33.95,"max_latitude_deg":34.10,
+                "min_longitude_deg":-118.1,"max_longitude_deg":-117.9},
+            "radius_km":35.0,"extrapolation_radius_km":10.0,"decay_exponent":1.0,
+            "maximum_data_age_nanos":60_000_000_000_u64,
+        }))?;
+        fs::write(&original, &bytes)?;
+        descriptor["verified_direct_motion"] = json!({
+            "path":original,"sha256":format!("{:x}",Sha256::digest(&bytes)),
+            "authority":"authored.regional.direct","maximum_cell_comparisons":maximum_cell_comparisons,
+        });
+        fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    }
     let a_frames = frames(&STATIONS[..3], 1)?;
     let b_frames = frames(&STATIONS[3..], 2)?;
     let journal_path = root.path().join("runs/a/regional.jsonl");
@@ -1505,6 +1532,13 @@ async fn run_daemon_case(
         &result["journal"],
         journal_segment_bytes,
     )?;
+    if journal_segment_bytes.is_some() {
+        assert!(
+            result["journal"]["segments"]["completed_segments"]
+                .as_array()
+                .is_some_and(|receipts| receipts.len() > 1)
+        );
+    }
     assert_eq!(
         lines.last().ok_or("journal end")?["record_type"],
         "finalization"
@@ -1554,6 +1588,11 @@ async fn run_daemon_case(
         assert_eq!(loss_terminals, STATIONS[..3].iter().copied().collect());
     } else {
         assert!(result.get("verified_station_motion").is_none());
+    }
+    if let Some(limit) = direct_comparisons {
+        check_direct_motion(root.path(), &result, &lines, limit)?;
+    } else {
+        assert!(result.get("verified_direct_motion").is_none());
     }
     assert_eq!(
         lines[0]["schema_version"],
@@ -1651,6 +1690,13 @@ async fn run_daemon_case(
             &result["shadow_dsp"]["journal"],
             journal_segment_bytes,
         )?;
+        if journal_segment_bytes.is_some() {
+            assert!(
+                result["shadow_dsp"]["journal"]["segments"]["completed_segments"]
+                    .as_array()
+                    .is_some_and(|receipts| receipts.len() > 1)
+            );
+        }
         assert_eq!(shadow[0]["selection"], *selection);
         let mut offered = std::collections::BTreeMap::new();
         for entry in &shadow {
@@ -1712,6 +1758,107 @@ async fn run_daemon_case(
     Ok(())
 }
 
+fn check_direct_motion(
+    root: &Path,
+    result: &Value,
+    station_rows: &[Value],
+    limit: u64,
+) -> Result<(), Box<dyn Error>> {
+    use eew_protocol::{Lifecycle, ProductEnvelope, ProductKind};
+    use std::collections::BTreeMap;
+
+    let selection = &station_rows[0]["verified_direct_motion"];
+    let report = &result["verified_direct_motion"];
+    let root = root.join("runs/a");
+    assert_eq!(selection["maximum_cell_comparisons"], limit);
+    let bytes = fs::read(root.join("regional-direct-motion-config.json"))?;
+    assert_eq!(
+        selection["original_config_sha256"],
+        format!("{:x}", Sha256::digest(&bytes))
+    );
+    assert_eq!(report["journal_terminal_state"], "closed", "{report:#}");
+    assert_eq!(report["warning_capability"], false);
+    assert!(
+        report["processing"]["cell_comparisons"]
+            .as_u64()
+            .is_some_and(|n| n <= limit)
+    );
+    if limit == 18 {
+        assert!(
+            report["failure"]
+                .as_str()
+                .is_some_and(|s| s.contains("run comparison capacity"))
+        );
+    } else {
+        assert!(report["failure"].is_null(), "{report:#}");
+        assert_eq!(report["refused_batches"], 0);
+        assert_eq!(report["unprocessed_accepted_batches"], 0);
+    }
+    let grid_rows = journal_rows(
+        &root.join("regional-direct-motion.jsonl"),
+        &report["journal"],
+        Some(8 * 1024 * 1024),
+    )?;
+    assert_eq!(grid_rows[0]["selection"], *selection);
+    let originals: BTreeMap<_, _> = station_rows
+        .iter()
+        .filter_map(|row| row["products"].as_array())
+        .flatten()
+        .filter(|p| p["product_kind"] == "station_ground_motion" && p["lifecycle"] == "active")
+        .map(|p| {
+            (
+                (p["product_id"].as_str(), p["revision"].as_u64()),
+                &p["payload"],
+            )
+        })
+        .collect();
+    let mut heads: BTreeMap<_, ProductEnvelope> = BTreeMap::new();
+    let mut versions = 0;
+    for row in &grid_rows {
+        for raw in row["products"].as_array().into_iter().flatten() {
+            let grid: ProductEnvelope = serde_json::from_value(raw.clone())?;
+            grid.validate()?;
+            assert_eq!(grid.product_kind, ProductKind::GroundMotionGrid);
+            assert_eq!(grid.payload["warning_capability"], false);
+            for parent in grid.payload["inputs"].as_array().ok_or("original inputs")? {
+                let body = originals
+                    .get(&(
+                        parent["motion"]["observation_id"].as_str(),
+                        parent["revision"].as_u64(),
+                    ))
+                    .ok_or("projected motion must appear in the station journal")?;
+                assert_eq!(parent["motion"]["station_id"], body["station_id"]);
+                assert_eq!(
+                    parent["payload_sha256"],
+                    format!("{:x}", Sha256::digest(serde_json::to_vec(body)?)),
+                );
+            }
+            if grid.lifecycle == Lifecycle::Active {
+                versions += 1;
+                heads.insert(grid.product_id.clone(), grid);
+            } else {
+                let prior = heads
+                    .remove(&grid.product_id)
+                    .ok_or("published grid head")?;
+                assert_eq!(prior.revision.next(), Some(grid.revision));
+                assert_eq!(prior.payload, grid.payload);
+            }
+        }
+    }
+    assert!(versions >= 2);
+    assert!(heads.is_empty());
+    if limit == 18 {
+        assert_eq!(versions, 2);
+        assert_eq!(
+            grid_rows.last().ok_or("projection finalization")?["products"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+    }
+    Ok(())
+}
+
 struct CheckedSegment {
     seal: Value,
     rows: Vec<Value>,
@@ -1770,7 +1917,7 @@ fn journal_rows(
     let receipts = state["completed_segments"]
         .as_array()
         .ok_or("journal receipts")?;
-    assert!(receipts.len() > 1);
+    assert!(!receipts.is_empty());
     let mut rows = Vec::new();
     let mut sealed_bytes = 0;
     for (number, receipt) in receipts.iter().enumerate() {

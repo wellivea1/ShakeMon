@@ -53,7 +53,7 @@ pub struct Publisher {
     next_age: Option<(i64, MonotonicTimestamp)>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
-    recorded_maximum_comparisons: Option<u64>,
+    regional_maximum_comparisons: Option<u64>,
     pub summary: Summary,
 }
 
@@ -76,7 +76,7 @@ impl Publisher {
     }
 
     /// Selects a bounded recorded projection with explicitly scoped resource refusal.
-    pub fn new_recorded(
+    pub fn new_bounded_regional(
         producer: &ProducerIdentity,
         bytes: &[u8],
         authority: ContentHash,
@@ -103,7 +103,7 @@ impl Publisher {
         authority: ContentHash,
         start: UtcTimestamp,
         motion_configuration: &str,
-        recorded_maximum_comparisons: Option<u64>,
+        regional_maximum_comparisons: Option<u64>,
     ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(bad("configuration byte capacity"));
@@ -119,7 +119,7 @@ impl Publisher {
                     direct_motion::LIVE_SCHEMA,
                     &original_config_sha256,
                     motion_configuration,
-                    recorded_maximum_comparisons.unwrap_or(MAX_COMPARISONS),
+                    regional_maximum_comparisons.unwrap_or(MAX_COMPARISONS),
                     MAX_COMPUTE_NANOS,
                 ))
                 .map_err(bad)?
@@ -145,7 +145,7 @@ impl Publisher {
             next_age: None,
             last_monotonic: None,
             invalidated: false,
-            recorded_maximum_comparisons,
+            regional_maximum_comparisons,
             summary: Summary {
                 configuration_sha256,
                 original_config_sha256,
@@ -169,7 +169,7 @@ impl Publisher {
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         let confirmed = self
-            .recorded_maximum_comparisons
+            .regional_maximum_comparisons
             .is_some()
             .then(|| self.summary.clone());
         let outcome = self.update_projection(parents, clock);
@@ -288,7 +288,7 @@ impl Publisher {
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| bad("comparison count overflow"))?;
         if self.summary.cell_comparisons.saturating_add(comparisons)
-            > self.recorded_maximum_comparisons.unwrap_or(MAX_COMPARISONS)
+            > self.regional_maximum_comparisons.unwrap_or(MAX_COMPARISONS)
         {
             return Err(self.resource_refusal("run comparison capacity"));
         }
@@ -433,9 +433,9 @@ impl Publisher {
         self.invalidated = true;
     }
 
-    /// Close only the recorded projection's last confirmed published bodies.
+    /// Close only the regional projection's last admitted published bodies.
     /// An unsuccessful update may already have changed internal active state.
-    pub fn withdraw_recorded(
+    pub fn withdraw_published(
         &mut self,
         confirmed: &[ProductEnvelope],
         now: ClockReading,
@@ -451,7 +451,7 @@ impl Publisher {
     }
 
     fn resource_refusal(&self, reason: &str) -> crate::BackendError {
-        if self.recorded_maximum_comparisons.is_some() {
+        if self.regional_maximum_comparisons.is_some() {
             crate::BackendError::DevelopmentDirectMotionCapacity {
                 reason: reason.to_owned(),
             }
@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn pressure_at_the_lease_boundary_counts_only_the_returned_terminal_grids() {
         let (template, parent) = fixture(60_000_000_000);
-        let mut publisher = Publisher::new_recorded(
+        let mut publisher = Publisher::new_bounded_regional(
             &parent.producer,
             template.original_config(),
             ContentHash::from_bytes([3; 32]),
@@ -665,7 +665,7 @@ mod tests {
         assert_eq!(publisher.summary.expiry_products, 0);
         assert_eq!(publisher.summary.cell_comparisons, 8);
         let terminal = publisher
-            .withdraw_recorded(&confirmed, reading, "authored cap")
+            .withdraw_published(&confirmed, reading, "authored cap")
             .unwrap();
         assert_eq!(terminal.len(), 2);
         assert_eq!(publisher.summary.expiry_products, 2);

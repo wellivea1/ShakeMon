@@ -65,6 +65,12 @@ pub(super) struct Summary {
     suffix_outcome_unknown: bool,
 }
 
+impl Summary {
+    pub(super) const fn terminal_confirmed(&self) -> bool {
+        self.terminal_confirmed
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
