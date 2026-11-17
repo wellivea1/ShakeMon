@@ -5,6 +5,7 @@
 //! finalized predecessor; crash-tail and continuous qualification remain open.
 
 mod checkpoint;
+mod journal_segments;
 mod predecessor;
 mod shadow;
 pub use predecessor::PredecessorInput;
@@ -148,10 +149,24 @@ struct Journal {
     sender: synchronous::SyncSender<JournalWork>,
     sealed: Arc<AtomicBool>,
     authority: Arc<Authority>,
+    terminal: Option<Arc<Mutex<Option<Value>>>>,
 }
 
 impl Journal {
     fn emit(&self, value: Value) {
+        // Keep the reserved seal and further queue admission ordered, with no
+        // storage calls while holding the lock.
+        let _guard = match &self.terminal {
+            Some(terminal) => match terminal.lock() {
+                Ok(slot) => Some(slot),
+                Err(_) => {
+                    self.authority
+                        .fail("regional journal terminal state poisoned");
+                    return;
+                }
+            },
+            None => None,
+        };
         if self.sealed.load(Ordering::Acquire) {
             self.authority
                 .fail("regional journal finalized; late result withheld");
@@ -160,6 +175,23 @@ impl Journal {
         if self.sender.try_send(JournalWork::Event(value)).is_err() {
             self.authority
                 .fail("regional journal unavailable or queue capacity exhausted");
+        }
+    }
+
+    fn seal(&self, value: Value) {
+        if let Some(terminal) = &self.terminal {
+            match terminal.lock() {
+                Ok(mut slot) if !self.sealed.load(Ordering::Acquire) => {
+                    *slot = Some(value);
+                    self.sealed.store(true, Ordering::Release);
+                }
+                _ => self
+                    .authority
+                    .fail("regional journal terminal state unavailable"),
+            }
+        } else {
+            self.emit(value);
+            self.sealed.store(true, Ordering::Release);
         }
     }
 
@@ -198,6 +230,36 @@ struct JournalSummary {
     lines_written: u64,
     bytes_written: usize,
     failure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segments: Option<journal_segments::Summary>,
+}
+
+#[derive(Clone, Copy)]
+struct JournalStoragePolicy {
+    minimum_free_bytes: u64,
+    segment_bytes: Option<usize>,
+}
+
+fn start_selected_journal(
+    path: &Path,
+    storage: JournalStoragePolicy,
+    authority: Arc<Authority>,
+    checkpoint: Option<checkpoint::Writer>,
+) -> Result<(Journal, oneshot::Receiver<JournalSummary>)> {
+    if let Some(segment_bytes) = storage.segment_bytes {
+        ensure!(
+            checkpoint.is_none(),
+            "segmented journal has no checkpoint writer"
+        );
+        journal_segments::start(
+            &journal_segments::directory(path),
+            storage.minimum_free_bytes,
+            segment_bytes,
+            authority,
+        )
+    } else {
+        start_journal(path, storage.minimum_free_bytes, authority, checkpoint)
+    }
 }
 
 fn spawn_journal_writer(
@@ -235,6 +297,7 @@ fn start_journal(
         sender,
         sealed: sealed.clone(),
         authority: authority.clone(),
+        terminal: None,
     };
     // A dedicated writer never occupies an async executor or a scientific slot.
     let worker = spawn_journal_writer(move || {
@@ -243,6 +306,7 @@ fn start_journal(
             lines_written: 0,
             bytes_written: 0,
             failure: None,
+            segments: None,
         };
         let mut digest = Sha256::new();
         let mut last_checkpoint = std::time::Instant::now();
@@ -856,7 +920,11 @@ fn prepare(
             start["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
         }
         if options.shadow_dsp {
-            start["shadow_dsp"] = shadow::selection();
+            start["shadow_dsp"] = shadow::selection(options.journal_segment_bytes);
+        }
+        if let Some(segment_bytes) = options.journal_segment_bytes {
+            start["segmented_journal"] =
+                journal_segments::selection("regional.journal", segment_bytes);
         }
         persist(diagnostics.as_ref(), "start.json", &start)?;
         let storage = Arc::new(checkpoint::OwnedStorage::new(
@@ -1076,6 +1144,7 @@ pub async fn run_with_predecessor(
             predecessor,
             checkpoint: false,
             shadow_dsp: false,
+            journal_segment_bytes: None,
         },
     )
     .await
@@ -1087,6 +1156,7 @@ pub struct RegionalRunOptions {
     pub predecessor: Option<PredecessorInput>,
     pub checkpoint: bool,
     pub shadow_dsp: bool,
+    pub journal_segment_bytes: Option<usize>,
 }
 
 pub async fn run_with_options(
@@ -1114,6 +1184,13 @@ pub async fn run_with_options(
         !options.shadow_dsp || (!options.checkpoint && predecessor.is_none()),
         "regional shadow DSP requires a fresh run without checkpoint or predecessor"
     );
+    if let Some(segment_bytes) = options.journal_segment_bytes {
+        ensure!(
+            !options.checkpoint && predecessor.is_none(),
+            "regional journal segmentation requires a fresh run without checkpoint or predecessor"
+        );
+        journal_segments::validate(segment_bytes)?;
+    }
     let restored = predecessor
         .as_ref()
         .map(|input| predecessor::load(input, &config, context, &producer, options.checkpoint))
@@ -1200,6 +1277,10 @@ pub async fn run_with_options(
         .development_capture()
         .context("regional development root")?
         .run_directory();
+    let journal_storage = JournalStoragePolicy {
+        minimum_free_bytes: minimum_free,
+        segment_bytes: options.journal_segment_bytes,
+    };
     let shadow = options
         .shadow_dsp
         .then(|| {
@@ -1207,7 +1288,7 @@ pub async fn run_with_options(
                 &config,
                 &groups,
                 run_directory,
-                minimum_free,
+                journal_storage,
                 snapshots.clone(),
                 clock.clone(),
                 &descriptor,
@@ -1222,9 +1303,9 @@ pub async fn run_with_options(
             "unknown_tail_witnesses":restored.as_ref().map_or_else(Vec::new, |progress| progress.unknown_tail.iter().map(|floor| floor.witness.clone()).collect()),
         }), config.stations.len(),
     ));
-    let (journal, writer) = start_journal(
+    let (journal, writer) = start_selected_journal(
         &run_directory.join("regional.jsonl"),
-        minimum_free,
+        journal_storage,
         authority.clone(),
         checkpoint,
     )?;
@@ -1242,7 +1323,11 @@ pub async fn run_with_options(
         header["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
     }
     if options.shadow_dsp {
-        header["shadow_dsp"] = shadow::selection();
+        header["shadow_dsp"] = shadow::selection(options.journal_segment_bytes);
+    }
+    if let Some(segment_bytes) = options.journal_segment_bytes {
+        header["segmented_journal"] =
+            journal_segments::selection("regional.journal", segment_bytes);
     }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
@@ -1421,15 +1506,14 @@ pub async fn run_with_options(
         }
     }
     let shadow_result = if let Some(finish) = shadow_finish {
-        Some(finish.await.unwrap_or_else(
-            |error| json!({"file":shadow::JOURNAL_FILE, "shadow_failure":error.to_string()}),
-        ))
+        Some(finish.await.unwrap_or_else(|error| {
+            shadow::failure_result(&error, options.journal_segment_bytes.is_some())
+        }))
     } else {
         None
     };
     let completed_at = clock.now().ok();
-    journal.emit(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
-    journal.sealed.store(true, Ordering::Release);
+    journal.seal(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
     drop(journal);
     let journal = finish_journal(writer, &authority, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT).await;
     let status = if authority.failure().is_some()
@@ -1445,6 +1529,10 @@ pub async fn run_with_options(
         result["qualification"] = json!(
             "finite development transport; verified capture gates native station processing and durable resume; separate bounded provisional DSP diagnostics may run before acknowledgement; host receipt UTC unqualified and disconnect loss unknown; no continuous, failover, phase, source, latency or warning qualification"
         );
+    }
+    if let Some(segment_bytes) = options.journal_segment_bytes {
+        result["segmented_journal"] =
+            journal_segments::selection("regional.journal", segment_bytes);
     }
     if working_retirement {
         result["schema_version"] = json!("eew.development-regional.result/2");
@@ -1554,7 +1642,7 @@ mod tests {
         Ok(())
     }
 
-    fn authority() -> Arc<Authority> {
+    pub(super) fn authority() -> Arc<Authority> {
         let (stop, _) = watch::channel(false);
         Arc::new(Authority {
             failure: Mutex::new(None),
@@ -1572,6 +1660,7 @@ mod tests {
             sender,
             sealed: Arc::new(AtomicBool::new(false)),
             authority: authority.clone(),
+            terminal: None,
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1608,6 +1697,7 @@ mod tests {
                 lines_written: 0,
                 bytes_written: 0,
                 failure: None,
+                segments: None,
             }
         })?;
         started.recv_timeout(Duration::from_secs(2))?;
@@ -1697,6 +1787,7 @@ mod tests {
             sender,
             sealed: Arc::new(AtomicBool::new(false)),
             authority: authority.clone(),
+            terminal: None,
         };
         let mut routes = BTreeMap::new();
         let mut receivers = Vec::new();
@@ -1776,6 +1867,7 @@ mod tests {
             sender,
             sealed: Arc::new(AtomicBool::new(false)),
             authority: failed.clone(),
+            terminal: None,
         };
         journal.emit(json!({"ordinal":1}));
         journal.emit(json!({"ordinal":2}));

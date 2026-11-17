@@ -194,3 +194,26 @@ diagnostic journal has its own bounded queue and storage limits. Its failure is
 visible in the shadow summary. A shared clock or raw integrity failure can
 invalidate the whole run. No provisional output can issue warnings or drive
 protective action.
+
+## Segmented diagnostics
+
+For a fresh run, `--regional-journal-segment-bytes 8388608` selects immutable
+numbered journals with an 8 MiB data-file ceiling. Choose a ceiling between
+8 KiB and 56 MiB. The run's immutable start records identify the layout in
+the primary run directory. The native journal uses `regional.journal`.
+When shadow DSP is selected, it uses its own `shadow-dsp.journal`.
+
+Each journal keeps the 64 MiB aggregate byte ceiling and reserves up to 8 MiB
+for a separate `finalization.jsonl`. The data-file count is capped at 63.
+The writer checks the existing free-space floor with space reserved for the
+terminal record. Queue pressure, exhausted space, an oversized event or an
+unconfirmed write remain visible as a failure or unknown suffix. The terminal
+record has a reserved queue slot and records the confirmed prefix and any
+observed drops. The daemon retains the ordinary run-level `result.json`.
+
+A `segment_seal` records ordinal, event count, byte length and SHA-256 of the
+exact JSONL event bytes that precede it. Completed files are promoted
+individually. Readers can verify those files after an interruption even when
+the run's finalization is missing. The single-file checkpoint and predecessor
+options require their existing layout. Segmentation leaves the authorized
+provider duration, capture limits, and storage stop floor in force.

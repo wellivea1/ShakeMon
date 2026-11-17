@@ -58,6 +58,10 @@ struct Cli {
     #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
     regional_shadow_dsp: bool,
 
+    /// Rotate regional diagnostics into immutable data segments with this byte cap.
+    #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
+    regional_journal_segment_bytes: Option<usize>,
+
     /// Retire closed superseded native metadata groups and preserve late-input
     /// frontiers across loss resets. Still finite; cold restart requires a pinned predecessor.
     #[arg(long, requires = "regional_input")]
@@ -229,6 +233,7 @@ async fn run(cli: Cli) -> Result<()> {
                 working_retirement: cli.regional_working_state,
                 checkpoint: cli.regional_checkpoint,
                 shadow_dsp: cli.regional_shadow_dsp,
+                journal_segment_bytes: cli.regional_journal_segment_bytes,
                 predecessor: cli
                     .regional_predecessor
                     .as_ref()
@@ -550,6 +555,23 @@ mod tests {
                 "--recorded-regional-output",
                 "out.jsonl"
             ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn regional_journal_segments_require_a_fresh_provider_run() {
+        let option = ["--regional-journal-segment-bytes", "8192"];
+        assert!(Cli::try_parse_from(["eewd"].into_iter().chain(option)).is_err());
+        let provider = ["eewd", "--development-regional", "private.json"];
+        assert!(Cli::try_parse_from(provider.into_iter().chain(option)).is_ok());
+        assert!(
+            Cli::try_parse_from(
+                provider
+                    .into_iter()
+                    .chain(option)
+                    .chain(["--regional-working-state", "--regional-checkpoint"])
+            )
             .is_err()
         );
     }

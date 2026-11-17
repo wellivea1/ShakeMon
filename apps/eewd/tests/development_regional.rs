@@ -406,6 +406,7 @@ async fn interrupted_checkpoint_case(
             working_retirement: true,
             checkpoint: true,
             shadow_dsp: false,
+            journal_segment_bytes: None,
             predecessor: Some(eewd::development_regional::PredecessorInput {
                 result: selected.clone(),
                 sha256: selected_hash.clone(),
@@ -518,6 +519,7 @@ async fn interrupted_checkpoint_case(
                 working_retirement: true,
                 checkpoint: true,
                 shadow_dsp: false,
+                journal_segment_bytes: None,
                 predecessor: Some(eewd::development_regional::PredecessorInput {
                     result: path,
                     sha256: format!("{:x}", Sha256::digest(&altered)),
@@ -1122,22 +1124,32 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
 #[tokio::test]
 async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failure()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false, false).await
+    run_daemon_case(false, false, None).await
 }
 
 #[tokio::test]
 async fn explicit_working_policy_uses_the_actual_provider_consumer_without_restart_authority()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(true, false).await
+    run_daemon_case(true, false, None).await
 }
 
 #[tokio::test]
 async fn real_acquisition_reports_shadow_dsp_and_real_capture_outcomes()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false, true).await
+    run_daemon_case(false, true, None).await
 }
 
-async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn both_regional_journals_rotate_without_changing_capture_or_science_routes()
+-> Result<(), Box<dyn Error>> {
+    run_daemon_case(false, true, Some(64 * 1024)).await
+}
+
+async fn run_daemon_case(
+    working_retirement: bool,
+    shadow_dsp: bool,
+    journal_segment_bytes: Option<usize>,
+) -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -1177,6 +1189,7 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
         eewd::development_regional::RegionalRunOptions {
             working_retirement,
             shadow_dsp,
+            journal_segment_bytes,
             ..Default::default()
         },
     )
@@ -1253,11 +1266,11 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
             == 3
     );
     assert!(b_commands.iter().any(|c| c == "SELECT 00_H_H_Z.3D"));
-    let journal = fs::read_to_string(root.path().join("runs/a/regional.jsonl"))?;
-    let lines = journal
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let lines = journal_rows(
+        &root.path().join("runs/a/regional.jsonl"),
+        &result["journal"],
+        journal_segment_bytes,
+    )?;
     assert_eq!(
         lines.last().ok_or("journal end")?["record_type"],
         "finalization"
@@ -1287,28 +1300,49 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
     assert_eq!(result["warning_capability"], false);
     assert_eq!(result["continuous_runtime"], false);
     assert_eq!(result["data_age_qualified"], false);
+    assert_eq!(
+        result.get("segmented_journal"),
+        lines[0].get("segmented_journal")
+    );
     let shadow_path = root.path().join("runs/a/shadow-dsp.jsonl");
     for id in ["a", "b"] {
         let start: Value = serde_json::from_slice(&fs::read(
             root.path().join("runs").join(id).join("start.json"),
         )?)?;
         assert_eq!(start.get("shadow_dsp"), lines[0].get("shadow_dsp"));
+        assert_eq!(
+            start.get("segmented_journal"),
+            lines[0].get("segmented_journal")
+        );
     }
     if shadow_dsp {
-        assert_eq!(
-            lines[0]["shadow_dsp"],
-            json!({
-                "policy":"provisional_selected_station_dsp_v1", "journal":"shadow-dsp.jsonl",
-                "journal_schema":"eew.development-regional.shadow-dsp/1",
-                "journal_location":"primary_run_directory"
-            })
-        );
+        if let Some(segment_bytes) = journal_segment_bytes {
+            assert_eq!(lines[0]["shadow_dsp"]["journal"], "shadow-dsp.journal");
+            assert_eq!(
+                lines[0]["shadow_dsp"]["segmented_journal"]["data_segment_bytes"],
+                segment_bytes
+            );
+            assert_eq!(result["shadow_dsp"]["directory"], "shadow-dsp.journal");
+        } else {
+            assert_eq!(
+                lines[0]["shadow_dsp"],
+                json!({
+                    "policy":"provisional_selected_station_dsp_v1", "journal":"shadow-dsp.jsonl",
+                    "journal_schema":"eew.development-regional.shadow-dsp/1",
+                    "journal_location":"primary_run_directory"
+                })
+            );
+        }
         assert!(
             result["qualification"]
                 .as_str()
                 .is_some_and(|text| text.contains("provisional DSP"))
         );
-        assert!(result["shadow_dsp"]["shadow_failure"].is_null());
+        assert!(
+            result["shadow_dsp"]["shadow_failure"].is_null(),
+            "{:#}",
+            result["shadow_dsp"]
+        );
         assert_eq!(
             result["shadow_dsp"]["persistence"],
             json!({
@@ -1316,10 +1350,11 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
                 "outcome_unknown": 0, "offered_without_terminal_observation": 0,
             })
         );
-        let shadow = fs::read_to_string(shadow_path)?
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?;
+        let shadow = journal_rows(
+            &shadow_path,
+            &result["shadow_dsp"]["journal"],
+            journal_segment_bytes,
+        )?;
         let mut offered = std::collections::BTreeMap::new();
         for entry in &shadow {
             if entry["record_type"] == "capture_persistence" {
@@ -1359,7 +1394,11 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
         assert!(result.get("shadow_dsp").is_none());
         assert!(!shadow_path.exists());
     }
-    assert!(!journal.contains("shadow-detector-input-frame"));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.to_string().contains("shadow-detector-input-frame"))
+    );
     // A retained run is never reused, including by a second application call.
     let (_stop, shutdown) = watch::channel(false);
     assert!(
@@ -1373,6 +1412,175 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
         .await
         .is_err()
     );
+    Ok(())
+}
+
+struct CheckedSegment {
+    seal: Value,
+    rows: Vec<Value>,
+    bytes: usize,
+    sha256: String,
+}
+
+fn check_segment(path: &Path) -> Result<CheckedSegment, Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    let unterminated = bytes.strip_suffix(b"\n").ok_or("seal needs a newline")?;
+    let seal_start = unterminated
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .ok_or("no events before seal")?
+        + 1;
+    let (body, seal_bytes) = bytes.split_at(seal_start);
+    let seal: Value = serde_json::from_slice(seal_bytes)?;
+    assert_eq!(seal["record_type"], "segment_seal");
+    assert_eq!(
+        seal["schema_version"],
+        "eew.development-regional.journal-segment/1"
+    );
+    assert_eq!(seal["event_bytes"], body.len());
+    assert_eq!(
+        seal["event_bytes_sha256"],
+        format!("{:x}", Sha256::digest(body))
+    );
+    let rows = std::str::from_utf8(body)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(seal["event_count"], rows.len());
+    Ok(CheckedSegment {
+        seal,
+        rows,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        bytes: bytes.len(),
+    })
+}
+
+fn journal_rows(
+    legacy: &Path,
+    result: &Value,
+    segment_bytes: Option<usize>,
+) -> Result<Vec<Value>, Box<dyn Error>> {
+    let Some(segment_bytes) = segment_bytes else {
+        assert!(result.get("segments").is_none());
+        return Ok(fs::read_to_string(legacy)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?);
+    };
+    assert!(!legacy.exists());
+    let directory = legacy.with_extension("journal");
+    let state = &result["segments"];
+    let receipts = state["completed_segments"]
+        .as_array()
+        .ok_or("journal receipts")?;
+    assert!(receipts.len() > 1);
+    let mut rows = Vec::new();
+    let mut sealed_bytes = 0;
+    for (number, receipt) in receipts.iter().enumerate() {
+        let path = receipt["file"].as_str().ok_or("journal segment path")?;
+        let segment = check_segment(&directory.join(path))?;
+        assert_eq!(segment.seal["ordinal"], number);
+        assert_eq!(segment.seal["first_event_ordinal"], rows.len());
+        assert_eq!(
+            segment.seal["event_bytes_sha256"],
+            receipt["event_bytes_sha256"]
+        );
+        assert_eq!(
+            segment.sha256,
+            receipt["file_sha256"].as_str().ok_or("segment hash")?
+        );
+        assert_eq!(receipt["file_bytes"], segment.bytes);
+        assert!(segment.bytes <= segment_bytes);
+        sealed_bytes += segment.bytes;
+        rows.extend(segment.rows);
+    }
+    assert_eq!(state["confirmed_event_count"], rows.len());
+    assert_eq!(state["terminal_confirmed"], true);
+    assert_eq!(state["suffix_outcome_unknown"], false);
+    let terminal_bytes = fs::read(directory.join("finalization.jsonl"))?;
+    let terminal: Value = serde_json::from_slice(&terminal_bytes)?;
+    assert_eq!(
+        terminal["segmented_journal"]["confirmed_data_bytes"],
+        sealed_bytes
+    );
+    assert_eq!(result["bytes_written"], sealed_bytes + terminal_bytes.len());
+    assert!((sealed_bytes + terminal_bytes.len()) <= 64 * 1024 * 1024);
+    rows.push(terminal);
+    Ok(rows)
+}
+
+#[tokio::test]
+async fn killed_daemon_leaves_an_inspectable_completed_journal_prefix() -> Result<(), Box<dyn Error>>
+{
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let descriptor = descriptor(root.path(), listener.local_addr()?.port(), 1)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&descriptor)?)?;
+    config["connections"]
+        .as_array_mut()
+        .ok_or("connections")?
+        .truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .ok_or("profiles")?
+        .truncate(1);
+    config["stations"]
+        .as_array_mut()
+        .ok_or("stations")?
+        .truncate(1);
+    fs::write(&descriptor, serde_json::to_vec(&config)?)?;
+    let packets = frames(&STATIONS[..1], 4)?;
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        for packet in packets {
+            stream.write_all(&packet).await?;
+        }
+        held.await?;
+        Ok::<_, PeerError>(())
+    });
+    let mut daemon = InterruptedDaemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .arg("--development-regional")
+            .arg(descriptor)
+            .arg("--regional-journal-segment-bytes")
+            .arg("8192")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?,
+    );
+    let run = root.path().join("runs/a");
+    let directory = run.join("regional.journal");
+    let seal = directory.join("segment-00000000.jsonl");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !seal.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await?;
+    assert!(daemon.0.try_wait()?.is_none());
+    daemon.0.kill()?;
+    daemon.0.wait()?;
+    release
+        .send(())
+        .map_err(|()| "authored peer did not stay open")?;
+    peer.await?.map_err(|error| error.to_string())?;
+    let segment = check_segment(&seal)?;
+    assert_eq!(segment.seal["first_event_ordinal"], 0);
+    assert_eq!(segment.rows[0]["record_type"], "header");
+    assert_eq!(
+        segment.rows[0]["segmented_journal"]["data_segment_bytes"],
+        8192
+    );
+    assert!(
+        segment
+            .rows
+            .iter()
+            .all(|row| row["record_type"] != "finalization")
+    );
+    assert!(!directory.join("finalization.jsonl").exists());
+    assert!(!run.join("result.json").exists());
     Ok(())
 }
 

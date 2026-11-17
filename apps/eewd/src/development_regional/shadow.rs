@@ -26,9 +26,9 @@ use tokio::{
 };
 
 use super::{
-    Authority, AuthorityClock, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, Journal, PreparedConnection,
-    RegionalConfig, SCIENTIFIC_WORKERS, finish_journal, hash, start_journal, station_ingress,
-    wire_station,
+    Authority, AuthorityClock, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, Journal, JournalStoragePolicy,
+    PreparedConnection, RegionalConfig, SCIENTIFIC_WORKERS, finish_journal, hash, journal_segments,
+    start_selected_journal, station_ingress, wire_station,
 };
 
 #[cfg(test)]
@@ -37,16 +37,37 @@ mod tests;
 // This is a queue residence bound, on the same local monotonic domain as
 // acquisition and DSP. It is independent of sample UTC and capture latency.
 const MAX_QUEUE_RESIDENCE_NANOS: u64 = eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS;
-pub(super) const JOURNAL_FILE: &str = "shadow-dsp.jsonl";
+const JOURNAL_FILE: &str = "shadow-dsp.jsonl";
+const JOURNAL_DIRECTORY: &str = "shadow-dsp.journal";
 const JOURNAL_SCHEMA: &str = "eew.development-regional.shadow-dsp/1";
 
-pub(super) fn selection() -> Value {
-    json!({
+pub(super) fn selection(segment_bytes: Option<usize>) -> Value {
+    let mut selection = json!({
         "policy": "provisional_selected_station_dsp_v1",
         "journal": JOURNAL_FILE,
         "journal_schema": JOURNAL_SCHEMA,
         "journal_location": "primary_run_directory",
-    })
+    });
+    if let Some(segment_bytes) = segment_bytes {
+        selection["journal"] = json!(JOURNAL_DIRECTORY);
+        selection["segmented_journal"] =
+            journal_segments::selection(JOURNAL_DIRECTORY, segment_bytes);
+    }
+    selection
+}
+
+fn identify_journal(result: &mut Value, segmented: bool) {
+    if segmented {
+        result["directory"] = json!(JOURNAL_DIRECTORY);
+    } else {
+        result["file"] = json!(JOURNAL_FILE);
+    }
+}
+
+pub(super) fn failure_result(error: &tokio::task::JoinError, segmented: bool) -> Value {
+    let mut result = json!({"shadow_failure":error.to_string()});
+    identify_journal(&mut result, segmented);
+    result
 }
 
 pub(super) struct Run {
@@ -54,6 +75,7 @@ pub(super) struct Run {
     workers: Vec<(String, JoinHandle<Value>)>,
     journal: Journal,
     writer: oneshot::Receiver<super::JournalSummary>,
+    segmented: bool,
 }
 
 pub(super) struct Dispatch {
@@ -110,7 +132,7 @@ impl Run {
         config: &RegionalConfig,
         groups: &[PreparedConnection],
         root: &Path,
-        minimum_free: u64,
+        storage: JournalStoragePolicy,
         metadata: Arc<[AdmittedStationXmlSnapshot]>,
         clock: Arc<AuthorityClock>,
         descriptor: &[u8],
@@ -123,12 +145,8 @@ impl Run {
             stop,
             leases: Mutex::new(Vec::new()),
         });
-        let (journal, writer) = start_journal(
-            &root.join(JOURNAL_FILE),
-            minimum_free,
-            shadow_authority,
-            None,
-        )?;
+        let (journal, writer) =
+            start_selected_journal(&root.join(JOURNAL_FILE), storage, shadow_authority, None)?;
         journal.emit(json!({
             "record_type": "header", "schema_version": JOURNAL_SCHEMA,
             "descriptor_sha256": hash(descriptor), "dsp_configuration_sha256": configuration_sha256,
@@ -187,6 +205,7 @@ impl Run {
             workers,
             journal,
             writer,
+            segmented: storage.segment_bytes.is_some(),
         })
     }
 
@@ -196,6 +215,7 @@ impl Run {
             workers,
             journal,
             writer,
+            segmented,
         } = self;
         let persistence = dispatch.persistence.summary();
         let shared_authority = dispatch.clock.authority.clone();
@@ -214,20 +234,21 @@ impl Run {
                 }
             }
         }
-        journal.emit(json!({
+        journal.seal(json!({
             "record_type": "finalization", "authority_failure": shared_authority.failure(),
             "shadow_failure": journal.authority.failure(), "persistence": persistence,
             "stations": stations, "warning_capability": false,
         }));
-        journal.sealed.store(true, Ordering::Release);
         let shadow_authority = journal.authority.clone();
         drop(journal);
         let written =
             finish_journal(writer, &shadow_authority, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT).await;
-        json!({
-            "file": JOURNAL_FILE, "journal": written, "persistence": persistence,
+        let mut result = json!({
+            "journal": written, "persistence": persistence,
             "shadow_failure": shadow_authority.failure(), "authority_failure": shared_authority.failure(),
-        })
+        });
+        identify_journal(&mut result, segmented);
+        result
     }
 }
 

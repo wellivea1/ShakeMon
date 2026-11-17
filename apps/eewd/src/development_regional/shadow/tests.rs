@@ -67,6 +67,7 @@ impl Fixture {
             sender: logger,
             sealed: Arc::default(),
             authority: authority(),
+            terminal: None,
         };
         let (sender, queue) = mpsc::channel(capacity);
         let state = Arc::default();
