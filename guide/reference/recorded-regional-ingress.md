@@ -203,6 +203,23 @@ processing. Source association and fit capacity are independent of this track.
 All clocks in this adapter are authored, and its products describe experimental
 station observations.
 
+### Direct observed-motion nowcast
+
+With station motion selected, the index can also select
+`"native_direct_motion": {"path": "ABSOLUTE_CONFIG_PATH", "sha256":
+"ORIGINAL_CONFIG_SHA256", "authority": "RECORDED_RUN_AUTHORITY",
+"maximum_cell_comparisons": 50000000}`.
+The existing direct-motion grid configuration supplies the spatial support
+and data-age bounds. The declared comparison limit is positive and at most
+50 million. The segment header pins the original configuration and the
+resolved projection identity.
+
+`native_direct_motion_update` records the existing experimental PGA/PGV grids.
+The publisher consumes original station-motion revisions and their withdrawals.
+Reason-coded projection resource refusal withdraws the last published grids
+while station motion and source processing continue. The grids retain
+unsupported cells, original input references and authored availability clocks.
+
 The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
 files and promotes `finalization.jsonl` after processing the terminal row. Each
 segment journal pins the source descriptor and the original index prefix.

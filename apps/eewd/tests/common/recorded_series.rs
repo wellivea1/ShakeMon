@@ -156,6 +156,147 @@ fn select_motion(base: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn recorded_direct_projection_closes_current_grids_without_stopping_station_motion()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut first = fixture(root, 24)?;
+    let all = first["deliveries"].as_array().ok_or("deliveries")?.clone();
+    first["deliveries"] = json!(&all[..63]);
+    let mut second = first.clone();
+    second["deliveries"] = json!(&all[63..]);
+    let one = pin(&root.join("before.json"), &first)?;
+    let mut two = pin(&root.join("after.json"), &second)?;
+    two["lost_connections"] = json!(["a"]);
+    let plain_index = root.join("plain.jsonl");
+    let finish = json!({"record_type":"finish","processing_clock":second["finish_clock"]});
+    index(&plain_index, &[one, two, finish], 2, 16_777_216)?;
+    let motion_index = root.join("motion.jsonl");
+    select_motion(&plain_index, &motion_index)?;
+
+    let cfg = root.join("direct-config.json");
+    let contents = serde_json::to_vec_pretty(&json!({
+        "grid":{"grid_id":"authored-observed-grid","crs":"EPSG:4326",
+                "min_latitude_deg":33.95,"max_latitude_deg":34.05,"min_longitude_deg":-118.05,
+                "max_longitude_deg":-117.95,"rows":3,"columns":3},
+        "radius_km":25.0,"decay_exponent":1.0,"extrapolation_radius_km":12.0,
+        "maximum_data_age_nanos":30_000_000_000_u64
+    }))?;
+    fs::write(&cfg, &contents)?;
+    let sha = format!("{:x}", Sha256::digest(&contents));
+    let selected = |base: &Path, path: &Path, limit: u64| -> Result<(), Box<dyn Error>> {
+        let original = fs::read_to_string(base)?;
+        let (header, tail) = original.split_once('\n').ok_or("index header")?;
+        let mut header: Value = serde_json::from_str(header)?;
+        header["native_direct_motion"] = json!({
+            "path":cfg,"sha256":sha,"authority":"authored.recorded.direct","maximum_cell_comparisons":limit,
+        });
+        fs::write(path, format!("{header}\n{tail}"))?;
+        Ok(())
+    };
+    let invalid_index = root.join("invalid.jsonl");
+    selected(&plain_index, &invalid_index, 100_000)?;
+    let invalid = root.join("invalid");
+    let refused = run_series(&invalid_index, &invalid, producer()?)
+        .expect_err("a direct projection without original motion must be refused");
+    assert!(
+        refused
+            .to_string()
+            .contains("requires selected station motion")
+    );
+    assert!(!invalid.exists());
+
+    let output = root.join("base");
+    let base = run_series(&motion_index, &output, producer()?)?;
+    let first_data = "segment-00000000.jsonl";
+    let later_data = "segment-00000001.jsonl";
+    for (name, maximum, pressure) in [("complete", 100_000, false), ("pressured", 180, true)] {
+        let path = root.join(format!("{name}.jsonl"));
+        selected(&motion_index, &path, maximum)?;
+        let observed = root.join(name);
+        let result = run_series(&path, &observed, producer()?)?;
+        assert_eq!(result["stations"], base["stations"]);
+        assert_eq!(result["cursors"], base["cursors"]);
+        for file in [first_data, later_data, "finalization.jsonl"] {
+            let kinds = ["delivery", "connection_loss", "station_finished"];
+            assert_eq!(
+                rows(&output.join(file), &kinds)?,
+                rows(&observed.join(file), &kinds)?
+            );
+        }
+        let summary = &result["native_direct_motion"];
+        assert_eq!(summary["declaration"]["original_config_sha256"], sha);
+        assert_eq!(summary["declaration"]["maximum_cell_comparisons"], maximum);
+        assert!(
+            summary["processing"]["pga_supported_cells"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "{summary:#}"
+        );
+        let kinds = ["connection_loss", "native_direct_motion_update", "delivery"];
+        let first = rows(&observed.join(first_data), &kinds)?;
+        let later = rows(&observed.join(later_data), &kinds)?;
+        let mut heads = std::collections::BTreeMap::new();
+        let mut failures = 0;
+        let mut saw_loss = false;
+        for row in first.into_iter().chain(later) {
+            let row: Value = serde_json::from_str(&row)?;
+            if row["record_type"] == "connection_loss" {
+                saw_loss = true;
+            }
+            if row["record_type"] != "native_direct_motion_update" {
+                continue;
+            }
+            let failure = row["projection_failure"].as_str();
+            failures += usize::from(failure.is_some());
+            assert!(failure.is_none() || !saw_loss);
+            for item in row["products"].as_array().ok_or("direct products")? {
+                let product: eew_protocol::ProductEnvelope = serde_json::from_value(item.clone())?;
+                product.validate()?;
+                assert_eq!(
+                    product.product_kind,
+                    eew_protocol::ProductKind::GroundMotionGrid
+                );
+                assert_eq!(product.payload["warning_capability"], false);
+                if product.lifecycle.is_current() {
+                    assert!(failure.is_none());
+                    heads.insert(product.product_id, product.revision);
+                } else {
+                    assert!(
+                        product.revision
+                            > heads
+                                .remove(&product.product_id)
+                                .ok_or("original direct head")?
+                    );
+                }
+            }
+            if failure.is_some() {
+                assert!(heads.is_empty());
+            }
+        }
+        assert_eq!(failures, usize::from(pressure));
+        if pressure {
+            assert_eq!(summary["failure"], "run comparison capacity");
+        } else {
+            assert!(summary["failure"].is_null());
+            let aftermath = rows(&observed.join(later_data), &kinds)?;
+            let loss: Value = serde_json::from_str(&aftermath[0])?;
+            let terminal: Value = serde_json::from_str(&aftermath[1])?;
+            assert_eq!(loss["record_type"], "connection_loss");
+            assert_eq!(terminal["record_type"], "native_direct_motion_update");
+            assert_eq!(terminal["processing_clock"], loss["processing_clock"]);
+            assert!(terminal["products"].as_array().is_some_and(|products| {
+                !products.is_empty()
+                    && products
+                        .iter()
+                        .all(|product| product["lifecycle"] == "expired")
+            }));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;

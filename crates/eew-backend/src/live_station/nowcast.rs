@@ -39,7 +39,8 @@ struct Active {
     deadline: MonotonicTimestamp,
 }
 
-pub(super) struct Publisher {
+/// Experimental projection of original observed station motion.
+pub struct Publisher {
     config: NowcastConfig,
     original_config: Vec<u8>,
     producer: ProducerIdentity,
@@ -52,6 +53,7 @@ pub(super) struct Publisher {
     next_age: Option<(i64, MonotonicTimestamp)>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
+    recorded_maximum_comparisons: Option<u64>,
     pub summary: Summary,
 }
 
@@ -62,6 +64,46 @@ impl Publisher {
         authority: ContentHash,
         start: UtcTimestamp,
         motion_configuration: &str,
+    ) -> Result<Self, crate::BackendError> {
+        Self::with_comparison_limit(
+            producer,
+            bytes,
+            authority,
+            start,
+            motion_configuration,
+            None,
+        )
+    }
+
+    /// Selects a bounded recorded projection with explicitly scoped resource refusal.
+    pub fn new_recorded(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: ContentHash,
+        start: UtcTimestamp,
+        motion_configuration: &str,
+        maximum_comparisons: u64,
+    ) -> Result<Self, crate::BackendError> {
+        if !(1..=MAX_COMPARISONS).contains(&maximum_comparisons) {
+            return Err(bad("recorded comparison limit outside supported bounds"));
+        }
+        Self::with_comparison_limit(
+            producer,
+            bytes,
+            authority,
+            start,
+            motion_configuration,
+            Some(maximum_comparisons),
+        )
+    }
+
+    fn with_comparison_limit(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: ContentHash,
+        start: UtcTimestamp,
+        motion_configuration: &str,
+        recorded_maximum_comparisons: Option<u64>,
     ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(bad("configuration byte capacity"));
@@ -77,7 +119,7 @@ impl Publisher {
                     direct_motion::LIVE_SCHEMA,
                     &original_config_sha256,
                     motion_configuration,
-                    MAX_COMPARISONS,
+                    recorded_maximum_comparisons.unwrap_or(MAX_COMPARISONS),
                     MAX_COMPUTE_NANOS,
                 ))
                 .map_err(bad)?
@@ -103,6 +145,7 @@ impl Publisher {
             next_age: None,
             last_monotonic: None,
             invalidated: false,
+            recorded_maximum_comparisons,
             summary: Summary {
                 configuration_sha256,
                 original_config_sha256,
@@ -121,6 +164,24 @@ impl Publisher {
     }
 
     pub fn update(
+        &mut self,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        let confirmed = self
+            .recorded_maximum_comparisons
+            .is_some()
+            .then(|| self.summary.clone());
+        let outcome = self.update_projection(parents, clock);
+        if let Some(confirmed) = confirmed
+            && outcome.is_err()
+        {
+            self.summary = confirmed;
+        }
+        outcome
+    }
+
+    fn update_projection(
         &mut self,
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
@@ -206,7 +267,7 @@ impl Publisher {
                 .insert(parent.product_id.as_str().to_owned(), (input, deadline));
         }
         if self.inputs.len() > direct_motion::MAX_INPUTS {
-            return Err(bad("input capacity"));
+            return Err(self.resource_refusal("input capacity"));
         }
         if self.inputs.is_empty() {
             output.extend(self.withdraw(now, "all original station motion withdrawn")?);
@@ -226,8 +287,10 @@ impl Publisher {
             .checked_mul(u64::try_from(values.len()).map_err(bad)?)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| bad("comparison count overflow"))?;
-        if self.summary.cell_comparisons.saturating_add(comparisons) > MAX_COMPARISONS {
-            return Err(bad("run comparison capacity"));
+        if self.summary.cell_comparisons.saturating_add(comparisons)
+            > self.recorded_maximum_comparisons.unwrap_or(MAX_COMPARISONS)
+        {
+            return Err(self.resource_refusal("run comparison capacity"));
         }
         let mut computed = Vec::new();
         for measure in [MotionMeasure::Pga, MotionMeasure::Pgv] {
@@ -250,12 +313,13 @@ impl Publisher {
             .map(|(_, d)| *d)
             .min()
             .ok_or_else(|| bad("input lease missing"))?;
-        if evaluation.monotonic < now.monotonic
-            || completed.monotonic < evaluation.monotonic
-            || completed.monotonic.nanos() - evaluation.monotonic.nanos() > MAX_COMPUTE_NANOS
+        if evaluation.monotonic < now.monotonic || completed.monotonic < evaluation.monotonic {
+            return Err(bad("computation clock, budget or input lease refused"));
+        }
+        if completed.monotonic.nanos() - evaluation.monotonic.nanos() > MAX_COMPUTE_NANOS
             || completed.monotonic >= deadline
         {
-            return Err(bad("computation clock, budget or input lease refused"));
+            return Err(self.resource_refusal("computation clock, budget or input lease refused"));
         }
         let remaining =
             i64::try_from(deadline.nanos() - completed.monotonic.nanos()).map_err(bad)?;
@@ -367,6 +431,33 @@ impl Publisher {
 
     pub fn invalidate(&mut self) {
         self.invalidated = true;
+    }
+
+    /// Close only the recorded projection's last confirmed published bodies.
+    /// An unsuccessful update may already have changed internal active state.
+    pub fn withdraw_recorded(
+        &mut self,
+        confirmed: &[ProductEnvelope],
+        now: ClockReading,
+        reason: &str,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        let products = super::motion::withdrawals(confirmed, now, reason)?;
+        self.retire_withdrawn()?;
+        self.summary.expiry_products = self
+            .summary
+            .expiry_products
+            .saturating_add(products.len() as u64);
+        Ok(products)
+    }
+
+    fn resource_refusal(&self, reason: &str) -> crate::BackendError {
+        if self.recorded_maximum_comparisons.is_some() {
+            crate::BackendError::DevelopmentDirectMotionCapacity {
+                reason: reason.to_owned(),
+            }
+        } else {
+            bad(reason)
+        }
     }
 
     fn withdraw(
@@ -535,6 +626,55 @@ mod tests {
             UtcTimestamp::from_unix_nanos(30_020_000_000).unwrap(),
         ));
         (publisher, parent)
+    }
+
+    #[test]
+    fn pressure_at_the_lease_boundary_counts_only_the_returned_terminal_grids() {
+        let (template, parent) = fixture(60_000_000_000);
+        let mut publisher = Publisher::new_recorded(
+            &parent.producer,
+            template.original_config(),
+            ContentHash::from_bytes([3; 32]),
+            UtcTimestamp::from_unix_nanos(0).unwrap(),
+            &"e".repeat(64),
+            8,
+        )
+        .unwrap();
+        let confirmed = publisher
+            .update(
+                std::slice::from_ref(&parent),
+                &clock(20_000_000, 20_000_000),
+            )
+            .unwrap();
+        assert_eq!(confirmed.len(), 2);
+
+        let now = clock(30_020_000_000, 30_020_000_000);
+        let reading = now.now().unwrap();
+        let mut later = parent;
+        later.revision = later.revision.next().unwrap();
+        later.created_utc = ProtocolTimestamp::from_utc(reading.utc.utc());
+        later.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(60_020_000_000).unwrap(),
+        ));
+        later.payload["available_at_utc"] = serde_json::to_value(reading.utc.utc()).unwrap();
+        later.payload["motion_processing_completed"] = serde_json::to_value(reading).unwrap();
+        assert!(matches!(
+            publisher.update(&[later], &now),
+            Err(crate::BackendError::DevelopmentDirectMotionCapacity { .. })
+        ));
+        assert_eq!(publisher.summary.expiry_products, 0);
+        assert_eq!(publisher.summary.cell_comparisons, 8);
+        let terminal = publisher
+            .withdraw_recorded(&confirmed, reading, "authored cap")
+            .unwrap();
+        assert_eq!(terminal.len(), 2);
+        assert_eq!(publisher.summary.expiry_products, 2);
+        for (prior, withdrawn) in confirmed.iter().zip(&terminal) {
+            assert_eq!(withdrawn.product_id, prior.product_id);
+            assert_eq!(withdrawn.revision, prior.revision.next().unwrap());
+            assert_eq!(withdrawn.lifecycle, Lifecycle::Expired);
+            assert_eq!(withdrawn.payload, prior.payload);
+        }
     }
 
     #[test]

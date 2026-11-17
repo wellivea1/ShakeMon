@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use super::failover::{ColdFailover, Replacement};
 use super::{
     MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
-    hash, read_bounded, record_frame_observations, source,
+    direct_motion, hash, read_bounded, record_frame_observations, source,
 };
 
 const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
@@ -42,6 +42,8 @@ enum IndexEntry {
         native_source: Option<source::Selection>,
         #[serde(default)]
         native_station_motion: Option<MotionSelection>,
+        #[serde(default)]
+        native_direct_motion: Option<direct_motion::Selection>,
     },
     Segment {
         path: PathBuf,
@@ -113,6 +115,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         native_station_diagnostics,
         native_source,
         native_station_motion,
+        native_direct_motion,
     }) = index.next_entry()?
     else {
         bail!("recorded series requires a first header row");
@@ -129,6 +132,16 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         .map(|selected| {
             let bytes = selected.read()?;
             Ok::<_, anyhow::Error>((selected.authority, bytes))
+        })
+        .transpose()?;
+    ensure!(
+        native_direct_motion.is_none() || native_station_motion.is_some(),
+        "recorded direct motion requires selected station motion"
+    );
+    let direct_config = native_direct_motion
+        .map(|selected| {
+            let bytes = selected.read()?;
+            Ok::<_, anyhow::Error>((selected, bytes))
         })
         .transpose()?;
     fs::create_dir(output).context("reserve a fresh recorded series output directory")?;
@@ -203,6 +216,11 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                             start,
                         )?);
                     }
+                    if let Some((selection, bytes)) = &direct_config {
+                        new_host.direct_motion = Some(direct_motion::Track::new(
+                            &new_host, &producer, selection, bytes, start,
+                        )?);
+                    }
                     host.insert(new_host)
                 };
                 host.advance_clock(start.monotonic)?;
@@ -243,6 +261,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 if let Some(selection) = &native_station_motion {
                     header["native_station_motion"] = json!({"authority":selection.authority});
                 }
+                if let Some(track) = &host.direct_motion {
+                    header["native_direct_motion"] = track.declaration();
+                }
                 file.record(&header)?;
                 let mut selected_connection_lost = false;
                 for connection in &lost_connections {
@@ -255,12 +276,16 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         "affected_stations": affected, "closed_progress_preserved": true,
                         "sample_loss": "unknown", "evidence_class": "authored",
                     });
-                    if native_station_motion.is_some() {
+                    let terminal = if native_station_motion.is_some() {
                         let clock = ManualClock::new(start.utc, start.monotonic);
-                        loss["terminal_motion_products"] =
-                            json!(host.runtime.withdraw_recorded_motion(connection, &clock)?);
-                    }
+                        let products = host.runtime.withdraw_recorded_motion(connection, &clock)?;
+                        loss["terminal_motion_products"] = json!(products);
+                        products
+                    } else {
+                        Vec::new()
+                    };
                     file.record(&loss)?;
+                    host.observe_direct_motion(&terminal, start, &mut file)?;
                 }
                 if selected_connection_lost && let Some(source) = &mut host.source {
                     source.withdraw(
@@ -377,6 +402,7 @@ fn advance_stations(
             file.record(&event)?;
         }
         record_frame_observations(&update.frame_observations, reading, host.deliveries, file)?;
+        host.observe_direct_motion(&update.products, reading, file)?;
         host.observe_source(None, &update, reading, file)?;
     }
     Ok(())

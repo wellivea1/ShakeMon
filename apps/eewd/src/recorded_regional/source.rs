@@ -2,14 +2,14 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use eew_backend::{BackendError, source::live};
 use eew_core::{ClockReading, ComponentInputDisposition, ManualClock, NormalizedWaveformRecord};
 use eew_protocol::{ProducerIdentity, ProductEnvelope, Sha256Hex};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{RecordOutput, RecordedHost, hash, read_bounded};
+use super::{RecordOutput, RecordedHost, read_track_configuration};
 use crate::regional_station::RegionalStationUpdate;
 
 #[derive(Deserialize)]
@@ -22,17 +22,12 @@ pub(super) struct Selection {
 
 impl Selection {
     pub fn read(&self) -> Result<Vec<u8>> {
-        ensure!(
-            self.path.is_absolute(),
-            "recorded native source configuration path must be absolute"
-        );
-        Sha256Hex::parse(&self.sha256).map_err(anyhow::Error::msg)?;
-        let bytes = read_bounded(&self.path, live::MAX_CONFIG_BYTES)?;
-        ensure!(
-            hash(&bytes) == self.sha256,
-            "recorded native source configuration SHA-256 differs"
-        );
-        Ok(bytes)
+        read_track_configuration(
+            &self.path,
+            &self.sha256,
+            live::MAX_CONFIG_BYTES,
+            "native source",
+        )
     }
 }
 

@@ -4,6 +4,7 @@
 //! clocks, raw receipts and metadata provenance are never rewritten. This finite
 //! adapter establishes the regional consumer, not continuous or latency evidence.
 
+mod direct_motion;
 mod failover;
 mod series;
 mod source;
@@ -373,6 +374,7 @@ struct RecordedHost {
     overlaps: u64,
     failover: Option<failover::ColdFailover>,
     source: Option<source::Track>,
+    direct_motion: Option<direct_motion::Track>,
 }
 
 impl RecordedHost {
@@ -398,6 +400,7 @@ impl RecordedHost {
             overlaps: 0,
             failover: None,
             source: None,
+            direct_motion: None,
         })
     }
 
@@ -540,6 +543,11 @@ impl RecordedHost {
                         self.deliveries,
                         output,
                     )?;
+                    self.observe_direct_motion(
+                        &update.products,
+                        delivery.processing_clock,
+                        output,
+                    )?;
                     self.observe_source(
                         source_record.as_deref(),
                         update,
@@ -581,6 +589,18 @@ impl RecordedHost {
         source.observe(record, update, reading, self.deliveries, output)
     }
 
+    fn observe_direct_motion(
+        &mut self,
+        parents: &[eew_protocol::ProductEnvelope],
+        reading: ClockReading,
+        output: &mut impl RecordOutput,
+    ) -> Result<()> {
+        let Some(track) = &mut self.direct_motion else {
+            return Ok(());
+        };
+        track.observe(parents, reading, self.deliveries, output)
+    }
+
     fn finish(
         &mut self,
         finish_clock: ClockReading,
@@ -607,6 +627,7 @@ impl RecordedHost {
                 self.deliveries,
                 output,
             )?;
+            self.observe_direct_motion(&update.products, finish_clock, output)?;
             self.observe_source(None, &update, finish_clock, output)?;
         }
         if let Some(source) = &mut self.source {
@@ -617,6 +638,9 @@ impl RecordedHost {
                 output,
             )?;
         }
+        if let Some(track) = &mut self.direct_motion {
+            track.finish(finish_clock, self.deliveries, output)?;
+        }
         let cursors: Vec<_> = self.topology.connections.iter().flat_map(|(id, (_, connection))| {
             connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
         }).collect();
@@ -624,8 +648,30 @@ impl RecordedHost {
         if let Some(source) = &self.source {
             result["native_source"] = json!(source.summary());
         }
+        if let Some(track) = &self.direct_motion {
+            result["native_direct_motion"] = track.summary();
+        }
         Ok(result)
     }
+}
+
+fn read_track_configuration(
+    path: &Path,
+    sha256: &str,
+    bound: usize,
+    track: &str,
+) -> Result<Vec<u8>> {
+    ensure!(
+        path.is_absolute(),
+        "recorded {track} configuration path must be absolute"
+    );
+    eew_protocol::Sha256Hex::parse(sha256).map_err(anyhow::Error::msg)?;
+    let bytes = read_bounded(path, bound)?;
+    ensure!(
+        hash(&bytes) == sha256,
+        "recorded {track} configuration SHA-256 differs"
+    );
+    Ok(bytes)
 }
 
 fn record_frame_observations(
