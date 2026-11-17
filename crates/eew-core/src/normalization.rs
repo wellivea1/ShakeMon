@@ -308,8 +308,9 @@ impl NormalizedWaveformRecord {
         }
     }
 
-    /// Content identity of the once-stamped raw transport input. Scientific
-    /// ordering and deduplication use this identity; durability uses the receipt.
+    /// Format-1 identity of the provider, endpoint, session, source and sequence.
+    /// Exact-byte deduplication also checks [`Self::input_payload_sha256`].
+    /// The envelope/manifest additionally binds arrival stamps and evidence class.
     #[must_use]
     pub fn input_record_id(&self) -> &str {
         match &self.capture {
@@ -616,15 +617,13 @@ pub enum NormalizationError {
     #[error(transparent)]
     MiniSeed(#[from] MiniSeedError),
     #[error(
-        "verified capture sequence {captured_sequence} disagrees with SeedLink frame sequence {frame_sequence}"
+        "raw transport sequence {captured_sequence} disagrees with SeedLink frame sequence {frame_sequence}"
     )]
     TransportSequenceMismatch {
         captured_sequence: u64,
         frame_sequence: u64,
     },
-    #[error(
-        "verified capture source is not a canonical configured SeedLink subscription: {original}"
-    )]
+    #[error("raw transport source is not a canonical configured SeedLink subscription: {original}")]
     InvalidTransportSource { original: String },
     #[error(
         "configured SeedLink station {configured_station} disagrees with waveform station {waveform_station}"

@@ -502,3 +502,40 @@ fn shadow_subscription_refusals_leave_causal_state_and_durable_resume_intact()
     assert_eq!(bound.resume().cursor(&station), None);
     Ok(())
 }
+
+#[test]
+fn changed_payload_under_the_same_transport_identity_is_never_an_exact_duplicate()
+-> Result<(), Box<dyn Error>> {
+    let first = input(0, 0, &[1; 100])?;
+    let conflicting = input(0, 0, &[2; 100])?;
+    assert_eq!(first.plan().record_id(), conflicting.plan().record_id());
+    assert_ne!(
+        first.plan().payload_sha256(),
+        conflicting.plan().payload_sha256()
+    );
+    let metadata = snapshot("PRE01")?;
+    let normalize = |input| {
+        normalize_uncommitted_seedlink_input(input, SeedLinkProtocol::V4, &[&metadata])
+            .map(Arc::new)
+    };
+    let original = normalize(&first)?;
+    let changed = normalize(&conflicting)?;
+    for closed in [false, true] {
+        let mut assembler = crate::ComponentAssembler::new(config()?.component_assembly());
+        let observed_at = MonotonicTimestamp::from_nanos(1);
+        assembler.ingest(&original, observed_at)?;
+        if closed {
+            assembler.finish()?;
+        }
+        let before = assembler.statistics();
+        assert!(matches!(assembler.ingest(&changed, observed_at),
+            Err(crate::ComponentAssemblyError::ConflictingPayload { record_id, .. }) if record_id == first.plan().record_id()));
+        assert_eq!(assembler.statistics(), before);
+        let repeated = assembler.ingest(&original, observed_at)?;
+        assert_eq!(
+            repeated.observation().disposition,
+            crate::ComponentInputDisposition::Duplicate
+        );
+    }
+    Ok(())
+}

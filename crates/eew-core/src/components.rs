@@ -1264,6 +1264,16 @@ impl ComponentIngestResult {
 /// Configuration, clock, identity, or explicit resource failure.
 #[derive(Debug, Error, PartialEq)]
 pub enum ComponentAssemblyError {
+    #[error(
+        "raw transport identity {record_id} has conflicting payload hashes {retained} and {observed}"
+    )]
+    ConflictingPayload {
+        record_id: String,
+        retained: ContentHash,
+        observed: ContentHash,
+    },
+    #[error("raw input lacks its exact SHA-256 payload digest")]
+    InvalidPayloadDigest,
     /// The record's sample rate has no exact position on a window grid.
     ///
     /// Refused rather than rounded: a rate that does not divide the window
@@ -1340,6 +1350,19 @@ pub enum ComponentAssemblyError {
     ResetWithPendingRecords { pending_records: usize },
 }
 
+#[derive(Debug)]
+struct PendingRecordReferences {
+    windows: usize,
+    payload: ContentHash,
+}
+
+fn payload_digest(
+    record: &NormalizedWaveformRecord,
+) -> Result<ContentHash, ComponentAssemblyError> {
+    ContentHash::from_hex(record.input_payload_sha256())
+        .map_err(|_| ComponentAssemblyError::InvalidPayloadDigest)
+}
+
 /// Stateful bounded component assembler.
 #[derive(Debug)]
 pub struct ComponentAssembler {
@@ -1348,14 +1371,14 @@ pub struct ComponentAssembler {
     last_processing_time: Option<MonotonicTimestamp>,
     pending: BTreeMap<WindowKey, PendingWindow>,
     /// Number of pending windows that still retain each unique capture record.
-    pending_record_window_refs: BTreeMap<String, usize>,
+    pending_record_window_refs: BTreeMap<String, PendingRecordReferences>,
     tracked_groups: BTreeSet<ComponentGroupKey>,
     tracked_streams: BTreeSet<ChannelStreamKey>,
     finalized_through: BTreeMap<ComponentGroupKey, FinalizedWindow>,
     closed_progress: BTreeMap<DeliveryInstrumentKey, ComponentGroupRetirement>,
     retired_groups: u64,
     stream_state: BTreeMap<ChannelStreamKey, StreamContinuityState>,
-    recent_record_ids: BTreeSet<String>,
+    recent_record_payloads: BTreeMap<String, ContentHash>,
     recent_record_order: VecDeque<String>,
     counters: Counters,
 }
@@ -1385,7 +1408,7 @@ impl ComponentAssembler {
             closed_progress: BTreeMap::new(),
             retired_groups: 0,
             stream_state: BTreeMap::new(),
-            recent_record_ids: BTreeSet::new(),
+            recent_record_payloads: BTreeMap::new(),
             recent_record_order: VecDeque::new(),
             counters: Counters::default(),
         }
@@ -1448,6 +1471,24 @@ impl ComponentAssembler {
         record: &Arc<NormalizedWaveformRecord>,
         observed_at: MonotonicTimestamp,
     ) -> Result<ComponentIngestResult, ComponentAssemblyError> {
+        // A format-1 record ID binds transport identity; the payload is hashed
+        // separately. Check both before releasing deadlines or altering state.
+        let id = record.input_record_id();
+        let payload = payload_digest(record)?;
+        let retained = self
+            .pending_record_window_refs
+            .get(id)
+            .map(|pending| &pending.payload)
+            .or_else(|| self.recent_record_payloads.get(id));
+        if let Some(&retained) = retained
+            && retained != payload
+        {
+            return Err(ComponentAssemblyError::ConflictingPayload {
+                record_id: id.to_owned(),
+                retained,
+                observed: payload,
+            });
+        }
         bump(&mut self.counters.input_records)?;
         let mut emitted = self.advance_to(observed_at)?;
         let capture_record_id = record.input_record_id().to_owned();
@@ -1461,7 +1502,7 @@ impl ComponentAssembler {
         if self
             .pending_record_window_refs
             .contains_key(&capture_record_id)
-            || self.recent_record_ids.contains(&capture_record_id)
+            || self.recent_record_payloads.contains_key(&capture_record_id)
         {
             bump(&mut self.counters.duplicate_records)?;
             return Ok(ComponentIngestResult {
@@ -1620,9 +1661,13 @@ impl ComponentAssembler {
                 count: contribution.count,
             });
         }
-        let previous = self
-            .pending_record_window_refs
-            .insert(capture_record_id.clone(), pending_window_refs);
+        let previous = self.pending_record_window_refs.insert(
+            capture_record_id.clone(),
+            PendingRecordReferences {
+                windows: pending_window_refs,
+                payload,
+            },
+        );
         debug_assert!(previous.is_none(), "duplicate admission was preflighted");
         self.tracked_groups.insert(group);
         self.tracked_streams.insert(stream_key(record));
@@ -1866,7 +1911,7 @@ impl ComponentAssembler {
         self.tracked_streams.clear();
         self.finalized_through.clear();
         self.stream_state.clear();
-        self.recent_record_ids.clear();
+        self.recent_record_payloads.clear();
         self.recent_record_order.clear();
         self.counters.state_resets = resets;
         Ok(discarded)
@@ -1926,7 +1971,7 @@ impl ComponentAssembler {
         self.finalized_through.clear();
         self.closed_progress.clear();
         self.stream_state.clear();
-        self.recent_record_ids.clear();
+        self.recent_record_payloads.clear();
         self.recent_record_order.clear();
         bump(&mut self.counters.state_resets)
     }
@@ -2002,10 +2047,11 @@ impl ComponentAssembler {
                         .pending_record_window_refs
                         .get_mut(record_id)
                         .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
-                    *references = references
+                    references.windows = references
+                        .windows
                         .checked_sub(1)
                         .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
-                    *references == 0
+                    references.windows == 0
                 };
                 if remove {
                     self.pending_record_window_refs.remove(record_id);
@@ -2045,13 +2091,17 @@ impl ComponentAssembler {
         }
     }
 
-    fn remember_record_id(&mut self, record_id: String) {
-        if self.recent_record_ids.insert(record_id.clone()) {
+    fn remember_record_id(&mut self, record_id: String, payload: ContentHash) {
+        if self
+            .recent_record_payloads
+            .insert(record_id.clone(), payload)
+            .is_none()
+        {
             self.recent_record_order.push_back(record_id);
         }
         while self.recent_record_order.len() > self.config.max_recent_record_ids {
             if let Some(expired) = self.recent_record_order.pop_front() {
-                self.recent_record_ids.remove(&expired);
+                self.recent_record_payloads.remove(&expired);
             }
         }
     }
@@ -2596,7 +2646,10 @@ impl ComponentAssembler {
                 true,
             )?;
             for slice in &slices {
-                self.remember_record_id(slice.record().input_record_id().to_owned());
+                self.remember_record_id(
+                    slice.record().input_record_id().to_owned(),
+                    payload_digest(slice.record())?,
+                );
             }
 
             let epoch = representative.metadata().epoch();
@@ -5167,8 +5220,8 @@ mod tests {
         let original = original.ok_or("original record")?;
         assert!(
             !working
-                .recent_record_ids
-                .contains(original.input_record_id())
+                .recent_record_payloads
+                .contains_key(original.input_record_id())
         );
         let replay = working.ingest(&original, MonotonicTimestamp::from_nanos(20_000_000_000))?;
         assert!(matches!(
