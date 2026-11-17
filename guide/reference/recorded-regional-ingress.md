@@ -163,3 +163,29 @@ Finalization binds the complete index and preserves the original transport
 clocks. The mode uses authored timing and live in-process state. Independent
 restart, continuous provider operation and captured latency remain outside its
 scope.
+
+### Explicit cold failover
+
+Set `"allow_cold_failover": true` in the series header to retain bounded
+comparison evidence. On a segment row, declare loss of the currently selected
+connection and add a replacement by station.
+
+```json
+{"record_type":"segment","path":"ABSOLUTE_DESCRIPTOR_PATH","sha256":"ORIGINAL_DESCRIPTOR_SHA256","lost_connections":["provider_a"],"replacements":[{"network":"XF","station":"REG01","connection":"provider_b"}]}
+```
+
+The replacement must have the same exact subscriptions and frame format for
+that station. Every channel needs equivalent samples over the latest selected
+interval, with compatible timing and applicable instrument metadata. A proof
+records the original receipts, sample and metadata identities, and the
+replacement's transport session. Missing, superseded and conflicting
+observations leave a visible refusal in the segment journal.
+
+A selected replacement starts with fresh signal history. The host retains
+closed physical sample progress across endpoints, including when a former
+provider returns. It withholds a whole packet if any part would overlap already
+closed time. Admitted replacement inputs must match the witnessed session and
+metadata pins. Other stations keep their own state and connection. This
+recorded mode exercises declared loss and explicit selection under authored
+clocks. It provides no automatic choice, seamless handover, or live latency
+qualification.

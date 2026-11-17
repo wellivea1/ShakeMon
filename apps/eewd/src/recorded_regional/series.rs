@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::failover::{ColdFailover, Replacement};
 use super::{
     MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
     hash, read_bounded,
@@ -33,12 +34,16 @@ enum IndexEntry {
         maximum_segments: u64,
         maximum_output_bytes: u64,
         minimum_free_bytes: u64,
+        #[serde(default)]
+        allow_cold_failover: bool,
     },
     Segment {
         path: PathBuf,
         sha256: String,
         #[serde(default)]
         lost_connections: Vec<String>,
+        #[serde(default)]
+        replacements: Vec<Replacement>,
     },
     Finish {
         processing_clock: ClockReading,
@@ -83,6 +88,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         maximum_segments,
         maximum_output_bytes,
         minimum_free_bytes,
+        allow_cold_failover,
     }) = index.next_entry()?
     else {
         bail!("recorded series requires a first header row");
@@ -114,6 +120,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 path,
                 sha256,
                 lost_connections,
+                replacements,
             } => {
                 ensure!(
                     segments < maximum_segments,
@@ -135,7 +142,15 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                     running.check_topology(&topology)?;
                     running
                 } else {
-                    host.insert(RecordedHost::new(topology, producer.clone(), true)?)
+                    if allow_cold_failover {
+                        ColdFailover::admit_topology(&topology)?;
+                    }
+                    let mut new_host = RecordedHost::new(topology, producer.clone(), true)?;
+                    if allow_cold_failover {
+                        new_host.runtime.enable_recorded_failover();
+                        new_host.failover = Some(ColdFailover::default());
+                    }
+                    host.insert(new_host)
                 };
                 let start = cfg
                     .deliveries
@@ -144,27 +159,55 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                     .processing_clock;
                 host.advance_clock(start.monotonic)?;
                 validate_losses(host, &lost_connections)?;
+                ensure!(
+                    allow_cold_failover || replacements.is_empty(),
+                    "recorded replacements require explicit cold failover selection"
+                );
+                ColdFailover::validate_controls(
+                    &host.topology,
+                    &host.runtime,
+                    &lost_connections,
+                    &replacements,
+                )?;
                 let snapshots = cfg.snapshots()?;
                 let storages = cfg.capture_storages()?;
                 let mut file = quota.open(&format!("segment-{segments:08}.jsonl"))?;
-                file.record(&json!({
+                let mut header = json!({
                     "record_type": "segment_header", "schema_version": SERIES_SCHEMA, "segment": segments,
                     "descriptor_sha256": sha256, "first_delivery_index": host.deliveries,
                     "index_prefix_sha256": format!("{:x}", index.digest.clone().finalize()),
                     "clock_boundary": "authored processing clocks; original transport stamps retained",
                     "warning_capability": false,
-                }))?;
-                for connection in lost_connections {
-                    host.runtime.invalidate_connection(&connection)?;
-                    let affected: Vec<_> = host.topology.assignments.iter()
-                        .filter(|(_, selected)| **selected == connection)
-                        .map(|(station, _)| json!({"network":station.network(),"station":station.station()}))
+                });
+                if allow_cold_failover {
+                    header["cold_failover_policy"] = json!("explicit_cold_replacement_v1");
+                }
+                file.record(&header)?;
+                for connection in &lost_connections {
+                    let affected: Vec<_> = host.runtime.selected_stations(connection)
+                        .map(|station| json!({"network":station.network(),"station":station.station()}))
                         .collect();
                     file.record(&json!({
                         "record_type": "connection_loss", "connection": connection, "processing_clock": start,
                         "affected_stations": affected, "closed_progress_preserved": true,
                         "sample_loss": "unknown", "evidence_class": "authored",
                     }))?;
+                }
+                if let Some(failover) = &mut host.failover {
+                    for request in &replacements {
+                        file.record(&failover.select(
+                            &host.topology,
+                            &mut host.runtime,
+                            request,
+                            start,
+                        )?)?;
+                    }
+                }
+                for connection in lost_connections {
+                    host.runtime.invalidate_connection(&connection)?;
+                    if let Some(failover) = &mut host.failover {
+                        failover.clear_loss(&host.runtime, &connection);
+                    }
                 }
                 host.deliver(&cfg.deliveries, &storages, &snapshots, &mut file)?;
                 file.record(&json!({

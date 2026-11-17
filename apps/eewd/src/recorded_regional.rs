@@ -4,6 +4,7 @@
 //! clocks, raw receipts and metadata provenance are never rewritten. This finite
 //! adapter establishes the regional consumer, not continuous or latency evidence.
 
+mod failover;
 mod series;
 pub use series::run_series;
 
@@ -369,6 +370,7 @@ struct RecordedHost {
     refused: u64,
     redundant: u64,
     overlaps: u64,
+    failover: Option<failover::ColdFailover>,
 }
 
 impl RecordedHost {
@@ -392,6 +394,7 @@ impl RecordedHost {
             refused: 0,
             redundant: 0,
             overlaps: 0,
+            failover: None,
         })
     }
 
@@ -465,19 +468,43 @@ impl RecordedHost {
                     admission.sequence,
                     SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. }
                 );
+                let withheld = if !overlap && let Some(failover) = &self.failover {
+                    failover.withhold(
+                        &self.runtime,
+                        &admission.station,
+                        &delivery.connection,
+                        &admission.record,
+                        &normalization,
+                    )?
+                } else {
+                    None
+                };
                 let update = if overlap {
                     self.overlaps += 1;
+                    None
+                } else if withheld.is_some() {
+                    self.refused += 1;
                     None
                 } else {
                     let clock = ManualClock::new(
                         delivery.processing_clock.utc,
                         delivery.processing_clock.monotonic,
                     );
-                    Some(self.runtime.ingest(
+                    let update = self.runtime.ingest(
                         &delivery.connection,
                         Arc::new(admission.record),
                         &clock,
-                    )?)
+                    )?;
+                    if let Some(failover) = &mut self.failover {
+                        failover.observe(
+                            &self.runtime,
+                            &admission.station,
+                            &delivery.connection,
+                            &normalization,
+                            update.disposition,
+                        );
+                    }
+                    Some(update)
                 };
                 if let Some(update) = &update {
                     match update.disposition {
@@ -494,10 +521,16 @@ impl RecordedHost {
                     event["input_observation"] =
                         json!(update.as_ref().and_then(|u| u.input_observation.as_ref()));
                 }
+                if let Some(withheld) = withheld {
+                    event["failover_withheld"] = withheld;
+                }
                 output.record(&event)?;
             }
             Err(error) => {
                 self.refused += 1;
+                if let Some(failover) = &mut self.failover {
+                    failover.clear_loss(&self.runtime, &delivery.connection);
+                }
                 output.record(&json!({"record_type":"delivery_refused", "index":index, "connection":delivery.connection, "capture":receipt, "processing_clock":delivery.processing_clock, "reason":error.to_string()}))?;
             }
         }

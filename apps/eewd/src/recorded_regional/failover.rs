@@ -1,0 +1,420 @@
+//! Bounded observation evidence and explicit station handover in recorded series.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, ensure};
+use eew_core::{
+    ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord, WaveformNormalizationSummary,
+};
+use eew_domain::UtcTimestamp;
+use eew_ingest::SeedLinkStationKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::Topology;
+use crate::regional_station::{RegionalDeliveryDisposition, RegionalStationRuntime};
+
+const MAX_CHANNELS: usize = 16;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Replacement {
+    pub(super) network: String,
+    pub(super) station: String,
+    pub(super) connection: String,
+}
+
+#[derive(Default)]
+pub(super) struct ColdFailover {
+    // One observation per configured alternative and channel. Only its summary
+    // is retained here. The native owner already retains each selected input.
+    observations: BTreeMap<(SeedLinkStationKey, String), BTreeMap<String, Comparison>>,
+    active: BTreeMap<SeedLinkStationKey, ReplacementBasis>,
+}
+
+struct Comparison {
+    selected: Option<ReceiptEpoch>,
+    alternative: Witness,
+    disposition: RegionalDeliveryDisposition,
+}
+
+#[derive(Eq, PartialEq)]
+struct ReceiptEpoch {
+    manifest_sha256: String,
+    epoch_sha256: String,
+}
+
+impl ReceiptEpoch {
+    fn of(input: &NormalizedWaveformRecord) -> Option<Self> {
+        Some(Self {
+            manifest_sha256: input.capture()?.manifest_sha256.clone(),
+            epoch_sha256: input.metadata().epoch().epoch_sha256().to_hex(),
+        })
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Witness {
+    canonical_source: String,
+    sample_start: UtcTimestamp,
+    sample_end: UtcTimestamp,
+    sample_bits_sha256: String,
+    provider: String,
+    endpoint: String,
+    transport_session: String,
+    transport_sequence: u64,
+    transport_source: String,
+    record_id: String,
+    payload_sha256: String,
+    manifest_sha256: String,
+    metadata_snapshot_sha256: String,
+    metadata_epoch_sha256: String,
+    metadata_provider: String,
+    metadata_endpoint: String,
+    metadata_session: String,
+    metadata_parser_identity: &'static str,
+}
+
+impl From<&WaveformNormalizationSummary> for Witness {
+    fn from(input: &WaveformNormalizationSummary) -> Self {
+        Self {
+            canonical_source: input.canonical_source.clone(),
+            sample_start: input.record_start_utc,
+            sample_end: input.record_end_exclusive_utc,
+            sample_bits_sha256: input.original_sample_bits_sha256.clone(),
+            provider: input.provider_id.clone(),
+            endpoint: input.endpoint_id.clone(),
+            transport_session: input.session_id.clone(),
+            transport_sequence: input.transport_sequence,
+            transport_source: input.transport_source_original.clone(),
+            record_id: input.capture_record_id.clone(),
+            payload_sha256: input.capture_payload_sha256.clone(),
+            manifest_sha256: input.capture_manifest_sha256.clone(),
+            metadata_snapshot_sha256: input.metadata_snapshot_sha256.clone(),
+            metadata_epoch_sha256: input.metadata_epoch_sha256.clone(),
+            metadata_provider: input.metadata_provider_id.clone(),
+            metadata_endpoint: input.metadata_endpoint_id.clone(),
+            metadata_session: input.metadata_session_id.clone(),
+            metadata_parser_identity: input.metadata_parser_identity,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ChannelProof {
+    selected: Witness,
+    replacement: Witness,
+}
+
+struct ReplacementBasis {
+    witnesses: BTreeMap<String, Witness>,
+    closed_before: BTreeMap<(String, String), UtcTimestamp>,
+}
+
+impl ColdFailover {
+    pub(super) fn admit_topology(topology: &Topology) -> Result<()> {
+        ensure!(
+            topology.connections.values().all(|(_, ingress)| {
+                ingress
+                    .session()
+                    .subscriptions()
+                    .iter()
+                    .all(|sub| sub.selectors().len() <= MAX_CHANNELS)
+            }),
+            "recorded failover exceeds its station channel capacity"
+        );
+        Ok(())
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        runtime: &RegionalStationRuntime,
+        station: &SeedLinkStationKey,
+        connection: &str,
+        input: &WaveformNormalizationSummary,
+        disposition: RegionalDeliveryDisposition,
+    ) {
+        if !matches!(
+            disposition,
+            RegionalDeliveryDisposition::EquivalentRedundant
+                | RegionalDeliveryDisposition::ConflictingRedundant
+                | RegionalDeliveryDisposition::UnprovedRedundant
+        ) {
+            return;
+        }
+        let series = self
+            .observations
+            .entry((station.clone(), connection.to_owned()))
+            .or_default();
+        let source = &input.canonical_source;
+        let selected = runtime
+            .latest_selected_inputs(station)
+            .and_then(|latest| latest.get(source))
+            .and_then(|primary| ReceiptEpoch::of(primary));
+        if series.get(source).is_some_and(|old| {
+            old.alternative.sample_end > input.record_end_exclusive_utc
+                || (old.disposition == RegionalDeliveryDisposition::ConflictingRedundant
+                    && old.selected == selected
+                    && old.alternative.sample_start == input.record_start_utc
+                    && old.alternative.sample_end == input.record_end_exclusive_utc)
+        }) {
+            return;
+        }
+        series.insert(
+            source.clone(),
+            Comparison {
+                selected,
+                alternative: Witness::from(input),
+                disposition,
+            },
+        );
+    }
+
+    pub(super) fn withhold(
+        &self,
+        runtime: &RegionalStationRuntime,
+        station: &SeedLinkStationKey,
+        connection: &str,
+        record: &NormalizedWaveformRecord,
+        input: &WaveformNormalizationSummary,
+    ) -> Result<Option<Value>> {
+        let Some(basis) = self
+            .active
+            .get(station)
+            .filter(|_| runtime.selected_connection(station) == Some(connection))
+        else {
+            return Ok(None);
+        };
+        let group = eew_core::ComponentGroupKey::for_record(record)?;
+        let physical = (
+            group.location().to_owned(),
+            group.channel_family().to_owned(),
+        );
+        if let Some(closed) = basis.closed_before.get(&physical)
+            && input.record_start_utc < *closed
+        {
+            return Ok(Some(
+                json!({"reason":"overlaps_closed_physical_progress","withhold_before_utc":closed}),
+            ));
+        }
+        if !basis
+            .witnesses
+            .get(&input.canonical_source)
+            .is_some_and(|entry| {
+                entry.metadata_epoch_sha256 == input.metadata_epoch_sha256
+                    && entry.metadata_snapshot_sha256 == input.metadata_snapshot_sha256
+                    && entry.metadata_parser_identity == input.metadata_parser_identity
+                    && entry.metadata_provider == input.metadata_provider_id
+                    && entry.metadata_endpoint == input.metadata_endpoint_id
+                    && entry.metadata_session == input.metadata_session_id
+                    && entry.transport_session == input.session_id
+            })
+        {
+            return Ok(Some(
+                json!({"reason":"replacement_session_or_epoch_unproved"}),
+            ));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn validate_controls(
+        topology: &Topology,
+        runtime: &RegionalStationRuntime,
+        losses: &[String],
+        replacements: &[Replacement],
+    ) -> Result<()> {
+        ensure!(
+            replacements.len() <= super::MAX_REGIONAL_STATIONS,
+            "recorded replacement count exceeds station capacity"
+        );
+        let mut seen = BTreeSet::new();
+        for request in replacements {
+            let key = SeedLinkStationKey::new(&request.network, &request.station)?;
+            let current = runtime
+                .selected_connection(&key)
+                .context("recorded replacement has an unknown station")?;
+            ensure!(seen.insert(key), "duplicate recorded replacement station");
+            ensure!(
+                losses.iter().any(|loss| loss == current),
+                "recorded replacement requires declared loss of the selected connection"
+            );
+            ensure!(
+                request.connection != current
+                    && topology.connections.contains_key(&request.connection),
+                "recorded replacement connection is unchanged or unknown"
+            );
+            ensure!(
+                !losses.contains(&request.connection),
+                "recorded replacement connection is also declared lost"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn select(
+        &mut self,
+        topology: &Topology,
+        runtime: &mut RegionalStationRuntime,
+        request: &Replacement,
+        clock: ClockReading,
+    ) -> Result<Value> {
+        let key = SeedLinkStationKey::new(&request.network, &request.station)?;
+        let current = runtime
+            .selected_connection(&key)
+            .context("recorded replacement station disappeared")?
+            .to_owned();
+        let mut event = json!({
+            "record_type": "connection_replacement", "network": key.network(), "station": key.station(),
+            "previous_connection": current, "replacement_connection": request.connection,
+            "processing_clock": clock, "evidence_class": "authored", "signal_history_restored": false,
+        });
+        let proof = match self.prove(topology, runtime, &key, &current, &request.connection) {
+            Ok(proof) => proof,
+            Err(reason) => {
+                event["status"] = json!("withheld");
+                event["reason"] = json!(reason);
+                return Ok(event);
+            }
+        };
+        let closed = runtime.closed_progress_for_replacement(&key)?;
+        let mut closed_before = self
+            .active
+            .get(&key)
+            .map_or_else(BTreeMap::new, |old| old.closed_before.clone());
+        retain_physical_progress(&mut closed_before, &closed)?;
+        let witnesses = proof
+            .iter()
+            .map(|channel| {
+                (
+                    channel.replacement.canonical_source.clone(),
+                    channel.replacement.clone(),
+                )
+            })
+            .collect();
+        runtime.select_recorded_replacement(&key, &request.connection)?;
+        self.active.insert(
+            key.clone(),
+            ReplacementBasis {
+                witnesses,
+                closed_before,
+            },
+        );
+        self.observations.retain(|(station, _), _| *station != key);
+        event["status"] = json!("selected");
+        event["channel_proofs"] = json!(proof);
+        event["original_closed_progress"] = json!(closed);
+        Ok(event)
+    }
+
+    pub(super) fn clear_loss(&mut self, runtime: &RegionalStationRuntime, connection: &str) {
+        self.observations.retain(|(station, alternate), _| {
+            alternate != connection && runtime.selected_connection(station) != Some(connection)
+        });
+    }
+
+    fn prove(
+        &self,
+        topology: &Topology,
+        runtime: &RegionalStationRuntime,
+        station: &SeedLinkStationKey,
+        current: &str,
+        alternate: &str,
+    ) -> std::result::Result<Vec<ChannelProof>, &'static str> {
+        let (primary_id, primary) = topology
+            .connections
+            .get(current)
+            .ok_or("selected_subscription_unavailable")?;
+        let (alternate_id, alternative) = topology
+            .connections
+            .get(alternate)
+            .ok_or("replacement_subscription_unavailable")?;
+        if primary_id == alternate_id
+            && primary.session().endpoint() == alternative.session().endpoint()
+        {
+            return Err("replacement_connection_aliases_selected_delivery");
+        }
+        let selectors = |id| {
+            topology.connections.get(id).and_then(|(_, ingress)| {
+                ingress
+                    .session()
+                    .subscriptions()
+                    .iter()
+                    .find(|row| row.key() == station)
+                    .map(|row| {
+                        (
+                            ingress.session().protocol(),
+                            row.selectors().iter().collect::<BTreeSet<_>>(),
+                        )
+                    })
+            })
+        };
+        let from = selectors(current).ok_or("selected_subscription_unavailable")?;
+        if selectors(alternate).as_ref() != Some(&from) {
+            return Err("replacement_subscriptions_differ");
+        }
+        let selected = runtime
+            .latest_selected_inputs(station)
+            .ok_or("selected_overlap_unproved")?;
+        if selected.len() != from.1.len() {
+            return Err("selected_overlap_unproved");
+        }
+        let seen = self
+            .observations
+            .get(&(station.clone(), alternate.to_owned()))
+            .ok_or("replacement_overlap_unproved")?;
+        let mut proof = Vec::with_capacity(selected.len());
+        for (channel, input) in selected {
+            let candidate = seen.get(channel).ok_or("replacement_overlap_unproved")?;
+            if candidate.selected != ReceiptEpoch::of(input) || candidate.selected.is_none() {
+                return Err("replacement_overlap_superseded");
+            }
+            match candidate.disposition {
+                RegionalDeliveryDisposition::EquivalentRedundant => {
+                    proof.push(ChannelProof {
+                        selected: Witness::from(&input.summary()),
+                        replacement: candidate.alternative.clone(),
+                    });
+                }
+                RegionalDeliveryDisposition::ConflictingRedundant => {
+                    return Err("replacement_occurrence_conflicts");
+                }
+                _ => return Err("replacement_overlap_unproved"),
+            }
+        }
+        if let Some(first) = proof.first()
+            && proof.iter().any(|channel| {
+                channel.replacement.transport_session != first.replacement.transport_session
+            })
+        {
+            return Err("replacement_overlap_spans_transport_sessions");
+        }
+        Ok(proof)
+    }
+}
+
+fn retain_physical_progress(
+    closed_before: &mut BTreeMap<(String, String), UtcTimestamp>,
+    frontiers: &[ComponentGroupRetirement],
+) -> Result<()> {
+    for frontier in frontiers {
+        let group = &frontier.group;
+        let end = frontier
+            .finalized_through_start_utc
+            .unix_nanos()
+            .checked_add(eew_core::WINDOW_DURATION_NANOS)
+            .context("recorded replacement frontier UTC overflow")?;
+        let end = UtcTimestamp::from_unix_nanos(end)?;
+        let previous = closed_before
+            .entry((
+                group.location().to_owned(),
+                group.channel_family().to_owned(),
+            ))
+            .or_insert(end);
+        *previous = (*previous).max(end);
+    }
+    ensure!(
+        closed_before.len() <= MAX_CHANNELS,
+        "recorded replacement physical frontier capacity"
+    );
+    Ok(())
+}

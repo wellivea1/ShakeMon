@@ -76,9 +76,20 @@ fn pin(path: &Path, descriptor: &Value) -> Result<Value, Box<dyn Error>> {
 }
 
 fn index(path: &Path, controls: &[Value], segments: u64, bytes: u64) -> Result<(), Box<dyn Error>> {
+    series_index(path, controls, segments, bytes, false)
+}
+
+fn series_index(
+    path: &Path,
+    controls: &[Value],
+    segments: u64,
+    bytes: u64,
+    allow_cold_failover: bool,
+) -> Result<(), Box<dyn Error>> {
     let header = json!({
         "record_type": "header", "schema_version": "eew.recorded-regional-series/1",
         "maximum_segments": segments, "maximum_output_bytes": bytes, "minimum_free_bytes": 0,
+        "allow_cold_failover": allow_cold_failover,
     });
     let mut content = String::new();
     for row in std::iter::once(&header).chain(controls) {
@@ -101,6 +112,266 @@ fn rows(path: &Path, types: &[&str]) -> Result<Vec<String>, Box<dyn Error>> {
         }
     }
     Ok(result)
+}
+
+#[test]
+fn cold_failover_requires_current_overlap_and_never_reopens_closed_physical_time()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut first = fixture(root, 4)?;
+    let a = Arc::new(FilesystemCaptureStorage::open_existing(root.join("raw"))?);
+    let b = Arc::new(FilesystemCaptureStorage::new(root.join("replacement-raw"))?);
+    let c = Arc::new(FilesystemCaptureStorage::new(root.join("healthy-raw"))?);
+    for (id, storage, station_index) in [("b", &b, 0), ("c", &c, 1)] {
+        let mut profile = connection_json(id, storage.root());
+        profile["subscriptions"] = json!([profile["subscriptions"][station_index]]);
+        first["connections"]
+            .as_array_mut()
+            .ok_or("connections")?
+            .push(profile);
+    }
+    first["stations"]
+        .as_array_mut()
+        .ok_or("stations")?
+        .push(json!({"network":"XF","station":STATIONS[1],"selected_connection":"c"}));
+    let alternative = station_deliveries(&b, "b", STATIONS[0], 0..4, 0)?;
+    let initial = first["deliveries"]
+        .as_array_mut()
+        .ok_or("initial deliveries")?;
+    initial.extend(alternative.iter().cloned());
+    initial.extend(station_deliveries(&c, "c", STATIONS[1], 0..4, 0)?);
+    initial.sort_by_key(delivery_clock);
+    let first_pin = pin(&root.join("first.json"), &first)?;
+
+    let mut second = first.clone();
+    let mut replacement = vec![captured_delivery(
+        &b,
+        "b",
+        13,
+        0,
+        4_000_000_010,
+        0,
+        "authored-recorded-series",
+    )?];
+    replacement.push(captured_delivery(
+        &b,
+        "b",
+        14,
+        4,
+        4_000_000_010,
+        0,
+        "unproved-relay-session",
+    )?);
+    let replacement_xml = metadata("2000", "Unproved replacement snapshot");
+    let replacement_path = root.join("unproved-epoch.xml");
+    fs::write(&replacement_path, &replacement_xml)?;
+    let mut second_epoch_pin = second["metadata"][0].clone();
+    second_epoch_pin["path"] = json!(replacement_path);
+    second_epoch_pin["sha256"] = json!(format!("{:x}", Sha256::digest(replacement_xml.as_bytes())));
+    second["metadata"]
+        .as_array_mut()
+        .ok_or("metadata")?
+        .push(second_epoch_pin);
+    let mut unproved_epoch =
+        captured_delivery(&b, "b", 15, 4, 4_000_000_010, 0, "authored-recorded-series")?;
+    unproved_epoch["metadata_index"] = json!(1);
+    replacement.push(unproved_epoch);
+    replacement.extend(station_deliveries(&b, "b", STATIONS[0], 4..7, 3)?);
+    replacement.extend(station_deliveries(&a, "a", STATIONS[0], 6..7, 0)?);
+    replacement.extend(station_deliveries(&c, "c", STATIONS[1], 4..7, 0)?);
+    replacement.sort_by_key(delivery_clock);
+    second["deliveries"] = json!(replacement);
+    let second_pin = pin(&root.join("second.json"), &second)?;
+    let mut switch_to_b = second_pin.clone();
+    switch_to_b["lost_connections"] = json!(["a"]);
+    switch_to_b["replacements"] = json!([{"network":"XF","station":STATIONS[0],"connection":"b"}]);
+
+    let mut third = first.clone();
+    let mut original_again = vec![captured_delivery(
+        &a,
+        "a",
+        22,
+        4,
+        7_000_000_010,
+        0,
+        "authored-recorded-series",
+    )?];
+    original_again.extend(station_deliveries(&a, "a", STATIONS[0], 7..9, 1)?);
+    original_again.extend(station_deliveries(&c, "c", STATIONS[1], 7..9, 0)?);
+    original_again.sort_by_key(delivery_clock);
+    third["deliveries"] = json!(original_again);
+    let third_pin = pin(&root.join("third.json"), &third)?;
+    let mut switch_to_a = third_pin.clone();
+    switch_to_a["lost_connections"] = json!(["b"]);
+    switch_to_a["replacements"] = json!([{"network":"XF","station":STATIONS[0],"connection":"a"}]);
+    let finish = json!({"record_type":"finish","processing_clock":first["finish_clock"]});
+
+    let baseline_index = root.join("baseline.jsonl");
+    series_index(
+        &baseline_index,
+        &[first_pin.clone(), second_pin, third_pin, finish.clone()],
+        3,
+        1_000_000,
+        true,
+    )?;
+    let baseline_output = root.join("baseline");
+    let baseline = run_series(&baseline_index, &baseline_output, producer()?)?;
+
+    let path = root.join("failover.jsonl");
+    series_index(
+        &path,
+        &[first_pin, switch_to_b.clone(), switch_to_a, finish.clone()],
+        3,
+        1_000_000,
+        true,
+    )?;
+    let output = root.join("failover");
+    let result = run_series(&path, &output, producer()?)?;
+    assert_eq!(result["stations"][0]["selected_connection"], "a");
+    assert_eq!(result["stations"][0]["processing"]["continuity_resets"], 2);
+    assert_eq!(result["stations"][1], baseline["stations"][1]);
+    for (index, from, to, stale_sequence, first_fresh_sequence) in
+        [(1, "a", "b", 13, 16), (2, "b", "a", 22, 23)]
+    {
+        let name = format!("segment-{index:08}.jsonl");
+        let segment = output.join(&name);
+        let changes = rows(&segment, &["connection_replacement"])?;
+        assert_eq!(changes.len(), 1);
+        let event: Value = serde_json::from_str(&changes[0])?;
+        assert_eq!(event["status"], "selected");
+        assert_eq!(event["previous_connection"], from);
+        assert_eq!(event["replacement_connection"], to);
+        let proofs = event["channel_proofs"]
+            .as_array()
+            .ok_or("proved channels")?;
+        assert_eq!(proofs.len(), 3);
+        for proof in proofs {
+            assert_eq!(
+                proof["selected"]["sample_bits_sha256"],
+                proof["replacement"]["sample_bits_sha256"]
+            );
+            assert_eq!(proof["replacement"]["provider"], format!("provider-{to}"));
+            assert_eq!(
+                proof["replacement"]["transport_session"],
+                "authored-recorded-series"
+            );
+        }
+        let routed = rows(&segment, &["delivery"])?
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            routed[0]["normalization"]["transport_sequence"],
+            stale_sequence
+        );
+        assert_eq!(
+            routed[0]["failover_withheld"]["reason"],
+            "overlaps_closed_physical_progress"
+        );
+        assert_eq!(routed[0]["products"], Value::Null);
+        if index == 1 {
+            for (row, sequence) in routed[1..3].iter().zip([14, 15]) {
+                assert_eq!(row["normalization"]["transport_sequence"], sequence);
+                assert_eq!(
+                    row["failover_withheld"]["reason"],
+                    "replacement_session_or_epoch_unproved"
+                );
+                assert_eq!(row["products"], Value::Null);
+            }
+        }
+        assert!(routed.iter().any(|event| event["connection"] == to
+            && event["normalization"]["transport_sequence"] == first_fresh_sequence
+            && event["disposition"] == "processed"));
+        let healthy_rows = |path: &Path| -> Result<Vec<String>, Box<dyn Error>> {
+            Ok(rows(path, &["delivery"])?
+                .into_iter()
+                .filter(|line| line.contains(r#""connection":"c""#))
+                .collect())
+        };
+        assert_eq!(
+            healthy_rows(&segment)?,
+            healthy_rows(&baseline_output.join(&name))?
+        );
+    }
+
+    let conflict = captured_delivery(
+        &b,
+        "b",
+        13,
+        3,
+        3_000_000_011,
+        17,
+        "conflicting-authored-relay",
+    )?;
+    let matching_after_conflict =
+        captured_delivery(&b, "b", 14, 3, 3_000_000_012, 0, "later-matching-relay")?;
+    for (label, evidence, expected) in [
+        (
+            "conflict",
+            Some(conflict),
+            "replacement_occurrence_conflicts",
+        ),
+        ("superseded", None, "replacement_overlap_superseded"),
+    ] {
+        let mut preflight = first.clone();
+        let initial = preflight["deliveries"].as_array_mut().ok_or("deliveries")?;
+        if let Some(evidence) = evidence {
+            initial.push(evidence);
+            initial.push(matching_after_conflict.clone());
+        } else {
+            let last = alternative.last().ok_or("last alternative")?;
+            initial.retain(|delivery| delivery != last);
+        }
+        let initial_pin = pin(&root.join(format!("{label}.json")), &preflight)?;
+        let path = root.join(format!("{label}.jsonl"));
+        let output = root.join(label);
+        series_index(
+            &path,
+            &[initial_pin, switch_to_b.clone(), finish.clone()],
+            2,
+            1_000_000,
+            true,
+        )?;
+        let status = run_series(&path, &output, producer()?)?;
+        assert_eq!(status["stations"][0]["selected_connection"], "a");
+        let events = rows(
+            &output.join("segment-00000001.jsonl"),
+            &["connection_replacement"],
+        )?;
+        let event: Value = serde_json::from_str(&events[0])?;
+        assert_eq!(event["status"], "withheld");
+        assert_eq!(event["reason"], expected);
+    }
+    Ok(())
+}
+
+fn delivery_clock(delivery: &Value) -> Option<u64> {
+    delivery["processing_clock"]["monotonic"].as_u64()
+}
+
+fn captured_delivery(
+    storage: &Arc<FilesystemCaptureStorage>,
+    connection: &str,
+    sequence: u64,
+    sample_second: u32,
+    arrival: u64,
+    change: i32,
+    session: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let input = capture(
+        storage,
+        connection,
+        STATIONS[0],
+        sequence,
+        frame_at(STATIONS[0], CHANNELS[0], sample_second, sequence, change)?,
+        session,
+    )?;
+    Ok(json!({
+        "connection":connection, "manifest_file":input.receipt().manifest_file,
+        "manifest_sha256":input.receipt().manifest_sha256, "metadata_index":0,
+        "processing_clock":clock(arrival)?,
+    }))
 }
 
 #[test]

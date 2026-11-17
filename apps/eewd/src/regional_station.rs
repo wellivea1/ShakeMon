@@ -134,6 +134,7 @@ pub struct RegionalStationRuntime {
     stations: BTreeMap<SeedLinkStationKey, Station>,
     last_clock: Option<eew_domain::MonotonicTimestamp>,
     authority_failure: Option<String>,
+    recorded_failover: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -197,6 +198,7 @@ impl RegionalStationRuntime {
             stations,
             last_clock: None,
             authority_failure: None,
+            recorded_failover: false,
         })
     }
 
@@ -207,6 +209,68 @@ impl RegionalStationRuntime {
         producer: ProducerIdentity,
     ) -> Result<Self> {
         Self::new_profile(assignments, producer, true)
+    }
+
+    pub(crate) fn enable_recorded_failover(&mut self) {
+        self.recorded_failover = true;
+    }
+
+    pub(crate) fn selected_connection(&self, key: &SeedLinkStationKey) -> Option<&str> {
+        self.stations
+            .get(key)
+            .map(|station| station.connection.as_str())
+    }
+
+    pub(crate) fn selected_stations<'a>(
+        &'a self,
+        connection: &'a str,
+    ) -> impl Iterator<Item = &'a SeedLinkStationKey> + 'a {
+        self.stations
+            .iter()
+            .filter(move |(_, station)| station.connection == connection)
+            .map(|(key, _)| key)
+    }
+
+    pub(crate) fn latest_selected_inputs(
+        &self,
+        key: &SeedLinkStationKey,
+    ) -> Option<&BTreeMap<String, Arc<NormalizedWaveformRecord>>> {
+        self.stations.get(key).map(|station| &station.latest)
+    }
+
+    pub(crate) fn closed_progress_for_replacement(
+        &self,
+        key: &SeedLinkStationKey,
+    ) -> Result<Vec<eew_core::ComponentGroupRetirement>> {
+        let station = self
+            .stations
+            .get(key)
+            .ok_or_else(|| anyhow::anyhow!("unknown replacement station"))?;
+        ensure!(
+            self.recorded_failover && station.working.is_some() && self.authority_failure.is_none(),
+            "recorded replacement requires healthy working-state authority"
+        );
+        Ok(station.processor.closed_progress()?)
+    }
+
+    pub(crate) fn select_recorded_replacement(
+        &mut self,
+        key: &SeedLinkStationKey,
+        connection: &str,
+    ) -> Result<()> {
+        let station = self
+            .stations
+            .get_mut(key)
+            .ok_or_else(|| anyhow::anyhow!("unknown replacement station"))?;
+        ensure!(
+            self.recorded_failover && station.working.is_some() && self.authority_failure.is_none(),
+            "recorded replacement requires healthy working-state authority"
+        );
+        station.invalidate()?;
+        station.latest.clear();
+        station.failure = None;
+        station.connection = connection.to_owned();
+        Ok(())
     }
 
     pub fn restore_closed_progress(
@@ -340,16 +404,30 @@ impl RegionalStationRuntime {
                         .and_then(|()| station.retire_metadata())
                     {
                         Ok(retired_groups) => {
-                            station.latest.insert(channel, record);
+                            let observation = station.processor.last_input_observation().cloned();
+                            // An old packet on a new transport sequence cannot replace
+                            // the actually admitted overlap used to authorize handover.
+                            if !self.recorded_failover
+                                || (observation.as_ref().is_some_and(|item| {
+                                    matches!(
+                                        item.disposition,
+                                        eew_core::ComponentInputDisposition::AcceptedPending
+                                    )
+                                }) && station.latest.get(&channel).is_none_or(|old| {
+                                    old.admitted_miniseed().expected_next_sample_time_utc()
+                                        <= record
+                                            .admitted_miniseed()
+                                            .expected_next_sample_time_utc()
+                                }))
+                            {
+                                station.latest.insert(channel, record);
+                            }
                             RegionalStationUpdate {
                                 disposition: RegionalDeliveryDisposition::Processed,
                                 products,
                                 failure: None,
                                 retired_groups,
-                                input_observation: station
-                                    .processor
-                                    .last_input_observation()
-                                    .cloned(),
+                                input_observation: observation,
                             }
                         }
                         Err(error) => {
