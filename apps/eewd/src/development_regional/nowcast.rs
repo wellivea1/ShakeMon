@@ -21,6 +21,7 @@ pub(super) fn declaration(selection: &DirectMotionSelection, bytes: &[u8]) -> Va
     value["original_config_sha256"] = json!(hash(bytes));
     value["original_config"] = json!(CONFIG_NAME);
     value["maximum_cell_comparisons"] = json!(selection.maximum_cell_comparisons);
+    value["comparison_budget_scope"] = json!("per_projection");
     value["input"] = json!("verified station motion admitted to the ordered regional journal");
     value
 }
@@ -56,7 +57,7 @@ pub(super) fn start(
         ))?)
         .into(),
     );
-    let publisher = Publisher::new_bounded_regional(
+    let publisher = Publisher::new_regional_working(
         producer,
         bytes,
         run_id,

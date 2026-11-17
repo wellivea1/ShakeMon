@@ -2405,6 +2405,7 @@ fn check_direct_motion(
     let report = &result["verified_direct_motion"];
     let root = root.join("runs/a");
     assert_eq!(selection["maximum_cell_comparisons"], limit);
+    assert_eq!(selection["comparison_budget_scope"], "per_projection");
     let bytes = fs::read(root.join("regional-direct-motion-config.json"))?;
     assert_eq!(
         selection["original_config_sha256"],
@@ -2412,16 +2413,11 @@ fn check_direct_motion(
     );
     assert_eq!(report["journal_terminal_state"], "closed", "{report:#}");
     assert_eq!(report["warning_capability"], false);
-    assert!(
-        report["processing"]["cell_comparisons"]
-            .as_u64()
-            .is_some_and(|n| n <= limit)
-    );
     if limit == 18 {
         assert!(
             report["failure"]
                 .as_str()
-                .is_some_and(|s| s.contains("run comparison capacity"))
+                .is_some_and(|s| s.contains("projection comparison capacity"))
         );
     } else {
         assert!(report["failure"].is_null(), "{report:#}");
@@ -2448,13 +2444,15 @@ fn check_direct_motion(
         .collect();
     let mut heads: BTreeMap<_, ProductEnvelope> = BTreeMap::new();
     let mut versions = 0;
+    let mut comparisons = 0;
     for row in &grid_rows {
         for raw in row["products"].as_array().into_iter().flatten() {
             let grid: ProductEnvelope = serde_json::from_value(raw.clone())?;
             grid.validate()?;
             assert_eq!(grid.product_kind, ProductKind::GroundMotionGrid);
             assert_eq!(grid.payload["warning_capability"], false);
-            for parent in grid.payload["inputs"].as_array().ok_or("original inputs")? {
+            let inputs = grid.payload["inputs"].as_array().ok_or("original inputs")?;
+            for parent in inputs {
                 let body = originals
                     .get(&(
                         parent["motion"]["observation_id"].as_str(),
@@ -2468,6 +2466,9 @@ fn check_direct_motion(
                 );
             }
             if grid.lifecycle == Lifecycle::Active {
+                let per_measure = 9 * u64::try_from(inputs.len())?;
+                assert!(2 * per_measure <= limit);
+                comparisons += per_measure;
                 versions += 1;
                 heads.insert(grid.product_id.clone(), grid);
             } else {
@@ -2480,9 +2481,9 @@ fn check_direct_motion(
         }
     }
     assert!(versions >= 2);
+    assert_eq!(report["processing"]["cell_comparisons"], comparisons);
     assert!(heads.is_empty());
     if limit == 18 {
-        assert_eq!(versions, 2);
         assert_eq!(
             grid_rows.last().ok_or("projection finalization")?["products"]
                 .as_array()

@@ -39,6 +39,22 @@ struct Active {
     deadline: MonotonicTimestamp,
 }
 
+#[derive(Clone, Copy)]
+enum ComparisonBudget {
+    LegacyRun,
+    RecordedRun(u64),
+    RegionalProjection(u64),
+}
+
+impl ComparisonBudget {
+    fn maximum(self) -> u64 {
+        match self {
+            Self::LegacyRun => MAX_COMPARISONS,
+            Self::RecordedRun(maximum) | Self::RegionalProjection(maximum) => maximum,
+        }
+    }
+}
+
 /// Experimental projection of original observed station motion.
 pub struct Publisher {
     config: NowcastConfig,
@@ -53,7 +69,7 @@ pub struct Publisher {
     next_age: Option<(i64, MonotonicTimestamp)>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
-    regional_maximum_comparisons: Option<u64>,
+    comparison_budget: ComparisonBudget,
     pub summary: Summary,
 }
 
@@ -71,7 +87,7 @@ impl Publisher {
             authority,
             start,
             motion_configuration,
-            None,
+            ComparisonBudget::LegacyRun,
         )
     }
 
@@ -93,7 +109,31 @@ impl Publisher {
             authority,
             start,
             motion_configuration,
-            Some(maximum_comparisons),
+            ComparisonBudget::RecordedRun(maximum_comparisons),
+        )
+    }
+
+    /// Bounds each live projection independently of previously admitted work.
+    pub fn new_regional_working(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: ContentHash,
+        start: UtcTimestamp,
+        motion_configuration: &str,
+        maximum_comparisons: u64,
+    ) -> Result<Self, crate::BackendError> {
+        if !(1..=MAX_COMPARISONS).contains(&maximum_comparisons) {
+            return Err(bad(
+                "regional projection comparison limit outside supported bounds",
+            ));
+        }
+        Self::with_comparison_limit(
+            producer,
+            bytes,
+            authority,
+            start,
+            motion_configuration,
+            ComparisonBudget::RegionalProjection(maximum_comparisons),
         )
     }
 
@@ -103,7 +143,7 @@ impl Publisher {
         authority: ContentHash,
         start: UtcTimestamp,
         motion_configuration: &str,
-        regional_maximum_comparisons: Option<u64>,
+        comparison_budget: ComparisonBudget,
     ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(bad("configuration byte capacity"));
@@ -111,20 +151,22 @@ impl Publisher {
         let config: NowcastConfig = serde_json::from_slice(bytes).map_err(bad)?;
         config.validate().map_err(bad)?;
         let original_config_sha256 = format!("{:x}", Sha256::digest(bytes));
-        let configuration_sha256 = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&(
-                    direct_motion::MODEL_ID,
-                    direct_motion::LIVE_SCHEMA,
-                    &original_config_sha256,
-                    motion_configuration,
-                    regional_maximum_comparisons.unwrap_or(MAX_COMPARISONS),
-                    MAX_COMPUTE_NANOS,
-                ))
-                .map_err(bad)?
-            )
+        let identity = (
+            direct_motion::MODEL_ID,
+            direct_motion::LIVE_SCHEMA,
+            &original_config_sha256,
+            motion_configuration,
+            comparison_budget.maximum(),
+            MAX_COMPUTE_NANOS,
         );
+        let identity = match comparison_budget {
+            ComparisonBudget::RegionalProjection(_) => {
+                serde_json::to_vec(&("regional-per-projection-budget/1", identity))
+            }
+            _ => serde_json::to_vec(&identity),
+        }
+        .map_err(bad)?;
+        let configuration_sha256 = format!("{:x}", Sha256::digest(identity));
         let namespace = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(authority, &configuration_sha256,)).map_err(bad)?)
@@ -145,7 +187,7 @@ impl Publisher {
             next_age: None,
             last_monotonic: None,
             invalidated: false,
-            regional_maximum_comparisons,
+            comparison_budget,
             summary: Summary {
                 configuration_sha256,
                 original_config_sha256,
@@ -168,9 +210,7 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
-        let confirmed = self
-            .regional_maximum_comparisons
-            .is_some()
+        let confirmed = (!matches!(self.comparison_budget, ComparisonBudget::LegacyRun))
             .then(|| self.summary.clone());
         let outcome = self.update_projection(parents, clock);
         if let Some(confirmed) = confirmed
@@ -287,10 +327,21 @@ impl Publisher {
             .checked_mul(u64::try_from(values.len()).map_err(bad)?)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| bad("comparison count overflow"))?;
-        if self.summary.cell_comparisons.saturating_add(comparisons)
-            > self.regional_maximum_comparisons.unwrap_or(MAX_COMPARISONS)
-        {
-            return Err(self.resource_refusal("run comparison capacity"));
+        let cumulative = self
+            .summary
+            .cell_comparisons
+            .checked_add(comparisons)
+            .ok_or_else(|| bad("cumulative comparison count overflow"))?;
+        match self.comparison_budget {
+            ComparisonBudget::RegionalProjection(maximum) if comparisons > maximum => {
+                return Err(self.resource_refusal("projection comparison capacity"));
+            }
+            ComparisonBudget::LegacyRun | ComparisonBudget::RecordedRun(_)
+                if cumulative > self.comparison_budget.maximum() =>
+            {
+                return Err(self.resource_refusal("run comparison capacity"));
+            }
+            _ => {}
         }
         let mut computed = Vec::new();
         for measure in [MotionMeasure::Pga, MotionMeasure::Pgv] {
@@ -405,7 +456,7 @@ impl Publisher {
             })
             .min_by_key(|(_, mono)| *mono);
         self.summary.window_products += 2;
-        self.summary.cell_comparisons += comparisons;
+        self.summary.cell_comparisons = cumulative;
         self.last_monotonic = Some(completed.monotonic);
         self.active = Some(Active {
             products: current.clone(),
@@ -451,7 +502,7 @@ impl Publisher {
     }
 
     fn resource_refusal(&self, reason: &str) -> crate::BackendError {
-        if self.regional_maximum_comparisons.is_some() {
+        if !matches!(self.comparison_budget, ComparisonBudget::LegacyRun) {
             crate::BackendError::DevelopmentDirectMotionCapacity {
                 reason: reason.to_owned(),
             }
@@ -626,6 +677,88 @@ mod tests {
             UtcTimestamp::from_unix_nanos(30_020_000_000).unwrap(),
         ));
         (publisher, parent)
+    }
+
+    #[test]
+    fn regional_projection_budget_applies_to_active_inputs_in_each_refresh() {
+        let (template, original) = fixture(60_000_000_000);
+        let start = UtcTimestamp::from_unix_nanos(0).unwrap();
+        let authority = ContentHash::from_bytes([3; 32]);
+        let mut live = Publisher::new_regional_working(
+            &original.producer,
+            template.original_config(),
+            authority,
+            start,
+            &"e".repeat(64),
+            8,
+        )
+        .unwrap();
+        let mut recorded = Publisher::new_bounded_regional(
+            &original.producer,
+            template.original_config(),
+            authority,
+            start,
+            &"e".repeat(64),
+            8,
+        )
+        .unwrap();
+        assert_ne!(
+            live.summary.configuration_sha256,
+            recorded.summary.configuration_sha256
+        );
+        assert_eq!(live.original_config(), recorded.original_config());
+
+        let first = clock(20_000_000, 20_000_000);
+        for owner in [&mut live, &mut recorded] {
+            assert_eq!(
+                owner
+                    .update(std::slice::from_ref(&original), &first)
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        let next = clock(40_000_000, 40_000_000);
+        let reading = next.now().unwrap();
+        let mut revision = original;
+        revision.revision = revision.revision.next().unwrap();
+        revision.created_utc = ProtocolTimestamp::from_utc(reading.utc.utc());
+        revision.effective_utc = revision.created_utc;
+        revision.payload["available_at_utc"] = serde_json::to_value(reading.utc.utc()).unwrap();
+        revision.payload["motion_processing_completed"] = serde_json::to_value(reading).unwrap();
+        let confirmed = live.update(std::slice::from_ref(&revision), &next).unwrap();
+        assert_eq!(confirmed.len(), 2);
+        assert_eq!(live.summary.cell_comparisons, 16);
+        assert!(
+            recorded
+                .update(std::slice::from_ref(&revision), &next)
+                .unwrap_err()
+                .to_string()
+                .contains("run comparison capacity")
+        );
+
+        let mut other = revision;
+        other.product_id = OpaqueId::new("motion", "motion.other").unwrap();
+        other.revision = Revision::new(1).unwrap();
+        other.payload["observation_id"] = serde_json::json!("motion.other");
+        other.payload["station_id"] = serde_json::json!("XX.OTHER..HH");
+        assert!(
+            live.update(&[other], &next)
+                .unwrap_err()
+                .to_string()
+                .contains("projection comparison capacity")
+        );
+        assert_eq!(live.summary.cell_comparisons, 16);
+        let terminal = live
+            .withdraw_published(&confirmed, reading, "authored projection pressure")
+            .unwrap();
+        assert_eq!(terminal.len(), confirmed.len());
+        for (active, expired) in confirmed.iter().zip(terminal) {
+            assert_eq!(expired.product_id, active.product_id);
+            assert_eq!(expired.revision, active.revision.next().unwrap());
+            assert_eq!(expired.payload, active.payload);
+            assert_eq!(expired.lifecycle, Lifecycle::Expired);
+        }
     }
 
     #[test]

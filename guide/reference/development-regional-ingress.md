@@ -48,6 +48,8 @@ product identities and payload hashes.
 
 Projection runs off the station workers with 16 pending batches, one in flight,
 a 16 MiB shared payload budget and a two-second queue residence ceiling. The
+`maximum_cell_comparisons` bound applies to each projection across both PGA
+and PGV. The processing summary accumulates comparisons across the run. The
 separate `regional-direct-motion.journal` retains grid revisions and final
 withdrawals. Projection pressure stops this track and withdraws its last
 admitted grids while station processing continues. The run reports an
