@@ -1552,3 +1552,125 @@ fn series_processes_more_than_4096_unique_records_across_six_stations() -> Resul
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "explicit authored conformance at the regional station and multi-segment bounds"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the opt-in run reports counted engineering evidence"
+)]
+fn recorded_series_scales_to_all_supported_physical_stations() -> Result<(), Box<dyn Error>> {
+    use eewd::regional_station::MAX_REGIONAL_STATIONS;
+
+    const SECONDS: u32 = 24;
+    const SEGMENT_DELIVERIES: usize = 960;
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let a = Arc::new(FilesystemCaptureStorage::new(root.join("raw-a"))?);
+    let b = Arc::new(FilesystemCaptureStorage::new(root.join("raw-b"))?);
+    let owners = (1..=MAX_REGIONAL_STATIONS)
+        .map(|number| format!("REG{number:02}"))
+        .collect::<Vec<_>>();
+    let xml = super::regional_fixture::metadata_for_stations(
+        "2000",
+        "Authored regional capacity fixture",
+        owners
+            .iter()
+            .map(|station| (station.as_str(), (34.0, -118.0))),
+    );
+    let xml_path = root.join("pinned-stations.xml");
+    fs::write(&xml_path, &xml)?;
+    let half = owners.len() / 2;
+    let connections = [("a", &a, &owners[..half]), ("b", &b, &owners[half..])];
+    let mut topology = Vec::new();
+    let mut stations = Vec::new();
+    let mut deliveries = Vec::new();
+    for (connection, storage, selected) in connections {
+        let mut descriptor = connection_json(connection, storage.root());
+        descriptor["subscriptions"] = json!(
+            selected
+                .iter()
+                .map(|station| json!({
+                    "network":"XF","station":station,
+                    "selectors":["00_H_H_Z.3D", "00_H_H_N.3D", "00_H_H_E.3D"],
+                }))
+                .collect::<Vec<_>>()
+        );
+        topology.push(descriptor);
+        for station in selected {
+            stations
+                .push(json!({"network":"XF","station":station,"selected_connection":connection}));
+            deliveries.extend(station_deliveries(
+                storage,
+                connection,
+                station,
+                0..SECONDS,
+                0,
+            )?);
+        }
+    }
+    deliveries.sort_by_key(delivery_clock);
+    let finish = clock((u64::from(SECONDS) + 10) * 1_000_000_000)?;
+    let mut segment = json!({
+        "schema_version":RECORDED_REGIONAL_SCHEMA, "connections":topology, "stations":stations,
+        "metadata":[{
+            "path":xml_path, "sha256":format!("{:x}", Sha256::digest(xml.as_bytes())),
+            "provider_id":"metadata","endpoint_id":"metadata-endpoint","session_id":"metadata-session",
+            "retrieved_at":clock(0)?.utc,"source_url":"https://metadata.invalid/station.xml",
+            "parser_identity":snapshot(&xml)?.provenance().parser_identity(),
+        }],
+        "finish_clock":finish,
+    });
+    let mut controls = Vec::new();
+    for (ordinal, chunk) in deliveries.chunks(SEGMENT_DELIVERIES).enumerate() {
+        segment["deliveries"] = json!(chunk);
+        controls.push(pin(
+            &root.join(format!("scale-{ordinal:02}.json")),
+            &segment,
+        )?);
+    }
+    let count = controls.len();
+    controls.push(json!({"record_type":"finish","processing_clock":finish}));
+    let path = root.join("scale.jsonl");
+    index(&path, &controls, count.try_into()?, 64 * 1024 * 1024)?;
+    let began = std::time::Instant::now();
+    let summary = run_series(&path, &root.join("series"), producer()?)?;
+    assert_eq!(summary["segments"], count);
+    assert_eq!(summary["deliveries"], deliveries.len());
+    assert!(deliveries.len() > 4096);
+    assert_eq!(summary["refused"], 0);
+    assert_eq!(summary["transport_overlaps_withheld"], 0);
+    assert_eq!(summary["equivalent_redundant"], 0);
+    let stations = summary["stations"].as_array().ok_or("station summaries")?;
+    assert_eq!(stations.len(), owners.len());
+    let mut frames = 0;
+    for station in stations {
+        let processing = &station["processing"];
+        assert_eq!(processing["records_consumed"], SECONDS * 3);
+        assert_eq!(processing["continuity_resets"], 0);
+        assert!(station["runtime_failure"].is_null());
+        let count = processing["frames_available"]
+            .as_u64()
+            .ok_or("available frames")?;
+        assert!(count >= 20);
+        frames += count;
+    }
+    let cursors = summary["cursors"].as_array().ok_or("provider cursors")?;
+    assert_eq!(cursors.len(), owners.len());
+    assert!(
+        cursors
+            .iter()
+            .all(|entry| entry["durable_resume_sequence"] == SECONDS * 3)
+    );
+    println!(
+        "{}",
+        json!({
+            "authored_stations":owners.len(),"declared_providers":2,
+            "original_authored_records":deliveries.len(),"sealed_data_segments":count,
+            "native_frames":frames,"processing_wall_ms":began.elapsed().as_millis(),
+            "segment_output_bytes":summary["segment_output_bytes"],
+            "provider_contacted":false,"warning_capability":false,
+        })
+    );
+    Ok(())
+}

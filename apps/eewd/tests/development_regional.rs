@@ -117,10 +117,25 @@ fn producer() -> Result<ProducerIdentity, Box<dyn Error>> {
 }
 
 fn descriptor(root: &Path, a_port: u16, b_port: u16) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    pooled_descriptor(
+        root,
+        a_port,
+        b_port,
+        &STATIONS,
+        &metadata("2000", "Authored daemon regional test"),
+    )
+}
+
+fn pooled_descriptor(
+    root: &Path,
+    a_port: u16,
+    b_port: u16,
+    stations: &[&str],
+    xml: &str,
+) -> Result<std::path::PathBuf, Box<dyn Error>> {
     fs::create_dir(root.join("runs"))?;
-    let xml = metadata("2000", "Authored daemon regional test");
     let xml_path = root.join("metadata.xml");
-    fs::write(&xml_path, &xml)?;
+    fs::write(&xml_path, xml)?;
     let retrieved_at =
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?);
     let provenance = StationXmlSnapshotProvenance::new(
@@ -130,10 +145,11 @@ fn descriptor(root: &Path, a_port: u16, b_port: u16) -> Result<std::path::PathBu
         retrieved_at,
         "https://metadata.invalid/authored.xml",
     )?;
-    let connections = [("a",a_port,&STATIONS[..3]),("b",b_port,&STATIONS[3..])].into_iter().map(|(id,port,stations)| {
+    let middle = stations.len() / 2;
+    let connections = [("a",a_port,&stations[..middle]),("b",b_port,&stations[middle..])].into_iter().map(|(id,port,stations)| {
         Ok(json!({"id":id,"profiles":stations.iter().map(|s|profile(root,id,s,port)).collect::<Result<Vec<_>,Box<dyn Error>>>()?}))
     }).collect::<Result<Vec<_>,Box<dyn Error>>>()?;
-    let config = json!({"schema_version":DEVELOPMENT_REGIONAL_SCHEMA,"format":"mini_seed3","connections":connections,"stations":STATIONS.iter().enumerate().map(|(i,s)|json!({"network":"XF","station":s,"selected_connection":if i<3 {"a"}else{"b"}})).collect::<Vec<_>>(),"metadata":[{"path":xml_path,"sha256":format!("{:x}",Sha256::digest(xml.as_bytes())),"provider_id":"authored-metadata","endpoint_id":"authored-metadata-endpoint","session_id":"authored-metadata-session","retrieved_at":retrieved_at,"source_url":"https://metadata.invalid/authored.xml","parser_identity":provenance.parser_identity()}],"metadata_rights_reference":"authored test metadata; no external retrieval","station_queue_capacity":8});
+    let config = json!({"schema_version":DEVELOPMENT_REGIONAL_SCHEMA,"format":"mini_seed3","connections":connections,"stations":stations.iter().enumerate().map(|(i,s)|json!({"network":"XF","station":s,"selected_connection":if i<middle {"a"}else{"b"}})).collect::<Vec<_>>(),"metadata":[{"path":xml_path,"sha256":format!("{:x}",Sha256::digest(xml.as_bytes())),"provider_id":"authored-metadata","endpoint_id":"authored-metadata-endpoint","session_id":"authored-metadata-session","retrieved_at":retrieved_at,"source_url":"https://metadata.invalid/authored.xml","parser_identity":provenance.parser_identity()}],"metadata_rights_reference":"authored test metadata; no external retrieval","station_queue_capacity":8});
     let path = root.join("regional.json");
     fs::write(&path, serde_json::to_vec_pretty(&config)?)?;
     Ok(path)
@@ -1267,6 +1283,214 @@ async fn verified_regional_direct_motion_retains_station_lineage_and_scopes_pres
     Ok(())
 }
 
+#[derive(Default)]
+struct StationDeliveryProgress {
+    bytes: u64,
+    deliveries: usize,
+    line: String,
+}
+
+impl StationDeliveryProgress {
+    fn observe(&mut self, path: &Path) -> Result<(), PeerError> {
+        use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom};
+
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut reader = BufReader::new(file);
+        reader.seek(SeekFrom::Start(self.bytes))?;
+        loop {
+            self.line.clear();
+            let read = reader.read_line(&mut self.line)?;
+            if !self.line.ends_with('\n') {
+                break;
+            }
+            self.bytes += u64::try_from(read)?;
+            self.deliveries +=
+                usize::from(self.line.contains("\"record_type\":\"station_delivery\""));
+        }
+        Ok(())
+    }
+
+    async fn wait(&mut self, path: &Path, expected: usize) -> Result<(), PeerError> {
+        use std::time::Duration;
+
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                self.observe(path)?;
+                if self.deliveries >= expected {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "station journal reached {} of {expected} expected deliveries",
+                self.deliveries
+            )
+        })?
+    }
+}
+
+#[tokio::test]
+#[ignore = "explicit authored loopback at the maximum physical station count"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the opt-in run reports counted engineering evidence"
+)]
+async fn finite_provider_workers_keep_all_supported_physical_stations() -> Result<(), Box<dyn Error>>
+{
+    use eewd::regional_station::MAX_REGIONAL_STATIONS;
+    use std::time::Duration;
+
+    const SECONDS: u8 = 4;
+    let root = TempDir::new()?;
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let owners = (1..=MAX_REGIONAL_STATIONS)
+        .map(|n| format!("REG{n:02}"))
+        .collect::<Vec<_>>();
+    let owners = owners.iter().map(String::as_str).collect::<Vec<_>>();
+    let metadata = regional_fixture::metadata_for_stations(
+        "2000",
+        "Authored regional transport scale fixture",
+        owners.iter().map(|station| (*station, (34.0, -118.0))),
+    );
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        &owners,
+        &metadata,
+    )?;
+    for (old, new) in [
+        ("max_records = 18", "max_records = 390"),
+        ("max_file_count = 64", "max_file_count = 1024"),
+        (
+            "max_original_payload_bytes = 32768",
+            "max_original_payload_bytes = 1048576",
+        ),
+        (
+            "max_finalized_bytes = 1048576",
+            "max_finalized_bytes = 4194304",
+        ),
+        ("max_duration_millis = 5000", "max_duration_millis = 60000"),
+    ] {
+        replace_profile_limits(&path, old, new)?;
+    }
+    let half = owners.len() / 2;
+    let input_a = frames(&owners[..half], SECONDS)?;
+    let input_b = frames(&owners[half..], SECONDS)?;
+    let input_count = input_a.len() + input_b.len();
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let (stop, shutdown) = watch::channel(false);
+    let peer = tokio::spawn(async move {
+        let ((mut a, _), (mut b, _)) = tokio::try_join!(a.accept(), b.accept())?;
+        let (a_commands, b_commands) = tokio::try_join!(negotiate(&mut a), negotiate(&mut b))?;
+        for commands in [a_commands, b_commands] {
+            if commands
+                .iter()
+                .filter(|command| command.starts_with("STATION XF_REG"))
+                .count()
+                != half
+                || commands
+                    .iter()
+                    .filter(|command| command.starts_with("SELECT 00_H_H_"))
+                    .count()
+                    != half * 3
+            {
+                return Err("pooled loopback did not negotiate every station and selector".into());
+            }
+        }
+        let mut sent = 0;
+        let mut progress = StationDeliveryProgress::default();
+        for (a_chunk, b_chunk) in input_a.chunks(9).zip(input_b.chunks(9)) {
+            for (a_frame, b_frame) in a_chunk.iter().zip(b_chunk) {
+                tokio::try_join!(a.write_all(a_frame), b.write_all(b_frame))?;
+                sent += 2;
+            }
+            progress.wait(&journal, sent).await?;
+        }
+        if sent != input_count {
+            return Err("authored records not all sent".into());
+        }
+        stop.send_replace(true);
+        let mut a_buffer = [0];
+        let mut b_buffer = [0];
+        let closed = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(a.read(&mut a_buffer), b.read(&mut b_buffer))
+        })
+        .await??;
+        if closed != (0, 0) {
+            return Err("pooled run emitted unexpected bytes during shutdown".into());
+        }
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let began = std::time::Instant::now();
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            station_motion: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    if let Err(error) = peer.await? {
+        return Err(format!("{error}; acquisition {}", result["connections"]).into());
+    }
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(
+        result["verified_station_motion"]["journal_terminal_state"],
+        "closed"
+    );
+    for connection in result["connections"].as_array().ok_or("connections")? {
+        assert_eq!(connection["read_back_verified_records"], input_count / 2);
+    }
+    let stations = result["stations"].as_array().ok_or("stations")?;
+    assert_eq!(stations.len(), owners.len());
+    let mut maximum_queue_age = 0;
+    let mut motion_windows = 0;
+    for station in stations {
+        assert_eq!(
+            station["counters"]["processed_records"],
+            u64::from(SECONDS) * 3
+        );
+        assert_eq!(station["counters"]["queue_drops"], 0);
+        assert_eq!(station["journal_admitted_motion_heads"], 0);
+        assert!(station["runtime"]["runtime_failure"].is_null());
+        let windows = station["runtime"]["motion"]["windows"]
+            .as_u64()
+            .ok_or("motion windows")?;
+        assert!(windows > 0);
+        motion_windows += windows;
+        maximum_queue_age = maximum_queue_age.max(
+            station["counters"]["maximum_queue_residence_nanos"]
+                .as_u64()
+                .ok_or("queue age")?,
+        );
+    }
+    println!(
+        "{}",
+        json!({
+            "authored_stations":stations.len(),"loopback_connections":2,
+            "original_authored_records":input_count,"station_motion_windows":motion_windows,
+            "peak_station_queue_residence_nanos":maximum_queue_age,"wall_ms":began.elapsed().as_millis(),
+            "provider_contacted":false,"warning_capability":false,
+        })
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "explicit sustained authored six-station source fit through the regional transport"]
 #[expect(
@@ -1353,6 +1577,7 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
         let (mut stream_a, _) = accepted_a;
         let (mut stream_b, _) = accepted_b;
         tokio::try_join!(negotiate(&mut stream_a), negotiate(&mut stream_b))?;
+        let mut progress = StationDeliveryProgress::default();
         for (index, (packets_a, packets_b)) in input_a
             .chunks_exact(9)
             .zip(input_b.chunks_exact(9))
@@ -1361,24 +1586,7 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
             for (a, b) in packets_a.iter().zip(packets_b) {
                 tokio::try_join!(stream_a.write_all(a), stream_b.write_all(b))?;
             }
-            let observed = (index + 1) * 18;
-            tokio::time::timeout(Duration::from_secs(6), async {
-                loop {
-                    let journal = fs::read(&peer_journal).unwrap_or_default();
-                    let pattern = b"\"record_type\":\"station_delivery\"";
-                    if journal
-                        .windows(pattern.len())
-                        .filter(|slice| *slice == pattern)
-                        .count()
-                        >= observed
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            })
-            .await
-            .map_err(|_| format!("station journal did not reach {observed} deliveries"))?;
+            progress.wait(&peer_journal, (index + 1) * 18).await?;
         }
         stream_a.shutdown().await?;
         tokio::time::timeout(Duration::from_secs(8), async {

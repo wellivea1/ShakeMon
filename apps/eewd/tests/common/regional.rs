@@ -110,7 +110,15 @@ pub fn metadata_with_locations(
     source: &str,
     locations: [(f64, f64); 6],
 ) -> String {
-    let stations = STATIONS.iter().zip(locations).map(|(station, (latitude, longitude))| {
+    metadata_for_stations(sensitivity, source, STATIONS.into_iter().zip(locations))
+}
+
+pub fn metadata_for_stations<'a>(
+    sensitivity: &str,
+    source: &str,
+    stations: impl IntoIterator<Item = (&'a str, (f64, f64))>,
+) -> String {
+    let stations = stations.into_iter().map(|(station, (latitude, longitude))| {
         let channels = CHANNELS.iter().map(|channel| {
             let (azimuth,dip) = match *channel { "HHZ" => (0,-90), "HHN" => (0,0), _ => (90,0) };
             format!(r#"<Channel code="{channel}" locationCode="00" startDate="2016-01-01T00:00:00Z"><Latitude>{latitude}</Latitude><Longitude>{longitude}</Longitude><Elevation>100</Elevation><Depth>1</Depth><Azimuth>{azimuth}</Azimuth><Dip>{dip}</Dip><SampleRate>100</SampleRate><Response>
