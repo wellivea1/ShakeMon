@@ -198,7 +198,7 @@ async fn daemon_process(
     predecessor: Option<(&Path, &str)>,
     log: &Path,
 ) -> Result<(), Box<dyn Error>> {
-    daemon_process_profile(descriptor, predecessor, log, false).await
+    daemon_process_profile(descriptor, predecessor, log, false, None).await
 }
 
 async fn daemon_process_profile(
@@ -206,6 +206,7 @@ async fn daemon_process_profile(
     predecessor: Option<(&Path, &str)>,
     log: &Path,
     checkpoint: bool,
+    segment_bytes: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
     let descriptor = descriptor.to_path_buf();
     let predecessor = predecessor.map(|(path, hash)| (path.to_path_buf(), hash.to_owned()));
@@ -230,6 +231,11 @@ async fn daemon_process_profile(
         }
         if checkpoint {
             command.arg("--regional-checkpoint");
+        }
+        if let Some(segment_bytes) = segment_bytes {
+            command
+                .arg("--regional-journal-segment-bytes")
+                .arg(segment_bytes.to_string());
         }
         let mut child = command.spawn()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -267,19 +273,27 @@ impl Drop for InterruptedDaemon {
     }
 }
 
-fn checkpoint_daemon(descriptor: &Path, log: &Path) -> Result<InterruptedDaemon, Box<dyn Error>> {
-    Ok(InterruptedDaemon(
-        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
-            .args([
-                "--regional-working-state",
-                "--regional-checkpoint",
-                "--development-regional",
-            ])
-            .arg(descriptor)
-            .stdout(fs::File::create_new(log.with_extension("stdout.json"))?)
-            .stderr(fs::File::create_new(log.with_extension("stderr.txt"))?)
-            .spawn()?,
-    ))
+fn checkpoint_daemon(
+    descriptor: &Path,
+    log: &Path,
+    segment_bytes: Option<usize>,
+) -> Result<InterruptedDaemon, Box<dyn Error>> {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_eewd"));
+    command
+        .args([
+            "--regional-working-state",
+            "--regional-checkpoint",
+            "--development-regional",
+        ])
+        .arg(descriptor)
+        .stdout(fs::File::create_new(log.with_extension("stdout.json"))?)
+        .stderr(fs::File::create_new(log.with_extension("stderr.txt"))?);
+    if let Some(segment_bytes) = segment_bytes {
+        command
+            .arg("--regional-journal-segment-bytes")
+            .arg(segment_bytes.to_string());
+    }
+    Ok(InterruptedDaemon(command.spawn()?))
 }
 
 fn replace_profile_limits(path: &Path, from: &str, to: &str) -> Result<(), Box<dyn Error>> {
@@ -322,25 +336,32 @@ async fn wait_checkpoint(path: &Path, frames: u64) -> Result<Vec<u8>, Box<dyn Er
 #[tokio::test]
 async fn killed_daemon_recovers_confirmed_prefix_and_withholds_unknown_raw_tail()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, false, false).await
+    interrupted_checkpoint_case(2, false, false, None).await
 }
 
 #[tokio::test]
 async fn an_initial_checkpoint_never_declares_unprocessed_input_finalized()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(0, false, false).await
+    interrupted_checkpoint_case(0, false, false, None).await
 }
 
 #[tokio::test]
 async fn prefix_capture_without_native_confirmation_stays_unknown_across_a_finalized_successor()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, true, true).await
+    interrupted_checkpoint_case(2, true, true, None).await
+}
+
+#[tokio::test]
+async fn killed_segmented_daemon_recovers_only_pinned_progress_across_a_finalized_successor()
+-> Result<(), Box<dyn Error>> {
+    interrupted_checkpoint_case(2, false, true, Some(64 * 1024)).await
 }
 
 async fn interrupted_checkpoint_case(
     confirmed_frames: u64,
     pending_prefix: bool,
     quiet_successor: bool,
+    segment_bytes: Option<usize>,
 ) -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
@@ -353,7 +374,7 @@ async fn interrupted_checkpoint_case(
         "max_duration_millis = 5000",
         "max_duration_millis = 10000",
     )?;
-    let mut daemon = checkpoint_daemon(&original, &root.path().join("interrupted"))?;
+    let mut daemon = checkpoint_daemon(&original, &root.path().join("interrupted"), segment_bytes)?;
     let (mut a_stream, _) = a.accept().await?;
     negotiate(&mut a_stream)
         .await
@@ -406,7 +427,7 @@ async fn interrupted_checkpoint_case(
             working_retirement: true,
             checkpoint: true,
             shadow_dsp: false,
-            journal_segment_bytes: None,
+            journal_segment_bytes: segment_bytes,
             predecessor: Some(eewd::development_regional::PredecessorInput {
                 result: selected.clone(),
                 sha256: selected_hash.clone(),
@@ -489,19 +510,68 @@ async fn interrupted_checkpoint_case(
         fs::write(&selected, &bytes)?;
         selected_hash = format!("{:x}", Sha256::digest(&bytes));
     }
-    // An unconfirmed journal suffix is deliberately incomplete; only the selected
-    // synced prefix can certify progress. Raw records remain intact and verified.
-    use std::io::Write as _;
-    fs::OpenOptions::new()
-        .append(true)
-        .open(original_run.join("regional.jsonl"))?
-        .write_all(b"{authored incomplete unconfirmed tail")?;
-    for fault in ["prefix_hash", "prefix_state", "prefix_length"] {
+    let segmented = segment_bytes.is_some();
+    let mut faults = vec!["prefix_hash", "prefix_state", "prefix_length"];
+    let mut segment_path = None;
+    if segmented {
+        let snapshot: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(
+            snapshot["schema_version"],
+            "eew.development-regional.checkpoint/2"
+        );
+        assert!(snapshot.get("confirmed_journal_prefix").is_none());
+        let receipts = snapshot["confirmed_journal_segments"]["segments"]
+            .as_array()
+            .ok_or("segment prefix index")?;
+        assert!(receipts.len() >= 2);
+        let directory = original_run.join("regional.journal");
+        assert!(!directory.join("finalization.jsonl").exists());
+        assert!(!original_run.join("regional.jsonl").exists());
+        use std::io::Write as _;
+        fs::File::create_new(directory.join(format!("segment-{:08}.jsonl", receipts.len())))?
+            .write_all(b"{authored incomplete unconfirmed tail")?;
+        segment_path = Some(directory.join(receipts[0]["file"].as_str().ok_or("segment name")?));
+        faults.extend(["segment_file", "segment_order", "segment_path"]);
+    } else {
+        // Only the selected synced prefix can certify progress.
+        use std::io::Write as _;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(original_run.join("regional.jsonl"))?
+            .write_all(b"{authored incomplete unconfirmed tail")?;
+    }
+    for fault in faults {
         let mut altered: Value = serde_json::from_slice(&bytes)?;
+        let mut original_segment = None;
         match fault {
+            "prefix_hash" if segmented => {
+                altered["confirmed_journal_segments"]["segments"][0]["file_sha256"] =
+                    json!("0".repeat(64));
+            }
             "prefix_hash" => altered["confirmed_journal_prefix"]["sha256"] = json!("0".repeat(64)),
             "prefix_state" => {
                 altered["stations"][0]["runtime"]["processing"]["frames_consumed"] = json!(999)
+            }
+            "prefix_length" if segmented => {
+                altered["confirmed_journal_segments"]["segments"][0]["file_bytes"] = json!(1);
+            }
+            "segment_order" => {
+                altered["confirmed_journal_segments"]["segments"]
+                    .as_array_mut()
+                    .ok_or("segment prefix index")?
+                    .swap(0, 1);
+            }
+            "segment_path" => {
+                altered["confirmed_journal_segments"]["segments"][0]["file"] =
+                    json!("../checkpoint.json");
+            }
+            "segment_file" => {
+                let path = segment_path.as_ref().ok_or("sealed segment path")?;
+                let before = fs::read(path)?;
+                let mut corrupted = before.clone();
+                *corrupted.last_mut().ok_or("sealed segment contents")? = b' ';
+                fs::write(path, corrupted)?;
+                original_segment = Some((path, before));
             }
             _ => altered["confirmed_journal_prefix"]["bytes_written"] = json!(1),
         }
@@ -519,7 +589,7 @@ async fn interrupted_checkpoint_case(
                 working_retirement: true,
                 checkpoint: true,
                 shadow_dsp: false,
-                journal_segment_bytes: None,
+                journal_segment_bytes: segment_bytes,
                 predecessor: Some(eewd::development_regional::PredecessorInput {
                     result: path,
                     sha256: format!("{:x}", Sha256::digest(&altered)),
@@ -529,6 +599,9 @@ async fn interrupted_checkpoint_case(
         .await
         .err()
         .ok_or("unverified checkpoint must fail before provider contact")?;
+        if let Some((path, before)) = original_segment {
+            fs::write(path, before)?;
+        }
         assert!(
             format!("{error:#}").contains("checkpoint"),
             "{fault}: {error:#}"
@@ -573,6 +646,7 @@ async fn interrupted_checkpoint_case(
         Some((&selected, &selected_hash)),
         &root.path().join("recovered-process"),
         true,
+        segment_bytes,
     )
     .await?;
     let result: Value =
@@ -586,6 +660,21 @@ async fn interrupted_checkpoint_case(
     );
     assert_eq!(result["status"], "stopped", "{result:#}");
     assert_eq!(result["predecessor"]["mode"], "cold_confirmed_checkpoint");
+    if let Some(segment_bytes) = segment_bytes {
+        assert_eq!(
+            result["segmented_journal"]["data_segment_bytes"],
+            segment_bytes
+        );
+        assert_eq!(
+            result["journal"]["segments"]["suffix_outcome_unknown"],
+            false
+        );
+        assert!(
+            root.path()
+                .join("runs/recovered-a/regional.journal/finalization.jsonl")
+                .is_file()
+        );
+    }
     assert_eq!(
         result["predecessor"]["restored_frontiers"],
         if confirmed_frames == 0 { 0 } else { 6 }
@@ -658,6 +747,7 @@ async fn interrupted_checkpoint_case(
             Some((&previous, &previous_hash)),
             &root.path().join("resumed-process"),
             true,
+            segment_bytes,
         )
         .await?;
         for peer in peers {

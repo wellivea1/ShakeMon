@@ -18,9 +18,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Authority, MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES, hash};
+use super::{
+    Authority, MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES, hash, journal_segments,
+};
 
 pub(super) const SCHEMA: &str = "eew.development-regional.checkpoint/1";
+pub(super) const SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/2";
+pub(super) const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const OWNER_FILE: &str = "regional-owner.lock";
 
 pub(super) fn acquire_owner(root: &Path, create: bool) -> Result<Arc<File>> {
@@ -96,6 +100,45 @@ pub(super) struct VerifiedPrefix {
 
 pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPrefix> {
     let owner = acquire_owner(root, false)?;
+    let mut observed = ObservedPrefix::default();
+    if snapshot["schema_version"] == SEGMENTED_SCHEMA {
+        let prefix: journal_segments::Prefix =
+            serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
+                .context("checkpoint segmented journal index")?;
+        let layout = journal_segments::selection("regional.journal", prefix.data_segment_bytes);
+        prefix.verify(root, |event| {
+            observed.observe(event, snapshot, Some(&layout))
+        })?;
+    } else {
+        verify_stream_prefix(root, snapshot, &mut observed)?;
+    }
+    ensure!(
+        json!(observed.stations.values().collect::<Vec<_>>()) == snapshot["stations"],
+        "checkpoint station snapshot differs from confirmed journal prefix"
+    );
+    Ok(VerifiedPrefix {
+        captures: observed.captures,
+        owner,
+    })
+}
+
+pub(super) fn read_event_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usize> {
+    line.clear();
+    let amount = reader
+        .take((MAX_JOURNAL_LINE_BYTES + 1) as u64)
+        .read_until(b'\n', line)?;
+    ensure!(
+        amount == 0 || (amount <= MAX_JOURNAL_LINE_BYTES && line.last() == Some(&b'\n')),
+        "checkpoint journal prefix line is incomplete or oversized"
+    );
+    Ok(amount)
+}
+
+fn verify_stream_prefix(
+    root: &Path,
+    snapshot: &Value,
+    observed: &mut ObservedPrefix,
+) -> Result<()> {
     let prefix: Prefix = serde_json::from_value(snapshot["confirmed_journal_prefix"].clone())?;
     ensure!(
         prefix.bytes_written > 0 && prefix.bytes_written <= MAX_JOURNAL_BYTES,
@@ -109,34 +152,45 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
     );
     let mut reader = BufReader::new(file.take(prefix.bytes_written as u64));
     let mut digest = Sha256::new();
-    let mut captures = BTreeMap::new();
-    let mut lines = 0_u64;
     let mut bytes = 0_usize;
-    let mut stations = BTreeMap::new();
+    let mut line = Vec::new();
     loop {
-        let mut line = Vec::new();
-        let amount = (&mut reader)
-            .take((MAX_JOURNAL_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut line)?;
+        let amount = read_event_line(&mut reader, &mut line)?;
         if amount == 0 {
             break;
         }
-        ensure!(
-            amount <= MAX_JOURNAL_LINE_BYTES && line.last() == Some(&b'\n'),
-            "checkpoint journal prefix line is incomplete or oversized"
-        );
         digest.update(&line);
         bytes += amount;
-        lines += 1;
-        let event: Value = serde_json::from_slice(&line)?;
-        if lines == 1 {
+        observed.observe(serde_json::from_slice(&line)?, snapshot, None)?;
+    }
+    ensure!(
+        bytes == prefix.bytes_written
+            && observed.lines == prefix.lines_written
+            && format!("{:x}", digest.finalize()) == prefix.sha256,
+        "checkpoint journal prefix identity differs"
+    );
+    Ok(())
+}
+
+#[derive(Default)]
+struct ObservedPrefix {
+    lines: u64,
+    stations: BTreeMap<String, Value>,
+    captures: BTreeMap<(String, String), CaptureReceiptReference>,
+}
+
+impl ObservedPrefix {
+    fn observe(&mut self, event: Value, snapshot: &Value, layout: Option<&Value>) -> Result<()> {
+        if self.lines == 0 {
             ensure!(
                 event["record_type"] == "header"
                     && event["schema_version"] == "eew.development-regional/5"
-                    && event["descriptor_sha256"] == snapshot["descriptor_sha256"],
+                    && event["descriptor_sha256"] == snapshot["descriptor_sha256"]
+                    && layout.is_none_or(|layout| event.get("segmented_journal") == Some(layout)),
                 "checkpoint journal header differs"
             );
         }
+        self.lines += 1;
         if let Some(station) = event.get("checkpoint_station") {
             let key = format!(
                 "{}_{}",
@@ -148,10 +202,10 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
                     .context("checkpoint prefix station")?
             );
             ensure!(
-                stations.contains_key(&key) || stations.len() < 64,
+                self.stations.contains_key(&key) || self.stations.len() < 64,
                 "checkpoint prefix station bound"
             );
-            stations.insert(key, station.clone());
+            self.stations.insert(key, station.clone());
         }
         if event["record_type"] == "capture_event"
             && matches!(
@@ -166,28 +220,18 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
                 serde_json::from_value(event["capture_event"]["capture"].clone())?;
             receipt.clone().into_capture_receipt()?;
             ensure!(
-                captures.len() < 8 * 4096,
+                self.captures.len() < 8 * 4096,
                 "checkpoint confirmed capture bound"
             );
             ensure!(
-                captures
+                self.captures
                     .insert((connection.to_owned(), receipt.record_id.clone()), receipt)
                     .is_none(),
                 "duplicate checkpoint confirmed capture"
             );
         }
+        Ok(())
     }
-    ensure!(
-        bytes == prefix.bytes_written
-            && lines == prefix.lines_written
-            && format!("{:x}", digest.finalize()) == prefix.sha256,
-        "checkpoint journal prefix identity differs"
-    );
-    ensure!(
-        json!(stations.values().collect::<Vec<_>>()) == snapshot["stations"],
-        "checkpoint station snapshot differs from confirmed journal prefix"
-    );
-    Ok(VerifiedPrefix { captures, owner })
 }
 
 pub(super) struct Writer {
@@ -237,19 +281,38 @@ impl Writer {
     }
 
     pub fn publish(&mut self, prefix: Prefix) -> Result<()> {
+        self.publish_snapshot(SCHEMA, "confirmed_journal_prefix", json!(prefix), None)
+    }
+
+    pub fn publish_segments(&mut self, prefix: Value, minimum_remaining: u64) -> Result<()> {
+        self.publish_snapshot(
+            SEGMENTED_SCHEMA,
+            "confirmed_journal_segments",
+            prefix,
+            Some(minimum_remaining),
+        )
+    }
+
+    fn publish_snapshot(
+        &mut self,
+        schema: &str,
+        prefix_field: &str,
+        prefix: Value,
+        minimum_remaining: Option<u64>,
+    ) -> Result<()> {
         ensure!(
             self.stations.len() == self.expected_stations,
             "checkpoint station initialization incomplete"
         );
         let mut snapshot = self.template.clone();
-        snapshot["schema_version"] = json!(SCHEMA);
+        snapshot["schema_version"] = json!(schema);
         snapshot["state"] = json!("confirmed_native_progress");
         snapshot["sequence"] = json!(
             self.sequence
                 .checked_add(1)
                 .context("checkpoint sequence exhausted")?
         );
-        snapshot["confirmed_journal_prefix"] = json!(prefix);
+        snapshot[prefix_field] = prefix;
         snapshot["stations"] = json!(self.stations.values().collect::<Vec<_>>());
         snapshot["warning_capability"] = json!(false);
         snapshot["qualification"] = json!(
@@ -266,8 +329,15 @@ impl Writer {
             ),
             None => ensure!(!self.path.try_exists()?, "checkpoint already exists"),
         }
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(self.path.parent().context("checkpoint parent")?)?;
+        let parent = self.path.parent().context("checkpoint parent")?;
+        if let Some(minimum_remaining) = minimum_remaining {
+            ensure!(
+                fs4::available_space(parent)?
+                    >= minimum_remaining.saturating_add(bytes.len() as u64),
+                "checkpoint segmented journal storage pressure"
+            );
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
         if self.previous.is_some() {

@@ -59,7 +59,7 @@ struct Cli {
     regional_shadow_dsp: bool,
 
     /// Rotate regional diagnostics into immutable data segments with this byte cap.
-    #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
+    #[arg(long, requires = "development_regional")]
     regional_journal_segment_bytes: Option<usize>,
 
     /// Retire closed superseded native metadata groups and preserve late-input
@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn regional_journal_segments_require_a_fresh_provider_run() {
+    fn regional_journal_segments_require_a_provider_run() {
         let option = ["--regional-journal-segment-bytes", "8192"];
         assert!(Cli::try_parse_from(["eewd"].into_iter().chain(option)).is_err());
         let provider = ["eewd", "--development-regional", "private.json"];
@@ -572,7 +572,7 @@ mod tests {
                     .chain(option)
                     .chain(["--regional-working-state", "--regional-checkpoint"])
             )
-            .is_err()
+            .is_ok()
         );
     }
 

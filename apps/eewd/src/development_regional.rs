@@ -247,15 +247,12 @@ fn start_selected_journal(
     checkpoint: Option<checkpoint::Writer>,
 ) -> Result<(Journal, oneshot::Receiver<JournalSummary>)> {
     if let Some(segment_bytes) = storage.segment_bytes {
-        ensure!(
-            checkpoint.is_none(),
-            "segmented journal has no checkpoint writer"
-        );
         journal_segments::start(
             &journal_segments::directory(path),
             storage.minimum_free_bytes,
             segment_bytes,
             authority,
+            checkpoint,
         )
     } else {
         start_journal(path, storage.minimum_free_bytes, authority, checkpoint)
@@ -354,7 +351,7 @@ fn start_journal(
                 if let Some(checkpoint) = &mut checkpoint
                     && (acknowledge.is_some()
                         || (checkpoint.dirty()
-                            && last_checkpoint.elapsed() >= Duration::from_secs(1)))
+                            && last_checkpoint.elapsed() >= checkpoint::INTERVAL))
                 {
                     ensure!(authority.failure().is_none(), "checkpoint authority failed");
                     output.flush()?;
@@ -1186,8 +1183,8 @@ pub async fn run_with_options(
     );
     if let Some(segment_bytes) = options.journal_segment_bytes {
         ensure!(
-            !options.checkpoint && predecessor.is_none(),
-            "regional journal segmentation requires a fresh run without checkpoint or predecessor"
+            options.checkpoint || predecessor.is_none(),
+            "regional journal segmentation with a predecessor requires explicit checkpoint mode"
         );
         journal_segments::validate(segment_bytes)?;
     }

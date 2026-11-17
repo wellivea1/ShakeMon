@@ -214,6 +214,8 @@ observed drops. The daemon retains the ordinary run-level `result.json`.
 A `segment_seal` records ordinal, event count, byte length and SHA-256 of the
 exact JSONL event bytes that precede it. Completed files are promoted
 individually. Readers can verify those files after an interruption even when
-the run's finalization is missing. The single-file checkpoint and predecessor
-options require their existing layout. Segmentation leaves the authorized
-provider duration, capture limits, and storage stop floor in force.
+the run's finalization is missing. With `--regional-checkpoint`, the primary
+checkpoint pins complete segments and a successor can consume that prefix.
+See [Confirmed checkpoints and unknown input](native-working-state.md#confirmed-checkpoints-and-unknown-input).
+Segmentation leaves the authorized provider duration, capture limits, and
+storage stop floor in force.

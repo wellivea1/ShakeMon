@@ -154,6 +154,18 @@ replaces its checkpoint after syncing the new file. Foreign checkpoint changes
 stop the writer. Captures, journal bytes and finalized results stay immutable;
 the checkpoint is a working file, not frozen scientific evidence.
 
+Selecting `--regional-journal-segment-bytes` together with
+`--regional-checkpoint` writes `eew.development-regional.checkpoint/2`.
+Confirmation closes the current segment before atomically replacing the
+checkpoint. Its index pins contiguous segment names, ordinals, exact body and
+file hashes, byte lengths, and event counts. Recovery streams each indexed
+segment and rebuilds the same station snapshot and capture-receipt set. Files
+outside the selected index cannot certify progress. A successor can choose
+either journal layout with `--regional-checkpoint`. Checkpoint writes keep the
+segmented journal's free-space floor and terminal reserve. For a busy run,
+periodic confirmation consumes a segment even when the data-file ceiling is
+not reached, so the 63-segment limit can be reached sooner.
+
 Recovery takes the predecessor's exclusive file lease before reading its prefix.
 A still-active producer is refused. Raw and diagnostic storage jobs retain the
 lease through actual completion, including after their controller is cancelled.
