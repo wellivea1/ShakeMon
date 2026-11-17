@@ -534,15 +534,12 @@ mod tests {
     fn regional_provider_mode_is_explicit_and_excludes_other_daemon_modes() {
         let base = ["eewd", "--development-regional", "private.json"];
         assert!(Cli::try_parse_from(base).is_ok());
-        assert!(Cli::try_parse_from(["eewd", "--recorded-regional-series"]).is_err());
-        assert!(
-            Cli::try_parse_from(base.into_iter().chain(["--recorded-regional-series"])).is_ok()
-        );
         for flag in [
             "--serve",
             "--dry-run",
             "--development-capture",
             "--development-station-processing",
+            "--recorded-regional-series",
         ] {
             assert!(Cli::try_parse_from(base.into_iter().chain([flag])).is_err());
         }
@@ -561,6 +558,7 @@ mod tests {
     fn recorded_regional_requires_a_new_output_and_excludes_provider_modes() {
         assert!(Cli::try_parse_from(["eewd", "--recorded-regional", "private.json"]).is_err());
         assert!(Cli::try_parse_from(["eewd", "--recorded-regional-output", "new.jsonl"]).is_err());
+        assert!(Cli::try_parse_from(["eewd", "--recorded-regional-series"]).is_err());
         let base = [
             "eewd",
             "--recorded-regional",
@@ -569,6 +567,9 @@ mod tests {
             "new.jsonl",
         ];
         assert!(Cli::try_parse_from(base).is_ok());
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--recorded-regional-series"])).is_ok()
+        );
         for flag in [
             "--serve",
             "--development-capture",
