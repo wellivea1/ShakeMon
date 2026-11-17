@@ -153,6 +153,7 @@ pub struct RegionalStationUpdate {
     pub failure: Option<String>,
     pub retired_groups: Vec<(eew_core::ComponentGroupRetirement, usize)>,
     pub input_observation: Option<eew_core::ComponentInputObservation>,
+    pub frames_consumed: u64,
 }
 
 impl RegionalStationRuntime {
@@ -389,6 +390,7 @@ impl RegionalStationRuntime {
                 failure: None,
                 retired_groups: Vec::new(),
                 input_observation: None,
+                frames_consumed: 0,
             });
         }
         if !station.latest.contains_key(&channel) && station.latest.len() >= MAX_STATION_CHANNELS {
@@ -397,6 +399,7 @@ impl RegionalStationRuntime {
         let update = if let Some(reason) = &station.failure {
             station_failure(reason)
         } else {
+            let frames_before = station.processor.summary().frames_consumed;
             match station.processor.ingest(&record, &clock) {
                 Ok(products) => {
                     match station
@@ -428,6 +431,8 @@ impl RegionalStationRuntime {
                                 failure: None,
                                 retired_groups,
                                 input_observation: observation,
+                                frames_consumed: station.processor.summary().frames_consumed
+                                    - frames_before,
                             }
                         }
                         Err(error) => {
@@ -477,6 +482,7 @@ impl RegionalStationRuntime {
                 if let Some(reason) = &station.failure {
                     return (key.clone(), station_failure(reason));
                 }
+                let frames_before = station.processor.summary().frames_consumed;
                 let result = if finish {
                     station.processor.finish(&clock)
                 } else {
@@ -490,6 +496,8 @@ impl RegionalStationRuntime {
                             failure: None,
                             retired_groups,
                             input_observation: None,
+                            frames_consumed: station.processor.summary().frames_consumed
+                                - frames_before,
                         },
                         Err(error) => {
                             station.failure = Some(error.to_string());
@@ -543,6 +551,7 @@ fn station_failure(reason: &str) -> RegionalStationUpdate {
         failure: Some(reason.to_owned()),
         retired_groups: Vec::new(),
         input_observation: None,
+        frames_consumed: 0,
     }
 }
 

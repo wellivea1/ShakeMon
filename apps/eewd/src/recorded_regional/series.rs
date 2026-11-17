@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use eew_capture::ImmutableObjectWriter;
-use eew_core::ClockReading;
+use eew_core::{ClockReading, ManualClock};
 use eew_protocol::ProducerIdentity;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,10 +44,19 @@ enum IndexEntry {
         lost_connections: Vec<String>,
         #[serde(default)]
         replacements: Vec<Replacement>,
+        #[serde(default)]
+        clock_advances: Vec<ClockAdvance>,
     },
     Finish {
         processing_clock: ClockReading,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClockAdvance {
+    after_delivery_count: usize,
+    processing_clock: ClockReading,
 }
 
 struct SeriesIndex {
@@ -121,6 +130,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 sha256,
                 lost_connections,
                 replacements,
+                clock_advances,
             } => {
                 ensure!(
                     segments < maximum_segments,
@@ -209,7 +219,28 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         failover.clear_loss(&host.runtime, &connection);
                     }
                 }
-                host.deliver(&cfg.deliveries, &storages, &snapshots, &mut file)?;
+                let mut delivered = 0;
+                for advance in clock_advances {
+                    let next = advance.after_delivery_count;
+                    ensure!(
+                        next > 0 && next >= delivered && next <= cfg.deliveries.len(),
+                        "recorded segment clock advance uses an invalid delivery count"
+                    );
+                    host.deliver(
+                        &cfg.deliveries[delivered..next],
+                        &storages,
+                        &snapshots,
+                        &mut file,
+                    )?;
+                    advance_stations(host, advance.processing_clock, &mut file)?;
+                    delivered = next;
+                }
+                host.deliver(
+                    &cfg.deliveries[delivered..],
+                    &storages,
+                    &snapshots,
+                    &mut file,
+                )?;
                 file.record(&json!({
                     "record_type": "segment_consumed", "deliveries": cfg.deliveries.len(),
                     "next_delivery_index": host.deliveries,
@@ -237,6 +268,35 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
             }
         }
     }
+}
+
+fn advance_stations(
+    host: &mut RecordedHost,
+    reading: ClockReading,
+    file: &mut impl RecordOutput,
+) -> Result<()> {
+    host.advance_clock(reading.monotonic)?;
+    let clock = ManualClock::new(reading.utc, reading.monotonic);
+    file.record(&json!({
+        "record_type":"clock_advanced", "processing_clock":reading,
+        "after_delivery_count":host.deliveries,
+    }))?;
+    for (key, update) in host.runtime.advance(&clock, false)? {
+        for (retirement, discarded) in update.retired_groups {
+            file.record(&json!({
+                "record_type":"metadata_group_retired", "closed_progress":retirement,
+                "pending_refinements_discarded":discarded,
+            }))?;
+        }
+        if update.frames_consumed > 0 || !update.products.is_empty() || update.failure.is_some() {
+            file.record(&json!({
+                "record_type":"station_advanced", "network":key.network(), "station":key.station(),
+                "processing_clock":reading, "frames_consumed":update.frames_consumed,
+                "products":update.products, "failure":update.failure,
+            }))?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_losses(host: &RecordedHost, connections: &[String]) -> Result<()> {

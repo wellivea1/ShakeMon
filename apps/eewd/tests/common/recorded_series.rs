@@ -115,6 +115,87 @@ fn rows(path: &Path, types: &[&str]) -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 #[test]
+fn authored_clock_advance_releases_a_quiet_station_before_later_packets_across_cuts()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut descriptor = fixture(root, 3)?;
+    let deliveries = descriptor["deliveries"]
+        .as_array_mut()
+        .ok_or("deliveries")?;
+    for delayed in &mut deliveries[1..3] {
+        delayed["processing_clock"] = json!(clock(400_000_000)?);
+    }
+    let early = clock(100_000_000)?;
+    let due = clock(250_000_010)?;
+    let schedule = json!([
+        {"after_delivery_count":1, "processing_clock": early},
+        {"after_delivery_count":1, "processing_clock": due},
+    ]);
+    let mut whole = pin(&root.join("whole.json"), &descriptor)?;
+    whole["clock_advances"] = schedule.clone();
+    let finish = json!({"record_type":"finish", "processing_clock":descriptor["finish_clock"]});
+    let whole_index = root.join("whole.jsonl");
+    index(&whole_index, &[whole.clone(), finish.clone()], 1, 1_000_000)?;
+
+    let mut initial = descriptor.clone();
+    initial["deliveries"] = json!([descriptor["deliveries"][0]]);
+    let mut first = pin(&root.join("first.json"), &initial)?;
+    first["clock_advances"] = schedule;
+    let mut remainder = descriptor.clone();
+    remainder["deliveries"] = json!(&descriptor["deliveries"].as_array().ok_or("deliveries")?[1..]);
+    let rest = pin(&root.join("rest.json"), &remainder)?;
+    let split_index = root.join("split.jsonl");
+    index(&split_index, &[first, rest, finish.clone()], 2, 1_000_000)?;
+
+    let single_output = root.join("single");
+    let split_output = root.join("split");
+    let single = run_series(&whole_index, &single_output, producer()?)?;
+    let split = run_series(&split_index, &split_output, producer()?)?;
+    assert_eq!(single["stations"], split["stations"]);
+    let types = ["delivery", "clock_advanced", "station_advanced"];
+    let expected = rows(&single_output.join("segment-00000000.jsonl"), &types)?;
+    let mut observed = rows(&split_output.join("segment-00000000.jsonl"), &types)?;
+    observed.extend(rows(&split_output.join("segment-00000001.jsonl"), &types)?);
+    assert_eq!(observed, expected);
+    let events = observed
+        .iter()
+        .map(|row| serde_json::from_str::<Value>(row))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(events[0]["record_type"], "delivery");
+    assert_eq!(events[1]["record_type"], "clock_advanced");
+    assert_eq!(events[1]["processing_clock"], json!(early));
+    assert_eq!(events[2]["record_type"], "clock_advanced");
+    assert_eq!(events[2]["processing_clock"], json!(due));
+    assert_eq!(events[3]["record_type"], "station_advanced");
+    assert_eq!(events[3]["processing_clock"], json!(due));
+    assert_eq!(events[3]["frames_consumed"], 1);
+    assert_eq!(events[3]["station"], STATIONS[0]);
+    assert_eq!(events[4]["record_type"], "delivery");
+    assert_eq!(events[4]["index"], 1);
+
+    for (label, count, invalid_clock) in [
+        ("invalid-count", 10, due),
+        ("regressed", 1, clock(9)?),
+        ("overtakes-delivery", 1, clock(500_000_000)?),
+    ] {
+        let mut invalid = whole.clone();
+        invalid["clock_advances"] = json!([{
+            "after_delivery_count":count, "processing_clock":invalid_clock,
+        }]);
+        let invalid_index = root.join(format!("{label}.jsonl"));
+        let invalid_output = root.join(label);
+        index(&invalid_index, &[invalid, finish.clone()], 1, 1_000_000)?;
+        let failure = run_series(&invalid_index, &invalid_output, producer()?)
+            .expect_err("invalid authored boundary cannot be promoted");
+        assert!(failure.to_string().contains("count") || failure.to_string().contains("clock"));
+        assert!(!invalid_output.join("segment-00000000.jsonl").exists());
+        assert!(!invalid_output.join("finalization.jsonl").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn cold_failover_requires_current_overlap_and_never_reopens_closed_physical_time()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;

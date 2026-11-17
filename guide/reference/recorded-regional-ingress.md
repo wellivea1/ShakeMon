@@ -152,6 +152,16 @@ connections and preserves their closed sample progress. The other stations
 continue through the boundary. The journal records the declared loss at the first
 delivery's authored clock. It leaves the number of lost samples unknown.
 
+A segment can also declare `"clock_advances": [{"after_delivery_count": 1,
+"processing_clock": {"utc": 1800000000250000000, "monotonic": 250000000}}]`.
+The count is local to the segment and must follow at least one delivery.
+Advances follow their given order at each count and may follow the final
+delivery in that segment. Their monotonic readings must fit between the
+surrounding deliveries. Each advance invokes the current station deadlines
+without finalizing the host. The journal records the clock and any resulting
+frame counts, products, metadata retirements or station failures before subsequent
+deliveries. This reproduces the explicitly authored availability sequence.
+
 The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
 files and promotes `finalization.jsonl` after processing the terminal row. Each
 segment journal pins the source descriptor and the original index prefix.
