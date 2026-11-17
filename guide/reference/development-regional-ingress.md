@@ -78,6 +78,9 @@ count, fitting work and finite run retain their configured bounds.
 The worker drops receiver context when the native station closes the exact
 superseded metadata group. Already admitted source observations retain their
 original metadata pins, and other stations keep their receiver context.
+The revising source owner releases terminal working records after constructing
+their final product batch. The journal retains terminal revisions and the
+allocator continues issuing unique event identities.
 
 ## Descriptor
 

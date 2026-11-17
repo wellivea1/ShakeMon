@@ -6,7 +6,8 @@ use super::{
 };
 use crate::scenario::ScheduledProduct;
 use eew_core::{
-    Clock, ClockReading, ComponentGroupKey, ComponentGroupRetirement, NormalizedWaveformRecord,
+    Clock, ClockReading, ComponentGroupKey, ComponentGroupRetirement, EventLifecycleCommand,
+    ManualClock, NormalizedWaveformRecord,
 };
 use eew_domain::{ContentHash, EvidenceClass, MonotonicTimestamp, UtcTimestamp};
 use eew_ingest::AdmittedChannelEpoch;
@@ -74,7 +75,7 @@ pub struct Publisher {
     pipeline: String,
     candidates: BTreeMap<String, Candidate>,
     picks: BTreeMap<String, PickWitness>,
-    regional_input_retention: bool,
+    regional_working_retention: bool,
     epochs: BTreeMap<(String, ContentHash), Epoch>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
@@ -102,7 +103,7 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_input_retention(producer, bytes, authority, start, false)
+        Self::with_working_retention(producer, bytes, authority, start, false)
     }
 
     pub fn new_regional(
@@ -111,15 +112,15 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_input_retention(producer, bytes, authority, start, true)
+        Self::with_working_retention(producer, bytes, authority, start, true)
     }
 
-    fn with_input_retention(
+    fn with_working_retention(
         producer: &ProducerIdentity,
         bytes: &[u8],
         authority: &str,
         start: UtcTimestamp,
-        regional_input_retention: bool,
+        regional_working_retention: bool,
     ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES || authority.is_empty() || authority.len() > 256 {
             return Err(error("live source configuration/authority capacity"));
@@ -135,8 +136,8 @@ impl Publisher {
         let hash = ContentHash::from_bytes(
             Sha256::digest(
                 serde_json::to_vec(&(
-                    if regional_input_retention {
-                        "eew-backend/live-system-source/3/regional-closed-receiver-groups"
+                    if regional_working_retention {
+                        "eew-backend/live-system-source/4/regional-working-retention"
                     } else {
                         "eew-backend/live-system-source/1"
                     },
@@ -197,7 +198,7 @@ impl Publisher {
             pipeline,
             candidates: BTreeMap::new(),
             picks: BTreeMap::new(),
-            regional_input_retention,
+            regional_working_retention,
             epochs: BTreeMap::new(),
             last_monotonic: None,
             invalidated: false,
@@ -223,7 +224,7 @@ impl Publisher {
         let epoch = record.metadata().epoch();
         let key = (epoch.source().canonical().to_owned(), epoch.epoch_sha256());
         let regional_group = self
-            .regional_input_retention
+            .regional_working_retention
             .then(|| ComponentGroupKey::for_record(record).map_err(error))
             .transpose()?;
         if let Some(existing) = self.epochs.get(&key) {
@@ -287,12 +288,12 @@ impl Publisher {
             self.state.output.summary.duplicate_references += 1;
             return Ok(None);
         }
-        if !self.regional_input_retention && self.picks.len() >= MAX_PICKS {
+        if !self.regional_working_retention && self.picks.len() >= MAX_PICKS {
             return Err(capacity("live source original pick capacity"));
         }
         let pick: PhasePick = serde_json::from_value(product.payload.clone()).map_err(error)?;
         pick.validate().map_err(error)?;
-        let retain_until = if self.regional_input_retention {
+        let retain_until = if self.regional_working_retention {
             let timing = pick
                 .timing
                 .as_ref()
@@ -541,7 +542,7 @@ impl Publisher {
         self.state.output.summary.observations_evicted += before - self.state.observations.len();
         self.candidates
             .retain(|_, c| started.monotonic < c.deadline);
-        if self.regional_input_retention {
+        if self.regional_working_retention {
             self.picks.retain(|_, pick| {
                 pick.retain_until
                     .is_none_or(|deadline| started.monotonic < deadline)
@@ -764,6 +765,28 @@ impl Publisher {
         }
         if next_ids.len() > MAX_PRODUCTS {
             return Err(capacity("live source current output capacity"));
+        }
+        if self.regional_working_retention {
+            // The output batch already carries the terminal revisions. Keep
+            // allocator state and active hypotheses in the working owner.
+            // The regional consumer stops if this batch cannot be admitted.
+            let terminal = self
+                .state
+                .owner
+                .records()
+                .filter(|record| record.state.is_terminal())
+                .map(|record| record.identity)
+                .collect::<Vec<_>>();
+            let publication_clock = ManualClock::new(completed.utc, completed.monotonic);
+            for expected in terminal {
+                self.state
+                    .owner
+                    .apply(
+                        EventLifecycleCommand::PruneTerminal { expected },
+                        &publication_clock,
+                    )
+                    .map_err(error)?;
+            }
         }
         for product in &output {
             if product.lifecycle.is_current() {
@@ -1094,6 +1117,61 @@ mod tests {
         assert!(regional.picks.is_empty());
         assert_eq!(regional.summary.source.availability_outside_session, 1);
         assert_eq!(regional.summary.source.admitted_observations, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn regional_source_reclaims_closed_events_without_reusing_identity_or_losing_live_heads()
+    -> Result<(), Box<dyn Error>> {
+        use eew_core::{EventBirth, EventLifecycleState};
+        use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+
+        let producer = crate::test_support::producer();
+        let bytes = serde_json::to_vec(&fixture_config()?)?;
+        let origin = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(origin),
+            MonotonicTimestamp::from_nanos(0),
+        );
+        let mut regional = Publisher::new_regional(&producer, &bytes, "regional.events", origin)?;
+        let mut legacy = Publisher::new(&producer, &bytes, "regional.events", origin)?;
+        let birth = || {
+            EventLifecycleCommand::Birth(EventBirth {
+                evidence_refs: vec![ContentHash::from_bytes([1; 32])],
+                lease: DurationNanos::from_nanos(1_000_000_000),
+            })
+        };
+        let kept = regional.state.owner.apply(birth(), &clock)?[0].clone();
+        legacy.state.owner.apply(birth(), &clock)?;
+        for ordinal in 2..=131 {
+            let event = regional.state.owner.apply(birth(), &clock)?[0].clone();
+            assert_eq!(event.identity.event_id.sequence, ordinal);
+            regional.state.owner.apply(
+                EventLifecycleCommand::Transition {
+                    expected: event.identity,
+                    state: EventLifecycleState::Cancelled,
+                },
+                &clock,
+            )?;
+            assert!(regional.update(&[], &clock)?.is_empty());
+            assert_eq!(
+                regional.state.owner.records().collect::<Vec<_>>(),
+                vec![&kept],
+            );
+            if ordinal <= 128 {
+                let terminal = legacy.state.owner.apply(birth(), &clock)?[0].identity;
+                legacy.state.owner.apply(
+                    EventLifecycleCommand::Transition {
+                        expected: terminal,
+                        state: EventLifecycleState::Cancelled,
+                    },
+                    &clock,
+                )?;
+                assert!(legacy.update(&[], &clock)?.is_empty());
+            }
+        }
+        assert_eq!(legacy.state.owner.records().len(), 128);
+        assert!(legacy.state.owner.apply(birth(), &clock).is_err());
         Ok(())
     }
 }
