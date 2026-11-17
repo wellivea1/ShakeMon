@@ -4,13 +4,14 @@
 use std::{error::Error, fs, path::Path, sync::Arc};
 
 use eew_capture::{FilesystemCaptureStorage, verify_capture_directory};
-use eew_core::{ConfigValidationContext, SystemClock};
+use eew_core::{ConfigValidationContext, SystemClock, ValidatedConfig};
 use eew_domain::{
     EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
 };
 use eew_ingest::StationXmlSnapshotProvenance;
 use eew_protocol::{BuildIdentity, OpaqueId, ProducerIdentity, Sha256Hex};
 use eewd::development_regional::DEVELOPMENT_REGIONAL_SCHEMA;
+use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1288,6 +1289,184 @@ async fn run_daemon_case(working_retirement: bool) -> Result<(), Box<dyn Error>>
         .is_err()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn pooled_daemon_admits_only_the_exact_blank_location_and_format()
+-> Result<(), Box<dyn Error>> {
+    for (mini2, format, suffix) in [(true, "mini_seed2", "2D"), (false, "mini_seed3", "3D")] {
+        let root = TempDir::new()?;
+        let peer = TcpListener::bind("127.0.0.1:0").await?;
+        let port = peer.local_addr()?.port();
+        let path = descriptor(root.path(), port, 1)?;
+        let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        config["format"] = json!(format);
+        config["connections"]
+            .as_array_mut()
+            .ok_or("connections")?
+            .truncate(1);
+        config["stations"]
+            .as_array_mut()
+            .ok_or("stations")?
+            .truncate(1);
+        let profiles = config["connections"][0]["profiles"]
+            .as_array_mut()
+            .ok_or("profiles")?;
+        profiles.truncate(1);
+        let profile = &mut profiles[0];
+        let profile_path = profile["path"].as_str().ok_or("profile path")?;
+        let original = fs::read_to_string(profile_path)?
+            .replace(r#"["00_HHZ.D", "00_HHN.D", "00_HHE.D"]"#, r#"["_HHZ.D"]"#)
+            .replace("max_records = 18", "max_records = 3");
+        fs::write(profile_path, &original)?;
+        let profile_hash = format!("{:x}", Sha256::digest(original.as_bytes()));
+        profile["sha256"] = json!(profile_hash);
+
+        // Both locations have valid metadata so a named packet reaches the
+        // selector check rather than failing due to missing metadata.
+        let xml = &mut config["metadata"][0];
+        let xml_path = xml["path"].as_str().ok_or("StationXML path")?;
+        let mut xml_bytes = fs::read_to_string(xml_path)?;
+        let channel_start = xml_bytes.find(r#"<Channel code="HHZ""#).ok_or("channel")?;
+        let channel_end = xml_bytes.find("</Channel>").ok_or("channel end")? + "</Channel>".len();
+        let blank_epoch = xml_bytes[channel_start..channel_end]
+            .replace(r#"locationCode="00""#, r#"locationCode="""#);
+        xml_bytes.insert_str(channel_end, &blank_epoch);
+        fs::write(xml_path, &xml_bytes)?;
+        let metadata_hash = format!("{:x}", Sha256::digest(xml_bytes.as_bytes()));
+        xml["sha256"] = json!(metadata_hash);
+        fs::write(&path, serde_json::to_vec(&config)?)?;
+
+        let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+        assert!(ValidatedConfig::from_toml_bytes(original.as_bytes(), &context).is_err());
+        for invalid in ["?_HHZ.D", "--_HHZ.D", "0_HHZ.D", "_HH?.D", "_H_H_Z.3D"] {
+            let invalid = original.replace("_HHZ.D", invalid);
+            assert!(
+                ValidatedConfig::from_regional_station_profile(invalid.as_bytes(), &context)
+                    .is_err()
+            );
+        }
+        let packets = [
+            location_packet("", mini2, 1)?,
+            location_packet("00", mini2, 2)?,
+            location_packet("", !mini2, 3)?,
+        ];
+        let peer_task = tokio::spawn({
+            let packets = packets.clone();
+            async move {
+                let (mut stream, _) = peer.accept().await?;
+                let commands = negotiate(&mut stream).await?;
+                for packet in packets {
+                    stream.write_all(&packet).await?;
+                }
+                Ok::<_, PeerError>(commands)
+            }
+        });
+        let (_stop, shutdown) = watch::channel(false);
+        let result = eewd::development_regional::run(
+            &path,
+            &context,
+            producer()?,
+            Arc::new(SystemClock::new()),
+            shutdown,
+        )
+        .await?;
+        let commands = tokio::time::timeout(std::time::Duration::from_secs(5), peer_task)
+            .await??
+            .map_err(|error| error.to_string())?;
+        let selector = format!("_H_H_Z.{suffix}");
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.starts_with("SELECT "))
+                .collect::<Vec<_>>(),
+            [&format!("SELECT {selector}")]
+        );
+        assert_eq!(result["status"], "stopped", "{result:#}");
+        assert_eq!(result["stations"][0]["counters"]["processed_records"], 1);
+        assert_eq!(
+            result["stations"][0]["counters"]["refused_normalizations"],
+            2
+        );
+        let run = root.path().join("runs/a");
+        let start: Value = serde_json::from_slice(&fs::read(run.join("start.json"))?)?;
+        assert_eq!(start["original_profile_sha256"], json!([profile_hash]));
+        assert_eq!(
+            fs::read(run.join("station-profile-0.toml"))?,
+            original.as_bytes()
+        );
+        assert_eq!(fs::read(run.join("metadata-0.xml"))?, xml_bytes.as_bytes());
+        let storage = FilesystemCaptureStorage::open_existing(run.join("raw"))?;
+        let verified = verify_capture_directory(&storage)?;
+        assert_eq!(verified.len(), packets.len());
+        let endpoint = format!("seedlink4+plaintext://127.0.0.1:{port}");
+        let transport_source = format!("SEEDLINK:XF_REG01:{selector}");
+        for capture in &verified {
+            let raw = capture.record();
+            let identity = raw.metadata().identity();
+            let index = usize::try_from(identity.sequence().get())? - 1;
+            assert_eq!(raw.payload(), packets[index]);
+            assert_eq!(identity.source().original(), transport_source);
+            assert_eq!(identity.provider().as_str(), "authored-a");
+            assert_eq!(identity.endpoint().as_str(), endpoint);
+        }
+        let journal = fs::read_to_string(run.join("regional.jsonl"))?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let delivery = journal
+            .iter()
+            .find(|line| line["record_type"] == "station_delivery")
+            .ok_or("admitted blank location")?;
+        let normalization = &delivery["normalization"];
+        assert_eq!(normalization["canonical_source"], "FDSN:XF_REG01__H_H_Z");
+        assert_eq!(normalization["transport_source_original"], transport_source);
+        assert_eq!(normalization["metadata_snapshot_sha256"], metadata_hash);
+        assert_eq!(normalization["input_units"], "M/S");
+        for refused in journal
+            .iter()
+            .filter(|line| line["record_type"] == "normalization_refused")
+        {
+            assert_eq!(
+                refused["reason"],
+                "recorded ingress requires a subscribed exact channel/location data selector"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn location_packet(location: &str, mini2: bool, sequence: u64) -> Result<Vec<u8>, Box<dyn Error>> {
+    let record = if mini2 {
+        MseedRecord::new().with_record_length(512)
+    } else {
+        MseedRecord::new_v3()
+    };
+    let payload = encode(
+        &record
+            .with_nslc("XF", STATIONS[0], location, "HHZ")
+            .with_start_time(NanoTime {
+                year: 2017,
+                day: 10,
+                hour: 0,
+                minute: 0,
+                second: u8::try_from(sequence)?,
+                nanosecond: 0,
+            })
+            .with_sample_rate(100.0)
+            .with_encoding(EncodingFormat::Int32)
+            .with_samples(Samples::Int(vec![0; 100])),
+    )?;
+    let mut bytes = if mini2 {
+        b"SE2D".to_vec()
+    } else {
+        b"SE3D".to_vec()
+    };
+    bytes.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(b"\x08XF_REG01");
+    bytes.extend_from_slice(&payload);
+    Ok(bytes)
 }
 
 #[tokio::test]

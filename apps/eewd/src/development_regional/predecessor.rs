@@ -526,8 +526,8 @@ pub(super) fn load(
                 hash(&old_bytes) == old_profile.sha256 && hash(&new_bytes) == new_profile.sha256,
                 "predecessor or current profile SHA-256 mismatch"
             );
-            let old_config = ValidatedConfig::from_toml_bytes(&old_bytes, context)?;
-            let new_config = ValidatedConfig::from_toml_bytes(&new_bytes, context)?;
+            let old_config = ValidatedConfig::from_regional_station_profile(&old_bytes, context)?;
+            let new_config = ValidatedConfig::from_regional_station_profile(&new_bytes, context)?;
             let old_provider = old_config
                 .provider()
                 .seedlink()

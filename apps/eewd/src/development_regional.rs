@@ -750,7 +750,7 @@ fn prepare(
                 hash(&bytes) == profile.sha256,
                 "original profile SHA-256 mismatch"
             );
-            let station = ValidatedConfig::from_toml_bytes(&bytes, context)?;
+            let station = ValidatedConfig::from_regional_station_profile(&bytes, context)?;
             ensure!(
                 !station.live_stationxml().is_enabled(),
                 "regional pinned-metadata mode does not execute per-station metadata refresh"

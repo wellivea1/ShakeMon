@@ -585,6 +585,20 @@ pub enum DevelopmentSeedLinkFormat {
     MiniSeed3,
 }
 
+fn exact_selector_code(code: &str) -> bool {
+    code.bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+}
+
+fn development_v4_selector(selector: &str) -> Option<(&str, &str)> {
+    let (location, channel) = selector.strip_suffix(".D")?.split_once('_')?;
+    ((location.is_empty() || location.len() == 2)
+        && channel.len() == 3
+        && exact_selector_code(location)
+        && exact_selector_code(channel))
+    .then_some((location, channel))
+}
+
 impl ValidatedSeedLinkProvider {
     /// Pools already enabled finite station profiles into one real v4 session.
     /// Every original profile still needs its existing development readiness,
@@ -642,15 +656,12 @@ impl ValidatedSeedLinkProvider {
             }
             let mut selectors = Vec::new();
             for selector in provider.session().subscriptions()[0].selectors() {
-                let (location, channel) = selector
-                    .strip_suffix(".D")
-                    .and_then(|s| s.split_once('_'))
-                    .ok_or_else(|| {
-                        ConfigError::field(
-                            "regional.station_profiles",
-                            "requires the existing exact location/channel development selectors",
-                        )
-                    })?;
+                let (location, channel) = development_v4_selector(selector).ok_or_else(|| {
+                    ConfigError::field(
+                        "regional.station_profiles",
+                        "requires the existing exact location/channel development selectors",
+                    )
+                })?;
                 let letters: Vec<_> = channel.chars().map(|c| c.to_string()).collect();
                 let suffix = match format {
                     DevelopmentSeedLinkFormat::MiniSeed2 => "2D",
@@ -771,7 +782,7 @@ impl ValidatedConfig {
                 path: path.to_path_buf(),
                 source,
             })?;
-        Self::from_toml_bytes_at_path(&bytes, path, context)
+        Self::from_toml_bytes_at_path(&bytes, path, context, false)
     }
 
     /// Parses bounded strict TOML bytes without filesystem access.
@@ -779,13 +790,24 @@ impl ValidatedConfig {
         bytes: &[u8],
         context: &ConfigValidationContext,
     ) -> Result<Self, ConfigError> {
-        Self::from_toml_bytes_at_path(bytes, Path::new("<in-memory>"), context)
+        Self::from_toml_bytes_at_path(bytes, Path::new("<in-memory>"), context, false)
+    }
+
+    /// Parses an original profile for the regional consumer. The exact v4
+    /// selector `_HHZ.D` expresses an empty location, which the pooled session
+    /// translates to its selected miniSEED wire format.
+    pub fn from_regional_station_profile(
+        bytes: &[u8],
+        context: &ConfigValidationContext,
+    ) -> Result<Self, ConfigError> {
+        Self::from_toml_bytes_at_path(bytes, Path::new("<in-memory>"), context, true)
     }
 
     fn from_toml_bytes_at_path(
         bytes: &[u8],
         path: &Path,
         context: &ConfigValidationContext,
+        allow_blank_v4_location: bool,
     ) -> Result<Self, ConfigError> {
         if bytes.len() > MAX_CONFIGURATION_BYTES {
             return Err(ConfigError::Size {
@@ -798,13 +820,21 @@ impl ValidatedConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::validate(raw, context)
+        Self::validate_with_selectors(raw, context, allow_blank_v4_location)
     }
 
     /// Validates a parsed configuration using an explicit path context.
     pub fn validate(
         raw: AppConfig,
         context: &ConfigValidationContext,
+    ) -> Result<Self, ConfigError> {
+        Self::validate_with_selectors(raw, context, false)
+    }
+
+    fn validate_with_selectors(
+        raw: AppConfig,
+        context: &ConfigValidationContext,
+        allow_blank_v4_location: bool,
     ) -> Result<Self, ConfigError> {
         let AppConfig {
             schema_version,
@@ -953,25 +983,26 @@ impl ValidatedConfig {
             }
             if let Some(profile) = provider.seedlink() {
                 for selector in profile.session().subscriptions()[0].selectors() {
-                    let code = match profile.session().protocol() {
-                        SeedLinkProtocol::V3 => selector.strip_suffix(".D").map(str::to_owned),
-                        SeedLinkProtocol::V4 => selector.strip_suffix(".D").and_then(|code| {
-                            let (location, channel) = code.split_once('_')?;
-                            if location.len() != 2 || channel.len() != 3 {
-                                return None;
-                            }
-                            Some(format!("{location}{channel}"))
-                        }),
+                    let valid = match profile.session().protocol() {
+                        SeedLinkProtocol::V3 => selector
+                            .strip_suffix(".D")
+                            .is_some_and(|code| code.len() == 5 && exact_selector_code(code)),
+                        SeedLinkProtocol::V4 => {
+                            development_v4_selector(selector).is_some_and(|(location, _)| {
+                                allow_blank_v4_location || !location.is_empty()
+                            })
+                        }
                     };
-                    if code.as_ref().is_none_or(|code| {
-                        code.len() != 5
-                            || !code
-                                .bytes()
-                                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-                    }) {
+                    if !valid {
                         return Err(ConfigError::field(
                             "provider.seedlink.selectors",
-                            "development requires exact two-character location and three-character channel data selectors; wildcards are not supported",
+                            if allow_blank_v4_location
+                                && profile.session().protocol() == SeedLinkProtocol::V4
+                            {
+                                "regional development requires an empty or two-character location and an exact three-character channel data selector; wildcards are not supported"
+                            } else {
+                                "development requires exact two-character location and three-character channel data selectors; wildcards are not supported"
+                            },
                         ));
                     }
                 }

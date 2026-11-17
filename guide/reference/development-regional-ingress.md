@@ -55,11 +55,13 @@ Placeholders are intentionally unusable. `format` is `mini_seed2` or
 `mini_seed3`; one representation is requested, avoiding duplicate representations
 of the same physical stream. Each original profile must already pass its existing
 finite development readiness checks, use v4, and disable per-station live
-StationXML retrieval. The original exact legacy selector intent `00_HHZ.D` is
-translated by this new consumer to the FDSN wire selector `00_H_H_Z.2D` or
-`00_H_H_Z.3D`. Original config bytes and legacy execution/readers are unchanged.
-This adapter inherits schema 4's two-character location limitation. The recorded
-adapter separately supports blank locations.
+StationXML retrieval. This consumer translates the exact profile selector
+`00_HHZ.D` to the FDSN wire selector `00_H_H_Z.2D` or `00_H_H_Z.3D`.
+Use `_HHZ.D` for an empty location. It sends `_H_H_Z.2D` or `_H_H_Z.3D`
+and admits only records with an empty location and matching pinned StationXML.
+Use `locationCode=""` in the original StationXML for that channel. Wildcards and
+the display placeholder `--` are invalid in a profile selector. The original
+TOML and StationXML bytes are retained.
 
 One connection permits 1–64 original station profiles with identical provider,
 endpoint, transport/frame/timeouts, retry, finite policy, capture queue and
