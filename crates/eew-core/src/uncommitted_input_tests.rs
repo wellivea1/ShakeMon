@@ -1,0 +1,394 @@
+//! Authored component conformance: DSP can precede actual capture, while the
+//! ordinary pipeline/picker and receipt readers retain their durable boundary.
+
+use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
+
+use eew_capture::{CaptureStorage, FilesystemCaptureStorage, verify_capture_directory};
+use eew_domain::{
+    EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, RawRecordMetadata,
+    RawTransportRecord, RecordIdentity, RecordSequence, ServerReceiptTimestamp, SourceIdentity,
+    TransportSessionId, UtcTimestamp,
+};
+use eew_ingest::SeedLinkProtocol;
+use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
+use tempfile::TempDir;
+
+use crate::{
+    CanonicalOrientationConfig, CaptureStateAtNormalization, CausalResamplingConfig,
+    ComponentAssemblyConfig, ComponentCoherenceConfig, DetectorInputFrame, DetectorInputPipeline,
+    DetectorInputPipelineConfig, DetectorInputPipelineError, GroundworkPipeline, InputPersistence,
+    ManualClock, PreparedRawInput, ShadowDetectorInputFrame, ShadowDetectorInputPipeline,
+    chain_invariance_tests::{CHANNELS, filter_config, snapshot, source_waveform},
+    normalization::normalize_uncommitted_seedlink_input,
+    normalize_verified_seedlink_capture,
+};
+
+const ORIGIN: i64 = 1_786_669_323_000_000_000;
+
+fn config() -> Result<DetectorInputPipelineConfig, Box<dyn Error>> {
+    Ok(DetectorInputPipelineConfig::new(
+        ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 32, 128, 512)?,
+        crate::WaveformHealthConfig::default(),
+        filter_config()?,
+        CausalResamplingConfig::new(50, 64, 32, 4_096, 4_096)?,
+        CanonicalOrientationConfig::bounded(),
+        ComponentCoherenceConfig::new(2, 32, 32, 4_096)?,
+    ))
+}
+
+fn clock(second: u64) -> Result<ManualClock, Box<dyn Error>> {
+    Ok(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+            ORIGIN + i64::try_from(second)? * 1_000_000_000,
+        )?),
+        MonotonicTimestamp::from_nanos(second * 1_000_000_000),
+    ))
+}
+
+fn input(
+    second: u8,
+    channel_index: usize,
+    samples: &[i32],
+) -> Result<PreparedRawInput, Box<dyn Error>> {
+    let sequence = u64::from(second) * 3 + u64::try_from(channel_index)? + 1;
+    let payload = encode(
+        &MseedRecord::new_v3()
+            .with_nslc("XF", "PRE01", "00", CHANNELS[channel_index])
+            .with_start_time(NanoTime {
+                year: 2026,
+                day: 226,
+                hour: 1,
+                minute: 2,
+                second: second + 3,
+                nanosecond: 0,
+            })
+            .with_sample_rate(100.0)
+            .with_encoding(EncodingFormat::Int32)
+            .with_samples(Samples::Int(samples.to_vec())),
+    )?;
+    let station = b"XF_PRE01";
+    let mut frame = b"SE3D".to_vec();
+    frame.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
+    frame.extend_from_slice(&sequence.to_le_bytes());
+    frame.push(u8::try_from(station.len())?);
+    frame.extend_from_slice(station);
+    frame.extend_from_slice(&payload);
+    let source = "SEEDLINK:XF_PRE01:00HH?.D";
+    let metadata = RawRecordMetadata::new(
+        RecordIdentity::new(
+            ProviderId::new("prepared-provider")?,
+            EndpointId::new("prepared-endpoint")?,
+            TransportSessionId::new("prepared-session")?,
+            SourceIdentity::new(source, source)?,
+            RecordSequence::new(sequence)?,
+        ),
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+            ORIGIN + (i64::from(second) + 1) * 1_000_000_000,
+        )?),
+        MonotonicTimestamp::from_nanos((u64::from(second) + 1) * 1_000_000_000),
+        EvidenceClass::SyntheticFaultInjection,
+    );
+    Ok(PreparedRawInput::new(Arc::new(RawTransportRecord::new(
+        metadata, frame,
+    )?))?)
+}
+
+fn compare_values(
+    expected: &[DetectorInputFrame],
+    actual: &[ShadowDetectorInputFrame],
+) -> Result<usize, Box<dyn Error>> {
+    assert_eq!(expected.len(), actual.len());
+    let mut canonical = 0;
+    for (expected, actual) in expected.iter().zip(actual) {
+        assert_eq!(
+            expected.timing_breakdown()?,
+            actual.summary().timing_breakdown()?
+        );
+        assert_eq!(
+            actual.summary().schema_version,
+            "eew.shadow-detector-input-frame.summary/1"
+        );
+        assert_eq!(
+            expected.response_correction().channels().len(),
+            actual.response_correction().channels().len()
+        );
+        for (left, right) in expected
+            .response_correction()
+            .channels()
+            .iter()
+            .zip(actual.response_correction().channels())
+        {
+            assert_eq!(left.summary(), right.summary());
+            match (left.corrected(), right.corrected()) {
+                (Some(left), Some(right)) => {
+                    assert_eq!(left.unit(), right.unit());
+                    assert_eq!(
+                        left.values()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>(),
+                        right
+                            .values()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                (None, None) => {}
+                _ => return Err("capture status changed correction availability".into()),
+            }
+        }
+        match (expected.canonical(), actual.canonical()) {
+            (Some(left), Some(right)) => {
+                assert_eq!(left.unit(), right.unit());
+                assert_eq!(left.validity(), right.validity());
+                assert_eq!(left.basis(), right.basis());
+                assert_eq!(left.output_start_utc(), right.output_start_utc());
+                assert_eq!(
+                    left.output_end_exclusive_utc(),
+                    right.output_end_exclusive_utc()
+                );
+                let bits = |values: &crate::CanonicalZneSamples| {
+                    values
+                        .values()
+                        .iter()
+                        .map(|v| (v.z_up.to_bits(), v.north.to_bits(), v.east.to_bits()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bits(left), bits(right));
+                canonical += 1;
+            }
+            (None, None) => {}
+            _ => return Err("capture status changed canonical availability".into()),
+        }
+    }
+    Ok(canonical)
+}
+
+#[test]
+fn planned_input_has_no_receipt_and_default_dsp_refusal_preserves_state()
+-> Result<(), Box<dyn Error>> {
+    let prepared = input(0, 0, &[1; 100])?;
+    let cloned = prepared.clone();
+    assert!(Arc::ptr_eq(prepared.record(), cloned.record()));
+    assert!(Arc::ptr_eq(prepared.plan(), cloned.plan()));
+    let metadata = snapshot("PRE01")?;
+    let normalized = Arc::new(normalize_uncommitted_seedlink_input(
+        &prepared,
+        SeedLinkProtocol::V4,
+        &[&metadata],
+    )?);
+    assert!(normalized.capture().is_none());
+    assert_eq!(
+        normalized.capture_state(),
+        CaptureStateAtNormalization::UncommittedInputPlan
+    );
+    assert_eq!(normalized.input_record_id(), prepared.plan().record_id());
+    assert_eq!(
+        normalized.input_payload_sha256(),
+        prepared.plan().payload_sha256()
+    );
+    let summary = serde_json::to_value(normalized.summary())?;
+    assert_eq!(
+        summary["schema_version"],
+        "eew.waveform-normalization.summary/4"
+    );
+    assert_eq!(
+        summary["capture_state_at_normalization"],
+        "uncommitted_input_plan"
+    );
+    let config = config()?;
+    let mut ordinary = DetectorInputPipeline::new(config);
+    let before = ordinary.statistics();
+    assert!(matches!(
+        ordinary.ingest(&normalized, &clock(1)?),
+        Err(DetectorInputPipelineError::UncommittedInputNotEnabled)
+    ));
+    assert_eq!(ordinary.statistics(), before);
+    assert!(!ordinary.is_poisoned());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shadow_dsp_before_any_capture_matches_later_verified_values_and_stays_uncommitted()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.path().join("raw"))?);
+    // This current-thread runtime polls the capture worker only when the test
+    // yields. All bounded offers and real DSP complete before the first write.
+    let capture_lane = GroundworkPipeline::start(storage.clone(), 96, 2048)?;
+    let client = capture_lane.client();
+    let mut attempts = Vec::new();
+    let metadata = snapshot("PRE01")?;
+    let values = source_waveform(3200);
+    let mut prepared = Vec::new();
+    let mut uncommitted = Vec::new();
+    let mut shadow = ShadowDetectorInputPipeline::new(config()?);
+    let mut actual = Vec::new();
+    for second in 0..32_u8 {
+        for channel in 0..3 {
+            let input = input(
+                second,
+                channel,
+                &values[usize::from(second) * 100..(usize::from(second) + 1) * 100],
+            )?;
+            let attempt = client.offer_prepared(&input);
+            assert!(matches!(attempt.status(), InputPersistence::Pending));
+            attempts.push(attempt);
+            let record = Arc::new(normalize_uncommitted_seedlink_input(
+                &input,
+                SeedLinkProtocol::V4,
+                &[&metadata],
+            )?);
+            actual.extend(
+                shadow
+                    .ingest(
+                        &input,
+                        SeedLinkProtocol::V4,
+                        &metadata,
+                        &clock(u64::from(second) + 1)?,
+                    )?
+                    .1,
+            );
+            prepared.push(input);
+            uncommitted.push(record);
+        }
+    }
+    actual.extend(shadow.finish(&clock(40)?)?);
+    assert!(
+        !actual.is_empty(),
+        "the pre-capture path must produce real frames"
+    );
+    assert!(
+        actual.iter().any(|frame| frame.canonical().is_some()),
+        "the pre-capture path must produce usable canonical values"
+    );
+    assert!(
+        storage.list_file_names()?.is_empty(),
+        "no capture may precede the shadow DSP result"
+    );
+    for attempt in &mut attempts {
+        let plan = attempt.plan().clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let InputPersistence::Committed(receipt) = attempt.resolve_by(deadline).await else {
+            return Err("expected actual capture acknowledgement".into());
+        };
+        assert!(plan.matches_receipt(receipt));
+    }
+    let health = capture_lane.shutdown().await?;
+    assert_eq!(health.captured_records, 96);
+    let verified = verify_capture_directory(storage.as_ref())?;
+    let mut ordinary = DetectorInputPipeline::new(config()?);
+    let mut expected = Vec::new();
+    for (index, input) in prepared.iter().enumerate() {
+        let capture = verified
+            .iter()
+            .find(|capture| capture.receipt().record_id == input.plan().record_id())
+            .ok_or("real capture missing")?;
+        let record = Arc::new(normalize_verified_seedlink_capture(
+            capture,
+            SeedLinkProtocol::V4,
+            &[&metadata],
+        )?);
+        assert_eq!(
+            record.original_samples(),
+            uncommitted[index].original_samples()
+        );
+        assert_eq!(record.physical(), uncommitted[index].physical());
+        assert!(
+            serde_json::to_value(record.summary())?
+                .get("capture_state_at_normalization")
+                .is_none()
+        );
+        expected.extend(
+            ordinary
+                .ingest(&record, &clock(u64::try_from(index / 3)? + 1)?)?
+                .into_frames(),
+        );
+        assert!(
+            uncommitted[index].capture().is_none(),
+            "late capture must not rewrite an earlier normalization result"
+        );
+    }
+    expected.extend(ordinary.finish(&clock(40)?)?);
+    let canonical = compare_values(&expected, &actual)?;
+    assert_eq!((prepared.len(), actual.len(), canonical), (96, 32, 32));
+    Ok(())
+}
+
+#[test]
+#[ignore = "retained three-record ABJF run: set EEW_SHADOW_CAPTURE_RUN and EEW_SHADOW_SNAPSHOT_SHA256"]
+fn retained_v3_capture_matches_shadow_normalization_and_frames() -> Result<(), Box<dyn Error>> {
+    let root = PathBuf::from(std::env::var("EEW_SHADOW_CAPTURE_RUN")?);
+    let hash =
+        eew_domain::ContentHash::from_hex(&std::env::var("EEW_SHADOW_SNAPSHOT_SHA256")?)?.to_hex();
+    let manifest = format!("{hash}.stationxml-manifest.json");
+    let xml = root.join("stationxml");
+    let pinned = crate::verify_stationxml_snapshot_bytes(
+        &manifest,
+        &std::fs::read(xml.join(&manifest))?,
+        &std::fs::read(xml.join(format!("{hash}.stationxml")))?,
+        eew_ingest::StationXmlLimits::default(),
+    )?;
+    let metadata = pinned.snapshot();
+    let storage = FilesystemCaptureStorage::new(root.join("raw"))?;
+    let mut captures = verify_capture_directory(&storage)?;
+    captures.sort_by_key(|capture| capture.record().metadata().arrival_monotonic());
+    let mut ordinary = DetectorInputPipeline::new(config()?);
+    let mut shadow = ShadowDetectorInputPipeline::new(config()?);
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    let mut samples = 0;
+    let mut last = None;
+    for capture in &captures {
+        let raw = capture.record();
+        assert_eq!(
+            raw.metadata().evidence_class(),
+            EvidenceClass::ComponentOnly
+        );
+        let input = PreparedRawInput::new(Arc::new(raw.clone()))?;
+        assert!(input.plan().matches_receipt(capture.receipt()));
+        let record = Arc::new(normalize_verified_seedlink_capture(
+            capture,
+            SeedLinkProtocol::V3,
+            &[metadata],
+        )?);
+        let pending =
+            normalize_uncommitted_seedlink_input(&input, SeedLinkProtocol::V3, &[metadata])?;
+        let mut reference = serde_json::to_value(record.summary())?;
+        let mut result = serde_json::to_value(pending.summary())?;
+        assert_eq!(
+            result["capture_state_at_normalization"],
+            "uncommitted_input_plan"
+        );
+        result
+            .as_object_mut()
+            .ok_or("summary object")?
+            .remove("capture_state_at_normalization");
+        reference["schema_version"] = result["schema_version"].clone();
+        assert_eq!(result, reference);
+        assert_eq!(record.original_samples(), pending.original_samples());
+        samples += record.original_samples().len();
+        let clock = ManualClock::new(
+            raw.metadata().arrival_utc(),
+            raw.metadata().arrival_monotonic(),
+        );
+        let observation = ordinary.ingest(&record, &clock)?;
+        let (shadow_observation, frames) =
+            shadow.ingest(&input, SeedLinkProtocol::V3, metadata, &clock)?;
+        assert_eq!(&shadow_observation, observation.observation());
+        expected.extend(observation.into_frames());
+        actual.extend(frames);
+        last = Some(clock);
+    }
+    let last = last.ok_or("missing capture clock")?;
+    expected.extend(ordinary.finish(&last)?);
+    actual.extend(shadow.finish(&last)?);
+    let canonical = compare_values(&expected, &actual)?;
+    // Pinned ABJF single-channel capture with unsupported calibration.
+    assert_eq!(
+        (captures.len(), samples, actual.len(), canonical),
+        (3, 1236, 14, 0)
+    );
+    Ok(())
+}

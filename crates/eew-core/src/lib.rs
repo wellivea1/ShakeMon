@@ -74,6 +74,8 @@ mod seedlink_ingress;
 mod station_motion;
 mod stationxml_refresh;
 mod stationxml_store;
+#[cfg(test)]
+mod uncommitted_input_tests;
 mod waveform_health;
 mod wood_anderson;
 
@@ -287,7 +289,8 @@ pub use decision_lifecycle_ledger::{
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
     DetectorInputIngestResult, DetectorInputPipeline, DetectorInputPipelineConfig,
-    DetectorInputPipelineError, DetectorInputPipelineStatistics,
+    DetectorInputPipelineError, DetectorInputPipelineStatistics, ShadowDetectorInputError,
+    ShadowDetectorInputFrame, ShadowDetectorInputPipeline,
 };
 pub use detector_input_timing::{
     DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY, DetectorInputTimingBreakdown,
@@ -372,10 +375,11 @@ pub use live_stationxml::{
     MAX_LIVE_STATIONXML_ROLLBACK_REASON_BYTES, MAX_LIVE_STATIONXML_SOURCE_URL_BYTES,
 };
 pub use normalization::{
-    InstrumentSensitivityBasis, JoinedChannelMetadata, MAX_SAMPLE_RATE_RELATIVE_ERROR,
-    NonPhysicalReason, NormalizationError, NormalizedWaveformRecord, PhysicalSampleState,
-    PhysicalSamples, PhysicalSummary, PhysicalUnit, ResponseModelSummary, ResponseStageKindCounts,
-    StationXmlSnapshotReference, WaveformNormalizationSummary, normalize_verified_seedlink_capture,
+    CaptureStateAtNormalization, InstrumentSensitivityBasis, JoinedChannelMetadata,
+    MAX_SAMPLE_RATE_RELATIVE_ERROR, NonPhysicalReason, NormalizationError,
+    NormalizedWaveformRecord, PhysicalSampleState, PhysicalSamples, PhysicalSummary, PhysicalUnit,
+    PreparedRawInput, ResponseModelSummary, ResponseStageKindCounts, StationXmlSnapshotReference,
+    WaveformNormalizationSummary, normalize_verified_seedlink_capture,
     normalize_verified_seedlink_capture_with_snapshot,
 };
 pub use orientation_transform::{
@@ -394,7 +398,10 @@ pub use orientation_transform::{
     OrientationInputRowHandedness, OrientationMetadataUncertainty,
     OrientationMetadataUncertaintyReason,
 };
-pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineErrorCategory};
+pub use pipeline::{
+    GroundworkPipeline, InputPersistence, PipelineClient, PipelineError, PipelineErrorCategory,
+    PreparedCaptureAttempt,
+};
 pub use qualified_count_detector_input::{
     EXP0018_QUALIFIED_PROFILE_6B91, EXP0018_QUALIFIED_PROFILE_8E93, EXP0018_QUALIFIED_PROFILE_21DA,
     EXP0018_QUALIFIED_PROFILE_85BB, EXP0018_QUALIFIED_PROFILE_9622, EXP0018_QUALIFIED_PROFILE_EBB1,

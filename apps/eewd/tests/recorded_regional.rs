@@ -235,7 +235,12 @@ fn redundant_equivalence_conflicts_and_provider_faults_are_explicit() -> Result<
         "b-1",
     )?;
     let redundant = ingress_b.admit_verified(&second, &[&repackaged])?.record;
-    assert_ne!(redundant.capture(), first.receipt());
+    assert_ne!(
+        redundant
+            .capture()
+            .ok_or("redundant input lost its real capture receipt")?,
+        first.receipt()
+    );
     let update = runtime.ingest("b", Arc::new(redundant), &now)?;
     assert_eq!(
         update.disposition,

@@ -626,7 +626,19 @@ where
         self.stations.remove(group).map(|state| state.pending.len())
     }
 
-    /// Consumes one detector-input frame.
+    /// Consumes one detector-input frame. The independent shadow DSP path
+    /// cannot enter a picker, even after a later capture acknowledgement.
+    ///
+    /// ```compile_fail,E0308
+    /// use eew_core::{Clock, ShadowDetectorInputFrame};
+    /// use eew_detect::CandidateDetector;
+    /// use eew_station::{StationProcessor, StationError};
+    /// fn observe_shadow<D, F>(
+    ///     processor: &mut StationProcessor<D, F>, frame: &ShadowDetectorInputFrame, clock: &dyn Clock,
+    /// ) where D: CandidateDetector + Clone, F: Fn(f64) -> Result<D, StationError> {
+    ///     processor.observe(frame, clock);
+    /// }
+    /// ```
     ///
     /// # Errors
     ///

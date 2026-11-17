@@ -11,7 +11,7 @@ use tokio::{
 };
 
 use crate::{
-    GroundworkHealth, HealthStatus,
+    GroundworkHealth, HealthStatus, PreparedRawInput,
     config::{MAX_CHANNEL_CAPACITY, MAX_QUEUED_PAYLOAD_BYTES},
 };
 
@@ -28,6 +28,8 @@ pub enum PipelineErrorCategory {
     Capture,
     /// A blocking worker failed outside normal typed capture handling.
     Worker,
+    /// Accepted work did not resolve by the caller's deadline.
+    Deadline,
     /// Health state could not be accessed.
     Internal,
 }
@@ -42,6 +44,7 @@ impl PipelineErrorCategory {
             Self::Validation => "validation",
             Self::Capture => "capture",
             Self::Worker => "worker",
+            Self::Deadline => "deadline",
             Self::Internal => "internal",
         }
     }
@@ -128,6 +131,9 @@ pub enum PipelineError {
     /// The worker dropped a per-record response unexpectedly.
     #[error("capture worker closed the record response channel")]
     ResponseClosed,
+    /// The caller stopped waiting for this accepted record. The writer may still finish.
+    #[error("capture acknowledgement deadline elapsed")]
+    AcknowledgementDeadline,
     /// The explicit health handle was poisoned.
     #[error("pipeline health state lock is poisoned")]
     HealthPoisoned,
@@ -155,13 +161,14 @@ impl PipelineError {
             Self::Capture(_) => PipelineErrorCategory::Capture,
             Self::WorkerJoin { .. } => PipelineErrorCategory::Worker,
             Self::HealthPoisoned => PipelineErrorCategory::Internal,
+            Self::AcknowledgementDeadline => PipelineErrorCategory::Deadline,
         }
     }
 }
 
 enum PipelineMessage {
     Capture {
-        record: RawTransportRecord,
+        record: Arc<RawTransportRecord>,
         response: oneshot::Sender<Result<CaptureReceipt, PipelineError>>,
     },
     Shutdown {
@@ -178,6 +185,66 @@ struct HealthState {
     last_error_category: Option<String>,
 }
 
+/// Observation of a single capture attempt. Refusal before admission is failed.
+/// An error after admission leaves the durable outcome unknown. Only a matched worker
+/// receipt acknowledges the prepared input.
+#[derive(Debug)]
+pub enum InputPersistence {
+    Pending,
+    Committed(Box<CaptureReceipt>),
+    Failed(PipelineError),
+    OutcomeUnknown(PipelineError),
+}
+
+/// A caller-owned, bounded acknowledgement for one prepared input. The plan
+/// survives timeout or refusal so later recovery can inspect the exact objects.
+#[must_use]
+pub struct PreparedCaptureAttempt {
+    plan: Arc<eew_capture::CaptureFormatV1ObjectPlan>,
+    response: Option<oneshot::Receiver<Result<CaptureReceipt, PipelineError>>>,
+    status: InputPersistence,
+}
+
+impl PreparedCaptureAttempt {
+    #[must_use]
+    pub fn plan(&self) -> &eew_capture::CaptureFormatV1ObjectPlan {
+        &self.plan
+    }
+
+    #[must_use]
+    pub const fn status(&self) -> &InputPersistence {
+        &self.status
+    }
+
+    /// Latches the observed outcome. Timing out records an unknown outcome and
+    /// leaves the writer free to finish. Dropping the wait future alone permits
+    /// a subsequent wait on this attempt.
+    pub async fn resolve_by(&mut self, deadline: tokio::time::Instant) -> &InputPersistence {
+        if let Some(response) = &mut self.response {
+            self.status = match tokio::time::timeout_at(deadline, response).await {
+                _ if tokio::time::Instant::now() >= deadline => {
+                    InputPersistence::OutcomeUnknown(PipelineError::AcknowledgementDeadline)
+                }
+                Ok(Ok(Ok(receipt))) if self.plan.matches_receipt(&receipt) => {
+                    InputPersistence::Committed(Box::new(receipt))
+                }
+                Ok(Ok(Ok(receipt))) => InputPersistence::OutcomeUnknown(PipelineError::Capture(
+                    CaptureError::FieldMismatch {
+                        field: "prepared_capture_receipt",
+                        expected: self.plan.record_id().to_owned(),
+                        observed: receipt.record_id,
+                    },
+                )),
+                Ok(Ok(Err(error))) => InputPersistence::OutcomeUnknown(error),
+                Ok(Err(_)) => InputPersistence::OutcomeUnknown(PipelineError::ResponseClosed),
+                Err(_) => InputPersistence::OutcomeUnknown(PipelineError::AcknowledgementDeadline),
+            };
+            self.response = None;
+        }
+        &self.status
+    }
+}
+
 /// Cloneable explicit handle for non-blocking bounded submission.
 #[derive(Clone)]
 pub struct PipelineClient {
@@ -188,11 +255,34 @@ pub struct PipelineClient {
 }
 
 impl PipelineClient {
-    /// Attempts to enqueue without waiting for persistence or free queue space.
+    /// Offers one record without waiting for a queue slot, then waits for its receipt.
     pub async fn submit(
         &self,
         record: RawTransportRecord,
     ) -> Result<CaptureReceipt, PipelineError> {
+        self.offer(Arc::new(record))?
+            .await
+            .map_err(|_| PipelineError::ResponseClosed)?
+    }
+
+    /// Offers the same immutable allocation consumed by shadow DSP. Does not
+    /// wait for a slot, a ledger write or capture completion.
+    pub fn offer_prepared(&self, input: &PreparedRawInput) -> PreparedCaptureAttempt {
+        let (response, status) = match self.offer(Arc::clone(input.record())) {
+            Ok(receiver) => (Some(receiver), InputPersistence::Pending),
+            Err(error) => (None, InputPersistence::Failed(error)),
+        };
+        PreparedCaptureAttempt {
+            plan: Arc::clone(input.plan()),
+            response,
+            status,
+        }
+    }
+
+    fn offer(
+        &self,
+        record: Arc<RawTransportRecord>,
+    ) -> Result<oneshot::Receiver<Result<CaptureReceipt, PipelineError>>, PipelineError> {
         if record.payload().len() > self.max_payload_bytes {
             return Err(PipelineError::PayloadTooLarge {
                 actual: record.payload().len(),
@@ -201,12 +291,14 @@ impl PipelineClient {
         }
         let (response, receiver) = oneshot::channel();
         let message = PipelineMessage::Capture { record, response };
+        // A health-lock refusal must precede admission. After try_send succeeds
+        // the writer already owns the record, even if it starts immediately.
+        let mut health = self
+            .health
+            .lock()
+            .map_err(|_| PipelineError::HealthPoisoned)?;
         match self.sender.try_send(message) {
             Ok(()) => {
-                let mut health = self
-                    .health
-                    .lock()
-                    .map_err(|_| PipelineError::HealthPoisoned)?;
                 health.accepted = health.accepted.saturating_add(1);
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -218,7 +310,7 @@ impl PipelineClient {
                 return Err(PipelineError::ChannelClosed);
             }
         }
-        receiver.await.map_err(|_| PipelineError::ResponseClosed)?
+        Ok(receiver)
     }
 
     /// Returns a local health snapshot without exposing mutable state.
@@ -584,6 +676,62 @@ mod tests {
                 maximum: 268_435_456,
                 ..
             }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepared_capture_timeout_stays_unknown_after_late_write_and_refusal_stays_failed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{InputPersistence, PreparedRawInput};
+        use eew_capture::verify_manifest_file;
+        use tokio::time::Instant;
+
+        let directory = TempDir::new()?;
+        let storage = Arc::new(BlockingStorage::new(FilesystemCaptureStorage::new(
+            directory.path(),
+        )?));
+        let pipeline = GroundworkPipeline::start(storage.clone(), 1, 1024)?;
+        let client = pipeline.client();
+        let prepared = PreparedRawInput::new(Arc::new(record(1)?))?;
+        let entered = storage.entered.notified();
+        let mut first = client.offer_prepared(&prepared);
+        let entered = tokio::time::timeout(Duration::from_secs(5), entered).await;
+        let second_input = PreparedRawInput::new(Arc::new(record(2)?))?;
+        let mut second = client.offer_prepared(&second_input);
+        let third = client.offer_prepared(&PreparedRawInput::new(Arc::new(record(3)?))?);
+        first.resolve_by(Instant::now()).await;
+        storage.release()?;
+        entered?;
+        assert!(matches!(
+            first.status(),
+            InputPersistence::OutcomeUnknown(PipelineError::AcknowledgementDeadline)
+        ));
+        assert!(matches!(
+            third.status(),
+            InputPersistence::Failed(PipelineError::Backpressure { .. })
+        ));
+        assert!(matches!(
+            second
+                .resolve_by(Instant::now() + Duration::from_secs(5))
+                .await,
+            InputPersistence::Committed(_)
+        ));
+        let mut duplicate = client.offer_prepared(&prepared);
+        assert!(matches!(
+            duplicate
+                .resolve_by(Instant::now() + Duration::from_secs(5))
+                .await,
+            InputPersistence::OutcomeUnknown(PipelineError::Capture(_))
+        ));
+        let health = pipeline.shutdown().await?;
+        assert_eq!(health.accepted_records, 3);
+        assert_eq!(health.captured_records, 2);
+        let verified = verify_manifest_file(storage.as_ref(), prepared.plan().manifest_file())?;
+        assert!(first.plan().matches_receipt(verified.receipt()));
+        assert!(matches!(
+            first.resolve_by(Instant::now()).await,
+            InputPersistence::OutcomeUnknown(_)
         ));
         Ok(())
     }

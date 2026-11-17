@@ -320,6 +320,88 @@ impl DetectorInputFrame {
     }
 }
 
+/// Scientific output from the shadow composition. Its causal state was built
+/// without requiring capture acknowledgements. No conversion to an ordinary
+/// detector frame is provided, including after a subsequent capture succeeds.
+#[derive(Clone, Debug)]
+pub struct ShadowDetectorInputFrame(DetectorInputFrame);
+
+impl ShadowDetectorInputFrame {
+    #[must_use]
+    pub const fn summary(&self) -> &DetectorInputFrameSummary {
+        self.0.summary()
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> Option<&CanonicalZneSamples> {
+        self.0.canonical()
+    }
+
+    #[must_use]
+    pub const fn response_correction(&self) -> &CausalResponseCorrectionComponentWindow {
+        self.0.response_correction()
+    }
+}
+
+/// Isolated, default-off DSP for a once-stamped SeedLink stream. A caller pins
+/// the applicable metadata. This composition never advances a durable cursor.
+/// All frames, including deadline and final flushes, stay on the shadow path.
+pub struct ShadowDetectorInputPipeline(DetectorInputPipeline);
+
+impl ShadowDetectorInputPipeline {
+    #[must_use]
+    pub fn new(config: DetectorInputPipelineConfig) -> Self {
+        Self(DetectorInputPipeline::new(config))
+    }
+
+    pub fn ingest(
+        &mut self,
+        input: &crate::PreparedRawInput,
+        protocol: eew_ingest::SeedLinkProtocol,
+        snapshot: &eew_ingest::AdmittedStationXmlSnapshot,
+        clock: &dyn Clock,
+    ) -> Result<(ComponentInputObservation, Vec<ShadowDetectorInputFrame>), ShadowDetectorInputError>
+    {
+        let record = crate::normalization::normalize_uncommitted_seedlink_input(
+            input,
+            protocol,
+            &[snapshot],
+        )?;
+        let result = self.0.ingest_record(&Arc::new(record), clock)?;
+        Ok((result.observation, shadow_frames(result.frames)))
+    }
+
+    pub fn advance(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ShadowDetectorInputFrame>, DetectorInputPipelineError> {
+        Ok(shadow_frames(self.0.advance(clock)?))
+    }
+
+    pub fn finish(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ShadowDetectorInputFrame>, DetectorInputPipelineError> {
+        Ok(shadow_frames(self.0.finish(clock)?))
+    }
+}
+
+fn shadow_frames(frames: Vec<DetectorInputFrame>) -> Vec<ShadowDetectorInputFrame> {
+    frames.into_iter().map(|mut frame| {
+        frame.summary.schema_version = "eew.shadow-detector-input-frame.summary/1";
+        frame.summary.qualification = "shadow DSP with unacknowledged input at normalization; planned identities only; experimental";
+        ShadowDetectorInputFrame(frame)
+    }).collect()
+}
+
+#[derive(Debug, Error)]
+pub enum ShadowDetectorInputError {
+    #[error(transparent)]
+    Normalization(#[from] crate::NormalizationError),
+    #[error(transparent)]
+    Dsp(#[from] DetectorInputPipelineError),
+}
+
 /// Result of one normalized input record, including any intervals whose bounded
 /// assembly deadline expired before the record was admitted.
 #[derive(Clone, Debug, PartialEq)]
@@ -390,6 +472,8 @@ struct ProcessedWindow {
 /// from retained input rather than continuing with partially advanced state.
 #[derive(Debug, Error, PartialEq)]
 pub enum DetectorInputPipelineError {
+    #[error("uncommitted input requires an explicit shadow DSP admission profile")]
+    UncommittedInputNotEnabled,
     #[error("detector-input pipeline is poisoned after a prior hard failure")]
     Poisoned,
     #[error(
@@ -493,6 +577,18 @@ impl DetectorInputPipeline {
     /// clock. The first reading drives bounded component deadlines. The second
     /// reading records when any emitted detector frame became observable.
     pub fn ingest(
+        &mut self,
+        record: &Arc<NormalizedWaveformRecord>,
+        clock: &dyn Clock,
+    ) -> Result<DetectorInputIngestResult, DetectorInputPipelineError> {
+        if record.capture().is_none() {
+            return Err(DetectorInputPipelineError::UncommittedInputNotEnabled);
+        }
+        self.ingest_record(record, clock)
+    }
+
+    // Only the shadow composition may pass a record without an acknowledgement.
+    fn ingest_record(
         &mut self,
         record: &Arc<NormalizedWaveformRecord>,
         clock: &dyn Clock,
