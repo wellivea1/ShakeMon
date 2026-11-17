@@ -1,8 +1,8 @@
 //! Bounded live consumer of original unselected station candidates and picks.
 //! Reuses the historical fitter, lifecycle owner and native source/arrival publisher.
 use super::{
-    InputProvenance, Run, SourceBasis, SourceRunSummary, SystemOnsetSummary, SystemSourceConfig,
-    error,
+    HistoricalSourceConfig, InputProvenance, Run, SourceBasis, SourceRunSummary,
+    SystemOnsetSummary, SystemSourceConfig, error,
 };
 use crate::scenario::ScheduledProduct;
 use eew_core::{
@@ -26,7 +26,7 @@ use eew_source::Observation;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -68,6 +68,45 @@ struct PickWitness {
     retain_until: Option<MonotonicTimestamp>,
 }
 
+#[derive(Default)]
+struct FittingWorkWindow {
+    updates: VecDeque<(MonotonicTimestamp, u64)>,
+    evaluations: u64,
+}
+
+impl FittingWorkWindow {
+    fn evaluation_limit(
+        &mut self,
+        started: MonotonicTimestamp,
+        config: &HistoricalSourceConfig,
+    ) -> Result<u64, crate::BackendError> {
+        while let Some(&(previous, evaluations)) = self.updates.front() {
+            if started.nanos().saturating_sub(previous.nanos()) < config.observation_window_nanos {
+                break;
+            }
+            self.updates.pop_front();
+            self.evaluations -= evaluations;
+        }
+        if self.updates.len() >= config.maximum_updates {
+            return Err(capacity(
+                "regional source observation-window update capacity",
+            ));
+        }
+        let remaining = config.maximum_total_evaluations - self.evaluations;
+        if remaining == 0 {
+            return Err(capacity(
+                "regional source observation-window evaluation capacity",
+            ));
+        }
+        Ok(remaining.min(config.fitting.maximum_evaluations))
+    }
+
+    fn record(&mut self, started: MonotonicTimestamp, evaluations: u64) {
+        self.updates.push_back((started, evaluations));
+        self.evaluations += evaluations;
+    }
+}
+
 /// Experimental source track consuming original station products and admitted receiver epochs.
 pub struct Publisher {
     state: Run<'static>,
@@ -75,7 +114,7 @@ pub struct Publisher {
     pipeline: String,
     candidates: BTreeMap<String, Candidate>,
     picks: BTreeMap<String, PickWitness>,
-    regional_working_retention: bool,
+    regional_work: Option<FittingWorkWindow>,
     epochs: BTreeMap<(String, ContentHash), Epoch>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
@@ -137,7 +176,7 @@ impl Publisher {
             Sha256::digest(
                 serde_json::to_vec(&(
                     if regional_working_retention {
-                        "eew-backend/live-system-source/4/regional-working-retention"
+                        "eew-backend/live-system-source/5/regional-work-window"
                     } else {
                         "eew-backend/live-system-source/1"
                     },
@@ -198,7 +237,7 @@ impl Publisher {
             pipeline,
             candidates: BTreeMap::new(),
             picks: BTreeMap::new(),
-            regional_working_retention,
+            regional_work: regional_working_retention.then(FittingWorkWindow::default),
             epochs: BTreeMap::new(),
             last_monotonic: None,
             invalidated: false,
@@ -224,7 +263,8 @@ impl Publisher {
         let epoch = record.metadata().epoch();
         let key = (epoch.source().canonical().to_owned(), epoch.epoch_sha256());
         let regional_group = self
-            .regional_working_retention
+            .regional_work
+            .is_some()
             .then(|| ComponentGroupKey::for_record(record).map_err(error))
             .transpose()?;
         if let Some(existing) = self.epochs.get(&key) {
@@ -288,12 +328,12 @@ impl Publisher {
             self.state.output.summary.duplicate_references += 1;
             return Ok(None);
         }
-        if !self.regional_working_retention && self.picks.len() >= MAX_PICKS {
+        if self.regional_work.is_none() && self.picks.len() >= MAX_PICKS {
             return Err(capacity("live source original pick capacity"));
         }
         let pick: PhasePick = serde_json::from_value(product.payload.clone()).map_err(error)?;
         pick.validate().map_err(error)?;
-        let retain_until = if self.regional_working_retention {
+        let retain_until = if self.regional_work.is_some() {
             let timing = pick
                 .timing
                 .as_ref()
@@ -542,7 +582,7 @@ impl Publisher {
         self.state.output.summary.observations_evicted += before - self.state.observations.len();
         self.candidates
             .retain(|_, c| started.monotonic < c.deadline);
-        if self.regional_working_retention {
+        if self.regional_work.is_some() {
             self.picks.retain(|_, pick| {
                 pick.retain_until
                     .is_none_or(|deadline| started.monotonic < deadline)
@@ -608,41 +648,22 @@ impl Publisher {
             .map(|o| o.id.clone())
             .collect();
         if changed {
-            if self.state.output.summary.updates >= self.summary.config.source.maximum_updates {
-                return Err(capacity("live source update capacity"));
-            }
-            let result = eew_source::associate_with_deadline(
-                &self.state.observations,
-                &self.summary.config.source.fitting,
+            let result = self.fit_observations(
+                started.monotonic,
                 began
                     .checked_add(COMPUTE_BUDGET)
                     .ok_or_else(|| error("source deadline overflow"))?,
-            )
-            .map_err(|failure| match failure {
-                eew_source::SourceError::CapacityExceeded
-                | eew_source::SourceError::DeadlineExceeded => capacity(failure),
-                _ => error(failure),
-            })?;
-            self.state.output.summary.evaluations = self
-                .state
-                .output
-                .summary
-                .evaluations
-                .checked_add(result.evaluations)
-                .ok_or_else(|| error("source work overflow"))?;
-            if self.state.output.summary.evaluations
-                > self.summary.config.source.maximum_total_evaluations
-            {
-                return Err(capacity(format!(
-                    "live source total work capacity: attempted cumulative {} evaluations, configured {}",
-                    self.state.output.summary.evaluations,
-                    self.summary.config.source.maximum_total_evaluations
-                )));
-            }
+            )?;
             self.state.output.summary.out_of_scope_observations = result.out_of_scope_ids.len();
             self.state.actual_clock = Some(clock.now()?);
             self.state.revise(result.hypotheses, at)?;
-            self.state.output.summary.updates += 1;
+            self.state.output.summary.updates = self
+                .state
+                .output
+                .summary
+                .updates
+                .checked_add(1)
+                .ok_or_else(|| error("source update count overflow"))?;
         }
         let completed = clock.now()?;
         if completed.monotonic < started.monotonic {
@@ -766,7 +787,7 @@ impl Publisher {
         if next_ids.len() > MAX_PRODUCTS {
             return Err(capacity("live source current output capacity"));
         }
-        if self.regional_working_retention {
+        if self.regional_work.is_some() {
             // The output batch already carries the terminal revisions. Keep
             // allocator state and active hypotheses in the working owner.
             // The regional consumer stops if this batch cannot be admitted.
@@ -804,6 +825,48 @@ impl Publisher {
                 .map_err(error)?;
         self.summary.published_products += output.len() as u64;
         Ok(output)
+    }
+
+    fn fit_observations(
+        &mut self,
+        started: MonotonicTimestamp,
+        deadline: Instant,
+    ) -> Result<eew_source::AssociationResult, crate::BackendError> {
+        let config = &self.summary.config.source;
+        let summary = &mut self.state.output.summary;
+        let fitting = &config.fitting;
+        let mut limited;
+        let fitting = if let Some(window) = &mut self.regional_work {
+            let maximum_evaluations = window.evaluation_limit(started, config)?;
+            limited = fitting.clone();
+            limited.maximum_evaluations = maximum_evaluations;
+            &limited
+        } else {
+            if summary.updates >= config.maximum_updates {
+                return Err(capacity("live source update capacity"));
+            }
+            fitting
+        };
+        let result =
+            eew_source::associate_with_deadline(&self.state.observations, fitting, deadline)
+                .map_err(|failure| match failure {
+                    eew_source::SourceError::CapacityExceeded
+                    | eew_source::SourceError::DeadlineExceeded => capacity(failure),
+                    _ => error(failure),
+                })?;
+        summary.evaluations = summary
+            .evaluations
+            .checked_add(result.evaluations)
+            .ok_or_else(|| error("source work overflow"))?;
+        if let Some(window) = &mut self.regional_work {
+            window.record(started, result.evaluations);
+        } else if summary.evaluations > config.maximum_total_evaluations {
+            return Err(capacity(format!(
+                "live source total work capacity: attempted cumulative {} evaluations, configured {}",
+                summary.evaluations, config.maximum_total_evaluations
+            )));
+        }
+        Ok(result)
     }
 
     pub fn invalidate(&mut self) {
@@ -919,6 +982,122 @@ mod tests {
             },
             indeterminate_phase: super::super::IndeterminatePhasePolicy::Exclude,
         })
+    }
+
+    #[test]
+    fn regional_fit_uses_remaining_work_and_recovers_it_at_the_window_boundary()
+    -> Result<(), Box<dyn Error>> {
+        let producer = crate::test_support::producer();
+        let origin = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let observations = [
+            (33.8, -118.2),
+            (33.8, -117.8),
+            (34.2, -118.2),
+            (34.2, -117.8),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (latitude, longitude))| {
+            let id = format!("authored-{index}");
+            Ok(Observation {
+                id: id.clone(),
+                station_id: id,
+                onset_utc: origin,
+                phase: Phase::P,
+                receiver: GeoPoint::new(latitude, longitude, 0.0)?,
+            })
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let mut config = fixture_config()?;
+        let reference = eew_source::associate(&observations, &config.source.fitting)?;
+        assert!(reference.evaluations > 1);
+        config.source.maximum_updates = 2;
+        config.source.maximum_total_evaluations = reference.evaluations + 1;
+        let bytes = serde_json::to_vec(&config)?;
+        let mut regional = Publisher::new_regional(&producer, &bytes, "regional.work", origin)?;
+        let mut legacy = Publisher::new(&producer, &bytes, "regional.work", origin)?;
+        regional.state.observations.clone_from(&observations);
+        legacy.state.observations = observations;
+
+        let window = config.source.observation_window_nanos;
+        let fit = |owner: &mut Publisher, nanos| {
+            owner.fit_observations(
+                MonotonicTimestamp::from_nanos(nanos),
+                Instant::now() + COMPUTE_BUDGET,
+            )
+        };
+        assert_eq!(fit(&mut regional, 0)?.evaluations, reference.evaluations);
+        assert!(matches!(
+            fit(&mut regional, window - 1),
+            Err(crate::BackendError::DevelopmentSourceCapacity { .. })
+        ));
+        assert_eq!(
+            regional.state.output.summary.evaluations,
+            reference.evaluations
+        );
+        for ordinal in 1..=3 {
+            assert_eq!(
+                fit(&mut regional, window * ordinal)?.evaluations,
+                reference.evaluations
+            );
+        }
+        assert_eq!(
+            regional.state.output.summary.evaluations,
+            reference.evaluations * 4
+        );
+        assert_eq!(
+            regional
+                .regional_work
+                .as_ref()
+                .ok_or("work window")?
+                .updates
+                .len(),
+            1
+        );
+
+        assert_eq!(fit(&mut legacy, 0)?.evaluations, reference.evaluations);
+        assert!(
+            fit(&mut legacy, window)
+                .expect_err("legacy budget remains cumulative")
+                .to_string()
+                .contains("attempted cumulative")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn regional_work_window_charges_zero_cost_updates_and_exact_evaluation_limit()
+    -> Result<(), Box<dyn Error>> {
+        let mut config = fixture_config()?.source;
+        config.maximum_updates = 2;
+        config.maximum_total_evaluations = 7;
+        config.fitting.maximum_evaluations = 5;
+        let mut work = FittingWorkWindow::default();
+        let first = MonotonicTimestamp::from_nanos(0);
+        let inside = MonotonicTimestamp::from_nanos(config.observation_window_nanos - 1);
+        let boundary = MonotonicTimestamp::from_nanos(config.observation_window_nanos);
+        assert_eq!(work.evaluation_limit(first, &config)?, 5);
+        work.record(first, 0);
+        assert_eq!(work.evaluation_limit(inside, &config)?, 5);
+        work.record(inside, 5);
+        assert!(
+            work.evaluation_limit(inside, &config)
+                .expect_err("zero-cost fit still uses one update")
+                .to_string()
+                .contains("update capacity")
+        );
+        assert_eq!(work.evaluation_limit(boundary, &config)?, 2);
+        let mut exhausted = FittingWorkWindow::default();
+        config.maximum_total_evaluations = 5;
+        exhausted.record(first, 5);
+        assert!(
+            exhausted
+                .evaluation_limit(inside, &config)
+                .expect_err("no remaining evaluations")
+                .to_string()
+                .contains("evaluation capacity")
+        );
+        Ok(())
     }
 
     #[test]

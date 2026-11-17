@@ -73,8 +73,11 @@ accuracy remain unselected.
 
 The regional source worker retains exact pick witnesses for the configured
 observation window starting at each original pick's monotonic availability.
-Picks whose original windows have closed are withheld. The current witness
-count, fitting work and finite run retain their configured bounds.
+Picks whose original windows have closed are withheld. The worker applies
+`maximum_updates` and `maximum_total_evaluations` to fitting updates started
+within the same rolling monotonic observation window. Each fit also respects
+`fitting.maximum_evaluations` and the existing computation deadline. A budget
+refusal closes this finite source track. Summary counts cover the full run.
 The worker drops receiver context when the native station closes the exact
 superseded metadata group. Already admitted source observations retain their
 original metadata pins, and other stations keep their receiver context.
