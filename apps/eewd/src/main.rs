@@ -54,6 +54,11 @@ struct Cli {
     #[arg(long, requires = "regional_input")]
     regional_working_state: bool,
 
+    /// Write confirmed journal-prefix checkpoints and explicitly withhold unknown
+    /// captured tails during cold recovery. Still finite and non-operational.
+    #[arg(long, requires_all = ["regional_working_state", "development_regional"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    regional_checkpoint: bool,
+
     /// Pinned finalized native regional result for cold progress recovery.
     /// Requires the original capture roots and a new run directory; no crash-tail resume.
     #[arg(long, requires_all = ["regional_working_state", "development_regional", "regional_predecessor_sha256"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
@@ -205,25 +210,29 @@ async fn run(cli: Cli) -> Result<()> {
                 stop.send_replace(true);
             }
         });
-        let result = eewd::development_regional::run_with_predecessor(
+        let result = eewd::development_regional::run_with_options(
             path,
             &context,
             serve::development_producer()?,
             Arc::new(eew_core::SystemClock::new()),
             shutdown,
-            cli.regional_working_state,
-            cli.regional_predecessor
-                .as_ref()
-                .map(|result| {
-                    Ok::<_, anyhow::Error>(eewd::development_regional::PredecessorInput {
-                        result: result.clone(),
-                        sha256: cli
-                            .regional_predecessor_sha256
-                            .clone()
-                            .context("regional predecessor SHA-256 required")?,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: cli.regional_working_state,
+                checkpoint: cli.regional_checkpoint,
+                predecessor: cli
+                    .regional_predecessor
+                    .as_ref()
+                    .map(|result| {
+                        Ok::<_, anyhow::Error>(eewd::development_regional::PredecessorInput {
+                            result: result.clone(),
+                            sha256: cli
+                                .regional_predecessor_sha256
+                                .clone()
+                                .context("regional predecessor SHA-256 required")?,
+                        })
                     })
-                })
-                .transpose()?,
+                    .transpose()?,
+            },
         )
         .await;
         interrupt.abort();
@@ -740,6 +749,48 @@ mod tests {
                 "--decision-root",
                 "private",
                 "--decision-demo"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn regional_checkpoint_requires_the_actual_working_provider_consumer() {
+        for arguments in [
+            vec!["eewd", "--regional-checkpoint"],
+            vec![
+                "eewd",
+                "--regional-checkpoint",
+                "--development-regional",
+                "input.json",
+            ],
+            vec![
+                "eewd",
+                "--regional-checkpoint",
+                "--regional-working-state",
+                "--recorded-regional",
+                "input.json",
+                "--recorded-regional-output",
+                "output.jsonl",
+            ],
+            vec![
+                "eewd",
+                "--regional-checkpoint",
+                "--regional-working-state",
+                "--development-regional",
+                "input.json",
+                "--serve",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--regional-checkpoint",
+                "--regional-working-state",
+                "--development-regional",
+                "input.json"
             ])
             .is_ok()
         );

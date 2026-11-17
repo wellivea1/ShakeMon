@@ -33,6 +33,7 @@ struct WorkingState {
     discarded_pending_records: u64,
     late_or_duplicate_inputs_withheld: u64,
     restored_frontiers: Option<usize>,
+    restored_checkpoint: bool,
 }
 
 impl Station {
@@ -117,7 +118,9 @@ impl Station {
             let mut summary = serde_json::json!({"policy":"retire_superseded_metadata_v1", "retired_metadata_groups":retired,"retained_watermarks":watermarks,"tracked_component_groups":component_groups,"tracked_station_groups":groups,"discarded_pending_refinements":working.discarded_refinements,"discarded_pending_records":working.discarded_pending_records,"late_or_duplicate_inputs_withheld":working.late_or_duplicate_inputs_withheld,"last_input_observation":self.processor.last_input_observation(),"closed_progress":closed,"progress_failure":failure,"restart_supported":false});
             if let Some(restored) = working.restored_frontiers {
                 summary["restart_supported"] = serde_json::json!(true);
-                summary["restart_policy"] = serde_json::json!("cold_finalized_predecessor_only");
+                summary["restart_policy"] = serde_json::json!(if working.restored_checkpoint {
+                    "cold_confirmed_checkpoint_unknown_tail_withheld_v1"
+                } else { "cold_finalized_predecessor_only" });
                 summary["restored_frontiers"] = serde_json::json!(restored);
                 summary["signal_history_restored"] = serde_json::json!(false);
                 summary["crash_tail_recovered"] = serde_json::json!(false);
@@ -236,6 +239,20 @@ impl RegionalStationRuntime {
         );
         station.processor.restore_closed_progress(progress)?;
         working.restored_frontiers = Some(progress.len());
+        Ok(())
+    }
+
+    pub fn restore_checkpoint_progress(
+        &mut self,
+        key: &SeedLinkStationKey,
+        progress: &[eew_core::ComponentGroupRetirement],
+    ) -> Result<()> {
+        self.restore_closed_progress(key, progress)?;
+        self.stations
+            .get_mut(key)
+            .and_then(|station| station.working.as_mut())
+            .ok_or_else(|| anyhow::anyhow!("checkpoint restore station unavailable"))?
+            .restored_checkpoint = true;
         Ok(())
     }
 

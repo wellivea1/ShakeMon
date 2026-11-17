@@ -1,7 +1,10 @@
 //! Cold initialization from an explicitly pinned, finalized development result.
 //! Raw coverage witnesses do not replay or certify the predecessor's science.
 
-use std::{collections::BTreeMap, path::PathBuf};
+#[cfg(test)]
+mod natural;
+
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
@@ -10,8 +13,8 @@ use eew_capture::{
     verify_capture_directory_bounded, verify_manifest_file,
 };
 use eew_core::{
-    ComponentGroupKey, ComponentGroupRetirement, ConfigValidationContext, ValidatedConfig,
-    WindowIndex, normalize_verified_seedlink_capture,
+    ComponentGroupKey, ComponentGroupRetirement, ConfigValidationContext, NormalizedWaveformRecord,
+    ValidatedConfig, WindowIndex, normalize_verified_seedlink_capture,
 };
 use eew_domain::UtcTimestamp;
 use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkProtocol, SeedLinkStationKey};
@@ -20,8 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_CONFIGURATION_BYTES, MAX_DESCRIPTOR_BYTES, MAX_RESULT_BYTES, RegionalConfig, hash,
-    load_snapshots, read_bounded, validate_shape,
+    MAX_CONFIGURATION_BYTES, MAX_DESCRIPTOR_BYTES, MAX_RESULT_BYTES, RegionalConfig, checkpoint,
+    hash, load_snapshots, read_bounded, validate_shape,
 };
 
 pub struct PredecessorInput {
@@ -33,6 +36,8 @@ pub(super) struct RestoredProgress {
     pub stations: BTreeMap<SeedLinkStationKey, Vec<ComponentGroupRetirement>>,
     pub provenance: Value,
     pub witnesses: Vec<ClosedProgressWitness>,
+    pub unknown_tail: Vec<UnknownTailFloor>,
+    pub owner: Option<Arc<std::fs::File>>,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -58,6 +63,108 @@ pub(super) struct CaptureSource {
     pub connection: String,
     pub raw_directory: PathBuf,
     pub maximum: usize,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawCaptureWitness {
+    raw_directory: PathBuf,
+    capture: CaptureReceiptReference,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct UnknownTailFloor {
+    pub group: ComponentGroupKey,
+    pub sample_end_utc: UtcTimestamp,
+    pub withhold_before_utc: UtcTimestamp,
+    pub confirmed_before_utc: Option<UtcTimestamp>,
+    pub witness: RawCaptureWitness,
+}
+
+impl UnknownTailFloor {
+    fn for_record(record: &NormalizedWaveformRecord, witness: RawCaptureWitness) -> Result<Self> {
+        let end = record.admitted_miniseed().expected_next_sample_time_utc();
+        let nanos = end.unix_nanos();
+        let second = 1_000_000_000_i64;
+        let rounded = nanos
+            .div_euclid(second)
+            .checked_add(i64::from(nanos.rem_euclid(second) != 0))
+            .and_then(|seconds| seconds.checked_mul(second))
+            .context("unknown-tail UTC bound overflow")?;
+        Ok(Self {
+            group: ComponentGroupKey::for_record(record)?,
+            sample_end_utc: end,
+            withhold_before_utc: UtcTimestamp::from_unix_nanos(rounded)?,
+            confirmed_before_utc: None,
+            witness,
+        })
+    }
+
+    pub fn withholds(&self, record: &NormalizedWaveformRecord) -> Result<bool> {
+        overlaps_unknown_input(
+            &self.group,
+            self.withhold_before_utc,
+            self.confirmed_before_utc,
+            record,
+        )
+    }
+}
+
+fn overlaps_unknown_input(
+    instrument: &ComponentGroupKey,
+    withhold_before: UtcTimestamp,
+    confirmed_before: Option<UtcTimestamp>,
+    record: &NormalizedWaveformRecord,
+) -> Result<bool> {
+    let group = ComponentGroupKey::for_record(record)?;
+    Ok(instrument.same_delivery_instrument(&group)
+        && record.admitted_miniseed().start_time_utc() < withhold_before
+        && confirmed_before.is_none_or(|closed| {
+            record.admitted_miniseed().expected_next_sample_time_utc() > closed
+        }))
+}
+
+fn retain_unknown(floors: &mut Vec<UnknownTailFloor>, candidate: UnknownTailFloor) -> Result<()> {
+    if let Some(previous) = floors
+        .iter_mut()
+        .find(|floor| floor.group.same_delivery_instrument(&candidate.group))
+    {
+        if candidate.sample_end_utc > previous.sample_end_utc {
+            *previous = candidate;
+        }
+    } else {
+        ensure!(
+            floors
+                .iter()
+                .filter(|floor| floor.group.network() == candidate.group.network()
+                    && floor.group.station() == candidate.group.station())
+                .count()
+                < 32,
+            "unknown-tail station instrument bound"
+        );
+        floors.push(candidate);
+    }
+    Ok(())
+}
+
+fn verify_raw(
+    directory: &std::path::Path,
+    receipt: &CaptureReceiptReference,
+) -> Result<VerifiedCapture> {
+    ensure!(
+        directory.is_absolute(),
+        "frontier witness raw directory must be absolute"
+    );
+    let expected = receipt.clone().into_capture_receipt()?;
+    let storage = FilesystemCaptureStorage::open_existing(directory)
+        .context("frontier witness raw capture unavailable or corrupt")?;
+    let capture = verify_manifest_file(&storage, &expected.manifest_file)
+        .context("frontier witness raw capture unavailable or corrupt")?;
+    ensure!(
+        capture.receipt() == &expected,
+        "frontier witness capture receipt differs"
+    );
+    Ok(capture)
 }
 
 fn prove_coverage(
@@ -86,19 +193,7 @@ impl ClosedProgressWitness {
         &self,
         snapshots: &[&AdmittedStationXmlSnapshot],
     ) -> Result<ComponentGroupRetirement> {
-        ensure!(
-            self.raw_directory.is_absolute(),
-            "frontier witness raw directory must be absolute"
-        );
-        let expected = self.capture.clone().into_capture_receipt()?;
-        let storage = FilesystemCaptureStorage::open_existing(&self.raw_directory)
-            .context("frontier witness raw capture unavailable or corrupt")?;
-        let capture = verify_manifest_file(&storage, &expected.manifest_file)
-            .context("frontier witness raw capture unavailable or corrupt")?;
-        ensure!(
-            capture.receipt() == &expected,
-            "frontier witness capture receipt differs"
-        );
+        let capture = verify_raw(&self.raw_directory, &self.capture)?;
         prove_coverage(&self.frontier, &capture, snapshots)?
             .context("frontier witness has no verified raw-coverage witness")
     }
@@ -109,6 +204,7 @@ pub(super) fn load(
     current: &RegionalConfig,
     context: &ConfigValidationContext,
     producer: &ProducerIdentity,
+    allow_checkpoint: bool,
 ) -> Result<RestoredProgress> {
     ensure!(
         input.result.is_absolute(),
@@ -128,19 +224,55 @@ pub(super) fn load(
                 "eew.development-regional.result/2"
                     | "eew.development-regional.result/3"
                     | "eew.development-regional.result/4"
+                    | "eew.development-regional.result/5"
+                    | checkpoint::SCHEMA
             )
         ),
         "predecessor requires a native working-state result"
     );
+    let interrupted = result["schema_version"] == checkpoint::SCHEMA;
     ensure!(
-        result["status"] == "stopped" && result.get("authority_failure") == Some(&Value::Null),
+        (!interrupted && result["schema_version"] != "eew.development-regional.result/5")
+            || allow_checkpoint,
+        "checkpoint predecessor requires explicit regional checkpoint mode"
+    );
+    if result["schema_version"] == "eew.development-regional.result/5" {
+        ensure!(
+            result["checkpoint_policy"] == "cold_confirmed_prefix_unknown_tail_withheld_v1",
+            "predecessor checkpoint policy differs"
+        );
+    }
+    ensure!(
+        (if interrupted {
+            result["state"] == "confirmed_native_progress"
+        } else {
+            result["status"] == "stopped"
+        }) && result.get("authority_failure") == Some(&Value::Null),
         "predecessor did not stop with known authority"
     );
     ensure!(
-        result["journal"].get("failure") == Some(&Value::Null),
+        interrupted || result["journal"].get("failure") == Some(&Value::Null),
         "predecessor journal was not finalized"
     );
     let primary = input.result.parent().context("predecessor result parent")?;
+    let prefix = if interrupted {
+        Some(checkpoint::verify_prefix(primary, &result)?)
+    } else {
+        None
+    };
+    let owner = if let Some(prefix) = &prefix {
+        Some(prefix.owner.clone())
+    } else if result["schema_version"] == "eew.development-regional.result/5" {
+        Some(checkpoint::acquire_owner(primary, false)?)
+    } else {
+        None
+    };
+    if owner.is_some() {
+        ensure!(
+            read_bounded(&input.result, MAX_RESULT_BYTES)? == bytes,
+            "checkpoint changed before ownership acquisition"
+        );
+    }
     let descriptor = read_bounded(&primary.join("regional-config.json"), MAX_DESCRIPTOR_BYTES)?;
     ensure!(
         result["descriptor_sha256"] == hash(&descriptor),
@@ -288,14 +420,22 @@ pub(super) fn load(
         previous.connections.len() == current.connections.len(),
         "predecessor provider connection count differs"
     );
-    let connection_results = result["connections"]
-        .as_array()
-        .context("predecessor connection results")?;
-    ensure!(
-        connection_results.len() == previous.connections.len(),
-        "predecessor connection result count differs"
-    );
-    let direct_witnesses = if result["schema_version"] == "eew.development-regional.result/4" {
+    let connection_results = if interrupted {
+        None
+    } else {
+        let connections = result["connections"]
+            .as_array()
+            .context("predecessor connection results")?;
+        ensure!(
+            connections.len() == previous.connections.len(),
+            "predecessor connection result count differs"
+        );
+        Some(connections)
+    };
+    let direct_witnesses = if matches!(
+        result["schema_version"].as_str(),
+        Some("eew.development-regional.result/4" | "eew.development-regional.result/5")
+    ) {
         let entries = result["closed_progress_witnesses"]
             .as_array()
             .context("predecessor closed progress witnesses are missing")?;
@@ -325,6 +465,31 @@ pub(super) fn load(
     };
     let mut verified_records = 0_usize;
     let mut witnesses = Vec::new();
+    let mut unknown_tail = Vec::new();
+    let mut unknown_tail_records = 0_usize;
+    let mut matched_unknown_witnesses = std::collections::BTreeSet::new();
+    let mut confirmed_captures = prefix
+        .as_ref()
+        .map_or_else(BTreeMap::new, |prefix| prefix.captures.clone());
+    let inherited: Vec<ClosedProgressWitness> = if interrupted {
+        serde_json::from_value(result["inherited_closed_progress_witnesses"].clone())?
+    } else {
+        Vec::new()
+    };
+    ensure!(
+        inherited.len() <= 32 * assignments.len(),
+        "inherited frontier witness bound"
+    );
+    let unknown_witnesses: Vec<RawCaptureWitness> =
+        if interrupted || result["schema_version"] == "eew.development-regional.result/5" {
+            serde_json::from_value(result["unknown_tail_witnesses"].clone())?
+        } else {
+            Vec::new()
+        };
+    ensure!(
+        unknown_witnesses.len() <= 32 * assignments.len(),
+        "inherited unknown-tail witness bound"
+    );
     for (connection_index, old) in previous.connections.iter().enumerate() {
         let new = current
             .connections
@@ -411,12 +576,16 @@ pub(super) fn load(
         }
         let original = original_config.context("predecessor has no profiles")?;
         let summary = connection_results
-            .iter()
-            .find(|summary| summary["connection"] == old.id)
-            .context("missing predecessor connection result")?;
+            .map(|connections| {
+                connections
+                    .iter()
+                    .find(|summary| summary["connection"] == old.id)
+                    .context("missing predecessor connection result")
+            })
+            .transpose()?;
         ensure!(
-            summary.get("failure") == Some(&Value::Null)
-                && summary["unresolved_complete_frames"] == 0,
+            summary.is_none_or(|summary| summary.get("failure") == Some(&Value::Null)
+                && summary["unresolved_complete_frames"] == 0),
             "predecessor connection finalization incomplete"
         );
         let maximum = usize::try_from(
@@ -428,7 +597,8 @@ pub(super) fn load(
         let storage = FilesystemCaptureStorage::open_existing(original.capture_directory())?;
         let captures = verify_capture_directory_bounded(&storage, maximum)?;
         ensure!(
-            summary["read_back_verified_records"].as_u64() == Some(u64::try_from(captures.len())?),
+            summary.is_none_or(|summary| summary["read_back_verified_records"].as_u64()
+                == Some(captures.len() as u64)),
             "predecessor raw count differs"
         );
         verified_records += captures.len();
@@ -442,6 +612,22 @@ pub(super) fn load(
                     && capture.record().metadata().identity().endpoint() == provider.endpoint_id(),
                 "predecessor raw delivery identity differs"
             );
+            let confirmed = if prefix.is_some() {
+                if let Some(reference) = confirmed_captures
+                    .remove(&(old.id.clone(), capture.receipt().record_id.clone()))
+                {
+                    ensure!(
+                        reference == CaptureReceiptReference::from(capture.receipt()),
+                        "checkpoint confirmed receipt differs from raw capture"
+                    );
+                    true
+                } else {
+                    unknown_tail_records += 1;
+                    false
+                }
+            } else {
+                true
+            };
             // Unrouted or previously refused input remains verified raw evidence;
             // it cannot witness any native closed frontier.
             if direct_witnesses.is_some() {
@@ -453,6 +639,25 @@ pub(super) fn load(
                 continue;
             };
             let group = ComponentGroupKey::for_record(&record)?;
+            if prefix.is_some() {
+                if assignments.get(&SeedLinkStationKey::new(group.network(), group.station())?)
+                    == Some(&old.id)
+                {
+                    retain_unknown(
+                        &mut unknown_tail,
+                        UnknownTailFloor::for_record(
+                            &record,
+                            RawCaptureWitness {
+                                raw_directory: original.capture_directory().to_path_buf(),
+                                capture: capture.receipt().into(),
+                            },
+                        )?,
+                    )?;
+                }
+                if !confirmed {
+                    continue;
+                }
+            }
             let encoded = serde_json::to_string(&serde_json::to_value(&group)?)?;
             if let Some((key, requested)) = wanted.get(&encoded) {
                 ensure!(
@@ -476,6 +681,49 @@ pub(super) fn load(
                         .push(frontier);
                     wanted.remove(&encoded);
                 }
+            }
+        }
+        for witness in &inherited {
+            let encoded = serde_json::to_string(&witness.frontier.group)?;
+            if let Some((key, requested)) = wanted.get(&encoded)
+                && assignments.get(key) == Some(&old.id)
+                && requested == &witness.frontier
+            {
+                let frontier = witness.verify(&snapshot_refs)?;
+                ensure!(
+                    frontier.group.waveform_provider() == provider.provider_id()
+                        && frontier.group.waveform_endpoint() == provider.endpoint_id(),
+                    "inherited frontier delivery identity differs"
+                );
+                stations
+                    .get_mut(key)
+                    .context("inherited frontier station")?
+                    .push(frontier);
+                witnesses.push(witness.clone());
+                wanted.remove(&encoded);
+            }
+        }
+        for (index, witness) in unknown_witnesses.iter().enumerate() {
+            let capture = verify_raw(&witness.raw_directory, &witness.capture)?;
+            let record = normalize_verified_seedlink_capture(
+                &capture,
+                SeedLinkProtocol::V4,
+                &snapshot_refs,
+            )?;
+            let group = ComponentGroupKey::for_record(&record)?;
+            if group.waveform_provider() == provider.provider_id()
+                && group.waveform_endpoint() == provider.endpoint_id()
+            {
+                ensure!(
+                    assignments.get(&SeedLinkStationKey::new(group.network(), group.station())?)
+                        == Some(&old.id),
+                    "unknown-tail witness station or connection differs"
+                );
+                retain_unknown(
+                    &mut unknown_tail,
+                    UnknownTailFloor::for_record(&record, witness.clone())?,
+                )?;
+                matched_unknown_witnesses.insert(index);
             }
         }
         if let Some(direct) = &direct_witnesses {
@@ -509,16 +757,46 @@ pub(super) fn load(
         wanted.is_empty(),
         "predecessor closed progress has no verified raw-coverage witness"
     );
+    ensure!(
+        matched_unknown_witnesses.len() == unknown_witnesses.len(),
+        "unknown-tail witness has no selected provider owner"
+    );
+    ensure!(
+        confirmed_captures.is_empty(),
+        "checkpoint confirmed raw capture is missing"
+    );
     for progress in stations.values() {
         let mut preflight =
             DevelopmentStationProcessor::new_with_working_retirement(producer.clone())?;
         preflight.restore_closed_progress(progress)?;
     }
     let frontier_count: usize = stations.values().map(Vec::len).sum();
+    unknown_tail.retain_mut(|floor| {
+        let closed = stations
+            .values()
+            .flatten()
+            .filter(|progress| progress.group.same_delivery_instrument(&floor.group))
+            .filter_map(|progress| {
+                progress
+                    .finalized_through_start_utc
+                    .unix_nanos()
+                    .checked_add(1_000_000_000)
+            })
+            .max();
+        floor.confirmed_before_utc =
+            closed.and_then(|nanos| UtcTimestamp::from_unix_nanos(nanos).ok());
+        closed.is_none_or(|closed| floor.sample_end_utc.unix_nanos() > closed)
+    });
+    ensure!(
+        allow_checkpoint || unknown_tail.is_empty(),
+        "unknown-tail predecessor requires explicit regional checkpoint mode"
+    );
     Ok(RestoredProgress {
         stations,
         witnesses,
-        provenance: json!({"result":input.result,"result_sha256":input.sha256,"verified_raw_records":verified_records,"restored_frontiers":frontier_count,"mode":"cold_finalized_predecessor","signal_history_restored":false,"old_monotonic_clock_restored":false,"provider_resume_restored":false,"pending_refinements_recovered":false,"crash_tail_recovered":false,"qualification":"pinned producer-reported finalized progress with verified original configuration, metadata and raw coverage; no replay certification or continuous/latency qualification"}),
+        provenance: json!({"result":input.result,"result_sha256":input.sha256,"verified_raw_records":verified_records,"restored_frontiers":frontier_count,"mode":if interrupted {"cold_confirmed_checkpoint"} else {"cold_finalized_predecessor"},"raw_records_outside_confirmed_prefix":unknown_tail_records,"unknown_tail_instruments":unknown_tail.len(),"signal_history_restored":false,"old_monotonic_clock_restored":false,"provider_resume_restored":false,"pending_refinements_recovered":false,"crash_tail_recovered":false,"qualification":"pinned producer-reported progress with verified original configuration, metadata and raw coverage; interrupted unknown input is conservatively withheld, never declared finalized; no replay certification or continuous/latency qualification"}),
+        unknown_tail,
+        owner,
     })
 }
 
@@ -602,4 +880,33 @@ pub(super) fn retain_witnesses(
     );
     witnesses.sort_by(|left, right| left.capture.record_id.cmp(&right.capture.record_id));
     Ok(witnesses)
+}
+
+pub(super) fn retain_unknown_witnesses(
+    floors: &[UnknownTailFloor],
+    witnesses: &[ClosedProgressWitness],
+    snapshots: &[AdmittedStationXmlSnapshot],
+) -> Result<Vec<RawCaptureWitness>> {
+    if floors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snapshot_refs: Vec<_> = snapshots.iter().collect();
+    let progress = witnesses
+        .iter()
+        .map(|witness| witness.verify(&snapshot_refs))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(floors
+        .iter()
+        .filter(|floor| {
+            !progress.iter().any(|closed| {
+                closed.group.same_delivery_instrument(&floor.group)
+                    && closed
+                        .finalized_through_start_utc
+                        .unix_nanos()
+                        .checked_add(1_000_000_000)
+                        .is_some_and(|end| end >= floor.sample_end_utc.unix_nanos())
+            })
+        })
+        .map(|floor| floor.witness.clone())
+        .collect())
 }

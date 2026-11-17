@@ -1,0 +1,350 @@
+//! Mutable engineering checkpoints over an exact durable journal prefix.
+//! Raw evidence and journal bytes are never rewritten by this module.
+
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context, Result, ensure};
+use eew_capture::{
+    CaptureError, CaptureReceiptReference, CaptureStorage, CaptureStorageIdentity,
+    CaptureStorageMonitor, CaptureStorageSnapshot, FilesystemCaptureStorage,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{Authority, MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES, hash};
+
+pub(super) const SCHEMA: &str = "eew.development-regional.checkpoint/1";
+const OWNER_FILE: &str = "regional-owner.lock";
+
+pub(super) fn acquire_owner(root: &Path, create: bool) -> Result<Arc<File>> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if create {
+        options.create_new(true);
+    }
+    let file = options
+        .open(root.join(OWNER_FILE))
+        .context("regional checkpoint owner file")?;
+    ensure!(
+        file.metadata()?.is_file() && file.metadata()?.len() == 0,
+        "regional checkpoint owner must be an empty regular file"
+    );
+    file.try_lock()
+        .context("regional checkpoint producer is still active")?;
+    Ok(Arc::new(file))
+}
+
+/// An asynchronous raw or diagnostic write retains the authority's leases even
+/// if its awaiting controller is cancelled or reports an unknown drain outcome.
+pub(super) struct OwnedStorage {
+    inner: FilesystemCaptureStorage,
+    _authority: Arc<Authority>,
+}
+
+impl OwnedStorage {
+    pub fn new(inner: FilesystemCaptureStorage, authority: Arc<Authority>) -> Self {
+        Self {
+            inner,
+            _authority: authority,
+        }
+    }
+}
+
+impl CaptureStorage for OwnedStorage {
+    fn storage_identity(&self) -> Option<CaptureStorageIdentity> {
+        self.inner.storage_identity()
+    }
+    fn write_immutable(&self, name: &str, bytes: &[u8]) -> Result<(), CaptureError> {
+        self.inner.write_immutable(name, bytes)
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, CaptureError> {
+        self.inner.read(name)
+    }
+    fn read_optional(&self, name: &str) -> Result<Option<Vec<u8>>, CaptureError> {
+        self.inner.read_optional(name)
+    }
+    fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
+        self.inner.list_file_names()
+    }
+}
+
+impl CaptureStorageMonitor for OwnedStorage {
+    fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+        self.inner.snapshot()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Prefix {
+    pub bytes_written: usize,
+    pub lines_written: u64,
+    pub sha256: String,
+}
+
+pub(super) struct VerifiedPrefix {
+    pub captures: BTreeMap<(String, String), CaptureReceiptReference>,
+    pub owner: Arc<File>,
+}
+
+pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPrefix> {
+    let owner = acquire_owner(root, false)?;
+    let prefix: Prefix = serde_json::from_value(snapshot["confirmed_journal_prefix"].clone())?;
+    ensure!(
+        prefix.bytes_written > 0 && prefix.bytes_written <= MAX_JOURNAL_BYTES,
+        "checkpoint journal prefix byte bound"
+    );
+    eew_protocol::Sha256Hex::parse(&prefix.sha256).map_err(anyhow::Error::msg)?;
+    let file = File::open(root.join("regional.jsonl"))?;
+    ensure!(
+        file.metadata()?.len() >= prefix.bytes_written as u64,
+        "checkpoint journal prefix is truncated"
+    );
+    let mut reader = BufReader::new(file.take(prefix.bytes_written as u64));
+    let mut digest = Sha256::new();
+    let mut captures = BTreeMap::new();
+    let mut lines = 0_u64;
+    let mut bytes = 0_usize;
+    let mut stations = BTreeMap::new();
+    loop {
+        let mut line = Vec::new();
+        let amount = (&mut reader)
+            .take((MAX_JOURNAL_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if amount == 0 {
+            break;
+        }
+        ensure!(
+            amount <= MAX_JOURNAL_LINE_BYTES && line.last() == Some(&b'\n'),
+            "checkpoint journal prefix line is incomplete or oversized"
+        );
+        digest.update(&line);
+        bytes += amount;
+        lines += 1;
+        let event: Value = serde_json::from_slice(&line)?;
+        if lines == 1 {
+            ensure!(
+                event["record_type"] == "header"
+                    && event["schema_version"] == "eew.development-regional/5"
+                    && event["descriptor_sha256"] == snapshot["descriptor_sha256"],
+                "checkpoint journal header differs"
+            );
+        }
+        if let Some(station) = event.get("checkpoint_station") {
+            let key = format!(
+                "{}_{}",
+                station["network"]
+                    .as_str()
+                    .context("checkpoint prefix network")?,
+                station["station"]
+                    .as_str()
+                    .context("checkpoint prefix station")?
+            );
+            ensure!(
+                stations.contains_key(&key) || stations.len() < 64,
+                "checkpoint prefix station bound"
+            );
+            stations.insert(key, station.clone());
+        }
+        if event["record_type"] == "capture_event"
+            && matches!(
+                event["capture_event"]["event"].as_str(),
+                Some("captured" | "captured_unrouted")
+            )
+        {
+            let connection = event["connection"]
+                .as_str()
+                .context("checkpoint capture connection")?;
+            let receipt: CaptureReceiptReference =
+                serde_json::from_value(event["capture_event"]["capture"].clone())?;
+            receipt.clone().into_capture_receipt()?;
+            ensure!(
+                captures.len() < 8 * 4096,
+                "checkpoint confirmed capture bound"
+            );
+            ensure!(
+                captures
+                    .insert((connection.to_owned(), receipt.record_id.clone()), receipt)
+                    .is_none(),
+                "duplicate checkpoint confirmed capture"
+            );
+        }
+    }
+    ensure!(
+        bytes == prefix.bytes_written
+            && lines == prefix.lines_written
+            && format!("{:x}", digest.finalize()) == prefix.sha256,
+        "checkpoint journal prefix identity differs"
+    );
+    ensure!(
+        json!(stations.values().collect::<Vec<_>>()) == snapshot["stations"],
+        "checkpoint station snapshot differs from confirmed journal prefix"
+    );
+    Ok(VerifiedPrefix { captures, owner })
+}
+
+pub(super) struct Writer {
+    path: PathBuf,
+    template: Value,
+    stations: BTreeMap<String, Value>,
+    expected_stations: usize,
+    previous: Option<String>,
+    sequence: u64,
+    dirty: bool,
+}
+
+impl Writer {
+    pub fn new(path: PathBuf, template: Value, expected_stations: usize) -> Self {
+        Self {
+            path,
+            template,
+            stations: BTreeMap::new(),
+            expected_stations,
+            previous: None,
+            sequence: 0,
+            dirty: false,
+        }
+    }
+
+    pub fn observe(&mut self, event: &Value) -> Result<()> {
+        if let Some(station) = event.get("checkpoint_station") {
+            let network = station["network"]
+                .as_str()
+                .context("checkpoint station network")?;
+            let code = station["station"]
+                .as_str()
+                .context("checkpoint station code")?;
+            let key = format!("{network}_{code}");
+            ensure!(
+                self.stations.contains_key(&key) || self.stations.len() < self.expected_stations,
+                "checkpoint station capacity"
+            );
+            self.stations.insert(key, station.clone());
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn publish(&mut self, prefix: Prefix) -> Result<()> {
+        ensure!(
+            self.stations.len() == self.expected_stations,
+            "checkpoint station initialization incomplete"
+        );
+        let mut snapshot = self.template.clone();
+        snapshot["schema_version"] = json!(SCHEMA);
+        snapshot["state"] = json!("confirmed_native_progress");
+        snapshot["sequence"] = json!(
+            self.sequence
+                .checked_add(1)
+                .context("checkpoint sequence exhausted")?
+        );
+        snapshot["confirmed_journal_prefix"] = json!(prefix);
+        snapshot["stations"] = json!(self.stations.values().collect::<Vec<_>>());
+        snapshot["warning_capability"] = json!(false);
+        snapshot["qualification"] = json!(
+            "producer-reported finalized native frontiers in a synced journal prefix; raw objects verified only at recovery; pending and unconfirmed captured input remains outcome-unknown; no exact replay, old clock, signal history, provider resume or power-loss qualification"
+        );
+        let bytes = serde_json::to_vec(&snapshot)?;
+        ensure!(bytes.len() <= MAX_RESULT_BYTES, "checkpoint byte bound");
+        // Compare the existing working file before replacing it. Frozen captures,
+        // finalized results and journal bytes never use this mutable path.
+        match &self.previous {
+            Some(previous) => ensure!(
+                hash(&super::read_bounded(&self.path, MAX_RESULT_BYTES)?) == *previous,
+                "checkpoint changed outside its owner"
+            ),
+            None => ensure!(!self.path.try_exists()?, "checkpoint already exists"),
+        }
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(self.path.parent().context("checkpoint parent")?)?;
+        temporary.write_all(&bytes)?;
+        temporary.as_file().sync_all()?;
+        if self.previous.is_some() {
+            temporary.persist(&self.path)?;
+        } else {
+            temporary.persist_noclobber(&self.path)?;
+        }
+        self.previous = Some(hash(&bytes));
+        self.sequence += 1;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, mpsc};
+
+    #[test]
+    fn a_detached_storage_job_keeps_the_producer_lease_and_original_storage_identity() -> Result<()>
+    {
+        let root = tempfile::TempDir::new()?;
+        let lease = acquire_owner(root.path(), true)?;
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let authority = Arc::new(Authority {
+            failure: Mutex::new(None),
+            stop,
+            leases: Mutex::new(vec![lease]),
+        });
+        let inner = FilesystemCaptureStorage::new(root.path().join("raw"))?;
+        let original_identity = inner.storage_identity();
+        let storage = Arc::new(OwnedStorage::new(inner, authority.clone()));
+        assert_eq!(storage.storage_identity(), original_identity);
+        drop(authority);
+        let (entered, ready) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let job = std::thread::spawn(move || -> Result<()> {
+            entered.send(())?;
+            released.recv()?;
+            storage.write_immutable("late-object.json", b"retained original job")?;
+            Ok(())
+        });
+        ready.recv_timeout(std::time::Duration::from_secs(2))?;
+        let owned = acquire_owner(root.path(), false).is_err();
+        release.send(())?;
+        job.join()
+            .map_err(|_| anyhow::anyhow!("storage job panicked"))??;
+        assert!(
+            owned,
+            "a late storage job released ownership before its actual completion"
+        );
+        acquire_owner(root.path(), false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mutable_checkpoint_replacement_refuses_foreign_changes() -> Result<()> {
+        let root = tempfile::TempDir::new()?;
+        let path = root.path().join("checkpoint.json");
+        let mut writer = Writer::new(path.clone(), json!({}), 1);
+        writer.observe(&json!({"checkpoint_station":{"network":"XF","station":"A"}}))?;
+        let prefix = Prefix {
+            bytes_written: 1,
+            lines_written: 1,
+            sha256: "0".repeat(64),
+        };
+        writer.publish(prefix.clone())?;
+        let original = std::fs::read(&path)?;
+        writer.publish(prefix.clone())?;
+        assert_ne!(std::fs::read(&path)?, original);
+        std::fs::write(&path, b"authored foreign change")?;
+        let error = writer
+            .publish(prefix)
+            .expect_err("foreign working state must not be overwritten");
+        assert!(error.to_string().contains("changed outside its owner"));
+        assert_eq!(std::fs::read(path)?, b"authored foreign change");
+        Ok(())
+    }
+}

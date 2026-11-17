@@ -154,5 +154,9 @@ redistribution authority.
 The separate explicit [native working-state option](native-working-state.md)
 retires closed superseded metadata groups and preserves finalized progress across
 loss resets. Fresh selected runs emit v2 execution records. Its explicit pinned
-finalized-predecessor option initializes a cold native successor and emits v3;
-crash-tail recovery remains unsupported. The default v1 path above remains.
+finalized-predecessor option initializes a cold native successor and emits v4,
+retaining bounded original raw witnesses across quiet runs. The additional
+`--regional-checkpoint` option emits v5 execution records and writes confirmed
+journal-prefix checkpoints. It restores confirmed frontiers into cold science
+and explicitly withholds captured input whose prior outcome is unknown; it does
+not replay an interrupted tail. The default v1 path above remains.

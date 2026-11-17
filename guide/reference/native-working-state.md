@@ -132,16 +132,67 @@ witnesses refuse recovery before creating run directories or contacting a
 provider. Results have an 8 MiB reader/writer bound. Original capture-root and
 witness locations must remain available; relocating them is unsupported.
 
-This is finalized-predecessor recovery. Interrupted tails, exact replay of prior
-live clock reads, automatic provider resume and continuous operation remain
-unsupported. Interrupted evidence stays incomplete. There is no warning or
-protective-action delivery authority in this mode.
+This is finalized-predecessor recovery. Exact replay of prior live clock reads,
+automatic provider resume and continuous operation remain unsupported. There is
+no warning or protective-action delivery authority in this mode.
+
+## Confirmed checkpoints and unknown input
+
+The additional explicit `--regional-checkpoint` selection requires provider and
+native working-state mode. It emits v5 regional, connection-start and result
+identities, retaining `cold_confirmed_prefix_unknown_tail_withheld_v1` as the
+admission policy. Existing finite profile, queue, scientific and storage bounds
+remain. The same flag is required when adopting a checkpoint or finalized v5
+result with `--regional-predecessor` and its exact SHA-256.
+
+The primary run owns a mutable `checkpoint.json` in
+`eew.development-regional.checkpoint/1` format. An initial checkpoint is confirmed
+before provider contact. A dedicated journal writer then coalesces changed
+station progress at a one-second cadence: it flushes and syncs the journal,
+records the exact prefix byte count, line count and SHA-256, and atomically
+replaces its checkpoint after syncing the new file. Foreign checkpoint changes
+stop the writer. Captures, journal bytes and finalized results stay immutable;
+the checkpoint is a working file, not frozen scientific evidence.
+
+Recovery takes the predecessor's exclusive file lease before reading its prefix.
+A still-active producer is refused. Raw and diagnostic storage jobs retain the
+lease through actual completion, including after their controller is cancelled.
+Recovery verifies the prefix identity and the station snapshots it contains,
+original descriptor/profile/metadata pins, all retained raw objects and every
+restored frontier's exact raw coverage. Unconfirmed journal suffix bytes cannot
+certify progress. Missing, corrupt, orphaned or incomplete raw objects refuse
+recovery; process recovery does not establish power-loss qualification.
+
+Captured samples beyond a confirmed instrument frontier have unknown prior
+processing outcomes, including pending samples already mentioned in the prefix.
+Recovery retains a bounded raw-derived cutoff per instrument, rounded up to the
+next whole UTC second. Whole incoming packets overlapping that unknown range are
+withheld and journaled as `unknown_tail_withheld`. Wholly confirmed old packets
+still reach the native late-input rule. Later packets start cold with normal
+warmup; no unknown range is declared finalized. This can deliberately discard
+additional samples in a packet crossing the cutoff and records that limitation.
+The summary exposes the cutoffs, original raw witnesses and withheld-record
+counts. Unresolved cutoffs survive another checkpoint/finalized successor;
+finalization retires their witnesses once confirmed progress covers their source
+samples. All original witness locations must remain available while referenced.
+
+The selected prefix belongs to a trusted producer; its hash is not independent
+certification of scientific work. Receipt clocks and data age remain unqualified.
+New processes adopt no old monotonic clock, filter state, pending refinement or
+provider cursor. Interrupted evidence remains incomplete and is not relabelled
+as exact replay, uninterrupted science or complete exposure.
 
 Authored checks exercise the original 32-group failure, 40 metadata documents,
 bounded active state, independent-station native equality, duplicate-cache
 eviction, fresh-identity old input, pending-window deferral, loss/reset replay and
 actual active-horizon overload. Separate daemon processes exercise a quiet middle
 provider, retained original witnesses, old-input refusal and legacy v3 reads.
-Natural unchanged-metadata numerical preservation
-has a separate opt-in retained-input check. Its result must be read independently;
-an ignored test supplies no passing evidence.
+Process-kill checks exercise both initial and progressed checkpoints, real new
+daemon clocks, an incomplete journal suffix, unknown input withholding, active
+producer refusal and prefix corruption. A detached storage-job check retains
+ownership until its actual write completes. An authored prefix cut containing
+pending raw input exercises unresolved cutoffs through a finalized successor.
+Natural unchanged-metadata frame preservation and original natural-interval
+admission each have a separate opt-in retained-input check. The interval check
+uses an authored UTC cut; it establishes no native-frame or live-clock result.
+Read each result within its scope; an ignored test supplies no passing evidence.
