@@ -87,7 +87,8 @@ pub use acquisition::{
     AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,
     SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SeedLinkCaptureSummary,
     SeedLinkCaptureTermination, WaveformObservation, run_development_regional_seedlink_capture,
-    run_development_seedlink_capture, run_seedlink_capture,
+    run_development_regional_seedlink_capture_with_shadow, run_development_seedlink_capture,
+    run_seedlink_capture,
 };
 pub use acquisition_application::{
     ACQUISITION_APPLICATION_DIAGNOSTIC_SCHEMA, ACQUISITION_APPLICATION_RESTART_INSPECTION_SCHEMA,
@@ -289,8 +290,8 @@ pub use decision_lifecycle_ledger::{
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
     DetectorInputIngestResult, DetectorInputPipeline, DetectorInputPipelineConfig,
-    DetectorInputPipelineError, DetectorInputPipelineStatistics, ShadowDetectorInputError,
-    ShadowDetectorInputFrame, ShadowDetectorInputPipeline,
+    DetectorInputPipelineError, DetectorInputPipelineStatistics, ShadowDetectorInputFrame,
+    ShadowDetectorInputPipeline,
 };
 pub use detector_input_timing::{
     DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY, DetectorInputTimingBreakdown,

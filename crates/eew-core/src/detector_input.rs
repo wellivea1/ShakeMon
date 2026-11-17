@@ -343,8 +343,9 @@ impl ShadowDetectorInputFrame {
     }
 }
 
-/// Isolated, default-off DSP for a once-stamped SeedLink stream. A caller pins
-/// the applicable metadata. This composition never advances a durable cursor.
+/// Isolated, default-off DSP for a once-stamped SeedLink stream. Ingest via
+/// [`crate::SeedLinkIngressConnection::ingest_shadow`] with pinned metadata.
+/// This composition never advances a durable cursor.
 /// All frames, including deadline and final flushes, stay on the shadow path.
 pub struct ShadowDetectorInputPipeline(DetectorInputPipeline);
 
@@ -354,21 +355,23 @@ impl ShadowDetectorInputPipeline {
         Self(DetectorInputPipeline::new(config))
     }
 
-    pub fn ingest(
+    pub(crate) fn ingest_normalized(
         &mut self,
-        input: &crate::PreparedRawInput,
-        protocol: eew_ingest::SeedLinkProtocol,
-        snapshot: &eew_ingest::AdmittedStationXmlSnapshot,
+        record: NormalizedWaveformRecord,
         clock: &dyn Clock,
-    ) -> Result<(ComponentInputObservation, Vec<ShadowDetectorInputFrame>), ShadowDetectorInputError>
-    {
-        let record = crate::normalization::normalize_uncommitted_seedlink_input(
-            input,
-            protocol,
-            &[snapshot],
-        )?;
+    ) -> Result<
+        (ComponentInputObservation, Vec<ShadowDetectorInputFrame>),
+        DetectorInputPipelineError,
+    > {
         let result = self.0.ingest_record(&Arc::new(record), clock)?;
         Ok((result.observation, shadow_frames(result.frames)))
+    }
+
+    /// A scoped loss discards causal state and keeps closed intervals closed.
+    pub fn reset_preserving_closed_progress(
+        &mut self,
+    ) -> Result<usize, DetectorInputPipelineError> {
+        self.0.reset_preserving_closed_progress()
     }
 
     pub fn advance(
@@ -392,14 +395,6 @@ fn shadow_frames(frames: Vec<DetectorInputFrame>) -> Vec<ShadowDetectorInputFram
         frame.summary.qualification = "shadow DSP with unacknowledged input at normalization; planned identities only; experimental";
         ShadowDetectorInputFrame(frame)
     }).collect()
-}
-
-#[derive(Debug, Error)]
-pub enum ShadowDetectorInputError {
-    #[error(transparent)]
-    Normalization(#[from] crate::NormalizationError),
-    #[error(transparent)]
-    Dsp(#[from] DetectorInputPipelineError),
 }
 
 /// Result of one normalized input record, including any intervals whose bounded

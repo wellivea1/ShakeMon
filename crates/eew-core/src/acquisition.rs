@@ -414,10 +414,29 @@ pub enum AcquisitionError {
     CaptureTeeIngress(#[from] SingleUnresolvedCaptureTeeIngressError),
 }
 
+struct CaptureContext<'a> {
+    station: Option<&'a eew_ingest::SeedLinkStationKey>,
+    sequence: Option<&'a SequenceDisposition>,
+    deadline: Option<Instant>,
+}
+
+async fn capture_by_deadline(
+    capture: impl Future<Output = Result<CaptureReceipt, AcquisitionError>>,
+    deadline: Option<Instant>,
+) -> Result<CaptureReceipt, AcquisitionError> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, capture)
+            .await
+            .map_err(|_| AcquisitionError::PersistenceDeadline)?,
+        None => capture.await,
+    }
+}
+
 trait AcquisitionCaptureSink {
     async fn capture_record(
         &mut self,
         record: RawTransportRecord,
+        context: CaptureContext<'_>,
     ) -> Result<CaptureReceipt, AcquisitionError>;
 }
 
@@ -425,8 +444,9 @@ impl AcquisitionCaptureSink for PipelineClient {
     async fn capture_record(
         &mut self,
         record: RawTransportRecord,
+        context: CaptureContext<'_>,
     ) -> Result<CaptureReceipt, AcquisitionError> {
-        Ok(self.submit(record).await?)
+        capture_by_deadline(async { Ok(self.submit(record).await?) }, context.deadline).await
     }
 }
 
@@ -434,8 +454,54 @@ impl AcquisitionCaptureSink for SingleUnresolvedCaptureTeeIngress {
     async fn capture_record(
         &mut self,
         record: RawTransportRecord,
+        context: CaptureContext<'_>,
     ) -> Result<CaptureReceipt, AcquisitionError> {
-        Ok(self.capture_receipt(record).await?)
+        capture_by_deadline(
+            async { Ok(self.capture_receipt(record).await?) },
+            context.deadline,
+        )
+        .await
+    }
+}
+
+struct RegionalShadowSink<'a, H> {
+    capture: &'a PipelineClient,
+    observe: H,
+}
+
+impl<H> AcquisitionCaptureSink for RegionalShadowSink<'_, H>
+where
+    H: FnMut(
+        Option<&eew_ingest::SeedLinkStationKey>,
+        Option<&SequenceDisposition>,
+        &crate::PreparedRawInput,
+        &crate::InputPersistence,
+    ),
+{
+    async fn capture_record(
+        &mut self,
+        record: RawTransportRecord,
+        context: CaptureContext<'_>,
+    ) -> Result<CaptureReceipt, AcquisitionError> {
+        let deadline = context
+            .deadline
+            .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
+        let input = crate::PreparedRawInput::new(Arc::new(record)).map_err(PipelineError::from)?;
+        let mut attempt = self.capture.offer_prepared(&input);
+        if matches!(attempt.status(), crate::InputPersistence::Pending) {
+            (self.observe)(context.station, context.sequence, &input, attempt.status());
+        }
+        let resolved = attempt.resolve_by(deadline).await;
+        (self.observe)(context.station, context.sequence, &input, resolved);
+        match attempt.into_outcome() {
+            crate::InputPersistence::Committed(receipt) => Ok(*receipt),
+            crate::InputPersistence::OutcomeUnknown(PipelineError::AcknowledgementDeadline) => {
+                Err(AcquisitionError::PersistenceDeadline)
+            }
+            crate::InputPersistence::Failed(error)
+            | crate::InputPersistence::OutcomeUnknown(error) => Err(error.into()),
+            crate::InputPersistence::Pending => Err(PipelineError::ResponseClosed.into()),
+        }
     }
 }
 
@@ -632,7 +698,14 @@ where
     F: FnMut(&SeedLinkCaptureEvent),
 {
     run_seedlink_capture_inner(
-        profile, pipeline, clock, safety, limit, shutdown, observe, false,
+        profile,
+        pipeline.clone(),
+        clock,
+        safety,
+        limit,
+        shutdown,
+        observe,
+        false,
     )
     .await
 }
@@ -662,7 +735,7 @@ where
         .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
     run_seedlink_capture_inner(
         profile,
-        pipeline,
+        pipeline.clone(),
         clock,
         SeedLinkCaptureRunSafety::new(policy, storage_monitor),
         SeedLinkCaptureLimit::continuous(),
@@ -689,13 +762,75 @@ pub async fn run_development_regional_seedlink_capture<F>(
 where
     F: FnMut(&SeedLinkCaptureEvent),
 {
+    run_regional_capture(
+        configs,
+        format,
+        pipeline.clone(),
+        clock,
+        storage_monitor,
+        shutdown,
+        observe,
+    )
+    .await
+}
+
+/// Offers each policy-admitted, once-stamped frame to the finite capture worker.
+/// The nonblocking observer sees a pending offer followed by its terminal
+/// outcome, or just the refusal when the bounded offer fails. The next
+/// transport read and durable resume progress still require acknowledgement.
+/// A station observer must validate the decoded exact subscription before DSP.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_development_regional_seedlink_capture_with_shadow<F, H>(
+    configs: &[crate::ValidatedConfig],
+    format: crate::DevelopmentSeedLinkFormat,
+    pipeline: &PipelineClient,
+    clock: &dyn Clock,
+    storage_monitor: Arc<dyn CaptureStorageMonitor>,
+    shutdown: watch::Receiver<bool>,
+    observe: F,
+    shadow: H,
+) -> Result<SeedLinkCaptureSummary, AcquisitionError>
+where
+    F: FnMut(&SeedLinkCaptureEvent),
+    H: FnMut(
+        Option<&eew_ingest::SeedLinkStationKey>,
+        Option<&SequenceDisposition>,
+        &crate::PreparedRawInput,
+        &crate::InputPersistence,
+    ),
+{
+    let sink = RegionalShadowSink {
+        capture: pipeline,
+        observe: shadow,
+    };
+    run_regional_capture(
+        configs,
+        format,
+        sink,
+        clock,
+        storage_monitor,
+        shutdown,
+        observe,
+    )
+    .await
+}
+
+async fn run_regional_capture(
+    configs: &[crate::ValidatedConfig],
+    format: crate::DevelopmentSeedLinkFormat,
+    sink: impl AcquisitionCaptureSink,
+    clock: &dyn Clock,
+    storage_monitor: Arc<dyn CaptureStorageMonitor>,
+    shutdown: watch::Receiver<bool>,
+    observe: impl FnMut(&SeedLinkCaptureEvent),
+) -> Result<SeedLinkCaptureSummary, AcquisitionError> {
     let profile = ValidatedSeedLinkProvider::multiplexed_development(configs, format)?;
     let policy = *configs[0]
         .capture_run_policy()
         .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
     run_seedlink_capture_inner(
         &profile,
-        pipeline,
+        sink,
         clock,
         SeedLinkCaptureRunSafety::new(policy, storage_monitor),
         SeedLinkCaptureLimit::continuous(),
@@ -709,7 +844,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn run_seedlink_capture_inner<F>(
     profile: &ValidatedSeedLinkProvider,
-    pipeline: &PipelineClient,
+    mut capture_sink: impl AcquisitionCaptureSink,
     clock: &dyn Clock,
     safety: SeedLinkCaptureRunSafety,
     limit: SeedLinkCaptureLimit,
@@ -764,7 +899,6 @@ where
     let mut latest_payload = BTreeMap::new();
     let mut reconnect = ReconnectSchedule::new(profile.reconnect());
     let mut connection_attempt = 0_u64;
-    let mut capture_sink = pipeline.clone();
 
     loop {
         if shutdown_requested(&shutdown) {
@@ -1171,16 +1305,16 @@ where
             ),
             frame.raw_bytes().to_vec(),
         )?;
-        let captured = if summary.development.is_some() {
-            let deadline = timers
-                .deadline
-                .min(Instant::now() + crate::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
-            tokio::time::timeout_at(deadline, capture_sink.capture_record(record))
-                .await
-                .map_err(|_| AcquisitionError::PersistenceDeadline)?
-        } else {
-            capture_sink.capture_record(record).await
+        let context = CaptureContext {
+            station: station_key.as_ref(),
+            sequence: disposition.as_ref(),
+            deadline: summary.development.as_ref().map(|_| {
+                timers
+                    .deadline
+                    .min(Instant::now() + crate::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT)
+            }),
         };
+        let captured = capture_sink.capture_record(record, context).await;
         let capture = match captured {
             Ok(receipt) => receipt,
             Err(error) => {
@@ -2297,13 +2431,87 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn shadow_capture_notifies_pending_and_terminal_for_the_same_stamped_input()
+    -> Result<(), Box<dyn Error>> {
+        use crate::{InputPersistence, PreparedRawInput};
+        use eew_ingest::SeedLinkStationKey;
+
+        let dir = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(dir.path())?);
+        let pipeline = GroundworkPipeline::start(storage.clone(), 1, 8192)?;
+        let client = pipeline.client();
+        let raw = crate::build_fixture_record(&clock()?, b"retained transport payload")?;
+        let station = SeedLinkStationKey::new("XX", "TEST")?;
+        let sequence = SequenceDisposition::First { current: 1 };
+        let mut observations = Vec::new();
+        let mut hook = |key: Option<&SeedLinkStationKey>,
+                        order: Option<&SequenceDisposition>,
+                        input: &PreparedRawInput,
+                        status: &InputPersistence| {
+            assert_eq!(key, Some(&station));
+            assert_eq!(order, Some(&sequence));
+            observations.push((
+                input.clone(),
+                match status {
+                    InputPersistence::Pending => "pending",
+                    InputPersistence::Committed(receipt) => {
+                        assert!(input.plan().matches_receipt(receipt));
+                        "committed"
+                    }
+                    InputPersistence::Failed(_) => "failed",
+                    InputPersistence::OutcomeUnknown(_) => "unknown",
+                },
+            ));
+        };
+        let mut sink = RegionalShadowSink {
+            capture: &client,
+            observe: &mut hook,
+        };
+        let context = || CaptureContext {
+            station: Some(&station),
+            sequence: Some(&sequence),
+            deadline: Some(Instant::now() + Duration::from_secs(5)),
+        };
+        let committed = sink.capture_record(raw.clone(), context()).await?;
+        let failure = sink.capture_record(raw.clone(), context()).await;
+        assert!(matches!(
+            failure,
+            Err(AcquisitionError::Pipeline(PipelineError::Capture(_)))
+        ));
+        pipeline.shutdown().await?;
+        assert!(matches!(
+            sink.capture_record(raw, context()).await,
+            Err(AcquisitionError::Pipeline(PipelineError::ChannelClosed))
+        ));
+        let statuses: Vec<_> = observations.iter().map(|(_, status)| *status).collect();
+        assert_eq!(
+            statuses,
+            ["pending", "committed", "pending", "unknown", "failed"]
+        );
+        assert!(Arc::ptr_eq(
+            observations[0].0.record(),
+            observations[1].0.record()
+        ));
+        assert!(Arc::ptr_eq(
+            observations[2].0.record(),
+            observations[3].0.record()
+        ));
+        assert_eq!(
+            verify_capture_directory(storage.as_ref())?[0].receipt(),
+            &committed
+        );
+        Ok(())
+    }
+
     struct PendingCaptureSink;
     impl AcquisitionCaptureSink for PendingCaptureSink {
         async fn capture_record(
             &mut self,
             _record: RawTransportRecord,
+            context: CaptureContext<'_>,
         ) -> Result<CaptureReceipt, AcquisitionError> {
-            std::future::pending().await
+            capture_by_deadline(std::future::pending(), context.deadline).await
         }
     }
 

@@ -102,48 +102,12 @@ impl SeedLinkIngressConnection {
         capture: &VerifiedCapture,
         snapshots: &[&AdmittedStationXmlSnapshot],
     ) -> Result<SeedLinkIngressAdmission, SeedLinkIngressError> {
-        let identity = capture.record().metadata().identity();
-        if identity.provider() != &self.provider || identity.endpoint() != &self.endpoint {
-            return Err(SeedLinkIngressError::ConnectionIdentity);
-        }
-        let frame = eew_ingest::parse_exact_frame(
-            self.session.protocol(),
-            capture.record().payload(),
-            self.session.frame_limits(),
-        )
-        .map_err(crate::NormalizationError::from)?;
+        let format = self.bound_frame_format(capture.record())?;
         let record =
             normalize_verified_seedlink_capture(capture, self.session.protocol(), snapshots)?;
-        let source = record.admitted_miniseed().source();
-        let station = SeedLinkStationKey::new(source.network(), source.station())?;
-        let subscription = self
-            .session
-            .subscriptions()
-            .iter()
-            .find(|s| s.key() == &station)
-            .ok_or(SeedLinkIngressError::Station)?;
-        let selector = match self.session.protocol() {
-            SeedLinkProtocol::V3 => format!("{}{}.D", source.location(), source.channel()),
-            SeedLinkProtocol::V4 => {
-                let format = match frame.format() {
-                    eew_ingest::SeedLinkPayloadFormat::MiniSeed2 => "2D",
-                    eew_ingest::SeedLinkPayloadFormat::MiniSeed3 => "3D",
-                    _ => return Err(SeedLinkIngressError::Selector),
-                };
-                let prefix = format!("FDSN:{}_{}_", source.network(), source.station());
-                let stream = source
-                    .source()
-                    .canonical()
-                    .strip_prefix(&prefix)
-                    .ok_or(SeedLinkIngressError::Selector)?;
-                format!("{stream}.{format}")
-            }
-        };
-        if !subscription.selectors().contains(&selector) {
-            return Err(SeedLinkIngressError::Selector);
-        }
+        let station = self.subscribed_station(&record, format)?;
         let station_id = format!("{}_{}", station.network(), station.station());
-        let sequence_number = identity.sequence().get();
+        let sequence_number = capture.record().metadata().identity().sequence().get();
         let payload = ContentHash::from_bytes(Sha256::digest(capture.record().payload()).into());
         let mut sequences = self.sequences.clone();
         let sequence = sequences.observe(&station_id, sequence_number)?;
@@ -167,10 +131,89 @@ impl SeedLinkIngressConnection {
             record,
         })
     }
+    /// Reuses the configured provider, exact wire format, decoded channel and
+    /// pinned epoch checks. The provisional lane cannot mutate a durable cursor.
+    pub fn ingest_shadow(
+        &self,
+        pipeline: &mut crate::ShadowDetectorInputPipeline,
+        input: &crate::PreparedRawInput,
+        snapshots: &[&AdmittedStationXmlSnapshot],
+        clock: &dyn crate::Clock,
+    ) -> Result<
+        (
+            crate::ComponentInputObservation,
+            Vec<crate::ShadowDetectorInputFrame>,
+        ),
+        SeedLinkIngressError,
+    > {
+        let format = self.bound_frame_format(input.record())?;
+        let record = crate::normalization::normalize_uncommitted_seedlink_input(
+            input,
+            self.session.protocol(),
+            snapshots,
+        )?;
+        self.subscribed_station(&record, format)?;
+        Ok(pipeline.ingest_normalized(record, clock)?)
+    }
+
+    fn bound_frame_format(
+        &self,
+        raw: &eew_domain::RawTransportRecord,
+    ) -> Result<eew_ingest::SeedLinkPayloadFormat, SeedLinkIngressError> {
+        let identity = raw.metadata().identity();
+        if identity.provider() != &self.provider || identity.endpoint() != &self.endpoint {
+            return Err(SeedLinkIngressError::ConnectionIdentity);
+        }
+        let frame = eew_ingest::parse_exact_frame(
+            self.session.protocol(),
+            raw.payload(),
+            self.session.frame_limits(),
+        )
+        .map_err(crate::NormalizationError::from)?;
+        Ok(frame.format())
+    }
+
+    fn subscribed_station(
+        &self,
+        record: &NormalizedWaveformRecord,
+        format: eew_ingest::SeedLinkPayloadFormat,
+    ) -> Result<SeedLinkStationKey, SeedLinkIngressError> {
+        let source = record.admitted_miniseed().source();
+        let station = SeedLinkStationKey::new(source.network(), source.station())?;
+        let subscription = self
+            .session
+            .subscriptions()
+            .iter()
+            .find(|s| s.key() == &station)
+            .ok_or(SeedLinkIngressError::Station)?;
+        let selector = match self.session.protocol() {
+            SeedLinkProtocol::V3 => format!("{}{}.D", source.location(), source.channel()),
+            SeedLinkProtocol::V4 => {
+                let format = match format {
+                    eew_ingest::SeedLinkPayloadFormat::MiniSeed2 => "2D",
+                    eew_ingest::SeedLinkPayloadFormat::MiniSeed3 => "3D",
+                    _ => return Err(SeedLinkIngressError::Selector),
+                };
+                let prefix = format!("FDSN:{}_{}_", source.network(), source.station());
+                let stream = source
+                    .source()
+                    .canonical()
+                    .strip_prefix(&prefix)
+                    .ok_or(SeedLinkIngressError::Selector)?;
+                format!("{stream}.{format}")
+            }
+        };
+        if !subscription.selectors().contains(&selector) {
+            return Err(SeedLinkIngressError::Selector);
+        }
+        Ok(station)
+    }
 }
 
 #[derive(Debug, Error)]
 pub enum SeedLinkIngressError {
+    #[error(transparent)]
+    Dsp(#[from] crate::DetectorInputPipelineError),
     #[error("capture provider/endpoint differs from the configured connection")]
     ConnectionIdentity,
     #[error("decoded station is outside the configured subscriptions")]

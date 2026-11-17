@@ -216,6 +216,10 @@ impl PreparedCaptureAttempt {
         &self.status
     }
 
+    pub(crate) fn into_outcome(self) -> InputPersistence {
+        self.status
+    }
+
     /// Latches the observed outcome. Timing out records an unknown outcome and
     /// leaves the writer free to finish. Dropping the wait future alone permits
     /// a subsequent wait on this attempt.

@@ -45,6 +45,40 @@ fn clock(second: u64) -> Result<ManualClock, Box<dyn Error>> {
     ))
 }
 
+/// Build the real exact-selector ingress. These tests never connect.
+fn ingress(
+    protocol: SeedLinkProtocol,
+    provider: &str,
+    host: &str,
+    station: (&str, &str),
+    selectors: &[&str],
+) -> Result<crate::SeedLinkIngressConnection, Box<dyn Error>> {
+    use eew_ingest::{
+        FrameLimits, SeedLinkEndpoint, SeedLinkSessionConfig, SeedLinkStationKey,
+        SeedLinkStationSubscription, SeedLinkTransportSecurity,
+    };
+    let key = SeedLinkStationKey::new(station.0, station.1)?;
+    let subscription =
+        SeedLinkStationSubscription::new(key, selectors.iter().map(|s| (*s).to_owned()).collect())?;
+    let session = SeedLinkSessionConfig::new(
+        SeedLinkEndpoint::new(host, 18000, SeedLinkTransportSecurity::Plaintext)?,
+        protocol,
+        vec![subscription],
+        (protocol == SeedLinkProtocol::V4).then(|| "shadow-test/1".to_owned()),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        FrameLimits::default(),
+    )?;
+    Ok(crate::SeedLinkIngressConnection::new(
+        ProviderId::new(provider)?,
+        EndpointId::new(format!(
+            "seedlink{}+plaintext://{host}:18000",
+            protocol.as_str()
+        ))?,
+        session,
+    )?)
+}
+
 fn input(
     second: u8,
     channel_index: usize,
@@ -77,7 +111,7 @@ fn input(
     let metadata = RawRecordMetadata::new(
         RecordIdentity::new(
             ProviderId::new("prepared-provider")?,
-            EndpointId::new("prepared-endpoint")?,
+            EndpointId::new("seedlink4+plaintext://prepared.invalid:18000")?,
             TransportSessionId::new("prepared-session")?,
             SourceIdentity::new(source, source)?,
             RecordSequence::new(sequence)?,
@@ -220,6 +254,13 @@ async fn shadow_dsp_before_any_capture_matches_later_verified_values_and_stays_u
     let client = capture_lane.client();
     let mut attempts = Vec::new();
     let metadata = snapshot("PRE01")?;
+    let ingress = ingress(
+        SeedLinkProtocol::V4,
+        "prepared-provider",
+        "prepared.invalid",
+        ("XF", "PRE01"),
+        &["00_H_H_Z.3D", "00_H_H_N.3D", "00_H_H_E.3D"],
+    )?;
     let values = source_waveform(3200);
     let mut prepared = Vec::new();
     let mut uncommitted = Vec::new();
@@ -240,16 +281,13 @@ async fn shadow_dsp_before_any_capture_matches_later_verified_values_and_stays_u
                 SeedLinkProtocol::V4,
                 &[&metadata],
             )?);
-            actual.extend(
-                shadow
-                    .ingest(
-                        &input,
-                        SeedLinkProtocol::V4,
-                        &metadata,
-                        &clock(u64::from(second) + 1)?,
-                    )?
-                    .1,
-            );
+            let (_, frames) = ingress.ingest_shadow(
+                &mut shadow,
+                &input,
+                &[&metadata],
+                &clock(u64::from(second) + 1)?,
+            )?;
+            actual.extend(frames);
             prepared.push(input);
             uncommitted.push(record);
         }
@@ -331,6 +369,13 @@ fn retained_v3_capture_matches_shadow_normalization_and_frames() -> Result<(), B
         eew_ingest::StationXmlLimits::default(),
     )?;
     let metadata = pinned.snapshot();
+    let ingress = ingress(
+        SeedLinkProtocol::V3,
+        "epos-france",
+        "rtserve.resif.fr",
+        ("FR", "ABJF"),
+        &["00HHZ.D"],
+    )?;
     let storage = FilesystemCaptureStorage::new(root.join("raw"))?;
     let mut captures = verify_capture_directory(&storage)?;
     captures.sort_by_key(|capture| capture.record().metadata().arrival_monotonic());
@@ -375,7 +420,7 @@ fn retained_v3_capture_matches_shadow_normalization_and_frames() -> Result<(), B
         );
         let observation = ordinary.ingest(&record, &clock)?;
         let (shadow_observation, frames) =
-            shadow.ingest(&input, SeedLinkProtocol::V3, metadata, &clock)?;
+            ingress.ingest_shadow(&mut shadow, &input, &[metadata], &clock)?;
         assert_eq!(&shadow_observation, observation.observation());
         expected.extend(observation.into_frames());
         actual.extend(frames);
@@ -390,5 +435,68 @@ fn retained_v3_capture_matches_shadow_normalization_and_frames() -> Result<(), B
         (captures.len(), samples, actual.len(), canonical),
         (3, 1236, 14, 0)
     );
+    Ok(())
+}
+
+#[test]
+fn shadow_subscription_refusals_leave_causal_state_and_durable_resume_intact()
+-> Result<(), Box<dyn Error>> {
+    let station = eew_ingest::SeedLinkStationKey::new("XF", "PRE01")?;
+    let bound = ingress(
+        SeedLinkProtocol::V4,
+        "prepared-provider",
+        "prepared.invalid",
+        ("XF", "PRE01"),
+        &["00_H_H_Z.3D"],
+    )?;
+    let wrong_provider = ingress(
+        SeedLinkProtocol::V4,
+        "different",
+        "prepared.invalid",
+        ("XF", "PRE01"),
+        &["00_H_H_Z.3D"],
+    )?;
+    let wrong_format = ingress(
+        SeedLinkProtocol::V4,
+        "prepared-provider",
+        "prepared.invalid",
+        ("XF", "PRE01"),
+        &["00_H_H_Z.2D"],
+    )?;
+    let correct = input(0, 0, &[0; 100])?;
+    let other_channel = input(0, 1, &[0; 100])?;
+    let metadata = snapshot("PRE01")?;
+    let mut shadow = ShadowDetectorInputPipeline::new(config()?);
+    let now = clock(1)?;
+    assert!(matches!(
+        wrong_provider.ingest_shadow(&mut shadow, &correct, &[&metadata], &now),
+        Err(crate::SeedLinkIngressError::ConnectionIdentity)
+    ));
+    assert!(matches!(
+        wrong_format.ingest_shadow(&mut shadow, &correct, &[&metadata], &now),
+        Err(crate::SeedLinkIngressError::Selector)
+    ));
+    assert!(matches!(
+        bound.ingest_shadow(&mut shadow, &other_channel, &[&metadata], &now),
+        Err(crate::SeedLinkIngressError::Selector)
+    ));
+    assert!(matches!(
+        bound.ingest_shadow(&mut shadow, &correct, &[], &now),
+        Err(crate::SeedLinkIngressError::Normalization(_))
+    ));
+    assert!(shadow.finish(&now)?.is_empty());
+    let (first, _) = bound.ingest_shadow(&mut shadow, &correct, &[&metadata], &now)?;
+    assert_eq!(
+        first.disposition,
+        crate::ComponentInputDisposition::AcceptedPending
+    );
+    assert!(!shadow.finish(&now)?.is_empty());
+    shadow.reset_preserving_closed_progress()?;
+    let (old, _) = bound.ingest_shadow(&mut shadow, &correct, &[&metadata], &now)?;
+    assert!(matches!(
+        old.disposition,
+        crate::ComponentInputDisposition::Late { .. } | crate::ComponentInputDisposition::Duplicate
+    ));
+    assert_eq!(bound.resume().cursor(&station), None);
     Ok(())
 }
