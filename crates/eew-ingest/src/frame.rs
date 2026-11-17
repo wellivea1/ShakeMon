@@ -492,6 +492,8 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, FrameError> {
 }
 
 /// Reads one exact frame with a single deadline spanning every fragmented read.
+/// Keep this one-shot future alive until completion or discard the stream.
+/// Negotiated sessions retain partial bytes when a caller interrupts a wait.
 pub async fn read_exact_frame<R>(
     reader: &mut R,
     protocol: SeedLinkProtocol,
@@ -500,48 +502,90 @@ pub async fn read_exact_frame<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let deadline = Instant::now() + limits.read_timeout;
-    match protocol {
-        SeedLinkProtocol::V3 => {
-            let mut bytes = vec![0_u8; SEEDLINK_V3_FRAME_BYTES];
-            let mut received = 0_usize;
-            read_until_complete(
-                reader,
-                &mut bytes,
-                &mut received,
-                deadline,
-                limits.read_timeout,
-            )
-            .await?;
-            Ok(parse_exact_frame(protocol, &bytes, limits)?)
+    FrameReadState::default()
+        .next(reader, protocol, limits)
+        .await
+}
+
+/// A negotiated stream owns its partial packet and original deadline. A dropped
+/// wait must not consume a prefix and make the next call start in its payload.
+#[derive(Default)]
+pub(crate) struct FrameReadState {
+    bytes: Vec<u8>,
+    received: usize,
+    deadline: Option<Instant>,
+}
+
+impl FrameReadState {
+    pub(crate) async fn next<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        protocol: SeedLinkProtocol,
+        limits: FrameLimits,
+    ) -> Result<ExactSeedLinkFrame, FrameReadError> {
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + limits.read_timeout);
+        if self.bytes.is_empty() {
+            self.bytes.resize(
+                match protocol {
+                    SeedLinkProtocol::V3 => SEEDLINK_V3_FRAME_BYTES,
+                    SeedLinkProtocol::V4 => SEEDLINK_V4_HEADER_BYTES,
+                },
+                0,
+            );
         }
-        SeedLinkProtocol::V4 => {
-            let mut header = [0_u8; SEEDLINK_V4_HEADER_BYTES];
-            let mut received = 0_usize;
-            read_until_complete(
-                reader,
-                &mut header,
-                &mut received,
-                deadline,
-                limits.read_timeout,
-            )
-            .await?;
-            let total_length = declared_v4_length(&header, limits)?;
-            let mut bytes = Vec::with_capacity(total_length);
-            bytes.extend_from_slice(&header);
-            bytes.resize(total_length, 0);
-            if total_length > SEEDLINK_V4_HEADER_BYTES {
-                read_until_complete(
-                    reader,
-                    &mut bytes[SEEDLINK_V4_HEADER_BYTES..],
-                    &mut received,
-                    deadline,
-                    limits.read_timeout,
-                )
-                .await?;
+        let result = self.complete(reader, protocol, limits, deadline).await;
+        *self = Self::default();
+        result
+    }
+
+    async fn complete<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        protocol: SeedLinkProtocol,
+        limits: FrameLimits,
+        deadline: Instant,
+    ) -> Result<ExactSeedLinkFrame, FrameReadError> {
+        if protocol == SeedLinkProtocol::V4 && self.bytes.len() == SEEDLINK_V4_HEADER_BYTES {
+            self.fill(reader, deadline, limits.read_timeout).await?;
+            let total = declared_v4_length(&self.bytes, limits)?;
+            self.bytes.resize(total, 0);
+        }
+        self.fill(reader, deadline, limits.read_timeout).await?;
+        Ok(parse_exact_frame(protocol, &self.bytes, limits)?)
+    }
+
+    async fn fill<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<(), FrameReadError> {
+        while self.received < self.bytes.len() {
+            let count = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => return Err(FrameReadError::Timeout {
+                    timeout, received: self.received,
+                }),
+                result = reader.read(&mut self.bytes[self.received..]) => result.map_err(|source| FrameReadError::Io {
+                    received: self.received, source,
+                })?,
+            };
+            if count == 0 {
+                return if self.received == 0 {
+                    Err(FrameReadError::CleanEof)
+                } else {
+                    Err(FrameReadError::Truncated {
+                        expected: self.bytes.len(),
+                        actual: self.received,
+                    })
+                };
             }
-            Ok(parse_exact_frame(protocol, &bytes, limits)?)
+            // AsyncRead cannot return more bytes than its destination slice.
+            self.received += count;
         }
+        Ok(())
     }
 }
 
@@ -573,53 +617,6 @@ fn declared_v4_length(header: &[u8], limits: FrameLimits) -> Result<usize, Frame
         return Err(FrameError::LengthOverflow);
     }
     Ok(total)
-}
-
-async fn read_until_complete<R>(
-    reader: &mut R,
-    destination: &mut [u8],
-    received_total: &mut usize,
-    deadline: Instant,
-    timeout: Duration,
-) -> Result<(), FrameReadError>
-where
-    R: AsyncRead + Unpin,
-{
-    let destination_start = *received_total;
-    let expected_total = destination_start
-        .checked_add(destination.len())
-        .ok_or(FrameReadError::Frame(FrameError::LengthOverflow))?;
-    let mut written = 0_usize;
-    while written < destination.len() {
-        let read_result =
-            tokio::time::timeout_at(deadline, reader.read(&mut destination[written..]))
-                .await
-                .map_err(|_| FrameReadError::Timeout {
-                    timeout,
-                    received: *received_total,
-                })?;
-        let count = read_result.map_err(|source| FrameReadError::Io {
-            received: *received_total,
-            source,
-        })?;
-        if count == 0 {
-            return if *received_total == 0 {
-                Err(FrameReadError::CleanEof)
-            } else {
-                Err(FrameReadError::Truncated {
-                    expected: expected_total,
-                    actual: *received_total,
-                })
-            };
-        }
-        written = written
-            .checked_add(count)
-            .ok_or(FrameReadError::Frame(FrameError::LengthOverflow))?;
-        *received_total = (*received_total)
-            .checked_add(count)
-            .ok_or(FrameReadError::Frame(FrameError::LengthOverflow))?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

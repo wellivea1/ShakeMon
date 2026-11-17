@@ -356,9 +356,10 @@ async fn shadow_dsp_before_any_capture_matches_later_verified_values_and_stays_u
     Ok(())
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "retained three-record ABJF run: set EEW_SHADOW_CAPTURE_RUN and EEW_SHADOW_SNAPSHOT_SHA256"]
-fn retained_v3_capture_matches_shadow_normalization_and_frames() -> Result<(), Box<dyn Error>> {
+async fn retained_v3_capture_matches_shadow_normalization_and_frames() -> Result<(), Box<dyn Error>>
+{
     let root = PathBuf::from(std::env::var("EEW_SHADOW_CAPTURE_RUN")?);
     let hash =
         eew_domain::ContentHash::from_hex(&std::env::var("EEW_SHADOW_SNAPSHOT_SHA256")?)?.to_hex();
@@ -378,6 +379,20 @@ fn retained_v3_capture_matches_shadow_normalization_and_frames() -> Result<(), B
         ("FR", "ABJF"),
         &["00HHZ.D"],
     )?;
+    // Local authored handshake and packet fragmentation; preserve every real
+    // captured receipt stamp and wire byte in both science paths.
+    use tokio::io::AsyncWriteExt;
+    let (client, mut peer) = tokio::io::duplex(4096);
+    peer.write_all(
+        b"SeedLink v3.1 (fixture) :: SLPROTO:3.1 EXTREPLY\r\nOffline fixture\r\nOK\r\nOK\r\nOK\r\n",
+    )
+    .await?;
+    let mut session = eew_ingest::negotiate_seedlink_stream(
+        client,
+        ingress.session(),
+        &eew_ingest::ResumeState::new(ingress.session()),
+    )
+    .await?;
     let storage = FilesystemCaptureStorage::new(root.join("raw"))?;
     let mut captures = verify_capture_directory(&storage)?;
     captures.sort_by_key(|capture| capture.record().metadata().arrival_monotonic());
@@ -393,7 +408,19 @@ fn retained_v3_capture_matches_shadow_normalization_and_frames() -> Result<(), B
             raw.metadata().evidence_class(),
             EvidenceClass::ComponentOnly
         );
-        let input = PreparedRawInput::new(Arc::new(raw.clone()))?;
+        let (prefix, suffix) = raw.payload().split_at(raw.payload().len() / 2);
+        peer.write_all(prefix).await?;
+        tokio::select! { biased;
+            result = session.next_frame() => panic!("partial retained frame returned {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        peer.write_all(suffix).await?;
+        let recovered = session.next_frame().await?;
+        assert_eq!(recovered.raw_bytes(), raw.payload());
+        let input = PreparedRawInput::new(Arc::new(RawTransportRecord::new(
+            raw.metadata().clone(),
+            recovered.raw_bytes().to_vec(),
+        )?))?;
         assert!(input.plan().matches_receipt(capture.receipt()));
         let record = Arc::new(normalize_verified_seedlink_capture(
             capture,
