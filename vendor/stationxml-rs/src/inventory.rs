@@ -14,7 +14,7 @@
 //!                      └── ResponseStage
 //! ```
 
-use chrono::{DateTime, Utc};
+use crate::datetime::UtcDateTime;
 use serde::{Deserialize, Serialize};
 
 // ─── Top-level ───────────────────────────────────────────────────────
@@ -27,7 +27,7 @@ pub struct Inventory {
     /// Optional sender identifier
     pub sender: Option<String>,
     /// When this metadata document was created
-    pub created: Option<DateTime<Utc>>,
+    pub created: Option<UtcDateTime>,
     /// Networks contained in this inventory
     pub networks: Vec<Network>,
 }
@@ -44,9 +44,9 @@ pub struct Network {
     /// Human-readable network description
     pub description: Option<String>,
     /// When this network epoch started
-    pub start_date: Option<DateTime<Utc>>,
+    pub start_date: Option<UtcDateTime>,
     /// When this network epoch ended (None = still active)
-    pub end_date: Option<DateTime<Utc>>,
+    pub end_date: Option<UtcDateTime>,
     /// Stations in this network
     pub stations: Vec<Station>,
 }
@@ -67,11 +67,11 @@ pub struct Station {
     /// Site information (name, region, country, etc.)
     pub site: Site,
     /// When this station epoch started
-    pub start_date: Option<DateTime<Utc>>,
+    pub start_date: Option<UtcDateTime>,
     /// When this station epoch ended (None = still active)
-    pub end_date: Option<DateTime<Utc>>,
+    pub end_date: Option<UtcDateTime>,
     /// When this station was originally created
-    pub creation_date: Option<DateTime<Utc>>,
+    pub creation_date: Option<UtcDateTime>,
     /// Channels (measurement components) at this station
     pub channels: Vec<Channel>,
 }
@@ -130,9 +130,9 @@ pub struct Channel {
     /// Declared channel types. LOCAL PATCH: FDSN allows repeated values.
     pub channel_types: Vec<String>,
     /// When this channel epoch started
-    pub start_date: Option<DateTime<Utc>>,
+    pub start_date: Option<UtcDateTime>,
     /// When this channel epoch ended (None = still active)
-    pub end_date: Option<DateTime<Utc>>,
+    pub end_date: Option<UtcDateTime>,
     /// Sensor (geophone, broadband, accelerometer, etc.)
     pub sensor: Option<Equipment>,
     /// Data logger / digitizer
@@ -157,9 +157,9 @@ pub struct Equipment {
     /// Serial number of this specific unit
     pub serial_number: Option<String>,
     /// When this equipment was installed
-    pub installation_date: Option<DateTime<Utc>>,
+    pub installation_date: Option<UtcDateTime>,
     /// When this equipment was removed
-    pub removal_date: Option<DateTime<Utc>>,
+    pub removal_date: Option<UtcDateTime>,
 }
 
 // ─── Response ───────────────────────────────────────────────────────
@@ -490,13 +490,14 @@ mod tests {
                     channels: vec![Channel {
                         code: "SHZ".into(),
                         location_code: "00".into(),
+                        channel_types: Vec::new(),
                         latitude: -7.7714,
                         longitude: 110.3776,
                         elevation: 150.0,
                         depth: 0.0,
                         azimuth: Some(0.0),
-                        dip: -90.0,
-                        sample_rate: 100.0,
+                        dip: Some(-90.0),
+                        sample_rate: Some(100.0),
                         start_date: None,
                         end_date: None,
                         sensor: Some(Equipment {
@@ -532,7 +533,7 @@ mod tests {
         assert_eq!(sta.latitude, -7.7714);
         let ch = &sta.channels[0];
         assert_eq!(ch.code, "SHZ");
-        assert_eq!(ch.dip, -90.0);
+        assert_eq!(ch.dip, Some(-90.0));
         let sens = ch
             .response
             .as_ref()

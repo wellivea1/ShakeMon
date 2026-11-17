@@ -8,7 +8,6 @@ publish.workspace = true
 description = "Bounded exact transport ingestion for the experimental EEW platform"
 
 [dependencies]
-chrono.workspace = true
 eew-domain.workspace = true
 miniseed-rs.workspace = true
 quick-xml.workspace = true

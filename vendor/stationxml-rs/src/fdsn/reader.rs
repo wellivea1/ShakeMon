@@ -326,8 +326,8 @@ mod tests {
         let ch = &sta.channels[0];
         assert_eq!(ch.code, "SHZ");
         assert_eq!(ch.location_code, "00");
-        assert!((ch.dip - (-90.0)).abs() < 1e-6);
-        assert!((ch.sample_rate - 100.0).abs() < 1e-6);
+        assert!((ch.dip.unwrap() - (-90.0)).abs() < 1e-6);
+        assert!((ch.sample_rate.unwrap() - 100.0).abs() < 1e-6);
 
         let sensor = ch.sensor.as_ref().unwrap();
         assert_eq!(sensor.equipment_type.as_deref(), Some("Geophone"));

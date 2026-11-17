@@ -536,8 +536,8 @@ mod tests {
         let ch: FdsnChannel = quick_xml::de::from_str(xml).unwrap();
         assert_eq!(ch.code, "SHZ");
         assert_eq!(ch.location_code, "00");
-        assert!((ch.dip.value - (-90.0)).abs() < 1e-6);
-        assert!((ch.sample_rate.value - 100.0).abs() < 1e-6);
+        assert!((ch.dip.as_ref().unwrap().value - (-90.0)).abs() < 1e-6);
+        assert!((ch.sample_rate.as_ref().unwrap().value - 100.0).abs() < 1e-6);
 
         let sensor = ch.sensor.as_ref().unwrap();
         assert_eq!(sensor.model.as_deref(), Some("GS-11D"));

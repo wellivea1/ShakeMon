@@ -4,7 +4,6 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-use chrono::{DateTime, Utc};
 use eew_domain::{
     ContentHash, EndpointId, MetadataEpochTimestamp, ProviderId, ServerReceiptTimestamp,
     SourceIdentity, TransportSessionId, UtcTimestamp,
@@ -15,6 +14,7 @@ use quick_xml::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use stationxml_rs::UtcDateTime;
 use stationxml_rs::{
     Channel, Fdsn, Inventory, Response, ResponseStage, Station, StationXmlFormat, Units,
 };
@@ -1733,7 +1733,7 @@ fn validate_document_label(field: &'static str, value: &str) -> Result<(), Stati
 
 /// Decodes a document-level timestamp under the strict modern range.
 fn required_document_timestamp(
-    value: Option<&chrono::DateTime<chrono::Utc>>,
+    value: Option<&UtcDateTime>,
     field: &'static str,
 ) -> Result<UtcTimestamp, StationXmlError> {
     let decoded = required_decoded_timestamp(value, field, StationXmlAdmissionProfile::LegacyV2)?;
@@ -1750,7 +1750,7 @@ fn required_document_timestamp(
 }
 
 fn required_decoded_timestamp(
-    value: Option<&DateTime<Utc>>,
+    value: Option<&UtcDateTime>,
     field: &'static str,
     profile: StationXmlAdmissionProfile,
 ) -> Result<MetadataEpochTimestamp, StationXmlError> {
@@ -1762,7 +1762,7 @@ fn required_decoded_timestamp(
 }
 
 fn optional_decoded_timestamp(
-    value: Option<&DateTime<Utc>>,
+    value: Option<&UtcDateTime>,
     field: &'static str,
     profile: StationXmlAdmissionProfile,
 ) -> Result<Option<MetadataEpochTimestamp>, StationXmlError> {
@@ -1772,12 +1772,11 @@ fn optional_decoded_timestamp(
 }
 
 fn decoded_timestamp(
-    value: &DateTime<Utc>,
+    value: &UtcDateTime,
     field: &'static str,
     profile: StationXmlAdmissionProfile,
 ) -> Result<MetadataEpochTimestamp, StationXmlError> {
-    let nanos =
-        i128::from(value.timestamp()) * 1_000_000_000 + i128::from(value.timestamp_subsec_nanos());
+    let nanos = value.unix_timestamp_nanos();
     let timestamp = MetadataEpochTimestamp::from_unix_nanos(nanos).map_err(|_| {
         StationXmlError::InvalidMetadata {
             field,

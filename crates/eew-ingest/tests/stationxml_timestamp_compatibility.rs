@@ -79,8 +79,7 @@ fn original_utc_instants_json_precision_and_whole_second_xml_remain_exact()
     for (input, expected_nanos, expected_json, expected_xml) in cases {
         let decoded = inventory(input)?;
         let created = decoded.created.as_ref().ok_or("created timestamp")?;
-        let nanos = i128::from(created.timestamp()) * 1_000_000_000
-            + i128::from(created.timestamp_subsec_nanos());
+        let nanos = created.unix_timestamp_nanos();
         assert_eq!(nanos, expected_nanos, "{input}");
         assert_eq!(
             serde_json::to_value(created)?,
@@ -113,4 +112,10 @@ fn unsupported_calendar_and_clock_fields_remain_refused() {
     ] {
         assert!(inventory(input).is_err(), "{input}");
     }
+}
+
+#[test]
+fn an_unrepresentable_utc_conversion_returns_an_error_without_panicking() {
+    let result = std::panic::catch_unwind(|| inventory("9999-12-31T23:59:59-23:59"));
+    assert!(matches!(result, Ok(Err(_))));
 }

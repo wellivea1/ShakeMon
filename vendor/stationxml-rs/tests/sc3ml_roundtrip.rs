@@ -34,8 +34,8 @@ fn read_sc3ml_sample() {
     let shz = &sta.channels[0];
     assert_eq!(shz.code, "SHZ");
     assert_eq!(shz.location_code, "00");
-    assert!((shz.dip - (-90.0)).abs() < 1e-6);
-    assert!((shz.sample_rate - 100.0).abs() < 1e-6);
+    assert!((shz.dip.unwrap() - (-90.0)).abs() < 1e-6);
+    assert!((shz.sample_rate.unwrap() - 100.0).abs() < 1e-6);
     assert!((shz.depth - 0.0).abs() < 1e-6);
 
     // SHZ sensor
@@ -87,13 +87,13 @@ fn read_sc3ml_sample() {
     // SHN channel
     let shn = &sta.channels[1];
     assert_eq!(shn.code, "SHN");
-    assert!((shn.dip - 0.0).abs() < 1e-6);
-    assert!((shn.azimuth - 0.0).abs() < 1e-6);
+    assert!((shn.dip.unwrap() - 0.0).abs() < 1e-6);
+    assert!((shn.azimuth.unwrap() - 0.0).abs() < 1e-6);
 
     // SHE channel
     let she = &sta.channels[2];
     assert_eq!(she.code, "SHE");
-    assert!((she.azimuth - 90.0).abs() < 1e-6);
+    assert!((she.azimuth.unwrap() - 90.0).abs() < 1e-6);
 }
 
 #[test]
@@ -149,9 +149,9 @@ fn roundtrip_sc3ml() {
         assert_eq!(ch1.location_code, ch2.location_code);
         assert!((ch1.latitude - ch2.latitude).abs() < 1e-6);
         assert!((ch1.longitude - ch2.longitude).abs() < 1e-6);
-        assert!((ch1.dip - ch2.dip).abs() < 1e-6);
-        assert!((ch1.azimuth - ch2.azimuth).abs() < 1e-6);
-        assert!((ch1.sample_rate - ch2.sample_rate).abs() < 1e-6);
+        assert!((ch1.dip.unwrap() - ch2.dip.unwrap()).abs() < 1e-6);
+        assert!((ch1.azimuth.unwrap() - ch2.azimuth.unwrap()).abs() < 1e-6);
+        assert!((ch1.sample_rate.unwrap() - ch2.sample_rate.unwrap()).abs() < 1e-6);
         assert!((ch1.depth - ch2.depth).abs() < 1e-6);
     }
 
@@ -205,9 +205,9 @@ fn cross_format_fdsn_to_sc3ml() {
     for (ch_f, ch_s) in sta_fdsn.channels.iter().zip(sta_sc3ml.channels.iter()) {
         assert_eq!(ch_f.code, ch_s.code);
         assert_eq!(ch_f.location_code, ch_s.location_code);
-        assert!((ch_f.sample_rate - ch_s.sample_rate).abs() < 1e-6);
-        assert!((ch_f.dip - ch_s.dip).abs() < 1e-6);
-        assert!((ch_f.azimuth - ch_s.azimuth).abs() < 1e-6);
+        assert!((ch_f.sample_rate.unwrap() - ch_s.sample_rate.unwrap()).abs() < 1e-6);
+        assert!((ch_f.dip.unwrap() - ch_s.dip.unwrap()).abs() < 1e-6);
+        assert!((ch_f.azimuth.unwrap() - ch_s.azimuth.unwrap()).abs() < 1e-6);
     }
 
     // Sensitivity preserved for SHZ
