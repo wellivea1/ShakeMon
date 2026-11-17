@@ -914,7 +914,7 @@ fn decide_group(
                 .records()
                 .iter()
                 .map(|record| CoverageContribution {
-                    capture_record_id: record.capture().record_id.clone(),
+                    capture_record_id: record.input_record_id().to_owned(),
                     canonical_source: record
                         .admitted_miniseed()
                         .source()

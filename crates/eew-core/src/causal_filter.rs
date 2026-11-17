@@ -802,8 +802,8 @@ impl CausalPassbandAnalyzer {
             let record = channel
                 .representative()
                 .ok_or(CausalPassbandError::WindowSummaryMismatch)?;
-            if component.normalization.capture_record_id != record.capture().record_id
-                || channel_health.capture_record_id != record.capture().record_id
+            if component.normalization.capture_record_id != record.input_record_id()
+                || channel_health.capture_record_id != record.input_record_id()
                 || component.normalization.canonical_source != canonical_source(record)
                 || channel_health.canonical_source != canonical_source(record)
             {
@@ -1103,7 +1103,7 @@ impl CausalPassbandAnalyzer {
         let summary = CausalPassbandChannelSummary {
             schema_version: "eew.causal-passband-channel.summary/1",
             filter_identity: CAUSAL_PASSBAND_FILTER_IDENTITY,
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
             health_level: health.level,
@@ -1148,7 +1148,7 @@ fn unavailable_channel(
         summary: CausalPassbandChannelSummary {
             schema_version: "eew.causal-passband-channel.summary/1",
             filter_identity: CAUSAL_PASSBAND_FILTER_IDENTITY,
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
             health_level: health.level,

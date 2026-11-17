@@ -326,7 +326,7 @@ pub fn plan_causal_archive_replay(
     let mut record_identities = BTreeSet::new();
     for record in &records {
         validate_archive_record(record)?;
-        let capture_record_id = record.capture().record_id.clone();
+        let capture_record_id = record.input_record_id().to_owned();
         if !capture_ids.insert(capture_record_id.clone()) {
             return Err(CausalArchiveReplayError::DuplicateCaptureRecord { capture_record_id });
         }
@@ -369,7 +369,7 @@ pub fn plan_causal_archive_replay(
             canonical_source: identity.source().canonical().to_owned(),
             original_source: identity.source().original().to_owned(),
             archive_record_ordinal: identity.sequence().get(),
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
         });
     }
     let (equal_availability_groups, maximum_equal_availability_group_size) =
@@ -482,7 +482,7 @@ pub fn run_causal_archive_detector_input_replay(
 fn validate_archive_record(
     record: &NormalizedWaveformRecord,
 ) -> Result<(), CausalArchiveReplayError> {
-    let capture_record_id = record.capture().record_id.clone();
+    let capture_record_id = record.input_record_id().to_owned();
     let raw = record.raw_transport();
     if raw.evidence_class() != EvidenceClass::HistoricalScientificReplay {
         return Err(CausalArchiveReplayError::UnsupportedEvidenceClass {
@@ -563,7 +563,7 @@ fn compare_archive_records(
                 .get()
                 .cmp(&right_identity.sequence().get())
         })
-        .then_with(|| left.capture().record_id.cmp(&right.capture().record_id))
+        .then_with(|| left.input_record_id().cmp(right.input_record_id()))
 }
 
 fn checked_utc_offset(

@@ -2525,7 +2525,7 @@ fn append_exp0018_windows(
                 .records
                 .iter()
                 .position(|record| {
-                    record.capture().record_id == ownership.capture_record_id
+                    record.input_record_id() == ownership.capture_record_id
                         && record.admitted_miniseed().raw_sha256().to_hex()
                             == ownership.raw_record_sha256
                 })

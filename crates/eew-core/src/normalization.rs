@@ -255,6 +255,19 @@ impl NormalizedWaveformRecord {
         &self.capture
     }
 
+    /// Content identity of the once-stamped raw transport input. Scientific
+    /// ordering and deduplication use this identity; durability uses the receipt.
+    #[must_use]
+    pub fn input_record_id(&self) -> &str {
+        &self.capture.record_id
+    }
+
+    /// Exact original transport-payload hash, independent of sample decoding.
+    #[must_use]
+    pub fn input_payload_sha256(&self) -> &str {
+        &self.capture.payload_sha256
+    }
+
     #[must_use]
     pub const fn admitted_miniseed(&self) -> &AdmittedMiniSeedRecord {
         &self.admitted_miniseed
@@ -1465,7 +1478,7 @@ mod tests {
         )?;
         assert_eq!(pinned_live.summary(), normalized.summary());
         assert_eq!(
-            normalized.capture().payload_sha256,
+            normalized.input_payload_sha256(),
             verified[0].receipt().payload_sha256
         );
         assert_eq!(normalized.original_samples(), admitted.samples());

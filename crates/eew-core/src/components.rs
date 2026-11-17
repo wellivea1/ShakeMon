@@ -579,8 +579,7 @@ impl ComponentChannelWindow {
         self.slices
             .iter()
             .find(|slice| {
-                slice.record().capture().record_id
-                    == self.processing.representative_capture_record_id
+                slice.record().input_record_id() == self.processing.representative_capture_record_id
             })
             .map(ComponentSampleSlice::record)
     }
@@ -1411,7 +1410,7 @@ impl ComponentAssembler {
         let mut retained_samples = 0_usize;
         for window in self.pending.values() {
             for slice in &window.slices {
-                if counted.insert(slice.record.capture().record_id.as_str()) {
+                if counted.insert(slice.record.input_record_id()) {
                     retained_samples =
                         retained_samples.saturating_add(slice.record.original_samples().len());
                 }
@@ -1451,7 +1450,7 @@ impl ComponentAssembler {
     ) -> Result<ComponentIngestResult, ComponentAssemblyError> {
         bump(&mut self.counters.input_records)?;
         let mut emitted = self.advance_to(observed_at)?;
-        let capture_record_id = record.capture().record_id.clone();
+        let capture_record_id = record.input_record_id().to_owned();
         let canonical_source = record
             .admitted_miniseed()
             .source()
@@ -1941,7 +1940,7 @@ impl ComponentAssembler {
             bump(&mut self.counters.overload_rejections)?;
             return Err(ComponentAssemblyError::PendingCapacityExceeded {
                 capacity: self.config.max_pending_records,
-                capture_record_id: record.capture().record_id.clone(),
+                capture_record_id: record.input_record_id().to_owned(),
             });
         }
         if !self.tracked_groups.contains(group)
@@ -1995,7 +1994,7 @@ impl ComponentAssembler {
             let contributing_ids = window
                 .slices
                 .iter()
-                .map(|slice| slice.record.capture().record_id.clone())
+                .map(|slice| slice.record.input_record_id().to_owned())
                 .collect::<BTreeSet<_>>();
             for record_id in &contributing_ids {
                 let remove = {
@@ -2137,7 +2136,7 @@ fn select_window_timing_basis(
         )
         .map_err(|_| ComponentAssemblyError::PendingStateInvariant)?;
     Ok(ComponentWindowTimingBasis {
-        reference_capture_record_id: reference.record().capture().record_id.clone(),
+        reference_capture_record_id: reference.record().input_record_id().to_owned(),
         window_index: window.get(),
         window_start_utc: start,
         window_end_exclusive_utc: end,
@@ -2174,9 +2173,8 @@ fn timing_reference_order(
         })
         .then_with(|| {
             left.record()
-                .capture()
-                .record_id
-                .cmp(&right.record().capture().record_id)
+                .input_record_id()
+                .cmp(right.record().input_record_id())
         })
 }
 
@@ -2202,9 +2200,8 @@ fn causal_slice_order(
         })
         .then_with(|| {
             left_record
-                .capture()
-                .record_id
-                .cmp(&right_record.capture().record_id)
+                .input_record_id()
+                .cmp(right_record.input_record_id())
         })
 }
 
@@ -2255,7 +2252,7 @@ fn build_channel_processing(
         match alignment {
             ComponentTimingAlignment::RejectedSampleRateMismatch => {
                 reset_reasons.push(ComponentProcessingResetReason::SampleRateMismatch {
-                    capture_record_id: record.capture().record_id.clone(),
+                    capture_record_id: record.input_record_id().to_owned(),
                     reference_hz: selected_rate.hertz(),
                     observed_hz: observed_rate.hertz(),
                 });
@@ -2263,7 +2260,7 @@ fn build_channel_processing(
             ComponentTimingAlignment::RejectedOutsideRepresentationalPrecision => {
                 reset_reasons.push(
                     ComponentProcessingResetReason::TimingResidualOutsidePrecision {
-                        capture_record_id: record.capture().record_id.clone(),
+                        capture_record_id: record.input_record_id().to_owned(),
                         residual_nanos,
                         allowed_nanos: allowed_residual_nanos,
                     },
@@ -2272,7 +2269,7 @@ fn build_channel_processing(
             ComponentTimingAlignment::RejectedAmbiguousSampleIndex => {
                 reset_reasons.push(
                     ComponentProcessingResetReason::TimingResidualAmbiguousSampleIndex {
-                        capture_record_id: record.capture().record_id.clone(),
+                        capture_record_id: record.input_record_id().to_owned(),
                         residual_nanos,
                         sample_period_nanos: timing_basis.sample_period_nanos,
                     },
@@ -2282,7 +2279,7 @@ fn build_channel_processing(
             | ComponentTimingAlignment::WithinRepresentationalPrecision => {}
         }
         slice_timing.push(ComponentSliceTimingObservation {
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
             source_first_index: slice.source_first_index,
             window_first_index: slice.window_first_index,
             count: slice.count,
@@ -2312,8 +2309,8 @@ fn build_channel_processing(
         let session_continuity = session_relation(previous, current);
         let encoding_changed =
             previous.admitted_miniseed().encoding() != current.admitted_miniseed().encoding();
-        let previous_id = previous.capture().record_id.clone();
-        let current_id = current.capture().record_id.clone();
+        let previous_id = previous.input_record_id().to_owned();
+        let current_id = current.input_record_id().to_owned();
 
         if let SampleContinuity::Gap { duration_nanos, .. } = sample_continuity {
             reset_reasons.push(ComponentProcessingResetReason::GapInsideWindow {
@@ -2388,7 +2385,7 @@ fn build_channel_processing(
         });
     }
     Ok(ComponentChannelProcessingSummary {
-        representative_capture_record_id: representative.capture().record_id.clone(),
+        representative_capture_record_id: representative.input_record_id().to_owned(),
         timing_basis: timing_basis.clone(),
         slice_timing,
         within_window_boundaries,
@@ -2518,9 +2515,8 @@ impl ComponentAssembler {
                 })
                 .then_with(|| {
                     left.record
-                        .capture()
-                        .record_id
-                        .cmp(&right.record.capture().record_id)
+                        .input_record_id()
+                        .cmp(right.record.input_record_id())
                 })
         });
         // Every unique contributing record, once each. The slices are already
@@ -2530,14 +2526,14 @@ impl ComponentAssembler {
         let mut contributors: Vec<Arc<NormalizedWaveformRecord>> = Vec::new();
         let mut seen_contributors = BTreeSet::new();
         for slice in &window.slices {
-            if seen_contributors.insert(slice.record.capture().record_id.clone()) {
+            if seen_contributors.insert(slice.record.input_record_id().to_owned()) {
                 contributors.push(Arc::clone(&slice.record));
             }
         }
         contributors.sort_by(|left, right| {
             canonical_source(left)
                 .cmp(canonical_source(right))
-                .then_with(|| left.capture().record_id.cmp(&right.capture().record_id))
+                .then_with(|| left.input_record_id().cmp(right.input_record_id()))
         });
 
         // Group the slices by channel. A channel reaching a window through two
@@ -2575,8 +2571,7 @@ impl ComponentAssembler {
             let representative = slices
                 .iter()
                 .find(|slice| {
-                    slice.record().capture().record_id
-                        == processing.representative_capture_record_id
+                    slice.record().input_record_id() == processing.representative_capture_record_id
                 })
                 .map(|slice| Arc::clone(slice.shared_record()))
                 .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
@@ -2601,7 +2596,7 @@ impl ComponentAssembler {
                 true,
             )?;
             for slice in &slices {
-                self.remember_record_id(slice.record().capture().record_id.clone());
+                self.remember_record_id(slice.record().input_record_id().to_owned());
             }
 
             let epoch = representative.metadata().epoch();
@@ -5173,7 +5168,7 @@ mod tests {
         assert!(
             !working
                 .recent_record_ids
-                .contains(&original.capture().record_id)
+                .contains(original.input_record_id())
         );
         let replay = working.ingest(&original, MonotonicTimestamp::from_nanos(20_000_000_000))?;
         assert!(matches!(

@@ -1340,8 +1340,8 @@ impl CausalResponseCorrectionAnalyzer {
             let record = channel
                 .representative()
                 .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
-            if component.normalization.capture_record_id != record.capture().record_id
-                || channel_health.capture_record_id != record.capture().record_id
+            if component.normalization.capture_record_id != record.input_record_id()
+                || channel_health.capture_record_id != record.input_record_id()
                 || component.normalization.canonical_source != canonical_source(record)
                 || channel_health.canonical_source != canonical_source(record)
             {
@@ -1731,7 +1731,7 @@ impl CausalResponseCorrectionAnalyzer {
         let summary = CausalResponseCorrectionChannelSummary {
             schema_version: self.profile.channel_schema(),
             correction_identity: self.profile.identity(),
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
             health_level: health.level,
@@ -1795,7 +1795,7 @@ fn unavailable_channel(
         summary: CausalResponseCorrectionChannelSummary {
             schema_version: profile.channel_schema(),
             correction_identity: profile.identity(),
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
             health_level: health.level,
