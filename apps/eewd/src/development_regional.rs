@@ -11,6 +11,7 @@ mod nowcast;
 mod predecessor;
 mod shadow;
 mod source;
+mod standby;
 pub use predecessor::PredecessorInput;
 
 use std::{
@@ -51,7 +52,9 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::{
     recorded_regional::{
-        DirectMotionSelection, Metadata, SourceSelection, Station, load_snapshots, read_bounded,
+        DirectMotionSelection, Metadata, SourceSelection, Station,
+        failover::{self, ColdFailover},
+        load_snapshots, read_bounded,
     },
     regional_station::{
         RegionalDeliveryDisposition, RegionalStationRuntime, RegionalStationUpdate,
@@ -82,6 +85,8 @@ pub struct RegionalConfig {
     verified_direct_motion: Option<DirectMotionSelection>,
     #[serde(default)]
     verified_source: Option<SourceSelection>,
+    #[serde(default)]
+    verified_standbys: Vec<failover::Replacement>,
 }
 
 #[derive(Deserialize)]
@@ -404,6 +409,24 @@ struct StationRoute {
     generation: Arc<AtomicU64>,
     queue_drops: Arc<AtomicU64>,
     selected_connection: String,
+    standby: Option<Arc<standby::Route>>,
+}
+
+impl StationRoute {
+    fn break_continuity(&self, connection: &str, transport_loss: bool, authority: &Authority) {
+        if let Some(standby) = &self.standby {
+            if let Err(error) = standby.break_continuity(
+                &self.selected_connection,
+                connection,
+                transport_loss,
+                &self.generation,
+            ) {
+                authority.fail(error.to_string());
+            }
+        } else if self.selected_connection == connection {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
 }
 
 struct Delivery {
@@ -411,6 +434,13 @@ struct Delivery {
     receipt: CaptureReceipt,
     enqueued_at: ClockReading,
     generation: u64,
+    standby_generation: Option<u64>,
+}
+
+struct StationStandby {
+    route: Arc<standby::Route>,
+    proof: ColdFailover,
+    observed_generation: u64,
 }
 
 struct StationIngress {
@@ -460,6 +490,7 @@ struct StationWorker {
     reported_motion_failure: bool,
     checkpoint_progress: Option<Value>,
     unknown_tail: Vec<predecessor::UnknownTailFloor>,
+    standby: Option<StationStandby>,
 }
 
 impl StationWorker {
@@ -539,6 +570,53 @@ impl StationWorker {
         );
     }
 
+    fn select_verified_standby(&mut self, lost_generation: u64) -> Result<bool> {
+        let Some(standby) = &mut self.standby else {
+            return Ok(false);
+        };
+        let mut state = standby.route.state()?;
+        if state.selected || state.primary_transport_loss != Some(lost_generation) {
+            return Ok(false);
+        }
+        let next = &standby.route.connection;
+        if state.standby_generation != standby.observed_generation {
+            standby.proof.clear_loss(&self.runtime, next);
+            standby.observed_generation = state.standby_generation;
+        }
+        let primary = self
+            .ingress
+            .get(&self.selected)
+            .context("selected ingress disappeared")?;
+        let alternate = self
+            .ingress
+            .get(next)
+            .context("standby ingress disappeared")?;
+        let mut event = standby.proof.select_live(
+            &mut self.runtime,
+            &self.key,
+            next,
+            (primary.connection.session(), alternate.connection.session()),
+            self.clock.now()?,
+        )?;
+        let selected = event["status"] == "selected";
+        event["loss_generation"] = json!(lost_generation);
+        event["standby_transport_generation"] = json!(state.standby_generation);
+        event["sample_loss"] = json!("unknown");
+        event["warning_capability"] = json!(false);
+        ensure!(
+            self.journal.try_emit(event),
+            "regional standby proof journal unavailable"
+        );
+        state.primary_transport_loss = None;
+        if selected {
+            self.selected.clone_from(next);
+            self.offered_receiver_epochs.clear();
+            state.selected = true;
+            self.observed_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+        Ok(selected)
+    }
+
     fn reset_if_needed(&mut self) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
         if generation != self.observed_generation {
@@ -556,11 +634,16 @@ impl StationWorker {
                     }
                 }
             }
-            self.runtime.invalidate_connection(&self.selected)?;
-            self.observed_generation = generation;
+            if !self.select_verified_standby(generation)? {
+                if let Some(standby) = &mut self.standby {
+                    standby.proof.clear_loss(&self.runtime, &self.selected);
+                }
+                self.runtime.invalidate_connection(&self.selected)?;
+                self.observed_generation = generation;
+            }
             self.reported_motion_failure = false;
             self.counters.generation_resets += 1;
-            let mut event = json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":generation});
+            let mut event = json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":self.observed_generation});
             if self.working_retirement {
                 event["closed_progress_snapshot"] = json!(self.runtime.summaries());
             }
@@ -585,6 +668,21 @@ impl StationWorker {
         if delivery.generation != self.observed_generation {
             self.counters.stale_generation_withheld += 1;
             return Ok(());
+        }
+        if let Some(standby) = &mut self.standby
+            && let Some(offered) = delivery.standby_generation
+        {
+            let current = standby.route.state()?.standby_generation;
+            if offered != current {
+                self.counters.stale_generation_withheld += 1;
+                return Ok(());
+            }
+            if current != standby.observed_generation {
+                standby
+                    .proof
+                    .clear_loss(&self.runtime, &delivery.connection);
+                standby.observed_generation = current;
+            }
         }
         let started = self.clock.now()?;
         let queue_age = started
@@ -623,8 +721,17 @@ impl StationWorker {
             Err(error) => {
                 self.counters.refused_normalizations += 1;
                 self.journal.emit(json!({"record_type":"normalization_refused", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "reason":error.to_string()}));
-                if delivery.connection == self.selected {
+                if let Some(standby) = &self.standby {
+                    standby.route.break_continuity(
+                        &self.selected,
+                        &delivery.connection,
+                        false,
+                        &self.generation,
+                    )?;
+                } else if delivery.connection == self.selected {
                     self.generation.fetch_add(1, Ordering::AcqRel);
+                }
+                if delivery.connection == self.selected {
                     self.reset_if_needed()?;
                 }
                 return Ok(());
@@ -653,6 +760,21 @@ impl StationWorker {
         }
         let normalization = admission.record.summary();
         let record = Arc::new(admission.record);
+        if let Some(standby) = &self.standby
+            && let Some(reason) = standby.proof.withhold(
+                &self.runtime,
+                &self.key,
+                &delivery.connection,
+                &record,
+                &normalization,
+            )?
+        {
+            self.counters.withheld_redundant += 1;
+            self.journal.emit(json!({"record_type":"standby_input_withheld",
+                "connection":delivery.connection,"network":self.key.network(),"station":self.key.station(),
+                "capture":delivery.receipt,"normalization":normalization,"withheld":reason}));
+            return Ok(());
+        }
         let update =
             self.runtime
                 .ingest(&delivery.connection, record.clone(), self.clock.as_ref())?;
@@ -686,6 +808,18 @@ impl StationWorker {
             event["motion_failure"] = json!(reason);
         }
         if self.publish(event, &update.products)? {
+            if let Some(standby) = &mut self.standby
+                && delivery.connection == standby.route.connection
+                && delivery.standby_generation == Some(standby.route.state()?.standby_generation)
+            {
+                standby.proof.observe(
+                    &self.runtime,
+                    &self.key,
+                    &delivery.connection,
+                    &normalization,
+                    update.disposition,
+                );
+            }
             self.offer_source(Some(record), &update);
         }
         Ok(())
@@ -816,11 +950,9 @@ fn dispatch(
 ) {
     journal.emit(json!({"record_type":"capture_event", "connection":id, "capture_event":event}));
     if disrupts_continuity(event) {
-        for route in routes
-            .values()
-            .filter(|route| route.selected_connection == id)
-        {
-            route.generation.fetch_add(1, Ordering::AcqRel);
+        let transport_loss = matches!(event, SeedLinkCaptureEvent::TransportFailure { .. });
+        for route in routes.values() {
+            route.break_continuity(id, transport_loss, &journal.authority);
         }
     }
     if let SeedLinkCaptureEvent::Captured {
@@ -838,17 +970,27 @@ fn dispatch(
         let Ok(enqueued_at) = clock.now() else {
             return;
         };
+        let (generation, standby_generation) = if let Some(standby) = &route.standby {
+            match standby.stamp(id, &route.generation) {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    journal.authority.fail(error.to_string());
+                    return;
+                }
+            }
+        } else {
+            (route.generation.load(Ordering::Acquire), None)
+        };
         let delivery = Delivery {
             connection: id.to_owned(),
             receipt: capture.as_ref().clone(),
             enqueued_at,
-            generation: route.generation.load(Ordering::Acquire),
+            generation,
+            standby_generation,
         };
         if let Err(error) = route.sender.try_send(delivery) {
             route.queue_drops.fetch_add(1, Ordering::AcqRel);
-            if route.selected_connection == id {
-                route.generation.fetch_add(1, Ordering::AcqRel);
-            }
+            route.break_continuity(id, false, &journal.authority);
             let reason = match error {
                 mpsc::error::TrySendError::Full(_) => "station_queue_full",
                 mpsc::error::TrySendError::Closed(_) => {
@@ -891,6 +1033,10 @@ fn validate_shape(config: &RegionalConfig) -> Result<()> {
         config.metadata.iter().all(|m| m.path.is_absolute()),
         "original metadata paths must be absolute"
     );
+    ensure!(
+        config.verified_standbys.len() <= config.stations.len(),
+        "regional standby assignment capacity"
+    );
     Ok(())
 }
 
@@ -905,6 +1051,14 @@ fn prepare(
 ) -> Result<(Vec<PreparedConnection>, Option<Value>)> {
     let working_retirement = options.working_retirement;
     validate_shape(config)?;
+    ensure!(
+        config.verified_standbys.is_empty()
+            || (working_retirement
+                && !options.shadow_dsp
+                && !options.checkpoint
+                && options.predecessor.is_none()),
+        "live standby handover requires verified working ingress without provisional DSP or predecessor state"
+    );
     let mut ids = BTreeSet::new();
     let mut providers = BTreeSet::new();
     let mut endpoints = BTreeSet::new();
@@ -998,6 +1152,36 @@ fn prepare(
                         .any(|s| s.key() == &key)),
             "selected regional connection does not subscribe to the station"
         );
+    }
+    let mut used_standbys = BTreeSet::new();
+    for standby in &config.verified_standbys {
+        let key = SeedLinkStationKey::new(&standby.network, &standby.station)?;
+        ensure!(
+            used_standbys.insert(key.clone()),
+            "duplicate regional standby station"
+        );
+        let station = config
+            .stations
+            .iter()
+            .find(|station| station.network == key.network() && station.station == key.station())
+            .context("regional standby station has no selected ingress")?;
+        ensure!(
+            station.selected_connection != standby.connection,
+            "standby connection must differ from the selected connection"
+        );
+        let session = |id: &str| {
+            groups
+                .iter()
+                .find(|(name, _, _, _)| name == id)
+                .map(|(_, _, profile, _)| profile.session())
+        };
+        failover::validate_replacement_subscriptions(
+            &key,
+            session(&station.selected_connection)
+                .context("regional standby primary unavailable")?,
+            session(&standby.connection).context("regional standby connection unavailable")?,
+        )
+        .map_err(anyhow::Error::msg)?;
     }
     for (_, _, profile, _) in &groups {
         ensure!(
@@ -1164,11 +1348,8 @@ async fn run_connection(
         if let Some(shadow) = &shadow {
             shadow.invalidate_connection(&group.id);
         }
-        for route in routes
-            .values()
-            .filter(|r| r.selected_connection == group.id)
-        {
-            route.generation.fetch_add(1, Ordering::AcqRel);
+        for route in routes.values() {
+            route.break_continuity(&group.id, false, &authority);
         }
     }
     let pipeline =
@@ -1518,6 +1699,10 @@ pub async fn run_with_options(
     if let Some((selection, bytes)) = &source_config {
         header["verified_source"] = source::declaration(selection, bytes);
     }
+    if !config.verified_standbys.is_empty() {
+        header["verified_standbys"] = json!(config.verified_standbys);
+        header["handover_policy"] = json!("verified_cold_standby_v1");
+    }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes = BTreeMap::new();
@@ -1543,6 +1728,14 @@ pub async fn run_with_options(
         } else {
             RegionalStationRuntime::new(assignments, producer.clone())?
         };
+        let standby_route = config
+            .verified_standbys
+            .iter()
+            .find(|standby| standby.network == key.network() && standby.station == key.station())
+            .map(|standby| Arc::new(standby::Route::new(standby.connection.clone())));
+        if standby_route.is_some() {
+            runtime.enable_cold_failover();
+        }
         if let Some(restored) = &restored {
             let progress = restored
                 .stations
@@ -1632,6 +1825,11 @@ pub async fn run_with_options(
                     .cloned()
                     .collect()
             }),
+            standby: standby_route.as_ref().map(|route| StationStandby {
+                route: route.clone(),
+                proof: ColdFailover::default(),
+                observed_generation: 0,
+            }),
         };
         routes.insert(
             wire_station(&key),
@@ -1640,6 +1838,7 @@ pub async fn run_with_options(
                 generation,
                 queue_drops,
                 selected_connection: station.selected_connection.clone(),
+                standby: standby_route,
             },
         );
         workers.push((
@@ -1776,6 +1975,12 @@ pub async fn run_with_options(
     if working_retirement {
         result["schema_version"] = json!("eew.development-regional.result/2");
         result["working_state_policy"] = json!("retire_superseded_metadata_v1");
+    }
+    if !config.verified_standbys.is_empty() {
+        result["handover_policy"] = json!("verified_cold_standby_v1");
+        result["qualification"] = json!(
+            "finite development transport with original capture before station processing; cold handover requires verified overlap for every selected channel; sample loss unknown and host receipt UTC unqualified"
+        );
     }
     if let Some(predecessor) = predecessor_provenance {
         result["schema_version"] = json!("eew.development-regional.result/4");
@@ -2069,6 +2274,7 @@ mod tests {
                     generation: Arc::new(AtomicU64::new(0)),
                     queue_drops: Arc::new(AtomicU64::new(0)),
                     selected_connection: selected.to_owned(),
+                    standby: None,
                 },
             );
         }

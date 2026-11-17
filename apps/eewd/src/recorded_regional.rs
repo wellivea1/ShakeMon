@@ -6,7 +6,7 @@
 
 mod direct_motion;
 pub(crate) use direct_motion::Selection as DirectMotionSelection;
-mod failover;
+pub(crate) mod failover;
 mod policy;
 mod series;
 mod source;

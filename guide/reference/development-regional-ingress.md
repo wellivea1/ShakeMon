@@ -88,6 +88,27 @@ The revising source owner releases terminal working records after constructing
 their final product batch. The journal retains terminal revisions and the
 allocator continues issuing unique event identities.
 
+## Verified cold standby
+
+With `--regional-working-state`, a fresh verified capture can declare one
+standby connection per station. Use the same exact channel subscriptions and
+frame format on the distinct configured provider connections.
+
+```json
+{"verified_standbys":[{"network":"XF","station":"REG01","connection":"provider_b"}]}
+```
+
+An observed transport loss on the selected connection can promote the standby
+if every channel has a verified, compatible copy of the latest selected
+interval. Standby transport loss, dropped inputs or normalization refusal
+invalidate earlier overlap. The journal records the proof or the reason the
+handover was withheld. A selected standby starts fresh signal processing and
+withholds whole inputs that overlap closed sample time. It requires the
+witnessed standby session and metadata pins. The route stays on the standby
+through the rest of the finite run. The option requires verified working
+ingress in a fresh run and excludes provisional DSP and predecessor recovery.
+Sample loss at the handover remains unknown.
+
 ## Descriptor
 
 The strict JSON schema identity is `eew.development-regional/1`. Unknown fields

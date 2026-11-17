@@ -1552,6 +1552,208 @@ async fn finite_provider_workers_keep_all_supported_physical_stations() -> Resul
 }
 
 #[tokio::test]
+async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_overlap()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    for conflicting in [false, true] {
+        let root = TempDir::new()?;
+        let primary = TcpListener::bind("127.0.0.1:0").await?;
+        let standby = TcpListener::bind("127.0.0.1:0").await?;
+        let primary_station = STATIONS[0];
+        let healthy_station = STATIONS[3];
+        let b_port = standby.local_addr()?.port();
+        let path = pooled_descriptor(
+            root.path(),
+            primary.local_addr()?.port(),
+            b_port,
+            &[primary_station, healthy_station],
+            &metadata("2000", "Authored two-provider cold handover"),
+        )?;
+        let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        config["connections"][1]["profiles"]
+            .as_array_mut()
+            .ok_or("standby profiles")?
+            .push(profile(root.path(), "b", primary_station, b_port)?);
+        config["verified_standbys"] =
+            json!([{"network":"XF","station":primary_station,"connection":"b"}]);
+        fs::write(&path, serde_json::to_vec(&config)?)?;
+        replace_profile_limits(
+            &path,
+            "max_duration_millis = 5000",
+            "max_duration_millis = 20000",
+        )?;
+        replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 15000")?;
+
+        let primary_frames = frames(&[primary_station], 2)?;
+        let healthy_frames = frames(&[healthy_station], 2)?;
+        let overlap = CHANNELS
+            .iter()
+            .enumerate()
+            .map(|(ordinal, channel)| {
+                let change = if conflicting && ordinal == 0 { 17 } else { 0 };
+                frame(
+                    primary_station,
+                    channel,
+                    1,
+                    u64::try_from(ordinal)? + 1,
+                    change,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let stale = frame(primary_station, "HHZ", 0, 4, 0)?;
+        let mut future = Vec::new();
+        for second in 2..4 {
+            for (ordinal, channel) in CHANNELS.iter().enumerate() {
+                let sequence = u64::from(second - 2) * 3 + u64::try_from(ordinal)? + 5;
+                future.push(frame(primary_station, channel, second, sequence, 0)?);
+            }
+        }
+        let journal = root.path().join("runs/a/regional.jsonl");
+        let observed = journal.clone();
+        let (stop, shutdown) = watch::channel(false);
+        let peer = tokio::spawn(async move {
+            let ((mut a, _), (mut b, _)) = tokio::try_join!(primary.accept(), standby.accept())?;
+            tokio::try_join!(negotiate(&mut a), negotiate(&mut b))?;
+            for packet in &primary_frames[..3] {
+                a.write_all(packet).await?;
+            }
+            wait_for_station_motion(&observed, &[primary_station]).await?;
+            for packet in &primary_frames[3..] {
+                a.write_all(packet).await?;
+            }
+            let mut progress = StationDeliveryProgress::default();
+            progress.wait(&observed, 6).await?;
+            for packet in healthy_frames[..3].iter().chain(&overlap) {
+                b.write_all(packet).await?;
+            }
+            progress.wait(&observed, 12).await?;
+            a.shutdown().await?;
+            tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    if fs::read_to_string(&observed).is_ok_and(|rows| {
+                        rows.lines()
+                            .any(|line| line.contains("\"record_type\":\"connection_replacement\""))
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .map_err(|_| "observed outage did not produce a standby decision")?;
+            b.write_all(&stale).await?;
+            for packet in future.iter().chain(&healthy_frames[3..]) {
+                b.write_all(packet).await?;
+            }
+            progress
+                .wait(&observed, if conflicting { 22 } else { 21 })
+                .await?;
+            stop.send_replace(true);
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(2), b.read_u8()).await,
+                Ok(Ok(_))
+            ) {
+                return Err("unexpected standby protocol data after stop".into());
+            }
+            Ok::<_, PeerError>(())
+        });
+        let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+        let result = eewd::development_regional::run_with_options(
+            &path,
+            &context,
+            producer()?,
+            Arc::new(SystemClock::new()),
+            shutdown,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                station_motion: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        peer.await?.map_err(|e| e.to_string())?;
+        assert_eq!(result["status"], "stopped", "{result:#}");
+        assert_eq!(result["connections"][0]["read_back_verified_records"], 6);
+        assert_eq!(result["connections"][1]["read_back_verified_records"], 16);
+        let rows = fs::read_to_string(journal)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let handover = rows
+            .iter()
+            .position(|row| row["record_type"] == "connection_replacement")
+            .ok_or("standby decision")?;
+        let event = &rows[handover];
+        assert_eq!(event["station"], primary_station);
+        assert_eq!(event["previous_connection"], "a");
+        assert_eq!(event["replacement_connection"], "b");
+        assert_eq!(event["sample_loss"], "unknown");
+        assert_eq!(event["signal_history_restored"], false);
+        assert!(rows[..handover].iter().any(|row| {
+            row["record_type"] == "capture_event"
+                && row["connection"] == "a"
+                && row["capture_event"]["event"] == "transport_failure"
+        }));
+        let after = &rows[handover + 1..];
+        assert!(after.iter().any(|row| {
+            row["record_type"] == "station_delivery"
+                && row["station"] == healthy_station
+                && row["disposition"] == "processed"
+                && row["generation"] == 0
+        }));
+        let station = result["stations"]
+            .as_array()
+            .ok_or("stations")?
+            .iter()
+            .find(|station| station["station"] == primary_station)
+            .ok_or("standby station")?;
+        if conflicting {
+            assert_eq!(event["status"], "withheld");
+            assert_eq!(event["reason"], "replacement_occurrence_conflicts");
+            assert_eq!(station["selected_connection"], "a");
+            assert!(!after.iter().any(|row| row["station"] == primary_station
+                && row["connection"] == "b"
+                && row["disposition"] == "processed"));
+        } else {
+            assert_eq!(event["status"], "selected");
+            assert_eq!(station["selected_connection"], "b");
+            let proofs = event["channel_proofs"]
+                .as_array()
+                .ok_or("all channel proofs")?;
+            assert_eq!(proofs.len(), 3);
+            for proof in proofs {
+                assert_eq!(
+                    proof["selected"]["sample_bits_sha256"],
+                    proof["replacement"]["sample_bits_sha256"]
+                );
+                assert_eq!(proof["selected"]["provider"], "authored-a");
+                assert_eq!(proof["replacement"]["provider"], "authored-b");
+            }
+            assert!(after.iter().any(|row| {
+                row["record_type"] == "standby_input_withheld"
+                    && row["connection"] == "b"
+                    && row["normalization"]["transport_sequence"] == 4
+                    && row["withheld"]["reason"] == "overlaps_closed_physical_progress"
+            }));
+            assert_eq!(
+                after
+                    .iter()
+                    .filter(|row| {
+                        row["record_type"] == "station_delivery"
+                            && row["station"] == primary_station
+                            && row["connection"] == "b"
+                            && row["disposition"] == "processed"
+                    })
+                    .count(),
+                6
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wire()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;

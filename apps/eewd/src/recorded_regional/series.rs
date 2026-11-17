@@ -212,7 +212,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                     }
                     let mut new_host = RecordedHost::new(topology, producer.clone(), true)?;
                     if allow_cold_failover {
-                        new_host.runtime.enable_recorded_failover();
+                        new_host.runtime.enable_cold_failover();
                         new_host.failover = Some(ColdFailover::default());
                     }
                     if qualified_vertical_counts {

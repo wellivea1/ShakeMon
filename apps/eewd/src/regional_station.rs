@@ -197,7 +197,7 @@ pub struct RegionalStationRuntime {
     stations: BTreeMap<SeedLinkStationKey, Station>,
     last_clock: Option<eew_domain::MonotonicTimestamp>,
     authority_failure: Option<String>,
-    recorded_failover: bool,
+    cold_failover: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -267,7 +267,7 @@ impl RegionalStationRuntime {
             stations,
             last_clock: None,
             authority_failure: None,
-            recorded_failover: false,
+            cold_failover: false,
         })
     }
 
@@ -280,8 +280,8 @@ impl RegionalStationRuntime {
         Self::new_profile(assignments, producer, true)
     }
 
-    pub(crate) fn enable_recorded_failover(&mut self) {
-        self.recorded_failover = true;
+    pub(crate) fn enable_cold_failover(&mut self) {
+        self.cold_failover = true;
     }
 
     pub(crate) fn enable_frame_observations(&mut self) {
@@ -417,13 +417,13 @@ impl RegionalStationRuntime {
             .get(key)
             .ok_or_else(|| anyhow::anyhow!("unknown replacement station"))?;
         ensure!(
-            self.recorded_failover && station.working.is_some() && self.authority_failure.is_none(),
-            "recorded replacement requires healthy working-state authority"
+            self.cold_failover && station.working.is_some() && self.authority_failure.is_none(),
+            "cold replacement requires healthy working-state authority"
         );
         Ok(station.processor.closed_progress()?)
     }
 
-    pub(crate) fn select_recorded_replacement(
+    pub(crate) fn select_cold_replacement(
         &mut self,
         key: &SeedLinkStationKey,
         connection: &str,
@@ -433,8 +433,8 @@ impl RegionalStationRuntime {
             .get_mut(key)
             .ok_or_else(|| anyhow::anyhow!("unknown replacement station"))?;
         ensure!(
-            self.recorded_failover && station.working.is_some() && self.authority_failure.is_none(),
-            "recorded replacement requires healthy working-state authority"
+            self.cold_failover && station.working.is_some() && self.authority_failure.is_none(),
+            "cold replacement requires healthy working-state authority"
         );
         station.invalidate()?;
         station.latest.clear();
@@ -581,7 +581,7 @@ impl RegionalStationRuntime {
                             let observation = station.processor.last_input_observation().cloned();
                             // An old packet on a new transport sequence cannot replace
                             // the actually admitted overlap used to authorize handover.
-                            if !self.recorded_failover
+                            if !self.cold_failover
                                 || (observation.as_ref().is_some_and(|item| {
                                     matches!(
                                         item.disposition,

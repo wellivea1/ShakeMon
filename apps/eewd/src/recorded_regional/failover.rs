@@ -1,4 +1,4 @@
-//! Bounded observation evidence and explicit station handover in recorded series.
+//! Bounded verified overlap evidence for cold regional station handovers.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +7,7 @@ use eew_core::{
     ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord, WaveformNormalizationSummary,
 };
 use eew_domain::UtcTimestamp;
-use eew_ingest::SeedLinkStationKey;
+use eew_ingest::{SeedLinkSessionConfig, SeedLinkStationKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -16,16 +16,16 @@ use crate::regional_station::{RegionalDeliveryDisposition, RegionalStationRuntim
 
 const MAX_CHANNELS: usize = 16;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Replacement {
-    pub(super) network: String,
-    pub(super) station: String,
-    pub(super) connection: String,
+pub(crate) struct Replacement {
+    pub network: String,
+    pub station: String,
+    pub connection: String,
 }
 
 #[derive(Default)]
-pub(super) struct ColdFailover {
+pub(crate) struct ColdFailover {
     // One observation per configured alternative and channel. Only its summary
     // is retained here. The native owner already retains each selected input.
     observations: BTreeMap<(SeedLinkStationKey, String), BTreeMap<String, Comparison>>,
@@ -126,7 +126,7 @@ impl ColdFailover {
         Ok(())
     }
 
-    pub(super) fn observe(
+    pub(crate) fn observe(
         &mut self,
         runtime: &RegionalStationRuntime,
         station: &SeedLinkStationKey,
@@ -170,7 +170,7 @@ impl ColdFailover {
         );
     }
 
-    pub(super) fn withhold(
+    pub(crate) fn withhold(
         &self,
         runtime: &RegionalStationRuntime,
         station: &SeedLinkStationKey,
@@ -263,12 +263,49 @@ impl ColdFailover {
             .selected_connection(&key)
             .context("recorded replacement station disappeared")?
             .to_owned();
+        let proof = self.prove_recorded(topology, runtime, &key, &current, &request.connection);
+        self.apply_selection(runtime, &key, &request.connection, clock, "authored", proof)
+    }
+
+    /// The live caller establishes distinct configured provider/endpoint
+    /// custody and keeps the standby transport generation current.
+    pub(crate) fn select_live(
+        &mut self,
+        runtime: &mut RegionalStationRuntime,
+        station: &SeedLinkStationKey,
+        replacement: &str,
+        sessions: (&SeedLinkSessionConfig, &SeedLinkSessionConfig),
+        clock: ClockReading,
+    ) -> Result<Value> {
+        let proof = self.prove_overlap(runtime, station, replacement, sessions);
+        self.apply_selection(
+            runtime,
+            station,
+            replacement,
+            clock,
+            "component_only",
+            proof,
+        )
+    }
+
+    fn apply_selection(
+        &mut self,
+        runtime: &mut RegionalStationRuntime,
+        key: &SeedLinkStationKey,
+        replacement: &str,
+        clock: ClockReading,
+        evidence_class: &str,
+        proof: std::result::Result<Vec<ChannelProof>, &'static str>,
+    ) -> Result<Value> {
+        let current = runtime
+            .selected_connection(key)
+            .context("replacement station disappeared")?;
         let mut event = json!({
             "record_type": "connection_replacement", "network": key.network(), "station": key.station(),
-            "previous_connection": current, "replacement_connection": request.connection,
-            "processing_clock": clock, "evidence_class": "authored", "signal_history_restored": false,
+            "previous_connection": current, "replacement_connection": replacement,
+            "processing_clock": clock, "evidence_class": evidence_class, "signal_history_restored": false,
         });
-        let proof = match self.prove(topology, runtime, &key, &current, &request.connection) {
+        let proof = match proof {
             Ok(proof) => proof,
             Err(reason) => {
                 event["status"] = json!("withheld");
@@ -276,10 +313,10 @@ impl ColdFailover {
                 return Ok(event);
             }
         };
-        let closed = runtime.closed_progress_for_replacement(&key)?;
+        let closed = runtime.closed_progress_for_replacement(key)?;
         let mut closed_before = self
             .active
-            .get(&key)
+            .get(key)
             .map_or_else(BTreeMap::new, |old| old.closed_before.clone());
         retain_physical_progress(&mut closed_before, &closed)?;
         let witnesses = proof
@@ -291,7 +328,7 @@ impl ColdFailover {
                 )
             })
             .collect();
-        runtime.select_recorded_replacement(&key, &request.connection)?;
+        runtime.select_cold_replacement(key, replacement)?;
         self.active.insert(
             key.clone(),
             ReplacementBasis {
@@ -299,20 +336,20 @@ impl ColdFailover {
                 closed_before,
             },
         );
-        self.observations.retain(|(station, _), _| *station != key);
+        self.observations.retain(|(station, _), _| station != key);
         event["status"] = json!("selected");
         event["channel_proofs"] = json!(proof);
         event["original_closed_progress"] = json!(closed);
         Ok(event)
     }
 
-    pub(super) fn clear_loss(&mut self, runtime: &RegionalStationRuntime, connection: &str) {
+    pub(crate) fn clear_loss(&mut self, runtime: &RegionalStationRuntime, connection: &str) {
         self.observations.retain(|(station, alternate), _| {
             alternate != connection && runtime.selected_connection(station) != Some(connection)
         });
     }
 
-    fn prove(
+    fn prove_recorded(
         &self,
         topology: &Topology,
         runtime: &RegionalStationRuntime,
@@ -333,29 +370,26 @@ impl ColdFailover {
         {
             return Err("replacement_connection_aliases_selected_delivery");
         }
-        let selectors = |id| {
-            topology.connections.get(id).and_then(|(_, ingress)| {
-                ingress
-                    .session()
-                    .subscriptions()
-                    .iter()
-                    .find(|row| row.key() == station)
-                    .map(|row| {
-                        (
-                            ingress.session().protocol(),
-                            row.selectors().iter().collect::<BTreeSet<_>>(),
-                        )
-                    })
-            })
-        };
-        let from = selectors(current).ok_or("selected_subscription_unavailable")?;
-        if selectors(alternate).as_ref() != Some(&from) {
-            return Err("replacement_subscriptions_differ");
-        }
+        self.prove_overlap(
+            runtime,
+            station,
+            alternate,
+            (primary.session(), alternative.session()),
+        )
+    }
+
+    fn prove_overlap(
+        &self,
+        runtime: &RegionalStationRuntime,
+        station: &SeedLinkStationKey,
+        alternate: &str,
+        (primary, replacement): (&SeedLinkSessionConfig, &SeedLinkSessionConfig),
+    ) -> std::result::Result<Vec<ChannelProof>, &'static str> {
+        let expected_channels = validate_replacement_subscriptions(station, primary, replacement)?;
         let selected = runtime
             .latest_selected_inputs(station)
             .ok_or("selected_overlap_unproved")?;
-        if selected.len() != from.1.len() {
+        if selected.len() != expected_channels {
             return Err("selected_overlap_unproved");
         }
         let seen = self
@@ -390,6 +424,30 @@ impl ColdFailover {
         }
         Ok(proof)
     }
+}
+
+pub(crate) fn validate_replacement_subscriptions(
+    station: &SeedLinkStationKey,
+    primary: &SeedLinkSessionConfig,
+    replacement: &SeedLinkSessionConfig,
+) -> std::result::Result<usize, &'static str> {
+    let selectors = |session: &SeedLinkSessionConfig| {
+        session
+            .subscriptions()
+            .iter()
+            .find(|row| row.key() == station)
+            .map(|row| row.selectors().iter().cloned().collect::<BTreeSet<_>>())
+    };
+    let from = selectors(primary).ok_or("selected_subscription_unavailable")?;
+    if primary.protocol() != replacement.protocol()
+        || selectors(replacement).as_ref() != Some(&from)
+    {
+        return Err("replacement_subscriptions_differ");
+    }
+    if from.len() > MAX_CHANNELS {
+        return Err("replacement_subscription_channel_capacity");
+    }
+    Ok(from.len())
 }
 
 fn retain_physical_progress(
