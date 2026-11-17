@@ -571,7 +571,7 @@ where
                 return GuardedAwait::DurationLimit;
             }
             _ = timers.capacity_interval.tick() => {
-                match guard.check_storage(summary.captured_frames) {
+                match guard.check_storage(summary.captured_frames, timers.deadline).await {
                     Ok(check) => {
                         if let Some(reason) = record_storage_check(
                             summary,
@@ -699,6 +699,7 @@ where
 {
     run_seedlink_capture_inner(
         profile,
+        pipeline,
         pipeline.clone(),
         clock,
         safety,
@@ -735,6 +736,7 @@ where
         .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
     run_seedlink_capture_inner(
         profile,
+        pipeline,
         pipeline.clone(),
         clock,
         SeedLinkCaptureRunSafety::new(policy, storage_monitor),
@@ -765,6 +767,7 @@ where
     run_regional_capture(
         configs,
         format,
+        pipeline,
         pipeline.clone(),
         clock,
         storage_monitor,
@@ -806,6 +809,7 @@ where
     run_regional_capture(
         configs,
         format,
+        pipeline,
         sink,
         clock,
         storage_monitor,
@@ -815,9 +819,11 @@ where
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_regional_capture(
     configs: &[crate::ValidatedConfig],
     format: crate::DevelopmentSeedLinkFormat,
+    pipeline: &PipelineClient,
     sink: impl AcquisitionCaptureSink,
     clock: &dyn Clock,
     storage_monitor: Arc<dyn CaptureStorageMonitor>,
@@ -830,6 +836,7 @@ async fn run_regional_capture(
         .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
     run_seedlink_capture_inner(
         &profile,
+        pipeline,
         sink,
         clock,
         SeedLinkCaptureRunSafety::new(policy, storage_monitor),
@@ -844,6 +851,7 @@ async fn run_regional_capture(
 #[allow(clippy::too_many_arguments)]
 async fn run_seedlink_capture_inner<F>(
     profile: &ValidatedSeedLinkProvider,
+    pipeline: &PipelineClient,
     mut capture_sink: impl AcquisitionCaptureSink,
     clock: &dyn Clock,
     safety: SeedLinkCaptureRunSafety,
@@ -859,7 +867,16 @@ where
         return Err(AcquisitionError::DevelopmentConfigurationRequired);
     }
     let policy = safety.policy;
-    let (mut guard, preflight) = CaptureRunGuard::start(policy, safety.storage_monitor)?;
+    let observation_limit = if development {
+        policy
+            .max_duration()
+            .min(crate::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT)
+    } else {
+        policy.max_duration()
+    };
+    let (mut guard, preflight) =
+        CaptureRunGuard::start_queued(policy, safety.storage_monitor, pipeline, observation_limit)
+            .await?;
     let mut summary =
         SeedLinkCaptureSummary::new(policy, profile.reconnect().maximum_attempts(), preflight);
     if development {
@@ -1249,11 +1266,15 @@ where
                 field: "original_payload_bytes",
             }
         })?;
-        let check = match guard.project_record(
-            summary.captured_frames,
-            summary.captured_original_payload_bytes,
-            frame.raw_bytes().len(),
-        ) {
+        let check = match guard
+            .project_record(
+                summary.captured_frames,
+                summary.captured_original_payload_bytes,
+                frame.raw_bytes().len(),
+                timers.deadline,
+            )
+            .await
+        {
             Ok(check) => check,
             Err(error) => {
                 let reason = record_probe_failure(summary, &error, "before_record", observe);
@@ -1395,7 +1416,10 @@ where
                 capture: Box::new(capture),
             });
         }
-        match guard.check_storage(summary.captured_frames) {
+        match guard
+            .check_storage(summary.captured_frames, timers.deadline)
+            .await
+        {
             Ok(check) => {
                 if let Some(reason) =
                     record_storage_check(summary, guard, check, "after_capture", observe)
@@ -2500,6 +2524,89 @@ mod tests {
         assert_eq!(
             verify_capture_directory(storage.as_ref())?[0].receipt(),
             &committed
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_storage_preflight_leaves_the_shared_executor_responsive()
+    -> Result<(), Box<dyn Error>> {
+        use std::{sync::mpsc, thread};
+        struct HeldProbe {
+            entered: mpsc::Sender<()>,
+            gate: Mutex<mpsc::Receiver<()>>,
+        }
+        impl CaptureStorageMonitor for HeldProbe {
+            fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+                self.entered.send(()).unwrap_or(());
+                self.gate
+                    .lock()
+                    .expect("test probe lock")
+                    .recv()
+                    .unwrap_or(());
+                Err(CaptureError::StorageFailure {
+                    operation: "authored_preflight",
+                    message: "injected storage refusal".to_owned(),
+                })
+            }
+        }
+        let dir = TempDir::new()?;
+        let config = validated_config(dir.path())?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(dir.path())?);
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let monitor = Arc::new(HeldProbe {
+            entered,
+            gate: Mutex::new(gate),
+        });
+        let (wake, request) = tokio::sync::oneshot::channel::<()>();
+        let (heartbeat, observed) = mpsc::channel();
+        let owner = thread::spawn(move || -> Result<(), String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            runtime.block_on(async {
+                let profile = config.provider().seedlink().ok_or("provider")?;
+                let policy = *config.capture_run_policy().ok_or("run policy")?;
+                let pipeline =
+                    GroundworkPipeline::start(storage, 1, 8192).map_err(|e| e.to_string())?;
+                let client = pipeline.client();
+                let clock = clock().map_err(|e| e.to_string())?;
+                let (_stop, shutdown) = watch::channel(false);
+                let mut contacted = false;
+                let capture = run_seedlink_capture(
+                    profile,
+                    &client,
+                    &clock,
+                    SeedLinkCaptureRunSafety::new(policy, monitor),
+                    SeedLinkCaptureLimit::continuous(),
+                    shutdown,
+                    |event| {
+                        contacted |=
+                            matches!(event, SeedLinkCaptureEvent::ConnectionAttempted { .. })
+                    },
+                );
+                let pulse = async {
+                    request.await.map_err(|e| e.to_string())?;
+                    heartbeat.send(()).map_err(|e| e.to_string())
+                };
+                let (result, pulse) = tokio::join!(capture, pulse);
+                pulse?;
+                assert!(matches!(result, Err(AcquisitionError::RunSafety(_))));
+                assert!(!contacted);
+                pipeline.shutdown().await.map_err(|e| e.to_string())?;
+                Ok(())
+            })
+        });
+        let entered = started.recv_timeout(Duration::from_secs(5)).is_ok();
+        wake.send(()).unwrap_or(());
+        let responsive = entered && observed.recv_timeout(Duration::from_secs(2)).is_ok();
+        drop(release);
+        owner.join().map_err(|_| "runtime owner panicked")??;
+        assert!(
+            responsive,
+            "a storage snapshot blocked unrelated work on the acquisition runtime"
         );
         Ok(())
     }

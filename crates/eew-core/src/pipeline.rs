@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use eew_capture::{
-    CaptureError, CaptureReceipt, CaptureStorage, CaptureWriter, MAX_CAPTURE_PAYLOAD_BYTES,
+    CaptureError, CaptureReceipt, CaptureStorage, CaptureStorageMonitor, CaptureStorageSnapshot,
+    CaptureWriter, MAX_CAPTURE_PAYLOAD_BYTES,
 };
 use eew_domain::RawTransportRecord;
 use thiserror::Error;
@@ -169,6 +170,14 @@ impl PipelineError {
     }
 }
 
+enum StorageWork {
+    Capture(CaptureWork),
+    Observe {
+        monitor: Arc<dyn CaptureStorageMonitor>,
+        response: oneshot::Sender<Result<CaptureStorageSnapshot, CaptureError>>,
+    },
+}
+
 struct CaptureWork {
     record: Arc<RawTransportRecord>,
     response: oneshot::Sender<Result<CaptureReceipt, PipelineError>>,
@@ -250,7 +259,7 @@ impl PreparedCaptureAttempt {
 /// Cloneable explicit handle for non-blocking bounded submission.
 #[derive(Clone)]
 pub struct PipelineClient {
-    sender: Arc<Mutex<Option<mpsc::Sender<CaptureWork>>>>,
+    sender: Arc<Mutex<Option<mpsc::Sender<StorageWork>>>>,
     capacity: usize,
     max_payload_bytes: usize,
     health: Arc<Mutex<HealthState>>,
@@ -299,25 +308,48 @@ impl PipelineClient {
             .health
             .lock()
             .map_err(|_| PipelineError::HealthPoisoned)?;
+        self.try_send(StorageWork::Capture(message))?;
+        health.accepted = health.accepted.saturating_add(1);
+        Ok(receiver)
+    }
+
+    fn try_send(&self, work: StorageWork) -> Result<(), PipelineError> {
         let gate = self
             .sender
             .lock()
             .map_err(|_| PipelineError::SubmissionPoisoned)?;
         let sender = gate.as_ref().ok_or(PipelineError::ChannelClosed)?;
-        match sender.try_send(message) {
-            Ok(()) => {
-                health.accepted = health.accepted.saturating_add(1);
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                return Err(PipelineError::Backpressure {
-                    capacity: self.capacity,
-                });
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(PipelineError::ChannelClosed);
-            }
+        sender.try_send(work).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => PipelineError::Backpressure {
+                capacity: self.capacity,
+            },
+            mpsc::error::TrySendError::Closed(_) => PipelineError::ChannelClosed,
+        })
+    }
+
+    /// Inventory shares the raw writer's ordering, storage authority and
+    /// bounded queue. A missed observation cannot authorize a new write.
+    pub(crate) async fn snapshot_before(
+        &self,
+        monitor: Arc<dyn CaptureStorageMonitor>,
+        deadline: tokio::time::Instant,
+    ) -> Result<CaptureStorageSnapshot, CaptureError> {
+        let failure = |message: String| CaptureError::StorageFailure {
+            operation: "capture_storage_observation",
+            message,
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(failure("storage observation deadline expired".to_owned()));
         }
-        Ok(receiver)
+        let (response, result) = oneshot::channel();
+        self.try_send(StorageWork::Observe { monitor, response })
+            .map_err(|error| failure(error.to_string()))?;
+        let result = tokio::time::timeout_at(deadline, result).await;
+        match result {
+            Ok(Ok(snapshot)) if tokio::time::Instant::now() < deadline => snapshot,
+            Ok(Err(_)) => Err(failure("storage observer closed".to_owned())),
+            _ => Err(failure("storage observation deadline expired".to_owned())),
+        }
     }
 
     /// Returns a local health snapshot without exposing mutable state.
@@ -438,11 +470,20 @@ impl GroundworkPipeline {
 }
 
 fn run_worker(
-    mut receiver: mpsc::Receiver<CaptureWork>,
+    mut receiver: mpsc::Receiver<StorageWork>,
     writer: CaptureWriter,
     health: Arc<Mutex<HealthState>>,
 ) -> Result<(), PipelineError> {
-    while let Some(CaptureWork { record, response }) = receiver.blocking_recv() {
+    while let Some(work) = receiver.blocking_recv() {
+        let CaptureWork { record, response } = match work {
+            StorageWork::Capture(work) => work,
+            StorageWork::Observe { monitor, response } => {
+                if !response.is_closed() {
+                    response.send(monitor.snapshot()).unwrap_or(());
+                }
+                continue;
+            }
+        };
         let identity = record.metadata().identity();
         let result = writer.capture(&record).map_err(PipelineError::from);
         {
