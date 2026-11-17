@@ -54,3 +54,20 @@ hello/snapshot/delta reducer reconstructs current state and preserves product
 revisions, cancellation/expiry and scientific clock meanings. Old connection
 frames cannot satisfy the new challenge. Key rotation/revocation is explicit pin
 configuration and reconnect; automated trust promotion remains open.
+
+## Headless experimental decision receiver
+
+`eewctl decision receive-shadow --trusted-key PUBLIC_HEX --output NEW_PRIVATE_JSONL`
+opens the platform-local endpoint. Use `--endpoint` for a named local test server.
+The receiver runs in its own process. Its transcript retains each fresh session
+challenge, original authenticated carrier, receipt and admission clocks, and the
+coherent logical cut. Matching original site-policy previews and evaluation
+history are validated before reporting evaluation custody. Decision heads retain
+their recorded audit clocks. The signed transport lease uses receiver host clocks.
+
+The default exits after the first coherent state update. Set `--maximum-updates`,
+`--maximum-sessions`, `--deadline-millis`, and `--maximum-output-bytes` for a
+bounded inspection. A disconnect withdraws session availability. Reconnect
+uses a fresh challenge and snapshot. A terminal transcript record reports the
+number of observed updates and whether the requested count was reached. A
+partial transcript from an interrupted process only attests to its retained prefix.

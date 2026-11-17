@@ -1,0 +1,453 @@
+//! Headless, authenticated observer of recorded experimental decision states.
+
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::Args;
+use eew_backend::{
+    client_hello,
+    frame::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame},
+    site::policy::{EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview},
+};
+use eew_core::{Clock, SystemClock};
+use eew_protocol::{
+    BuildIdentity, ClientReducer, Lifecycle, Limits, LogicalMessage, OpaqueId, PROTOCOL_VERSION,
+    ProductKind, ProtocolTimestamp,
+    signed::{
+        ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
+        VerifiedMessage, signed_frame_limit,
+    },
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::{Instant, timeout_at},
+};
+
+#[derive(Debug, Args)]
+pub(crate) struct Options {
+    /// Platform-local daemon endpoint. Defaults to the current user's endpoint.
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Original 32-byte Ed25519 public key in lowercase hexadecimal.
+    #[arg(long)]
+    trusted_key: String,
+    /// New private JSONL transcript, including original authenticated messages.
+    #[arg(long)]
+    output: PathBuf,
+    /// Finish after this many coherent signed snapshots or advancing deltas.
+    #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..=4096))]
+    maximum_updates: u32,
+    #[arg(long, default_value_t=3, value_parser=clap::value_parser!(u32).range(1..=32))]
+    maximum_sessions: u32,
+    #[arg(long,default_value_t=30_000,value_parser=clap::value_parser!(u64).range(100..=600_000))]
+    deadline_millis: u64,
+    #[arg(long,default_value_t=67_108_864,value_parser=clap::value_parser!(u64).range(8192..=268_435_456))]
+    maximum_output_bytes: u64,
+}
+
+struct Transcript {
+    file: File,
+    bytes: u64,
+    limit: u64,
+    exhausted: bool,
+    write_failed: bool,
+}
+impl Transcript {
+    fn record(&mut self, row: &Value, terminal: bool) -> Result<()> {
+        let mut bytes = serde_json::to_vec(row)?;
+        bytes.push(b'\n');
+        let next = self
+            .bytes
+            .checked_add(u64::try_from(bytes.len())?)
+            .context("transcript length")?;
+        let budget = if terminal {
+            self.limit
+        } else {
+            self.limit - 4096
+        };
+        if next > budget {
+            self.exhausted = true;
+            bail!("shadow receiver transcript byte ceiling");
+        }
+        self.file
+            .write_all(&bytes)
+            .inspect_err(|_| self.write_failed = true)?;
+        self.bytes = next;
+        Ok(())
+    }
+}
+
+const LIMITS: Limits = Limits {
+    maximum_message_bytes: DEFAULT_MAX_FRAME_BYTES as u64,
+    maximum_snapshot_products: 10_000,
+    maximum_delta_changes: 1024,
+    maximum_waveform_viewport_samples: 262_144,
+    journal_capacity: 100_000,
+    maximum_monitored_sites: 32,
+};
+
+fn receive_clock(clock: &SystemClock) -> Result<ReceiveClock> {
+    let reading = clock.now()?;
+    Ok(ReceiveClock {
+        utc: ProtocolTimestamp::from_utc(reading.utc.utc()),
+        monotonic: reading.monotonic,
+    })
+}
+
+#[cfg(windows)]
+async fn connect(endpoint: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    ensure!(
+        endpoint.starts_with(r"\\.\pipe\"),
+        "expected a local Windows named pipe"
+    );
+    Ok(tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?)
+}
+#[cfg(unix)]
+async fn connect(endpoint: &str) -> Result<tokio::net::UnixStream> {
+    ensure!(
+        std::path::Path::new(endpoint).is_absolute(),
+        "expected an absolute local Unix socket path"
+    );
+    Ok(tokio::net::UnixStream::connect(endpoint).await?)
+}
+
+fn decision_cut(reducer: &ClientReducer) -> Result<Vec<Value>> {
+    let mut cuts = Vec::new();
+    for envelope in reducer.current_of_kind(ProductKind::ExperimentalDecision) {
+        if envelope.payload_schema_version != PREVIEW_SCHEMA {
+            continue;
+        }
+        let preview: PolicyPreview = serde_json::from_value(envelope.payload.clone())?;
+        ensure!(
+            envelope.lifecycle == Lifecycle::Active
+                && envelope.product_id.as_str() == preview.product_id
+                && envelope.revision.get() == preview.revision
+                && envelope.producer.configuration_sha256.to_hex() == preview.configuration_sha256
+                && envelope.created_utc == envelope.effective_utc
+                && envelope.effective_utc.unix_nanos() == preview.evaluated_unix_nanos
+                && envelope.expiry_utc.is_none(),
+            "policy preview envelope identity or audit time mismatch"
+        );
+        let owner = preview.recorded_owner()?;
+        let suffix = preview
+            .product_id
+            .strip_prefix("site-policy-preview/")
+            .context("preview authority")?;
+        let id = OpaqueId::new(
+            "evaluation history",
+            format!("site-policy-evaluations/{suffix}"),
+        )?;
+        let companion = reducer.get(&id);
+        let matched = companion.filter(|p| {
+            p.payload_schema_version == EVALUATIONS_SCHEMA
+                && p.payload["preview_revision"].as_u64() == Some(preview.revision)
+        });
+        let custody = match (owner.as_ref(), matched) {
+            (Some(_), Some(original)) => {
+                let history = EvaluationHistory::from_envelope(original, &preview)?;
+                if history.missing_evaluation_sha256.is_empty() {
+                    "complete"
+                } else {
+                    "missing_evaluations"
+                }
+            }
+            (Some(_), None) => "awaiting_matching_history",
+            (None, _) => "unevaluated",
+        };
+        let heads:Vec<_>=owner.as_ref().into_iter().flat_map(|o|o.records()).map(|r|json!({
+            "identity":r.identity,"state":r.state,"action":r.action,"cause":r.cause,
+            "recorded_generated_at_monotonic":r.generated_at_monotonic,
+            "recorded_expires_at_monotonic":r.expires_at_monotonic,"recorded_clock_epoch_sha256":r.clock_epoch_sha256
+        })).collect();
+        cuts.push(json!({"product_id":envelope.product_id,"revision":envelope.revision,"recorded_replay_nanos":preview.evaluated_replay_nanos,
+            "recorded_unix_nanos":preview.evaluated_unix_nanos,"evaluation_custody":custody,"recorded_heads":heads}));
+    }
+    Ok(cuts)
+}
+
+struct LastCut {
+    service: OpaqueId,
+    epoch: OpaqueId,
+    sequence: eew_protocol::Sequence,
+    policy_digest: [u8; 32],
+}
+
+impl LastCut {
+    fn read(reducer: &ClientReducer) -> Result<Self> {
+        let mut digest = Sha256::new();
+        for envelope in reducer
+            .products()
+            .into_iter()
+            .filter(|p| p.product_kind == ProductKind::ExperimentalDecision)
+        {
+            serde_json::to_writer(&mut digest, envelope)?;
+            digest.update([0]);
+        }
+        Ok(Self {
+            service: reducer
+                .service_instance_id()
+                .context("missing service identity")?
+                .clone(),
+            epoch: reducer
+                .stream_epoch()
+                .context("missing stream epoch")?
+                .clone(),
+            sequence: reducer.applied_sequence(),
+            policy_digest: digest.finalize().into(),
+        })
+    }
+    fn relation(&self, prior: Option<&Self>, snapshot: bool) -> Result<&'static str> {
+        let Some(prior) = prior else {
+            return Ok("initial_snapshot");
+        };
+        if self.service != prior.service || self.epoch != prior.epoch {
+            ensure!(snapshot, "new authority requires a snapshot");
+            return Ok("new_authority_snapshot");
+        }
+        ensure!(
+            self.sequence >= prior.sequence,
+            "same-authority logical cut moved backwards"
+        );
+        if self.sequence == prior.sequence {
+            ensure!(
+                self.policy_digest == prior.policy_digest,
+                "conflicting policy at the same logical cut"
+            );
+            return Ok("same_cut_reconstructed");
+        }
+        Ok(if snapshot {
+            "later_snapshot"
+        } else {
+            "advancing_delta"
+        })
+    }
+}
+struct Observer<'a> {
+    options: &'a Options,
+    transcript: Transcript,
+    clock: SystemClock,
+    pin: TrustedBackendKey,
+    deadline: Instant,
+    sessions: u32,
+    updates: u32,
+    last_cut: Option<LastCut>,
+}
+impl Observer<'_> {
+    async fn session<S: AsyncRead + AsyncWrite + Unpin>(&mut self, mut stream: S) -> Result<()> {
+        let at = receive_clock(&self.clock)?;
+        let build = BuildIdentity {
+            build_id: OpaqueId::new("build_id", "eewctl.shadow-receiver")?,
+            commit_sha: "0".repeat(40),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            target: std::env::consts::ARCH.to_owned(),
+            dirty: true,
+        };
+        let mut hello = client_hello(
+            "eewctl.shadow-receiver",
+            build,
+            at.utc,
+            u64::from(DEFAULT_MAX_FRAME_BYTES),
+        )?;
+        hello
+            .supported_product_schema_versions
+            .extend([PREVIEW_SCHEMA.to_owned(), EVALUATIONS_SCHEMA.to_owned()]);
+        let request = SignedSessionRequest::new(hello)?;
+        let mut verifier = SignedReceiver::new(
+            vec![self.pin.clone()],
+            request.session_nonce,
+            DEFAULT_MAX_FRAME_BYTES,
+        )?;
+        self.transcript.record(
+            &json!({"record_type":"session_request","session":self.sessions,"request":request}),
+            false,
+        )?;
+        timeout_at(
+            self.deadline,
+            write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES),
+        )
+        .await??;
+        let mut identity = None;
+        let mut reducer = ClientReducer::new(LIMITS);
+        let mut expires = self.deadline.min(Instant::now() + Duration::from_secs(5));
+        let mut duplicates = 0_u32;
+        while self.updates < self.options.maximum_updates {
+            let signed: SignedMessage = timeout_at(
+                expires,
+                read_frame(&mut stream, signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?),
+            )
+            .await
+            .context("signed receive deadline or transport lease expired")??;
+            let receipt = receive_clock(&self.clock)?;
+            let message = match verifier.verify(&signed, receipt)? {
+                VerifiedMessage::New(value) => {
+                    duplicates = 0;
+                    *value
+                }
+                VerifiedMessage::Duplicate => {
+                    duplicates += 1;
+                    ensure!(duplicates <= 16, "consecutive signed retry limit");
+                    self.transcript.record(&json!({"record_type":"duplicate","session":self.sessions,"signed_sequence":signed.sequence,
+                        "receipt_utc":receipt.utc,"receipt_monotonic":receipt.monotonic}),false)?;
+                    continue;
+                }
+            };
+            let mut adopted = false;
+            match &message {
+                LogicalMessage::ServerHello(hello) if identity.is_none() => {
+                    hello.validate()?;
+                    ensure!(
+                        request.hello.selects(hello)
+                            && hello.selected_protocol_version == PROTOCOL_VERSION,
+                        "unsupported signed server version"
+                    );
+                    identity = Some((
+                        hello.service_instance_id.clone(),
+                        hello.stream_epoch.clone(),
+                    ));
+                }
+                LogicalMessage::Snapshot(snapshot) => {
+                    ensure!(
+                        identity.as_ref().is_some_and(|(instance, epoch)| instance
+                            == &snapshot.service_instance_id
+                            && epoch == &snapshot.stream_epoch),
+                        "snapshot differs from authenticated hello"
+                    );
+                    ensure!(
+                        snapshot.sequence >= reducer.applied_sequence(),
+                        "snapshot moved backwards"
+                    );
+                    reducer.apply_snapshot(snapshot)?;
+                    adopted = true;
+                }
+                LogicalMessage::Delta(delta) => {
+                    let prior = reducer.applied_sequence();
+                    reducer.apply_delta(delta)?;
+                    adopted = reducer.applied_sequence() != prior;
+                }
+                _ => bail!("unexpected message in read-only signed shadow session"),
+            }
+            let next_cut = adopted.then(|| LastCut::read(&reducer)).transpose()?;
+            let relation = next_cut
+                .as_ref()
+                .map(|cut| {
+                    cut.relation(
+                        self.last_cut.as_ref(),
+                        matches!(message, LogicalMessage::Snapshot(_)),
+                    )
+                })
+                .transpose()?;
+            let decisions = if adopted {
+                decision_cut(&reducer)?
+            } else {
+                Vec::new()
+            };
+            let completed = receive_clock(&self.clock)?;
+            completed.validate_window(signed.issued_utc, signed.expires_utc, Some(receipt))?;
+            let remaining = u64::try_from(
+                i128::from(signed.expires_utc.unix_nanos())
+                    - i128::from(completed.utc.unix_nanos()),
+            )?;
+            expires = self
+                .deadline
+                .min(Instant::now() + Duration::from_nanos(remaining));
+            self.transcript.record(&json!({"record_type":"authenticated_message","session":self.sessions,
+                "receipt_utc":receipt.utc, "receipt_monotonic":receipt.monotonic,"admission_utc":completed.utc,
+                "admission_monotonic":completed.monotonic,"wire":signed,"adopted":adopted,"logical_sequence":reducer.applied_sequence(),
+                "continuity":relation,"recorded_policy":decisions}),false)?;
+            if let Some(cut) = next_cut {
+                self.updates += 1;
+                self.last_cut = Some(cut);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn run(options: &Options) -> Result<Value> {
+    let pin = TrustedBackendKey::from_hex(&options.trusted_key)?;
+    let endpoint = match &options.endpoint {
+        Some(endpoint) => endpoint.clone(),
+        None => eew_backend::local_endpoint::default_endpoint()?,
+    };
+    let mut open = OpenOptions::new();
+    open.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let file = open
+        .open(&options.output)
+        .context("create new private receiver transcript")?;
+    let mut observer = Observer {
+        options,
+        transcript: Transcript {
+            file,
+            bytes: 0,
+            limit: options.maximum_output_bytes,
+            exhausted: false,
+            write_failed: false,
+        },
+        clock: SystemClock::new(),
+        pin,
+        deadline: Instant::now() + Duration::from_millis(options.deadline_millis),
+        sessions: 0,
+        updates: 0,
+        last_cut: None,
+    };
+    observer.transcript.record(&json!({"record_type":"receiver_started","trusted_public_key":options.trusted_key,
+        "clock_boundary":"signed transport freshness on receiver host clocks; decision states retain their original audit clocks",
+        "warning_capability":false,"protective_action_capability":false}),false)?;
+    let mut last_error = None;
+    while observer.sessions < options.maximum_sessions
+        && Instant::now() < observer.deadline
+        && observer.updates < options.maximum_updates
+    {
+        observer.sessions += 1;
+        let result = match timeout_at(observer.deadline, connect(&endpoint)).await {
+            Ok(Ok(stream)) => observer.session(stream).await,
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = result {
+            if observer.transcript.write_failed {
+                return Err(error.context("receiver transcript write failed"));
+            }
+            let reason = format!("{error:#}").chars().take(500).collect::<String>();
+            last_error = Some(reason.clone());
+            if observer.transcript.exhausted {
+                break;
+            }
+            if let Err(error)=observer.transcript.record(&json!({"record_type":"session_unavailable","session":observer.sessions,"reason":reason}),false) {
+                if observer.transcript.exhausted {last_error=Some(error.to_string());break;}
+                return Err(error);
+            }
+            if observer.sessions < options.maximum_sessions {
+                tokio::time::sleep_until(
+                    observer
+                        .deadline
+                        .min(Instant::now() + Duration::from_millis(100)),
+                )
+                .await;
+            }
+        }
+    }
+    let complete = observer.updates == options.maximum_updates;
+    let summary = json!({"record_type":"receiver_stopped","sessions":observer.sessions,"state_updates":observer.updates,
+        "requested_updates":options.maximum_updates,"complete":complete,"last_session_failure":last_error,
+        "warning_capability":false,"protective_action_capability":false});
+    observer.transcript.record(&summary, true)?;
+    observer.transcript.file.sync_all()?;
+    ensure!(
+        complete,
+        "signed receiver ended before the requested cut count: {summary}"
+    );
+    Ok(summary)
+}

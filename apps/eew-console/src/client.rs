@@ -698,21 +698,10 @@ impl ReceivedMessage {
         let Some((issued, expires, prior)) = self.signed_window else {
             return Ok(());
         };
-        let elapsed = now
-            .monotonic
-            .nanos()
-            .checked_sub(prior.monotonic.nanos())
-            .ok_or("signed-message admission clock moved backwards")?;
-        let wall = i128::from(now.utc.unix_nanos()) - i128::from(prior.utc.unix_nanos());
-        if now.utc < issued
-            || now.utc >= expires
-            || (wall - i128::from(elapsed)).abs() > 1_000_000_000
-        {
-            return Err(
-                "signed message expired or clock changed before reducer admission".to_owned(),
-            );
-        }
-        Ok(())
+        now.validate_window(issued, expires, Some(prior))
+            .map_err(|_| {
+                "signed message expired or clock changed before reducer admission".to_owned()
+            })
     }
 }
 struct AuthenticationClock {

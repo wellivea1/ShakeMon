@@ -55,6 +55,7 @@ const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
 mod decision_content;
 mod decision_events;
 mod development_signing;
+mod shadow_receiver;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -146,6 +147,8 @@ enum LifecycleCommand {
 
 #[derive(Debug, Subcommand)]
 enum DecisionCommand {
+    /// Receive authenticated experimental decision cuts over a platform-local connection.
+    ReceiveShadow(shadow_receiver::Options),
     /// Bind all retained decision event references to anchored retained event revisions.
     VerifyEvents {
         #[command(flatten)]
@@ -681,6 +684,18 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
     let context = ConfigValidationContext::from_process(repository_root)?;
     match &cli.command {
         Command::DevelopmentSigningKey { output } => development_signing::run(cli.json, output),
+        Command::Decision {
+            command: DecisionCommand::ReceiveShadow(options),
+        } => {
+            let summary = shadow_receiver::run(options).await?;
+            write_output(cli.json, &summary, || {
+                format!(
+                    "{} authenticated state updates across {} sessions",
+                    summary["state_updates"], summary["sessions"]
+                )
+            })?;
+            Ok(CommandStatus::Success)
+        }
         Command::Decision {
             command:
                 DecisionCommand::VerifyEvents {

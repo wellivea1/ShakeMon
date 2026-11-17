@@ -1,0 +1,303 @@
+//! Separate headless receiver processes over the actual platform-local transport.
+use eew_backend::{BackendService, ClientSession};
+use eew_core::{Clock, SystemClock};
+use eew_protocol::{
+    BuildIdentity, Limits, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
+    signed::DevelopmentSigner,
+};
+use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
+use serde_json::Value;
+use std::{
+    error::Error,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
+
+type TestError = Box<dyn Error + Send + Sync>;
+struct Listener {
+    endpoint: String,
+    #[cfg(windows)]
+    next: tokio::net::windows::named_pipe::NamedPipeServer,
+    #[cfg(unix)]
+    listener: tokio::net::UnixListener,
+}
+impl Listener {
+    fn bind(root: &Path) -> Result<Self, TestError> {
+        #[cfg(windows)]
+        {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let endpoint = format!(
+                r"\\.\pipe\eew-shadow-receiver-{}-{nonce}",
+                std::process::id()
+            );
+            let next = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&endpoint)?;
+            let _ = root;
+            Ok(Self { endpoint, next })
+        }
+        #[cfg(unix)]
+        {
+            let path = root.join("receiver.sock");
+            Ok(Self {
+                endpoint: path.to_str().ok_or("socket path")?.to_owned(),
+                listener: tokio::net::UnixListener::bind(path)?,
+            })
+        }
+    }
+    #[cfg(windows)]
+    async fn accept(
+        &mut self,
+    ) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, TestError> {
+        self.next.connect().await?;
+        let next = tokio::net::windows::named_pipe::ServerOptions::new().create(&self.endpoint)?;
+        Ok(std::mem::replace(&mut self.next, next))
+    }
+    #[cfg(unix)]
+    async fn accept(&mut self) -> Result<tokio::net::UnixStream, TestError> {
+        Ok(self.listener.accept().await?.0)
+    }
+}
+
+fn service() -> Result<BackendService, TestError> {
+    let now = SystemClock::new().now()?;
+    Ok(BackendService::new(
+        "service.shadow-test",
+        "epoch.shadow-test",
+        ProducerIdentity {
+            component: "authored".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build_id", "test.shadow")?,
+                commit_sha: "0".repeat(40),
+                version: "test".to_owned(),
+                target: "local".to_owned(),
+                dirty: true,
+            },
+            configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
+        },
+        ProtocolTimestamp::from_utc(now.utc.utc()),
+        Limits {
+            maximum_message_bytes: 16_777_216,
+            maximum_snapshot_products: 10_000,
+            maximum_delta_changes: 1024,
+            maximum_waveform_viewport_samples: 262144,
+            journal_capacity: 1024,
+            maximum_monitored_sites: 32,
+        },
+    )?)
+}
+
+fn receiver(
+    endpoint: &str,
+    key: &str,
+    out: &Path,
+    updates: u32,
+    sessions: u32,
+) -> std::io::Result<std::process::Child> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eewctl"));
+    cmd.args([
+        "--json",
+        "decision",
+        "receive-shadow",
+        "--endpoint",
+        endpoint,
+        "--trusted-key",
+        key,
+        "--output",
+    ])
+    .arg(out)
+    .args([
+        "--maximum-updates",
+        &updates.to_string(),
+        "--maximum-sessions",
+        &sessions.to_string(),
+        "--deadline-millis",
+        "8000",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()
+}
+
+fn rows(path: &Path) -> Result<Vec<Value>, TestError> {
+    Ok(std::fs::read_to_string(path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+#[tokio::test]
+async fn independent_signed_receiver_reconstructs_on_reconnect_and_process_restart()
+-> Result<(), TestError> {
+    let temp = tempfile::tempdir()?;
+    let mut listener = Listener::bind(temp.path())?;
+    let key =
+        Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "generate test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let mut backend = service()?;
+    let mut nonces = std::collections::BTreeSet::new();
+    for (name, count) in [("first", 2_u32), ("restart", 1)] {
+        let path = temp.path().join(format!("{name}.jsonl"));
+        let child = receiver(
+            &listener.endpoint,
+            &signer.public_key_hex(),
+            &path,
+            count,
+            count,
+        )?;
+        for _ in 0..count {
+            let stream = tokio::time::timeout(Duration::from_secs(7), listener.accept()).await??;
+            let session =
+                ClientSession::handshake_with_signer(stream, &mut backend, Some(signer.clone()))
+                    .await?;
+            drop(session);
+        }
+        let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rows = rows(&path)?;
+        let updates: Vec<_> = rows.iter().filter(|r| r["adopted"] == true).collect();
+        assert_eq!(updates.len(), count as usize);
+        assert_eq!(updates[0]["continuity"], "initial_snapshot");
+        if count == 2 {
+            assert_eq!(updates[1]["continuity"], "same_cut_reconstructed");
+        }
+        for row in rows
+            .iter()
+            .filter(|r| r["record_type"] == "session_request")
+        {
+            assert!(
+                nonces.insert(
+                    row["request"]["session_nonce"]
+                        .as_str()
+                        .ok_or("nonce")?
+                        .to_owned()
+                )
+            );
+        }
+        for update in updates {
+            assert_eq!(update["wire"]["signature_algorithm"], "ed25519");
+            assert_eq!(update["wire"]["key_sha256"], signer.identity().to_hex());
+            assert!(
+                update["recorded_policy"]
+                    .as_array()
+                    .ok_or("recorded policy")?
+                    .is_empty()
+            );
+        }
+        assert_eq!(rows.last().ok_or("summary")?["complete"], true);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn untrusted_signed_session_never_supplies_a_shadow_cut() -> Result<(), TestError> {
+    let temp = tempfile::tempdir()?;
+    let mut listener = Listener::bind(temp.path())?;
+    let generate = || -> Result<DevelopmentSigner, TestError> {
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| "generate test key")?;
+        Ok(DevelopmentSigner::from_pkcs8(key.as_ref())?)
+    };
+    let trusted = generate()?;
+    let other = generate()?;
+    let path = temp.path().join("refused.jsonl");
+    let child = receiver(&listener.endpoint, &trusted.public_key_hex(), &path, 1, 1)?;
+    let stream = tokio::time::timeout(Duration::from_secs(7), listener.accept()).await??;
+    // The receiver is free to close immediately after the untrusted hello.
+    let _session = ClientSession::handshake_with_signer(stream, &mut service()?, Some(other)).await;
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(!output.status.success());
+    let rows = rows(&path)?;
+    assert_eq!(rows.last().ok_or("failure")?["complete"], false);
+    assert_eq!(rows.last().ok_or("failure")?["state_updates"], 0);
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r["record_type"] == "authenticated_message")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_retries_leave_one_cut_and_stale_or_reordered_frames_leave_none()
+-> Result<(), TestError> {
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame};
+    use eew_protocol::signed::{SignedMessage, SignedSessionRequest, signed_frame_limit};
+    let temp = tempfile::tempdir()?;
+    let mut listener = Listener::bind(temp.path())?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let maximum = signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?;
+    for case in ["retry", "reordered", "expired", "old_session"] {
+        let file = temp.path().join(format!("{case}.jsonl"));
+        let child = receiver(&listener.endpoint, &signer.public_key_hex(), &file, 1, 1)?;
+        let mut stream = tokio::time::timeout(Duration::from_secs(7), listener.accept()).await??;
+        let request: SignedSessionRequest =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?;
+        let (server, mut intermediate) = tokio::io::duplex(1_048_576);
+        let source = signer.clone();
+        let backend = tokio::spawn(async move {
+            let mut backend = service()?;
+            ClientSession::handshake_with_signer(server, &mut backend, Some(source)).await?;
+            Ok::<(), TestError>(())
+        });
+        write_frame(&mut intermediate, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+        let hello: SignedMessage = read_frame(&mut intermediate, maximum).await?;
+        let snapshot: SignedMessage = read_frame(&mut intermediate, maximum).await?;
+        backend.await??;
+        match case {
+            "retry" => {
+                write_frame(&mut stream, &hello, maximum).await?;
+                write_frame(&mut stream, &hello, maximum).await?;
+                write_frame(&mut stream, &snapshot, maximum).await?;
+            }
+            "reordered" => write_frame(&mut stream, &snapshot, maximum).await?,
+            "expired" => {
+                let expired = signer.session(request.session_nonce).sign(
+                    &serde_json::from_str(&hello.message_utf8)?,
+                    ProtocolTimestamp::parse("2017-01-01T00:00:00Z")?,
+                    DEFAULT_MAX_FRAME_BYTES,
+                )?;
+                write_frame(&mut stream, &expired, maximum).await?;
+            }
+            "old_session" => {
+                let other = SignedSessionRequest::new(request.hello)?;
+                assert_ne!(other.session_nonce, request.session_nonce);
+                let old = signer.session(other.session_nonce).sign(
+                    &serde_json::from_str(&hello.message_utf8)?,
+                    hello.issued_utc,
+                    DEFAULT_MAX_FRAME_BYTES,
+                )?;
+                write_frame(&mut stream, &old, maximum).await?;
+            }
+            _ => unreachable!(),
+        }
+        drop(stream);
+        let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+        assert_eq!(output.status.success(), case == "retry");
+        let rows = rows(&file)?;
+        assert_eq!(
+            rows.iter().filter(|r| r["adopted"] == true).count(),
+            usize::from(case == "retry")
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r["record_type"] == "duplicate")
+                .count(),
+            usize::from(case == "retry")
+        );
+    }
+    Ok(())
+}

@@ -1249,6 +1249,7 @@ dependencies = [
  "eew-core",
  "eew-domain",
  "eew-ingest",
+ "eew-protocol",
  "miniseed-rs",
  "quick-xml",
  "ring",
