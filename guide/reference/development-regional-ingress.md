@@ -71,6 +71,11 @@ pressure is visible and withdraws the last source and arrival heads while
 station processing and observed motion continue. Native picking and source
 accuracy remain unselected.
 
+The regional source worker retains exact pick witnesses for the configured
+observation window starting at each original pick's monotonic availability.
+Picks whose original windows have closed are withheld. The current witness
+count, fitting work and finite run retain their configured bounds.
+
 ## Descriptor
 
 The strict JSON schema identity is `eew.development-regional/1`. Unknown fields

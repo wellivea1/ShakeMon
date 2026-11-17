@@ -74,7 +74,8 @@ pub(super) fn start(
 ) -> Result<Run> {
     producer.configuration_sha256 =
         Sha256Hex::parse(detector_config).map_err(anyhow::Error::msg)?;
-    let publisher = Publisher::new(&producer, bytes, &selection.authority, started.utc.utc())?;
+    let publisher =
+        Publisher::new_regional(&producer, bytes, &selection.authority, started.utc.utc())?;
     let header = json!({
         "selection":declaration(selection, bytes),
         "configuration_sha256":publisher.summary.configuration_sha256,

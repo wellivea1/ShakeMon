@@ -59,13 +59,19 @@ struct Candidate {
     deadline: MonotonicTimestamp,
 }
 
+struct PickWitness {
+    digest: ContentHash,
+    retain_until: Option<MonotonicTimestamp>,
+}
+
 /// Experimental source track consuming original station products and admitted receiver epochs.
 pub struct Publisher {
     state: Run<'static>,
     bytes: Vec<u8>,
     pipeline: String,
     candidates: BTreeMap<String, Candidate>,
-    picks: BTreeMap<String, ContentHash>,
+    picks: BTreeMap<String, PickWitness>,
+    bounded_regional_picks: bool,
     epochs: BTreeMap<(String, ContentHash), Epoch>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
@@ -93,6 +99,25 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
+        Self::with_pick_retention(producer, bytes, authority, start, false)
+    }
+
+    pub fn new_regional(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: &str,
+        start: UtcTimestamp,
+    ) -> Result<Self, crate::BackendError> {
+        Self::with_pick_retention(producer, bytes, authority, start, true)
+    }
+
+    fn with_pick_retention(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: &str,
+        start: UtcTimestamp,
+        bounded_regional_picks: bool,
+    ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES || authority.is_empty() || authority.len() > 256 {
             return Err(error("live source configuration/authority capacity"));
         }
@@ -107,7 +132,11 @@ impl Publisher {
         let hash = ContentHash::from_bytes(
             Sha256::digest(
                 serde_json::to_vec(&(
-                    "eew-backend/live-system-source/1",
+                    if bounded_regional_picks {
+                        "eew-backend/live-system-source/2/regional-pick-window"
+                    } else {
+                        "eew-backend/live-system-source/1"
+                    },
                     &original_config_sha256,
                     super::configuration_hash(&config.source),
                     config.indeterminate_phase,
@@ -165,6 +194,7 @@ impl Publisher {
             pipeline,
             candidates: BTreeMap::new(),
             picks: BTreeMap::new(),
+            bounded_regional_picks,
             epochs: BTreeMap::new(),
             last_monotonic: None,
             invalidated: false,
@@ -218,19 +248,60 @@ impl Publisher {
         self.summary.onsets.picks_observed += 1;
         let hash = digest(product)?;
         if let Some(previous) = self.picks.get(product.product_id.as_str()) {
-            if *previous != hash {
+            if previous.digest != hash {
                 return Err(error("live source original pick rewrite"));
             }
             self.state.output.summary.duplicate_references += 1;
             return Ok(None);
         }
-        if self.picks.len() >= MAX_PICKS {
+        if !self.bounded_regional_picks && self.picks.len() >= MAX_PICKS {
             return Err(capacity("live source original pick capacity"));
         }
-        self.picks
-            .insert(product.product_id.as_str().to_owned(), hash);
         let pick: PhasePick = serde_json::from_value(product.payload.clone()).map_err(error)?;
         pick.validate().map_err(error)?;
+        let retain_until = if self.bounded_regional_picks {
+            let timing = pick
+                .timing
+                .as_ref()
+                .ok_or_else(|| error("regional original pick availability missing"))?;
+            let completed = timing.station_processing.adapter_compute.completed_at;
+            if product.payload_schema_version != eew_products::phase_pick::PHASE_PICK_SCHEMA
+                || product.product_id.as_str() != eew_station::envelope::pick_product_id(&pick)
+                || product.revision != eew_protocol::Revision::FIRST
+                || product.producer.configuration_sha256.to_hex() != self.pipeline
+                || !matches_publication_clock(
+                    product,
+                    completed,
+                    now,
+                    timing.station_processing.utc.product_created_at,
+                )
+            {
+                return Err(error(
+                    "regional original pick authority or availability mismatch",
+                ));
+            }
+            let deadline = observation_deadline(
+                completed,
+                self.summary.config.source.observation_window_nanos,
+            )?;
+            if now.monotonic >= deadline {
+                self.state.output.summary.availability_outside_session += 1;
+                return Ok(None);
+            }
+            if self.picks.len() >= MAX_PICKS {
+                return Err(capacity("live source original pick capacity"));
+            }
+            Some(deadline)
+        } else {
+            None
+        };
+        self.picks.insert(
+            product.product_id.as_str().to_owned(),
+            PickWitness {
+                digest: hash,
+                retain_until,
+            },
+        );
         if pick.state != PickState::Refined {
             self.summary.onsets.non_refined_picks += 1;
             return Ok(None);
@@ -255,14 +326,17 @@ impl Publisher {
             })
             || !pick.experimental
             || pick.warning_capability
-            || product.created_utc.utc() != timing.station_processing.utc.product_created_at
+            || !matches_publication_clock(
+                product,
+                timing.station_processing.adapter_compute.completed_at,
+                now,
+                timing.station_processing.utc.product_created_at,
+            )
             || product.effective_utc.utc() != pick.onset_utc
             || candidate.payload.created_at_utc > product.created_utc.utc()
             || candidate.payload.created_at_monotonic > now.monotonic
-            || timing.station_processing.adapter_compute.completed_at > now.monotonic
             || timing.station_processing.adapter_compute.completed_at
                 < candidate.payload.created_at_monotonic
-            || product.created_utc.utc() > now.utc.utc()
         {
             return Err(error(
                 "live pick original authority or availability mismatch",
@@ -349,15 +423,10 @@ impl Publisher {
                 "metadata_epoch_sha256":epoch.epoch_sha256(),"registered":ingress.registered,
                 "metadata_admission_normalization":ingress.normalization}));
         }
-        let deadline = MonotonicTimestamp::from_nanos(
-            timing
-                .station_processing
-                .adapter_compute
-                .completed_at
-                .nanos()
-                .checked_add(self.summary.config.source.observation_window_nanos)
-                .ok_or_else(|| error("live observation lease overflow"))?,
-        );
+        let deadline = observation_deadline(
+            timing.station_processing.adapter_compute.completed_at,
+            self.summary.config.source.observation_window_nanos,
+        )?;
         if now.monotonic >= deadline {
             self.state.output.summary.availability_outside_session += 1;
             return Ok(None);
@@ -439,6 +508,12 @@ impl Publisher {
         self.state.output.summary.observations_evicted += before - self.state.observations.len();
         self.candidates
             .retain(|_, c| started.monotonic < c.deadline);
+        if self.bounded_regional_picks {
+            self.picks.retain(|_, pick| {
+                pick.retain_until
+                    .is_none_or(|deadline| started.monotonic < deadline)
+            });
+        }
         for product in parents {
             match product.product_kind {
                 ProductKind::DetectionObservation => {
@@ -726,6 +801,28 @@ impl Publisher {
     }
 }
 
+fn matches_publication_clock(
+    product: &ProductEnvelope,
+    completed: MonotonicTimestamp,
+    now: ClockReading,
+    created: UtcTimestamp,
+) -> bool {
+    product.created_utc.utc() == created
+        && product.created_utc.utc() <= now.utc.utc()
+        && completed <= now.monotonic
+}
+
+fn observation_deadline(
+    completed: MonotonicTimestamp,
+    window_nanos: u64,
+) -> Result<MonotonicTimestamp, crate::BackendError> {
+    completed
+        .nanos()
+        .checked_add(window_nanos)
+        .map(MonotonicTimestamp::from_nanos)
+        .ok_or_else(|| error("live observation lease overflow"))
+}
+
 fn capacity(reason: impl ToString) -> crate::BackendError {
     crate::BackendError::DevelopmentSourceCapacity {
         reason: reason.to_string(),
@@ -738,21 +835,8 @@ mod tests {
     use eew_protocol::{BuildIdentity, OpaqueId, Revision};
     use std::error::Error;
 
-    #[test]
-    fn capacity_withdrawal_uses_the_last_returned_body_and_never_pending_work()
-    -> Result<(), Box<dyn Error>> {
-        let producer = ProducerIdentity {
-            component: "source-track-test".to_owned(),
-            build: BuildIdentity {
-                build_id: OpaqueId::new("build_id", "source-track-test")?,
-                commit_sha: "0".repeat(40),
-                version: "test".to_owned(),
-                target: "authored".to_owned(),
-                dirty: true,
-            },
-            configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
-        };
-        let config = SystemSourceConfig {
+    fn fixture_config() -> Result<SystemSourceConfig, Box<dyn Error>> {
+        Ok(SystemSourceConfig {
             source: super::super::HistoricalSourceConfig {
                 fitting: eew_source::SourceConfig {
                     model: eew_products::arrival::VelocityModel::new("authored/1", 6.0, 3.5, 0.1)?,
@@ -778,7 +862,24 @@ mod tests {
                 intensity: None,
             },
             indeterminate_phase: super::super::IndeterminatePhasePolicy::Exclude,
+        })
+    }
+
+    #[test]
+    fn capacity_withdrawal_uses_the_last_returned_body_and_never_pending_work()
+    -> Result<(), Box<dyn Error>> {
+        let producer = ProducerIdentity {
+            component: "source-track-test".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build_id", "source-track-test")?,
+                commit_sha: "0".repeat(40),
+                version: "test".to_owned(),
+                target: "authored".to_owned(),
+                dirty: true,
+            },
+            configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
         };
+        let config = fixture_config()?;
         let origin = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
         let mut publisher = Publisher::new(
             &producer,
@@ -846,6 +947,120 @@ mod tests {
         );
         let clock = eew_core::ManualClock::new(now.utc, now.monotonic);
         assert!(publisher.update(&[], &clock)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn regional_pick_window_survives_the_lifetime_cap_and_withholds_stale_repeats()
+    -> Result<(), Box<dyn Error>> {
+        use eew_core::ManualClock;
+        use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+        use eew_products::timing::{
+            PickProcessingTiming, StationMonotonicBoundaries, StationProcessingTiming,
+            StationUtcBoundaries,
+        };
+
+        let producer = crate::test_support::producer();
+        let config = fixture_config()?;
+        let bytes = serde_json::to_vec(&config)?;
+        let origin = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(origin),
+            MonotonicTimestamp::from_nanos(0),
+        );
+        let mut regional = Publisher::new_regional(&producer, &bytes, "regional.test", origin)?;
+        let mut legacy = Publisher::new(&producer, &bytes, "regional.test", origin)?;
+        assert_ne!(
+            regional.summary.configuration_sha256,
+            legacy.summary.configuration_sha256
+        );
+        assert_eq!(
+            regional.summary.original_config_sha256,
+            legacy.summary.original_config_sha256
+        );
+        let scenario = crate::scenario::BundledScenario::build(
+            &producer,
+            ProtocolTimestamp::from_utc(origin),
+        )?;
+        let mut template = scenario
+            .due_through(u64::MAX)
+            .into_iter()
+            .find(|item| item.envelope.product_kind == ProductKind::PhasePick)
+            .ok_or("authored timed pick")?
+            .envelope
+            .clone();
+        let mut payload: PhasePick = serde_json::from_value(template.payload.clone())?;
+
+        let mut first = None;
+        for ordinal in 0..=MAX_PICKS {
+            let now = clock.now()?;
+            let at = now.utc.utc();
+            let position = now.monotonic;
+            payload.pick_id = format!("authored.window.{ordinal}");
+            payload.state = PickState::Preliminary;
+            payload.onset_utc = at;
+            payload.refinement_wait_nanos = Some(0);
+            payload.timing = Some(PickProcessingTiming::new(
+                StationProcessingTiming::from_boundaries(
+                    StationUtcBoundaries {
+                        preprocessing_started_at: at,
+                        preprocessing_completed_at: at,
+                        product_created_at: at,
+                    },
+                    StationMonotonicBoundaries {
+                        first_observed_at: position,
+                        preprocessing_started_at: position,
+                        preprocessing_completed_at: position,
+                        adapter_started_at: position,
+                        product_created_at: position,
+                    },
+                )?,
+                DurationNanos::from_nanos(0),
+            ));
+            template.product_id =
+                OpaqueId::new("pick", eew_station::envelope::pick_product_id(&payload))?;
+            template.created_utc = ProtocolTimestamp::from_utc(at);
+            template.effective_utc = template.created_utc;
+            template.expiry_utc = None;
+            template.payload = serde_json::to_value(&payload)?;
+            template.validate()?;
+            let input = std::slice::from_ref(&template);
+            assert!(regional.update(input, &clock)?.is_empty());
+            assert_eq!(regional.picks.len(), 1);
+            if ordinal < MAX_PICKS {
+                assert!(legacy.update(input, &clock)?.is_empty());
+            } else {
+                assert!(matches!(
+                    legacy.update(input, &clock),
+                    Err(crate::BackendError::DevelopmentSourceCapacity { .. })
+                ));
+            }
+            if ordinal == 0 {
+                first = Some(template.clone());
+                assert!(regional.update(input, &clock)?.is_empty());
+                assert_eq!(regional.summary.source.duplicate_references, 1);
+                let mut rewrite = template.clone();
+                rewrite.payload["confidence"]["score"] = serde_json::json!(0.5);
+                assert!(
+                    regional
+                        .update(&[rewrite], &clock)
+                        .expect_err("conflicting duplicate within the original lease")
+                        .to_string()
+                        .contains("live source original pick rewrite")
+                );
+            }
+            clock.advance(DurationNanos::from_nanos(
+                config.source.observation_window_nanos,
+            ))?;
+        }
+        assert!(
+            regional
+                .update(&[first.ok_or("first pick")?], &clock)?
+                .is_empty()
+        );
+        assert!(regional.picks.is_empty());
+        assert_eq!(regional.summary.source.availability_outside_session, 1);
+        assert_eq!(regional.summary.source.admitted_observations, 0);
         Ok(())
     }
 }
