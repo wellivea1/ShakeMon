@@ -39,13 +39,13 @@ enum IndexEntry {
         #[serde(default)]
         native_station_diagnostics: bool,
         #[serde(default)]
-        qualified_vertical_counts: bool,
+        qualified_vertical_counts: super::vertical_counts::Selection,
         #[serde(default)]
         native_source: Option<source::Selection>,
         #[serde(default)]
         native_station_motion: Option<MotionSelection>,
         #[serde(default)]
-        native_direct_motion: Option<direct_motion::Selection>,
+        native_direct_motion: Option<Box<direct_motion::Selection>>,
         #[serde(default)]
         native_observed_policy: Option<policy::Selection>,
     },
@@ -134,6 +134,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         maximum_segments > 0 && maximum_output_bytes > 0,
         "recorded series requires positive output bounds"
     );
+    let count_selection = qualified_vertical_counts.resolve()?;
     let source_config = native_source
         .map(|selected| {
             let bytes = selected.read()?;
@@ -215,10 +216,11 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         new_host.runtime.enable_cold_failover();
                         new_host.failover = Some(ColdFailover::default());
                     }
-                    if qualified_vertical_counts {
+                    if let Some(selection) = count_selection {
                         new_host.vertical_counts = Some(super::vertical_counts::Track::new(
                             &new_host.topology,
                             &producer,
+                            selection,
                         )?);
                     }
                     if native_station_diagnostics {

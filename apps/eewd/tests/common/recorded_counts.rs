@@ -108,6 +108,72 @@ fn count_fixture(root: &Path) -> Result<(Value, Arc<FilesystemCaptureStorage>), 
 }
 
 #[test]
+fn recorded_count_assembly_compares_coverage_and_deadline_at_the_same_wait()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let (mut descriptor, storage) = count_fixture(root)?;
+    descriptor["deliveries"] = json!([original(&storage, 0, 1)?, original(&storage, 1, 2)?]);
+    descriptor["finish_clock"] = json!(clock(70_000_000_000)?);
+    let cut = pin(&root.join("cut.json"), &descriptor)?;
+    let index_path = root.join("index.jsonl");
+    index(
+        &index_path,
+        &[
+            cut,
+            json!({"record_type":"finish","processing_clock":clock(70_000_000_000)?}),
+        ],
+        1,
+        8 * 1024 * 1024,
+    )?;
+    let ordinary = fs::read_to_string(&index_path)?;
+    let (header, tail) = ordinary.split_once('\n').ok_or("header")?;
+    let mut header: Value = serde_json::from_str(header)?;
+    let mut configurations = Vec::new();
+    let mut controls = Vec::new();
+    for release in ["deadline", "complete_channel_or_deadline"] {
+        header["qualified_vertical_counts"] =
+            json!({"release":release,"maximum_wait_nanos":5_000_000_000_u64});
+        fs::write(&index_path, format!("{header}\n{tail}"))?;
+        let output = root.join(release);
+        let summary = run_series(&index_path, &output, producer()?)?;
+        let decl = &summary["qualified_vertical_counts"]["declaration"];
+        assert_eq!(decl["assembly"], header["qualified_vertical_counts"]);
+        configurations.push(decl["eligible_assignments"][0]["configuration_sha256"].clone());
+        controls.push(summary["stations"].clone());
+        let mut frames = Vec::new();
+        for name in ["segment-00000000.jsonl", "finalization.jsonl"] {
+            for line in rows(&output.join(name), &["qualified_vertical_count_frame"])? {
+                frames.push(serde_json::from_str::<Value>(&line)?);
+            }
+        }
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        for frame in &frames {
+            let window = &frame["window_release"];
+            let first = window["first_observed_at"]
+                .as_u64()
+                .ok_or("observed time")?;
+            assert_eq!(window["deadline"], json!(first + 5_000_000_000));
+            if release == "complete_channel_or_deadline" {
+                assert_eq!(window["emission_reason"], "complete_channel_coverage");
+                assert_eq!(frame["processing_clock"]["monotonic"], first);
+            } else {
+                assert!(matches!(
+                    window["emission_reason"].as_str(),
+                    Some("deadline" | "final_flush")
+                ));
+            }
+        }
+    }
+    assert_eq!(controls[0], controls[1]);
+    assert_ne!(configurations[0], configurations[1]);
+    header["qualified_vertical_counts"]["maximum_wait_nanos"] = json!(5_000_000_001_u64);
+    fs::write(&index_path, format!("{header}\n{tail}"))?;
+    assert!(run_series(&index_path, &root.join("refused"), producer()?).is_err());
+    Ok(())
+}
+
+#[test]
 fn qualified_counts_emit_independent_candidates_and_preserve_closed_input_after_loss()
 -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;

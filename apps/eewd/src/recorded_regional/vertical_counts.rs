@@ -1,12 +1,40 @@
 //! Recorded-only count diagnostics, isolated from native picks and source association.
 use super::{RecordOutput, Topology};
 use anyhow::{Context, Result};
-use eew_backend::live_station::vertical_counts::{SOURCES, Station, Update};
+use eew_backend::live_station::vertical_counts::{CountAssembly, SOURCES, Station, Update};
 use eew_core::{ClockReading, ManualClock, NormalizedWaveformRecord};
 use eew_ingest::SeedLinkStationKey;
 use eew_protocol::ProducerIdentity;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Selection {
+    Enabled(bool),
+    Configured(CountAssembly),
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        Self::Enabled(false)
+    }
+}
+
+impl Selection {
+    pub fn resolve(&self) -> Result<Option<&Self>> {
+        match self {
+            Self::Enabled(false) => Ok(None),
+            Self::Enabled(true) => Ok(Some(self)),
+            Self::Configured(config) => {
+                eew_core::ComponentAssemblyConfig::default()
+                    .with_reorder_window_nanos(config.maximum_wait_nanos)?;
+                Ok(Some(self))
+            }
+        }
+    }
+}
 
 struct Lane {
     source: &'static str,
@@ -44,9 +72,13 @@ impl Lane {
             self.frames += 1;
             self.valid += frame.valid_samples_offered;
             self.candidates += u64::try_from(frame.candidates.len())?;
-            output.record(&json!({"record_type":"qualified_vertical_count_frame","canonical_source":self.source,"selected_connection":self.connection,
+            let mut row = json!({"record_type":"qualified_vertical_count_frame","canonical_source":self.source,"selected_connection":self.connection,
                 "after_delivery_count":after,"processing_clock":reading,"input":frame.input,"valid_samples_offered":frame.valid_samples_offered,"detector_observations":frame.diagnostics,
-                "detector_resets":frame.detector_resets,"candidate_products":frame.candidates,"warning_capability":false}))?;
+                "detector_resets":frame.detector_resets,"candidate_products":frame.candidates,"warning_capability":false});
+            if let Some(release) = frame.window_release {
+                row["window_release"] = serde_json::to_value(release)?;
+            }
+            output.record(&row)?;
         }
         Ok(())
     }
@@ -81,10 +113,19 @@ impl Lane {
 
 pub(super) struct Track {
     lanes: BTreeMap<SeedLinkStationKey, Lane>,
+    assembly: Option<CountAssembly>,
 }
 
 impl Track {
-    pub fn new(topology: &Topology, producer: &ProducerIdentity) -> Result<Self> {
+    pub fn new(
+        topology: &Topology,
+        producer: &ProducerIdentity,
+        selection: &Selection,
+    ) -> Result<Self> {
+        let assembly = match selection {
+            Selection::Enabled(_) => None,
+            Selection::Configured(config) => Some(*config),
+        };
         let mut lanes = BTreeMap::new();
         for source in SOURCES {
             let (network, station) = source
@@ -98,7 +139,12 @@ impl Track {
                     key,
                     Lane {
                         source,
-                        owner: Station::new(source, producer.clone())?,
+                        owner: match assembly {
+                            Some(config) => {
+                                Station::with_assembly(source, producer.clone(), config)?
+                            }
+                            None => Station::new(source, producer.clone())?,
+                        },
                         connection: connection.clone(),
                         failure: None,
                         frames: 0,
@@ -109,11 +155,15 @@ impl Track {
                 );
             }
         }
-        Ok(Self { lanes })
+        Ok(Self { lanes, assembly })
     }
     pub fn declaration(&self) -> Value {
-        json!({"registered_vertical_sources":SOURCES,"eligible_assignments": self.lanes.values().map(|s|json!({"canonical_source":s.source,"configuration_sha256":s.owner.configuration_sha256()})).collect::<Vec<_>>(),
-            "value_domain":"digital_counts","threshold_basis":"unselected","warning_capability":false})
+        let mut declaration = json!({"registered_vertical_sources":SOURCES,"eligible_assignments": self.lanes.values().map(|s|json!({"canonical_source":s.source,"configuration_sha256":s.owner.configuration_sha256()})).collect::<Vec<_>>(),
+            "value_domain":"digital_counts","threshold_basis":"unselected","warning_capability":false});
+        if let Some(config) = self.assembly {
+            declaration["assembly"] = json!(config);
+        }
+        declaration
     }
     pub fn summary(&self) -> Value {
         json!({"declaration":self.declaration(),"streams":self.lanes.values().map(|s|json!({"canonical_source":s.source,"selected_connection":s.connection,"frames":s.frames,

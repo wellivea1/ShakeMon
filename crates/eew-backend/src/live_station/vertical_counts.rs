@@ -15,7 +15,7 @@ use eew_station::{
     QualifiedCountDetectorDiagnostics, QualifiedCountStationError, QualifiedCountStationProcessor,
     QualifiedCountStationProcessorConfig,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const SOURCES: [&str; 2] = ["FDSN:CI_PASC_00_H_H_Z", "FDSN:CI_GSC__H_N_Z"];
@@ -37,9 +37,44 @@ fn fail(error: impl std::fmt::Display) -> crate::BackendError {
     super::failed(error.to_string())
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountRelease {
+    #[default]
+    Deadline,
+    CompleteChannelOrDeadline,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CountAssembly {
+    pub release: CountRelease,
+    pub maximum_wait_nanos: u64,
+}
+
+impl Default for CountAssembly {
+    fn default() -> Self {
+        Self {
+            release: CountRelease::Deadline,
+            maximum_wait_nanos: eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct WindowRelease {
+    pub window_index: i64,
+    pub window_start_utc: UtcTimestamp,
+    pub first_observed_at: eew_domain::MonotonicTimestamp,
+    pub deadline: Option<eew_domain::MonotonicTimestamp>,
+    pub emission_reason: eew_core::ComponentEmissionReason,
+}
+
 #[derive(Serialize)]
 pub struct Frame {
     pub input: QualifiedCountDetectorInputFrameSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_release: Option<WindowRelease>,
     pub valid_samples_offered: u64,
     pub diagnostics: QualifiedCountDetectorDiagnostics,
     pub candidates: Vec<ProductEnvelope>,
@@ -56,6 +91,7 @@ pub struct Update {
 pub struct Station {
     vertical: &'static str,
     producer: ProducerIdentity,
+    selection: Option<CountAssembly>,
     assembler: ComponentAssembler,
     health: WaveformHealthAnalyzer,
     input: QualifiedCountDetectorInputAnalyzer,
@@ -68,8 +104,25 @@ pub struct Station {
 impl Station {
     pub fn new(
         vertical: &'static str,
-        mut producer: ProducerIdentity,
+        producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
+        Self::build(vertical, producer, None)
+    }
+
+    pub fn with_assembly(
+        vertical: &'static str,
+        producer: ProducerIdentity,
+        selection: CountAssembly,
+    ) -> Result<Self, crate::BackendError> {
+        Self::build(vertical, producer, Some(selection))
+    }
+
+    fn build(
+        vertical: &'static str,
+        mut producer: ProducerIdentity,
+        selection: Option<CountAssembly>,
+    ) -> Result<Self, crate::BackendError> {
+        let configured = selection.unwrap_or_default();
         if !SOURCES.contains(&vertical) {
             return Err(fail("unregistered count source"));
         }
@@ -82,11 +135,23 @@ impl Station {
             .map_err(fail)?
             .with_initialization(QualifiedCountInitialization::FirstSampleAnchor)
             .with_development_profile97();
+        let assembly = base
+            .component_assembly()
+            .with_reorder_window_nanos(configured.maximum_wait_nanos)
+            .map_err(fail)?;
+        let release = match configured.release {
+            CountRelease::Deadline => ComponentReleasePolicy::Deadline,
+            CountRelease::CompleteChannelOrDeadline => {
+                ComponentReleasePolicy::CompleteChannelOrDeadline {
+                    canonical_source: vertical.to_owned(),
+                }
+            }
+        };
         let bytes = serde_json::to_vec(&(
             "eew-backend/recorded-qualified-vertical/1",
             SOURCES,
-            base.component_assembly(),
-            ComponentReleasePolicy::Deadline,
+            assembly,
+            &release,
             base.waveform_health(),
             cfg,
             station,
@@ -99,10 +164,8 @@ impl Station {
         Ok(Self {
             vertical,
             producer,
-            assembler: ComponentAssembler::with_release_policy(
-                base.component_assembly(),
-                ComponentReleasePolicy::Deadline,
-            ),
+            selection,
+            assembler: ComponentAssembler::with_release_policy(assembly, release),
             health: WaveformHealthAnalyzer::new(base.waveform_health()),
             input: QualifiedCountDetectorInputAnalyzer::new(cfg),
             detector: QualifiedCountStationProcessor::new(station, detector),
@@ -127,7 +190,7 @@ impl Station {
             .assembler
             .reset_preserving_closed_progress()
             .map_err(fail)?;
-        let mut fresh = Self::new(self.vertical, self.producer.clone())?;
+        let mut fresh = Self::build(self.vertical, self.producer.clone(), self.selection)?;
         if !replacement {
             std::mem::swap(&mut self.assembler, &mut fresh.assembler);
         }
@@ -237,6 +300,16 @@ impl Station {
                     .map_err(fail)?;
                 update.frames.push(Frame {
                     input: frame.summary().clone(),
+                    window_release: self.selection.map(|_| {
+                        let summary = window.summary();
+                        WindowRelease {
+                            window_index: summary.window_timing_basis.window_index,
+                            window_start_utc: summary.window_timing_basis.window_start_utc,
+                            first_observed_at: summary.first_observed_at,
+                            deadline: summary.deadline,
+                            emission_reason: summary.emission_reason,
+                        }
+                    }),
                     valid_samples_offered: self.detector.statistics().valid_samples_observed
                         - before,
                     diagnostics,

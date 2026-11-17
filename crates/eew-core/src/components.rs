@@ -119,6 +119,19 @@ impl ComponentAssemblyConfig {
         })
     }
 
+    /// Keeps the validated capacity limits while selecting a different bounded wait.
+    pub fn with_reorder_window_nanos(self, nanos: u64) -> Result<Self, ComponentAssemblyError> {
+        Self::new(
+            nanos,
+            self.max_pending_records,
+            self.max_pending_windows,
+            self.max_windows_per_record,
+            self.max_tracked_groups,
+            self.max_tracked_streams,
+            self.max_recent_record_ids,
+        )
+    }
+
     #[must_use]
     pub const fn reorder_window_nanos(self) -> u64 {
         self.reorder_window_nanos
@@ -596,6 +609,31 @@ struct PendingWindow {
     slices: Vec<ComponentSampleSlice>,
 }
 
+impl PendingWindow {
+    fn complete_channel_coverage(&self) -> bool {
+        let Some(first) = self.slices.first() else {
+            return false;
+        };
+        let grid = first.observed_grid;
+        if self.slices.len() == 1 {
+            return first.window_first_index == 0
+                && first.count == grid.rate().samples_per_window();
+        }
+        // A union count alone hides overlaps. Only a disjoint tiling on the
+        // same grid proves that every expected index has exactly one owner.
+        let mut parts = self.slices.iter().collect::<Vec<_>>();
+        parts.sort_unstable_by_key(|slice| slice.window_first_index);
+        let mut next = 0;
+        for part in parts {
+            if part.observed_grid != grid || part.window_first_index != next {
+                return false;
+            }
+            next += part.count;
+        }
+        next == grid.rate().samples_per_window()
+    }
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ChannelStreamKey {
     waveform_provider: ProviderId,
@@ -656,6 +694,10 @@ pub struct ComponentInputObservation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentEmissionReason {
+    /// The named channel fully covered the window on one exact sample grid.
+    CompleteChannelCoverage,
+    /// An older pending window had to close for a later window's expired deadline.
+    PrecedingExpiredWindow,
     Deadline,
     FinalFlush,
     /// An external coverage watermark decided the window, ADR-0041 decision 5.
@@ -674,12 +716,15 @@ pub enum ComponentEmissionReason {
 /// interval only discards windows whose components ended at unrelated instants.
 /// Both rules are correct for their input and neither is correct for the other's,
 /// which is why this is a policy rather than a heuristic.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentReleasePolicy {
     /// The bounded reorder deadline expires. ADR-0040, and the default.
     #[default]
     Deadline,
+    /// One explicitly named channel can release its fully covered head windows
+    /// immediately. An incomplete window retains its first-observation deadline.
+    CompleteChannelOrDeadline { canonical_source: String },
     /// Only [`ComponentAssembler::release_through`] emits, ADR-0041.
     ///
     /// The monotonic clock still orders processing and still refuses to move
@@ -1432,8 +1477,8 @@ impl ComponentAssembler {
     }
 
     #[must_use]
-    pub const fn release_policy(&self) -> ComponentReleasePolicy {
-        self.release_policy
+    pub fn release_policy(&self) -> ComponentReleasePolicy {
+        self.release_policy.clone()
     }
 
     #[must_use]
@@ -1485,6 +1530,15 @@ impl ComponentAssembler {
     ) -> Result<ComponentIngestResult, ComponentAssemblyError> {
         // A format-1 record ID binds transport identity; the payload is hashed
         // separately. Check both before releasing deadlines or altering state.
+        if let ComponentReleasePolicy::CompleteChannelOrDeadline {
+            canonical_source: expected,
+        } = &self.release_policy
+            && canonical_source(record) != expected
+        {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "single-channel release received a different canonical source",
+            });
+        }
         let id = record.input_record_id();
         let payload = payload_digest(record)?;
         let retained = self
@@ -1539,7 +1593,19 @@ impl ComponentAssembler {
         // starting inside an already-finalized window used to pass this check
         // because its start was after the window's start, and it would then
         // reopen a window that had already been emitted.
-        let local = self.finalized_through.get(&group).copied();
+        let local = if matches!(
+            self.release_policy,
+            ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
+        ) {
+            // Metadata changes do not rewind the physical cut for this channel.
+            self.finalized_through
+                .iter()
+                .filter(|(prior, _)| prior.same_delivery_instrument(&group))
+                .map(|(_, cut)| *cut)
+                .max_by_key(|cut| cut.index)
+        } else {
+            self.finalized_through.get(&group).copied()
+        };
         let closed = self
             .closed_progress
             .get(&group.delivery_instrument())
@@ -1600,14 +1666,17 @@ impl ComponentAssembler {
         }
 
         let deadline = match self.release_policy {
-            ComponentReleasePolicy::Deadline => Some(MonotonicTimestamp::from_nanos(
-                observed_at
-                    .nanos()
-                    .checked_add(self.config.reorder_window_nanos)
-                    .ok_or(ComponentAssemblyError::DeadlineOverflow {
-                        observed_nanos: observed_at.nanos(),
-                    })?,
-            )),
+            ComponentReleasePolicy::Deadline
+            | ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
+                Some(MonotonicTimestamp::from_nanos(
+                    observed_at
+                        .nanos()
+                        .checked_add(self.config.reorder_window_nanos)
+                        .ok_or(ComponentAssemblyError::DeadlineOverflow {
+                            observed_nanos: observed_at.nanos(),
+                        })?,
+                ))
+            }
             ComponentReleasePolicy::CoverageWatermark => None,
         };
 
@@ -1695,8 +1764,11 @@ impl ComponentAssembler {
         self.tracked_streams.insert(stream_key(record));
         self.counters.accepted_records = accepted_records;
 
-        if self.release_policy == ComponentReleasePolicy::Deadline
-            && self.config.reorder_window_nanos == 0
+        if matches!(
+            self.release_policy,
+            ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
+        ) || (self.release_policy == ComponentReleasePolicy::Deadline
+            && self.config.reorder_window_nanos == 0)
         {
             emitted.append(&mut self.flush_ready(observed_at)?);
         }
@@ -2035,7 +2107,13 @@ impl ComponentAssembler {
         &mut self,
         now: MonotonicTimestamp,
     ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
-        if self.release_policy != ComponentReleasePolicy::Deadline {
+        if matches!(
+            self.release_policy,
+            ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
+        ) {
+            return self.flush_complete_channel(now);
+        }
+        if self.release_policy == ComponentReleasePolicy::CoverageWatermark {
             return Ok(Vec::new());
         }
         let keys = self
@@ -2047,14 +2125,50 @@ impl ComponentAssembler {
         self.flush_keys(keys, ComponentEmissionReason::Deadline)
     }
 
+    fn flush_complete_channel(
+        &mut self,
+        now: MonotonicTimestamp,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        // BTreeMap orders source windows chronologically. An out-of-order older
+        // partial window must neither let a newer complete window jump the queue
+        // nor push an already promised deadline into the future.
+        let last_due = self
+            .pending
+            .iter()
+            .rev()
+            .find(|(_, window)| window.deadline.is_some_and(|deadline| deadline <= now))
+            .map(|(key, _)| key);
+        let mut decisions = Vec::new();
+        for (key, window) in &self.pending {
+            let reason = if window.deadline.is_some_and(|deadline| deadline <= now) {
+                ComponentEmissionReason::Deadline
+            } else if window.complete_channel_coverage() {
+                ComponentEmissionReason::CompleteChannelCoverage
+            } else if last_due.is_some_and(|due| key < due) {
+                ComponentEmissionReason::PrecedingExpiredWindow
+            } else {
+                break;
+            };
+            decisions.push((key.clone(), reason));
+        }
+        self.flush_decisions(decisions.into_iter())
+    }
+
     fn flush_keys(
         &mut self,
         mut keys: Vec<WindowKey>,
         reason: ComponentEmissionReason,
     ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
         keys.sort();
-        let mut emitted = Vec::with_capacity(keys.len());
-        for key in keys {
+        self.flush_decisions(keys.into_iter().map(|key| (key, reason)))
+    }
+
+    fn flush_decisions(
+        &mut self,
+        decisions: impl ExactSizeIterator<Item = (WindowKey, ComponentEmissionReason)>,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        let mut emitted = Vec::with_capacity(decisions.len());
+        for (key, reason) in decisions {
             let window = self
                 .pending
                 .remove(&key)
@@ -2712,6 +2826,9 @@ impl ComponentAssembler {
             schema_version: "eew.component-window.summary/2",
             assembler_identity: match self.release_policy {
                 ComponentReleasePolicy::Deadline => COMPONENT_ASSEMBLER_IDENTITY,
+                ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
+                    "eew-core/bounded-complete-channel-window/1"
+                }
                 ComponentReleasePolicy::CoverageWatermark => {
                     COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY
                 }
@@ -3852,6 +3969,112 @@ mod tests {
             complete.summary().eligibility,
             ComponentEligibility::Eligible
         );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_channel_releases_exact_tiles_and_preserves_deadlines_and_closed_time()
+    -> Result<(), Box<dyn Error>> {
+        let meta = snapshot("TILE", "tile", &zne_specs())?;
+        let record = |sec, ns, n, seq| {
+            normalized_record_in_second(&meta, "TILE", "HHZ", sec, ns, 100.0, vec![1; n], seq, "a")
+        };
+        let lower = record(3, 0, 50, 1)?;
+        let source = canonical_source(&lower).to_owned();
+        let policy = ComponentReleasePolicy::CompleteChannelOrDeadline {
+            canonical_source: source.clone(),
+        };
+        let mut assembler =
+            ComponentAssembler::with_release_policy(standard_config(16)?, policy.clone());
+        let t = MonotonicTimestamp::from_nanos;
+        assert!(assembler.ingest(&lower, t(0))?.into_emitted().is_empty());
+        // Complete newer coverage must wait for the known older incomplete head.
+        assert!(
+            assembler
+                .ingest(&record(4, 0, 100, 2)?, t(1))?
+                .into_emitted()
+                .is_empty()
+        );
+        let early = assembler
+            .ingest(&record(3, 500_000_000, 50, 3)?, t(2))?
+            .into_emitted();
+        assert_eq!(early.len(), 2);
+        for (window, first_at) in early.iter().zip([0, 1]) {
+            assert_eq!(
+                window.summary().emission_reason,
+                ComponentEmissionReason::CompleteChannelCoverage
+            );
+            assert_eq!(window.summary().deadline, Some(t(first_at + 250)));
+            assert_eq!(window.channels()[0].covered_samples(), 100);
+        }
+        assert!(early[0].summary().record_start_utc < early[1].summary().record_start_utc);
+        let other_meta = snapshot("TILE", "tile-new-metadata", &zne_specs())?;
+        let old = normalized_record_in_second(
+            &other_meta,
+            "TILE",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            window_samples(),
+            4,
+            "a",
+        )?;
+        assert!(matches!(
+            assembler.ingest(&old, t(3))?.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        let wrong = normalized_record(&meta, "TILE", "HHN", 0, 100.0, window_samples(), 5, "a")?;
+        assert!(matches!(
+            assembler.ingest(&wrong, t(999)),
+            Err(ComponentAssemblyError::InvalidConfig { .. })
+        ));
+        // The wrong source did not advance the owner clock.
+        assert!(assembler.advance_to(t(4))?.is_empty());
+
+        // The newer window expires first. Close its older blocker with its actual reason.
+        let mut other =
+            ComponentAssembler::with_release_policy(standard_config(16)?, policy.clone());
+        other.ingest(&record(5, 0, 50, 6)?, t(0))?;
+        other.ingest(&record(4, 0, 50, 7)?, t(100))?;
+        assert!(other.advance_to(t(249))?.is_empty());
+        let expired = other.advance_to(t(250))?;
+        assert_eq!(expired.len(), 2);
+        assert_eq!(
+            expired[0].summary().emission_reason,
+            ComponentEmissionReason::PrecedingExpiredWindow
+        );
+        assert_eq!(expired[0].summary().deadline, Some(t(350)));
+        assert_eq!(
+            expired[1].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        assert!(matches!(
+            other
+                .ingest(&record(5, 500_000_000, 50, 8)?, t(250))?
+                .observation()
+                .disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+
+        // Equal counts cannot establish complete coverage across overlaps or a grid change.
+        for (ns, samples) in [(490_000_000, 51), (500_002_000, 50)] {
+            let mut mixed =
+                ComponentAssembler::with_release_policy(standard_config(16)?, policy.clone());
+            mixed.ingest(&lower, t(0))?;
+            assert!(
+                mixed
+                    .ingest(&record(3, ns, samples, 9)?, t(10))?
+                    .into_emitted()
+                    .is_empty()
+            );
+            let final_window = mixed.finish()?;
+            assert_eq!(final_window.len(), 1);
+            assert_eq!(
+                final_window[0].summary().emission_reason,
+                ComponentEmissionReason::FinalFlush
+            );
+        }
         Ok(())
     }
 

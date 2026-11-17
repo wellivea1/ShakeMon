@@ -287,6 +287,21 @@ inspect count-domain candidates for `FDSN:CI_PASC_00_H_H_Z` and
 and the digest of the selected processing configuration. A series with neither
 station reports an empty stream list.
 
+For a bounded assembly comparison the same field accepts
+`{"release":"complete_channel_or_deadline","maximum_wait_nanos":5000000000}`.
+The maximum uses the existing zero-to-five-second component wait range.
+Set `release` to `deadline` to compare the same wait with deadline-only assembly.
+Boolean `true` selects the original 250 ms deadline.
+
+Coverage release requires disjoint slices on one exact grid that cover every
+sample in the named channel's one-second window. It processes pending windows
+in source-time order. A partial head waits for more input or its original
+deadline. An expired later window can force that older head to close first.
+The comparison journals each frame's release reason, first observation,
+deadline and window identity. The row's processing clock records when the
+caller actually serviced that release. Loss, finish and cold replacement
+continue to use their existing explicit boundaries.
+
 The count processor consumes the selected connection's verified vertical
 records at 100 Hz. Other selected deliveries for that station and explicit
 clock advances can release pending windows at the existing assembly deadline.
