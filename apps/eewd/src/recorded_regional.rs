@@ -525,6 +525,14 @@ impl RecordedHost {
                     event["failover_withheld"] = withheld;
                 }
                 output.record(&event)?;
+                if let Some(update) = &update {
+                    record_frame_observations(
+                        &update.frame_observations,
+                        delivery.processing_clock,
+                        self.deliveries,
+                        output,
+                    )?;
+                }
             }
             Err(error) => {
                 self.refused += 1;
@@ -562,6 +570,12 @@ impl RecordedHost {
                 output.record(&json!({"record_type":"metadata_group_retired","closed_progress":retirement,"pending_refinements_discarded":discarded}))?;
             }
             output.record(&json!({"record_type":"station_finished", "network":station.network(), "station":station.station(), "processing_clock":finish_clock, "failure":update.failure, "products":update.products}))?;
+            record_frame_observations(
+                &update.frame_observations,
+                finish_clock,
+                self.deliveries,
+                output,
+            )?;
         }
         let cursors: Vec<_> = self.topology.connections.iter().flat_map(|(id, (_, connection))| {
             connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
@@ -570,6 +584,21 @@ impl RecordedHost {
             json!({"record_type":"finalization", "schema_version":output_schema, "deliveries":self.deliveries, "refused":self.refused, "equivalent_redundant":self.redundant, "transport_overlaps_withheld":self.overlaps, "stations":self.runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false}),
         )
     }
+}
+
+fn record_frame_observations(
+    observations: &[eew_backend::live_station::StationFrameObservation],
+    clock: ClockReading,
+    deliveries: u64,
+    output: &mut impl RecordOutput,
+) -> Result<()> {
+    for observation in observations {
+        output.record(&json!({
+            "record_type":"station_frame_observed", "after_delivery_count":deliveries,
+            "processing_clock":clock, "observation":observation,
+        }))?;
+    }
+    Ok(())
 }
 
 trait RecordOutput {

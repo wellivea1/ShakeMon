@@ -7,10 +7,16 @@
 
 use std::sync::Arc;
 
-use eew_core::{Clock, DetectorInputFrame, DetectorInputPipeline, NormalizedWaveformRecord};
+use eew_core::{
+    AssembledComponentWindowSummary, Clock, DetectorInputFrame, DetectorInputFrameSummary,
+    DetectorInputPipeline, NormalizedWaveformRecord,
+};
 use eew_detect::recursive_sta_lta::Detector;
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
-use eew_station::{StationError, StationProcessor, StationProcessorConfig};
+use eew_station::{
+    FrameResetReason, StationError, StationFrameDiagnostics, StationProcessor,
+    StationProcessorConfig,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -47,6 +53,15 @@ pub struct Summary {
     pub warning_capability: bool,
 }
 
+/// The existing frame and native station observations for one completed call.
+#[derive(Serialize)]
+pub struct StationFrameObservation {
+    pub components: AssembledComponentWindowSummary,
+    pub detector_input: DetectorInputFrameSummary,
+    pub station_frame_diagnostics: StationFrameDiagnostics,
+    pub resets: Vec<FrameResetReason>,
+}
+
 /// A hard failure stops processing until explicit continuity invalidation.
 /// No failed frame is skipped while preserving downstream state.
 pub struct DevelopmentStationProcessor {
@@ -59,6 +74,7 @@ pub struct DevelopmentStationProcessor {
     source: Option<crate::source::live::Publisher>,
     working_retirement: bool,
     last_input_observation: Option<eew_core::ComponentInputObservation>,
+    frame_observations: Option<Vec<StationFrameObservation>>,
 }
 
 impl DevelopmentStationProcessor {
@@ -108,6 +124,7 @@ impl DevelopmentStationProcessor {
             source: None,
             working_retirement,
             last_input_observation: None,
+            frame_observations: None,
             summary: Summary {
                 configuration_sha256: digest,
                 records_consumed: 0,
@@ -213,11 +230,24 @@ impl DevelopmentStationProcessor {
         self.source.as_ref().map(|source| source.original_config())
     }
 
+    pub fn enable_frame_observations(&mut self) {
+        self.frame_observations.get_or_insert_default();
+    }
+
+    /// Takes observations from the most recent completed frame batch.
+    pub fn take_frame_observations(&mut self) -> Vec<StationFrameObservation> {
+        self.frame_observations
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     pub fn ingest(
         &mut self,
         record: &Arc<NormalizedWaveformRecord>,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.clear_frame_observations();
         self.last_input_observation = None;
         self.ensure_running()?;
         let mut withdrawals = Vec::new();
@@ -248,6 +278,7 @@ impl DevelopmentStationProcessor {
         &mut self,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.clear_frame_observations();
         self.ensure_running()?;
         let result = self.pipeline.advance(clock);
         let frames = self.admit(result)?;
@@ -258,6 +289,7 @@ impl DevelopmentStationProcessor {
         &mut self,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.clear_frame_observations();
         self.ensure_running()?;
         let result = self.pipeline.finish(clock);
         let frames = self.admit(result)?;
@@ -283,6 +315,7 @@ impl DevelopmentStationProcessor {
     /// Discards pending component and detector/refinement state together.
     /// Original returned products remain immutable caller-owned records.
     pub fn invalidate(&mut self) -> Result<(), crate::BackendError> {
+        self.clear_frame_observations();
         if self.working_retirement {
             self.invalidate_preserving_closed_progress()?;
             return Ok(());
@@ -332,6 +365,7 @@ impl DevelopmentStationProcessor {
     }
 
     pub fn invalidate_preserving_closed_progress(&mut self) -> Result<usize, crate::BackendError> {
+        self.clear_frame_observations();
         if !self.working_retirement {
             return Err(failed(
                 "native progress-preserving reset requires its explicit working-state profile"
@@ -431,18 +465,29 @@ impl DevelopmentStationProcessor {
         })
     }
 
+    fn clear_frame_observations(&mut self) {
+        if let Some(observations) = &mut self.frame_observations {
+            observations.clear();
+        }
+    }
+
     fn observe(
         &mut self,
         frames: Vec<DetectorInputFrame>,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         let mut products = Vec::new();
+        let mut observations = self.frame_observations.is_some().then(Vec::new);
         for frame in frames {
             if let Some(motion) = self.motion.as_mut() {
                 let result = motion.observe(&frame, clock);
                 products.extend(self.admit(result)?);
             }
-            let result = self.processor.observe(&frame, clock);
+            let result = if observations.is_some() {
+                self.processor.observe_with_diagnostics(&frame, clock)
+            } else {
+                self.processor.observe(&frame, clock)
+            };
             let outcome = self.admit(result)?;
             self.summary.frames_consumed = self.summary.frames_consumed.saturating_add(1);
             if frame.canonical().is_some() {
@@ -472,6 +517,16 @@ impl DevelopmentStationProcessor {
                 products.push(self.admit(result)?);
                 self.summary.picks = self.summary.picks.saturating_add(1);
             }
+            if let Some(observations) = &mut observations
+                && let Some(diagnostics) = outcome.diagnostics()
+            {
+                observations.push(StationFrameObservation {
+                    components: frame.component_window().summary().clone(),
+                    detector_input: frame.summary().clone(),
+                    station_frame_diagnostics: diagnostics.clone(),
+                    resets: outcome.resets().to_vec(),
+                });
+            }
         }
         if self.motion.is_some() {
             let now = self.admit(clock.now())?;
@@ -487,6 +542,7 @@ impl DevelopmentStationProcessor {
             let result = source.update(&products, clock);
             products.extend(self.source_result(result, clock)?);
         }
+        self.frame_observations = observations;
         Ok(products)
     }
 

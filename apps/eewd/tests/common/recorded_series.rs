@@ -115,6 +115,69 @@ fn rows(path: &Path, types: &[&str]) -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 #[test]
+fn selected_native_diagnostics_link_actual_frames_without_changing_original_products()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let cfg = fixture(root, 12)?;
+    let input = pin(&root.join("native-input.json"), &cfg)?;
+    let finish = json!({"record_type":"finish","processing_clock":cfg["finish_clock"]});
+    let baseline_index = root.join("baseline.jsonl");
+    index(&baseline_index, &[input, finish], 1, 64 * 1024 * 1024)?;
+
+    let baseline_text = fs::read_to_string(&baseline_index)?;
+    let (header, tail) = baseline_text.split_once('\n').ok_or("series header")?;
+    let mut header: Value = serde_json::from_str(header)?;
+    header["native_station_diagnostics"] = json!(true);
+    let selected_index = root.join("observed.jsonl");
+    fs::write(&selected_index, format!("{header}\n{tail}"))?;
+
+    let baseline_output = root.join("baseline");
+    let observed_output = root.join("observed");
+    let baseline = run_series(&baseline_index, &baseline_output, producer()?)?;
+    let observed = run_series(&selected_index, &observed_output, producer()?)?;
+    assert_eq!(baseline["stations"], observed["stations"]);
+    assert_eq!(baseline["cursors"], observed["cursors"]);
+    assert!(baseline.get("native_station_diagnostics").is_none());
+    assert_eq!(observed["native_station_diagnostics"], true);
+    let mut observed_frames = Vec::new();
+    for file in ["segment-00000000.jsonl", "finalization.jsonl"] {
+        let baseline_file = baseline_output.join(file);
+        let observed_file = observed_output.join(file);
+        let kinds = ["delivery", "metadata_group_retired", "station_finished"];
+        assert_eq!(rows(&baseline_file, &kinds)?, rows(&observed_file, &kinds)?);
+        let kind = ["station_frame_observed"];
+        assert!(rows(&baseline_file, &kind)?.is_empty());
+        for line in rows(&observed_file, &kind)? {
+            observed_frames.push(serde_json::from_str::<Value>(&line)?);
+        }
+    }
+    assert_eq!(
+        observed_frames.len(),
+        usize::try_from(
+            observed["stations"][0]["processing"]["frames_consumed"]
+                .as_u64()
+                .ok_or("frame count")?
+        )?
+    );
+    assert!(observed_frames.iter().all(|row| {
+        let observation = &row["observation"];
+        observation["components"]["group"]["station"] == STATIONS[0]
+            && observation["station_frame_diagnostics"]["schema_version"]
+                == "eew.station-frame-diagnostics/1"
+            && observation["detector_input"]["warning_capability"] == false
+            && observation["detector_input"]["processing_completed_at_monotonic"]
+                == row["processing_clock"]["monotonic"]
+    }));
+    assert!(observed_frames.iter().any(|row| {
+        row["observation"]["station_frame_diagnostics"]["method_ranges"]
+            .as_array()
+            .is_some_and(|ranges| !ranges.is_empty())
+    }));
+    Ok(())
+}
+
+#[test]
 fn authored_clock_advance_releases_a_quiet_station_before_later_packets_across_cuts()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;

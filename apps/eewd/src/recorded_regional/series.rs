@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use super::failover::{ColdFailover, Replacement};
 use super::{
     MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
-    hash, read_bounded,
+    hash, read_bounded, record_frame_observations,
 };
 
 const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
@@ -36,6 +36,8 @@ enum IndexEntry {
         minimum_free_bytes: u64,
         #[serde(default)]
         allow_cold_failover: bool,
+        #[serde(default)]
+        native_station_diagnostics: bool,
     },
     Segment {
         path: PathBuf,
@@ -98,6 +100,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         maximum_output_bytes,
         minimum_free_bytes,
         allow_cold_failover,
+        native_station_diagnostics,
     }) = index.next_entry()?
     else {
         bail!("recorded series requires a first header row");
@@ -160,6 +163,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         new_host.runtime.enable_recorded_failover();
                         new_host.failover = Some(ColdFailover::default());
                     }
+                    if native_station_diagnostics {
+                        new_host.runtime.enable_frame_observations();
+                    }
                     host.insert(new_host)
                 };
                 let start = cfg
@@ -191,6 +197,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 });
                 if allow_cold_failover {
                     header["cold_failover_policy"] = json!("explicit_cold_replacement_v1");
+                }
+                if native_station_diagnostics {
+                    header["native_station_diagnostics"] = json!(true);
                 }
                 file.record(&header)?;
                 for connection in &lost_connections {
@@ -262,6 +271,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 summary["index_sha256"] = json!(index_sha256);
                 summary["segments"] = json!(segments);
                 summary["segment_output_bytes"] = json!(bytes_before_finalization);
+                if native_station_diagnostics {
+                    summary["native_station_diagnostics"] = json!(true);
+                }
                 file.record(&summary)?;
                 file.promote()?;
                 return Ok(summary);
@@ -295,6 +307,7 @@ fn advance_stations(
                 "products":update.products, "failure":update.failure,
             }))?;
         }
+        record_frame_observations(&update.frame_observations, reading, host.deliveries, file)?;
     }
     Ok(())
 }

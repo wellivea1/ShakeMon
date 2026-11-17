@@ -162,6 +162,15 @@ without finalizing the host. The journal records the clock and any resulting
 frame counts, products, metadata retirements or station failures before subsequent
 deliveries. This reproduces the explicitly authored availability sequence.
 
+Set `"native_station_diagnostics": true` in the index header to retain the actual
+component, timing, detector and refinement observations for station frames. The
+`station_frame_observed` rows keep the existing frame diagnostics, including
+deferred and declined refinements, reset reasons and phase assessment inputs.
+Use the authored clock and delivery count to locate each observation. The rows
+consume the same output budget as deliveries. This option observes the
+unselected native methods and leaves their scientific configuration and original
+product envelopes intact.
+
 The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
 files and promotes `finalization.jsonl` after processing the terminal row. Each
 segment journal pins the source descriptor and the original index prefix.
