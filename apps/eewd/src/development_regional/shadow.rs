@@ -37,6 +37,17 @@ mod tests;
 // This is a queue residence bound, on the same local monotonic domain as
 // acquisition and DSP. It is independent of sample UTC and capture latency.
 const MAX_QUEUE_RESIDENCE_NANOS: u64 = eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS;
+pub(super) const JOURNAL_FILE: &str = "shadow-dsp.jsonl";
+const JOURNAL_SCHEMA: &str = "eew.development-regional.shadow-dsp/1";
+
+pub(super) fn selection() -> Value {
+    json!({
+        "policy": "provisional_selected_station_dsp_v1",
+        "journal": JOURNAL_FILE,
+        "journal_schema": JOURNAL_SCHEMA,
+        "journal_location": "primary_run_directory",
+    })
+}
 
 pub(super) struct Run {
     pub(super) dispatch: Arc<Dispatch>,
@@ -113,13 +124,13 @@ impl Run {
             leases: Mutex::new(Vec::new()),
         });
         let (journal, writer) = start_journal(
-            &root.join("shadow-dsp.jsonl"),
+            &root.join(JOURNAL_FILE),
             minimum_free,
             shadow_authority,
             None,
         )?;
         journal.emit(json!({
-            "record_type": "header", "schema_version": "eew.development-regional.shadow-dsp/1",
+            "record_type": "header", "schema_version": JOURNAL_SCHEMA,
             "descriptor_sha256": hash(descriptor), "dsp_configuration_sha256": configuration_sha256,
             "station_queue_capacity": config.station_queue_capacity,
             "queued_payload_byte_limit": eew_core::MAX_QUEUED_PAYLOAD_BYTES,
@@ -214,7 +225,7 @@ impl Run {
         let written =
             finish_journal(writer, &shadow_authority, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT).await;
         json!({
-            "file": "shadow-dsp.jsonl", "journal": written, "persistence": persistence,
+            "file": JOURNAL_FILE, "journal": written, "persistence": persistence,
             "shadow_failure": shadow_authority.failure(), "authority_failure": shared_authority.failure(),
         })
     }
@@ -345,7 +356,8 @@ impl Dispatch {
         }
         self.journal.emit(json!({
             "record_type": "shadow_dispatch_withheld", "wire_station": station.map(wire_station),
-            "planned_record_id": plan.record_id(), "reason": refusal, "continuity_loss": loss,
+            "planned_record_id": plan.record_id(), "planned_manifest_sha256": plan.manifest_sha256(),
+            "reason": refusal, "continuity_loss": loss,
         }));
     }
 }
@@ -477,11 +489,11 @@ impl Station {
         };
         self.counters.maximum_queue_residence_nanos =
             self.counters.maximum_queue_residence_nanos.max(age);
-        let record_id = queued.input.plan().record_id();
+        let plan = queued.input.plan();
         if age > MAX_QUEUE_RESIDENCE_NANOS {
             self.counters.expired_queue_inputs += 1;
             self.refuse(
-                Some(record_id),
+                Some(&queued.input),
                 "shadow queue residence deadline".to_owned(),
                 false,
             );
@@ -505,7 +517,8 @@ impl Station {
                 self.counters.consumed += 1;
                 self.journal.emit(json!({
                     "record_type": "shadow_input", "wire_station": self.name, "generation": self.generation,
-                    "planned_record_id": record_id, "observation": observation, "queue_residence_nanos": age,
+                    "planned_record_id": plan.record_id(), "planned_manifest_sha256": plan.manifest_sha256(),
+                    "raw_payload_sha256": plan.payload_sha256(), "observation": observation, "queue_residence_nanos": age,
                     "processing_started_at": started, "processing_completed_at": completed,
                 }));
                 self.emit_frames(frames);
@@ -513,7 +526,7 @@ impl Station {
             Err(error) => {
                 let clock_error =
                     matches!(&error, SeedLinkIngressError::Dsp(error) if is_clock_error(error));
-                self.refuse(Some(record_id), error.to_string(), clock_error);
+                self.refuse(Some(&queued.input), error.to_string(), clock_error);
             }
         }
     }
@@ -537,7 +550,7 @@ impl Station {
         }
     }
 
-    fn refuse(&mut self, record_id: Option<&str>, reason: String, clock_error: bool) {
+    fn refuse(&mut self, input: Option<&PreparedRawInput>, reason: String, clock_error: bool) {
         if clock_error {
             self.clock
                 .authority
@@ -548,7 +561,9 @@ impl Station {
         self.counters.refused += 1;
         self.journal.emit(json!({
             "record_type": "shadow_processing_refused", "wire_station": self.name,
-            "generation": self.generation, "planned_record_id": record_id, "reason": reason,
+            "generation": self.generation, "reason": reason,
+            "planned_record_id": input.map(|input| input.plan().record_id()),
+            "planned_manifest_sha256": input.map(|input| input.plan().manifest_sha256()),
         }));
     }
 }

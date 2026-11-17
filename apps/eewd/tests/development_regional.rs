@@ -1288,7 +1288,26 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
     assert_eq!(result["continuous_runtime"], false);
     assert_eq!(result["data_age_qualified"], false);
     let shadow_path = root.path().join("runs/a/shadow-dsp.jsonl");
+    for id in ["a", "b"] {
+        let start: Value = serde_json::from_slice(&fs::read(
+            root.path().join("runs").join(id).join("start.json"),
+        )?)?;
+        assert_eq!(start.get("shadow_dsp"), lines[0].get("shadow_dsp"));
+    }
     if shadow_dsp {
+        assert_eq!(
+            lines[0]["shadow_dsp"],
+            json!({
+                "policy":"provisional_selected_station_dsp_v1", "journal":"shadow-dsp.jsonl",
+                "journal_schema":"eew.development-regional.shadow-dsp/1",
+                "journal_location":"primary_run_directory"
+            })
+        );
+        assert!(
+            result["qualification"]
+                .as_str()
+                .is_some_and(|text| text.contains("provisional DSP"))
+        );
         assert!(result["shadow_dsp"]["shadow_failure"].is_null());
         assert_eq!(
             result["shadow_dsp"]["persistence"],
@@ -1307,14 +1326,18 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
                 let id = entry["planned_record_id"]
                     .as_str()
                     .ok_or("prepared input identity")?;
+                let manifest = entry["planned_manifest_sha256"]
+                    .as_str()
+                    .ok_or("prepared manifest hash")?;
                 let payload = &entry["raw_payload_sha256"];
                 let outcome = &entry["outcome"];
                 if outcome["state"] == "pending" {
-                    assert!(offered.insert(id, payload).is_none());
+                    assert!(offered.insert((id, manifest), payload).is_none());
                 } else {
                     assert_eq!(outcome["state"], "committed");
-                    assert_eq!(offered.remove(id), Some(payload));
+                    assert_eq!(offered.remove(&(id, manifest)), Some(payload));
                     assert_eq!(outcome["receipt"]["payload_sha256"], *payload);
+                    assert_eq!(outcome["receipt"]["manifest_sha256"], manifest);
                     assert_eq!(outcome["receipt"]["record_id"], id);
                 }
             }
@@ -1332,6 +1355,7 @@ async fn run_daemon_case(working_retirement: bool, shadow_dsp: bool) -> Result<(
             "finalization"
         );
     } else {
+        assert!(lines[0].get("shadow_dsp").is_none());
         assert!(result.get("shadow_dsp").is_none());
         assert!(!shadow_path.exists());
     }

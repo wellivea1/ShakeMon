@@ -173,8 +173,11 @@ The connector still waits for each acknowledgement before reading the next
 frame. Native station products and durable resume still depend on verified
 capture.
 
-`shadow-dsp.jsonl` records provisional frames and capture observations joined by
-the planned raw record ID. Pending means the capture worker accepted the offer.
+The immutable start records and regional journal header identify the selected
+policy and the separate `shadow-dsp.jsonl` in the primary run directory. Join
+provisional input observations to capture outcomes using the planned record ID
+and manifest hash. The payload hash identifies the original bytes when a
+transport identity is reused. Pending means the capture worker accepted the offer.
 Committed includes the actual matching receipt. Failed means the writer was
 never offered the input. Outcome unknown means an offer could not be confirmed,
 including after the acknowledgement deadline. Missing finalization or an

@@ -855,6 +855,9 @@ fn prepare(
             start["schema_version"] = json!("eew.development-regional.start/5");
             start["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
         }
+        if options.shadow_dsp {
+            start["shadow_dsp"] = shadow::selection();
+        }
         persist(diagnostics.as_ref(), "start.json", &start)?;
         let storage = Arc::new(checkpoint::OwnedStorage::new(
             FilesystemCaptureStorage::new(configs[0].capture_directory())?,
@@ -1238,6 +1241,9 @@ pub async fn run_with_options(
         header["schema_version"] = json!("eew.development-regional/5");
         header["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
     }
+    if options.shadow_dsp {
+        header["shadow_dsp"] = shadow::selection();
+    }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes = BTreeMap::new();
@@ -1416,7 +1422,7 @@ pub async fn run_with_options(
     }
     let shadow_result = if let Some(finish) = shadow_finish {
         Some(finish.await.unwrap_or_else(
-            |error| json!({"file":"shadow-dsp.jsonl", "shadow_failure":error.to_string()}),
+            |error| json!({"file":shadow::JOURNAL_FILE, "shadow_failure":error.to_string()}),
         ))
     } else {
         None
@@ -1436,6 +1442,9 @@ pub async fn run_with_options(
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
     if let Some(shadow_result) = shadow_result {
         result["shadow_dsp"] = shadow_result;
+        result["qualification"] = json!(
+            "finite development transport; verified capture gates native station processing and durable resume; separate bounded provisional DSP diagnostics may run before acknowledgement; host receipt UTC unqualified and disconnect loss unknown; no continuous, failover, phase, source, latency or warning qualification"
+        );
     }
     if working_retirement {
         result["schema_version"] = json!("eew.development-regional.result/2");
