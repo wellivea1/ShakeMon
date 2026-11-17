@@ -104,9 +104,13 @@ interval. Standby transport loss, dropped inputs or normalization refusal
 invalidate earlier overlap. The journal records the proof or the reason the
 handover was withheld. A selected standby starts fresh signal processing and
 withholds whole inputs that overlap closed sample time. It requires the
-witnessed standby session and metadata pins. The route stays on the standby
-through the rest of the finite run. The option requires verified working
-ingress in a fresh run and excludes provisional DSP and predecessor recovery.
+witnessed standby session and metadata pins. After a standby transport loss,
+a new session on that connection must match the latest verified interval for
+every channel. The journal retains those overlap packets as evidence, and
+subsequent verified input starts fresh processing beyond closed sample time.
+The route stays on the standby through the rest of the finite run. The option
+requires verified working ingress in a fresh run and excludes provisional DSP
+and predecessor recovery.
 Sample loss at the handover remains unknown.
 
 ## Descriptor

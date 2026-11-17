@@ -575,7 +575,22 @@ impl StationWorker {
             return Ok(false);
         };
         let mut state = standby.route.state()?;
-        if state.selected || state.primary_transport_loss != Some(lost_generation) {
+        let transport_loss = state.selected_transport_loss == Some(lost_generation);
+        if state.selected {
+            if standby
+                .proof
+                .begin_live_renewal(&self.runtime, &self.key, transport_loss)?
+            {
+                self.journal
+                    .emit(json!({"record_type":"standby_session_unverified",
+                    "network":self.key.network(),"station":self.key.station(),
+                    "connection":self.selected,"loss_generation":lost_generation,
+                    "processing_clock":self.clock.now()?,"sample_loss":"unknown"}));
+            }
+            state.selected_transport_loss = None;
+            return Ok(false);
+        }
+        if !transport_loss {
             return Ok(false);
         }
         let next = &standby.route.connection;
@@ -607,7 +622,7 @@ impl StationWorker {
             self.journal.try_emit(event),
             "regional standby proof journal unavailable"
         );
-        state.primary_transport_loss = None;
+        state.selected_transport_loss = None;
         if selected {
             self.selected.clone_from(next);
             self.offered_receiver_epochs.clear();
@@ -760,6 +775,32 @@ impl StationWorker {
         }
         let normalization = admission.record.summary();
         let record = Arc::new(admission.record);
+        if let Some(standby) = &mut self.standby
+            && delivery.connection == standby.route.connection
+            && delivery.connection == self.selected
+        {
+            let state = standby.route.state()?;
+            if delivery.generation != self.generation.load(Ordering::Acquire)
+                || delivery.standby_generation != Some(state.standby_generation)
+            {
+                self.counters.stale_generation_withheld += 1;
+                return Ok(());
+            }
+            if let Some(proof) =
+                standby
+                    .proof
+                    .observe_live_renewal(&self.key, &record, &normalization)
+            {
+                self.counters.withheld_redundant += 1;
+                self.journal
+                    .emit(json!({"record_type":"standby_session_overlap",
+                    "network":self.key.network(),"station":self.key.station(),
+                    "connection":delivery.connection,"capture":delivery.receipt,
+                    "normalization":normalization,"generation":self.observed_generation,
+                    "proof":proof,"warning_capability":false}));
+                return Ok(());
+            }
+        }
         if let Some(standby) = &self.standby
             && let Some(reason) = standby.proof.withhold(
                 &self.runtime,
@@ -1701,7 +1742,7 @@ pub async fn run_with_options(
     }
     if !config.verified_standbys.is_empty() {
         header["verified_standbys"] = json!(config.verified_standbys);
-        header["handover_policy"] = json!("verified_cold_standby_v1");
+        header["handover_policy"] = json!("verified_cold_standby_v2");
     }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
@@ -1977,7 +2018,7 @@ pub async fn run_with_options(
         result["working_state_policy"] = json!("retire_superseded_metadata_v1");
     }
     if !config.verified_standbys.is_empty() {
-        result["handover_policy"] = json!("verified_cold_standby_v1");
+        result["handover_policy"] = json!("verified_cold_standby_v2");
         result["qualification"] = json!(
             "finite development transport with original capture before station processing; cold handover requires verified overlap for every selected channel; sample loss unknown and host receipt UTC unqualified"
         );

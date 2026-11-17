@@ -798,14 +798,14 @@ impl Clock for ProcessingClock<'_> {
     }
 }
 
-fn same_interval(a: &NormalizedWaveformRecord, b: &NormalizedWaveformRecord) -> bool {
+pub(crate) fn same_interval(a: &NormalizedWaveformRecord, b: &NormalizedWaveformRecord) -> bool {
     let (a, b) = (a.admitted_miniseed(), b.admitted_miniseed());
     a.start_time_utc() == b.start_time_utc()
         && a.expected_next_sample_time_utc() == b.expected_next_sample_time_utc()
         && a.effective_sample_rate_hz() == b.effective_sample_rate_hz()
 }
 
-fn equivalent(a: &NormalizedWaveformRecord, b: &NormalizedWaveformRecord) -> bool {
+pub(crate) fn equivalent(a: &NormalizedWaveformRecord, b: &NormalizedWaveformRecord) -> bool {
     let (sa, sb) = (a.summary(), b.summary());
     sa.original_sample_type == sb.original_sample_type
         && sa.original_sample_count == sb.original_sample_count

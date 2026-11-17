@@ -16,7 +16,7 @@ pub(super) struct Route {
 pub(super) struct Continuity {
     pub selected: bool,
     pub standby_generation: u64,
-    pub primary_transport_loss: Option<u64>,
+    pub selected_transport_loss: Option<u64>,
 }
 
 impl Route {
@@ -66,8 +66,7 @@ impl Route {
         };
         if connection == selected {
             let generation = station_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            state.primary_transport_loss =
-                (!state.selected && transport_loss).then_some(generation);
+            state.selected_transport_loss = transport_loss.then_some(generation);
         }
         Ok(())
     }
@@ -85,20 +84,20 @@ mod tests {
 
         route.break_continuity("primary", "standby", true, &generation)?;
         assert_eq!(route.stamp("standby", &generation)?, (0, Some(1)));
-        assert_eq!(route.state()?.primary_transport_loss, None);
+        assert_eq!(route.state()?.selected_transport_loss, None);
 
         route.break_continuity("primary", "primary", true, &generation)?;
-        assert_eq!(route.state()?.primary_transport_loss, Some(1));
+        assert_eq!(route.state()?.selected_transport_loss, Some(1));
         assert_eq!(route.stamp("primary", &generation)?, (1, None));
         route.break_continuity("primary", "primary", false, &generation)?;
-        assert_eq!(route.state()?.primary_transport_loss, None);
+        assert_eq!(route.state()?.selected_transport_loss, None);
 
         route.state()?.selected = true;
         route.break_continuity("primary", "primary", true, &generation)?;
         assert_eq!(route.stamp("standby", &generation)?, (2, Some(1)));
         route.break_continuity("primary", "standby", false, &generation)?;
         assert_eq!(route.stamp("standby", &generation)?, (3, Some(2)));
-        assert_eq!(route.state()?.primary_transport_loss, None);
+        assert_eq!(route.state()?.selected_transport_loss, None);
         Ok(())
     }
 }

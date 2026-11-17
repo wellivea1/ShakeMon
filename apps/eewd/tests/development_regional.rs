@@ -1551,12 +1551,37 @@ async fn finite_provider_workers_keep_all_supported_physical_stations() -> Resul
     Ok(())
 }
 
+async fn wait_for_standby_row(
+    journal: &Path,
+    kind: &str,
+    status: Option<&str>,
+) -> Result<(), PeerError> {
+    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+        loop {
+            if fs::read_to_string(journal).is_ok_and(|rows| {
+                rows.lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .any(|row| {
+                        row["record_type"] == kind
+                            && status.is_none_or(|wanted| row["proof"]["status"] == wanted)
+                    })
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("standby journal did not emit {kind} ({status:?})"))?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_overlap()
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
 
-    for conflicting in [false, true] {
+    for (conflicting, renew_session) in [(false, false), (true, false), (false, true)] {
         let root = TempDir::new()?;
         let primary = TcpListener::bind("127.0.0.1:0").await?;
         let standby = TcpListener::bind("127.0.0.1:0").await?;
@@ -1584,6 +1609,10 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             "max_duration_millis = 20000",
         )?;
         replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 15000")?;
+        if renew_session {
+            replace_profile_limits(&path, "max_records = 18", "max_records = 32")?;
+            replace_profile_limits(&path, "max_file_count = 64", "max_file_count = 128")?;
+        }
 
         let primary_frames = frames(&[primary_station], 2)?;
         let healthy_frames = frames(&[healthy_station], 2)?;
@@ -1609,6 +1638,22 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 future.push(frame(primary_station, channel, second, sequence, 0)?);
             }
         }
+        let early_new_session = frame(primary_station, "HHZ", 4, 11, 0)?;
+        let renewed_overlap = CHANNELS
+            .iter()
+            .enumerate()
+            .map(|(ordinal, channel)| {
+                frame(primary_station, channel, 3, u64::try_from(ordinal)? + 12, 0)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let renewed_late = frame(primary_station, "HHZ", 2, 15, 0)?;
+        let renewed_fresh = CHANNELS
+            .iter()
+            .enumerate()
+            .map(|(ordinal, channel)| {
+                frame(primary_station, channel, 4, u64::try_from(ordinal)? + 16, 0)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let journal = root.path().join("runs/a/regional.jsonl");
         let observed = journal.clone();
         let (stop, shutdown) = watch::channel(false);
@@ -1629,19 +1674,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             }
             progress.wait(&observed, 12).await?;
             a.shutdown().await?;
-            tokio::time::timeout(Duration::from_secs(6), async {
-                loop {
-                    if fs::read_to_string(&observed).is_ok_and(|rows| {
-                        rows.lines()
-                            .any(|line| line.contains("\"record_type\":\"connection_replacement\""))
-                    }) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                }
-            })
-            .await
-            .map_err(|_| "observed outage did not produce a standby decision")?;
+            wait_for_standby_row(&observed, "connection_replacement", None).await?;
             b.write_all(&stale).await?;
             for packet in future.iter().chain(&healthy_frames[3..]) {
                 b.write_all(packet).await?;
@@ -1649,6 +1682,26 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             progress
                 .wait(&observed, if conflicting { 22 } else { 21 })
                 .await?;
+            if renew_session {
+                // Let the standby close its own native time before the second
+                // transport loss, then open a distinct session on that endpoint.
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                b.shutdown().await?;
+                drop(b);
+                wait_for_standby_row(&observed, "standby_session_unverified", None).await?;
+                (b, _) = tokio::time::timeout(Duration::from_secs(7), standby.accept()).await??;
+                negotiate(&mut b).await?;
+                b.write_all(&early_new_session).await?;
+                for packet in &renewed_overlap {
+                    b.write_all(packet).await?;
+                }
+                wait_for_standby_row(&observed, "standby_session_overlap", Some("renewed")).await?;
+                b.write_all(&renewed_late).await?;
+                for packet in &renewed_fresh {
+                    b.write_all(packet).await?;
+                }
+                progress.wait(&observed, 24).await?;
+            }
             stop.send_replace(true);
             if matches!(
                 tokio::time::timeout(Duration::from_secs(2), b.read_u8()).await,
@@ -1674,8 +1727,15 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
         .await?;
         peer.await?.map_err(|e| e.to_string())?;
         assert_eq!(result["status"], "stopped", "{result:#}");
-        assert_eq!(result["connections"][0]["read_back_verified_records"], 6);
-        assert_eq!(result["connections"][1]["read_back_verified_records"], 16);
+        let connections = result["connections"].as_array().ok_or("connections")?;
+        let verified = |name: &str| {
+            connections
+                .iter()
+                .find(|report| report["connection"] == name)
+                .and_then(|report| report["read_back_verified_records"].as_u64())
+        };
+        assert_eq!(verified("a"), Some(6));
+        assert_eq!(verified("b"), Some(if renew_session { 24 } else { 16 }));
         let rows = fs::read_to_string(journal)?
             .lines()
             .map(serde_json::from_str::<Value>)
@@ -1746,7 +1806,48 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                             && row["disposition"] == "processed"
                     })
                     .count(),
-                6
+                if renew_session { 9 } else { 6 }
+            );
+        }
+        if renew_session {
+            let index = after
+                .iter()
+                .position(|row| row["proof"]["status"] == "renewed")
+                .ok_or("confirmed standby session renewal")?;
+            let proof = after[index]["proof"]["channel_proofs"]
+                .as_array()
+                .ok_or("renewal channel proofs")?;
+            assert_eq!(proof.len(), 3);
+            for channel in proof {
+                let old = &channel["selected"];
+                let new = &channel["replacement"];
+                assert_eq!(old["provider"], "authored-b");
+                assert_eq!(old["endpoint"], new["endpoint"]);
+                assert_ne!(old["transport_session"], new["transport_session"]);
+                assert_eq!(old["sample_bits_sha256"], new["sample_bits_sha256"]);
+            }
+            assert!(
+                after[..index]
+                    .iter()
+                    .any(|row| row["record_type"] == "standby_session_overlap"
+                        && row["normalization"]["transport_sequence"] == 11
+                        && row["proof"]["reason"] == "standby_session_overlap_unproved")
+            );
+            assert!(
+                after[index + 1..]
+                    .iter()
+                    .any(|row| row["record_type"] == "standby_input_withheld"
+                        && row["normalization"]["transport_sequence"] == 15
+                        && row["withheld"]["reason"] == "overlaps_closed_physical_progress")
+            );
+            assert_eq!(
+                after[index + 1..]
+                    .iter()
+                    .filter(|row| row["record_type"] == "station_delivery"
+                        && row["station"] == primary_station
+                        && row["disposition"] == "processed")
+                    .count(),
+                3
             );
         }
     }

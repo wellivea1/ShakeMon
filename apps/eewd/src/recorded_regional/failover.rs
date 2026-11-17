@@ -1,6 +1,9 @@
 //! Bounded verified overlap evidence for cold regional station handovers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use eew_core::{
@@ -12,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Topology;
-use crate::regional_station::{RegionalDeliveryDisposition, RegionalStationRuntime};
+use crate::regional_station::{
+    RegionalDeliveryDisposition, RegionalStationRuntime, equivalent, same_interval,
+};
 
 const MAX_CHANNELS: usize = 16;
 
@@ -100,6 +105,17 @@ impl From<&WaveformNormalizationSummary> for Witness {
     }
 }
 
+impl Witness {
+    fn same_metadata(&self, input: &WaveformNormalizationSummary) -> bool {
+        self.metadata_epoch_sha256 == input.metadata_epoch_sha256
+            && self.metadata_snapshot_sha256 == input.metadata_snapshot_sha256
+            && self.metadata_parser_identity == input.metadata_parser_identity
+            && self.metadata_provider == input.metadata_provider_id
+            && self.metadata_endpoint == input.metadata_endpoint_id
+            && self.metadata_session == input.metadata_session_id
+    }
+}
+
 #[derive(Serialize)]
 struct ChannelProof {
     selected: Witness,
@@ -109,6 +125,15 @@ struct ChannelProof {
 struct ReplacementBasis {
     witnesses: BTreeMap<String, Witness>,
     closed_before: BTreeMap<(String, String), UtcTimestamp>,
+    renewal: Option<SessionRenewal>,
+}
+
+#[derive(Default)]
+struct SessionRenewal {
+    previous: BTreeMap<String, Arc<NormalizedWaveformRecord>>,
+    replacements: BTreeMap<String, Witness>,
+    session: Option<String>,
+    conflicting: bool,
 }
 
 impl ColdFailover {
@@ -201,13 +226,7 @@ impl ColdFailover {
             .witnesses
             .get(&input.canonical_source)
             .is_some_and(|entry| {
-                entry.metadata_epoch_sha256 == input.metadata_epoch_sha256
-                    && entry.metadata_snapshot_sha256 == input.metadata_snapshot_sha256
-                    && entry.metadata_parser_identity == input.metadata_parser_identity
-                    && entry.metadata_provider == input.metadata_provider_id
-                    && entry.metadata_endpoint == input.metadata_endpoint_id
-                    && entry.metadata_session == input.metadata_session_id
-                    && entry.transport_session == input.session_id
+                entry.same_metadata(input) && entry.transport_session == input.session_id
             })
         {
             return Ok(Some(
@@ -215,6 +234,100 @@ impl ColdFailover {
             ));
         }
         Ok(None)
+    }
+
+    pub(crate) fn begin_live_renewal(
+        &mut self,
+        runtime: &RegionalStationRuntime,
+        station: &SeedLinkStationKey,
+        transport_loss: bool,
+    ) -> Result<bool> {
+        let Some(basis) = self.active.get_mut(station) else {
+            return Ok(false);
+        };
+        if basis.renewal.is_none() && !transport_loss {
+            return Ok(false);
+        }
+        let closed = runtime.closed_progress_for_replacement(station)?;
+        retain_physical_progress(&mut basis.closed_before, &closed)?;
+        let mut renewal = basis.renewal.take().unwrap_or_default();
+        if let Some(latest) = runtime
+            .latest_selected_inputs(station)
+            .filter(|latest| latest.keys().eq(basis.witnesses.keys()))
+        {
+            renewal.previous.clone_from(latest);
+        }
+        renewal.replacements.clear();
+        renewal.session = None;
+        renewal.conflicting = false;
+        basis.renewal = Some(renewal);
+        Ok(true)
+    }
+
+    /// Renewal packets are withheld from station processing, including the
+    /// packet that completes the proof. Only later input can warm the station.
+    pub(crate) fn observe_live_renewal(
+        &mut self,
+        station: &SeedLinkStationKey,
+        record: &NormalizedWaveformRecord,
+        input: &WaveformNormalizationSummary,
+    ) -> Option<Value> {
+        let basis = self.active.get_mut(station)?;
+        let renewal = basis.renewal.as_mut()?;
+        let mut observation = json!({
+            "status":"withheld", "reason":"standby_session_overlap_unproved",
+            "confirmed_channels":renewal.replacements.len(),
+        });
+        let source = &input.canonical_source;
+        let Some(pin) = basis.witnesses.get(source) else {
+            return Some(observation);
+        };
+        let Some(previous) = renewal.previous.get(source) else {
+            observation["reason"] = json!("previous_session_overlap_unavailable");
+            return Some(observation);
+        };
+        if !pin.same_metadata(input)
+            || pin.provider != input.provider_id
+            || pin.endpoint != input.endpoint_id
+            || pin.transport_session == input.session_id
+            || renewal
+                .session
+                .as_ref()
+                .is_some_and(|session| *session != input.session_id)
+            || !same_interval(previous, record)
+        {
+            return Some(observation);
+        }
+        renewal
+            .session
+            .get_or_insert_with(|| input.session_id.clone());
+        renewal.conflicting |= !equivalent(previous, record);
+        if renewal.conflicting {
+            observation["reason"] = json!("standby_session_overlap_conflicts");
+            return Some(observation);
+        }
+        renewal
+            .replacements
+            .insert(source.clone(), Witness::from(input));
+        observation["reason"] = json!("standby_overlap_confirmed_input_withheld");
+        observation["confirmed_channels"] = json!(renewal.replacements.len());
+        if renewal.replacements.len() == basis.witnesses.len() {
+            let proofs = renewal
+                .replacements
+                .iter()
+                .map(|(source, witness)| ChannelProof {
+                    selected: Witness::from(&renewal.previous[source].summary()),
+                    replacement: witness.clone(),
+                })
+                .collect::<Vec<_>>();
+            basis.witnesses = std::mem::take(&mut renewal.replacements);
+            basis.renewal = None;
+            observation["status"] = json!("renewed");
+            observation["channel_proofs"] = json!(proofs);
+            observation["signal_history_restored"] = json!(false);
+            observation["sample_loss"] = json!("unknown");
+        }
+        Some(observation)
     }
 
     pub(super) fn validate_controls(
@@ -334,6 +447,7 @@ impl ColdFailover {
             ReplacementBasis {
                 witnesses,
                 closed_before,
+                renewal: None,
             },
         );
         self.observations.retain(|(station, _), _| station != key);
