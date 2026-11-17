@@ -58,6 +58,10 @@ struct Cli {
     #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
     regional_shadow_dsp: bool,
 
+    /// Journal independently observed motion from verified regional captures.
+    #[arg(long, requires_all = ["development_regional","regional_working_state"])]
+    regional_station_motion: bool,
+
     /// Rotate regional diagnostics into immutable data segments with this byte cap.
     #[arg(long, requires = "development_regional")]
     regional_journal_segment_bytes: Option<usize>,
@@ -233,6 +237,7 @@ async fn run(cli: Cli) -> Result<()> {
                 working_retirement: cli.regional_working_state,
                 checkpoint: cli.regional_checkpoint,
                 shadow_dsp: cli.regional_shadow_dsp,
+                station_motion: cli.regional_station_motion,
                 journal_segment_bytes: cli.regional_journal_segment_bytes,
                 predecessor: cli
                     .regional_predecessor

@@ -13,6 +13,23 @@ captures without provider contact. The regional provider mode requires actual
 provider permission, reviewed terms and retention records in each original
 schema-4 profile. It does not expand registered RT0 activation authority.
 
+## Independent observed station motion
+
+Select `--regional-station-motion --regional-working-state` to journal
+development-band PGA and PGV from the verified station frames. Each observation
+retains its actual units, availability, grid, measurement method, processing
+clocks and epoch lineage. The result identifies the run's motion authority.
+The separate provisional DSP option processes pending inputs in its own lane.
+
+A station reset closes the last motion revision accepted by the ordered journal.
+Each withdrawal retains the original measured body. A late computation from a
+superseded worker generation is discarded. An ordinary motion refusal is visible
+at the affected station while native station processing continues. The terminal
+state is `closed` when the finite run and journal complete with all motion heads
+closed. An interrupted or failed drain leaves the terminal state unconfirmed.
+An absent result also leaves completion unknown. Cold native progress can start
+a fresh motion episode with a new run authority and fresh signal history.
+
 ## Descriptor
 
 The strict JSON schema identity is `eew.development-regional/1`. Unknown fields

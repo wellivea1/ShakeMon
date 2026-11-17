@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
 use eew_core::{Clock, NormalizedWaveformRecord};
 use eew_ingest::{AdmittedChannelEpoch, SeedLinkStationKey};
@@ -28,6 +28,7 @@ struct Station {
     // must withdraw the last returned revision, including its original body.
     admitted_motion: BTreeMap<eew_protocol::OpaqueId, ProductEnvelope>,
     returned_motion_expiries: u64,
+    journal_motion: bool,
 }
 
 #[derive(Default)]
@@ -123,9 +124,15 @@ impl Station {
             } else {
                 self.processor.clear_withdrawn_working_motion()?;
             }
-            return Ok(());
         }
-        for p in &update.products {
+        if !self.journal_motion {
+            self.admit_motion_products(&update.products);
+        }
+        Ok(())
+    }
+
+    fn admit_motion_products(&mut self, products: &[ProductEnvelope]) {
+        for p in products {
             if p.product_kind == eew_protocol::ProductKind::StationGroundMotion {
                 if p.lifecycle == eew_protocol::Lifecycle::Active {
                     self.admitted_motion.insert(p.product_id.clone(), p.clone());
@@ -135,7 +142,6 @@ impl Station {
                 }
             }
         }
-        Ok(())
     }
 
     fn withdraw_motion(&mut self, clock: &dyn Clock, reason: &str) -> Result<Vec<ProductEnvelope>> {
@@ -145,10 +151,6 @@ impl Station {
         let cut: Vec<_> = self.admitted_motion.values().cloned().collect();
         let terminals = eew_backend::live_station::motion::withdrawals(&cut, clock.now()?, reason)?;
         self.processor.clear_withdrawn_working_motion()?;
-        self.admitted_motion.clear();
-        self.returned_motion_expiries = self
-            .returned_motion_expiries
-            .saturating_add(u64::try_from(terminals.len())?);
         Ok(terminals)
     }
 
@@ -257,6 +259,7 @@ impl RegionalStationRuntime {
                     working: working_retirement.then(WorkingState::default),
                     admitted_motion: BTreeMap::new(),
                     returned_motion_expiries: 0,
+                    journal_motion: false,
                 },
             );
         }
@@ -307,12 +310,62 @@ impl RegionalStationRuntime {
         Ok(())
     }
 
+    /// The live regional worker can withhold computed work when its generation
+    /// changes. Only products admitted to the ordered journal can become heads.
+    pub(crate) fn enable_journal_motion(
+        &mut self,
+        authority: &str,
+        start: eew_domain::UtcTimestamp,
+    ) -> Result<()> {
+        self.enable_recorded_motion(authority, start)?;
+        for station in self.stations.values_mut() {
+            station.journal_motion = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_journal_motion(
+        &mut self,
+        key: &SeedLinkStationKey,
+        products: &[ProductEnvelope],
+    ) -> Result<()> {
+        let station = self
+            .stations
+            .get_mut(key)
+            .context("missing journal motion station")?;
+        ensure!(
+            station.journal_motion,
+            "journal motion requires explicit selection"
+        );
+        station.admit_motion_products(products);
+        Ok(())
+    }
+
+    pub(crate) fn admitted_motion_heads(&self, key: &SeedLinkStationKey) -> usize {
+        self.stations
+            .get(key)
+            .map_or(0, |station| station.admitted_motion.len())
+    }
+
     /// Publish terminal revisions at the declared loss boundary, while the
     /// selected connection's exact overlap witnesses still exist for failover.
     pub fn withdraw_recorded_motion(
         &mut self,
         connection: &str,
         clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>> {
+        self.withdraw_connection_motion(
+            connection,
+            clock,
+            "recorded connection loss invalidated station motion",
+        )
+    }
+
+    pub(crate) fn withdraw_connection_motion(
+        &mut self,
+        connection: &str,
+        clock: &dyn Clock,
+        reason: &str,
     ) -> Result<Vec<ProductEnvelope>> {
         let clock = ProcessingClock::new(clock, self.last_clock);
         self.observe_clock(&clock)?;
@@ -321,10 +374,11 @@ impl RegionalStationRuntime {
             .values_mut()
             .filter(|s| s.connection == connection)
             .try_fold(Vec::new(), |mut products, station| -> Result<_> {
-                products.extend(station.withdraw_motion(
-                    &clock,
-                    "recorded connection loss invalidated station motion",
-                )?);
+                let terminals = station.withdraw_motion(&clock, reason)?;
+                if !station.journal_motion {
+                    station.admit_motion_products(&terminals);
+                }
+                products.extend(terminals);
                 Ok(products)
             });
         self.complete_clock(&clock)?;
@@ -783,4 +837,83 @@ fn equivalent_metadata(a: &AdmittedChannelEpoch, b: &AdmittedChannelEpoch) -> bo
         && a.sensor_serial_number() == b.sensor_serial_number()
         && a.data_logger_model() == b.data_logger_model()
         && a.data_logger_serial_number() == b.data_logger_serial_number()
+}
+
+#[cfg(test)]
+mod motion_journal_tests {
+    use super::*;
+    use eew_protocol::{
+        BuildIdentity, Lifecycle, OpaqueId, ProductKind, ProtocolTimestamp, Revision, Sha256Hex,
+    };
+
+    #[test]
+    fn a_withheld_generation_never_revises_the_last_journal_admitted_motion_body() -> Result<()> {
+        let producer = ProducerIdentity {
+            component: "regional.motion.test".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build_id", "authored.journal")?,
+                commit_sha: "0".repeat(40),
+                version: "test".to_owned(),
+                target: "local".to_owned(),
+                dirty: true,
+            },
+            configuration_sha256: Sha256Hex::parse(&"0".repeat(64)).map_err(anyhow::Error::msg)?,
+        };
+        let key = SeedLinkStationKey::new("XF", "REG01")?;
+        let start = eew_domain::UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let clock = eew_core::ManualClock::new(
+            eew_domain::ServerReceiptTimestamp::new(start),
+            eew_domain::MonotonicTimestamp::from_nanos(1),
+        );
+        let mut runtime = RegionalStationRuntime::new_with_working_retirement(
+            vec![(key.clone(), "a".to_owned())],
+            producer.clone(),
+        )?;
+        runtime.enable_journal_motion("authored.journal", start)?;
+        // The journal stores envelopes opaquely. Numerical checks use verified frames.
+        let mut sent = eew_backend::scenario::feed_envelope(
+            &producer,
+            ProtocolTimestamp::from_utc(start),
+            Revision::FIRST,
+            &eew_backend::FeedHealth::bundled(),
+        )?;
+        sent.product_kind = ProductKind::StationGroundMotion;
+        sent.payload_schema_version = "eew.product.station-observation/2".to_owned();
+        sent.payload = serde_json::json!({"opaque_test_body":1});
+        runtime.admit_journal_motion(&key, std::slice::from_ref(&sent))?;
+        let mut computed = sent.clone();
+        computed.revision = sent.revision.next().context("revision")?;
+        computed.payload = serde_json::json!({"opaque_test_body":2});
+        // The station finished revision two after its worker generation changed.
+        let station = runtime.stations.get_mut(&key).context("station")?;
+        let mut update = RegionalStationUpdate {
+            disposition: RegionalDeliveryDisposition::Processed,
+            products: vec![computed],
+            motion_failure: None,
+            failure: None,
+            retired_groups: Vec::new(),
+            input_observation: None,
+            frames_consumed: 1,
+            frame_observations: Vec::new(),
+        };
+        station.observe_motion_cut(&mut update, &clock)?;
+        let terminals = runtime.withdraw_connection_motion("a", &clock, "generation changed")?;
+        ensure!(terminals.len() == 1);
+        assert_eq!(
+            terminals[0].revision,
+            sent.revision.next().context("revision")?
+        );
+        assert_eq!(terminals[0].payload, sent.payload);
+        assert_eq!(terminals[0].lifecycle, Lifecycle::Expired);
+        assert_eq!(
+            runtime.admitted_motion_heads(&key),
+            1,
+            "a queued withdrawal can also be refused"
+        );
+        assert!(runtime.invalidate_connection("a").is_err());
+        runtime.admit_journal_motion(&key, &terminals)?;
+        runtime.invalidate_connection("a")?;
+        assert_eq!(runtime.admitted_motion_heads(&key), 0);
+        Ok(())
+    }
 }

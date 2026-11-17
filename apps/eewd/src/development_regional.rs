@@ -39,7 +39,7 @@ use eew_core::{
 use eew_ingest::{
     AdmittedStationXmlSnapshot, SeedLinkSessionConfig, SeedLinkStationKey, SequenceDisposition,
 };
-use eew_protocol::ProducerIdentity;
+use eew_protocol::{ProducerIdentity, ProductEnvelope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -154,6 +154,10 @@ struct Journal {
 
 impl Journal {
     fn emit(&self, value: Value) {
+        self.try_emit(value);
+    }
+
+    fn try_emit(&self, value: Value) -> bool {
         // Keep the reserved seal and further queue admission ordered, with no
         // storage calls while holding the lock.
         let _guard = match &self.terminal {
@@ -162,7 +166,7 @@ impl Journal {
                 Err(_) => {
                     self.authority
                         .fail("regional journal terminal state poisoned");
-                    return;
+                    return false;
                 }
             },
             None => None,
@@ -170,12 +174,14 @@ impl Journal {
         if self.sealed.load(Ordering::Acquire) {
             self.authority
                 .fail("regional journal finalized; late result withheld");
-            return;
+            return false;
         }
         if self.sender.try_send(JournalWork::Event(value)).is_err() {
             self.authority
                 .fail("regional journal unavailable or queue capacity exhausted");
+            return false;
         }
+        true
     }
 
     fn seal(&self, value: Value) {
@@ -435,6 +441,8 @@ struct StationWorker {
     journal: Journal,
     authority: Arc<Authority>,
     working_retirement: bool,
+    station_motion: bool,
+    reported_motion_failure: bool,
     checkpoint_progress: Option<Value>,
     unknown_tail: Vec<predecessor::UnknownTailFloor>,
 }
@@ -442,7 +450,17 @@ struct StationWorker {
 impl StationWorker {
     fn checkpoint_snapshot(&mut self) -> Option<Value> {
         self.checkpoint_progress.as_ref()?;
-        let snapshot = self.summary();
+        let mut snapshot = self.summary();
+        // This checkpoint attests only to the native scientific frontier.
+        // Journal admission happens after this snapshot is attached to the row.
+        if self.station_motion {
+            if let Some(station) = snapshot.as_object_mut() {
+                station.remove("journal_admitted_motion_heads");
+            }
+            if let Some(runtime) = snapshot["runtime"].as_object_mut() {
+                runtime.remove("motion");
+            }
+        }
         let progress = snapshot["runtime"]["working_state"]["closed_progress"].clone();
         if self.checkpoint_progress.as_ref() == Some(&progress) {
             return None;
@@ -450,11 +468,40 @@ impl StationWorker {
         self.checkpoint_progress = Some(progress);
         Some(snapshot)
     }
+    fn publish(&mut self, row: Value, products: &[ProductEnvelope]) -> Result<()> {
+        let admitted = self.journal.try_emit(row);
+        if admitted || !self.station_motion {
+            self.counters.native_products = self
+                .counters
+                .native_products
+                .saturating_add(u64::try_from(products.len())?);
+        }
+        if admitted && self.station_motion {
+            self.runtime.admit_journal_motion(&self.key, products)?;
+        }
+        Ok(())
+    }
+
     fn reset_if_needed(&mut self) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
         if generation != self.observed_generation {
+            if self.station_motion {
+                let withdrawals = self.runtime.withdraw_connection_motion(
+                    &self.selected,
+                    self.clock.as_ref(),
+                    "selected regional input generation changed",
+                )?;
+                if !withdrawals.is_empty() {
+                    self.publish(json!({"record_type":"station_motion_withdrawal","network":self.key.network(),
+                        "station":self.key.station(),"prior_generation":self.observed_generation,"generation":generation,"products":withdrawals}), &withdrawals)?;
+                    if self.authority.failure().is_some() {
+                        return Ok(());
+                    }
+                }
+            }
             self.runtime.invalidate_connection(&self.selected)?;
             self.observed_generation = generation;
+            self.reported_motion_failure = false;
             self.counters.generation_resets += 1;
             let mut event = json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":generation});
             if self.working_retirement {
@@ -558,7 +605,6 @@ impl StationWorker {
             }
             _ => self.counters.withheld_redundant += 1,
         }
-        self.counters.native_products += update.products.len() as u64;
         for (retirement, discarded) in &update.retired_groups {
             self.journal.emit(json!({"record_type":"metadata_group_retired","network":self.key.network(),"station":self.key.station(),"closed_progress":retirement,"pending_refinements_discarded":discarded}));
         }
@@ -569,7 +615,11 @@ impl StationWorker {
         if let Some(snapshot) = self.checkpoint_snapshot() {
             event["checkpoint_station"] = snapshot;
         }
-        self.journal.emit(event);
+        if let Some(reason) = update.motion_failure {
+            self.reported_motion_failure = true;
+            event["motion_failure"] = json!(reason);
+        }
+        self.publish(event, &update.products)?;
         Ok(())
     }
 
@@ -594,14 +644,18 @@ impl StationWorker {
                 if finish
                     || !update.products.is_empty()
                     || update.failure.is_some()
+                    || (update.motion_failure.is_some() && !self.reported_motion_failure)
                     || snapshot.is_some()
                 {
-                    self.counters.native_products += update.products.len() as u64;
                     let mut event = json!({"record_type":if finish {"station_finished"} else {"station_advanced"}, "network":self.key.network(), "station":self.key.station(), "generation":generation, "failure":update.failure, "products":update.products});
                     if let Some(snapshot) = snapshot {
                         event["checkpoint_station"] = snapshot;
                     }
-                    self.journal.emit(event);
+                    if let Some(reason) = update.motion_failure {
+                        self.reported_motion_failure = true;
+                        event["motion_failure"] = json!(reason);
+                    }
+                    self.publish(event, &update.products)?;
                 }
             }
         }
@@ -611,6 +665,10 @@ impl StationWorker {
     fn summary(&mut self) -> Value {
         self.counters.queue_drops = self.queue_drops.load(Ordering::Acquire);
         let mut summary = json!({"network":self.key.network(), "station":self.key.station(), "selected_connection":self.selected, "counters":self.counters, "runtime":self.runtime.summaries().pop()});
+        if self.station_motion {
+            summary["journal_admitted_motion_heads"] =
+                json!(self.runtime.admitted_motion_heads(&self.key));
+        }
         if self.checkpoint_progress.is_some() {
             summary["unknown_tail_admission"] = json!({"policy":"cold_confirmed_prefix_unknown_tail_withheld_v1","floors":self.unknown_tail,
                 "withheld_records":self.counters.unknown_tail_withheld,"signal_history_restored":false,"old_monotonic_clock_restored":false});
@@ -924,6 +982,9 @@ fn prepare(
             start["schema_version"] = json!("eew.development-regional.start/5");
             start["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
         }
+        if options.station_motion {
+            start["verified_station_motion"] = json!(true);
+        }
         if let Some(selection) = &shadow_selection {
             start["shadow_dsp"] = selection.clone();
         }
@@ -1149,6 +1210,7 @@ pub async fn run_with_predecessor(
             predecessor,
             checkpoint: false,
             shadow_dsp: false,
+            station_motion: false,
             journal_segment_bytes: None,
         },
     )
@@ -1161,6 +1223,7 @@ pub struct RegionalRunOptions {
     pub predecessor: Option<PredecessorInput>,
     pub checkpoint: bool,
     pub shadow_dsp: bool,
+    pub station_motion: bool,
     pub journal_segment_bytes: Option<usize>,
 }
 
@@ -1177,6 +1240,10 @@ pub async fn run_with_options(
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
     validate_shape(&config)?;
+    ensure!(
+        !options.station_motion || working_retirement,
+        "verified regional station motion requires native working-state mode"
+    );
     ensure!(
         predecessor.is_none() || working_retirement,
         "regional predecessor requires native working-state mode"
@@ -1314,6 +1381,19 @@ pub async fn run_with_options(
         authority.clone(),
         checkpoint,
     )?;
+    let motion_authority = options
+        .station_motion
+        .then(|| -> Result<String> {
+            Ok(format!(
+                "regional.motion.{}",
+                hash(&serde_json::to_vec(&(
+                    "verified-regional-station-motion/1",
+                    hash(&descriptor),
+                    started_at
+                ))?)
+            ))
+        })
+        .transpose()?;
     let mut header = json!({"record_type":"header", "schema_version":DEVELOPMENT_REGIONAL_SCHEMA, "descriptor_sha256":hash(&descriptor), "started_at":started_at, "scientific_workers":SCIENTIFIC_WORKERS, "station_queue_capacity":config.station_queue_capacity, "clock_boundary":"real host receipt and processing monotonic boundaries; UTC unqualified", "evidence_class":"component_only", "continuous_runtime":false, "warning_capability":false});
     if working_retirement {
         header["schema_version"] = json!("eew.development-regional/2");
@@ -1333,6 +1413,9 @@ pub async fn run_with_options(
     if let Some(segment_bytes) = options.journal_segment_bytes {
         header["segmented_journal"] =
             journal_segments::selection("regional.journal", segment_bytes);
+    }
+    if let Some(authority) = &motion_authority {
+        header["verified_station_motion"] = json!({"authority":authority,"input":"verified original capture","publication":"station generation and ordered journal acceptance","clock":"finite host UTC and monotonic processing, source accuracy unknown"});
     }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
@@ -1374,6 +1457,9 @@ pub async fn run_with_options(
             journal
                 .emit(json!({"record_type":"station_initialized","checkpoint_station":snapshot}));
         }
+        if let Some(authority) = &motion_authority {
+            runtime.enable_journal_motion(authority, started_at.utc.utc())?;
+        }
         let worker = StationWorker {
             key: key.clone(),
             selected: station.selected_connection.clone(),
@@ -1388,6 +1474,8 @@ pub async fn run_with_options(
             journal: journal.clone(),
             authority: authority.clone(),
             working_retirement,
+            station_motion: options.station_motion,
+            reported_motion_failure: false,
             checkpoint_progress: initial_snapshot
                 .map(|snapshot| snapshot["runtime"]["working_state"]["closed_progress"].clone()),
             unknown_tail: restored.as_ref().map_or_else(Vec::new, |progress| {
@@ -1567,7 +1655,20 @@ pub async fn run_with_options(
             "finite unselected native processing with confirmed-prefix engineering checkpoints; unknown prior input withheld under an explicit admission policy; no exact replay, old clock, signal history, provider resume, continuous, phase, latency, warning or power-loss qualification"
         );
     }
-    if options.checkpoint || predecessor_provenance.is_some() {
+    if let Some(authority) = motion_authority {
+        let all_heads_closed = status == "stopped"
+            && result["journal"].is_object()
+            && result["journal"]["failure"].is_null()
+            && station_results.len() == config.stations.len()
+            && station_results
+                .iter()
+                .all(|s| s["journal_admitted_motion_heads"].as_u64() == Some(0));
+        result["verified_station_motion"] = json!({"authority":authority,"input":"verified original capture",
+            "journal_terminal_state":if all_heads_closed {"closed"} else {"unconfirmed"},
+            "motion_state_restored":false,
+            "warning_capability":false});
+    }
+    if options.checkpoint || predecessor_provenance.is_some() || options.station_motion {
         ensure!(
             serde_json::to_vec(&result)?.len() <= MAX_RESULT_BYTES,
             "regional result exceeds its byte bound"

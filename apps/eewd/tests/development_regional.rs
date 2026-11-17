@@ -193,20 +193,13 @@ fn continued_descriptor(
     Ok(path)
 }
 
-async fn daemon_process(
-    descriptor: &Path,
-    predecessor: Option<(&Path, &str)>,
-    log: &Path,
-) -> Result<(), Box<dyn Error>> {
-    daemon_process_profile(descriptor, predecessor, log, false, None).await
-}
-
 async fn daemon_process_profile(
     descriptor: &Path,
     predecessor: Option<(&Path, &str)>,
     log: &Path,
     checkpoint: bool,
     segment_bytes: Option<usize>,
+    station_motion: bool,
 ) -> Result<(), Box<dyn Error>> {
     let descriptor = descriptor.to_path_buf();
     let predecessor = predecessor.map(|(path, hash)| (path.to_path_buf(), hash.to_owned()));
@@ -222,6 +215,9 @@ async fn daemon_process_profile(
             .arg("--regional-working-state")
             .stdout(stdout)
             .stderr(stderr);
+        if station_motion {
+            command.arg("--regional-station-motion");
+        }
         if let Some((result, hash)) = predecessor {
             command
                 .arg("--regional-predecessor")
@@ -427,6 +423,7 @@ async fn interrupted_checkpoint_case(
             working_retirement: true,
             checkpoint: true,
             shadow_dsp: false,
+            station_motion: false,
             journal_segment_bytes: segment_bytes,
             predecessor: Some(eewd::development_regional::PredecessorInput {
                 result: selected.clone(),
@@ -589,6 +586,7 @@ async fn interrupted_checkpoint_case(
                 working_retirement: true,
                 checkpoint: true,
                 shadow_dsp: false,
+                station_motion: false,
                 journal_segment_bytes: segment_bytes,
                 predecessor: Some(eewd::development_regional::PredecessorInput {
                     result: path,
@@ -647,6 +645,7 @@ async fn interrupted_checkpoint_case(
         &root.path().join("recovered-process"),
         true,
         segment_bytes,
+        false,
     )
     .await?;
     let result: Value =
@@ -748,6 +747,7 @@ async fn interrupted_checkpoint_case(
             &root.path().join("resumed-process"),
             true,
             segment_bytes,
+            false,
         )
         .await?;
         for peer in peers {
@@ -1081,12 +1081,15 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
                 Ok::<_, PeerError>(commands)
             }));
         }
-        daemon_process(
+        daemon_process_profile(
             &path,
             predecessor
                 .as_ref()
                 .map(|(path, hash)| (path.as_path(), hash.as_str())),
             &root.path().join(format!("process-{stage}")),
+            false,
+            None,
+            stage == 3,
         )
         .await?;
         for peer in peers {
@@ -1104,6 +1107,20 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
                 "eew.development-regional.result/4"
             }
         );
+        if stage == 3 {
+            assert_eq!(
+                result["verified_station_motion"]["journal_terminal_state"],
+                "closed"
+            );
+            assert_eq!(
+                result["verified_station_motion"]["motion_state_restored"],
+                false
+            );
+            for station in result["stations"].as_array().ok_or("motion stations")? {
+                assert_eq!(station["runtime"]["motion"]["windows"], 1);
+                assert_eq!(station["runtime"]["motion"]["expiry_products"], 1);
+            }
+        }
         assert_eq!(result["status"], "stopped");
         assert_eq!(result["warning_capability"], false);
         for station in result["stations"].as_array().ok_or("stations")? {
@@ -1214,31 +1231,151 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
 #[tokio::test]
 async fn real_daemon_connections_keep_durable_identity_and_scope_provider_failure()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false, false, None).await
+    run_daemon_case(false, false, None, false).await
 }
 
 #[tokio::test]
 async fn explicit_working_policy_uses_the_actual_provider_consumer_without_restart_authority()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(true, false, None).await
+    run_daemon_case(true, false, None, false).await
 }
 
 #[tokio::test]
 async fn real_acquisition_reports_shadow_dsp_and_real_capture_outcomes()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false, true, None).await
+    run_daemon_case(false, true, None, false).await
 }
 
 #[tokio::test]
 async fn both_regional_journals_rotate_without_changing_capture_or_science_routes()
 -> Result<(), Box<dyn Error>> {
-    run_daemon_case(false, true, Some(64 * 1024)).await
+    run_daemon_case(false, true, Some(64 * 1024), false).await
+}
+
+#[tokio::test]
+async fn verified_motion_journal_withdraws_the_confirmed_generation_only()
+-> Result<(), Box<dyn Error>> {
+    run_daemon_case(true, false, None, true).await
+}
+
+async fn wait_for_station_motion(journal: &Path, stations: &[&str]) -> Result<(), PeerError> {
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let retained = fs::read(journal).unwrap_or_default();
+            let heads: std::collections::BTreeSet<_> = retained
+                .split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                .filter(|row| {
+                    row["products"].as_array().is_some_and(|ps| {
+                        ps.iter().any(|p| {
+                            p["product_kind"] == "station_ground_motion"
+                                && p["lifecycle"] == "active"
+                        })
+                    })
+                })
+                .filter_map(|row| {
+                    row["station"]
+                        .as_str()
+                        .filter(|s| stations.contains(s))
+                        .map(str::to_owned)
+                })
+                .collect();
+            if heads.len() == stations.len() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn authority_loss_with_published_motion_leaves_its_terminal_status_unconfirmed()
+-> Result<(), Box<dyn Error>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct FaultClock {
+        failed: Arc<AtomicBool>,
+        host: SystemClock,
+    }
+    impl eew_core::Clock for FaultClock {
+        fn now(&self) -> Result<eew_core::ClockReading, eew_core::ClockError> {
+            if self.failed.load(Ordering::Acquire) {
+                return Err(eew_core::ClockError::Overflow);
+            }
+            self.host.now()
+        }
+    }
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    cfg["connections"]
+        .as_array_mut()
+        .ok_or("connections")?
+        .truncate(1);
+    cfg["connections"][0]["profiles"]
+        .as_array_mut()
+        .ok_or("profiles")?
+        .truncate(1);
+    cfg["stations"]
+        .as_array_mut()
+        .ok_or("stations")?
+        .truncate(1);
+    fs::write(&path, serde_json::to_vec(&cfg)?)?;
+    let failed = Arc::new(AtomicBool::new(false));
+    let clock = Arc::new(FaultClock {
+        failed: failed.clone(),
+        host: SystemClock::new(),
+    });
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let packets = frames(&STATIONS[..1], 2)?;
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        for frame in packets {
+            stream.write_all(&frame).await?;
+        }
+        wait_for_station_motion(&journal, &STATIONS[..1]).await?;
+        failed.store(true, Ordering::Release);
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        clock,
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            station_motion: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(result["status"], "failed");
+    assert!(
+        result["authority_failure"]
+            .as_str()
+            .is_some_and(|s| s.contains("clock"))
+    );
+    assert_eq!(
+        result["verified_station_motion"]["journal_terminal_state"],
+        "unconfirmed"
+    );
+    assert_eq!(result["stations"][0]["journal_admitted_motion_heads"], 1);
+    Ok(())
 }
 
 async fn run_daemon_case(
     working_retirement: bool,
     shadow_dsp: bool,
     journal_segment_bytes: Option<usize>,
+    station_motion: bool,
 ) -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
@@ -1246,6 +1383,7 @@ async fn run_daemon_case(
     let path = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
     let a_frames = frames(&STATIONS[..3], 1)?;
     let b_frames = frames(&STATIONS[3..], 2)?;
+    let journal_path = root.path().join("runs/a/regional.jsonl");
     let a_peer = tokio::spawn(async move {
         let mut transcripts = Vec::new();
         for attempt in 0..3 {
@@ -1255,6 +1393,11 @@ async fn run_daemon_case(
                 for frame in &a_frames {
                     stream.write_all(frame).await?;
                 }
+            }
+            if attempt == 0 && station_motion {
+                // Disconnect only after the three actually admitted heads are visible on disk.
+                // Earlier rows prove this withdrawal concerns a published generation.
+                wait_for_station_motion(&journal_path, &STATIONS[..3]).await?;
             }
             stream.shutdown().await?;
         }
@@ -1279,6 +1422,7 @@ async fn run_daemon_case(
         eewd::development_regional::RegionalRunOptions {
             working_retirement,
             shadow_dsp,
+            station_motion,
             journal_segment_bytes,
             ..Default::default()
         },
@@ -1365,6 +1509,52 @@ async fn run_daemon_case(
         lines.last().ok_or("journal end")?["record_type"],
         "finalization"
     );
+    if station_motion {
+        assert_eq!(
+            result["verified_station_motion"]["journal_terminal_state"],
+            "closed"
+        );
+        let mut heads = std::collections::BTreeMap::new();
+        let mut loss_terminals = std::collections::BTreeSet::new();
+        for row in &lines {
+            let Some(products) = row["products"].as_array() else {
+                continue;
+            };
+            for p in products
+                .iter()
+                .filter(|p| p["product_kind"] == "station_ground_motion")
+            {
+                let p: eew_protocol::ProductEnvelope = serde_json::from_value(p.clone())?;
+                let prior = heads.insert(p.product_id.clone(), p.clone());
+                match prior {
+                    Some(old) => {
+                        assert_eq!(old.lifecycle, eew_protocol::Lifecycle::Active);
+                        assert_eq!(old.revision.next(), Some(p.revision));
+                        if p.lifecycle == eew_protocol::Lifecycle::Expired {
+                            assert_eq!(old.payload, p.payload);
+                        }
+                    }
+                    None => {
+                        assert_eq!(p.revision.get(), 1);
+                        assert_eq!(p.lifecycle, eew_protocol::Lifecycle::Active);
+                    }
+                }
+                if row["record_type"] == "station_motion_withdrawal" {
+                    assert_eq!(p.lifecycle, eew_protocol::Lifecycle::Expired);
+                    loss_terminals.insert(row["station"].as_str().ok_or("withdrawal station")?);
+                }
+            }
+        }
+        assert!(heads.len() >= 6);
+        assert!(
+            heads
+                .values()
+                .all(|p| p.lifecycle == eew_protocol::Lifecycle::Expired)
+        );
+        assert_eq!(loss_terminals, STATIONS[..3].iter().copied().collect());
+    } else {
+        assert!(result.get("verified_station_motion").is_none());
+    }
     assert_eq!(
         lines[0]["schema_version"],
         if working_retirement {
