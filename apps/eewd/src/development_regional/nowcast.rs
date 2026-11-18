@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Result;
+use anyhow::ensure;
 use eew_backend::live_station::nowcast::Publisher;
 use eew_core::{Clock, ClockReading};
 use eew_domain::ContentHash;
@@ -148,18 +149,34 @@ impl derived::Track for Motion {
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>> {
         let mut combined = Vec::new();
+        let mut combined_digest = Sha256::new();
+        combined_digest.update(b"[");
         let mut originals = Vec::with_capacity(batches.len());
         for batch in batches {
+            ensure!(!batch.work.is_empty(), "empty original motion batch");
+            let encoded = serde_json::to_vec(&batch.work)?;
             originals.push(derived::ProjectionBatchIdentity {
                 offered_at: batch.offered_at,
-                sha256: batch_digest(&batch.work)?,
+                sha256: Sha256Hex::from_content_hash(ContentHash::from_bytes(
+                    Sha256::digest(&encoded).into(),
+                )),
             });
+            if !combined.is_empty() {
+                combined_digest.update(b",");
+            }
+            // The interior of a compact JSON array already contains the
+            // original envelope bytes and all within-batch separators.
+            combined_digest.update(&encoded[1..encoded.len() - 1]);
             combined.append(&mut batch.work);
         }
+        combined_digest.update(b"]");
+        let combined_sha256 = Sha256Hex::from_content_hash(ContentHash::from_bytes(
+            combined_digest.finalize().into(),
+        ));
         let (checked, products) = self.publisher.update_measured(&combined, clock)?;
         self.input_cut = Some(derived::GridInputCut {
             checked,
-            combined_sha256: Some(batch_digest(&combined)?),
+            combined_sha256: Some(combined_sha256),
             batches: originals,
         });
         Ok(products)
@@ -190,9 +207,8 @@ impl derived::Track for Motion {
 }
 
 fn batch_digest(parents: &[ProductEnvelope]) -> Result<Sha256Hex> {
-    let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, parents)?;
+    let encoded = serde_json::to_vec(parents)?;
     Ok(Sha256Hex::from_content_hash(ContentHash::from_bytes(
-        digest.finalize().into(),
+        Sha256::digest(encoded).into(),
     )))
 }
