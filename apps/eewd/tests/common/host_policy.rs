@@ -1,4 +1,6 @@
 //! Independently read the acknowledged revisions and original evidence from the daemon.
+#[path = "host_policy_canonical.rs"]
+mod canonical;
 use super::*;
 use eew_backend::decision::{BackendDecision, DecisionView};
 use eew_core::{ClockReading, DecisionAction, DecisionLifecycleRecord};
@@ -310,6 +312,7 @@ async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
         result["verified_observed_policy"]["last_cut_sha256"],
         json!(previous)
     );
+    canonical::repeat(&run, &result).await?;
     Ok(())
 }
 
