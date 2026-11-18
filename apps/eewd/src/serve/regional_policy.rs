@@ -24,7 +24,7 @@ use eew_protocol::{
     signed::{DevelopmentSigner, SignedSessionRequest},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     sync::{Semaphore, broadcast},
     task::JoinSet,
     time::timeout,
@@ -182,9 +182,19 @@ impl Stream {
         .await?;
 
         let mut ordinal = 0_u64;
+        let mut unexpected_input = [0];
         loop {
             let previous_sequence = sequence;
-            let changes = match timeout(HEARTBEAT, updates.recv()).await {
+            let update = tokio::select! {
+                // This stream is read-only after the hello. Watch the peer
+                // even while there is nothing to write so its slot is reusable.
+                read = wire.read(&mut unexpected_input) => {
+                    ensure!(read? == 0, "unexpected input on the signed regional decision stream");
+                    return Ok(());
+                }
+                update = timeout(HEARTBEAT, updates.recv()) => update,
+            };
+            let changes = match update {
                 Ok(Ok(cut)) => {
                     ensure!(
                         sequence.next() == Some(cut.sequence),

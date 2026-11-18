@@ -484,6 +484,9 @@ the latest cut after its bounded queue falls behind. The recorded view
 carries original producer clocks and unqualified local transport clocks.
 Warning and protective-action capability remain disabled.
 
+The relay serves up to four local signed receivers. A receiver's disconnect
+releases its slot even while the producer is quiet.
+
 For read-only inspection in the reference console, set `EEW_BACKEND_ENDPOINT`
 to the relay's local endpoint and run `eew-console --trusted-backend-key
 PUBLIC_KEY_HEX`. Local decision details retain the recorded actions and

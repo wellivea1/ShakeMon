@@ -451,6 +451,9 @@ async fn signed_recovery(
     };
     assert_eq!(terminal.sequence, Sequence::new(3));
     assert_eq!(terminal.products, vec![expected_terminal]);
-    worker.abort();
+    drop(wire);
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .context("idle signed peer did not release its session")???;
     Ok(())
 }
