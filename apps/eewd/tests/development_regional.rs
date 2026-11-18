@@ -3202,29 +3202,15 @@ async fn authored_regional_source_run(
     locations: &[(f64, f64)],
     disjoint_clusters: bool,
 ) -> Result<(), Box<dyn Error>> {
-    use eew_core::{Clock, ClockError, ClockReading};
-    use eew_domain::MonotonicTimestamp;
+    use eew_core::ManualClock;
+    use eew_domain::{DurationNanos, MonotonicTimestamp};
     use eew_protocol::{ProductEnvelope, ProductKind};
     use std::collections::BTreeMap;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const SECONDS: u8 = 25;
     const ORIGIN: i64 = 1_484_006_400_000_000_000;
-    struct LoopbackClock(Instant);
-    impl Clock for LoopbackClock {
-        fn now(&self) -> Result<ClockReading, ClockError> {
-            let elapsed =
-                i64::try_from(self.0.elapsed().as_nanos()).map_err(|_| ClockError::Overflow)?;
-            Ok(ClockReading {
-                utc: ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
-                    ORIGIN + 25_000_000_000 + elapsed,
-                )?),
-                monotonic: MonotonicTimestamp::from_nanos(
-                    u64::try_from(elapsed).map_err(|_| ClockError::Overflow)?,
-                ),
-            })
-        }
-    }
+    const PACKET_BATCH_STEP: DurationNanos = DurationNanos::from_nanos(250_000_000);
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -3270,6 +3256,13 @@ async fn authored_regional_source_run(
     replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 15000")?;
     let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
     let mut source_config = regional_fixture::source_config();
+    let scripted_loss_nanos = (u64::from(SECONDS) + 1) * PACKET_BATCH_STEP.nanos();
+    assert!(
+        scripted_loss_nanos
+            < source_config["source"]["event_lease_nanos"]
+                .as_u64()
+                .ok_or("authored source event lease")?
+    );
     if disjoint_clusters {
         let grid = &mut source_config["source"]["fitting"]["grid"];
         grid["max_latitude_deg"] = json!(38.1);
@@ -3283,7 +3276,13 @@ async fn authored_regional_source_run(
         "authority":"authored.regional.source.loopback",
     });
     fs::write(&path, serde_json::to_vec(&descriptor)?)?;
-    let clock = Arc::new(LoopbackClock(Instant::now()));
+    let clock = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+            ORIGIN + i64::from(SECONDS) * 1_000_000_000,
+        )?),
+        MonotonicTimestamp::from_nanos(0),
+    ));
+    let peer_clock = Arc::clone(&clock);
     let station_journal = root.path().join("runs/a/regional.jsonl");
     let peer_journal = station_journal.clone();
     let input_a = frames(first, SECONDS)?;
@@ -3300,6 +3299,11 @@ async fn authored_regional_source_run(
             .zip(input_b.chunks_exact(records_per_second))
             .enumerate()
         {
+            // Each acknowledged batch advances the authored receipt schedule.
+            // The lease at the scripted provider loss is independent of host load.
+            peer_clock
+                .advance(PACKET_BATCH_STEP)
+                .map_err(|error| error.to_string())?;
             for (a, b) in packets_a.iter().zip(packets_b) {
                 tokio::try_join!(stream_a.write_all(a), stream_b.write_all(b))?;
             }
@@ -3307,6 +3311,9 @@ async fn authored_regional_source_run(
                 .wait(&peer_journal, (index + 1) * records_per_second * 2)
                 .await?;
         }
+        peer_clock
+            .advance(PACKET_BATCH_STEP)
+            .map_err(|error| error.to_string())?;
         stream_a.shutdown().await?;
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -3394,6 +3401,7 @@ async fn authored_regional_source_run(
     let mut event_clusters = BTreeMap::new();
     let mut simultaneous_clusters = false;
     let mut other_cluster_survived_loss = false;
+    let mut event_transitions = Vec::new();
     for row in rows.iter().filter(|row| {
         row["record_type"] == "native_source_update" || row["record_type"] == "finalization"
     }) {
@@ -3401,6 +3409,17 @@ async fn authored_regional_source_run(
         for raw in row["products"].as_array().ok_or("source products")? {
             let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
             product.validate()?;
+            if product.product_kind == ProductKind::EventHypothesis {
+                event_transitions.push(json!({
+                    "processing_clock": row["processing_clock"],
+                    "record_type": row["record_type"],
+                    "withdrawal_trigger": row["withdrawal_trigger"],
+                    "lifecycle": raw["lifecycle"],
+                    "event": product.product_id,
+                    "expiry_utc": raw["expiry_utc"],
+                    "reason": raw["status_reason"],
+                }));
+            }
             if finalizing {
                 assert!(!product.lifecycle.is_current());
                 terminal_withdrawals += 1;
@@ -3474,8 +3493,8 @@ async fn authored_regional_source_run(
             && source_withdrawn_at_loss
             && arrival_withdrawn_at_loss
             && heads.is_empty(),
-        "{source_revisions} source revisions, {arrival_revisions} arrival revisions, {loss_withdrawals} loss withdrawals, {} remaining heads",
-        heads.len()
+        "{source_revisions} source revisions, {arrival_revisions} arrival revisions, {loss_withdrawals} loss withdrawals, {} remaining heads\nEvent transitions: {event_transitions:#?}",
+        heads.len(),
     );
     assert!(
         !disjoint_clusters
@@ -3492,7 +3511,8 @@ async fn authored_regional_source_run(
             "registered_epochs":source["processing"]["registered_epochs"],
             "simultaneous_disjoint_clusters":simultaneous_clusters,
             "other_cluster_survived_provider_loss":other_cluster_survived_loss,
-            "clock_boundary":"authored UTC anchor with actual monotonic elapsed time",
+            "clock_boundary":"authored receipt UTC and monotonic schedule; actual localhost transport",
+            "scripted_loss_monotonic_nanos":scripted_loss_nanos,
             "provider_contacted":false,"warning_capability":false,
         })
     );
