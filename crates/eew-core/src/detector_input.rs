@@ -623,6 +623,14 @@ impl DetectorInputPipeline {
         &mut self,
         clock: &dyn Clock,
     ) -> Result<Vec<DetectorInputFrame>, DetectorInputPipelineError> {
+        self.advance_measured(clock).map(|(_, frames)| frames)
+    }
+
+    /// Return the original call-start reading that drove assembly, including empty cuts.
+    pub fn advance_measured(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<(ClockReading, Vec<DetectorInputFrame>), DetectorInputPipelineError> {
         let started = self.begin_call(clock)?;
         let windows = match self.assembler.advance_to(started.monotonic) {
             Ok(windows) => windows,
@@ -631,7 +639,7 @@ impl DetectorInputPipeline {
                 return Err(error.into());
             }
         };
-        self.process_emitted(windows, clock, started)
+        Ok((started, self.process_emitted(windows, clock, started)?))
     }
 
     /// Processes one group's intervals through an externally decided window.
@@ -744,6 +752,14 @@ impl DetectorInputPipeline {
         &mut self,
         clock: &dyn Clock,
     ) -> Result<Vec<DetectorInputFrame>, DetectorInputPipelineError> {
+        self.finish_measured(clock).map(|(_, frames)| frames)
+    }
+
+    /// Return the original call-start reading that drove assembly, including empty cuts.
+    pub fn finish_measured(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<(ClockReading, Vec<DetectorInputFrame>), DetectorInputPipelineError> {
         let started = self.begin_call(clock)?;
         let windows = match self.assembler.finish() {
             Ok(windows) => windows,
@@ -752,7 +768,7 @@ impl DetectorInputPipeline {
                 return Err(error.into());
             }
         };
-        self.process_emitted(windows, clock, started)
+        Ok((started, self.process_emitted(windows, clock, started)?))
     }
 
     #[must_use]
@@ -1226,7 +1242,8 @@ mod tests {
         assert!(result.frames().is_empty());
         clock.advance(DurationNanos::from_nanos(250_000_000))?;
 
-        let frames = pipeline.advance(&clock)?;
+        let (started, frames) = pipeline.advance_measured(&clock)?;
+        assert_eq!(started, clock.now()?);
         assert_eq!(frames.len(), 1);
         assert!(frames[0].canonical().is_none());
         assert_eq!(frames[0].summary().observation_wait_nanos, 250_000_000);
@@ -1294,7 +1311,8 @@ mod tests {
         }
 
         let completion_clock = ScriptedClock::new(vec![reading(10)?, reading(17)?]);
-        let frames = pipeline.finish(&completion_clock)?;
+        let (started, frames) = pipeline.finish_measured(&completion_clock)?;
+        assert_eq!(started, reading(10)?);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].summary().processing_duration_nanos, 7);
         assert_eq!(

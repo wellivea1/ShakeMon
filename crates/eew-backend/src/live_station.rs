@@ -447,21 +447,37 @@ impl DevelopmentStationProcessor {
         &mut self,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.advance_measured(clock).map(|(_, products)| products)
+    }
+
+    /// Preserve the actual assembler reading alongside this operation's published products.
+    pub fn advance_measured(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<(eew_core::ClockReading, Vec<ProductEnvelope>), crate::BackendError> {
         self.clear_frame_observations();
         self.ensure_running()?;
-        let result = self.pipeline.advance(clock);
-        let frames = self.admit(result)?;
-        self.observe(frames, clock)
+        let result = self.pipeline.advance_measured(clock);
+        let (started, frames) = self.admit(result)?;
+        Ok((started, self.observe(frames, clock)?))
     }
 
     pub fn finish(
         &mut self,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.finish_measured(clock).map(|(_, products)| products)
+    }
+
+    /// Preserve the actual assembler reading alongside this operation's published products.
+    pub fn finish_measured(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<(eew_core::ClockReading, Vec<ProductEnvelope>), crate::BackendError> {
         self.clear_frame_observations();
         self.ensure_running()?;
-        let result = self.pipeline.finish(clock);
-        let frames = self.admit(result)?;
+        let result = self.pipeline.finish_measured(clock);
+        let (started, frames) = self.admit(result)?;
         let mut products = self.observe(frames, clock)?;
         self.expire_motion(clock, true, &mut products)?;
         self.project_direct_nowcast(&mut products, clock)?;
@@ -470,7 +486,7 @@ impl DevelopmentStationProcessor {
             let result = source.update(&[], clock);
             products.extend(self.source_result(result, clock)?);
         }
-        Ok(products)
+        Ok((started, products))
     }
 
     /// Discards pending component and detector/refinement state together.
@@ -649,6 +665,11 @@ impl DevelopmentStationProcessor {
     /// Exact admission clock for the most recent observed working-station input.
     pub fn diagnostic_assembly_clock(&self) -> Option<eew_core::ClockReading> {
         self.frame_observations.as_ref()?;
+        self.working_input_clock()
+    }
+
+    /// The original processing clock at admission of the last working-mode record.
+    pub fn working_input_clock(&self) -> Option<eew_core::ClockReading> {
         self.last_input_observation
             .as_ref()
             .map(|(reading, _)| *reading)

@@ -977,9 +977,7 @@ impl StationWorker {
             event["frame_observations_completed_at"] = json!(self.clock.now()?);
             event["frame_observations"] = json!(update.frame_observations);
         }
-        if update.input_observation.is_some()
-            && let Some(reading) = self.runtime.diagnostic_assembly_clock(&self.key)
-        {
+        if let Some(reading) = update.assembly_started_at {
             event["assembly_started_at"] = json!(reading);
         }
         if self.working_retirement {
@@ -1042,6 +1040,9 @@ impl StationWorker {
                     || snapshot.is_some()
                 {
                     let mut event = json!({"record_type":if finish {"station_finished"} else {"station_advanced"}, "network":self.key.network(), "station":self.key.station(), "generation":generation, "failure":update.failure, "products":update.products});
+                    if let Some(reading) = update.assembly_started_at {
+                        event["assembly_started_at"] = json!(reading);
+                    }
                     if !update.frame_observations.is_empty() {
                         event["frame_observations_completed_at"] = json!(self.clock.now()?);
                         event["frame_observations"] = json!(update.frame_observations);

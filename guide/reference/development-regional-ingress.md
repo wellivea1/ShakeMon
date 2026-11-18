@@ -37,6 +37,13 @@ A complete triplet can close its window when each source covers every native sam
 
 Set `verified_station_diagnostics` to `true` to include frame observations and their completion clocks in the ordered station journal. Each observed native input carries the exact assembly admission clock. Observations identify the original component inputs, release reason, calibration stages, valid samples and available canonical-vector digest. A delivery withheld across a worker generation change retains its capture receipt and the stage where processing stopped. These rows count toward the existing journal bounds. The station's source and observed-motion consumers bind the configured producers for that station. Cold restart requires matching triplets, release rules, waits and response generations. It restores verified closed progress with fresh filter history.
 
+In working-state mode, a processed station input records `assembly_started_at`
+from the original component assembler call. Published advances and the successful
+finish row retain the reading used for that operation. These UTC and monotonic
+stamps are available with the ordinary journal settings. They identify the
+assembly boundary for replay even when detailed frame observations are omitted.
+An older row without the field has no exact assembly stamp at that boundary.
+
 ## Independent observed station motion
 
 Select `--regional-station-motion --regional-working-state` to journal

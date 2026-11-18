@@ -224,6 +224,7 @@ pub struct RegionalStationUpdate {
     pub failure: Option<String>,
     pub retired_groups: Vec<(eew_core::ComponentGroupRetirement, usize)>,
     pub input_observation: Option<eew_core::ComponentInputObservation>,
+    pub(crate) assembly_started_at: Option<eew_core::ClockReading>,
     pub frames_consumed: u64,
     pub(crate) frame_observations: Vec<eew_backend::live_station::StationFrameObservation>,
 }
@@ -566,6 +567,7 @@ impl RegionalStationRuntime {
                 products: Vec::new(),
                 failure: None,
                 retired_groups: Vec::new(),
+                assembly_started_at: None,
                 input_observation: None,
                 frames_consumed: 0,
                 frame_observations: Vec::new(),
@@ -580,6 +582,7 @@ impl RegionalStationRuntime {
             let frames_before = station.processor.summary().frames_consumed;
             match station.processor.ingest(&record, &clock) {
                 Ok(mut products) => {
+                    let assembly_started_at = station.processor.working_input_clock();
                     match station
                         .observe_group(&record)
                         .and_then(|()| station.retire_metadata(&clock, &mut products))
@@ -609,6 +612,7 @@ impl RegionalStationRuntime {
                                 products,
                                 failure: None,
                                 retired_groups,
+                                assembly_started_at,
                                 input_observation: observation,
                                 frames_consumed: station.processor.summary().frames_consumed
                                     - frames_before,
@@ -675,29 +679,32 @@ impl RegionalStationRuntime {
                 }
                 let frames_before = station.processor.summary().frames_consumed;
                 let result = if finish {
-                    station.processor.finish(&clock)
+                    station.processor.finish_measured(&clock)
                 } else {
-                    station.processor.advance(&clock)
+                    station.processor.advance_measured(&clock)
                 };
                 let mut update = match result {
-                    Ok(mut products) => match station.retire_metadata(&clock, &mut products) {
-                        Ok(retired_groups) => RegionalStationUpdate {
-                            motion_failure: None,
-                            disposition: RegionalDeliveryDisposition::Processed,
-                            products,
-                            failure: None,
-                            retired_groups,
-                            input_observation: None,
-                            frames_consumed: station.processor.summary().frames_consumed
-                                - frames_before,
-                            frame_observations: station.processor.take_frame_observations(),
-                        },
-                        Err(error) => {
-                            station.failure = Some(error.to_string());
-                            station.latest.clear();
-                            station_failure(&error.to_string())
+                    Ok((started, mut products)) => {
+                        match station.retire_metadata(&clock, &mut products) {
+                            Ok(retired_groups) => RegionalStationUpdate {
+                                motion_failure: None,
+                                disposition: RegionalDeliveryDisposition::Processed,
+                                products,
+                                failure: None,
+                                retired_groups,
+                                assembly_started_at: station.working.as_ref().map(|_| started),
+                                input_observation: None,
+                                frames_consumed: station.processor.summary().frames_consumed
+                                    - frames_before,
+                                frame_observations: station.processor.take_frame_observations(),
+                            },
+                            Err(error) => {
+                                station.failure = Some(error.to_string());
+                                station.latest.clear();
+                                station_failure(&error.to_string())
+                            }
                         }
-                    },
+                    }
                     Err(error) => {
                         station.failure = Some(error.to_string());
                         station.latest.clear();
@@ -710,16 +717,6 @@ impl RegionalStationRuntime {
             .collect::<Result<Vec<_>>>();
         self.complete_clock(&clock)?;
         updates
-    }
-
-    pub(crate) fn diagnostic_assembly_clock(
-        &self,
-        key: &SeedLinkStationKey,
-    ) -> Option<eew_core::ClockReading> {
-        self.stations
-            .get(key)?
-            .processor
-            .diagnostic_assembly_clock()
     }
 
     pub(crate) fn detector_configurations(
@@ -846,6 +843,7 @@ fn station_failure(reason: &str) -> RegionalStationUpdate {
         products: Vec::new(),
         failure: Some(reason.to_owned()),
         retired_groups: Vec::new(),
+        assembly_started_at: None,
         input_observation: None,
         frames_consumed: 0,
         frame_observations: Vec::new(),
@@ -990,6 +988,7 @@ mod motion_journal_tests {
             motion_failure: None,
             failure: None,
             retired_groups: Vec::new(),
+            assembly_started_at: None,
             input_observation: None,
             frames_consumed: 1,
             frame_observations: Vec::new(),

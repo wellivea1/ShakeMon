@@ -312,7 +312,46 @@ async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
         result["verified_observed_policy"]["last_cut_sha256"],
         json!(previous)
     );
+    check_ordinary_assembly_clocks(&run)?;
     canonical::repeat(&run, &result).await?;
+    Ok(())
+}
+
+fn check_ordinary_assembly_clocks(run: &Path) -> Result<(), Box<dyn Error>> {
+    use std::io::{BufRead, BufReader};
+    let mut deliveries = 0;
+    let mut finished = false;
+    for line in BufReader::new(fs::File::open(run.join("regional.jsonl"))?).lines() {
+        let row: Value = serde_json::from_str(&line?)?;
+        let kind = row["record_type"].as_str();
+        if !matches!(
+            kind,
+            Some("station_delivery" | "station_advanced" | "station_finished")
+        ) {
+            continue;
+        }
+        let at: ClockReading = serde_json::from_value(row["assembly_started_at"].clone())?;
+        assert!(row.get("frame_observations").is_none());
+        if kind == Some("station_delivery") {
+            let worker: ClockReading =
+                serde_json::from_value(row["processing_started_at"].clone())?;
+            assert!(worker.monotonic <= at.monotonic);
+            deliveries += 1;
+        }
+        finished |= kind == Some("station_finished");
+        for p in row["products"].as_array().ok_or("products")? {
+            if p["product_kind"] == "station_ground_motion" && p["lifecycle"] == "active" {
+                let frame = &p["payload"]["input_frame_summary"];
+                assert_eq!(
+                    frame["processing_started_at_monotonic"],
+                    json!(at.monotonic)
+                );
+                assert_eq!(frame["processing_started_at_utc"], json!(at.utc));
+            }
+        }
+    }
+    assert_eq!(deliveries, 66);
+    assert!(finished);
     Ok(())
 }
 
