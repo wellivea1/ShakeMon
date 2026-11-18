@@ -781,6 +781,273 @@ async fn killed_gzip_daemon_verifies_sealed_members_and_recovers_unknown_tails()
     interrupted_checkpoint_case(2, false, true, RecoveryJournal::Gzip, false).await
 }
 
+#[tokio::test]
+async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let b = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        &STATIONS[..2],
+        &metadata("2000", "Authored rotated checkpoint capture"),
+    )?;
+    replace_profile_limits(&path, "max_records = 18", "max_records = 6")?;
+    replace_profile_limits(
+        &path,
+        "max_duration_millis = 5000",
+        "max_duration_millis = 20000",
+    )?;
+    replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 12000")?;
+    attach_capture_successor(&path, None)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["verified_journal_encoding"] = json!("gzip");
+    config["verified_journal_maximum_epochs"] = json!(2);
+    {
+        let pin = &mut config["connections"][0]["verified_capture_successors"][0]["profiles"][0];
+        let profile = pin["path"].as_str().ok_or("successor profile")?;
+        let bytes = fs::read_to_string(profile)?.replace("max_records = 4", "max_records = 12");
+        fs::write(profile, &bytes)?;
+        pin["sha256"] = json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
+    }
+    let other = &mut config["connections"][1]["profiles"][0];
+    let other_profile = other["path"].as_str().ok_or("healthy route profile")?;
+    let bytes = fs::read_to_string(other_profile)?.replace("max_records = 6", "max_records = 12");
+    fs::write(other_profile, &bytes)?;
+    other["sha256"] = json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
+    let opened = &config["connections"][0]["verified_capture_successors"][0]["profiles"][0];
+    let unopened_profile = root.path().join("never-opened.toml");
+    let unopened_bytes = fs::read_to_string(opened["path"].as_str().ok_or("successor path")?)?
+        .replace("/runs/a-successor\"", "/runs/a-unopened\"");
+    fs::write(&unopened_profile, &unopened_bytes)?;
+    config["connections"][0]["verified_capture_successors"].as_array_mut()
+        .ok_or("capture successors")?.push(json!({"profiles":[{
+            "path":unopened_profile, "sha256":format!("{:x}", Sha256::digest(unopened_bytes.as_bytes())),
+        }]}));
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let segment_bytes = Some(64 * 1024);
+    let mut daemon = checkpoint_daemon(
+        &path,
+        &root.path().join("interrupted-rotation"),
+        segment_bytes,
+    )?;
+    let ((mut first, _), (mut independent, _)) =
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(a.accept(), b.accept())
+        })
+        .await??;
+    tokio::try_join!(negotiate(&mut first), negotiate(&mut independent))
+        .map_err(|error| error.to_string())?;
+    let checkpoint = root.path().join("runs/a/checkpoint.json");
+    for (stream, station) in [(&mut first, STATIONS[0]), (&mut independent, STATIONS[1])] {
+        for input in frames(&[station], 1)? {
+            stream.write_all(&input).await?;
+        }
+    }
+    let before = wait_checkpoint_for(&checkpoint, |snapshot| {
+        snapshot["stations"].as_array().is_some_and(|stations| {
+            stations.len() == 2
+                && stations
+                    .iter()
+                    .all(|station| station["runtime"]["processing"]["frames_consumed"] == 1)
+        })
+    })
+    .await
+    .map_err(|error| {
+        format!(
+            "before the grant cut: {error}, {}",
+            fs::read_to_string(&checkpoint).unwrap_or_default()
+        )
+    })?;
+    for (index, channel) in CHANNELS.iter().enumerate() {
+        first
+            .write_all(&frame(STATIONS[0], channel, 1, index as u64 + 4, 0)?)
+            .await?;
+    }
+    assert_eq!(first.read(&mut [0]).await?, 0);
+    let (mut successor, _) = tokio::time::timeout(Duration::from_secs(8), a.accept()).await??;
+    negotiate(&mut successor)
+        .await
+        .map_err(|error| error.to_string())?;
+    for (index, channel) in CHANNELS.iter().enumerate() {
+        successor
+            .write_all(&frame(STATIONS[0], channel, 2, index as u64 + 7, 0)?)
+            .await?;
+        independent
+            .write_all(&frame(STATIONS[1], channel, 1, index as u64 + 4, 0)?)
+            .await?;
+    }
+    let after = wait_checkpoint_for(&checkpoint, |snapshot| {
+        snapshot["stations"].as_array().is_some_and(|stations| {
+            stations.len() == 2
+                && stations.iter().all(|station| {
+                    if station["station"] == STATIONS[0] {
+                        station["counters"]["generation_resets"] == 1
+                            && station["counters"]["processed_records"] == 9
+                    } else {
+                        station["counters"]["generation_resets"] == 0
+                            && station["counters"]["processed_records"] == 6
+                    }
+                })
+        })
+    })
+    .await
+    .map_err(|error| {
+        format!(
+            "after the grant cut: {error}, {}",
+            fs::read_to_string(&checkpoint).unwrap_or_default()
+        )
+    })?;
+    assert_ne!(before, after);
+    successor
+        .write_all(&frame(STATIONS[0], CHANNELS[0], 3, 10, 0)?)
+        .await?;
+    independent
+        .write_all(&frame(STATIONS[1], CHANNELS[0], 3, 7, 0)?)
+        .await?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if [("a-successor", 4), ("b", 7)].iter().all(|(route, count)| {
+                FilesystemCaptureStorage::open_existing(
+                    root.path().join("runs").join(route).join("raw"),
+                )
+                .and_then(|store| verify_capture_directory(&store))
+                .is_ok_and(|records| records.len() == *count)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    daemon.0.kill()?;
+    daemon.0.wait()?;
+    drop(successor);
+    drop(independent);
+    assert!(!root.path().join("runs/a/result.json").exists());
+    assert!(!root.path().join("runs/a-unopened").exists());
+
+    for (label, pinned, outside, old_a, old_b) in [
+        ("before-cut", before, 11, 0, 0),
+        ("after-cut", after, 2, 2, 1),
+    ] {
+        let pin = root.path().join("runs/a").join(format!("{label}.json"));
+        fs::write(&pin, &pinned)?;
+        let digest = format!("{:x}", Sha256::digest(&pinned));
+        let next = continued_descriptor(root.path(), &path, None, label)?;
+        replace_profile_limits(&next, "max_records = 12", "max_records = 9")?;
+        replace_profile_limits(&next, "max_records = 6", "max_records = 9")?;
+        let mut new_config: Value = serde_json::from_slice(&fs::read(&next)?)?;
+        new_config["connections"][0]
+            .as_object_mut()
+            .ok_or("connection")?
+            .remove("verified_capture_successors");
+        fs::write(&next, serde_json::to_vec(&new_config)?)?;
+        if label == "before-cut" {
+            let successor = root.path().join("runs/a-successor");
+            let raw = successor.join("raw");
+            let unavailable = successor.join("temporarily-unavailable");
+            fs::rename(&raw, &unavailable)?;
+            let (_stop, shutdown) = watch::channel(false);
+            let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+            let refused = tokio::time::timeout(
+                Duration::from_secs(4),
+                eewd::development_regional::run_with_options(
+                    &next,
+                    &context,
+                    producer()?,
+                    Arc::new(SystemClock::new()),
+                    shutdown,
+                    eewd::development_regional::RegionalRunOptions {
+                        working_retirement: true,
+                        checkpoint: true,
+                        journal_segment_bytes: segment_bytes,
+                        predecessor: Some(eewd::development_regional::PredecessorInput {
+                            result: pin.clone(),
+                            sha256: digest.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await;
+            fs::rename(&unavailable, &raw)?;
+            let error = refused?
+                .err()
+                .ok_or("a started grant with missing raw storage must be refused")?;
+            assert!(format!("{error:#}").contains("started but its raw root is missing"));
+            assert!(!root.path().join("runs/before-cut-a").exists());
+            assert!(!root.path().join("runs/before-cut-b").exists());
+        }
+        let mut peers = Vec::new();
+        for (listener, station, old_time) in [(&a, STATIONS[0], old_a), (&b, STATIONS[1], old_b)] {
+            let listener = listener.clone();
+            let mut input = Vec::new();
+            for (position, second) in [old_time, 3, 4].into_iter().enumerate() {
+                for (index, channel) in CHANNELS.iter().enumerate() {
+                    input.push(frame(
+                        station,
+                        channel,
+                        second,
+                        (position * 3 + index + 1) as u64,
+                        0,
+                    )?);
+                }
+            }
+            peers.push(tokio::spawn(async move {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(8), listener.accept()).await??;
+                negotiate(&mut stream).await?;
+                for packet in input {
+                    stream.write_all(&packet).await?;
+                }
+                assert_eq!(stream.read(&mut [0]).await?, 0);
+                Ok::<_, PeerError>(())
+            }));
+        }
+        daemon_process_profile(
+            &next,
+            Some((&pin, &digest)),
+            &root.path().join(label),
+            true,
+            segment_bytes,
+            false,
+        )
+        .await?;
+        for peer in peers {
+            peer.await?.map_err(|error| error.to_string())?;
+        }
+        let result: Value = serde_json::from_slice(&fs::read(
+            root.path()
+                .join("runs")
+                .join(format!("{label}-a"))
+                .join("result.json"),
+        )?)?;
+        assert_eq!(result["status"], "stopped");
+        assert_eq!(result["predecessor"]["verified_raw_records"], 17);
+        assert_eq!(result["predecessor"]["restored_frontiers"], 2);
+        assert_eq!(
+            result["predecessor"]["raw_records_outside_confirmed_prefix"],
+            outside
+        );
+        assert_eq!(result["predecessor"]["unknown_tail_instruments"], 2);
+        for station in result["stations"].as_array().ok_or("recovered stations")? {
+            assert_eq!(station["counters"]["unknown_tail_withheld"], 3);
+            assert_eq!(
+                station["runtime"]["working_state"]["late_or_duplicate_inputs_withheld"],
+                3
+            );
+            assert_eq!(station["runtime"]["processing"]["frames_consumed"], 1);
+        }
+        assert_eq!(fs::read(pin)?, pinned);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum RecoveryJournal {
     Plain,

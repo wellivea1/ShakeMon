@@ -14,6 +14,7 @@ use eew_capture::{
     CaptureError, CaptureReceiptReference, CaptureStorage, CaptureStorageIdentity,
     CaptureStorageMonitor, CaptureStorageSnapshot,
 };
+use eew_core::ClockReading;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,7 @@ use super::{
 
 pub(super) const SCHEMA: &str = "eew.development-regional.checkpoint/1";
 pub(super) const EPOCH_SCHEMA: &str = "eew.development-regional.checkpoint/4";
+pub(super) const GRANT_JOURNAL_SCHEMA: &str = "eew.development-regional/6";
 pub(super) const GZIP_SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/3";
 pub(super) const SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/2";
 pub(super) const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -101,14 +103,44 @@ pub(super) struct Prefix {
     pub sha256: String,
 }
 
+pub(super) type GrantRoots = BTreeMap<String, Vec<PathBuf>>;
+
 pub(super) struct VerifiedPrefix {
-    pub captures: BTreeMap<(String, String), CaptureReceiptReference>,
+    pub captures: BTreeMap<(String, String), (usize, CaptureReceiptReference)>,
+    pub grant_roots: Option<GrantRoots>,
+    pub grant_starts: BTreeMap<String, Vec<ClockReading>>,
     pub owner: Arc<File>,
 }
 
 pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPrefix> {
     let owner = acquire_owner(root, false)?;
-    let mut observed = ObservedPrefix::default();
+    let grant_roots: Option<GrantRoots> = snapshot
+        .get("capture_grant_roots")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
+    if let Some(roots) = &grant_roots {
+        let total: usize = roots.values().map(Vec::len).sum();
+        let distinct: std::collections::BTreeSet<_> = roots.values().flatten().collect();
+        ensure!(
+            (1..=super::MAX_CONNECTIONS).contains(&roots.len())
+                && total <= super::MAX_PROFILES
+                && distinct.len() == total
+                && roots.values().flatten().all(|root| root.is_absolute())
+                && roots.iter().all(|(connection, grants)| {
+                    grants.first().is_some_and(|root| {
+                        snapshot["capture_roots"][connection]
+                            .as_str()
+                            .is_some_and(|stored| Path::new(stored) == root)
+                    })
+                }),
+            "checkpoint capture grant root registration differs"
+        );
+    }
+    let mut observed = ObservedPrefix {
+        grant_roots: grant_roots.as_ref(),
+        ..ObservedPrefix::default()
+    };
     if snapshot["schema_version"] == EPOCH_SCHEMA {
         let prefix: journal_segments::EpochPrefix =
             serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
@@ -142,6 +174,8 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
     );
     Ok(VerifiedPrefix {
         captures: observed.captures,
+        grant_starts: observed.grant_starts,
+        grant_roots,
         owner,
     })
 }
@@ -161,7 +195,7 @@ pub(super) fn read_event_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> 
 fn verify_stream_prefix(
     root: &Path,
     snapshot: &Value,
-    observed: &mut ObservedPrefix,
+    observed: &mut ObservedPrefix<'_>,
 ) -> Result<()> {
     let prefix: Prefix = serde_json::from_value(snapshot["confirmed_journal_prefix"].clone())?;
     read_flat(root, &prefix, false, |event| {
@@ -215,26 +249,67 @@ pub(super) fn read_flat(
 }
 
 #[derive(Default)]
-struct ObservedPrefix {
+struct ObservedPrefix<'a> {
     lines: u64,
     stations: BTreeMap<String, Value>,
-    captures: BTreeMap<(String, String), CaptureReceiptReference>,
+    captures: BTreeMap<(String, String), (usize, CaptureReceiptReference)>,
+    grant_roots: Option<&'a GrantRoots>,
+    grant_starts: BTreeMap<String, Vec<ClockReading>>,
 }
 
-impl ObservedPrefix {
+impl ObservedPrefix<'_> {
     fn observe(&mut self, event: Value, snapshot: &Value, layout: Option<&Value>) -> Result<()> {
         if self.lines == 0 {
+            let schema = if self.grant_roots.is_some() {
+                GRANT_JOURNAL_SCHEMA
+            } else {
+                "eew.development-regional/5"
+            };
             ensure!(
                 event["record_type"] == "header"
-                    && event["schema_version"] == "eew.development-regional/5"
+                    && event["schema_version"] == schema
                     && event["descriptor_sha256"] == snapshot["descriptor_sha256"]
                     && event.get("inherited_standby_witnesses")
                         == snapshot.get("inherited_standby_witnesses")
+                    && event.get("capture_grant_roots") == snapshot.get("capture_grant_roots")
                     && layout.is_none_or(|layout| event.get("segmented_journal") == Some(layout)),
                 "checkpoint journal header differs"
             );
+            if let Some(roots) = self.grant_roots {
+                let start: ClockReading = serde_json::from_value(event["started_at"].clone())?;
+                self.grant_starts = roots
+                    .keys()
+                    .map(|connection| (connection.clone(), vec![start]))
+                    .collect();
+            }
         }
         self.lines += 1;
+        if event["record_type"] == "capture_grant_boundary" {
+            let connection = event["connection"]
+                .as_str()
+                .context("checkpoint grant boundary connection")?;
+            let starts = self
+                .grant_starts
+                .get_mut(connection)
+                .context("unknown checkpoint grant boundary connection")?;
+            let roots = self
+                .grant_roots
+                .and_then(|roots| roots.get(connection))
+                .context("checkpoint grant boundary registration")?;
+            let cut: ClockReading = serde_json::from_value(event["observed_at"].clone())?;
+            ensure!(
+                starts.len() < roots.len()
+                    && event["previous_grant"] == starts.len() - 1
+                    && event["successor_grant"] == starts.len()
+                    && event["sample_loss"] == "unknown"
+                    && event["station_queue_drained"] == true
+                    && starts
+                        .last()
+                        .is_some_and(|start| start.monotonic <= cut.monotonic),
+                "invalid checkpoint capture grant boundary"
+            );
+            starts.push(cut);
+        }
         if let Some(station) = event.get("checkpoint_station") {
             let key = format!(
                 "{}_{}",
@@ -263,13 +338,25 @@ impl ObservedPrefix {
             let receipt: CaptureReceiptReference =
                 serde_json::from_value(event["capture_event"]["capture"].clone())?;
             receipt.clone().into_capture_receipt()?;
+            let ordinal = if self.grant_roots.is_some() {
+                self.grant_starts
+                    .get(connection)
+                    .context("unregistered checkpoint capture connection")?
+                    .len()
+                    - 1
+            } else {
+                0
+            };
             ensure!(
                 self.captures.len() < 8 * 4096,
                 "checkpoint confirmed capture bound"
             );
             ensure!(
                 self.captures
-                    .insert((connection.to_owned(), receipt.record_id.clone()), receipt)
+                    .insert(
+                        (connection.to_owned(), receipt.record_id.clone()),
+                        (ordinal, receipt)
+                    )
                     .is_none(),
                 "duplicate checkpoint confirmed capture"
             );

@@ -154,7 +154,7 @@ no warning or protective-action delivery authority in this mode.
 ## Confirmed checkpoints and unknown input
 
 The additional explicit `--regional-checkpoint` selection requires provider and
-native working-state mode. It emits v5 regional, connection-start and result
+native working-state mode. The default single-grant mode emits v5 regional, connection-start and result
 identities, retaining `cold_confirmed_prefix_unknown_tail_withheld_v1` as the
 admission policy. Existing finite profile, queue, scientific and storage bounds
 remain. The same flag is required when adopting a checkpoint or finalized v5
@@ -189,6 +189,14 @@ original descriptor/profile/metadata pins, all retained raw objects and every
 restored frontier's exact raw coverage. Unconfirmed journal suffix bytes cannot
 certify progress. Missing, corrupt, orphaned or incomplete raw objects refuse
 recovery; process recovery does not establish power-loss qualification.
+
+For a [loopback capture plan](development-regional-ingress.md#consecutive-capture-grants-on-loopback),
+the checkpoint and its v6 journal header pin every registered grant root.
+Recovery uses confirmed grant cuts to bind receipts to their original roots.
+Raw files in a later opened grant remain unknown if its cut falls beyond the
+selected prefix. A reservation that never opened raw storage contributes no
+receipts. Recovery checks retained profile pins and the start clock of every
+opened grant before using its raw files.
 
 Captured samples beyond a confirmed instrument frontier have unknown prior
 processing outcomes, including pending samples already mentioned in the prefix.

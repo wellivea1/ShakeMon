@@ -125,6 +125,7 @@ pub(super) fn read_closed_derived(
         journal,
         super::derived::SEGMENT_BYTES,
         Encoding::Jsonl,
+        None,
         observe,
     )?;
     Ok(())
@@ -136,6 +137,7 @@ pub(super) fn read_closed(
     journal: &JournalSummary,
     segment_bytes: usize,
     encoding: Encoding,
+    maximum_epochs: Option<u8>,
     mut observe: impl FnMut(Value) -> Result<()>,
 ) -> Result<Value> {
     let summary = journal
@@ -147,33 +149,56 @@ pub(super) fn read_closed(
             && journal.bytes_written <= MAX_JOURNAL_BYTES
             && summary.terminal_confirmed
             && !summary.suffix_outcome_unknown
-            && summary.discarded_queued_events == 0
-            && summary.completed_epochs.is_none(),
+            && summary.discarded_queued_events == 0,
         "regional journal lacks complete confirmed custody"
     );
-    let mut progress = Progress::default();
-    progress.verify(
-        &summary.completed_segments,
-        directory,
-        segment_bytes,
-        encoding,
-        &mut observe,
-    )?;
+    let (progress, manifest_bytes) = match (maximum_epochs, &summary.completed_epochs) {
+        (Some(maximum), Some(manifests)) if encoding == Encoding::Gzip => {
+            let progress = epochs::verify_progress(
+                directory,
+                segment_bytes,
+                maximum,
+                manifests,
+                &summary.completed_segments,
+                &mut observe,
+            )?;
+            (progress, epochs::manifest_bytes(manifests))
+        }
+        (None, None) => {
+            let mut progress = Progress::default();
+            progress.verify(
+                &summary.completed_segments,
+                directory,
+                segment_bytes,
+                encoding,
+                &mut observe,
+            )?;
+            (progress, 0)
+        }
+        _ => anyhow::bail!("closed regional journal epoch layout differs"),
+    };
     let terminal = crate::recorded_regional::read_bounded(
         &directory.join(TERMINAL_FILE),
         MAX_JOURNAL_LINE_BYTES,
     )?;
     let row: Value = serde_json::from_slice(&terminal)?;
     let seal = &row["segmented_journal"];
+    let layout_matches = if let Some(manifests) = &summary.completed_epochs {
+        seal["schema_version"] == epochs::LAYOUT_SCHEMA
+            && seal["manifest_bytes"] == manifest_bytes
+            && seal["completed_epochs"] == json!(manifests)
+    } else {
+        seal["schema_version"] == encoding.schema()
+    };
     ensure!(
         progress.bytes + terminal.len() == journal.bytes_written
             && journal.bytes_written == summary.confirmed_bytes
             && progress.events == summary.confirmed_event_count
             && progress.events + 1 == journal.lines_written
             && row["record_type"] == "finalization"
-            && seal["schema_version"] == encoding.schema()
+            && layout_matches
             && seal["completed_segments"] == progress.ordinal
-            && seal["confirmed_data_bytes"] == progress.bytes
+            && seal["confirmed_data_bytes"] == progress.bytes - manifest_bytes
             && seal["confirmed_event_count"] == progress.events
             && seal["discarded_queued_events"] == 0
             && seal["suffix_outcome_unknown"] == false
@@ -829,6 +854,7 @@ mod tests {
             &summary,
             MIN_SEGMENT_BYTES,
             Encoding::Gzip,
+            None,
             |event| {
                 closed_events.push(event);
                 Ok(())

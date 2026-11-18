@@ -203,7 +203,6 @@ impl Validated {
         if let Some(grant) = &grant {
             start["capture_grant"] = json!(grant);
         }
-        persist(diagnostics.as_ref(), "start.json", &start)?;
         let raw_root = self.configs[0].capture_directory();
         let storage = Arc::new(match selection.raw_epochs {
             Some(layout) => checkpoint::OwnedStorage::new(
@@ -215,6 +214,9 @@ impl Validated {
                 authority.clone(),
             ),
         });
+        // A retained start certifies that its raw storage was initialized.
+        // No connection can open until both are ready.
+        persist(diagnostics.as_ref(), "start.json", &start)?;
         Ok(PreparedConnection {
             id,
             configs: self.configs,

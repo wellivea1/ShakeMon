@@ -405,8 +405,10 @@ journal. A later run can use a complete stopped plan as its cold predecessor.
 The daemon verifies every original grant's journal receipts, profile pins,
 clock bounds, and raw files before restoring closed station time. The restarted
 daemon can then enter a fresh loopback plan and retain frontier witnesses from
-its own successor grants. Checkpoint writers and provisional DSP runs use
-single-grant descriptors.
+its own successor grants. The optional [checkpoint mode](native-working-state.md#confirmed-checkpoints-and-unknown-input)
+also supports interrupted plans. It withholds unknown captured input from
+grants beyond the selected checkpoint. Provisional DSP uses single-grant
+descriptors.
 
 ## Retained output and scope
 

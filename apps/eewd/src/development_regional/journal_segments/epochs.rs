@@ -63,7 +63,7 @@ impl Epochs {
         epoch(root, self.sealed.len())
     }
     pub fn bytes(&self) -> usize {
-        self.sealed.iter().map(|r| r.bytes).sum()
+        manifest_bytes(&self.sealed)
     }
     pub fn manifest(&self, segments: &[Receipt]) -> Result<Vec<u8>> {
         ensure!(
@@ -105,65 +105,82 @@ impl EpochPrefix {
         Encoding::Gzip.primary_selection(self.data_segment_bytes, Some(self.maximum_epochs))
     }
     pub fn verify(&self, root: &Path, mut observe: impl FnMut(Value) -> Result<()>) -> Result<()> {
-        validate_epochs(self.maximum_epochs)?;
-        ensure!(
-            self.completed_epochs.len() < usize::from(self.maximum_epochs),
-            "checkpoint journal epoch count"
-        );
-        let root = directory(&root.join("regional.jsonl"));
-        let mut progress = Progress::default();
-        let mut previous = None;
-        for (ordinal, reference) in self.completed_epochs.iter().enumerate() {
-            let folder = epoch(&root, ordinal);
-            ensure!(
-                fs::symlink_metadata(&folder)?.is_dir(),
-                "checkpoint journal epoch directory"
-            );
-            let path = folder.join(MANIFEST);
-            let metadata = fs::symlink_metadata(&path)?;
-            ensure!(
-                metadata.is_file()
-                    && (1..=MAX_MANIFEST_BYTES).contains(&reference.bytes)
-                    && metadata.len() == u64::try_from(reference.bytes)?
-                    && reference.bytes <= MAX_DATA_BYTES - progress.bytes,
-                "checkpoint journal epoch manifest bound"
-            );
-            let bytes = crate::recorded_regional::read_bounded(&path, reference.bytes)?;
-            ensure!(
-                bytes.len() == reference.bytes && hash(&bytes) == reference.sha256,
-                "checkpoint journal epoch manifest identity"
-            );
-            let manifest: Manifest = serde_json::from_slice(&bytes)?;
-            ensure!(
-                manifest.schema_version == MANIFEST_SCHEMA
-                    && manifest.ordinal == ordinal
-                    && manifest.previous_manifest_sha256.as_ref() == previous
-                    && manifest.segments.len() == MAX_DATA_SEGMENTS,
-                "checkpoint journal epoch chain differs"
-            );
-            progress.bytes += bytes.len();
-            progress.verify(
-                &manifest.segments,
-                &folder,
-                self.data_segment_bytes,
-                Encoding::Gzip,
-                &mut observe,
-            )?;
-            previous = Some(&reference.sha256);
-        }
-        let active = epoch(&root, self.completed_epochs.len());
-        ensure!(
-            fs::symlink_metadata(&active)?.is_dir(),
-            "checkpoint active journal epoch directory"
-        );
-        progress.verify(
-            &self.segments,
-            &active,
+        verify_progress(
+            &directory(&root.join("regional.jsonl")),
             self.data_segment_bytes,
-            Encoding::Gzip,
+            self.maximum_epochs,
+            &self.completed_epochs,
+            &self.segments,
             &mut observe,
-        )
+        )?;
+        Ok(())
     }
+}
+
+pub(super) fn verify_progress(
+    root: &Path,
+    segment_bytes: usize,
+    maximum_epochs: u8,
+    completed_epochs: &[ManifestRef],
+    segments: &[Receipt],
+    observe: &mut impl FnMut(Value) -> Result<()>,
+) -> Result<Progress> {
+    validate_epochs(maximum_epochs)?;
+    ensure!(
+        completed_epochs.len() < usize::from(maximum_epochs),
+        "checkpoint journal epoch count"
+    );
+    let mut progress = Progress::default();
+    let mut previous = None;
+    for (ordinal, reference) in completed_epochs.iter().enumerate() {
+        let folder = epoch(root, ordinal);
+        ensure!(
+            fs::symlink_metadata(&folder)?.is_dir(),
+            "checkpoint journal epoch directory"
+        );
+        let path = folder.join(MANIFEST);
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(
+            metadata.is_file()
+                && (1..=MAX_MANIFEST_BYTES).contains(&reference.bytes)
+                && metadata.len() == u64::try_from(reference.bytes)?
+                && reference.bytes <= MAX_DATA_BYTES - progress.bytes,
+            "checkpoint journal epoch manifest bound"
+        );
+        let bytes = crate::recorded_regional::read_bounded(&path, reference.bytes)?;
+        ensure!(
+            bytes.len() == reference.bytes && hash(&bytes) == reference.sha256,
+            "checkpoint journal epoch manifest identity"
+        );
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        ensure!(
+            manifest.schema_version == MANIFEST_SCHEMA
+                && manifest.ordinal == ordinal
+                && manifest.previous_manifest_sha256.as_ref() == previous
+                && manifest.segments.len() == MAX_DATA_SEGMENTS,
+            "checkpoint journal epoch chain differs"
+        );
+        progress.bytes += bytes.len();
+        progress.verify(
+            &manifest.segments,
+            &folder,
+            segment_bytes,
+            Encoding::Gzip,
+            observe,
+        )?;
+        previous = Some(&reference.sha256);
+    }
+    let active = epoch(root, completed_epochs.len());
+    ensure!(
+        fs::symlink_metadata(&active)?.is_dir(),
+        "checkpoint active journal epoch directory"
+    );
+    progress.verify(segments, &active, segment_bytes, Encoding::Gzip, observe)?;
+    Ok(progress)
+}
+
+pub(super) fn manifest_bytes(manifests: &[ManifestRef]) -> usize {
+    manifests.iter().map(|entry| entry.bytes).sum()
 }
 
 #[cfg(test)]
@@ -255,6 +272,35 @@ mod tests {
             writer.confirmed_bytes,
             data_and_indexes + fs::read(writer.directory.join(TERMINAL_FILE))?.len()
         );
+        let summary = super::super::JournalSummary {
+            lines_written: writer.confirmed_events + 1,
+            bytes_written: writer.confirmed_bytes,
+            failure: None,
+            sha256: None,
+            segments: Some(super::super::Summary {
+                completed_segments: writer.segments,
+                completed_epochs: writer.epochs.map(|epochs| epochs.sealed),
+                confirmed_event_count: writer.confirmed_events,
+                confirmed_bytes: writer.confirmed_bytes,
+                discarded_queued_events: 0,
+                terminal_confirmed: true,
+                suffix_outcome_unknown: false,
+            }),
+        };
+        let mut closed = Vec::new();
+        let terminal = super::super::read_closed(
+            &writer.directory,
+            &summary,
+            writer.segment_bytes,
+            Encoding::Gzip,
+            Some(3),
+            |row| {
+                closed.push(row["sequence"].as_u64().context("sequence")?);
+                Ok(())
+            },
+        )?;
+        assert_eq!(closed, seen);
+        assert_eq!(terminal["record_type"], "finalization");
         Ok(())
     }
 

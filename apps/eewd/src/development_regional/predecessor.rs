@@ -582,7 +582,18 @@ pub(super) fn load(
         previous.connections.len() == current.connections.len(),
         "predecessor provider connection count differs"
     );
-    let mut grant_routes = capture_grants::configured(&previous.connections)
+    let chained = capture_grants::configured(&previous.connections);
+    let interrupted_grants = prefix
+        .as_ref()
+        .and_then(|prefix| prefix.grant_roots.as_ref());
+    ensure!(
+        !interrupted
+            || (chained == interrupted_grants.is_some()
+                && interrupted_grants
+                    .is_none_or(|roots| roots.len() == previous.connections.len())),
+        "checkpoint capture grant plan differs from the original descriptor"
+    );
+    let mut grant_routes = (chained && !interrupted)
         .then(|| grants::read(primary, &result, &previous))
         .transpose()?;
     let connection_results = if interrupted || grant_routes.is_some() {
@@ -665,6 +676,18 @@ pub(super) fn load(
         "inherited standby witness bound"
     );
     for (connection_index, old) in previous.connections.iter().enumerate() {
+        let registered = interrupted_grants
+            .map(|roots| {
+                let roots = roots
+                    .get(&old.id)
+                    .context("missing checkpoint capture grant registration")?;
+                ensure!(
+                    roots.len() == old.verified_capture_successors.len() + 1,
+                    "checkpoint capture grant count differs from the original descriptor"
+                );
+                Ok(roots)
+            })
+            .transpose()?;
         let mut owned_grants = grant_routes
             .as_mut()
             .map(|routes| {
@@ -762,6 +785,25 @@ pub(super) fn load(
         let original = original_profiles
             .first()
             .context("predecessor has no profiles")?;
+        let mut grant_starts = Vec::new();
+        if let Some(registered) = registered {
+            let primary = root.as_deref().context("predecessor capture root")?;
+            ensure!(
+                primary.canonicalize()? == registered[0].canonicalize()?,
+                "checkpoint original capture root differs"
+            );
+            grant_starts.push(grants::verify_checkpoint_start(
+                &registered[0],
+                &old.id,
+                &old.profiles,
+                &descriptor,
+                (!old.verified_capture_successors.is_empty()).then_some(0),
+                prefix
+                    .as_ref()
+                    .and_then(|prefix| prefix.grant_starts[&old.id].first())
+                    .copied(),
+            )?);
+        }
         let mut successor_configs = Vec::new();
         if let Some(grants) = &owned_grants {
             grants[0].verify_files(
@@ -770,57 +812,99 @@ pub(super) fn load(
                 &old.profiles,
                 &descriptor,
             )?;
-            if !old.verified_capture_successors.is_empty() {
-                let pooled = ValidatedSeedLinkProvider::multiplexed_development(
-                    &original_profiles,
-                    previous.format,
-                )?;
-                for (registration, grant) in
-                    old.verified_capture_successors.iter().zip(&grants[1..])
-                {
+        }
+        if !old.verified_capture_successors.is_empty() {
+            let pooled = ValidatedSeedLinkProvider::multiplexed_development(
+                &original_profiles,
+                previous.format,
+            )?;
+            for (index, registration) in old.verified_capture_successors.iter().enumerate() {
+                let ordinal = index + 1;
+                let root = if let Some(grants) = &owned_grants {
+                    let grant = &grants[ordinal];
                     let root = grant
                         .root
                         .as_deref()
                         .context("predecessor successor root")?;
                     grant.verify_files(root, &old.id, &registration.profiles, &descriptor)?;
-                    let configs = registration
-                        .profiles
-                        .iter()
-                        .enumerate()
-                        .map(|(index, profile)| {
-                            let bytes = read_bounded(
-                                &root.join(format!("station-profile-{index}.toml")),
-                                MAX_CONFIGURATION_BYTES,
-                            )?;
-                            ensure!(
-                                hash(&bytes) == profile.sha256,
-                                "retained predecessor successor profile differs"
-                            );
-                            Ok(ValidatedConfig::from_regional_station_profile(
-                                &bytes, context,
-                            )?)
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let successor = ValidatedSeedLinkProvider::multiplexed_development(
-                        &configs,
-                        previous.format,
+                    root
+                } else {
+                    let root =
+                        &registered.context("missing checkpoint successor registration")?[ordinal];
+                    match std::fs::symlink_metadata(root.join("raw")) {
+                        Ok(metadata) => ensure!(
+                            metadata.is_dir() && grant_starts.len() == ordinal,
+                            "checkpoint capture grant raw root is invalid or follows an unopened grant"
+                        ),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            match std::fs::symlink_metadata(root.join("start.json")) {
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                    continue;
+                                }
+                                Err(error) => return Err(error.into()),
+                                Ok(_) => anyhow::bail!(
+                                    "checkpoint capture grant started but its raw root is missing"
+                                ),
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                    let confirmed_start = prefix
+                        .as_ref()
+                        .and_then(|prefix| prefix.grant_starts[&old.id].get(ordinal))
+                        .copied();
+                    let clock = grants::verify_checkpoint_start(
+                        root,
+                        &old.id,
+                        &registration.profiles,
+                        &descriptor,
+                        Some(ordinal),
+                        confirmed_start,
                     )?;
-                    capture_grants::verify_successor_registration(
-                        &pooled,
-                        original,
-                        &successor,
-                        &configs[0],
-                    )?;
-                    let run = configs[0]
-                        .development_capture()
-                        .context("predecessor successor profile")?
-                        .run_directory();
                     ensure!(
-                        root == run,
-                        "predecessor successor capture root differs from original profile"
+                        grant_starts
+                            .last()
+                            .is_some_and(|prior| prior.monotonic <= clock.monotonic),
+                        "checkpoint capture grant start clock regressed"
                     );
-                    successor_configs.push(configs);
-                }
+                    grant_starts.push(clock);
+                    root
+                };
+                let configs = registration
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .map(|(index, profile)| {
+                        let bytes = read_bounded(
+                            &root.join(format!("station-profile-{index}.toml")),
+                            MAX_CONFIGURATION_BYTES,
+                        )?;
+                        ensure!(
+                            hash(&bytes) == profile.sha256,
+                            "retained predecessor successor profile differs"
+                        );
+                        Ok(ValidatedConfig::from_regional_station_profile(
+                            &bytes, context,
+                        )?)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let successor =
+                    ValidatedSeedLinkProvider::multiplexed_development(&configs, previous.format)?;
+                capture_grants::verify_successor_registration(
+                    &pooled,
+                    original,
+                    &successor,
+                    &configs[0],
+                )?;
+                let run = configs[0]
+                    .development_capture()
+                    .context("predecessor successor profile")?
+                    .run_directory();
+                ensure!(
+                    root == run,
+                    "predecessor successor capture root differs from original profile"
+                );
+                successor_configs.push(configs);
             }
         }
         let mut standby_ingress = if standbys
@@ -886,13 +970,24 @@ pub(super) fn load(
                             == provider.endpoint_id(),
                     "predecessor raw delivery identity differs"
                 );
+                if let Some(start) = grant_starts.get(ordinal) {
+                    let arrival = capture.record().metadata().arrival_monotonic();
+                    ensure!(
+                        arrival >= start.monotonic
+                            && grant_starts
+                                .get(ordinal + 1)
+                                .is_none_or(|next| arrival <= next.monotonic),
+                        "checkpoint capture receipt falls outside its grant clocks"
+                    );
+                }
                 let confirmed = if prefix.is_some() {
-                    if let Some(reference) = confirmed_captures
+                    if let Some((owner, reference)) = confirmed_captures
                         .remove(&(old.id.clone(), capture.receipt().record_id.clone()))
                     {
                         ensure!(
-                            reference == CaptureReceiptReference::from(capture.receipt()),
-                            "checkpoint confirmed receipt differs from raw capture"
+                            owner == ordinal
+                                && reference == CaptureReceiptReference::from(capture.receipt()),
+                            "checkpoint confirmed receipt differs from its raw capture grant"
                         );
                         true
                     } else {

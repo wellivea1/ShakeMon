@@ -230,7 +230,7 @@ pub(super) fn read<'a>(
             *layout
                 == previous
                     .verified_journal_encoding
-                    .primary_selection(bytes, None),
+                    .primary_selection(bytes, previous.verified_journal_maximum_epochs),
             "capture grant predecessor journal layout differs"
         );
         let row = journal_segments::read_closed(
@@ -238,6 +238,7 @@ pub(super) fn read<'a>(
             &journal,
             bytes,
             previous.verified_journal_encoding,
+            previous.verified_journal_maximum_epochs,
             &mut observe,
         )?;
         observe(row)?;
@@ -287,34 +288,15 @@ impl Grant<'_> {
                 "capture grant predecessor root differs"
             );
         }
-        let stored = read_bounded(&root.join("regional-config.json"), MAX_DESCRIPTOR_BYTES)?;
-        ensure!(
-            stored == descriptor,
-            "capture grant predecessor descriptor differs"
-        );
-        let start: Value = serde_json::from_slice(&read_bounded(
-            &root.join("start.json"),
-            MAX_DESCRIPTOR_BYTES,
-        )?)?;
+        let start = verify_start(root, connection, profiles, descriptor)?;
         let connection_result: Value = serde_json::from_slice(&read_bounded(
             &root.join("connection-result.json"),
             MAX_DESCRIPTOR_BYTES,
         )?)?;
         ensure!(
             &connection_result == self.summary
-                && start["connection"] == connection
                 && start["started_at"] == json!(self.started_at)
-                && start["descriptor_sha256"] == super::hash(descriptor)
-                && start["original_profile_sha256"]
-                    == json!(
-                        profiles
-                            .iter()
-                            .map(|profile| &profile.sha256)
-                            .collect::<Vec<_>>()
-                    )
-                && start.get("capture_grant") == self.summary.get("capture_grant")
-                && start["execution_mode"] == "development_regional_provider"
-                && start["warning_capability"] == false,
+                && start.get("capture_grant") == self.summary.get("capture_grant"),
             "capture grant predecessor start or result differs"
         );
         Ok(())
@@ -332,4 +314,57 @@ impl Grant<'_> {
         );
         Ok(())
     }
+}
+
+fn verify_start(
+    root: &Path,
+    connection: &str,
+    profiles: &[Profile],
+    descriptor: &[u8],
+) -> Result<Value> {
+    let stored = read_bounded(&root.join("regional-config.json"), MAX_DESCRIPTOR_BYTES)?;
+    ensure!(
+        stored == descriptor,
+        "capture grant predecessor descriptor differs"
+    );
+    let start: Value = serde_json::from_slice(&read_bounded(
+        &root.join("start.json"),
+        MAX_DESCRIPTOR_BYTES,
+    )?)?;
+    ensure!(
+        start["connection"] == connection
+            && start["descriptor_sha256"] == super::hash(descriptor)
+            && start["original_profile_sha256"]
+                == json!(
+                    profiles
+                        .iter()
+                        .map(|profile| &profile.sha256)
+                        .collect::<Vec<_>>()
+                )
+            && start["execution_mode"] == "development_regional_provider"
+            && start["warning_capability"] == false,
+        "capture grant predecessor start differs"
+    );
+    Ok(start)
+}
+
+pub(super) fn verify_checkpoint_start(
+    root: &Path,
+    connection: &str,
+    profiles: &[Profile],
+    descriptor: &[u8],
+    ordinal: Option<usize>,
+    confirmed_start: Option<ClockReading>,
+) -> Result<ClockReading> {
+    let start = verify_start(root, connection, profiles, descriptor)?;
+    let clock: ClockReading = serde_json::from_value(start["started_at"].clone())?;
+    let identity = ordinal.map(|ordinal| json!({"ordinal":ordinal, "run_directory":root}));
+    ensure!(
+        start.get("capture_grant") == identity.as_ref()
+            && start["schema_version"] == "eew.development-regional.start/5"
+            && start["checkpoint_policy"] == "cold_confirmed_prefix_unknown_tail_withheld_v1"
+            && confirmed_start.is_none_or(|confirmed| confirmed == clock),
+        "checkpoint capture grant start differs"
+    );
+    Ok(clock)
 }

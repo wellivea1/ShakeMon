@@ -1835,8 +1835,8 @@ pub async fn run_with_options(
     validate_shape(&config)?;
     let capture_successors = capture_grants::configured(&config.connections);
     ensure!(
-        !capture_successors || (working_retirement && !options.checkpoint && !options.shadow_dsp),
-        "regional capture successors require working-state verified capture without checkpoint or shadow DSP"
+        !capture_successors || (working_retirement && !options.shadow_dsp),
+        "regional capture successors require working-state verified capture without shadow DSP"
     );
     ensure!(
         !options.station_motion || working_retirement,
@@ -2015,6 +2015,26 @@ pub async fn run_with_options(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
+    let grant_roots = (options.checkpoint && capture_successors)
+        .then(|| {
+            groups
+                .iter()
+                .map(|group| {
+                    let roots = group
+                        .capture_registrations()
+                        .map(|registration| {
+                            Ok(registration
+                                .development_capture()
+                                .context("regional capture grant root")?
+                                .run_directory()
+                                .to_path_buf())
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok((group.id.clone(), roots))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()
+        })
+        .transpose()?;
     let capture_sources = groups
         .iter()
         .flat_map(|group| {
@@ -2105,6 +2125,9 @@ pub async fn run_with_options(
         if let Some(witnesses) = &standby_witnesses {
             template["inherited_standby_witnesses"] = witnesses.clone();
         }
+        if let Some(roots) = &grant_roots {
+            template["capture_grant_roots"] = json!(roots);
+        }
         checkpoint::Writer::new(run_directory.join("checkpoint.json"), template, config.stations.len())
     });
     let (journal, writer) = start_selected_journal(
@@ -2127,6 +2150,10 @@ pub async fn run_with_options(
         header["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
         if let Some(witnesses) = &standby_witnesses {
             header["inherited_standby_witnesses"] = witnesses.clone();
+        }
+        if let Some(roots) = &grant_roots {
+            header["schema_version"] = json!(checkpoint::GRANT_JOURNAL_SCHEMA);
+            header["capture_grant_roots"] = json!(roots);
         }
     }
     if let Some(selection) = &shadow_selection {
