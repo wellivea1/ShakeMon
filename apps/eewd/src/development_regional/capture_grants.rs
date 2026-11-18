@@ -321,12 +321,20 @@ pub(super) async fn run(
         let descriptor = continuation.descriptor.clone();
         let owner = authority.clone();
         let selection = continuation.selection;
-        match tokio::task::spawn_blocking(move || {
-            next.reserve(&descriptor, selection, &owner, start, Some(ordinal), false)
-        })
-        .await?
+        match super::observe_owned_io(
+            "regional successor reservation",
+            DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+            move || next.reserve(&descriptor, selection, &owner, start, Some(ordinal), false),
+        )
+        .await
         {
-            Ok(prepared) => group = prepared,
+            Ok(prepared) => {
+                if *authority.stop.borrow() {
+                    withheld(&journal, &id, ordinal, total, "stopping_after_reservation");
+                    return Ok((results, false));
+                }
+                group = prepared;
+            }
             Err(error) => {
                 withheld(
                     &journal,

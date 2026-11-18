@@ -390,10 +390,10 @@ mod tests {
     use super::*;
     use eew_capture::FilesystemCaptureStorage;
     use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
 
     #[test]
-    fn a_detached_storage_job_keeps_the_producer_lease_and_original_storage_identity() -> Result<()>
-    {
+    fn timed_out_storage_work_keeps_its_lease_without_blocking_runtime_shutdown() -> Result<()> {
         let root = tempfile::TempDir::new()?;
         let lease = acquire_owner(root.path(), true)?;
         let (stop, _) = tokio::sync::watch::channel(false);
@@ -409,22 +409,52 @@ mod tests {
         drop(authority);
         let (entered, ready) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        let job = std::thread::spawn(move || -> Result<()> {
-            entered.send(())?;
-            released.recv()?;
-            storage.write_immutable("late-object.json", b"retained original job")?;
+        let (finished, written) = mpsc::channel();
+        let (closed, returned) = mpsc::channel();
+        let runtime_owner = std::thread::spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let outcome = runtime.block_on(super::super::observe_owned_io(
+                "authored storage write",
+                Duration::from_millis(20),
+                move || {
+                    entered.send(())?;
+                    released.recv()?;
+                    storage.write_immutable("late-object.json", b"retained original job")?;
+                    drop(storage);
+                    finished.send(())?;
+                    Ok(())
+                },
+            ));
+            drop(runtime);
+            closed.send(outcome)?;
             Ok(())
         });
-        ready.recv_timeout(std::time::Duration::from_secs(2))?;
+        ready.recv_timeout(Duration::from_secs(2))?;
+        let outcome = returned.recv_timeout(Duration::from_secs(2));
         let owned = acquire_owner(root.path(), false).is_err();
         release.send(())?;
-        job.join()
-            .map_err(|_| anyhow::anyhow!("storage job panicked"))??;
+        runtime_owner
+            .join()
+            .map_err(|_| anyhow::anyhow!("runtime owner panicked"))??;
+        let error = outcome
+            .context("runtime shutdown waited for a timed-out storage worker")?
+            .expect_err("a blocked storage write cannot be confirmed");
+        assert_eq!(
+            error.to_string(),
+            "authored storage write deadline expired; outcome unknown"
+        );
         assert!(
             owned,
             "a late storage job released ownership before its actual completion"
         );
+        written.recv_timeout(Duration::from_secs(2))?;
         acquire_owner(root.path(), false)?;
+        assert_eq!(
+            std::fs::read(root.path().join("raw").join("late-object.json"))?,
+            b"retained original job"
+        );
         Ok(())
     }
 

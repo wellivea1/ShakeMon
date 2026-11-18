@@ -363,9 +363,10 @@ The separate journal queue holds 128 records. Its dedicated writer checks a
 64 MiB total / 8 MiB line bound and the configured storage stop floor. Journal
 pressure/failure explicitly stops the run. Raw capture retains its original
 duration, record, received-frame, byte, file, storage, retry and deadline limits;
-none are raised by pooling. Station/capture/journal drains have a five-second
-observation limit. Timed-out workers have an unknown outcome, not a fabricated
-completion or zero loss.
+none are raised by pooling. Station, capture and journal drains and result
+writes each have a five-second observation limit. Timed-out operations
+report an unknown outcome. A storage worker can finish after the deadline
+while retaining ownership of its original files.
 
 ## Consecutive capture grants on loopback
 
@@ -388,8 +389,12 @@ the descriptor. Each successor requires a fresh run directory and retains the
 same provider, session configuration, and terms record. Each run applies its
 own capture limits. A successor starts after an eligible bounded stop,
 successful raw read-back, and acknowledgement from each subscribed station's
-queue. Shutdown, safety stops, and unconfirmed drains withhold pending
-successors. The regional result records whether the plan completed.
+queue. Successor storage reservation has a five-second observation limit.
+Final raw read-back for the rotating route also times out after five seconds
+without verifying a record. Shutdown, safety stops, and unconfirmed storage
+or drain outcomes withhold pending successors. A late reservation may leave
+files in its reserved directory without opening a transport session. The
+regional result records whether the plan completed.
 
 The daemon records the cut before the successor can deliver. The selected
 route preserves closed progress and sequence admission state while resetting

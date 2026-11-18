@@ -34,7 +34,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use eew_capture::{
-    CaptureReceipt, CaptureStorage, verify_capture_directory_count_bounded, verify_manifest_file,
+    CaptureReceipt, CaptureStorage, verify_capture_directory_count_bounded_with_progress,
+    verify_manifest_file,
 };
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
@@ -324,19 +325,79 @@ fn start_selected_journal(
 fn spawn_journal_writer(
     operation: impl FnOnce() -> JournalSummary + Send + 'static,
 ) -> Result<oneshot::Receiver<JournalSummary>> {
+    spawn_owned_io("eew-regional-journal", operation)
+}
+
+fn spawn_owned_io<T: Send + 'static>(
+    name: &str,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<oneshot::Receiver<T>> {
     let (completed, completion) = oneshot::channel();
     let worker = thread::Builder::new()
-        .name("eew-regional-journal".to_owned())
+        .name(name.to_owned())
         .spawn(move || {
-            // The operation drops its output file before acknowledging completion.
-            // A deadline may discard this receiver; a late success stays unknown.
-            let summary = operation();
-            completed.send(summary).unwrap_or(());
+            // A deadline can discard this receiver while the worker still owns
+            // its storage. A late completion cannot acknowledge that deadline.
+            let result = operation();
+            completed.send(result).unwrap_or(());
         })?;
     // Waiting for this OS thread in Tokio's blocking pool would make runtime
     // shutdown wait for it even after the asynchronous drain deadline expired.
     drop(worker);
     Ok(completion)
+}
+
+async fn observe_owned_io<T: Send + 'static>(
+    name: &str,
+    deadline: Duration,
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let completion = spawn_owned_io(name, operation)?;
+    tokio::time::timeout(deadline, completion)
+        .await
+        .with_context(|| format!("{name} deadline expired; outcome unknown"))?
+        .with_context(|| format!("{name} outcome unknown"))?
+}
+
+async fn reconcile_raw_capture(
+    storage: Arc<checkpoint::OwnedStorage>,
+    limit: usize,
+    grant_deadline: bool,
+) -> Result<usize> {
+    let (verified, progress) = grant_deadline.then(|| watch::channel(())).unzip();
+    let mut completion = spawn_owned_io("regional raw read-back", move || {
+        verify_capture_directory_count_bounded_with_progress(storage.as_ref(), limit, || {
+            if let Some(verified) = &verified {
+                verified.send(()).unwrap_or(());
+            }
+        })
+    })?;
+    if let Some(mut progress) = progress {
+        // A large grant can take longer than the drain interval while records
+        // are still verifying. Only observed progress renews the deadline.
+        let deadline = tokio::time::sleep(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut deadline => anyhow::bail!("regional raw read-back stalled; outcome unknown"),
+                result = &mut completion => return Ok(result.context("regional raw read-back outcome unknown")??),
+                advanced = progress.changed() => {
+                    if advanced.is_err() {
+                        break;
+                    }
+                    deadline.as_mut().reset(tokio::time::Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
+                }
+            }
+        }
+        return Ok(tokio::time::timeout_at(deadline.deadline(), completion)
+            .await
+            .context("regional raw read-back stalled; outcome unknown")?
+            .context("regional raw read-back outcome unknown")??);
+    }
+    Ok(completion
+        .await
+        .context("regional raw read-back outcome unknown")??)
 }
 
 fn start_journal(
@@ -1628,11 +1689,8 @@ async fn run_connection(
                 .context("regional capture policy")?
                 .max_records(),
         )?;
-        let storage = group.storage.clone();
-        let verified = tokio::task::spawn_blocking(move || {
-            verify_capture_directory_count_bounded(storage.as_ref(), limit)
-        })
-        .await?;
+        let verified =
+            reconcile_raw_capture(group.storage.clone(), limit, group.grant.is_some()).await;
         match verified {
             Ok(count) => {
                 verified_count = Some(count);
@@ -1659,10 +1717,22 @@ async fn run_connection(
     }
     let diagnostics = group.diagnostics;
     let persisted = summary.clone();
-    tokio::task::spawn_blocking(move || {
-        persist(diagnostics.as_ref(), "connection-result.json", &persisted)
-    })
-    .await??;
+    if let Err(error) = observe_owned_io(
+        "regional capture result write",
+        DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+        move || persist(diagnostics.as_ref(), "connection-result.json", &persisted),
+    )
+    .await
+    {
+        authority.fail(format!(
+            "regional connection {} result write: {error}",
+            group.id
+        ));
+        summary["connection_result_write_failure"] = json!(error.to_string());
+        if summary["failure"].is_null() {
+            summary["failure"] = summary["connection_result_write_failure"].clone();
+        }
+    }
     Ok(summary)
 }
 
@@ -2523,8 +2593,12 @@ pub async fn run_with_options(
         );
     }
     let persisted = result.clone();
-    tokio::task::spawn_blocking(move || persist(primary.as_ref(), "result.json", &persisted))
-        .await??;
+    observe_owned_io(
+        "regional result write",
+        DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+        move || persist(primary.as_ref(), "result.json", &persisted),
+    )
+    .await?;
     Ok(result)
 }
 

@@ -330,7 +330,17 @@ pub fn verify_capture_directory_count_bounded(
     storage: &dyn CaptureStorage,
     max_records: usize,
 ) -> Result<usize, CaptureError> {
-    visit_capture_directory(storage, max_records, |_| {})
+    verify_capture_directory_count_bounded_with_progress(storage, max_records, || {})
+}
+
+/// Verifies a bounded directory and reports progress after each verified record.
+/// Only the returned result confirms the entire directory, including orphan checks.
+pub fn verify_capture_directory_count_bounded_with_progress(
+    storage: &dyn CaptureStorage,
+    max_records: usize,
+    mut record_verified: impl FnMut(),
+) -> Result<usize, CaptureError> {
+    visit_capture_directory(storage, max_records, |_| record_verified())
 }
 
 fn verify_capture_directory_with_limit(
@@ -602,7 +612,8 @@ mod tests {
         CaptureError, CaptureFormatV1ObjectPlan, CaptureStorage, CaptureWriter,
         FilesystemCaptureStorage, MAX_CAPTURE_MANIFEST_BYTES, verify_capture_directory,
         verify_capture_directory_bounded, verify_capture_directory_count_bounded,
-        verify_manifest_bytes, verify_manifest_file,
+        verify_capture_directory_count_bounded_with_progress, verify_manifest_bytes,
+        verify_manifest_file,
     };
 
     fn record(payload: &[u8]) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
@@ -635,6 +646,12 @@ mod tests {
             verify_capture_directory_count_bounded(storage.as_ref(), 1)?,
             1
         );
+        let mut progress = 0;
+        let count =
+            verify_capture_directory_count_bounded_with_progress(storage.as_ref(), 1, || {
+                progress += 1;
+            })?;
+        assert_eq!((progress, count), (1, 1));
         assert_eq!(verified[0].record().payload(), original.payload());
         assert_eq!(verified[0].receipt(), &receipt);
 
