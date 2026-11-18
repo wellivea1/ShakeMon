@@ -296,8 +296,10 @@ impl Writer {
         Ok(())
     }
 
-    pub fn dirty(&self) -> bool {
-        self.dirty
+    /// The timer must not publish a partial initial roster. The explicit barrier
+    /// still validates completeness and fails if any configured station is absent.
+    pub fn ready_for_periodic_publish(&self) -> bool {
+        self.dirty && self.stations.len() == self.expected_stations
     }
 
     pub fn publish(&mut self, prefix: Prefix) -> Result<()> {
@@ -416,6 +418,28 @@ mod tests {
             "a late storage job released ownership before its actual completion"
         );
         acquire_owner(root.path(), false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_confirmation_still_refuses_an_incomplete_roster() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("checkpoint.json");
+        let mut writer = Writer::new(path.clone(), json!({}), 2);
+        writer.observe(&json!({"checkpoint_station":{"network":"XF","station":"A"}}))?;
+        assert!(!writer.ready_for_periodic_publish());
+        let result = writer.publish(Prefix {
+            bytes_written: 1,
+            lines_written: 1,
+            sha256: "0".repeat(64),
+        });
+        assert!(
+            result
+                .expect_err("incomplete explicit barrier")
+                .to_string()
+                .contains("station initialization incomplete")
+        );
+        assert!(!path.exists());
         Ok(())
     }
 

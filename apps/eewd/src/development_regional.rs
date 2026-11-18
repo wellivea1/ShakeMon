@@ -402,7 +402,7 @@ fn start_journal(
                 }
                 if let Some(checkpoint) = &mut checkpoint
                     && (acknowledge.is_some()
-                        || (checkpoint.dirty()
+                        || (checkpoint.ready_for_periodic_publish()
                             && last_checkpoint.elapsed() >= checkpoint::INTERVAL))
                 {
                     ensure!(authority.failure().is_none(), "checkpoint authority failed");
@@ -2568,6 +2568,58 @@ mod tests {
             stop,
             leases: Mutex::new(Vec::new()),
         })
+    }
+
+    #[tokio::test]
+    async fn periodic_checkpoint_waits_for_the_full_initial_station_roster() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owners = Vec::new();
+        for (name, segment_bytes) in [("plain", None), ("segmented", Some(64 * 1024))] {
+            let directory = root.path().join(name);
+            fs::create_dir(&directory)?;
+            let snapshot = directory.join("checkpoint.json");
+            let owner = authority();
+            let storage = JournalStoragePolicy {
+                encoding: if segment_bytes.is_some() {
+                    journal_segments::Encoding::Gzip
+                } else {
+                    journal_segments::Encoding::Jsonl
+                },
+                segment_bytes,
+                maximum_epochs: None,
+                minimum_free_bytes: 0,
+            };
+            let (journal, done) = start_selected_journal(
+                &directory.join("regional.jsonl"),
+                storage,
+                owner.clone(),
+                Some(checkpoint::Writer::new(snapshot.clone(), json!({}), 2)),
+            )?;
+            journal.emit(json!({"record_type":"header"}));
+            journal.emit(json!({"record_type":"station_initialized","checkpoint_station":{"network":"XF","station":"A"}}));
+            owners.push((journal, done, owner, snapshot));
+        }
+        tokio::time::sleep(checkpoint::INTERVAL + Duration::from_millis(300)).await;
+        for (journal, done, owner, snapshot) in owners {
+            assert!(!snapshot.exists());
+            assert_eq!(owner.failure(), None);
+            journal.emit(json!({"record_type":"station_initialized","checkpoint_station":{"network":"XF","station":"B"}}));
+            journal.confirm_checkpoint(Duration::from_secs(4)).await?;
+            let state: Value = serde_json::from_slice(&fs::read(snapshot)?)?;
+            assert_eq!(
+                state["stations"],
+                json!([{"network":"XF","station":"A"},{"network":"XF","station":"B"}])
+            );
+            journal.seal(json!({"record_type":"finalization"}));
+            drop(journal);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(4), done)
+                    .await??
+                    .failure
+                    .is_none()
+            );
+        }
+        Ok(())
     }
 
     #[test]

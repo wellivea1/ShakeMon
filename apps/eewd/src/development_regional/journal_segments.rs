@@ -380,7 +380,8 @@ impl Writer {
             }
             if let Some(writer) = &mut checkpoint
                 && (acknowledge.is_some()
-                    || (writer.dirty() && last_checkpoint.elapsed() >= checkpoint::INTERVAL))
+                    || (writer.ready_for_periodic_publish()
+                        && last_checkpoint.elapsed() >= checkpoint::INTERVAL))
             {
                 match self.confirm_checkpoint(writer, authority) {
                     Ok(()) => {
