@@ -115,12 +115,12 @@ struct ClockAdvance {
     processing_clock: ClockReading,
 }
 
-struct SeriesIndex {
-    input: BufReader<File>,
+struct SeriesIndex<Input> {
+    input: Input,
     digest: Sha256,
 }
 
-impl SeriesIndex {
+impl<Input: BufRead> SeriesIndex<Input> {
     fn next_entry(&mut self) -> Result<Option<IndexEntry>> {
         let mut bytes = Vec::new();
         if self
@@ -144,8 +144,18 @@ impl SeriesIndex {
 /// Locally consume a sequence of existing recorded descriptors. This checks
 /// state continuity across file boundaries with authored processing clocks.
 pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Result<Value> {
+    run_series_from_reader(BufReader::new(File::open(index)?), output, producer)
+}
+
+/// Consume the same bounded index as it arrives on a local reader.
+/// A finish row followed by EOF is required to finalize the output.
+pub fn run_series_from_reader(
+    index: impl BufRead,
+    output: &Path,
+    producer: ProducerIdentity,
+) -> Result<Value> {
     let mut index = SeriesIndex {
-        input: BufReader::new(File::open(index)?),
+        input: index,
         digest: Sha256::new(),
     };
     let Some(IndexEntry::Header {

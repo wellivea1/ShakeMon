@@ -1391,6 +1391,147 @@ fn declared_loss_keeps_healthy_state_and_withholds_old_samples_on_recovery()
 }
 
 #[test]
+fn daemon_consumes_a_paced_series_pipe_and_requires_a_terminal_row() -> Result<(), Box<dyn Error>> {
+    use std::{
+        io::{self, Write},
+        process::{Child, Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    struct Daemon(Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+
+    fn until<T>(mut probe: impl FnMut() -> io::Result<Option<T>>) -> Result<T, Box<dyn Error>> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Some(value) = probe()? {
+                return Ok(value);
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        Err("paced recorded series daemon deadline".into())
+    }
+
+    let temporary = TempDir::new()?;
+    let root = temporary.path();
+    let whole = fixture(root, 3)?;
+    let deliveries = whole["deliveries"].as_array().ok_or("deliveries")?;
+    let mut first = whole.clone();
+    first["deliveries"] = json!(deliveries[..1]);
+    let mut second = whole.clone();
+    second["deliveries"] = json!(deliveries[1..]);
+    let index_path = root.join("index.jsonl");
+    index(
+        &index_path,
+        &[
+            pin(&root.join("first.json"), &first)?,
+            pin(&root.join("second.json"), &second)?,
+            json!({"record_type":"finish","processing_clock":whole["finish_clock"]}),
+        ],
+        2,
+        8 * 1024 * 1024,
+    )?;
+    let original = fs::read(&index_path)?;
+    let lines: Vec<_> = original.split_inclusive(|byte| *byte == b'\n').collect();
+    assert_eq!(lines.len(), 4);
+
+    let daemon = |input: &Path, output: &Path| -> io::Result<Daemon> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_eewd"));
+        command
+            .arg("--recorded-regional")
+            .arg(input)
+            .args(["--recorded-regional-series", "--recorded-regional-output"])
+            .arg(output)
+            .env("RUST_LOG", "error")
+            .stdin(Stdio::piped())
+            .stdout(fs::File::create_new(output.with_extension("stdout.txt"))?)
+            .stderr(fs::File::create_new(output.with_extension("stderr.txt"))?);
+        Ok(Daemon(command.spawn()?))
+    };
+    let pipe_output = root.join("paced");
+    let mut child = daemon(Path::new("-"), &pipe_output)?;
+    let mut pipe = child.0.stdin.take().ok_or("series pipe")?;
+    pipe.write_all(lines[0])?;
+    pipe.write_all(lines[1])?;
+    pipe.flush()?;
+    let first_output = pipe_output.join("segment-00000000.jsonl");
+    let first_bytes = until(|| match fs::read(&first_output) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    })?;
+    assert!(child.0.try_wait()?.is_none());
+    assert!(!pipe_output.join("segment-00000001.jsonl").exists());
+    assert!(!pipe_output.join("finalization.jsonl").exists());
+    let midpoint = lines[2].len() / 2;
+    pipe.write_all(&lines[2][..midpoint])?;
+    pipe.flush()?;
+    pipe.write_all(&lines[2][midpoint..])?;
+    pipe.write_all(lines[3])?;
+    pipe.flush()?;
+    until(|| {
+        Ok(pipe_output
+            .join("segment-00000001.jsonl")
+            .exists()
+            .then_some(()))
+    })?;
+    assert!(child.0.try_wait()?.is_none());
+    assert!(!pipe_output.join("finalization.jsonl").exists());
+    drop(pipe);
+    let paced = until(|| child.0.try_wait())?;
+    assert!(
+        paced.success(),
+        "{}",
+        fs::read_to_string(pipe_output.with_extension("stderr.txt"))?
+    );
+    let file_output = root.join("file");
+    let mut by_file = daemon(&index_path, &file_output)?;
+    assert!(
+        until(|| by_file.0.try_wait())?.success(),
+        "{}",
+        fs::read_to_string(file_output.with_extension("stderr.txt"))?
+    );
+    assert_eq!(
+        fs::read(pipe_output.with_extension("stdout.txt"))?,
+        fs::read(file_output.with_extension("stdout.txt"))?,
+    );
+    assert_eq!(first_bytes, fs::read(&first_output)?);
+    for file in [
+        "segment-00000000.jsonl",
+        "segment-00000001.jsonl",
+        "finalization.jsonl",
+    ] {
+        assert_eq!(
+            fs::read(pipe_output.join(file))?,
+            fs::read(file_output.join(file))?,
+            "{file}"
+        );
+    }
+
+    let partial_output = root.join("partial");
+    let mut incomplete = daemon(Path::new("-"), &partial_output)?;
+    let mut pipe = incomplete.0.stdin.take().ok_or("incomplete series pipe")?;
+    pipe.write_all(lines[0])?;
+    pipe.write_all(lines[1])?;
+    drop(pipe);
+    assert!(!until(|| incomplete.0.try_wait())?.success());
+    let refusal = fs::read_to_string(partial_output.with_extension("stdout.txt"))?;
+    assert!(refusal.contains("without an explicit finish"), "{refusal}");
+    assert_eq!(
+        fs::read(partial_output.join("segment-00000000.jsonl"))?,
+        first_bytes
+    );
+    assert!(!partial_output.join("finalization.jsonl").exists());
+    Ok(())
+}
+
+#[test]
 fn split_recorded_segments_preserve_pending_dsp_and_exact_products() -> Result<(), Box<dyn Error>> {
     let fixture_root = TempDir::new()?;
     let root = fixture_root.path();

@@ -146,6 +146,13 @@ whole series. Each input descriptor still needs a valid `finish_clock` for its
 ordinary reader. The series uses the terminal index row to finish all stations.
 An absent terminal row or content after it leaves the series incomplete.
 
+Use `--recorded-regional -` with `--recorded-regional-series` to feed the
+same index through standard input. The daemon seals each segment before
+waiting for the next row and keeps the station state in the same process.
+Write and flush complete rows as their pinned inputs become available.
+Close standard input after the terminal row so the daemon can check for
+trailing entries and finalize. The same byte and segment bounds apply.
+
 A segment row can declare `"lost_connections": ["CONNECTION_ID"]`. Before its
 first delivery, the host drops pending state for stations selected from those
 connections and preserves their closed sample progress. The other stations

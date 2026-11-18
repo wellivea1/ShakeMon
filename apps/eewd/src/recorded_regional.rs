@@ -11,7 +11,7 @@ mod policy;
 mod series;
 mod source;
 mod vertical_counts;
-pub use series::run_series;
+pub use series::{run_series, run_series_from_reader};
 pub(crate) use source::Selection as SourceSelection;
 
 use std::{

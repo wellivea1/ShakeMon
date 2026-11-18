@@ -45,6 +45,7 @@ struct Cli {
     recorded_regional_output: Option<PathBuf>,
 
     /// Interpret the recorded regional input as a segmented series index.
+    /// Use '-' as the input path to read index rows from standard input.
     /// Provide a new output directory for its separate journals.
     #[arg(long, requires = "recorded_regional")]
     recorded_regional_series: bool,
@@ -279,7 +280,9 @@ async fn run(cli: Cli) -> Result<()> {
             .as_ref()
             .context("recorded regional output is required")?;
         let producer = serve::development_producer()?;
-        let summary = if cli.recorded_regional_series {
+        let summary = if cli.recorded_regional_series && path.as_os_str() == "-" {
+            eewd::recorded_regional::run_series_from_reader(io::stdin().lock(), output, producer)?
+        } else if cli.recorded_regional_series {
             eewd::recorded_regional::run_series(path, output, producer)?
         } else {
             eewd::recorded_regional::run_selected(
