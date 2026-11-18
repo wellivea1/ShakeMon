@@ -1812,6 +1812,21 @@ mod tests {
             }
             let at_deadline = ManualClock::new(ServerReceiptTimestamp::new(expiry), end);
             assert!(projector.products(&live, &at_deadline)?.is_empty());
+
+            let shifted = UtcTimestamp::from_unix_nanos(expiry.unix_nanos() - 1)?;
+            let early = MonotonicTimestamp::from_nanos(mono.nanos() + 10_000_000);
+            let forward_step = ManualClock::new(ServerReceiptTimestamp::new(shifted), early);
+            let shortened = projector.products(&live, &forward_step)?;
+            assert_eq!(shortened.len(), 2);
+            for output in shortened {
+                assert_eq!(prediction::regional_expiry(&output)?, end);
+                assert_eq!(output.created_utc.utc(), shifted);
+                assert_eq!(output.expiry_utc, live.expiry_utc);
+            }
+            let utc_deadline = ManualClock::new(ServerReceiptTimestamp::new(expiry), early);
+            assert!(projector.products(&live, &utc_deadline)?.is_empty());
+            let monotonic_deadline = ManualClock::new(ServerReceiptTimestamp::new(at), end);
+            assert!(projector.products(&live, &monotonic_deadline)?.is_empty());
         }
         for child in children.iter().filter(|p| {
             p.envelope.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA

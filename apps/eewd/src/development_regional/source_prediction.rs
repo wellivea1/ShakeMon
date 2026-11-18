@@ -14,7 +14,7 @@ use eew_backend::source::{
 use eew_capture::ImmutableObjectWriter;
 use eew_core::{Clock, ClockReading};
 use eew_domain::MonotonicTimestamp;
-use eew_protocol::{OpaqueId, ProductEnvelope, ProductKind};
+use eew_protocol::{OpaqueId, ProductEnvelope, ProductKind, ProtocolTimestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -151,13 +151,18 @@ impl derived::Track for Forecasts {
             }
         }
         let reading = clock.now()?;
+        let utc = ProtocolTimestamp::from_utc(reading.utc.utc());
+        let lease_elapsed = |field: &ProductEnvelope| {
+            Ok::<_, anyhow::Error>(
+                prediction::regional_expiry(field)? <= reading.monotonic
+                    || field.expiry_utc.is_none_or(|expiry| expiry <= utc),
+            )
+        };
         let closed = matches!(work, Some(Work::UpstreamClosed));
         let mut output = Vec::new();
         let mut revised = BTreeSet::new();
         for field in proposed {
-            if field.lifecycle.is_current()
-                && prediction::regional_expiry(&field)? <= reading.monotonic
-            {
+            if field.lifecycle.is_current() && lease_elapsed(&field)? {
                 self.late_active_fields += 1;
                 continue;
             }
@@ -166,9 +171,7 @@ impl derived::Track for Forecasts {
         }
         let mut expired = Vec::new();
         for field in self.heads.values() {
-            if !revised.contains(&field.product_id)
-                && (closed || prediction::regional_expiry(field)? <= reading.monotonic)
-            {
+            if !revised.contains(&field.product_id) && (closed || lease_elapsed(field)?) {
                 expired.push(field.clone());
             }
         }

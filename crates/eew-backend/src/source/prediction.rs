@@ -181,7 +181,14 @@ impl RegionalPrediction {
                 "regional forecast source publication is in the future",
             ));
         }
-        if envelope.lifecycle.is_current() && before.monotonic >= timing.expiry_monotonic {
+        let parent_expiry = envelope
+            .expiry_utc
+            .ok_or_else(|| error("regional forecast source UTC deadline absent"))?;
+        let current = envelope.lifecycle.is_current();
+        let parent_current_at = |reading: ClockReading| {
+            reading.monotonic < timing.expiry_monotonic && reading.utc.utc() < parent_expiry.utc()
+        };
+        if current && !parent_current_at(before) {
             return Ok(Vec::new());
         }
         let parent = ScheduledProduct {
@@ -194,10 +201,10 @@ impl RegionalPrediction {
         if after.monotonic < before.monotonic {
             return Err(error("regional forecast clock regressed"));
         }
-        if envelope.lifecycle.is_current() && after.monotonic >= timing.expiry_monotonic {
+        if current && !parent_current_at(after) {
             return Ok(Vec::new());
         }
-        let remaining = if envelope.lifecycle.is_current() {
+        let remaining = if current {
             timing.expiry_monotonic.nanos() - after.monotonic.nanos()
         } else {
             0
@@ -210,6 +217,11 @@ impl RegionalPrediction {
             .ok_or_else(|| error("regional forecast expiry UTC overflow"))?;
         let expiry =
             ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(expiry).map_err(error)?);
+        let expiry = if current {
+            expiry.min(parent_expiry)
+        } else {
+            expiry
+        };
         let mut original =
             crate::scenario::lineage(LineageKind::Product, envelope.product_id.as_str())?;
         original.sha256 = Some(
