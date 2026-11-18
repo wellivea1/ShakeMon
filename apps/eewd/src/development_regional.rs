@@ -283,6 +283,8 @@ struct JournalSummary {
     bytes_written: usize,
     failure: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     segments: Option<journal_segments::Summary>,
 }
 
@@ -359,6 +361,7 @@ fn start_journal(
             lines_written: 0,
             bytes_written: 0,
             failure: None,
+            sha256: None,
             segments: None,
         };
         let mut digest = Sha256::new();
@@ -430,6 +433,8 @@ fn start_journal(
         if let Err(error) = outcome {
             summary.failure = Some(error.to_string());
             authority.fail("regional journal write failed");
+        } else {
+            summary.sha256 = Some(format!("{:x}", digest.finalize()));
         }
         summary
     })?;
@@ -2699,6 +2704,7 @@ mod tests {
                 lines_written: 0,
                 bytes_written: 0,
                 failure: None,
+                sha256: None,
                 segments: None,
             }
         })?;

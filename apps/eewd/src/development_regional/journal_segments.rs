@@ -475,6 +475,7 @@ impl Writer {
             lines_written: self.confirmed_events + u64::from(terminal_confirmed),
             bytes_written: self.confirmed_bytes,
             failure,
+            sha256: None,
             segments: Some(Summary {
                 completed_segments: self.segments,
                 completed_epochs: self.epochs.map(|e| e.sealed),

@@ -355,6 +355,9 @@ Each transport-failure event retains `loss_observed_at` on the run's host clock
 before the scoped continuity invalidation. The event reports sample loss as
 unknown. This reading locates the host's observation, independently of any
 provider failure time or missing sample count.
+When the flat journal closes and syncs successfully, `result.json` records the
+SHA-256 of its emitted bytes alongside the byte and line counts. Segmented
+journals retain their segment and terminal receipts.
 
 The separate journal queue holds 128 records. Its dedicated writer checks a
 64 MiB total / 8 MiB line bound and the configured storage stop floor. Journal

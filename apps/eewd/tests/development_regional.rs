@@ -2155,7 +2155,12 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
         };
         assert_eq!(verified("a"), Some(6));
         assert_eq!(verified("b"), Some(if renew_session { 24 } else { 16 }));
-        let rows = fs::read_to_string(journal)?
+        let journal_text = fs::read_to_string(journal)?;
+        assert_eq!(
+            result["journal"]["sha256"],
+            format!("{:x}", Sha256::digest(journal_text.as_bytes()))
+        );
+        let rows = journal_text
             .lines()
             .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
