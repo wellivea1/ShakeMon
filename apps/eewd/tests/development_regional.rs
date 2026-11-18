@@ -2554,12 +2554,48 @@ async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wir
 
 #[tokio::test]
 #[ignore = "explicit sustained authored six-station source fit through the regional transport"]
+async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
+-> Result<(), Box<dyn Error>> {
+    authored_regional_source_run(&STATIONS, &AUTHORED_SOURCE_RECEIVERS, false).await
+}
+
+const AUTHORED_SOURCE_RECEIVERS: [(f64, f64); 6] = [
+    (34.02, -118.0),
+    (34.01, -117.98),
+    (33.99, -117.98),
+    (33.98, -118.0),
+    (33.99, -118.02),
+    (34.01, -118.02),
+];
+
+#[tokio::test]
+#[ignore = "explicit authored two-cluster source fit and provider loss over loopback"]
+async fn verified_regional_source_keeps_simultaneous_disjoint_hypotheses_on_loss()
+-> Result<(), Box<dyn Error>> {
+    let stations = [
+        "REG01", "REG02", "REG03", "REG04", "REG05", "REG06", "REG07", "REG08", "REG09", "REG10",
+        "REG11", "REG12",
+    ];
+    let receivers: Vec<_> = AUTHORED_SOURCE_RECEIVERS
+        .into_iter()
+        .chain(
+            AUTHORED_SOURCE_RECEIVERS
+                .into_iter()
+                .map(|(latitude, longitude)| (latitude + 4.0, longitude)),
+        )
+        .collect();
+    authored_regional_source_run(&stations, &receivers, true).await
+}
+
 #[expect(
     clippy::print_stdout,
     reason = "the opt-in run reports counted engineering evidence"
 )]
-async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
--> Result<(), Box<dyn Error>> {
+async fn authored_regional_source_run(
+    stations: &[&str],
+    locations: &[(f64, f64)],
+    disjoint_clusters: bool,
+) -> Result<(), Box<dyn Error>> {
     use eew_core::{Clock, ClockError, ClockReading};
     use eew_domain::MonotonicTimestamp;
     use eew_protocol::{ProductEnvelope, ProductKind};
@@ -2586,9 +2622,35 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
-    let path = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
-    replace_profile_limits(&path, "max_records = 18", "max_records = 230")?;
-    replace_profile_limits(&path, "max_file_count = 64", "max_file_count = 512")?;
+    let receivers = regional_fixture::metadata_for_stations(
+        "2000",
+        "Authored daemon regional test",
+        stations.iter().copied().zip(locations.iter().copied()),
+    );
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        stations,
+        &receivers,
+    )?;
+    let split = stations.len() / 2;
+    let (first, second) = stations.split_at(split);
+    let records_per_second = split * CHANNELS.len();
+    let records_per_connection = usize::from(SECONDS) * records_per_second;
+    replace_profile_limits(
+        &path,
+        "max_records = 18",
+        &format!("max_records = {}", records_per_connection + 5),
+    )?;
+    replace_profile_limits(
+        &path,
+        "max_file_count = 64",
+        &format!(
+            "max_file_count = {}",
+            if disjoint_clusters { 1024 } else { 512 }
+        ),
+    )?;
     replace_profile_limits(
         &path,
         "max_original_payload_bytes = 32768",
@@ -2601,25 +2663,13 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
     )?;
     replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 15000")?;
     let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    let receivers = regional_fixture::metadata_with_locations(
-        "2000",
-        "Authored daemon regional test",
-        [
-            (34.02, -118.0),
-            (34.01, -117.98),
-            (33.99, -117.98),
-            (33.98, -118.0),
-            (33.99, -118.02),
-            (34.01, -118.02),
-        ],
-    );
-    let metadata = descriptor["metadata"][0]["path"]
-        .as_str()
-        .ok_or("original station metadata path")?;
-    fs::write(metadata, &receivers)?;
-    descriptor["metadata"][0]["sha256"] =
-        json!(format!("{:x}", Sha256::digest(receivers.as_bytes())));
-    let source_bytes = serde_json::to_vec(&regional_fixture::source_config())?;
+    let mut source_config = regional_fixture::source_config();
+    if disjoint_clusters {
+        let grid = &mut source_config["source"]["fitting"]["grid"];
+        grid["max_latitude_deg"] = json!(38.1);
+        grid["rows"] = json!(43);
+    }
+    let source_bytes = serde_json::to_vec(&source_config)?;
     let source_config = root.path().join("authored-source.json");
     fs::write(&source_config, &source_bytes)?;
     descriptor["verified_source"] = json!({
@@ -2630,8 +2680,8 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
     let clock = Arc::new(LoopbackClock(Instant::now()));
     let station_journal = root.path().join("runs/a/regional.jsonl");
     let peer_journal = station_journal.clone();
-    let input_a = frames(&STATIONS[..3], SECONDS)?;
-    let input_b = frames(&STATIONS[3..], SECONDS)?;
+    let input_a = frames(first, SECONDS)?;
+    let input_b = frames(second, SECONDS)?;
     let (stop, shutdown) = watch::channel(false);
     let peer = tokio::spawn(async move {
         let (accepted_a, accepted_b) = tokio::try_join!(a.accept(), b.accept())?;
@@ -2640,14 +2690,16 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
         tokio::try_join!(negotiate(&mut stream_a), negotiate(&mut stream_b))?;
         let mut progress = StationDeliveryProgress::default();
         for (index, (packets_a, packets_b)) in input_a
-            .chunks_exact(9)
-            .zip(input_b.chunks_exact(9))
+            .chunks_exact(records_per_second)
+            .zip(input_b.chunks_exact(records_per_second))
             .enumerate()
         {
             for (a, b) in packets_a.iter().zip(packets_b) {
                 tokio::try_join!(stream_a.write_all(a), stream_b.write_all(b))?;
             }
-            progress.wait(&peer_journal, (index + 1) * 18).await?;
+            progress
+                .wait(&peer_journal, (index + 1) * records_per_second * 2)
+                .await?;
         }
         stream_a.shutdown().await?;
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -2657,7 +2709,7 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
                     .lines()
                     .filter(|line| line.contains("\"record_type\":\"station_reset\""))
                     .count()
-                    >= 3
+                    >= split
                 {
                     break;
                 }
@@ -2687,11 +2739,14 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
     let source = &result["verified_source"];
     assert!(source["failure"].is_null(), "{source:#}");
     assert_eq!(source["journal_terminal_state"], "closed");
-    assert_eq!(source["processing"]["registered_epochs"], 18);
+    assert_eq!(
+        source["processing"]["registered_epochs"],
+        records_per_second * 2
+    );
     for connection in result["connections"].as_array().ok_or("connections")? {
         assert_eq!(
             connection["read_back_verified_records"],
-            u64::from(SECONDS) * 9
+            records_per_connection
         );
     }
     assert!(
@@ -2727,16 +2782,41 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
     let mut source_revisions = 0;
     let mut arrival_revisions = 0;
     let mut loss_withdrawals = 0;
+    let mut terminal_withdrawals = 0;
     let mut source_withdrawn_at_loss = false;
     let mut arrival_withdrawn_at_loss = false;
-    for row in rows
-        .iter()
-        .filter(|row| row["record_type"] == "native_source_update")
-    {
+    let mut event_clusters = BTreeMap::new();
+    let mut simultaneous_clusters = false;
+    let mut other_cluster_survived_loss = false;
+    for row in rows.iter().filter(|row| {
+        row["record_type"] == "native_source_update" || row["record_type"] == "finalization"
+    }) {
+        let finalizing = row["record_type"] == "finalization";
         for raw in row["products"].as_array().ok_or("source products")? {
             let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
             product.validate()?;
+            if finalizing {
+                assert!(!product.lifecycle.is_current());
+                terminal_withdrawals += 1;
+            }
             if product.lifecycle.is_current() {
+                if disjoint_clusters && product.product_kind == ProductKind::EventHypothesis {
+                    let inputs = product.payload["input_provenance"]
+                        .as_array()
+                        .ok_or("hypothesis input provenance")?;
+                    let belongs_to = |owners: &[&str]| {
+                        inputs.len() >= 4
+                            && inputs.iter().all(|input| {
+                                input["stream"]["network"] == "XF"
+                                    && input["stream"]["station"]
+                                        .as_str()
+                                        .is_some_and(|station| owners.contains(&station))
+                            })
+                    };
+                    let lost_cluster = belongs_to(first);
+                    assert!(lost_cluster || belongs_to(second), "{product:?}");
+                    event_clusters.insert(product.product_id.clone(), lost_cluster);
+                }
                 if product.product_kind == ProductKind::SourceRevision {
                     source_revisions += 1;
                     let mut picks = 0;
@@ -2753,12 +2833,13 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
                 heads.insert(product.product_id.clone(), product.revision);
             } else {
                 assert!(heads.remove(&product.product_id).is_some());
+                let owning_cluster = event_clusters.remove(&product.product_id);
                 if row["withdrawal_trigger"] == "selected_station_generation_changed" {
                     let station = row["withdrawal_station"]["station"]
                         .as_str()
                         .ok_or("source withdrawal lost-station code")?;
                     assert_eq!(row["withdrawal_station"]["network"], "XF");
-                    assert!(STATIONS[..3].contains(&station));
+                    assert!(first.contains(&station));
                     if product.product_kind == ProductKind::EventHypothesis {
                         assert!(product.payload["input_provenance"].as_array().is_some_and(
                             |inputs| inputs.iter().any(|input| {
@@ -2766,6 +2847,11 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
                                     && input["stream"]["station"] == station
                             })
                         ));
+                        if disjoint_clusters {
+                            assert_eq!(owning_cluster, Some(true));
+                            other_cluster_survived_loss |=
+                                event_clusters.values().any(|lost| !lost);
+                        }
                     }
                     loss_withdrawals += 1;
                     source_withdrawn_at_loss |= product.product_kind == ProductKind::SourceRevision;
@@ -2773,6 +2859,8 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
                 }
             }
         }
+        simultaneous_clusters |=
+            event_clusters.values().any(|lost| *lost) && event_clusters.values().any(|lost| !lost);
     }
     assert!(
         source_revisions > 0
@@ -2783,13 +2871,21 @@ async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
         "{source_revisions} source revisions, {arrival_revisions} arrival revisions, {loss_withdrawals} loss withdrawals, {} remaining heads",
         heads.len()
     );
+    assert!(
+        !disjoint_clusters
+            || (simultaneous_clusters && other_cluster_survived_loss && terminal_withdrawals > 0),
+        "simultaneous clusters {simultaneous_clusters}, independent loss recovery {other_cluster_survived_loss}, terminal withdrawals {terminal_withdrawals}"
+    );
     println!(
         "{}",
         json!({
-            "raw_records":u64::from(SECONDS)*18,"original_picks":station_picks.len(),
+            "raw_records":records_per_connection*2,"original_picks":station_picks.len(),
             "source_revisions":source_revisions,"arrival_revisions":arrival_revisions,
             "loss_withdrawals":loss_withdrawals,"source_births":source["processing"]["source"]["births"],
+            "terminal_withdrawals":terminal_withdrawals,
             "registered_epochs":source["processing"]["registered_epochs"],
+            "simultaneous_disjoint_clusters":simultaneous_clusters,
+            "other_cluster_survived_provider_loss":other_cluster_survived_loss,
             "clock_boundary":"authored UTC anchor with actual monotonic elapsed time",
             "provider_contacted":false,"warning_capability":false,
         })
