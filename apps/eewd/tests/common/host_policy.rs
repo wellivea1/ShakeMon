@@ -1,6 +1,8 @@
 //! Independently read the acknowledged revisions and original evidence from the daemon.
 #[path = "host_policy_canonical.rs"]
 mod canonical;
+#[path = "host_policy_grids.rs"]
+mod grids;
 use super::*;
 use eew_backend::decision::{BackendDecision, DecisionView};
 use eew_core::{ClockReading, DecisionAction, DecisionLifecycleRecord};

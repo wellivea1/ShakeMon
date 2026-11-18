@@ -64,6 +64,9 @@ pub(super) trait Track: Send + 'static {
         reading: ClockReading,
         reason: &str,
     ) -> Result<Vec<ProductEnvelope>>;
+    fn grid_input_cut(&self) -> Option<(ClockReading, Option<eew_domain::ContentHash>)> {
+        None
+    }
     fn admitted(&self, _heads: &BTreeMap<OpaqueId, ProductEnvelope>) {}
     fn summary(&self) -> Value;
 }
@@ -360,6 +363,10 @@ impl<Engine: Track> Worker<Engine> {
             update["withdrawal_station"] = json!({
                 "network": station.network(), "station": station.station(),
             });
+        }
+        if let Some((checked, batch)) = self.engine.grid_input_cut() {
+            update["grid_input_check_clock"] = json!(checked);
+            update["station_motion_batch_sha256"] = json!(batch.map(|hash| hash.to_hex()));
         }
         let mut prospective: BTreeMap<_, _> = self.heads.iter().collect();
         for product in &products {

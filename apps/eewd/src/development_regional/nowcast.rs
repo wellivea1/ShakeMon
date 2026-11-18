@@ -80,14 +80,22 @@ pub(super) fn start(
     Run::start(
         root,
         minimum_free_bytes,
-        Motion(publisher, policy),
+        Motion {
+            publisher,
+            policy,
+            input_cut: None,
+        },
         started,
         clock,
         header,
     )
 }
 
-pub(super) struct Motion(Publisher, Option<Dispatch>);
+pub(super) struct Motion {
+    publisher: Publisher,
+    policy: Option<Dispatch>,
+    input_cut: Option<(ClockReading, Option<ContentHash>)>,
+}
 
 impl derived::Input for Vec<ProductEnvelope> {
     fn accounted_bytes(&self) -> Result<usize> {
@@ -106,7 +114,21 @@ impl derived::Track for Motion {
         work: Option<&Self::Input>,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>> {
-        Ok(self.0.update(work.map_or(&[], Vec::as_slice), clock)?)
+        let (checked, products) = self
+            .publisher
+            .update_measured(work.map_or(&[], Vec::as_slice), clock)?;
+        self.input_cut = None;
+        if !products.is_empty() {
+            let batch = work
+                .map(|parents| -> Result<ContentHash> {
+                    let mut digest = Sha256::new();
+                    serde_json::to_writer(&mut digest, parents)?;
+                    Ok(ContentHash::from_bytes(digest.finalize().into()))
+                })
+                .transpose()?;
+            self.input_cut = Some((checked, batch));
+        }
+        Ok(products)
     }
 
     fn withdraw(
@@ -115,15 +137,20 @@ impl derived::Track for Motion {
         reading: ClockReading,
         reason: &str,
     ) -> Result<Vec<ProductEnvelope>> {
-        Ok(self.0.withdraw_published(confirmed, reading, reason)?)
+        Ok(self
+            .publisher
+            .withdraw_published(confirmed, reading, reason)?)
     }
 
+    fn grid_input_cut(&self) -> Option<(ClockReading, Option<ContentHash>)> {
+        self.input_cut
+    }
     fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
-        if let Some(policy) = &self.1 {
+        if let Some(policy) = &self.policy {
             policy.offer(heads.values().cloned().collect());
         }
     }
     fn summary(&self) -> Value {
-        json!(&self.0.summary)
+        json!(&self.publisher.summary)
     }
 }

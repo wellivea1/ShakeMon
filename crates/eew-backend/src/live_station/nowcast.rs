@@ -230,16 +230,27 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.update_measured(parents, clock)
+            .map(|(_, products)| products)
+    }
+
+    /// Original clock boundary used to admit or expire parents during this update.
+    pub fn update_measured(
+        &mut self,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+    ) -> Result<(ClockReading, Vec<ProductEnvelope>), crate::BackendError> {
         self.check_station_producers(parents)?;
         let confirmed = (!matches!(self.comparison_budget, ComparisonBudget::LegacyRun))
             .then(|| self.summary.clone());
-        let outcome = self.update_projection(parents, clock);
+        let checked = clock.now()?;
+        let outcome = self.update_projection(parents, clock, checked);
         if let Some(confirmed) = confirmed
             && outcome.is_err()
         {
             self.summary = confirmed;
         }
-        outcome
+        outcome.map(|products| (checked, products))
     }
 
     // Validate the complete station batch before changing leases or admitted inputs.
@@ -278,8 +289,8 @@ impl Publisher {
         &mut self,
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
+        now: ClockReading,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
-        let now = clock.now()?;
         if self.last_monotonic.is_some_and(|last| now.monotonic < last) {
             return Err(bad("processing clock regressed"));
         }

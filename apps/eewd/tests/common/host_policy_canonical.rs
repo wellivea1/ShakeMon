@@ -127,14 +127,7 @@ pub(super) async fn repeat(run: &Path, result: &Value) -> Result<(), Box<dyn Err
         serde_json::from_value(registration["genesis_epoch_sha256"].clone())?,
         clock.clone(),
     )?;
-    let rows = journal_rows(
-        &run.join("regional-direct-motion.jsonl"),
-        &result["verified_direct_motion"]["journal"],
-        Some(8 * 1024 * 1024),
-    )?;
-    let mut changes = rows
-        .iter()
-        .filter(|r| r["record_type"] == "native_direct_motion_update");
+    let mut changes = super::grids::replay(run, result)?.into_iter();
     let mut heads = BTreeMap::new();
     let mut previous_hash = None;
     let mut retry = None;
@@ -148,9 +141,7 @@ pub(super) async fn repeat(run: &Path, result: &Value) -> Result<(), Box<dyn Err
             serde_json::from_value(cut["grid_admission_clock"].clone())?;
         if cut["trigger"] == "grid" {
             if retry.is_none() || retry != admitted {
-                let update = changes.next().ok_or("missing grid change")?;
-                for p in serde_json::from_value::<Vec<ProductEnvelope>>(update["products"].clone())?
-                {
+                for p in changes.next().ok_or("missing grid change")? {
                     if p.lifecycle.is_current() {
                         heads.insert(p.product_id.clone(), p);
                     } else {

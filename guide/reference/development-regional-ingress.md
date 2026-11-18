@@ -87,6 +87,14 @@ admitted grids while station processing continues. The run reports an
 unconfirmed terminal state if the clock or grid journal cannot confirm closure.
 Data-age qualification, warnings and protective action remain disabled.
 
+Each emitted grid update records `grid_input_check_clock`, the publisher's
+original input lease and expiry check. `station_motion_batch_sha256` identifies
+the ordered station-motion envelopes supplied on that call. It is the SHA-256
+of the compact serde JSON array of typed `ProductEnvelope` values in admission
+order. An idle update has a null batch digest. Active fields retain their
+evaluation and completion readings in `live_timing`. Together these values
+support exact projection replay from the retained station batches.
+
 ## Private observed-motion policy
 
 A finite run with verified station motion and a verified direct-motion grid can
