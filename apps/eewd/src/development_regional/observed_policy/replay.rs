@@ -1,0 +1,413 @@
+//! Replay only a completed, admitted grid-to-policy history. The original
+//! producer identity is an input to canonical serialization in temporary storage.
+use super::{
+    AuthorityClock, DIRECTORY, MAX_CUTS, MAX_OBJECT, MAX_PUBLICATION, PolicyOrigin, Worker, digest,
+};
+use crate::development_regional::{Authority, JournalSummary, MAX_RESULT_BYTES, journal_segments};
+use crate::recorded_regional::read_bounded;
+use anyhow::{Context, Result, ensure};
+use eew_backend::{decision::BackendDecision, site::policy::HostObservedPolicy};
+use eew_core::{Clock, ClockError, ClockReading};
+use eew_domain::ContentHash;
+use eew_protocol::{OpaqueId, ProductEnvelope, ProductKind, Sha256Hex};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Deserialize)]
+struct CompletedPolicy {
+    accepted_batches: usize,
+    processed_batches: usize,
+    refused_batches: usize,
+    unprocessed_accepted_batches: usize,
+    cuts: usize,
+    decision_revisions: usize,
+    last_cut_sha256: Sha256Hex,
+    terminal: String,
+    failure: Option<String>,
+    warning_capability: bool,
+}
+
+#[derive(Deserialize)]
+struct Declaration {
+    authority: String,
+    started_at: ClockReading,
+    original_config_sha256: Sha256Hex,
+}
+
+#[derive(Deserialize)]
+struct OriginalCut {
+    schema_version: String,
+    ordinal: usize,
+    trigger: String,
+    grid_admission_clock: Option<ClockReading>,
+    evaluation_clock: ClockReading,
+    decision_check_clock: ClockReading,
+    acknowledgement_observed_clock: Option<ClockReading>,
+}
+
+struct Schedule {
+    pending: VecDeque<(OriginalCut, ContentHash)>,
+    times: Arc<ObservedClocks>,
+    worker: Worker,
+}
+
+#[derive(Default)]
+struct ObservedClocks(Mutex<VecDeque<ClockReading>>);
+
+impl ObservedClocks {
+    fn supply(&self, times: impl IntoIterator<Item = ClockReading>) -> Result<()> {
+        let mut queued = self.0.lock().map_err(|_| ClockError::Poisoned)?;
+        ensure!(queued.is_empty(), "unconsumed policy clock readings");
+        queued.extend(times);
+        Ok(())
+    }
+}
+
+impl Clock for ObservedClocks {
+    fn now(&self) -> std::result::Result<ClockReading, ClockError> {
+        self.0
+            .lock()
+            .map_err(|_| ClockError::Poisoned)?
+            .pop_front()
+            .ok_or(ClockError::Overflow)
+    }
+}
+
+impl Schedule {
+    fn run_cut(&mut self, trigger: &str, parents: &[ProductEnvelope]) -> Result<bool> {
+        let (cut, expected) = self
+            .pending
+            .pop_front()
+            .context("missing recorded policy cut")?;
+        ensure!(
+            cut.trigger == trigger && (trigger == "grid") == cut.grid_admission_clock.is_some(),
+            "unexpected policy trigger or admission clock at cut {}",
+            cut.ordinal
+        );
+        self.times.supply(
+            [cut.evaluation_clock, cut.decision_check_clock]
+                .into_iter()
+                .chain(cut.acknowledgement_observed_clock),
+        )?;
+        let retry = self
+            .worker
+            .cut(trigger, parents, cut.grid_admission_clock)
+            .with_context(|| format!("reproduce policy cut {}", cut.ordinal))?;
+        self.times.supply([])?;
+        ensure!(
+            self.worker.previous.as_deref() == Some(expected.to_hex().as_str()),
+            "regenerated policy cut {} differs from original",
+            cut.ordinal
+        );
+        Ok(retry)
+    }
+
+    fn run_expiries(&mut self) -> Result<()> {
+        while let Some((cut, _)) = self.pending.front()
+            && cut.trigger == "lease_expiry"
+        {
+            ensure!(
+                self.worker.due(cut.evaluation_clock),
+                "recorded expiry has no due lease"
+            );
+            self.run_cut("lease_expiry", &[])?;
+        }
+        Ok(())
+    }
+
+    fn run_batch(
+        &mut self,
+        parents: &[ProductEnvelope],
+        grid_publication: ClockReading,
+    ) -> Result<()> {
+        self.run_expiries()?;
+        let admission = self
+            .pending
+            .front()
+            .and_then(|(cut, _)| cut.grid_admission_clock)
+            .context("missing grid admission")?;
+        ensure!(
+            admission.monotonic >= grid_publication.monotonic,
+            "grid admitted before publication"
+        );
+        if self.run_cut("grid", parents)? {
+            ensure!(
+                self.pending
+                    .front()
+                    .and_then(|(cut, _)| cut.grid_admission_clock)
+                    == Some(admission),
+                "expired decision reassessment refers to a different grid admission"
+            );
+            self.run_cut("grid", parents)?;
+        }
+        Ok(())
+    }
+}
+
+fn read_schedule(original: &Path, count: usize) -> Result<VecDeque<(OriginalCut, ContentHash)>> {
+    ensure!(
+        (2..=MAX_CUTS).contains(&count),
+        "invalid stopped policy cut count"
+    );
+    let mut cuts = VecDeque::with_capacity(count);
+    let mut bytes = 0;
+    for ordinal in 1..=count {
+        let file = read_bounded(&original.join(format!("cut-{ordinal:08}.json")), MAX_OBJECT)?;
+        bytes += file.len();
+        ensure!(
+            bytes <= MAX_PUBLICATION,
+            "stopped policy cuts exceed publication limit"
+        );
+        let cut: OriginalCut = serde_json::from_slice(&file)
+            .with_context(|| format!("read original measured clocks for cut {ordinal}"))?;
+        ensure!(
+            cut.schema_version == "eew.development-regional.observed-policy-cut/2"
+                && cut.ordinal == ordinal,
+            "unsupported or unordered policy cut {ordinal}"
+        );
+        cuts.push_back((cut, digest(&file)));
+    }
+    Ok(cuts)
+}
+
+fn replay_grids(root: &Path, journal: &JournalSummary, schedule: &mut Schedule) -> Result<usize> {
+    let mut header = false;
+    let mut batches = 0;
+    let mut heads = BTreeMap::<OpaqueId, ProductEnvelope>::new();
+    journal_segments::read_closed_derived(
+        &root.join("regional-direct-motion.journal"),
+        journal,
+        |mut row| {
+            if !header {
+                ensure!(
+                    row["record_type"] == "header" && row["warning_capability"] == false,
+                    "invalid direct-motion journal header"
+                );
+                header = true;
+                return Ok(());
+            }
+            ensure!(
+                row["record_type"] == "native_direct_motion_update"
+                    && row["warning_capability"] == false,
+                "unexpected direct-motion update"
+            );
+            let products: Vec<ProductEnvelope> = serde_json::from_value(row["products"].take())?;
+            ensure!(!products.is_empty(), "invalid updated grid batch size");
+            for product in products {
+                product.validate()?;
+                ensure!(
+                    product.product_kind == ProductKind::GroundMotionGrid,
+                    "unexpected grid product kind"
+                );
+                if product.lifecycle.is_current() {
+                    heads.insert(product.product_id.clone(), product);
+                } else {
+                    heads.remove(&product.product_id);
+                }
+            }
+            ensure!(heads.len() <= 2, "regional policy grid head count exceeded");
+            let publication: ClockReading = serde_json::from_value(row["processing_clock"].take())?;
+            schedule.run_batch(&heads.values().cloned().collect::<Vec<_>>(), publication)?;
+            batches += 1;
+            Ok(())
+        },
+    )?;
+    ensure!(header, "missing grid journal header");
+    Ok(batches)
+}
+
+fn compare_file(fresh: &Path, original: &Path, name: &str, maximum: usize) -> Result<()> {
+    let produced = read_bounded(&fresh.join(name), maximum)?;
+    let recorded = read_bounded(&original.join(name), maximum)?;
+    ensure!(
+        produced == recorded,
+        "regenerated {name} differs from original"
+    );
+    Ok(())
+}
+
+/// Recreate the stopped producer's policy publication and ledger in temporary
+/// storage using its pinned result, grid journal, original settings and clock readings.
+pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Result<Value> {
+    let root = result.parent().context("missing regional run directory")?;
+    let bytes = read_bounded(result, MAX_RESULT_BYTES)?;
+    ensure!(
+        digest(&bytes) == expected,
+        "regional result SHA-256 differs"
+    );
+    let result: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        matches!(
+            result["schema_version"].as_str(),
+            Some(
+                "eew.development-regional.result/1"
+                    | "eew.development-regional.result/2"
+                    | "eew.development-regional.result/3"
+                    | "eew.development-regional.result/4"
+                    | "eew.development-regional.result/5"
+            )
+        ) && result["status"] == "stopped"
+            && result["warning_capability"] == false,
+        "expected a stopped experimental regional result"
+    );
+    let completed: CompletedPolicy =
+        serde_json::from_value(result["verified_observed_policy"].clone())?;
+    ensure!(
+        completed.terminal == "upstream_closed"
+            && completed.failure.is_none()
+            && !completed.warning_capability
+            && completed.refused_batches == 0
+            && completed.unprocessed_accepted_batches == 0
+            && completed.accepted_batches == completed.processed_batches
+            && result["verified_direct_motion"]["journal_terminal_state"] == "closed",
+        "policy replay requires a closed, fully admitted grid history"
+    );
+    let journal: JournalSummary =
+        serde_json::from_value(result["verified_direct_motion"]["journal"].clone())?;
+    let original = root.join(DIRECTORY);
+    let declaration_bytes = read_bounded(&original.join("declaration.json"), MAX_OBJECT)?;
+    let declared: Declaration = serde_json::from_slice(&declaration_bytes)?;
+    let config_id = declared.original_config_sha256.content_hash();
+    let config = read_bounded(
+        &original
+            .join("content")
+            .join(format!("{}.bin", config_id.to_hex())),
+        MAX_OBJECT,
+    )?;
+    ensure!(
+        digest(&config) == config_id,
+        "original observed policy configuration differs"
+    );
+    let policy = HostObservedPolicy::new(&config, declared.started_at)?;
+
+    let decisions = original.join("decisions");
+    let registration: Value = serde_json::from_slice(&read_bounded(
+        &decisions.join("registration.json"),
+        MAX_OBJECT,
+    )?)?;
+    let software: ContentHash =
+        serde_json::from_value(registration["settings"]["producer"]["software_sha256"].clone())?;
+    let startup: Value = serde_json::from_slice(&read_bounded(
+        &decisions.join("ledger/commit-00000000000000000002.json"),
+        MAX_OBJECT,
+    )?)?;
+    ensure!(
+        startup["operation"]["kind"] == "recovery",
+        "missing original policy startup recovery"
+    );
+    let startup_clock: ClockReading = serde_json::from_value(startup["operation"]["at"].clone())?;
+    let times = Arc::new(ObservedClocks::default());
+    times.supply([startup_clock])?;
+    let clock = Arc::new(AuthorityClock {
+        last: Mutex::new(Some(declared.started_at.monotonic)),
+        inner: times.clone(),
+        authority: Arc::new(Authority {
+            stop: tokio::sync::watch::channel(false).0,
+            failure: Mutex::default(),
+            leases: Mutex::default(),
+        }),
+    });
+    let pending = read_schedule(&original, completed.cuts)?;
+    ensure!(
+        pending.back().map(|(_, hash)| *hash) == Some(completed.last_cut_sha256.content_hash()),
+        "terminal policy cut differs from pinned result"
+    );
+    let fresh = tempfile::tempdir()?;
+    let origin = PolicyOrigin {
+        authority: &declared.authority,
+        original: &config,
+        started: declared.started_at,
+        software,
+    };
+    let (worker, _) = Worker::open(fresh.path(), 0, policy, origin, clock, Arc::default())?;
+    let mut schedule = Schedule {
+        pending,
+        times,
+        worker,
+    };
+    let comparison = compare_replay(&mut schedule, root, &original, &journal, &completed);
+    let commits = schedule.worker.decisions.head().sequence;
+    let checkpoint = schedule.worker.decisions.checkpoint_sha256();
+    let content_objects = schedule.worker.publication.known.len();
+    let closed = schedule.worker.decisions.close().await;
+    let batches = comparison?;
+    closed?;
+    Ok(json!({
+        "result_sha256":expected.to_hex(), "original_producer_software_sha256":software.to_hex(),
+        "grid_batches":batches, "policy_cuts":completed.cuts, "decision_revisions":completed.decision_revisions,
+        "terminal_cut_sha256":completed.last_cut_sha256, "ledger_commits":commits,
+        "checkpoint_sha256":checkpoint.to_hex(), "content_objects":content_objects,
+        "qualification":"finite component replay from original journaled direct-motion grids and recorded host service clocks",
+        "warning_capability":false
+    }))
+}
+
+fn compare_replay(
+    schedule: &mut Schedule,
+    root: &Path,
+    original: &Path,
+    journal: &JournalSummary,
+    completed: &CompletedPolicy,
+) -> Result<usize> {
+    compare_file(
+        &schedule.worker.publication.root,
+        original,
+        "declaration.json",
+        MAX_OBJECT,
+    )?;
+    schedule.run_cut("started", &[])?;
+    let batches = replay_grids(root, journal, schedule)?;
+    schedule.run_expiries()?;
+    schedule.run_cut("upstream_closed", &[])?;
+    ensure!(
+        schedule.pending.is_empty()
+            && batches == completed.processed_batches
+            && schedule.worker.revisions == completed.decision_revisions,
+        "stopped policy accounting differs"
+    );
+
+    let worker = &schedule.worker;
+    let commits = worker.decisions.head().sequence;
+    let ledger = worker.publication.root.join("decisions");
+    let decisions = original.join("decisions");
+    let recorded = BackendDecision::read_snapshot(
+        &decisions,
+        worker.decisions.registration_sha256(),
+        worker.decisions.head(),
+    )?;
+    ensure!(
+        !recorded.has_unacknowledged_tail(),
+        "original decision ledger has an unacknowledged tail"
+    );
+    compare_file(&ledger, &decisions, "registration.json", MAX_OBJECT)?;
+    for seq in 1..=commits {
+        compare_file(
+            &ledger,
+            &decisions,
+            &format!("ledger/commit-{seq:020}.json"),
+            MAX_OBJECT,
+        )?;
+        if seq > 1 {
+            compare_file(
+                &ledger,
+                &decisions,
+                &format!("ack-{:04}.json", seq - 1),
+                MAX_OBJECT,
+            )?;
+        }
+    }
+    for hash in &worker.publication.known {
+        compare_file(
+            &worker.publication.root,
+            original,
+            &format!("content/{}.bin", hash.to_hex()),
+            MAX_OBJECT,
+        )?;
+    }
+    Ok(batches)
+}

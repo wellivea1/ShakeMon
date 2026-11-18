@@ -134,6 +134,26 @@ closure and storage failures. An unconfirmed outcome leaves the last published
 cut and its original lease available for inspection. Host UTC is unqualified.
 All outputs are experimental diagnostics with warning capability disabled.
 
+### Replay a stopped policy
+
+Keep the stopped run directory and its original SHA-256 for `result.json`.
+For a run with a closed direct-motion journal, all policy batches admitted,
+and measured service clocks (cut format 2), use the following command.
+
+```sh
+cargo run -p eewd -- --replay-regional-policy /path/to/run/result.json RESULT_SHA256
+```
+
+The daemon reads the sealed direct-motion grid batches in order and re-evaluates
+the private site using the original configuration, grid admission times and
+service clocks. It recreates the decisions in temporary storage using the
+recorded producer identity. It compares each complete policy cut, retained
+content object, ledger commit, registration and acknowledgement with the
+original. A successful comparison prints their counts and the terminal cut
+and checkpoint hashes. A missing clock, accounting discrepancy, or content
+mismatch exits with an error. This comparison begins at journaled grids.
+Source-clock accuracy and field warning latency require separate evidence.
+
 ## Native source and arrivals
 
 With `--regional-working-state`, the descriptor can include

@@ -1,4 +1,7 @@
 //! Finite, one-site diagnostic policy over original journal-admitted host-clock grids.
+mod replay;
+pub use replay::replay_observed_policy;
+
 use super::{AuthorityClock, derived, nowcast};
 use crate::recorded_regional::read_bounded;
 use anyhow::{Context, Result, ensure};
@@ -117,7 +120,91 @@ struct Worker {
     terminal: Arc<AtomicU8>,
     status: Arc<derived::Status>,
 }
+struct PolicyOrigin<'a> {
+    authority: &'a str,
+    original: &'a [u8],
+    started: ClockReading,
+    software: ContentHash,
+}
+
 impl Worker {
+    fn open(
+        root: &Path,
+        minimum_free: u64,
+        policy: HostObservedPolicy,
+        origin: PolicyOrigin<'_>,
+        clock: Arc<AuthorityClock>,
+        status: Arc<derived::Status>,
+    ) -> Result<(Self, Value)> {
+        let PolicyOrigin {
+            authority,
+            original,
+            started,
+            software,
+        } = origin;
+        let mut publication = Publication::new(root, minimum_free)?;
+        let config = publication.retain(original)?;
+        ensure!(
+            publication.retain(&serde_json::to_vec(policy.profile())?)? == policy.policy_sha256()
+                && publication.retain(&serde_json::to_vec(policy.site())?)?
+                    == policy.target().snapshot_sha256,
+            "policy configuration identity differs"
+        );
+        let epoch = digest(&serde_json::to_vec(&(
+            "finite-regional-observed-policy/1",
+            authority,
+            config,
+            started,
+        ))?);
+        let decisions = BackendDecision::open_or_create(
+            publication.root.join("decisions"),
+            BackendDecisionSettings {
+                evidence_class: EvidenceClass::ComponentOnly,
+                producer: DecisionLifecycleProducer {
+                    software_sha256: software,
+                    configuration_sha256: config,
+                },
+                max_decisions: 64,
+                max_targets: 1,
+                max_evidence_refs: 2,
+                max_event_refs: 1,
+                max_commits: 1024,
+                max_storage_bytes: 32 * 1024 * 1024,
+            },
+            digest(&serde_json::to_vec(&(
+                "finite-regional-observed-owner/1",
+                authority,
+                epoch,
+            ))?),
+            epoch,
+            clock.clone(),
+        )?;
+        let declaration = json!({"schema_version":"eew.development-regional.observed-policy/1","authority":authority,
+            "original_config_sha256":config.to_hex(),"registration_sha256":decisions.registration_sha256().to_hex(),
+            "started_at":started,"warning_capability":false,"maximum_cuts":MAX_CUTS,"maximum_object_bytes":MAX_OBJECT,
+            "maximum_content_objects":MAX_CONTENT,"maximum_publication_bytes":MAX_PUBLICATION});
+        publication.write(
+            "declaration.json",
+            &serde_json::to_vec(&declaration)?,
+            false,
+        )?;
+        let worker = Worker {
+            policy,
+            publication,
+            decisions,
+            clock,
+            authority: authority.to_owned(),
+            ordinal: 0,
+            previous: None,
+            last_parent: None,
+            revisions: 0,
+            processed_batches: 0,
+            terminal: Arc::new(AtomicU8::new(UPSTREAM_PENDING)),
+            status,
+        };
+        Ok((worker, declaration))
+    }
+
     fn live(&self) -> Option<&DecisionLifecycleRecord> {
         self.decisions
             .records()
@@ -345,68 +432,22 @@ impl Run {
         started: ClockReading,
         clock: Arc<AuthorityClock>,
     ) -> Result<Self> {
-        let mut publication = Publication::new(root, minimum_free)?;
-        let config = publication.retain(original)?;
-        ensure!(
-            publication.retain(&serde_json::to_vec(policy.profile())?)? == policy.policy_sha256()
-                && publication.retain(&serde_json::to_vec(policy.site())?)?
-                    == policy.target().snapshot_sha256,
-            "policy configuration identity differs"
-        );
-        let epoch = digest(&serde_json::to_vec(&(
-            "finite-regional-observed-policy/1",
-            authority,
-            config,
-            started,
-        ))?);
-        let decisions = BackendDecision::open_or_create(
-            publication.root.join("decisions"),
-            BackendDecisionSettings {
-                evidence_class: EvidenceClass::ComponentOnly,
-                producer: DecisionLifecycleProducer {
-                    software_sha256: crate::current_binary_hash()?,
-                    configuration_sha256: config,
-                },
-                max_decisions: 64,
-                max_targets: 1,
-                max_evidence_refs: 2,
-                max_event_refs: 1,
-                max_commits: 1024,
-                max_storage_bytes: 32 * 1024 * 1024,
-            },
-            digest(&serde_json::to_vec(&(
-                "finite-regional-observed-owner/1",
-                authority,
-                epoch,
-            ))?),
-            epoch,
-            clock.clone(),
-        )?;
-        let declaration = json!({"schema_version":"eew.development-regional.observed-policy/1","authority":authority,
-            "original_config_sha256":config.to_hex(),"registration_sha256":decisions.registration_sha256().to_hex(),
-            "started_at":started,"warning_capability":false,"maximum_cuts":MAX_CUTS,"maximum_object_bytes":MAX_OBJECT,
-            "maximum_content_objects":MAX_CONTENT,"maximum_publication_bytes":MAX_PUBLICATION});
-        publication.write(
-            "declaration.json",
-            &serde_json::to_vec(&declaration)?,
-            false,
-        )?;
         let (dispatch, inputs) = derived::Dispatch::channel("observed-policy", clock.clone());
-        let terminal = Arc::new(AtomicU8::new(UPSTREAM_PENDING));
-        let mut worker = Worker {
-            policy,
-            publication,
-            decisions,
-            clock,
-            authority: authority.to_owned(),
-            ordinal: 0,
-            previous: None,
-            last_parent: None,
-            revisions: 0,
-            processed_batches: 0,
-            terminal: terminal.clone(),
-            status: dispatch.status.clone(),
+        let origin = PolicyOrigin {
+            authority,
+            original,
+            started,
+            software: crate::current_binary_hash()?,
         };
+        let (mut worker, declaration) = Worker::open(
+            root,
+            minimum_free,
+            policy,
+            origin,
+            clock,
+            dispatch.status.clone(),
+        )?;
+        let terminal = worker.terminal.clone();
         worker.cut("started", &[], None)?;
         let (send, done) = oneshot::channel();
         thread::Builder::new()

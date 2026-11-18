@@ -35,6 +35,11 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
+    /// Reproduce a stopped regional shadow policy from its original grids and observed service clocks.
+    /// Supply result.json and its SHA-256. Prints a comparison after regenerating in temporary storage.
+    #[arg(long, num_args=2, value_names=["RESULT","SHA256"], conflicts_with_all=["serve","dry_run","development_capture","development_station_processing","recorded_regional","development_regional"])]
+    replay_regional_policy: Vec<String>,
+
     /// Process existing verified regional SeedLink captures without provider contact.
     /// Processing clocks/order are authored; this is not continuous or latency evidence.
     #[arg(long, requires = "recorded_regional_output", conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "development_regional"])]
@@ -229,6 +234,15 @@ fn initialize_tracing() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let [result, expected] = cli.replay_regional_policy.as_slice() {
+        let summary = eewd::development_regional::replay_observed_policy(
+            std::path::Path::new(result),
+            eew_domain::ContentHash::from_hex(expected)?,
+        )
+        .await?;
+        writeln!(io::stdout().lock(), "{}", serde_json::to_string(&summary)?)?;
+        return Ok(());
+    }
     if let Some(path) = &cli.development_regional {
         let current_directory = env::current_dir().context("determine current directory")?;
         let context =

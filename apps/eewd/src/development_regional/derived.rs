@@ -28,7 +28,7 @@ use super::{
 const TASKS: usize = 16;
 const INPUT_BYTES: usize = 16 * 1024 * 1024;
 const PRODUCTS_BYTES: usize = 4 * 1024 * 1024;
-const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_AGE_NANOS: u64 = 2_000_000_000;
 const POLL: Duration = Duration::from_millis(20);
 pub(super) fn declaration(directory: &str) -> Value {

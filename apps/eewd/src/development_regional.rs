@@ -9,6 +9,7 @@ mod derived;
 mod journal_segments;
 mod nowcast;
 mod observed_policy;
+pub use observed_policy::replay_observed_policy;
 mod predecessor;
 mod shadow;
 mod source;
@@ -273,7 +274,7 @@ enum JournalWork {
     Confirm(oneshot::Sender<()>),
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct JournalSummary {
     lines_written: u64,
     bytes_written: usize,

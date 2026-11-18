@@ -196,6 +196,13 @@ async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
     let result: Value = serde_json::from_slice(&fs::read(run.join("result.json"))?)?;
     assert_eq!(result["connections"][0]["read_back_verified_records"], 66);
     if ack_fault {
+        let path = run.join("result.json");
+        let pin = eew_domain::ContentHash::from_bytes(Sha256::digest(fs::read(&path)?).into());
+        assert!(
+            eewd::development_regional::replay_observed_policy(&path, pin)
+                .await
+                .is_err()
+        );
         return check_unacknowledged(&publication, &result);
     }
     assert_eq!(
@@ -304,6 +311,7 @@ async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
         view.acknowledged_head,
     )?;
     assert!(!snapshot.has_unacknowledged_tail());
+    drop(snapshot);
     assert!(
         view.recorded_owner()?
             .ok_or("final owner")?
@@ -316,6 +324,36 @@ async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
     );
     check_ordinary_assembly_clocks(&run)?;
     canonical::repeat(&run, &result).await?;
+    let path = run.join("result.json");
+    let hash = format!("{:x}", Sha256::digest(fs::read(&path)?));
+    let command = std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+        .arg("--replay-regional-policy")
+        .arg(&path)
+        .arg(&hash)
+        .output()?;
+    assert!(
+        command.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&command.stdout),
+        String::from_utf8_lossy(&command.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&command.stdout)?;
+    let original = &result["verified_observed_policy"];
+    assert_eq!(
+        summary["decision_revisions"],
+        original["decision_revisions"]
+    );
+    assert_eq!(summary["policy_cuts"], original["cuts"]);
+    assert_eq!(summary["grid_batches"], original["processed_batches"]);
+    assert_eq!(summary["terminal_cut_sha256"], original["last_cut_sha256"]);
+    assert_eq!(summary["ledger_commits"], view.acknowledged_head.sequence);
+    let wrong = eew_domain::ContentHash::from_bytes([0; 32]);
+    assert!(
+        eewd::development_regional::replay_observed_policy(&path, wrong)
+            .await
+            .is_err_and(|error| error.to_string().contains("result SHA-256"))
+    );
+
     Ok(())
 }
 

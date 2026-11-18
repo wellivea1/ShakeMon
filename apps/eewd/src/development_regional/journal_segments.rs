@@ -56,7 +56,7 @@ pub(super) fn selection(directory: &str, segment_bytes: usize) -> Value {
     Encoding::Jsonl.selection(directory, segment_bytes)
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct Summary {
     completed_segments: Vec<Receipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,6 +112,58 @@ impl Prefix {
             &mut observe,
         )
     }
+}
+
+/// Consume the finalized JSONL segments written by a regional derived-product worker.
+pub(super) fn read_closed_derived(
+    directory: &Path,
+    journal: &JournalSummary,
+    mut observe: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let summary = journal
+        .segments
+        .as_ref()
+        .context("missing derived journal receipts")?;
+    ensure!(
+        journal.failure.is_none()
+            && journal.bytes_written <= MAX_JOURNAL_BYTES
+            && summary.terminal_confirmed
+            && !summary.suffix_outcome_unknown
+            && summary.discarded_queued_events == 0
+            && summary.completed_epochs.is_none(),
+        "derived journal lacks complete confirmed custody"
+    );
+    let mut progress = Progress::default();
+    progress.verify(
+        &summary.completed_segments,
+        directory,
+        super::derived::SEGMENT_BYTES,
+        Encoding::Jsonl,
+        &mut observe,
+    )?;
+    let terminal = crate::recorded_regional::read_bounded(
+        &directory.join(TERMINAL_FILE),
+        MAX_JOURNAL_LINE_BYTES,
+    )?;
+    let row: Value = serde_json::from_slice(&terminal)?;
+    let seal = &row["segmented_journal"];
+    ensure!(
+        progress.bytes + terminal.len() == journal.bytes_written
+            && journal.bytes_written == summary.confirmed_bytes
+            && progress.events == summary.confirmed_event_count
+            && progress.events + 1 == journal.lines_written
+            && row["record_type"] == "finalization"
+            && seal["schema_version"] == SCHEMA
+            && seal["completed_segments"] == progress.ordinal
+            && seal["confirmed_data_bytes"] == progress.bytes
+            && seal["confirmed_event_count"] == progress.events
+            && seal["discarded_queued_events"] == 0
+            && seal["suffix_outcome_unknown"] == false
+            && seal["writer_failure"].is_null()
+            && seal["authority_failure_at_seal"].is_null(),
+        "derived journal terminal accounting differs"
+    );
+    Ok(())
 }
 
 #[derive(Default)]
