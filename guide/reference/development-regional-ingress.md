@@ -13,6 +13,30 @@ captures without provider contact. The regional provider mode requires actual
 provider permission, reviewed terms and retention records in each original
 schema-4 profile. It does not expand registered RT0 activation authority.
 
+## Physical three-component inputs
+
+With `--regional-working-state`, a descriptor can select the three sources that form a physical instrument at each station. Use full FDSN identifiers from the selected connection's exact subscription. The daemon checks the declaration before reserving the run directories or opening a connection.
+
+```json
+{
+  "verified_station_assembly": {
+    "release": "complete_triplet_or_deadline",
+    "maximum_wait_nanos": 2000000000,
+    "triplets": [
+      ["FDSN:XF_REG01_00_H_H_E", "FDSN:XF_REG01_00_H_H_N", "FDSN:XF_REG01_00_H_H_Z"],
+      {
+        "sources": ["FDSN:XF_REG02__H_H_E", "FDSN:XF_REG02__H_H_N", "FDSN:XF_REG02__H_H_Z"],
+        "response_profile": "nyquist_regularized_v6"
+      }
+    ]
+  }
+}
+```
+
+A complete triplet can close its window when each source covers every native sample index. The alternative release setting `deadline` waits for the configured interval. The worker services pending windows during socket silence. Scheduling, queueing and computation can delay service beyond the configured wait. The source-array form uses compensated-anchor /5 correction. The explicit /6 form applies its existing response eligibility and validity checks.
+
+Set `verified_station_diagnostics` to `true` to include frame observations and their completion clocks in the ordered station journal. Each observed native input carries the exact assembly admission clock. Observations identify the original component inputs, release reason, calibration stages, valid samples and available canonical-vector digest. A delivery withheld across a worker generation change retains its capture receipt and the stage where processing stopped. These rows count toward the existing journal bounds. The station's source and observed-motion consumers bind the configured producers for that station. Cold restart requires matching triplets, release rules, waits and response generations. It restores verified closed progress with fresh filter history.
+
 ## Independent observed station motion
 
 Select `--regional-station-motion --regional-working-state` to journal

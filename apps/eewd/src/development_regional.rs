@@ -58,6 +58,7 @@ use crate::{
     },
     regional_station::{
         RegionalDeliveryDisposition, RegionalStationRuntime, RegionalStationUpdate,
+        assembly::{PhysicalAssembly, StationTriplet},
     },
 };
 
@@ -84,9 +85,23 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_direct_motion: Option<DirectMotionSelection>,
     #[serde(default)]
+    verified_station_assembly: Option<PhysicalAssembly>,
+    #[serde(default)]
+    verified_station_diagnostics: bool,
+    #[serde(default)]
     verified_source: Option<SourceSelection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
+}
+
+impl RegionalConfig {
+    fn triplets(&self) -> Result<BTreeMap<SeedLinkStationKey, StationTriplet>> {
+        self.verified_station_assembly
+            .as_ref()
+            .map(PhysicalAssembly::resolve)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
 }
 
 #[derive(Deserialize)]
@@ -596,7 +611,7 @@ impl StationWorker {
         let reset = update
             .failure
             .as_ref()
-            .map(|_| (source::Reset::StationProcessingFailed, self.key.clone()));
+            .map(|_| source::Reset::StationProcessingFailed);
         let record = record.filter(|record| {
             if source.failed()
                 || update.failure.is_some()
@@ -617,6 +632,7 @@ impl StationWorker {
         });
         source::offer(
             source,
+            &self.key,
             record,
             &update.products,
             &update.retired_groups,
@@ -730,21 +746,30 @@ impl StationWorker {
             {
                 source::offer(
                     source,
+                    &self.key,
                     None,
                     &[],
                     &[],
-                    Some((source::Reset::SelectedGenerationChanged, self.key.clone())),
+                    Some(source::Reset::SelectedGenerationChanged),
                 );
             }
         }
         Ok(())
     }
 
+    fn withhold_stale_delivery(&mut self, delivery: &Delivery, stage: &str) {
+        self.counters.stale_generation_withheld += 1;
+        self.journal.emit(json!({"record_type":"station_delivery_withheld","network":self.key.network(),
+            "station":self.key.station(),"connection":delivery.connection,"capture":delivery.receipt,
+            "reason":"stale_generation","stage":stage,"offered_generation":delivery.generation,
+            "current_generation":self.generation.load(Ordering::Acquire),"offered_standby_generation":delivery.standby_generation}));
+    }
+
     fn deliver(&mut self, delivery: Delivery) -> Result<()> {
         self.counters.deliveries_dequeued += 1;
         self.reset_if_needed()?;
         if delivery.generation != self.observed_generation {
-            self.counters.stale_generation_withheld += 1;
+            self.withhold_stale_delivery(&delivery, "before_verification");
             return Ok(());
         }
         if let Some(standby) = &mut self.standby
@@ -752,7 +777,7 @@ impl StationWorker {
         {
             let current = standby.route.state()?.standby_generation;
             if offered != current {
-                self.counters.stale_generation_withheld += 1;
+                self.withhold_stale_delivery(&delivery, "before_standby_verification");
                 return Ok(());
             }
             if current != standby.observed_generation {
@@ -825,6 +850,9 @@ impl StationWorker {
             admission.sequence,
             SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. }
         ) {
+            self.journal.emit(json!({"record_type":"station_delivery_withheld","network":self.key.network(),
+                "station":self.key.station(),"connection":delivery.connection,"capture":delivery.receipt,
+                "reason":"transport_overlap","sequence":admission.sequence}));
             return Ok(());
         }
         let normalization = admission.record.summary();
@@ -837,7 +865,8 @@ impl StationWorker {
             if delivery.generation != self.generation.load(Ordering::Acquire)
                 || delivery.standby_generation != Some(state.standby_generation)
             {
-                self.counters.stale_generation_withheld += 1;
+                drop(state);
+                self.withhold_stale_delivery(&delivery, "before_standby_renewal");
                 return Ok(());
             }
             if standby.recovery_blocked {
@@ -912,7 +941,7 @@ impl StationWorker {
             self.runtime
                 .ingest(&delivery.connection, record.clone(), self.clock.as_ref())?;
         if self.generation.load(Ordering::Acquire) != self.observed_generation {
-            self.counters.stale_generation_withheld += 1;
+            self.withhold_stale_delivery(&delivery, "after_station_processing");
             self.reset_if_needed()?;
             return Ok(());
         }
@@ -930,6 +959,15 @@ impl StationWorker {
             self.journal.emit(json!({"record_type":"metadata_group_retired","network":self.key.network(),"station":self.key.station(),"closed_progress":retirement,"pending_refinements_discarded":discarded}));
         }
         let mut event = json!({"record_type":"station_delivery", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "normalization":normalization, "generation":self.observed_generation, "processing_started_at":started, "queue_residence_nanos":queue_age, "receipt_to_processing_nanos":receipt_to_processing, "sequence":admission.sequence, "disposition":update.disposition, "failure":update.failure, "products":update.products});
+        if !update.frame_observations.is_empty() {
+            event["frame_observations_completed_at"] = json!(self.clock.now()?);
+            event["frame_observations"] = json!(update.frame_observations);
+        }
+        if update.input_observation.is_some()
+            && let Some(reading) = self.runtime.diagnostic_assembly_clock(&self.key)
+        {
+            event["assembly_started_at"] = json!(reading);
+        }
         if self.working_retirement {
             event["input_observation"] = json!(update.input_observation);
         }
@@ -983,12 +1021,17 @@ impl StationWorker {
                 let snapshot = self.checkpoint_snapshot();
                 if finish
                     || !update.products.is_empty()
+                    || !update.frame_observations.is_empty()
                     || (!update.retired_groups.is_empty() && self.source.is_some())
                     || update.failure.is_some()
                     || (update.motion_failure.is_some() && !self.reported_motion_failure)
                     || snapshot.is_some()
                 {
                     let mut event = json!({"record_type":if finish {"station_finished"} else {"station_advanced"}, "network":self.key.network(), "station":self.key.station(), "generation":generation, "failure":update.failure, "products":update.products});
+                    if !update.frame_observations.is_empty() {
+                        event["frame_observations_completed_at"] = json!(self.clock.now()?);
+                        event["frame_observations"] = json!(update.frame_observations);
+                    }
                     if let Some(snapshot) = snapshot {
                         event["checkpoint_station"] = snapshot;
                     }
@@ -1289,6 +1332,7 @@ fn prepare(
         // All configuration and assignment checks precede reservation or contact.
         groups.push((connection.id.clone(), configs, profile, originals));
     }
+    let mut triplets = config.triplets()?;
     let mut assignments = BTreeSet::new();
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
@@ -1296,18 +1340,25 @@ fn prepare(
             assignments.insert(key.clone()),
             "duplicate physical regional station"
         );
-        ensure!(
-            groups
-                .iter()
-                .any(|(id, _, profile, _)| id == &station.selected_connection
-                    && profile
-                        .session()
-                        .subscriptions()
-                        .iter()
-                        .any(|s| s.key() == &key)),
-            "selected regional connection does not subscribe to the station"
-        );
+        let subscription = groups
+            .iter()
+            .find(|(id, _, _, _)| id == &station.selected_connection)
+            .and_then(|(_, _, profile, _)| {
+                profile
+                    .session()
+                    .subscriptions()
+                    .iter()
+                    .find(|s| s.key() == &key)
+            })
+            .context("selected regional connection does not subscribe to the station")?;
+        if let Some(triplet) = triplets.remove(&key) {
+            triplet.check_subscription(&key, subscription.selectors(), config.format)?;
+        }
     }
+    ensure!(
+        triplets.is_empty(),
+        "declared physical triplet station is unassigned"
+    );
     let mut used_standbys = BTreeSet::new();
     for standby in &config.verified_standbys {
         let key = SeedLinkStationKey::new(&standby.network, &standby.station)?;
@@ -1391,6 +1442,12 @@ fn prepare(
         if options.checkpoint {
             start["schema_version"] = json!("eew.development-regional.start/5");
             start["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
+        }
+        if let Some(selection) = &config.verified_station_assembly {
+            start["verified_station_assembly"] = json!(selection);
+        }
+        if config.verified_station_diagnostics {
+            start["verified_station_diagnostics"] = json!(true);
         }
         if options.station_motion {
             start["verified_station_motion"] = json!(true);
@@ -1655,6 +1712,11 @@ pub async fn run_with_options(
         config.verified_direct_motion.is_none() || options.station_motion,
         "verified regional direct motion requires selected verified station motion"
     );
+    ensure!(
+        config.verified_station_assembly.is_none() || working_retirement,
+        "verified physical triplets require native working-state mode"
+    );
+    let triplets = config.triplets()?;
     let direct_config = config
         .verified_direct_motion
         .as_ref()
@@ -1712,6 +1774,60 @@ pub async fn run_with_options(
         authority: authority.clone(),
     });
     let started_at = clock.now()?;
+    let motion_authority = options
+        .station_motion
+        .then(|| -> Result<String> {
+            Ok(format!(
+                "regional.motion.{}",
+                hash(&serde_json::to_vec(&(
+                    "verified-regional-station-motion/1",
+                    hash(&descriptor),
+                    started_at
+                ))?)
+            ))
+        })
+        .transpose()?;
+    let mut runtimes = BTreeMap::new();
+    for station in &config.stations {
+        let key = SeedLinkStationKey::new(&station.network, &station.station)?;
+        let recovery = restored
+            .as_ref()
+            .and_then(|restored| restored.standbys.get(&key));
+        let selected = recovery.map_or_else(
+            || station.selected_connection.clone(),
+            |standby| standby.connection.clone(),
+        );
+        let assignments = vec![(key.clone(), selected)];
+        let mut runtime = if working_retirement {
+            RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?
+        } else {
+            RegionalStationRuntime::new(assignments, producer.clone())?
+        };
+        if let Some(selection) = triplets.get(&key) {
+            runtime.configure_triplet(&key, producer.clone(), selection)?;
+        }
+        if let Some(restored) = &restored {
+            let progress = restored
+                .stations
+                .get(&key)
+                .context("missing restored station")?;
+            if options.checkpoint {
+                runtime.restore_checkpoint_progress(&key, progress)?;
+            } else {
+                runtime.restore_closed_progress(&key, progress)?;
+            }
+        }
+        if config.verified_station_diagnostics {
+            runtime.enable_frame_observations();
+        }
+        if let Some(authority) = &motion_authority {
+            runtime.enable_journal_motion(authority, started_at.utc.utc())?;
+        }
+        ensure!(
+            runtimes.insert(key, runtime).is_none(),
+            "duplicate physical regional station"
+        );
+    }
     let (groups, shadow_selection) = prepare(
         &descriptor,
         &config,
@@ -1823,19 +1939,6 @@ pub async fn run_with_options(
         authority.clone(),
         checkpoint,
     )?;
-    let motion_authority = options
-        .station_motion
-        .then(|| -> Result<String> {
-            Ok(format!(
-                "regional.motion.{}",
-                hash(&serde_json::to_vec(&(
-                    "verified-regional-station-motion/1",
-                    hash(&descriptor),
-                    started_at
-                ))?)
-            ))
-        })
-        .transpose()?;
     let mut header = json!({"record_type":"header", "schema_version":DEVELOPMENT_REGIONAL_SCHEMA, "descriptor_sha256":hash(&descriptor), "started_at":started_at, "scientific_workers":SCIENTIFIC_WORKERS, "station_queue_capacity":config.station_queue_capacity, "clock_boundary":"real host receipt and processing monotonic boundaries; UTC unqualified", "evidence_class":"component_only", "continuous_runtime":false, "warning_capability":false});
     if working_retirement {
         header["schema_version"] = json!("eew.development-regional/2");
@@ -1859,6 +1962,12 @@ pub async fn run_with_options(
         header["segmented_journal"] =
             journal_segments::selection("regional.journal", segment_bytes);
     }
+    if let Some(selection) = &config.verified_station_assembly {
+        header["verified_station_assembly"] = json!(selection);
+    }
+    if config.verified_station_diagnostics {
+        header["verified_station_diagnostics"] = json!(true);
+    }
     if let Some(authority) = &motion_authority {
         header["verified_station_motion"] = json!({"authority":authority,"input":"verified original capture","publication":"station generation and ordered journal acceptance","clock":"finite host UTC and monotonic processing, source accuracy unknown"});
     }
@@ -1876,8 +1985,48 @@ pub async fn run_with_options(
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes = BTreeMap::new();
     let mut workers = Vec::new();
-    let mut regional_direct = None;
-    let mut regional_source = None;
+    let regional_direct = direct_config
+        .as_ref()
+        .map(|(selection, bytes)| {
+            let summaries = runtimes
+                .values()
+                .flat_map(RegionalStationRuntime::summaries)
+                .collect::<Vec<_>>();
+            let configurations =
+                crate::regional_station::motion_configurations(&summaries, !triplets.is_empty())?;
+            nowcast::start(
+                run_directory,
+                minimum_free,
+                &producer,
+                selection,
+                bytes,
+                started_at,
+                configurations,
+                clock.clone(),
+            )
+        })
+        .transpose()?;
+    let regional_source = source_config
+        .as_ref()
+        .map(|(selection, bytes)| {
+            let bindings = crate::regional_station::station_detector_bindings(
+                runtimes
+                    .values()
+                    .flat_map(RegionalStationRuntime::detector_configurations),
+            )?;
+            source::start(
+                run_directory,
+                minimum_free,
+                producer.clone(),
+                selection,
+                bytes,
+                started_at,
+                bindings,
+                !triplets.is_empty(),
+                clock.clone(),
+            )
+        })
+        .transpose()?;
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
         let (sender, receiver) = mpsc::channel(config.station_queue_capacity);
@@ -1894,16 +2043,13 @@ pub async fn run_with_options(
         let recovery = restored
             .as_ref()
             .and_then(|restored| restored.standbys.get(&key));
-        let selected = recovery.map_or_else(
-            || station.selected_connection.clone(),
-            |standby| standby.connection.clone(),
-        );
-        let assignments = vec![(key.clone(), selected.clone())];
-        let mut runtime = if working_retirement {
-            RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?
-        } else {
-            RegionalStationRuntime::new(assignments, producer.clone())?
-        };
+        let mut runtime = runtimes
+            .remove(&key)
+            .context("missing configured station runtime")?;
+        let selected = runtime
+            .selected_connection(&key)
+            .context("missing selected station connection")?
+            .to_owned();
         let standby_route = config
             .verified_standbys
             .iter()
@@ -1924,11 +2070,6 @@ pub async fn run_with_options(
                 .stations
                 .get(&key)
                 .context("missing restored station")?;
-            if options.checkpoint {
-                runtime.restore_checkpoint_progress(&key, progress)?;
-            } else {
-                runtime.restore_closed_progress(&key, progress)?;
-            }
             journal.emit(json!({"record_type":"closed_progress_restored","network":key.network(),"station":key.station(),"closed_progress":progress,"signal_history_restored":false,"old_monotonic_clock_restored":false}));
         }
         if let Some(recovery) = recovery {
@@ -1948,6 +2089,9 @@ pub async fn run_with_options(
         let initial_snapshot = options.checkpoint.then(|| {
             let mut snapshot = json!({"network":key.network(),"station":key.station(),
                 "selected_connection":selected,"runtime":runtime.summaries().pop()});
+            if let Some(runtime) = snapshot["runtime"].as_object_mut() {
+                runtime.remove("motion");
+            }
             if let Some(recovery) = recovery {
                 if let Some(selection) = &recovery.selection {
                     snapshot["checkpoint_standby_selection"] = json!(selection);
@@ -1960,46 +2104,6 @@ pub async fn run_with_options(
         if let Some(snapshot) = &initial_snapshot {
             journal
                 .emit(json!({"record_type":"station_initialized","checkpoint_station":snapshot}));
-        }
-        if let Some(authority) = &motion_authority {
-            runtime.enable_journal_motion(authority, started_at.utc.utc())?;
-        }
-        if let Some((selection, bytes)) = &direct_config
-            && regional_direct.is_none()
-        {
-            let summary = runtime
-                .summaries()
-                .pop()
-                .and_then(|station| station.motion)
-                .context("verified regional station motion configuration unavailable")?;
-            regional_direct = Some(nowcast::start(
-                run_directory,
-                minimum_free,
-                &producer,
-                selection,
-                bytes,
-                started_at,
-                &summary.configuration_sha256,
-                clock.clone(),
-            )?);
-        }
-        if let Some((selection, bytes)) = &source_config
-            && regional_source.is_none()
-        {
-            let summary = runtime
-                .summaries()
-                .pop()
-                .context("verified regional source requires native station processing")?;
-            regional_source = Some(source::start(
-                run_directory,
-                minimum_free,
-                producer.clone(),
-                selection,
-                bytes,
-                started_at,
-                &summary.processing.configuration_sha256,
-                clock.clone(),
-            )?);
         }
         let activity = Arc::new(StationActivity::new());
         let worker = StationWorker {
@@ -2170,6 +2274,12 @@ pub async fn run_with_options(
         "stopped"
     };
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    if let Some(selection) = &config.verified_station_assembly {
+        result["verified_station_assembly"] = json!(selection);
+    }
+    if config.verified_station_diagnostics {
+        result["verified_station_diagnostics"] = json!(true);
+    }
     if let Some(mut shadow_result) = shadow_result {
         shadow_result["selection"] = json!(shadow_selection);
         result["shadow_dsp"] = shadow_result;

@@ -2,11 +2,11 @@
 
 use std::{path::Path, sync::Arc};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use eew_backend::{live_station::motion, source::live::Publisher};
 use eew_core::{Clock, ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord};
 use eew_ingest::SeedLinkStationKey;
-use eew_protocol::{ProducerIdentity, ProductEnvelope, ProductKind, Sha256Hex};
+use eew_protocol::{ProducerIdentity, ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
 
 use super::{AuthorityClock, SourceSelection, derived, hash};
@@ -33,7 +33,8 @@ pub(super) struct Work {
     record: Option<Arc<NormalizedWaveformRecord>>,
     products: Vec<ProductEnvelope>,
     retirements: Vec<ComponentGroupRetirement>,
-    reset: Option<(Reset, SeedLinkStationKey)>,
+    station: SeedLinkStationKey,
+    reset: Option<Reset>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,10 +45,11 @@ pub(super) enum Reset {
 
 pub(super) fn offer(
     dispatch: &Dispatch,
+    station: &SeedLinkStationKey,
     record: Option<Arc<NormalizedWaveformRecord>>,
     products: &[ProductEnvelope],
     retirements: &[(ComponentGroupRetirement, usize)],
-    reset: Option<(Reset, SeedLinkStationKey)>,
+    reset: Option<Reset>,
 ) {
     let products = products.iter().filter(|product| {
         matches!(
@@ -61,6 +63,7 @@ pub(super) fn offer(
         || products.clone().next().is_some()
     {
         dispatch.offer(Work {
+            station: station.clone(),
             record,
             products: products.cloned().collect(),
             retirements: retirements
@@ -80,18 +83,31 @@ pub(super) fn start(
     selection: &SourceSelection,
     bytes: &[u8],
     started: ClockReading,
-    detector_config: &str,
+    bindings: crate::regional_station::DetectorBindings,
+    station_scoped: bool,
     clock: Arc<AuthorityClock>,
 ) -> Result<Run> {
-    producer.configuration_sha256 =
-        Sha256Hex::parse(detector_config).map_err(anyhow::Error::msg)?;
-    let publisher =
-        Publisher::new_regional(&producer, bytes, &selection.authority, started.utc.utc())?;
-    let header = json!({
-        "selection":declaration(selection, bytes),
-        "configuration_sha256":publisher.summary.configuration_sha256,
-        "station_detector_configuration_sha256":detector_config,
-    });
+    let mut header = json!({"selection":declaration(selection, bytes)});
+    let publisher = if station_scoped {
+        header["station_detector_configurations"] =
+            json!(crate::regional_station::station_detector_pins(&bindings));
+        Publisher::new_regional_station_scoped(
+            &producer,
+            bytes,
+            &selection.authority,
+            started.utc.utc(),
+            bindings,
+        )?
+    } else {
+        let first = bindings
+            .values()
+            .next()
+            .context("verified source requires a station configuration")?;
+        producer.configuration_sha256 = first.configuration_sha256;
+        header["station_detector_configuration_sha256"] = json!(producer.configuration_sha256);
+        Publisher::new_regional(&producer, bytes, &selection.authority, started.utc.utc())?
+    };
+    header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
     Run::start(
         root,
         minimum_free_bytes,
@@ -121,12 +137,12 @@ impl derived::Input for Work {
     }
 
     fn withdrawal_trigger(&self) -> Option<(&'static str, &SeedLinkStationKey)> {
-        self.reset.as_ref().map(|(reset, station)| {
+        self.reset.map(|reset| {
             let trigger = match reset {
                 Reset::SelectedGenerationChanged => "selected_station_generation_changed",
                 Reset::StationProcessingFailed => "station_processing_failure",
             };
-            (trigger, station)
+            (trigger, &self.station)
         })
     }
 }
@@ -144,10 +160,10 @@ impl derived::Track for Source {
         for retirement in &work.retirements {
             self.0.retire_regional_receiver_group(retirement);
         }
-        if let Some((_, station)) = &work.reset {
+        if work.reset.is_some() {
             return Ok(self
                 .0
-                .reset_stations(std::slice::from_ref(station), clock)?);
+                .reset_stations(std::slice::from_ref(&work.station), clock)?);
         }
         if let Some(record) = &work.record {
             ensure!(
@@ -156,7 +172,9 @@ impl derived::Track for Source {
             );
             self.0.register(record, clock)?;
         }
-        Ok(self.0.update(&work.products, clock)?)
+        Ok(self
+            .0
+            .update_station(&work.station, &work.products, clock)?)
     }
 
     fn withdraw(

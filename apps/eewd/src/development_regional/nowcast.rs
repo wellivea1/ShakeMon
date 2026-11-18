@@ -46,7 +46,7 @@ pub(super) fn start(
     selection: &DirectMotionSelection,
     bytes: &[u8],
     started: ClockReading,
-    motion_config: &str,
+    motion_config: eew_backend::live_station::nowcast::MotionConfigurations,
     clock: Arc<AuthorityClock>,
 ) -> Result<Run> {
     let run_id = ContentHash::from_bytes(
@@ -57,6 +57,16 @@ pub(super) fn start(
         ))?)
         .into(),
     );
+    let mut header = json!({"selection":declaration(selection, bytes)});
+    let field = match &motion_config {
+        eew_backend::live_station::nowcast::MotionConfigurations::Common(_) => {
+            "station_motion_configuration_sha256"
+        }
+        eew_backend::live_station::nowcast::MotionConfigurations::ByStation(_) => {
+            "station_motion_configurations"
+        }
+    };
+    header[field] = json!(motion_config);
     let publisher = Publisher::new_regional_working(
         producer,
         bytes,
@@ -65,11 +75,7 @@ pub(super) fn start(
         motion_config,
         selection.maximum_cell_comparisons,
     )?;
-    let header = json!({
-        "selection":declaration(selection, bytes),
-        "configuration_sha256":publisher.summary.configuration_sha256,
-        "station_motion_configuration_sha256":motion_config,
-    });
+    header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
     Run::start(
         root,
         minimum_free_bytes,

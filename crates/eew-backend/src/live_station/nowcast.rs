@@ -55,12 +55,32 @@ impl ComparisonBudget {
     }
 }
 
+/// Motion producer identities inherited from the configured station processors.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub enum MotionConfigurations {
+    Common(String),
+    ByStation(BTreeMap<String, Sha256Hex>),
+}
+
+impl From<&str> for MotionConfigurations {
+    fn from(value: &str) -> Self {
+        Self::Common(value.to_owned())
+    }
+}
+
+impl From<&String> for MotionConfigurations {
+    fn from(value: &String) -> Self {
+        value.as_str().into()
+    }
+}
+
 /// Experimental projection of original observed station motion.
 pub struct Publisher {
     config: NowcastConfig,
     original_config: Vec<u8>,
     producer: ProducerIdentity,
-    motion_configuration: String,
+    motion_configuration: MotionConfigurations,
     namespace: String,
     start: UtcTimestamp,
     inputs: BTreeMap<String, (NowcastInput, MonotonicTimestamp)>,
@@ -86,7 +106,7 @@ impl Publisher {
             bytes,
             authority,
             start,
-            motion_configuration,
+            motion_configuration.into(),
             ComparisonBudget::LegacyRun,
         )
     }
@@ -97,7 +117,7 @@ impl Publisher {
         bytes: &[u8],
         authority: ContentHash,
         start: UtcTimestamp,
-        motion_configuration: &str,
+        motion_configuration: impl Into<MotionConfigurations>,
         maximum_comparisons: u64,
     ) -> Result<Self, crate::BackendError> {
         if !(1..=MAX_COMPARISONS).contains(&maximum_comparisons) {
@@ -108,7 +128,7 @@ impl Publisher {
             bytes,
             authority,
             start,
-            motion_configuration,
+            motion_configuration.into(),
             ComparisonBudget::RecordedRun(maximum_comparisons),
         )
     }
@@ -119,7 +139,7 @@ impl Publisher {
         bytes: &[u8],
         authority: ContentHash,
         start: UtcTimestamp,
-        motion_configuration: &str,
+        motion_configuration: impl Into<MotionConfigurations>,
         maximum_comparisons: u64,
     ) -> Result<Self, crate::BackendError> {
         if !(1..=MAX_COMPARISONS).contains(&maximum_comparisons) {
@@ -132,7 +152,7 @@ impl Publisher {
             bytes,
             authority,
             start,
-            motion_configuration,
+            motion_configuration.into(),
             ComparisonBudget::RegionalProjection(maximum_comparisons),
         )
     }
@@ -142,7 +162,7 @@ impl Publisher {
         bytes: &[u8],
         authority: ContentHash,
         start: UtcTimestamp,
-        motion_configuration: &str,
+        motion_configuration: MotionConfigurations,
         comparison_budget: ComparisonBudget,
     ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES {
@@ -155,7 +175,7 @@ impl Publisher {
             direct_motion::MODEL_ID,
             direct_motion::LIVE_SCHEMA,
             &original_config_sha256,
-            motion_configuration,
+            &motion_configuration,
             comparison_budget.maximum(),
             MAX_COMPUTE_NANOS,
         );
@@ -178,7 +198,7 @@ impl Publisher {
             config: config.clone(),
             original_config: bytes.to_vec(),
             producer,
-            motion_configuration: motion_configuration.to_owned(),
+            motion_configuration,
             namespace,
             start,
             inputs: BTreeMap::new(),
@@ -210,6 +230,7 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.check_station_producers(parents)?;
         let confirmed = (!matches!(self.comparison_budget, ComparisonBudget::LegacyRun))
             .then(|| self.summary.clone());
         let outcome = self.update_projection(parents, clock);
@@ -219,6 +240,38 @@ impl Publisher {
             self.summary = confirmed;
         }
         outcome
+    }
+
+    // Validate the complete station batch before changing leases or admitted inputs.
+    fn check_station_producers(
+        &self,
+        parents: &[ProductEnvelope],
+    ) -> Result<(), crate::BackendError> {
+        let MotionConfigurations::ByStation(stations) = &self.motion_configuration else {
+            return Ok(());
+        };
+        let mut owners = BTreeMap::new();
+        for parent in parents
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        {
+            let site = parent.payload["station_id"]
+                .as_str()
+                .and_then(|id| id.rsplit_once('.'))
+                .map(|(site, _)| site)
+                .ok_or_else(|| bad("missing original motion station"))?;
+            let id = parent.product_id.as_str();
+            if stations.get(site) != Some(&parent.producer.configuration_sha256)
+                || self
+                    .inputs
+                    .get(id)
+                    .is_some_and(|(prior, _)| prior.site_id != site)
+                || owners.insert(id, site).is_some_and(|prior| prior != site)
+            {
+                return Err(bad("original station motion producer mismatch"));
+            }
+        }
+        Ok(())
     }
 
     fn update_projection(
@@ -264,10 +317,16 @@ impl Publisher {
             let completed: ClockReading =
                 serde_json::from_value(parent.payload["motion_processing_completed"].clone())
                     .map_err(bad)?;
+            let site_id = motion
+                .station_id
+                .split('.')
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(".");
             if parent.payload_schema_version
                 != eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
                 || motion.observation_id != parent.product_id.as_str()
-                || parent.producer.configuration_sha256.to_hex() != self.motion_configuration
+                || matches!(&self.motion_configuration, MotionConfigurations::Common(expected) if parent.producer.configuration_sha256.to_hex() != *expected)
                 || motion.available_at_utc != completed.utc.utc()
                 || parent.created_utc.unix_nanos() != motion.available_at_utc.unix_nanos()
                 || completed.monotonic > now.monotonic
@@ -284,12 +343,6 @@ impl Publisher {
             if now.monotonic >= deadline {
                 continue;
             }
-            let site_id = motion
-                .station_id
-                .split('.')
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(".");
             let input = NowcastInput {
                 site_id,
                 motion,
@@ -759,6 +812,63 @@ mod tests {
             assert_eq!(expired.payload, active.payload);
             assert_eq!(expired.lifecycle, Lifecycle::Expired);
         }
+    }
+
+    #[test]
+    fn regional_motion_checks_each_station_producer_before_admission_or_withdrawal() {
+        let (template, first) = fixture(60_000_000_000);
+        let second_hash = Sha256Hex::parse(&"b".repeat(64)).unwrap();
+        let identities = MotionConfigurations::ByStation(BTreeMap::from([
+            ("XF.FIXTURE".to_owned(), first.producer.configuration_sha256),
+            ("XF.OTHER".to_owned(), second_hash),
+        ]));
+        let mut publisher = Publisher::new_regional_working(
+            &first.producer,
+            template.original_config(),
+            ContentHash::from_bytes([3; 32]),
+            UtcTimestamp::from_unix_nanos(0).unwrap(),
+            identities,
+            64,
+        )
+        .unwrap();
+        let now = clock(20_000_000, 20_000_000);
+        let mut second = first.clone();
+        second.product_id = OpaqueId::new("motion", "motion.other").unwrap();
+        second.payload["observation_id"] = serde_json::json!(second.product_id);
+        second.payload["station_id"] = serde_json::json!("XF.OTHER.00");
+        let error = publisher
+            .update(&[first.clone(), second.clone()], &now)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("station motion producer mismatch")
+        );
+        assert!(publisher.inputs.is_empty());
+        second.producer.configuration_sha256 = second_hash;
+        assert_eq!(
+            publisher
+                .update(&[first.clone(), second.clone()], &now)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(publisher.inputs.len(), 2);
+        let mut terminal = super::super::motion::withdrawals(
+            &[second],
+            now.now().unwrap(),
+            "authored station loss",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let correct = terminal.clone();
+        terminal.producer.configuration_sha256 = first.producer.configuration_sha256;
+        assert!(publisher.update(&[terminal], &now).is_err());
+        assert_eq!(publisher.inputs.len(), 2);
+        publisher.update(&[correct], &now).unwrap();
+        assert_eq!(publisher.inputs.len(), 1);
+        assert!(publisher.inputs.contains_key(first.product_id.as_str()));
     }
 
     #[test]

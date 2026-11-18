@@ -407,11 +407,18 @@ fn shadow_frames(frames: Vec<DetectorInputFrame>) -> Vec<ShadowDetectorInputFram
 /// assembly deadline expired before the record was admitted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetectorInputIngestResult {
+    assembly_started_at: ClockReading,
     observation: ComponentInputObservation,
     frames: Vec<DetectorInputFrame>,
 }
 
 impl DetectorInputIngestResult {
+    /// The original clock read used to admit this record and close due windows.
+    #[must_use]
+    pub const fn assembly_started_at(&self) -> ClockReading {
+        self.assembly_started_at
+    }
+
     #[must_use]
     pub const fn observation(&self) -> &ComponentInputObservation {
         &self.observation
@@ -605,6 +612,7 @@ impl DetectorInputPipeline {
         let observation = result.observation().clone();
         let frames = self.process_emitted(result.into_emitted(), clock, started)?;
         Ok(DetectorInputIngestResult {
+            assembly_started_at: started,
             observation,
             frames,
         })

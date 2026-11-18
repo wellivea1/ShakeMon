@@ -1,6 +1,6 @@
 //! The existing bounded source publisher driven by the recorded station timeline.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use eew_backend::{BackendError, source::live};
@@ -48,28 +48,8 @@ impl Track {
     ) -> Result<Self> {
         let mut stations = host.runtime.detector_configurations();
         let (source, pins) = if station_scoped {
-            let configured = stations
-                .map(|(station, hash, response_profile)| {
-                    Ok((
-                        station.clone(),
-                        live::StationDetectorConfiguration {
-                            configuration_sha256: Sha256Hex::parse(hash)
-                                .map_err(anyhow::Error::msg)?,
-                            response_profile,
-                        },
-                    ))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()?;
-            let pins = configured
-                .iter()
-                .map(|(station, configuration)| {
-                    json!({
-                        "network":station.network(), "station":station.station(),
-                        "configuration_sha256":configuration.configuration_sha256,
-                        "response_profile":configuration.response_profile,
-                    })
-                })
-                .collect::<Vec<_>>();
+            let configured = crate::regional_station::station_detector_bindings(stations)?;
+            let pins = crate::regional_station::station_detector_pins(&configured);
             (
                 live::Publisher::new_recorded_station_scoped(
                     &producer,

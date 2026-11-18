@@ -442,10 +442,16 @@ pub(super) fn load(
     }
     let snapshots = load_snapshots(&previous.metadata)?;
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
-    let expected = DevelopmentStationProcessor::new_with_working_retirement(producer.clone())?
-        .summary()
-        .configuration_sha256
-        .clone();
+    let triplets = current.triplets()?;
+    ensure!(
+        triplets == previous.triplets()?,
+        "predecessor physical triplet configuration differs"
+    );
+    let default_expected =
+        DevelopmentStationProcessor::new_with_working_retirement(producer.clone())?
+            .summary()
+            .configuration_sha256
+            .clone();
     let station_results = result["stations"]
         .as_array()
         .context("predecessor station results")?;
@@ -512,6 +518,15 @@ pub(super) fn load(
         );
         let processing: eew_backend::live_station::Summary =
             serde_json::from_value(runtime["processing"].clone())?;
+        let expected = if let Some(triplet) = triplets.get(&key) {
+            triplet
+                .processor(producer.clone())?
+                .summary()
+                .configuration_sha256
+                .clone()
+        } else {
+            default_expected.clone()
+        };
         ensure!(
             processing.configuration_sha256 == expected
                 && processing.failure.is_none()

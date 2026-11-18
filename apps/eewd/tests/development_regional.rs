@@ -2212,6 +2212,209 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
 }
 
 #[tokio::test]
+async fn verified_physical_triplet_releases_complete_input_and_expires_during_socket_silence()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"].as_array_mut().unwrap().truncate(1);
+    let triplet = CHANNELS.map(|channel| format!("FDSN:XF_REG01_00_H_H_{}", &channel[2..]));
+    config["verified_station_assembly"] = json!({"maximum_wait_nanos":500_000_000u64, "release":"complete_triplet_or_deadline", "triplets":[triplet]});
+    config["verified_station_diagnostics"] = json!(true);
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (stop, shutdown) = watch::channel(false);
+    let opts = || eewd::development_regional::RegionalRunOptions {
+        working_retirement: true,
+        station_motion: true,
+        checkpoint: true,
+        ..Default::default()
+    };
+
+    let mut wrong = config.clone();
+    wrong["verified_station_assembly"]["triplets"][0][0] = json!("FDSN:XF_REG01_00_H_H_1");
+    fs::write(&path, serde_json::to_vec(&wrong)?)?;
+    let refusal = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown.clone(),
+        opts(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("absent from the selected subscription"),
+        "{refusal}"
+    );
+    assert!(!root.path().join("runs/a").exists());
+
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let observed = journal.clone();
+    let packets = frames(&STATIONS[..1], 2)?;
+    let original_listener = listener.clone();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = original_listener.accept().await?;
+        negotiate(&mut stream).await?;
+        for packet in &packets[..4] {
+            stream.write_all(packet).await?;
+        }
+        wait_for_standby_row(&observed, "station_advanced", None).await?;
+        for packet in &packets[4..] {
+            stream.write_all(packet).await?;
+        }
+        StationDeliveryProgress::default()
+            .wait(&observed, 6)
+            .await?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        opts(),
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(result["status"], "stopped");
+    assert_eq!(
+        result["verified_station_assembly"],
+        config["verified_station_assembly"]
+    );
+    assert_eq!(result["connections"][0]["read_back_verified_records"], 6);
+    let rows: Vec<Value> = fs::read_to_string(journal)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let windows: Vec<_> = rows
+        .iter()
+        .flat_map(|row| {
+            row["frame_observations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |obs| (row, &obs["components"]))
+        })
+        .collect();
+    assert_eq!(windows.len(), 2);
+    let ((delivery, full), (idle, missing)) = (windows[0], windows[1]);
+    assert_eq!(delivery["record_type"], "station_delivery");
+    assert_eq!(full["emission_reason"], "complete_triplet_coverage");
+    assert_eq!(full["component_count"], 3);
+    assert_eq!(
+        delivery["assembly_started_at"]["monotonic"],
+        delivery["frame_observations"][0]["detector_input"]["processing_started_at_monotonic"]
+    );
+    assert_eq!(idle["record_type"], "station_advanced");
+    assert_eq!(missing["emission_reason"], "deadline");
+    assert_eq!(missing["component_count"], 1);
+    assert!(
+        idle["frame_observations_completed_at"]["monotonic"]
+            .as_u64()
+            .unwrap()
+            >= missing["deadline"].as_u64().unwrap()
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["input_observation"]["disposition"]["disposition"] == "late")
+            .count(),
+        2
+    );
+    assert_eq!(
+        result["verified_station_motion"]["journal_terminal_state"],
+        "closed"
+    );
+    let resumed = continued_descriptor(root.path(), &path, None, "continued-triplet")?;
+    let original = root.path().join("runs/a/result.json");
+    let pinned = format!("{:x}", Sha256::digest(fs::read(&original)?));
+    let recovered = || eewd::development_regional::RegionalRunOptions {
+        predecessor: Some(eewd::development_regional::PredecessorInput {
+            result: original.clone(),
+            sha256: pinned.clone(),
+        }),
+        ..opts()
+    };
+    let saved = fs::read(&resumed)?;
+    let mut changed: Value = serde_json::from_slice(&saved)?;
+    changed["verified_station_assembly"]["triplets"][0] =
+        json!({"sources":triplet,"response_profile":"nyquist_regularized_v6"});
+    fs::write(&resumed, serde_json::to_vec(&changed)?)?;
+    let (stop, shutdown) = watch::channel(false);
+    let refusal = eewd::development_regional::run_with_options(
+        &resumed,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown.clone(),
+        recovered(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("predecessor physical triplet configuration differs"),
+        "{refusal}"
+    );
+    assert!(!root.path().join("runs/continued-triplet-a").exists());
+
+    fs::write(&resumed, saved)?;
+    let observed = root.path().join("runs/continued-triplet-a/regional.jsonl");
+    let mut next_packets = vec![frame(STATIONS[0], "HHZ", 1, 1, 0)?];
+    for (i, channel) in CHANNELS.iter().enumerate() {
+        next_packets.push(frame(STATIONS[0], channel, 2, u64::try_from(i)? + 2, 0)?);
+    }
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        for p in next_packets {
+            stream.write_all(&p).await?;
+        }
+        StationDeliveryProgress::default()
+            .wait(&observed, 4)
+            .await?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let result = eewd::development_regional::run_with_options(
+        &resumed,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        recovered(),
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(result["status"], "stopped");
+    let runtime = &result["stations"][0]["runtime"];
+    assert_eq!(runtime["working_state"]["restored_frontiers"], 1);
+    assert_eq!(
+        runtime["working_state"]["late_or_duplicate_inputs_withheld"],
+        1
+    );
+    assert_eq!(runtime["processing"]["frames_consumed"], 1);
+    assert_eq!(
+        result["verified_station_motion"]["journal_terminal_state"],
+        "closed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wire()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;

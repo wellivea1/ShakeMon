@@ -3,6 +3,8 @@
 //! The initial adapter deliberately keeps one selected delivery per station.
 //! Redundant inputs are inspected, never silently added as independent science.
 
+pub(crate) mod assembly;
+
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -287,35 +289,6 @@ impl RegionalStationRuntime {
 
     pub(crate) fn enable_cold_failover(&mut self) {
         self.cold_failover = true;
-    }
-
-    pub(crate) fn configure_recorded_triplet(
-        &mut self,
-        key: &SeedLinkStationKey,
-        producer: ProducerIdentity,
-        triplet: eew_core::DeclaredComponentTriplet,
-        release: eew_core::TripletRelease,
-        wait: u64,
-        response: eew_backend::live_station::RecordedTripletResponse,
-    ) -> Result<()> {
-        ensure!(
-            self.last_clock.is_none(),
-            "physical triplet requires a fresh recorded station"
-        );
-        let station = self
-            .stations
-            .get_mut(key)
-            .context("declared physical triplet station is unassigned")?;
-        ensure!(
-            station.working.is_some()
-                && station.processor.summary().records_consumed == 0
-                && station.processor.motion_summary().is_none(),
-            "physical triplet requires fresh working station processing"
-        );
-        station.processor = DevelopmentStationProcessor::new_with_triplet_response(
-            producer, triplet, release, wait, response,
-        )?;
-        Ok(())
     }
 
     pub(crate) fn enable_frame_observations(&mut self) {
@@ -739,6 +712,16 @@ impl RegionalStationRuntime {
         updates
     }
 
+    pub(crate) fn diagnostic_assembly_clock(
+        &self,
+        key: &SeedLinkStationKey,
+    ) -> Option<eew_core::ClockReading> {
+        self.stations
+            .get(key)?
+            .processor
+            .diagnostic_assembly_clock()
+    }
+
     pub(crate) fn detector_configurations(
         &self,
     ) -> impl Iterator<
@@ -791,6 +774,69 @@ pub struct RegionalStationSummary {
     pub motion: Option<eew_backend::live_station::motion::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_state: Option<serde_json::Value>,
+}
+
+pub(crate) type DetectorBindings =
+    BTreeMap<SeedLinkStationKey, eew_backend::source::live::StationDetectorConfiguration>;
+
+pub(crate) fn station_detector_bindings<'a>(
+    stations: impl Iterator<
+        Item = (
+            &'a SeedLinkStationKey,
+            &'a str,
+            eew_core::ResponseCorrectionProfile,
+        ),
+    >,
+) -> Result<DetectorBindings> {
+    stations
+        .map(|(key, hash, response_profile)| {
+            Ok((
+                key.clone(),
+                eew_backend::source::live::StationDetectorConfiguration {
+                    configuration_sha256: eew_protocol::Sha256Hex::parse(hash)
+                        .map_err(anyhow::Error::msg)?,
+                    response_profile,
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn station_detector_pins(bindings: &DetectorBindings) -> Vec<serde_json::Value> {
+    bindings.iter().map(|(station, configuration)| serde_json::json!({
+        "network":station.network(),"station":station.station(),"configuration_sha256":configuration.configuration_sha256,
+        "response_profile":configuration.response_profile,
+    })).collect()
+}
+
+pub(crate) fn motion_configurations(
+    summaries: &[RegionalStationSummary],
+    station_scoped: bool,
+) -> Result<eew_backend::live_station::nowcast::MotionConfigurations> {
+    use eew_backend::live_station::nowcast::MotionConfigurations;
+    let mut by_station = BTreeMap::new();
+    for station in summaries {
+        let motion = station
+            .motion
+            .as_ref()
+            .context("regional direct motion requires observed station motion")?;
+        let hash = eew_protocol::Sha256Hex::parse(&motion.configuration_sha256)
+            .map_err(anyhow::Error::msg)?;
+        by_station.insert(format!("{}.{}", station.network, station.station), hash);
+    }
+    let first = by_station
+        .values()
+        .next()
+        .context("regional direct motion requires station inputs")?;
+    if station_scoped {
+        Ok(MotionConfigurations::ByStation(by_station))
+    } else {
+        ensure!(
+            by_station.values().all(|hash| hash == first),
+            "regional direct motion requires a common station motion configuration"
+        );
+        Ok(MotionConfigurations::Common(first.to_hex()))
+    }
 }
 
 fn station_failure(reason: &str) -> RegionalStationUpdate {

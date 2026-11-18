@@ -26,62 +26,7 @@ const MAX_INDEX_LINE_BYTES: u64 = 64 * 1024;
 const MAX_OUTPUT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-#[derive(Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct PhysicalAssembly {
-    maximum_wait_nanos: u64,
-    release: eew_core::TripletRelease,
-    triplets: Vec<PhysicalTriplet>,
-}
-
-#[derive(Deserialize, serde::Serialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum PhysicalTriplet {
-    Sources([String; 3]),
-    Profiled {
-        sources: [String; 3],
-        response_profile: eew_backend::live_station::RecordedTripletResponse,
-    },
-}
-
-impl PhysicalAssembly {
-    fn apply(&self, host: &mut RecordedHost, producer: &ProducerIdentity) -> Result<()> {
-        ensure!(
-            !self.triplets.is_empty() && self.triplets.len() <= super::MAX_REGIONAL_STATIONS,
-            "physical assembly requires a bounded nonempty triplet selection"
-        );
-        let mut stations = BTreeSet::new();
-        for selected in &self.triplets {
-            let (sources, response) = match selected {
-                PhysicalTriplet::Sources(sources) => (
-                    sources,
-                    eew_backend::live_station::RecordedTripletResponse::default(),
-                ),
-                PhysicalTriplet::Profiled {
-                    sources,
-                    response_profile,
-                } => (sources, *response_profile),
-            };
-            let triplet = eew_core::DeclaredComponentTriplet::new(sources.clone())?;
-            let first =
-                eew_ingest::WaveformSourceIdentity::from_fdsn_source_id(&triplet.sources()[0])?;
-            let station = eew_ingest::SeedLinkStationKey::new(first.network(), first.station())?;
-            ensure!(
-                stations.insert(station.clone()),
-                "duplicate physical triplet station"
-            );
-            host.runtime.configure_recorded_triplet(
-                &station,
-                producer.clone(),
-                triplet,
-                self.release,
-                self.maximum_wait_nanos,
-                response,
-            )?;
-        }
-        Ok(())
-    }
-}
+use crate::regional_station::assembly::PhysicalAssembly;
 
 #[derive(Deserialize)]
 #[serde(tag = "record_type", rename_all = "snake_case", deny_unknown_fields)]
@@ -283,7 +228,11 @@ pub fn run_series_from_reader(
                     }
                     let mut new_host = RecordedHost::new(topology, producer.clone(), true)?;
                     if let Some(selection) = &native_station_assembly {
-                        selection.apply(&mut new_host, &producer)?;
+                        for (key, triplet) in selection.resolve()? {
+                            new_host
+                                .runtime
+                                .configure_triplet(&key, producer.clone(), &triplet)?;
+                        }
                     }
                     if allow_cold_failover {
                         new_host.runtime.enable_cold_failover();
@@ -316,7 +265,12 @@ pub fn run_series_from_reader(
                     }
                     if let Some((selection, bytes)) = &direct_config {
                         new_host.direct_motion = Some(direct_motion::Track::new(
-                            &new_host, &producer, selection, bytes, start,
+                            &new_host,
+                            &producer,
+                            selection,
+                            bytes,
+                            start,
+                            native_station_assembly.is_some(),
                         )?);
                     }
                     if let Some((selection, bytes)) = &policy_config {

@@ -176,7 +176,7 @@ pub struct DevelopmentStationProcessor {
     source: Option<crate::source::live::Publisher>,
     working_retirement: bool,
     declared_triplet: bool,
-    last_input_observation: Option<eew_core::ComponentInputObservation>,
+    last_input_observation: Option<(eew_core::ClockReading, eew_core::ComponentInputObservation)>,
     frame_observations: Option<Vec<StationFrameObservation>>,
 }
 
@@ -428,7 +428,10 @@ impl DevelopmentStationProcessor {
         let result = self.pipeline.ingest(record, clock);
         let admitted = self.admit(result)?;
         if self.working_retirement {
-            self.last_input_observation = Some(admitted.observation().clone());
+            self.last_input_observation = Some((
+                admitted.assembly_started_at(),
+                admitted.observation().clone(),
+            ));
         }
         let frames = admitted.into_frames();
         self.summary.records_consumed = self.summary.records_consumed.saturating_add(1);
@@ -638,7 +641,17 @@ impl DevelopmentStationProcessor {
     }
 
     pub fn last_input_observation(&self) -> Option<&eew_core::ComponentInputObservation> {
-        self.last_input_observation.as_ref()
+        self.last_input_observation
+            .as_ref()
+            .map(|(_, observation)| observation)
+    }
+
+    /// Exact admission clock for the most recent observed working-station input.
+    pub fn diagnostic_assembly_clock(&self) -> Option<eew_core::ClockReading> {
+        self.frame_observations.as_ref()?;
+        self.last_input_observation
+            .as_ref()
+            .map(|(reading, _)| *reading)
     }
 
     /// Resets after the daemon withdrew its admitted native motion cut.

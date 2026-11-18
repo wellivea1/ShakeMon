@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use eew_backend::{BackendError, live_station::nowcast};
 use eew_core::{ClockReading, ManualClock};
 use eew_domain::ContentHash;
@@ -52,20 +52,12 @@ impl Track {
         selection: &Selection,
         bytes: &[u8],
         clock: ClockReading,
+        station_scoped: bool,
     ) -> Result<Self> {
-        let summaries = host.runtime.summaries();
-        let motion_config = &summaries
-            .first()
-            .and_then(|station| station.motion.as_ref())
-            .context("recorded direct motion requires observed station motion")?
-            .configuration_sha256;
-        ensure!(
-            summaries.iter().all(|station| station
-                .motion
-                .as_ref()
-                .is_some_and(|motion| motion.configuration_sha256 == *motion_config)),
-            "recorded direct motion requires a common station motion configuration"
-        );
+        let motion_config = crate::regional_station::motion_configurations(
+            &host.runtime.summaries(),
+            station_scoped,
+        )?;
         let authority =
             ContentHash::from_bytes(Sha256::digest(selection.authority.as_bytes()).into());
         let publisher = nowcast::Publisher::new_bounded_regional(
