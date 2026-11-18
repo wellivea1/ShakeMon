@@ -171,14 +171,21 @@ pub enum Surface {
 /// of measurement.
 #[must_use]
 pub fn legend(surface: Surface, dominant: ProductKind, layers: &LayerSet) -> Legend {
+    map_legend(surface, Some(dominant), layers)
+}
+
+/// Key for enabled map layers when the selected measure has no published grid.
+#[must_use]
+pub fn map_legend(surface: Surface, field: Option<ProductKind>, layers: &LayerSet) -> Legend {
     let mut sections = Vec::new();
     for layer in layers.active() {
-        let entries = entries_for(layer, surface, dominant);
+        let entries = entries_for(layer, surface, field);
         if entries.is_empty() {
             continue;
         }
         let basis = if layer == Layer::Field {
-            Basis::for_product(dominant)
+            let Some(kind) = field else { continue };
+            Basis::for_product(kind)
         } else {
             layer.basis()
         };
@@ -212,7 +219,7 @@ fn domain_for(layer: Layer, surface: Surface) -> Option<Domain> {
     }
 }
 
-fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Entry> {
+fn entries_for(layer: Layer, surface: Surface, dominant: Option<ProductKind>) -> Vec<Entry> {
     match layer {
         Layer::Source => vec![
             Entry::new(Swatch::SourcePoint, "Modelled source point")
@@ -260,7 +267,7 @@ fn entries_for(layer: Layer, surface: Surface, dominant: ProductKind) -> Vec<Ent
             )
             .with_note("yield to scientific and site marks"),
         ],
-        Layer::Field => field_entries(surface, dominant),
+        Layer::Field => dominant.map_or_else(Vec::new, |kind| field_entries(surface, kind)),
         Layer::PFront => vec![phase_entry(Phase::P)],
         Layer::SFront => vec![phase_entry(Phase::S)],
         Layer::Bands => vec![

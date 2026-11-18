@@ -1832,9 +1832,10 @@ impl Console {
                 }),
                 View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
                     let clock_s = console.clock_s();
-                    if let Some(selected) = motion_ui::selector(
+                    if let Some(selected) = views::stations(
                         ui,
                         &console.projected,
+                        clock_s,
                         console.selected_motion.as_ref(),
                     ) {
                         console.tab = SideTab::Inspect;
@@ -1843,7 +1844,6 @@ impl Console {
                         console.inspector_visible = true;
                         console.pinned = None;
                     }
-                    views::stations(ui, &console.projected, clock_s);
                 }),
                 View::Waveforms => self.waveforms(ui),
                 View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
@@ -2182,25 +2182,30 @@ impl Console {
                 panels::map_controls(ui, zoom_from_fit)
             });
 
-        let map_key = ui.scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                // No product, no chip. An identity chip with nothing behind it
-                // would name a measure and a model the console was never sent.
-                if let Some((kind, _, _, qualification)) =
-                    self.projected.map_field_info(self.measure)
-                {
-                    let key = legend::legend(self.surface(), kind, &self.layers);
-                    let caption = if self.projected.direct_nowcast(self.measure).is_some() {
-                        "Experimental · uncertainty unknown"
-                    } else if self.projected.source_prediction(self.measure).is_some() {
-                        "Experimental source model"
+        let key_rect = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    // No product, no chip. An identity chip with nothing behind it
+                    // would name a measure and a model the console was never sent.
+                    if let Some((kind, _, _, qualification)) =
+                        self.projected.map_field_info(self.measure)
+                    {
+                        let key = legend::legend(self.surface(), kind, &self.layers);
+                        let caption = if self.projected.direct_nowcast(self.measure).is_some() {
+                            "Experimental · uncertainty unknown"
+                        } else if self.projected.source_prediction(self.measure).is_some() {
+                            "Experimental source model"
+                        } else {
+                            qualification
+                        };
+                        panels::map_field_key(ui, kind.label(), caption, &key)
                     } else {
-                        qualification
-                    };
-                    panels::map_field_key(ui, kind.label(), caption, &key);
-                }
-            });
-        });
+                        egui::Rect::NOTHING
+                    }
+                })
+                .inner
+            })
+            .inner;
         if let Some(action) = map_controls.inner
             && let Some(command) = map_interaction::command_for_action(action, self.map_viewport)
         {
@@ -2213,11 +2218,7 @@ impl Console {
         let map_notices = panels::map_notices(
             ui,
             notice_chrome,
-            map_controls
-                .response
-                .rect
-                .bottom()
-                .max(map_key.response.rect.bottom()),
+            map_controls.response.rect.bottom().max(key_rect.bottom()),
             |ui| {
                 panels::map_footnote(ui, &self.layers);
                 let withheld = self.projected.display_withheld_count();
@@ -2249,13 +2250,6 @@ impl Console {
 
         // Labels avoid the scientific marks and measured map furniture. They
         // have no hit boxes and never affect either field sampling or picking.
-        let key_rect = egui::Rect::from_min_max(
-            egui::pos2(
-                (chrome_rect.right() - panels::MAP_SURFACE_KEY_W).max(chrome_rect.left()),
-                chrome_rect.top(),
-            ),
-            egui::pos2(chrome_rect.right(), map_key.response.rect.bottom()),
-        );
         if let Some(proj) = projection {
             let mut occupied = scene::context_label_avoidance(
                 &self.projected,

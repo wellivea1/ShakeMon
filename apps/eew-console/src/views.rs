@@ -1370,8 +1370,23 @@ fn source_intensity_details(ui: &mut Ui, projected: &Projected) {
 }
 
 /// Every station observation, section 8.1's observation surface.
-pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
-    station_motion_observations(ui, projected, clock_s);
+pub fn stations(
+    ui: &mut Ui,
+    projected: &Projected,
+    clock_s: f64,
+    selected: Option<&eew_protocol::OpaqueId>,
+) -> Option<eew_protocol::OpaqueId> {
+    let choice = crate::motion_ui::selector(ui, projected, selected);
+    station_records(ui, projected, clock_s);
+    choice
+}
+
+fn station_records(ui: &mut Ui, projected: &Projected, clock_s: f64) {
+    if !projected.station_motion().is_empty() {
+        egui::CollapsingHeader::new("Original observation records and timing")
+            .id_salt("station-original-motion-records")
+            .show(ui, |ui| station_motion_observations(ui, projected, clock_s));
+    }
     station_mmi_observations(ui, projected, clock_s);
     post_event_reviews(ui, projected);
     egui::CollapsingHeader::new("Detection and pick history")

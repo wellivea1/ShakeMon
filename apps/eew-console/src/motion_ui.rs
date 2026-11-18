@@ -282,31 +282,89 @@ pub(crate) fn selector(
     projected: &Projected,
     selected: Option<&OpaqueId>,
 ) -> Option<OpaqueId> {
+    let observations = projected.station_motion();
+    if observations.is_empty() {
+        return None;
+    }
+    section(ui, "Observed station PGA / PGV");
+    note(
+        ui,
+        "PGA and PGV are three-component vector peaks in the original 0.5–20 Hz window. Unknown calibrated uncertainty and source-clock accuracy.",
+    );
+    let wide = ui.available_width() >= 620.0;
     let mut choice = None;
-    if !projected.station_motion().is_empty() {
-        section(ui, "Select motion observation");
-    }
-    for item in projected.station_motion() {
-        let label = format!(
-            "{} {} · {} · revision {}{}",
-            item.payload.station_id,
-            item.payload.component_group,
-            item.product_id,
-            item.revision.get(),
-            if item.payload.location.is_none() {
-                " · position unavailable"
+    egui::Grid::new("observed-motion-table")
+        .striped(true)
+        .spacing(egui::vec2(12.0, 7.0))
+        .show(ui, |ui| {
+            for heading in if wide {
+                &["Station", "PGA", "PGV", "Revision", "Position"][..]
             } else {
-                ""
+                &["Station", "Vector peaks"][..]
+            } {
+                ui.strong(*heading);
             }
-        );
-        if ui
-            .selectable_label(selected == Some(&item.product_id), label)
-            .clicked()
-        {
-            choice = Some(item.product_id.clone());
-        }
-    }
+            ui.end_row();
+            for item in observations {
+                let motion = &item.payload;
+                let position = if motion.location.is_some() {
+                    "Located"
+                } else {
+                    "Unavailable"
+                };
+                let pga = compact_peak(&motion.pga);
+                let pgv = compact_peak(&motion.pgv);
+                let selected = selected == Some(&item.product_id);
+                let label = format!("{}  {}", motion.station_id, motion.component_group);
+                let full = format!(
+                    "{label} · PGA {} · PGV {} · revision {} · position {position} · {}",
+                    views::motion_value(&motion.pga),
+                    views::motion_value(&motion.pgv),
+                    item.revision.get(),
+                    item.product_id
+                );
+                let response = ui.selectable_label(selected, label);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        selected,
+                        &full,
+                    )
+                });
+                if response.on_hover_text(full).clicked() {
+                    choice = Some(item.product_id.clone());
+                }
+                if wide {
+                    ui.monospace(&pga)
+                        .on_hover_text(views::motion_value(&motion.pga));
+                    ui.monospace(&pgv)
+                        .on_hover_text(views::motion_value(&motion.pgv));
+                    ui.monospace(item.revision.get().to_string());
+                    ui.label(position);
+                } else {
+                    ui.vertical(|ui| {
+                        ui.monospace(format!("PGA  {pga}"))
+                            .on_hover_text(views::motion_value(&motion.pga));
+                        ui.monospace(format!("PGV  {pgv}"))
+                            .on_hover_text(views::motion_value(&motion.pgv));
+                        ui.small(format!(
+                            "Revision {} · position {position}",
+                            item.revision.get()
+                        ));
+                    });
+                }
+                ui.end_row();
+            }
+        });
     choice
+}
+
+fn compact_peak(measurement: &eew_products::ground_motion_v2::MotionMeasurement) -> String {
+    measurement.peaks.as_ref().map_or_else(
+        || "Unavailable".to_owned(),
+        |peaks| format!("{:.3e} {}", peaks.three_component_vector, measurement.units),
+    )
 }
 
 pub(crate) fn accessibility_text(projected: &Projected, selected: Option<&OpaqueId>) -> String {

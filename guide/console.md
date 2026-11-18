@@ -48,7 +48,7 @@ available even when physical motion is unavailable; missing or conflicting
 positions withhold the marker. The neutral marker grammar distinguishes
 available motion, unavailable measures, clipping and selection.
 
-Select an original motion observation in **Stations** or its admitted map marker
+Select a station row in **Stations** or its admitted map marker
 to open the observation inspector. The station identity and revision stay visible
 while **Original window and inputs** scrolls separately. At ordinary heights,
 PGA/PGV and their qualifications also stay visible; short windows let that value
@@ -62,7 +62,9 @@ UTC windows and explicit waveform choices. The **Inspector** button opens or clo
 
 Choose **PGA** or **PGV** above the map to display a published field in its own measure. The key identifies the displayed track, units and scale. A field with an unknown unit or a different measure is withheld. Hold a cell or select a station marker to inspect it. The station strip below the map provides the same selection by keyboard, including native observations without a geographic position.
 
-Every filled block has one colour from the published value for its native cell. **Layers → Show native cell edges** makes the product resolution visible. **Geographic coordinate lines** adds a separate latitude/longitude reference. When the backend has published stations and no field yet, the map fits the original station locations and draws points. For direct motion, an empty cell can mean no eligible station within the configured radius. Extrapolation and age have separate hatches. The inspector reports the native grid dimensions and how many cells have published values. PGA and PGV use physical units. MMI is an ordinal intensity scale.
+Every filled block has one colour from the published value for its native cell. Its face is opaque so background terrain cannot change the apparent measurement. Roads, labels and quality marks are drawn separately. **Layers → Show native cell edges** makes the product resolution visible. **Geographic coordinate lines** adds a separate latitude/longitude reference. When the backend has published stations and no field yet, the map fits the original station locations and draws points. For direct motion, an empty cell can mean no eligible station within the configured radius. Extrapolation and age have separate hatches. The inspector reports the native grid dimensions and how many cells have published values. PGA and PGV use physical units. MMI is an ordinal intensity scale.
+
+The bundled authored PGA example marks coverage missing beyond 165 km and in a deliberately missing sector beyond 110 km. Its stepped outer edge follows those native cells. A direct-motion field samples eligible station inputs at the centres of its configured grid. The radius, age, clipping and input-quality rules can leave adjacent centres without a value. A purple or cyan arrival band belongs to the separate S or P timing layer.
 
 **System status** in the app bar opens the connection details, input health, processing history and local alert preferences from any view. The map uses an offline Natural Earth basemap and adds shaded relief, major roads and place names across the western US from 31–43°N and 125–112°W. These layers provide geographic context for the native product grids. [Cartographic sources and coverage](../assets/map-context/western-us/README.md)
 

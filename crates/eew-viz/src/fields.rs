@@ -78,8 +78,9 @@ impl Default for FieldOptions {
 /// measured colour stay saturated without sacrificing geographic orientation.
 /// The same alpha is used in the deterministic rasterizer and native painter.
 pub const FIELD_ALPHA: f32 = 0.90;
-/// Uniform fill over geographic context on the interactive map.
-pub const MAP_FIELD_ALPHA: f32 = 0.78;
+/// Keep the face of each native field cell a single colour. Geographic
+/// linework and quality marks are painted separately above this fill.
+pub const MAP_FIELD_ALPHA: f32 = 1.0;
 /// Smallest cell dimension at which topology boundaries remain legible.
 pub const CELL_BOUNDARY_MIN_PX: f32 = 12.0;
 /// Width of an actual regular-grid cell boundary in logical pixels.
@@ -207,13 +208,10 @@ pub fn push_direct_motion_nowcast(
     let expiry = (i128::from(frame.expiry_unix_nanos) - i128::from(frame.session_start_unix_nanos))
         as f64
         / 1e9;
-    if frame.live_timing.is_none() && clock_s >= expiry {
-        return;
-    }
     let available = (i128::from(frame.available_at_unix_nanos)
         - i128::from(frame.session_start_unix_nanos)) as f64
         / 1e9;
-    if frame.live_timing.is_none() && clock_s < available {
+    if frame.live_timing.is_none() && !(clock_s >= available && clock_s < expiry) {
         return;
     }
     for row in 0..frame.config.grid.rows() {

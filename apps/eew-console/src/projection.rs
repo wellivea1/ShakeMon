@@ -2642,7 +2642,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1600.0, 1000.0));
-                    crate::views::stations(ui, &projected, 0.0);
+                    let _selection = crate::views::stations(ui, &projected, 0.0, None);
                 });
             });
             if let Some(tree) = output.platform_output.accesskit_update {
@@ -4803,7 +4803,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1200.0, 800.0));
-                    crate::views::stations(ui, &view, 0.0);
+                    let _selection = crate::views::stations(ui, &view, 0.0, None);
                 });
             });
             if let Some(tree) = output.platform_output.accesskit_update {
@@ -4905,7 +4905,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1800.0, 4000.0));
-                    crate::views::stations(ui, &projected, 0.0);
+                    let _selection = crate::views::stations(ui, &projected, 0.0, None);
                 });
             });
             if let Some(tree) = output.platform_output.accesskit_update {
@@ -4958,7 +4958,7 @@ mod tests {
                 ui.min_rect().min,
                 egui::vec2(1800.0, 4000.0),
             ));
-            crate::views::stations(ui, &quiet_view, 0.0);
+            let _selection = crate::views::stations(ui, &quiet_view, 0.0, None);
         })
         .nodes
         .iter()

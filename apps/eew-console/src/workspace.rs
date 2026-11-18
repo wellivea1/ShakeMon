@@ -82,7 +82,7 @@ impl Console {
             .id_salt(("map-workspace", self.tab as u8, stations))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if stations {
+                if stations && self.selected_station_observation.is_none() {
                     theme::note(
                         ui,
                         "Select a motion observation to inspect its original window and inputs.",
@@ -107,11 +107,14 @@ impl Console {
                 panels::context_status(ui, &self.context_accessibility_text(None), unavailable);
             }
             SideTab::Legend => {
-                if let Some((kind, _, _, _)) = self.projected.map_field_info(self.measure) {
-                    panels::legend(ui, &legend::legend(self.surface(), kind, &self.layers));
-                } else {
+                let field = self
+                    .projected
+                    .map_field_info(self.measure)
+                    .map(|(kind, _, _, _)| kind);
+                if field.is_none() {
                     theme::note(ui, "No scalar field is available for this measure.");
                 }
+                panels::legend(ui, &legend::map_legend(self.surface(), field, &self.layers));
                 if !self.projected.station_motion().is_empty() {
                     theme::note(
                         ui,

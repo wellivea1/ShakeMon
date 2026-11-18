@@ -967,7 +967,9 @@ mod tests {
             "the Products view claims a development threshold basis the products do not carry"
         );
 
-        let stations_update = tree_of(|ui| views::stations(ui, &bundled, 7.5));
+        let stations_update = tree_of(|ui| {
+            let _selection = views::stations(ui, &bundled, 7.5, None);
+        });
         let stations_text = readable(&stations_update);
         for expected in [
             "detection and pick history by station",

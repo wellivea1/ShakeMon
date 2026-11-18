@@ -2022,20 +2022,20 @@ fn north_up_mark(ui: &mut Ui) {
 /// generated from that same legend, so it cannot drift from the field or imply
 /// frame-relative scaling. Identity and scale share one frame to reduce map
 /// occlusion and keep the qualification adjacent to what it qualifies.
-pub fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) {
+pub fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) -> egui::Rect {
     let Some(section) = legend
         .sections
         .iter()
         .find(|section| section.layer == Layer::Field)
     else {
-        return;
+        return egui::Rect::NOTHING;
     };
     let Some(entry) = section
         .entries
         .iter()
         .find(|entry| matches!(entry.swatch, eew_viz::legend::Swatch::Ramp { .. }))
     else {
-        return;
+        return egui::Rect::NOTHING;
     };
 
     // Leave the map controls clear and wrap the complete key in the space left.
@@ -2112,9 +2112,12 @@ pub fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Lege
                             theme::wide_ramp(ui, &entry.swatch, section.domain.as_ref());
                         },
                     );
-                });
+                })
+                .response
+                .rect
         },
-    );
+    )
+    .inner
 }
 
 /// The persistent corner watermark, section 6.4.

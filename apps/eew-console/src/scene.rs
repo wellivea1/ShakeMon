@@ -310,7 +310,7 @@ pub fn inspect(
         let expiry_s = (i128::from(frame.expiry_unix_nanos)
             - i128::from(frame.session_start_unix_nanos)) as f64
             / 1e9;
-        let value = if frame.live_timing.is_none() && (elapsed < 0.0 || clock_s >= expiry_s) {
+        let value = if frame.live_timing.is_none() && !(elapsed >= 0.0 && clock_s < expiry_s) {
             None
         } else {
             cell.value_si
