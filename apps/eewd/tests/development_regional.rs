@@ -3706,6 +3706,12 @@ fn verify_conditional_policy_trajectory(
     assert_eq!(status["journal_terminal_state"], "closed");
     assert!(status["failure"].is_null(), "{status:#}");
     assert_eq!(status["processing"]["scored_assessments"], 0);
+    assert_eq!(status["signed_decisions"]["terminal"], "upstream_closed");
+    assert_eq!(status["signed_decisions"]["decision_revisions"], 0);
+    assert!(
+        status["signed_decisions"]["failure"].is_null(),
+        "{status:#}"
+    );
     let policy = fs::read(root.join("conditional-source-policy.json"))?;
     assert_eq!(
         fs::read(run.join("regional-conditional-source-policy.json"))?,

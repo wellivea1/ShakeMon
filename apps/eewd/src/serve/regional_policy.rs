@@ -261,7 +261,7 @@ pub(crate) async fn run(
     instance_id: Option<&str>,
 ) -> Result<()> {
     let [path, declaration] = input else {
-        anyhow::bail!("expected a regional observed policy directory and declaration SHA-256");
+        anyhow::bail!("expected a regional policy directory and declaration SHA-256");
     };
     let expected = ContentHash::from_hex(declaration)?;
     let mut chain = Chain::open(Path::new(path), expected).await?;

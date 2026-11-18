@@ -70,13 +70,7 @@ impl Run {
                 .all(|track| {
                     track["journal_terminal_state"] == "closed" && track["failure"].is_null()
                 });
-            if !upstream_closed || !parents_closed {
-                policy
-                    .dispatch
-                    .status
-                    .fail("regional conditional policy parents unconfirmed or failed");
-            }
-            source["conditional_policy"] = policy.finish().await;
+            source["conditional_policy"] = policy.finish(upstream_closed && parents_closed).await;
         }
         source
     }

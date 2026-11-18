@@ -14,7 +14,7 @@ use eew_core::{
     Clock, ClockReading, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DecisionAction, DecisionBasis,
     DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer, DecisionLifecycleRecord,
 };
-use eew_domain::{ContentHash, DurationNanos, EvidenceClass};
+use eew_domain::{ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp};
 use eew_protocol::{BackendMode, ProductEnvelope};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -36,25 +36,25 @@ const UPSTREAM_PENDING: u8 = 0;
 const UPSTREAM_CLOSED: u8 = 1;
 const UPSTREAM_LOST: u8 = 2;
 const DIRECTORY: &str = "regional-observed-policy";
-const MAX_CUTS: usize = 512;
-const MAX_OBJECT: usize = 4 * 1024 * 1024;
-const MAX_CONTENT: usize = 4096;
-const MAX_PUBLICATION: usize = 64 * 1024 * 1024;
+pub(super) const MAX_CUTS: usize = 512;
+pub(super) const MAX_OBJECT: usize = 4 * 1024 * 1024;
+pub(super) const MAX_CONTENT: usize = 4096;
+pub(super) const MAX_PUBLICATION: usize = 64 * 1024 * 1024;
 
-fn digest(bytes: &[u8]) -> ContentHash {
+pub(super) fn digest(bytes: &[u8]) -> ContentHash {
     ContentHash::from_bytes(Sha256::digest(bytes).into())
 }
 
-struct Publication {
-    root: PathBuf,
+pub(super) struct Publication {
+    pub(super) root: PathBuf,
     content: PathBuf,
     known: BTreeSet<ContentHash>,
-    bytes: usize,
+    pub(super) bytes: usize,
     minimum_free: u64,
 }
 impl Publication {
-    fn new(root: &Path, minimum_free: u64) -> Result<Self> {
-        let root = root.join(DIRECTORY);
+    pub(super) fn new(root: &Path, directory: &str, minimum_free: u64) -> Result<Self> {
+        let root = root.join(directory);
         fs::create_dir(&root)?;
         let content = root.join("content");
         fs::create_dir(&content)?;
@@ -66,7 +66,7 @@ impl Publication {
             minimum_free,
         })
     }
-    fn write(&mut self, name: &str, data: &[u8], content: bool) -> Result<()> {
+    pub(super) fn write(&mut self, name: &str, data: &[u8], content: bool) -> Result<()> {
         let next = self
             .bytes
             .checked_add(data.len())
@@ -87,7 +87,7 @@ impl Publication {
         self.bytes = next;
         Ok(())
     }
-    fn retain(&mut self, data: &[u8]) -> Result<ContentHash> {
+    pub(super) fn retain(&mut self, data: &[u8]) -> Result<ContentHash> {
         ensure!(data.len() <= MAX_OBJECT, "policy content byte limit");
         let id = digest(data);
         let name = format!("{id}.bin");
@@ -142,7 +142,7 @@ impl Worker {
             started,
             software,
         } = origin;
-        let mut publication = Publication::new(root, minimum_free)?;
+        let mut publication = Publication::new(root, DIRECTORY, minimum_free)?;
         let config = publication.retain(original)?;
         ensure!(
             publication.retain(&serde_json::to_vec(policy.profile())?)? == policy.policy_sha256()
@@ -271,30 +271,10 @@ impl Worker {
         if trigger == "grid" && self.upstream_lost() {
             return Ok(false);
         }
-        let mut decision_check_clock = None;
-        let submitted = self.decisions.submit_measured(|at| {
-            decision_check_clock = Some(at);
-            command(at, &evaluation, live.as_ref(), basis, level, changed)
-        })?;
-        let decision_check_clock =
-            decision_check_clock.context("policy decision clock unavailable")?;
-        let mut acknowledgement_observed_clock = None;
-        let mut revisions = Vec::new();
-        if submitted {
-            let deadline = Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
-            loop {
-                if let Some(receipt) = self.decisions.poll()? {
-                    acknowledgement_observed_clock = Some(self.clock.now()?);
-                    revisions = receipt.revisions;
-                    break;
-                }
-                ensure!(
-                    Instant::now() < deadline,
-                    "policy acknowledgement outcome unknown"
-                );
-                thread::sleep(Duration::from_millis(1));
-            }
-        }
+        let (decision_check_clock, acknowledgement_observed_clock, revisions) =
+            acknowledged(&mut self.decisions, self.clock.as_ref(), |at| {
+                command(at, &evaluation, live.as_ref(), basis, level, changed)
+            })?;
         // A previous episode can expire while this grid's evidence is on disk.
         // Publish that acknowledgement first, then reassess the still-unconsumed grid.
         let retry_grid = trigger == "grid"
@@ -363,6 +343,37 @@ impl Worker {
     }
 }
 
+pub(super) fn acknowledged(
+    decisions: &mut BackendDecision,
+    clock: &dyn Clock,
+    prepare: impl FnOnce(ClockReading) -> Option<DecisionLifecycleCommand>,
+) -> Result<(
+    ClockReading,
+    Option<ClockReading>,
+    Vec<DecisionLifecycleRecord>,
+)> {
+    let mut checked = None;
+    let submitted = decisions.submit_measured(|at| {
+        checked = Some(at);
+        prepare(at)
+    })?;
+    let checked = checked.context("policy decision clock unavailable")?;
+    if !submitted {
+        return Ok((checked, None, Vec::new()));
+    }
+    let deadline = Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
+    loop {
+        if let Some(receipt) = decisions.poll()? {
+            return Ok((checked, Some(clock.now()?), receipt.revisions));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "policy acknowledgement outcome unknown"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn command(
     at: ClockReading,
     evaluation: &HostAssessment,
@@ -371,16 +382,34 @@ fn command(
     level: Option<u16>,
     changed: bool,
 ) -> Option<DecisionLifecycleCommand> {
+    policy_command(
+        at,
+        evaluation.evaluated_at,
+        evaluation
+            .valid_until_monotonic
+            .zip(evaluation.valid_until_utc_nanos),
+        live,
+        basis,
+        level,
+        changed,
+    )
+}
+
+pub(super) fn policy_command(
+    at: ClockReading,
+    evaluated_at: ClockReading,
+    deadline: Option<(MonotonicTimestamp, i64)>,
+    live: Option<&DecisionLifecycleRecord>,
+    basis: DecisionBasis,
+    level: Option<u16>,
+    changed: bool,
+) -> Option<DecisionLifecycleCommand> {
     if live.is_some_and(|r| at.monotonic >= r.expires_at_monotonic) {
         return Some(DecisionLifecycleCommand::ExpireDue);
     }
-    let lease = evaluation
-        .valid_until_monotonic
-        .zip(evaluation.valid_until_utc_nanos)
+    let lease = deadline
         .and_then(|(mono, utc)| {
-            if at.utc < evaluation.evaluated_at.utc
-                || at.monotonic < evaluation.evaluated_at.monotonic
-            {
+            if at.utc < evaluated_at.utc || at.monotonic < evaluated_at.monotonic {
                 return None;
             }
             let monotonic_remaining = mono.nanos().checked_sub(at.monotonic.nanos())?;

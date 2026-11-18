@@ -27,6 +27,13 @@ pub use view::{
     REGIONAL_DECISION_EPOCH_PREFIX, regional_decision_declaration,
 };
 
+pub const CONDITIONAL_SOURCE_DECLARATION_SCHEMA: &str =
+    "eew.development-regional.conditional-source-policy/1";
+pub const CONDITIONAL_SOURCE_CUT_SCHEMA: &str =
+    "eew.development-regional.conditional-source-policy-cut/1";
+pub const CONDITIONAL_SOURCE_CONTROL_SCHEMA: &str =
+    "eew.regional-conditional-source-policy-control/1";
+
 #[cfg(test)]
 pub(crate) mod tests;
 

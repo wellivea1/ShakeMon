@@ -6,6 +6,7 @@
 
 mod capture_grants;
 mod checkpoint;
+mod conditional_decisions;
 mod conditional_policy;
 mod derived;
 mod journal_segments;

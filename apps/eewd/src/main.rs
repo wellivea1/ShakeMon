@@ -162,9 +162,9 @@ struct Cli {
     #[arg(long, num_args=2,value_names=["PATH","SHA256"],action=clap::ArgAction::Append,
         requires_all=["serve","development_signing_key"],conflicts_with_all=["dry_run","development_live_shadow","development_capture","development_regional","recorded_regional","site_registry","lifecycle_root","decision_root","development_replay_checkpoint","lifecycle_demo"])]
     recorded_policy_file: Vec<String>,
-    /// Follow a private regional observed-policy directory over signed local IPC.
+    /// Follow a private regional policy directory over signed local IPC.
     /// Pin the exact SHA-256 of that directory's declaration.json.
-    #[arg(long, num_args=2, value_names=["DIRECTORY","DECLARATION_SHA256"],
+    #[arg(long="regional-policy", visible_alias="regional-observed-policy", num_args=2, value_names=["DIRECTORY","DECLARATION_SHA256"],
         requires_all=["serve","development_signing_key"],conflicts_with_all=["dry_run","development_live_shadow","development_capture","development_regional","recorded_regional","site_registry","lifecycle_root","decision_root","development_replay_checkpoint","lifecycle_demo","recorded_policy_file"])]
     regional_observed_policy: Vec<String>,
     /// Private development replay checkpoint; requires explicit persistent sites.
@@ -328,7 +328,7 @@ async fn run(cli: Cli) -> Result<()> {
             let key = cli
                 .development_signing_key
                 .as_deref()
-                .context("signed observed policy requires a development key")?;
+                .context("signed regional policy requires a development key")?;
             if !cli.regional_observed_policy.is_empty() {
                 return serve::run_regional_policy(
                     &cli.regional_observed_policy,

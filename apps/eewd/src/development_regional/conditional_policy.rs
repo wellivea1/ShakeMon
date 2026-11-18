@@ -1,5 +1,8 @@
 //! Conditional saved-site assessments from the two independently admitted regional projections.
 
+#[cfg(test)]
+mod tests;
+
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
@@ -13,7 +16,7 @@ use eew_protocol::{
 };
 use serde_json::{Value, json};
 
-use super::{AuthorityClock, derived, hash};
+use super::{AuthorityClock, conditional_decisions, derived, hash};
 
 const CONFIG_NAME: &str = "regional-conditional-source-policy.json";
 const JOURNAL_NAME: &str = "regional-conditional-source-policy.journal";
@@ -75,7 +78,29 @@ impl Parents {
     }
 }
 
-pub(super) type Run = derived::Run<Assessments>;
+pub(super) struct Run {
+    assessments: derived::Run<Assessments>,
+    decisions: conditional_decisions::Run,
+}
+
+impl Run {
+    pub(super) async fn finish(self, parents_closed: bool) -> Value {
+        if !parents_closed {
+            self.assessments
+                .dispatch
+                .status
+                .fail("regional conditional policy parents unconfirmed or failed");
+        }
+        let mut result = self.assessments.finish().await;
+        let closed = parents_closed
+            && result["journal_terminal_state"] == "closed"
+            && result["failure"].is_null();
+        let declaration = self.decisions.declaration.clone();
+        result["signed_decisions"] = self.decisions.finish(closed).await;
+        result["signed_decisions"]["declaration"] = declaration;
+        result
+    }
+}
 
 pub(super) fn start(
     root: &Path,
@@ -98,7 +123,17 @@ pub(super) fn start(
     selection["original_configuration_sha256"] = json!(original_hash);
     selection["authority"] = json!(config.authority);
     selection["target_snapshot_sha256"] = json!(config.policy.target().snapshot_sha256);
-    let run = Run::start(
+    let decisions = conditional_decisions::Run::start(
+        root,
+        minimum_free,
+        &config.authority,
+        &config.original,
+        &config.policy,
+        started,
+        clock.clone(),
+    )?;
+    selection["signed_decisions"] = decisions.declaration.clone();
+    let assessments = derived::Run::start(
         root,
         minimum_free,
         Assessments {
@@ -111,6 +146,7 @@ pub(super) fn start(
             closed: false,
             paired_assessments: 0,
             scored_assessments: 0,
+            decisions: decisions.dispatch.clone(),
         },
         started,
         clock,
@@ -118,11 +154,17 @@ pub(super) fn start(
         None,
     )?;
     let parents = Parents {
-        dispatch: run.dispatch.clone(),
+        dispatch: assessments.dispatch.clone(),
         site,
         measure,
     };
-    Ok((run, parents))
+    Ok((
+        Run {
+            assessments,
+            decisions,
+        },
+        parents,
+    ))
 }
 
 pub(super) struct Assessments {
@@ -135,6 +177,7 @@ pub(super) struct Assessments {
     closed: bool,
     paired_assessments: u64,
     scored_assessments: u64,
+    decisions: conditional_decisions::Dispatch,
 }
 
 impl derived::Track for Assessments {
@@ -259,6 +302,54 @@ impl derived::Track for Assessments {
         Ok(serde_json::from_value(
             product.payload["valid_until_monotonic"].clone(),
         )?)
+    }
+
+    fn admitted_batch(&self, products: &[ProductEnvelope]) {
+        let mut changes = BTreeMap::new();
+        for product in products {
+            let [forecast, _] = product.lineage.as_slice() else {
+                self.decisions
+                    .status
+                    .fail("conditional decision assessment parent pins differ");
+                return;
+            };
+            let parents = if product.revision == Revision::FIRST {
+                let parent = self
+                    .forecasts
+                    .iter()
+                    .find(|item| item.product_id == forecast.id);
+                let Some((forecast, arrivals)) = parent.zip(self.arrivals.as_ref()) else {
+                    self.decisions
+                        .status
+                        .fail("conditional decision original parents unavailable");
+                    return;
+                };
+                Some(Box::new(conditional_decisions::Parents {
+                    forecast: forecast.clone(),
+                    arrivals: arrivals.as_ref().clone(),
+                }))
+            } else {
+                None
+            };
+            // A replacement in the same admitted cut revises the existing episode.
+            changes.insert(
+                forecast.id.clone(),
+                conditional_decisions::Change {
+                    forecast_id: forecast.id.clone(),
+                    assessment: product.clone(),
+                    parents,
+                },
+            );
+        }
+        if !changes.is_empty() {
+            self.decisions.offer(conditional_decisions::Work::Changes(
+                changes.into_values().collect(),
+            ));
+        }
+    }
+
+    fn stopped(&self) {
+        self.decisions.offer(conditional_decisions::Work::End);
     }
 
     fn withdraw(

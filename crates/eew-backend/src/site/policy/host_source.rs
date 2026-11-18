@@ -14,7 +14,7 @@ use eew_products::{
 use eew_protocol::{
     LineageKind, MonitoredSite, ProductEnvelope, ProductKind, ProtocolTimestamp, Sha256Hex,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const UNITS: &str = "conditional model aleatory probability";
@@ -27,9 +27,10 @@ pub struct HostSourcePolicy {
     point: GeoPoint,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostSourceAssessment {
-    pub schema_version: &'static str,
+    pub schema_version: String,
     pub evaluated_at: ClockReading,
     pub policy_sha256: ContentHash,
     pub target: DecisionTargetRef,
@@ -106,6 +107,10 @@ impl HostSourcePolicy {
 
     pub fn profile(&self) -> &PolicyProfile {
         &self.profile
+    }
+
+    pub const fn policy_sha256(&self) -> ContentHash {
+        self.policy_sha256
     }
 
     pub const fn target(&self) -> DecisionTargetRef {
@@ -196,7 +201,7 @@ impl HostSourcePolicy {
             .map(|(f, a)| f.min(a));
         let mono_cutoff = expiry_monotonic.map(|site| site.min(timing.expiry_monotonic));
         let mut assessment = HostSourceAssessment {
-            schema_version: "eew.regional-conditional-source-policy-evaluation/1",
+            schema_version: "eew.regional-conditional-source-policy-evaluation/1".to_owned(),
             evaluated_at: reading,
             policy_sha256: self.policy_sha256,
             target: self.target,

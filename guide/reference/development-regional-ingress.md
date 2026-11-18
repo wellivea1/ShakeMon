@@ -332,6 +332,21 @@ aleatory probability through the lead cutoff. An unavailable prediction can
 still carry the modeled nominal lead. These private assessments are
 experimental diagnostic products with warning capability disabled.
 
+The same selection opens a private `regional-conditional-source-decisions`
+directory. Its separate bounded worker retains the admitted assessment and
+both original envelopes. It records acknowledged issue, revision, withdrawal
+and expiry for each source and site. Each decision lease also respects the
+original UTC and monotonic deadlines. The daemon records the directory name
+and exact declaration SHA-256 in `signed_decisions.declaration`.
+
+Use `eewd --serve --endpoint LOCAL_ENDPOINT --development-signing-key KEY
+--regional-policy ABSOLUTE_DECISION_DIRECTORY DECLARATION_SHA256` to follow
+that publication. The relay verifies the acknowledgement, reconstructs the
+assessment from the retained parents and signs the resulting local decision
+view. The existing `eewctl decision receive-shadow` command authenticates it
+using the explicitly trusted public key. These are experimental human-policy
+records with warning and protective-action capability disabled.
+
 ## Verified cold standby
 
 With `--regional-working-state`, a fresh verified capture can declare one
