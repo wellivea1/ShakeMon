@@ -8,6 +8,7 @@ mod direct_motion;
 pub(crate) use direct_motion::Selection as DirectMotionSelection;
 pub(crate) mod failover;
 mod policy;
+pub(crate) use policy::Selection as PolicySelection;
 mod series;
 mod source;
 mod vertical_counts;

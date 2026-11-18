@@ -22,6 +22,7 @@ use eew_backend::{BackendService, execution::ExecutionHandle, session::serve_own
 use eew_protocol::{
     BuildIdentity, Limits, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
 };
+use eewd::current_binary_hash;
 use sha2::{Digest, Sha256};
 
 mod decision;
@@ -455,35 +456,6 @@ pub(crate) fn development_producer() -> Result<ProducerIdentity> {
 
 fn content_hash(bytes: &[u8]) -> eew_domain::ContentHash {
     eew_domain::ContentHash::from_bytes(Sha256::digest(bytes).into())
-}
-
-fn current_binary_hash() -> Result<eew_domain::ContentHash> {
-    use std::io::Read;
-    const MAX_BINARY_BYTES: u64 = 268_435_456;
-    let executable = std::env::current_exe().context("locate running lifecycle producer binary")?;
-    let mut file = std::fs::File::open(executable)
-        .context("open lifecycle producer binary")?
-        .take(MAX_BINARY_BYTES + 1);
-    let mut digest = Sha256::new();
-    let mut count = 0_u64;
-    let mut buffer = [0_u8; 65_536];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .context("read lifecycle producer binary")?;
-        if read == 0 {
-            break;
-        }
-        count += u64::try_from(read)?;
-        anyhow::ensure!(
-            count <= MAX_BINARY_BYTES,
-            "lifecycle producer binary exceeds its hash bound"
-        );
-        digest.update(&buffer[..read]);
-    }
-    Ok(eew_domain::ContentHash::from_bytes(
-        digest.finalize().into(),
-    ))
 }
 
 fn build_commit_identity() -> (String, bool) {

@@ -21,6 +21,9 @@ use tokio::{
     sync::watch,
 };
 
+#[path = "common/host_policy.rs"]
+mod host_policy;
+
 #[path = "common/regional.rs"]
 mod regional_fixture;
 use regional_fixture::{CHANNELS, STATIONS, frame, metadata};
@@ -3090,6 +3093,9 @@ async fn run_daemon_case(
             "path":original,"sha256":format!("{:x}",Sha256::digest(&bytes)),
             "authority":"authored.regional.direct","maximum_cell_comparisons":maximum_cell_comparisons,
         });
+        if maximum_cell_comparisons == 18 {
+            descriptor["verified_observed_policy"] = host_policy::policy_selection(root.path())?;
+        }
         let source_bytes = serde_json::to_vec(&regional_fixture::source_config())?;
         let source_config = root.path().join("authored-source.json");
         fs::write(&source_config, &source_bytes)?;
@@ -3282,6 +3288,14 @@ async fn run_daemon_case(
     }
     if let Some(limit) = direct_comparisons {
         check_direct_motion(root.path(), &result, &lines, limit)?;
+        if limit == 18 {
+            let policy = &result["verified_observed_policy"];
+            assert_eq!(policy["terminal"], "upstream_lost", "{policy:#}");
+            assert_eq!(policy["decision_revisions"], 0);
+        } else {
+            assert!(result.get("verified_observed_policy").is_none());
+            assert!(!root.path().join("runs/a/regional-observed-policy").exists());
+        }
         let configured_source = &result["verified_source"];
         assert_eq!(configured_source["journal_terminal_state"], "closed");
         assert!(

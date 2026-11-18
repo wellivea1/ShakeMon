@@ -64,6 +64,7 @@ pub(super) trait Track: Send + 'static {
         reading: ClockReading,
         reason: &str,
     ) -> Result<Vec<ProductEnvelope>>;
+    fn admitted(&self, _heads: &BTreeMap<OpaqueId, ProductEnvelope>) {}
     fn summary(&self) -> Value;
 }
 
@@ -74,20 +75,20 @@ pub(super) fn product_bytes(products: &[ProductEnvelope]) -> Result<usize> {
 }
 
 #[derive(Default)]
-struct Status {
+pub(super) struct Status {
     failure: Mutex<Option<String>>,
     accepted: AtomicU64,
     refused: AtomicU64,
 }
 
 impl Status {
-    fn fail(&self, reason: impl Into<String>) {
+    pub(super) fn fail(&self, reason: impl Into<String>) {
         if let Ok(mut failure) = self.failure.lock() {
             failure.get_or_insert_with(|| reason.into());
         }
     }
 
-    fn failure(&self) -> Option<String> {
+    pub(super) fn failure(&self) -> Option<String> {
         self.failure.lock().map_or_else(
             |_| Some("regional direct-motion admission state poisoned".to_owned()),
             |failure| failure.clone(),
@@ -95,9 +96,9 @@ impl Status {
     }
 }
 
-struct Batch<Work> {
-    work: Work,
-    offered_at: ClockReading,
+pub(super) struct Batch<Work> {
+    pub(super) work: Work,
+    pub(super) offered_at: ClockReading,
     _bytes: OwnedSemaphorePermit,
 }
 
@@ -106,11 +107,33 @@ pub(super) struct Dispatch<Work> {
     sender: mpsc::SyncSender<Batch<Work>>,
     name: &'static str,
     bytes: Arc<Semaphore>,
-    status: Arc<Status>,
+    pub(super) status: Arc<Status>,
     clock: Arc<AuthorityClock>,
 }
 
 impl<Work: Input> Dispatch<Work> {
+    pub(super) fn channel(
+        name: &'static str,
+        clock: Arc<AuthorityClock>,
+    ) -> (Self, mpsc::Receiver<Batch<Work>>) {
+        let (sender, receiver) = mpsc::sync_channel(TASKS);
+        (
+            Self {
+                sender,
+                name,
+                bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
+                status: Arc::new(Status::default()),
+                clock,
+            },
+            receiver,
+        )
+    }
+    pub(super) fn counts(&self) -> (u64, u64) {
+        (
+            self.status.accepted.load(Ordering::Acquire),
+            self.status.refused.load(Ordering::Acquire),
+        )
+    }
     pub(super) fn failed(&self) -> bool {
         self.status.failure().is_some()
     }
@@ -196,12 +219,11 @@ impl<Engine: Track> Run<Engine> {
             "regional {} header admission failed",
             Engine::NAME,
         );
-        let (sender, receiver) = mpsc::sync_channel(TASKS);
+        let (dispatch, receiver) = Dispatch::channel(Engine::NAME, clock.clone());
         let (complete, completed) = oneshot::channel();
-        let status = Arc::new(Status::default());
         let worker = Worker {
             clock: clock.clone(),
-            status: status.clone(),
+            status: dispatch.status.clone(),
             journal,
             engine,
             heads: BTreeMap::new(),
@@ -215,13 +237,7 @@ impl<Engine: Track> Run<Engine> {
                 complete.send(worker.run(&receiver)).unwrap_or(());
             })?;
         Ok(Self {
-            dispatch: Dispatch {
-                sender,
-                name: Engine::NAME,
-                bytes: Arc::new(Semaphore::new(INPUT_BYTES)),
-                status,
-                clock,
-            },
+            dispatch,
             completed,
             writer,
             authority,
@@ -394,6 +410,8 @@ impl<Engine: Track> Worker<Engine> {
                 self.heads.remove(&product.product_id);
             }
         }
+        drop(admission);
+        self.engine.admitted(&self.heads);
         Ok(())
     }
 

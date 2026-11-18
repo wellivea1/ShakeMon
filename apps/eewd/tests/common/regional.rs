@@ -66,17 +66,33 @@ pub fn frame_at(
             }
         })
         .collect();
+    encode_frame(
+        station,
+        channel,
+        NanoTime {
+            year: 2017,
+            day: 10,
+            hour: u8::try_from(second_of_day / 3_600)?,
+            minute: u8::try_from(second_of_day / 60 % 60)?,
+            second: u8::try_from(second_of_day % 60)?,
+            nanosecond: 0,
+        },
+        sequence,
+        values,
+    )
+}
+
+pub fn encode_frame(
+    station: &str,
+    channel: &str,
+    start: NanoTime,
+    sequence: u64,
+    values: Vec<i32>,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let payload = encode(
         &MseedRecord::new_v3()
             .with_nslc("XF", station, "00", channel)
-            .with_start_time(NanoTime {
-                year: 2017,
-                day: 10,
-                hour: u8::try_from(second_of_day / 3_600)?,
-                minute: u8::try_from(second_of_day / 60 % 60)?,
-                second: u8::try_from(second_of_day % 60)?,
-                nanosecond: 0,
-            })
+            .with_start_time(start)
             .with_sample_rate(100.0)
             .with_encoding(EncodingFormat::Int32)
             .with_samples(Samples::Int(values)),

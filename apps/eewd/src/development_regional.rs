@@ -8,6 +8,7 @@ mod checkpoint;
 mod derived;
 mod journal_segments;
 mod nowcast;
+mod observed_policy;
 mod predecessor;
 mod shadow;
 mod source;
@@ -86,6 +87,8 @@ pub struct RegionalConfig {
     verified_buffered_capture: bool,
     #[serde(default)]
     verified_direct_motion: Option<DirectMotionSelection>,
+    #[serde(default)]
+    verified_observed_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
     verified_station_assembly: Option<PhysicalAssembly>,
     #[serde(default)]
@@ -1813,6 +1816,23 @@ pub async fn run_with_options(
         authority: authority.clone(),
     });
     let started_at = clock.now()?;
+    let observed_config = config
+        .verified_observed_policy
+        .as_ref()
+        .map(|selection| -> Result<_> {
+            ensure!(
+                direct_config.is_some(),
+                "verified regional observed policy requires verified direct motion"
+            );
+            ensure!(
+                !selection.authority.trim().is_empty() && selection.authority.len() <= 256,
+                "invalid regional policy authority"
+            );
+            let bytes = selection.read()?;
+            let policy = eew_backend::site::policy::HostObservedPolicy::new(&bytes, started_at)?;
+            Ok((selection, bytes, policy))
+        })
+        .transpose()?;
     let motion_authority = options
         .station_motion
         .then(|| -> Result<String> {
@@ -2028,6 +2048,30 @@ pub async fn run_with_options(
         header["verified_standbys"] = json!(config.verified_standbys);
         header["handover_policy"] = json!("verified_cold_standby_v2");
     }
+    let regional_policy = if let Some((selection, bytes, policy)) = observed_config {
+        let root = run_directory.to_owned();
+        let policy_clock = clock.clone();
+        let authority = selection.authority.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                observed_policy::Run::start(
+                    &root,
+                    minimum_free,
+                    &authority,
+                    &bytes,
+                    policy,
+                    started_at,
+                    policy_clock,
+                )
+            })
+            .await??,
+        )
+    } else {
+        None
+    };
+    if let Some(run) = &regional_policy {
+        header["verified_observed_policy"] = run.declaration.clone();
+    }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes_by_connection = BTreeMap::<String, BTreeMap<String, StationRoute>>::new();
@@ -2050,6 +2094,7 @@ pub async fn run_with_options(
                 started_at,
                 configurations,
                 clock.clone(),
+                regional_policy.as_ref().map(|run| run.dispatch.clone()),
             )
         })
         .transpose()?;
@@ -2403,6 +2448,13 @@ pub async fn run_with_options(
                 "journal_terminal_state":"unconfirmed","warning_capability":false,
             })
         });
+    }
+    if let Some(run) = regional_policy {
+        let direct = &result["verified_direct_motion"];
+        let closed = direct["journal_terminal_state"] == "closed"
+            && direct["failure"].is_null()
+            && result["verified_station_motion"]["journal_terminal_state"] == "closed";
+        result["verified_observed_policy"] = run.finish(closed).await;
     }
     if let Some(finish) = source_finish {
         result["verified_source"] = finish.await.unwrap_or_else(|_| {

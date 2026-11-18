@@ -563,6 +563,38 @@ impl BackendDecision {
         );
         Ok(())
     }
+    /// Prepare a lease against the exact submission stamp after evidence storage.
+    pub fn submit_measured(
+        &mut self,
+        prepare: impl FnOnce(eew_core::ClockReading) -> Option<DecisionLifecycleCommand>,
+    ) -> Result<bool, BackendDecisionError> {
+        if self.faulted {
+            return Err(BackendDecisionError::NeedsRecovery);
+        }
+        if self.pending.is_some() {
+            return Err(BackendDecisionError::Busy);
+        }
+        let at = self
+            .clock
+            .now()
+            .map_err(eew_core::DecisionLifecycleError::from)
+            .map_err(DecisionLifecycleLedgerError::from)?;
+        if self
+            .owner
+            .last_processed_monotonic()
+            .is_some_and(|last| at.monotonic < last)
+        {
+            return Err(DecisionLifecycleLedgerError::from(
+                eew_core::DecisionLifecycleError::ClockMovedBackwards,
+            )
+            .into());
+        }
+        let Some(command) = prepare(at) else {
+            return Ok(false);
+        };
+        self.pending = Some(self.worker.client.try_submit_at(command, at)?);
+        Ok(true)
+    }
     /// Nonblocking whole-cache adoption after commit and acknowledgement.
     pub fn poll(&mut self) -> Result<Option<DecisionLifecycleCommitReceipt>, BackendDecisionError> {
         let Some(pending) = &mut self.pending else {

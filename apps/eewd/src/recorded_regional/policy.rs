@@ -13,10 +13,10 @@ use super::{RecordOutput, read_track_configuration};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     path: PathBuf,
     sha256: String,
-    authority: String,
+    pub(crate) authority: String,
 }
 
 impl Selection {

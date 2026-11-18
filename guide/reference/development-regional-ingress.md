@@ -80,6 +80,37 @@ admitted grids while station processing continues. The run reports an
 unconfirmed terminal state if the clock or grid journal cannot confirm closure.
 Data-age qualification, warnings and protective action remain disabled.
 
+## Private observed-motion policy
+
+A finite run with verified station motion and a verified direct-motion grid can
+also select one private site. Set `verified_observed_policy` to an object with
+`path`, `sha256` and `authority`. Pin the exact configuration bytes. Use an
+active site, one human `observed_finite_window` profile and `component_only`
+evidence. The [recorded policy reference](recorded-regional-ingress.md#experimental-observed-motion-site-policy)
+describes the configuration fields.
+
+After the ordered grid journal accepts a change, the policy worker evaluates
+the current grids at the site using the run's host clock. The admission stamp,
+evaluation stamp and acknowledged decision revision retain their own timing.
+An issued or revised lease ends within the remaining grid lease, configured
+data-age limit and profile lease. Idle expiry uses the actual servicing time.
+The same scientific revision cannot renew an expired episode.
+
+The primary run's `regional-observed-policy` directory holds the declaration,
+numbered cuts, private content objects and the decision ledger. Each cut pins
+the previous cut's exact bytes, the current evaluation and any decision
+revisions. A cut becomes visible after its referenced content is durable and
+the decision owner has adopted any acknowledged revision. An empty revision
+list preserves the existing decision head. The directory contains exact site
+coordinates. Each fresh run has its own decision authority.
+
+The declaration limits the run to 512 cuts, 4 MiB per published object, 4,096
+content objects and 64 MiB of publication. The decision ledger has its own
+quota. Inspect `verified_observed_policy` in `result.json` for queue losses,
+closure and storage failures. An unconfirmed outcome leaves the last published
+cut and its original lease available for inspection. Host UTC is unqualified.
+All outputs are experimental diagnostics with warning capability disabled.
+
 ## Native source and arrivals
 
 With `--regional-working-state`, the descriptor can include

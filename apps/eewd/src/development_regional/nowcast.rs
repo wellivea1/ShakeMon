@@ -1,12 +1,12 @@
 //! Finite motion grids over revisions admitted by the ordered station journal.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use anyhow::Result;
 use eew_backend::live_station::nowcast::Publisher;
 use eew_core::{Clock, ClockReading};
 use eew_domain::ContentHash;
-use eew_protocol::{ProducerIdentity, ProductEnvelope, ProductKind};
+use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -48,6 +48,7 @@ pub(super) fn start(
     started: ClockReading,
     motion_config: eew_backend::live_station::nowcast::MotionConfigurations,
     clock: Arc<AuthorityClock>,
+    policy: Option<Dispatch>,
 ) -> Result<Run> {
     let run_id = ContentHash::from_bytes(
         Sha256::digest(serde_json::to_vec(&(
@@ -79,14 +80,14 @@ pub(super) fn start(
     Run::start(
         root,
         minimum_free_bytes,
-        Motion(publisher),
+        Motion(publisher, policy),
         started,
         clock,
         header,
     )
 }
 
-pub(super) struct Motion(Publisher);
+pub(super) struct Motion(Publisher, Option<Dispatch>);
 
 impl derived::Input for Vec<ProductEnvelope> {
     fn accounted_bytes(&self) -> Result<usize> {
@@ -117,6 +118,11 @@ impl derived::Track for Motion {
         Ok(self.0.withdraw_published(confirmed, reading, reason)?)
     }
 
+    fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
+        if let Some(policy) = &self.1 {
+            policy.offer(heads.values().cloned().collect());
+        }
+    }
     fn summary(&self) -> Value {
         json!(&self.0.summary)
     }

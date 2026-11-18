@@ -10,6 +10,8 @@ use eew_products::{
 };
 use serde::{Deserialize, Serialize};
 
+mod host;
+pub use host::{HostAssessment, HostObservedPolicy, HostReference};
 mod preview;
 mod recorded;
 pub(crate) use preview::Runtime;
@@ -143,42 +145,15 @@ pub fn evaluate_track(
         return unavailable(ConditionUnavailable::IncompatibleTrack);
     }
     match (&profile.rule, &track.result) {
-        (PolicyRule::ObservedFiniteWindow, PointResult::DirectMotion { cell }) => {
-            let Some(frame) = context.direct.filter(|f| {
-                f.product_id == track.parent_product_id
-                    && f.revision == track.parent_revision
-                    && f.measure == profile.measure
-            }) else {
-                return unavailable(ConditionUnavailable::IncompatibleTrack);
-            };
-            if frame.inputs.iter().any(|i| {
-                serde_json::from_value::<eew_domain::EvidenceClass>(serde_json::Value::String(
-                    i.motion.evidence_class.clone(),
-                ))
-                .ok()
-                    != Some(context.evidence_class)
-            }) {
-                return unavailable(ConditionUnavailable::EvidenceClassMismatch);
-            }
-            let age = context
-                .now_unix_nanos
-                .checked_sub(reference.evaluated_unix_nanos)
-                .filter(|e| *e >= 0)
-                .zip(cell.oldest_data_age_nanos)
-                .and_then(|(e, a)| a.checked_add(e));
-            if cell.value_si.is_some()
-                && age.is_none_or(|a| a >= frame.config.maximum_data_age_nanos)
-            {
-                return unavailable(ConditionUnavailable::DirectDataStale);
-            }
-            let Some(value) = cell.value_si else {
-                return unavailable(ConditionUnavailable::DirectSupportUnavailable);
-            };
-            let mut score = unavailable(ConditionUnavailable::DirectSupportUnavailable);
-            score.value = Some(value);
-            score.unavailable = None;
-            score
-        }
+        (PolicyRule::ObservedFiniteWindow, PointResult::DirectMotion { cell }) => observed_score(
+            profile,
+            track,
+            cell,
+            context.direct,
+            reference.evaluated_unix_nanos,
+            context.now_unix_nanos,
+            context.evidence_class,
+        ),
         (
             PolicyRule::ConditionalSource {
                 exceedance_threshold_si,
@@ -241,6 +216,50 @@ pub fn evaluate_track(
         _ => unavailable(ConditionUnavailable::IncompatibleTrack),
     }
 }
+fn observed_score(
+    profile: &PolicyProfile,
+    track: &MotionTrack,
+    cell: &eew_products::direct_motion::NowcastCell,
+    direct: Option<&DirectMotionNowcast>,
+    reference_utc: i64,
+    now_unix_nanos: i64,
+    class: eew_domain::EvidenceClass,
+) -> PolicyScore {
+    let units = profile.measure.units();
+    let unavailable = |reason| PolicyScore::unavailable(reason, units);
+    let Some(frame) = direct.filter(|f| {
+        f.product_id == track.parent_product_id
+            && f.revision == track.parent_revision
+            && f.measure == profile.measure
+    }) else {
+        return unavailable(ConditionUnavailable::IncompatibleTrack);
+    };
+    if frame.inputs.iter().any(|i| {
+        serde_json::from_value::<eew_domain::EvidenceClass>(serde_json::Value::String(
+            i.motion.evidence_class.clone(),
+        ))
+        .ok()
+            != Some(class)
+    }) {
+        return unavailable(ConditionUnavailable::EvidenceClassMismatch);
+    }
+    let age = now_unix_nanos
+        .checked_sub(reference_utc)
+        .filter(|e| *e >= 0)
+        .zip(cell.oldest_data_age_nanos)
+        .and_then(|(e, a)| a.checked_add(e));
+    if cell.value_si.is_some() && age.is_none_or(|a| a >= frame.config.maximum_data_age_nanos) {
+        return unavailable(ConditionUnavailable::DirectDataStale);
+    }
+    let Some(value) = cell.value_si else {
+        return unavailable(ConditionUnavailable::DirectSupportUnavailable);
+    };
+    let mut score = unavailable(ConditionUnavailable::DirectSupportUnavailable);
+    score.value = Some(value);
+    score.unavailable = None;
+    score
+}
+
 impl PolicyConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.profiles.is_empty() || self.profiles.len() > 16 {

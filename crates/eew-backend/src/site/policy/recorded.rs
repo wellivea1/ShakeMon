@@ -17,10 +17,10 @@ const PUBLICATION_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Configuration {
-    site: MonitoredSite,
-    policy: PolicyConfig,
-    evidence_class: EvidenceClass,
+pub(super) struct Configuration {
+    pub(super) site: MonitoredSite,
+    pub(super) policy: PolicyConfig,
+    pub(super) evidence_class: EvidenceClass,
 }
 
 pub(super) fn observed_only(config: &PolicyConfig) -> bool {

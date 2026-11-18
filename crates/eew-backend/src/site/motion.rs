@@ -341,6 +341,35 @@ fn envelope(
     Ok(envelope)
 }
 
+/// Evaluate one authentic live grid with the same nominal-site operator used by replay.
+pub(super) fn host_direct_track(
+    envelope: &ProductEnvelope,
+    point: &GeoPoint,
+    now: i64,
+) -> Result<(MotionTrack, Box<DirectMotionNowcast>), BackendError> {
+    if envelope.payload_schema_version != direct_motion::LIVE_SCHEMA
+        || !envelope.lifecycle.is_current()
+    {
+        return Err(error(
+            "host observed input requires a current original live grid",
+        ));
+    }
+    envelope.validate().map_err(error)?;
+    let parent = Parent {
+        envelope,
+        input: decode(envelope),
+        hash: format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(error)?)
+        ),
+    };
+    let result = track(&parent, point, now)?;
+    let Some(Input::Direct(frame)) = parent.input else {
+        return Err(error("invalid original direct-motion grid"));
+    };
+    Ok((result, frame))
+}
+
 fn track(parent: &Parent<'_>, point: &GeoPoint, now: i64) -> Result<MotionTrack, BackendError> {
     let e = parent.envelope;
     let expiry = e.expiry_utc.map(|t| t.unix_nanos());
