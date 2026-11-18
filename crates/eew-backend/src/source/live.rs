@@ -7,10 +7,10 @@ use super::{
 use crate::scenario::ScheduledProduct;
 use eew_core::{
     Clock, ClockReading, ComponentGroupKey, ComponentGroupRetirement, EventLifecycleCommand,
-    ManualClock, NormalizedWaveformRecord,
+    ManualClock, NormalizedWaveformRecord, ResponseCorrectionProfile,
 };
 use eew_domain::{ContentHash, EvidenceClass, MonotonicTimestamp, UtcTimestamp};
-use eew_ingest::{AdmittedChannelEpoch, SeedLinkStationKey};
+use eew_ingest::{AdmittedChannelEpoch, SeedLinkStationKey, WaveformSourceIdentity};
 use eew_products::{
     arrival::Phase,
     detection::DetectionCandidate,
@@ -35,6 +35,7 @@ pub const MAX_PRODUCTS: usize = 2_000;
 const MAX_EPOCHS: usize = 256;
 const MAX_CANDIDATES: usize = 512;
 const MAX_PICKS: usize = 512;
+const MAX_STATION_CONFIGURATIONS: usize = 64;
 const COMPUTE_BUDGET: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -66,6 +67,33 @@ struct Candidate {
 struct PickWitness {
     digest: ContentHash,
     retain_until: Option<MonotonicTimestamp>,
+}
+
+#[derive(Clone, Copy)]
+struct StationDetectorAuthority {
+    configuration: StationDetectorConfiguration,
+    reset_at: Option<MonotonicTimestamp>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct StationDetectorConfiguration {
+    pub configuration_sha256: Sha256Hex,
+    pub response_profile: ResponseCorrectionProfile,
+}
+
+fn matches_station(candidate: &DetectionCandidate, station: &SeedLinkStationKey) -> bool {
+    let stream = &candidate.stream;
+    stream.network == station.network()
+        && stream.station == station.station()
+        && std::iter::once(&stream.canonical_source)
+            .chain(&stream.contributing_sources)
+            .all(|source| {
+                WaveformSourceIdentity::from_fdsn_source_id(source).is_ok_and(|identity| {
+                    identity.source().canonical() == source
+                        && identity.network() == station.network()
+                        && identity.station() == station.station()
+                })
+            })
 }
 
 #[derive(Default)]
@@ -111,7 +139,8 @@ impl FittingWorkWindow {
 pub struct Publisher {
     state: Run<'static>,
     bytes: Vec<u8>,
-    pipeline: String,
+    pipeline: Sha256Hex,
+    station_detectors: BTreeMap<SeedLinkStationKey, StationDetectorAuthority>,
     candidates: BTreeMap<String, Candidate>,
     picks: BTreeMap<String, PickWitness>,
     regional_work: Option<FittingWorkWindow>,
@@ -149,7 +178,14 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_profile(producer, bytes, authority, start, Profile::Legacy)
+        Self::with_profile(
+            producer,
+            bytes,
+            authority,
+            start,
+            Profile::Legacy,
+            BTreeMap::new(),
+        )
     }
 
     /// Selects the finite recorded source profile with scoped station loss.
@@ -159,7 +195,75 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_profile(producer, bytes, authority, start, Profile::Recorded)
+        Self::with_profile(
+            producer,
+            bytes,
+            authority,
+            start,
+            Profile::Recorded,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Uses the declared detector configuration for each recorded station.
+    pub fn new_recorded_station_scoped(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: &str,
+        start: UtcTimestamp,
+        configurations: BTreeMap<SeedLinkStationKey, StationDetectorConfiguration>,
+    ) -> Result<Self, crate::BackendError> {
+        Self::with_station_detectors(
+            producer,
+            bytes,
+            authority,
+            start,
+            Profile::Recorded,
+            configurations,
+        )
+    }
+
+    /// Keeps the regional rolling work limits with an exact detector configuration per station.
+    pub fn new_regional_station_scoped(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: &str,
+        start: UtcTimestamp,
+        configurations: BTreeMap<SeedLinkStationKey, StationDetectorConfiguration>,
+    ) -> Result<Self, crate::BackendError> {
+        Self::with_station_detectors(
+            producer,
+            bytes,
+            authority,
+            start,
+            Profile::Regional,
+            configurations,
+        )
+    }
+
+    fn with_station_detectors(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: &str,
+        start: UtcTimestamp,
+        profile: Profile,
+        configurations: BTreeMap<SeedLinkStationKey, StationDetectorConfiguration>,
+    ) -> Result<Self, crate::BackendError> {
+        if configurations.is_empty() || configurations.len() > MAX_STATION_CONFIGURATIONS {
+            return Err(error(
+                "recorded source station detector configuration bounds",
+            ));
+        }
+        if configurations.values().any(|configuration| {
+            !matches!(
+                configuration.response_profile,
+                ResponseCorrectionProfile::CompensatedAnchorV5
+                    | ResponseCorrectionProfile::NyquistRegularizedV6
+            )
+        }) {
+            return Err(error("unsupported source station response profile"));
+        }
+        Self::with_profile(producer, bytes, authority, start, profile, configurations)
     }
 
     pub fn new_regional(
@@ -168,7 +272,14 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
     ) -> Result<Self, crate::BackendError> {
-        Self::with_profile(producer, bytes, authority, start, Profile::Regional)
+        Self::with_profile(
+            producer,
+            bytes,
+            authority,
+            start,
+            Profile::Regional,
+            BTreeMap::new(),
+        )
     }
 
     fn with_profile(
@@ -177,6 +288,7 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
         profile: Profile,
+        configurations: BTreeMap<SeedLinkStationKey, StationDetectorConfiguration>,
     ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES || authority.is_empty() || authority.len() > 256 {
             return Err(error("live source configuration/authority capacity"));
@@ -189,12 +301,29 @@ impl Publisher {
             ));
         }
         let original_config_sha256 = format!("{:x}", Sha256::digest(bytes));
+        let detector_identity = if configurations.is_empty() {
+            serde_json::to_value(producer.configuration_sha256).map_err(error)?
+        } else {
+            serde_json::to_value(
+                configurations
+                    .iter()
+                    .map(|(station, hash)| (station.network(), station.station(), hash))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(error)?
+        };
         let hash = ContentHash::from_bytes(
             Sha256::digest(
                 serde_json::to_vec(&(
                     match profile {
+                        Profile::Regional if !configurations.is_empty() => {
+                            "eew-backend/live-system-source/7/regional-station-detector-configuration"
+                        }
                         Profile::Regional => {
                             "eew-backend/live-system-source/6/regional-station-loss"
+                        }
+                        Profile::Recorded if !configurations.is_empty() => {
+                            "eew-backend/live-system-source/recorded/2/station-detector-configuration"
                         }
                         Profile::Recorded => {
                             "eew-backend/live-system-source/recorded/1/station-loss"
@@ -204,7 +333,7 @@ impl Publisher {
                     &original_config_sha256,
                     super::configuration_hash(&config.source),
                     config.indeterminate_phase,
-                    &producer.configuration_sha256,
+                    detector_identity,
                     COMPUTE_BUDGET.as_nanos(),
                     MAX_EPOCHS,
                     MAX_CANDIDATES,
@@ -221,7 +350,7 @@ impl Publisher {
             )
             .into(),
         );
-        let pipeline = producer.configuration_sha256.to_hex();
+        let pipeline = producer.configuration_sha256;
         let mut producer = producer.clone();
         producer.component = "eew-backend/live-system-source".to_owned();
         producer.configuration_sha256 = Sha256Hex::parse(&hash.to_hex()).map_err(error)?;
@@ -256,6 +385,18 @@ impl Publisher {
             state,
             bytes: bytes.to_vec(),
             pipeline,
+            station_detectors: configurations
+                .into_iter()
+                .map(|(station, configuration)| {
+                    (
+                        station,
+                        StationDetectorAuthority {
+                            configuration,
+                            reset_at: None,
+                        },
+                    )
+                })
+                .collect(),
             candidates: BTreeMap::new(),
             picks: BTreeMap::new(),
             regional_work: matches!(profile, Profile::Regional).then(FittingWorkWindow::default),
@@ -339,8 +480,17 @@ impl Publisher {
         &mut self,
         product: &ProductEnvelope,
         now: ClockReading,
+        scope: Option<(&SeedLinkStationKey, &StationDetectorAuthority)>,
     ) -> Result<Option<Observation>, crate::BackendError> {
         self.summary.onsets.picks_observed += 1;
+        let pipeline = scope.map_or(&self.pipeline, |(_, authority)| {
+            &authority.configuration.configuration_sha256
+        });
+        if scope.is_some() && &product.producer.configuration_sha256 != pipeline {
+            return Err(error(
+                "recorded pick belongs to a different station detector configuration",
+            ));
+        }
         let hash = digest(product)?;
         if let Some(previous) = self.picks.get(product.product_id.as_str()) {
             if previous.digest != hash {
@@ -354,6 +504,32 @@ impl Publisher {
         }
         let pick: PhasePick = serde_json::from_value(product.payload.clone()).map_err(error)?;
         pick.validate().map_err(error)?;
+        if let Some((station, authority)) = scope {
+            let timing = pick
+                .timing
+                .as_ref()
+                .ok_or_else(|| error("recorded station pick availability missing"))?;
+            if authority
+                .reset_at
+                .is_some_and(|reset| timing.station_processing.adapter_compute.completed_at < reset)
+            {
+                self.state.output.summary.availability_outside_session += 1;
+                return Ok(None);
+            }
+            if self
+                .candidates
+                .get(&pick.candidate_id)
+                .is_some_and(|candidate| {
+                    !matches_station(&candidate.payload, station)
+                        || candidate.product.producer.configuration_sha256
+                            != product.producer.configuration_sha256
+                })
+            {
+                return Err(error(
+                    "recorded pick original authority differs from its station candidate",
+                ));
+            }
+        }
         let retain_until = if self.regional_work.is_some() {
             let timing = pick
                 .timing
@@ -363,7 +539,7 @@ impl Publisher {
             if product.payload_schema_version != eew_products::phase_pick::PHASE_PICK_SCHEMA
                 || product.product_id.as_str() != eew_station::envelope::pick_product_id(&pick)
                 || product.revision != eew_protocol::Revision::FIRST
-                || product.producer.configuration_sha256.to_hex() != self.pipeline
+                || &product.producer.configuration_sha256 != pipeline
                 || !matches_publication_clock(
                     product,
                     completed,
@@ -413,7 +589,7 @@ impl Publisher {
             || product.product_id.as_str() != eew_station::envelope::pick_product_id(&pick)
             || product.lifecycle != Lifecycle::Active
             || product.revision != eew_protocol::Revision::FIRST
-            || product.producer.configuration_sha256.to_hex() != self.pipeline
+            || &product.producer.configuration_sha256 != pipeline
             || pick.picker.threshold_basis
                 != Some(eew_products::detection::ThresholdBasis::Unselected)
             || pick.picker.refiner.as_ref().is_none_or(|r| {
@@ -555,7 +731,17 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
-        self.update_source(parents, clock, &[])
+        self.update_source(parents, clock, &[], None)
+    }
+
+    /// Consumes original station products under that station's detector configuration.
+    pub fn update_station(
+        &mut self,
+        station: &SeedLinkStationKey,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.update_source(parents, clock, &[], Some(station))
     }
 
     /// Closes hypotheses that used the specified stations and clears their
@@ -565,7 +751,7 @@ impl Publisher {
         stations: &[SeedLinkStationKey],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
-        self.update_source(&[], clock, stations)
+        self.update_source(&[], clock, stations, None)
     }
 
     fn update_source(
@@ -573,10 +759,31 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
         lost_stations: &[SeedLinkStationKey],
+        station: Option<&SeedLinkStationKey>,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         if self.disabled {
             return Ok(Vec::new());
         }
+        let authority = if self.station_detectors.is_empty() {
+            None
+        } else if let Some(station) = station {
+            Some((
+                station,
+                self.station_detectors
+                    .get(station)
+                    .copied()
+                    .ok_or_else(|| {
+                        error("recorded source station has no detector configuration")
+                    })?,
+            ))
+        } else if parents.is_empty() {
+            None
+        } else {
+            return Err(error("recorded source parents require a station scope"));
+        };
+        let scope = authority
+            .as_ref()
+            .map(|(station, authority)| (*station, authority));
         let began = Instant::now();
         let started = clock.now()?;
         if self
@@ -612,6 +819,11 @@ impl Publisher {
         self.state.expire_through(at)?;
         if !lost_stations.is_empty() {
             self.withdraw_station_support(lost_stations, at)?;
+            for station in lost_stations {
+                if let Some(authority) = self.station_detectors.get_mut(station) {
+                    authority.reset_at = Some(started.monotonic);
+                }
+            }
         }
         let before = self.state.observations.len();
         let inputs = &self.state.inputs;
@@ -639,11 +851,26 @@ impl Publisher {
                         operation: Operation::Upsert,
                         envelope: product.clone(),
                     };
-                    let candidate = super::system::candidate_payload(&scheduled)?;
-                    if product.producer.configuration_sha256.to_hex() != self.pipeline
+                    let response =
+                        scope.map(|(_, authority)| authority.configuration.response_profile);
+                    let candidate =
+                        super::system::candidate_payload_with_response(&scheduled, response)?;
+                    let pipeline = scope.map_or(&self.pipeline, |(_, authority)| {
+                        &authority.configuration.configuration_sha256
+                    });
+                    if &product.producer.configuration_sha256 != pipeline
                         || candidate.created_at_monotonic > started.monotonic
+                        || scope.is_some_and(|(station, _)| !matches_station(&candidate, station))
                     {
                         return Err(error("live source candidate authority or clock mismatch"));
+                    }
+                    if scope.is_some_and(|(_, authority)| {
+                        authority
+                            .reset_at
+                            .is_some_and(|reset| candidate.created_at_monotonic < reset)
+                    }) {
+                        self.state.output.summary.availability_outside_session += 1;
+                        continue;
                     }
                     if let Some(old) = self.candidates.get(&candidate.candidate_id) {
                         if old.product != *product {
@@ -673,7 +900,7 @@ impl Publisher {
                     }
                 }
                 ProductKind::PhasePick => {
-                    if let Some(observation) = self.admit_pick(product, started)? {
+                    if let Some(observation) = self.admit_pick(product, started, scope)? {
                         self.state.observations.push(observation);
                         changed = true;
                     }
@@ -1411,6 +1638,181 @@ mod tests {
         );
         let clock = eew_core::ManualClock::new(now.utc, now.monotonic);
         assert!(publisher.update(&[], &clock)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_station_configuration_checks_original_picks_and_scopes_loss()
+    -> Result<(), Box<dyn Error>> {
+        use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+        use eew_protocol::Revision;
+
+        let producer = crate::test_support::producer();
+        let origin = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(origin),
+            MonotonicTimestamp::from_nanos(0),
+        );
+        let bytes = serde_json::to_vec(&fixture_config()?)?;
+        let affected = SeedLinkStationKey::new("XF", "FIRST")?;
+        let healthy = SeedLinkStationKey::new("XF", "OTHER")?;
+        let first_hash = Sha256Hex::parse(&"a".repeat(64))?;
+        let other_hash = Sha256Hex::parse(&"b".repeat(64))?;
+        let first_configuration = StationDetectorConfiguration {
+            configuration_sha256: first_hash,
+            response_profile: ResponseCorrectionProfile::CompensatedAnchorV5,
+        };
+        let other_configuration = StationDetectorConfiguration {
+            configuration_sha256: other_hash,
+            response_profile: ResponseCorrectionProfile::NyquistRegularizedV6,
+        };
+        let scenario = crate::scenario::BundledScenario::build(
+            &producer,
+            ProtocolTimestamp::from_utc(origin),
+        )?;
+        let mut candidate_template = None;
+        let mut pick_template = None;
+        for item in scenario.due_through(u64::MAX) {
+            match item.envelope.product_kind {
+                ProductKind::DetectionObservation => {
+                    candidate_template = Some(serde_json::from_value::<DetectionCandidate>(
+                        item.envelope.payload.clone(),
+                    )?);
+                }
+                ProductKind::PhasePick => {
+                    pick_template = Some(serde_json::from_value::<PhasePick>(
+                        item.envelope.payload.clone(),
+                    )?);
+                }
+                _ => {}
+            }
+        }
+        let candidate_template = candidate_template.ok_or("authored candidate")?;
+        let pick_template = pick_template.ok_or("authored pick")?;
+        let parents = |station: &SeedLinkStationKey,
+                       configuration: &StationDetectorConfiguration,
+                       ordinal: u8|
+         -> Result<[ProductEnvelope; 2], Box<dyn Error>> {
+            let mut original = producer.clone();
+            original.configuration_sha256 = configuration.configuration_sha256;
+            let mut candidate = candidate_template.clone();
+            candidate.candidate_id = format!("authority.{}.{ordinal}", station.station());
+            candidate.stream.station = station.station().to_owned();
+            candidate.stream.contributing_sources = ["Z", "N", "E"]
+                .into_iter()
+                .map(|channel| format!("FDSN:XF_{}_00_H_H_{channel}", station.station()))
+                .collect();
+            candidate.stream.canonical_source = candidate.stream.contributing_sources[0].clone();
+            candidate.lineage.response_corrected = true;
+            candidate.lineage.pipeline_identity =
+                configuration.response_profile.identity().to_owned();
+            let mut pick = pick_template.clone();
+            pick.candidate_id.clone_from(&candidate.candidate_id);
+            pick.pick_id = format!("{}.pick", candidate.candidate_id);
+            let created = ProtocolTimestamp::from_utc(candidate.created_at_utc);
+            Ok([
+                eew_station::envelope::candidate_envelope(
+                    &original,
+                    created,
+                    Revision::FIRST,
+                    &candidate,
+                )?,
+                eew_station::envelope::pick_envelope(&original, created, Revision::FIRST, &pick)?,
+            ])
+        };
+
+        let configurations = BTreeMap::from([
+            (affected.clone(), first_configuration),
+            (healthy.clone(), other_configuration),
+        ]);
+        let mut publisher = Publisher::new_recorded_station_scoped(
+            &producer,
+            &bytes,
+            "recorded.station.test",
+            origin,
+            configurations.clone(),
+        )?;
+        let mut regional = Publisher::new_regional_station_scoped(
+            &producer,
+            &bytes,
+            "regional.station.test",
+            origin,
+            configurations,
+        )?;
+        clock.advance(DurationNanos::from_nanos(3_000_000_000))?;
+        let first = parents(&affected, &first_configuration, 1)?;
+        let other = parents(&healthy, &other_configuration, 1)?;
+        publisher.update_station(&affected, &first, &clock)?;
+        publisher.update_station(&healthy, &other, &clock)?;
+        regional.update_station(&affected, &first, &clock)?;
+        regional.update_station(&healthy, &other, &clock)?;
+        assert!(regional.regional_work.is_some());
+        assert_eq!(regional.summary.onsets.p_assessments, 2);
+        assert_eq!(publisher.summary.onsets.p_assessments, 2);
+        assert_eq!(publisher.summary.onsets.missing_candidate, 0);
+        assert_eq!(publisher.summary.source.metadata_unavailable, 2);
+
+        let foreign = parents(&affected, &other_configuration, 2)?;
+        foreign[1].validate()?;
+        assert!(
+            publisher
+                .update_station(&affected, &foreign[1..], &clock)
+                .expect_err("valid original pick with another station's configuration")
+                .to_string()
+                .contains("different station detector configuration")
+        );
+        let incorrect_response = parents(
+            &affected,
+            &StationDetectorConfiguration {
+                configuration_sha256: first_hash,
+                response_profile: ResponseCorrectionProfile::NyquistRegularizedV6,
+            },
+            2,
+        )?;
+        assert!(
+            publisher
+                .update_station(&affected, &incorrect_response[..1], &clock)
+                .expect_err("candidate response must match the declared station profile")
+                .to_string()
+                .contains("station provenance")
+        );
+        let mut mismatched = first[1].clone();
+        mismatched.producer.configuration_sha256 = other_hash;
+        // The first pick already has a witness. A separate identity exercises
+        // the candidate-to-station binding after the configuration check.
+        let mut pick: PhasePick = serde_json::from_value(mismatched.payload)?;
+        pick.pick_id.push_str(".cross-station");
+        mismatched = eew_station::envelope::pick_envelope(
+            &mismatched.producer,
+            mismatched.created_utc,
+            Revision::FIRST,
+            &pick,
+        )?;
+        assert!(
+            publisher
+                .update_station(&healthy, &[mismatched], &clock)
+                .expect_err("a pick cannot borrow another station's candidate")
+                .to_string()
+                .contains("original authority")
+        );
+
+        clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
+        assert!(
+            publisher
+                .reset_stations(std::slice::from_ref(&affected), &clock)?
+                .is_empty()
+        );
+        let late = parents(&affected, &first_configuration, 3)?;
+        assert!(
+            publisher
+                .update_station(&affected, &late, &clock)?
+                .is_empty()
+        );
+        assert_eq!(publisher.summary.source.availability_outside_session, 2);
+        assert!(publisher.candidates.contains_key("authority.OTHER.1"));
+        assert!(publisher.picks.contains_key(other[1].product_id.as_str()));
+        assert!(!publisher.picks.contains_key(late[1].product_id.as_str()));
+        assert!(!publisher.candidates.contains_key("authority.FIRST.3"));
         Ok(())
     }
 

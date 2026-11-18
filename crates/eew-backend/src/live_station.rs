@@ -360,6 +360,11 @@ impl DevelopmentStationProcessor {
         &self.summary
     }
 
+    #[must_use]
+    pub const fn configured_response_profile(&self) -> eew_core::ResponseCorrectionProfile {
+        self.pipeline.config().response_correction_profile()
+    }
+
     pub fn enable_source(
         &mut self,
         bytes: &[u8],

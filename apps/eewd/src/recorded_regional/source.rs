@@ -1,6 +1,6 @@
 //! The existing bounded source publisher driven by the recorded station timeline.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use anyhow::{Context, Result};
 use eew_backend::{BackendError, source::live};
@@ -8,7 +8,7 @@ use eew_core::{ClockReading, ComponentInputDisposition, ManualClock, NormalizedW
 use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{ProducerIdentity, ProductEnvelope, Sha256Hex};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{RecordOutput, RecordedHost, read_track_configuration};
 use crate::regional_station::RegionalStationUpdate;
@@ -34,7 +34,7 @@ impl Selection {
 
 pub(super) struct Track {
     source: live::Publisher,
-    pub authority: String,
+    declaration: Value,
 }
 
 impl Track {
@@ -44,20 +44,66 @@ impl Track {
         bytes: &[u8],
         authority: &str,
         reading: ClockReading,
+        station_scoped: bool,
     ) -> Result<Self> {
-        let station = host
-            .runtime
-            .summaries()
-            .into_iter()
-            .next()
-            .context("recorded station owner")?;
-        producer.configuration_sha256 = Sha256Hex::parse(&station.processing.configuration_sha256)
-            .map_err(anyhow::Error::msg)?;
-        let source = live::Publisher::new_recorded(&producer, bytes, authority, reading.utc.utc())?;
+        let mut stations = host.runtime.detector_configurations();
+        let (source, pins) = if station_scoped {
+            let configured = stations
+                .map(|(station, hash, response_profile)| {
+                    Ok((
+                        station.clone(),
+                        live::StationDetectorConfiguration {
+                            configuration_sha256: Sha256Hex::parse(hash)
+                                .map_err(anyhow::Error::msg)?,
+                            response_profile,
+                        },
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let pins = configured
+                .iter()
+                .map(|(station, configuration)| {
+                    json!({
+                        "network":station.network(), "station":station.station(),
+                        "configuration_sha256":configuration.configuration_sha256,
+                        "response_profile":configuration.response_profile,
+                    })
+                })
+                .collect::<Vec<_>>();
+            (
+                live::Publisher::new_recorded_station_scoped(
+                    &producer,
+                    bytes,
+                    authority,
+                    reading.utc.utc(),
+                    configured,
+                )?,
+                Some(pins),
+            )
+        } else {
+            let (_, hash, _) = stations.next().context("recorded station owner")?;
+            producer.configuration_sha256 = Sha256Hex::parse(hash).map_err(anyhow::Error::msg)?;
+            (
+                live::Publisher::new_recorded(&producer, bytes, authority, reading.utc.utc())?,
+                None,
+            )
+        };
+        let mut declaration = json!({
+            "authority":authority,
+            "original_config_sha256":source.summary.original_config_sha256,
+            "configuration_sha256":source.summary.configuration_sha256,
+        });
+        if let Some(pins) = pins {
+            declaration["station_detector_configurations"] = json!(pins);
+        }
         Ok(Self {
             source,
-            authority: authority.to_owned(),
+            declaration,
         })
+    }
+
+    pub fn declaration(&self) -> &Value {
+        &self.declaration
     }
 
     pub fn summary(&self) -> &live::Summary {
@@ -91,7 +137,8 @@ impl Track {
             {
                 self.source.register(record, &clock)?;
             }
-            self.source.update(&update.products, &clock)
+            self.source
+                .update_station(station, &update.products, &clock)
         })();
         self.record(result, reading, deliveries, None, output)
     }

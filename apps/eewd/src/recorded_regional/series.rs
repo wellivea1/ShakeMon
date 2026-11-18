@@ -311,6 +311,7 @@ pub fn run_series_from_reader(
                             bytes,
                             authority,
                             start,
+                            native_station_assembly.is_some(),
                         )?);
                     }
                     if let Some((selection, bytes)) = &direct_config {
@@ -363,11 +364,7 @@ pub fn run_series_from_reader(
                     header["native_station_diagnostics"] = json!(true);
                 }
                 if let Some(source) = &host.source {
-                    header["native_source"] = json!({
-                        "authority":source.authority,
-                        "original_config_sha256":source.summary().original_config_sha256,
-                        "configuration_sha256":source.summary().configuration_sha256,
-                    });
+                    header["native_source"] = source.declaration().clone();
                 }
                 if let Some(selection) = &native_station_motion {
                     header["native_station_motion"] = json!({"authority":selection.authority});

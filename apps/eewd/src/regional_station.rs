@@ -739,6 +739,24 @@ impl RegionalStationRuntime {
         updates
     }
 
+    pub(crate) fn detector_configurations(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &SeedLinkStationKey,
+            &str,
+            eew_core::ResponseCorrectionProfile,
+        ),
+    > {
+        self.stations.iter().map(|(key, station)| {
+            (
+                key,
+                station.processor.summary().configuration_sha256.as_str(),
+                station.processor.configured_response_profile(),
+            )
+        })
+    }
+
     pub fn summaries(&self) -> Vec<RegionalStationSummary> {
         self.stations
             .iter()

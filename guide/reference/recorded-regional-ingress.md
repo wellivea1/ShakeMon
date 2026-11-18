@@ -188,6 +188,10 @@ authority and both configuration hashes are recorded in each segment header.
 The source track consumes original native candidate and pick products with
 admitted receiver epochs. Recorded advances drive its source lifetime. The
 track keeps its configured station minimum, phase admission and source bounds.
+With declared physical triplets, the source declaration also pins the detector
+configuration and response profile for each station. Candidate streams and
+their linked picks must agree with the originating station. Products created
+before that station's last continuity reset are withheld.
 
 `native_source_update` rows carry the original source/arrival products and
 their authored availability clocks. Declared selected-connection loss closes

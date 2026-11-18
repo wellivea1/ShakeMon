@@ -133,9 +133,25 @@ fn product_lineage(
 pub(super) fn candidate_payload(
     product: &ScheduledProduct,
 ) -> Result<DetectionCandidate, BackendError> {
+    candidate_payload_with_response(product, None)
+}
+
+pub(super) fn candidate_payload_with_response(
+    product: &ScheduledProduct,
+    configured: Option<eew_core::ResponseCorrectionProfile>,
+) -> Result<DetectionCandidate, BackendError> {
     let candidate: DetectionCandidate =
         serde_json::from_value(product.envelope.payload.clone()).map_err(error)?;
     candidate.validate().map_err(error)?;
+    let pipeline = &candidate.lineage.pipeline_identity;
+    let response_matches = match configured {
+        Some(profile) => pipeline
+            .split(" -> ")
+            .any(|stage| stage == profile.identity()),
+        None => {
+            pipeline.contains(eew_core::ResponseCorrectionProfile::CompensatedAnchorV5.identity())
+        }
+    };
     if candidate.schema_version != eew_products::detection::DETECTION_CANDIDATE_SCHEMA
         || product.operation != eew_protocol::Operation::Upsert
         || product.envelope.revision != eew_protocol::Revision::FIRST
@@ -149,10 +165,7 @@ pub(super) fn candidate_payload(
         || !candidate.lineage.response_corrected
         || !candidate.lineage.canonical_orientation
         || candidate.lineage.sample_rate_hz != 50.0
-        || !candidate
-            .lineage
-            .pipeline_identity
-            .contains(eew_core::ResponseCorrectionProfile::CompensatedAnchorV5.identity())
+        || !response_matches
         || product.envelope.created_utc.utc() != candidate.created_at_utc
         || product.envelope.effective_utc.utc() != candidate.first_crossing_utc
     {
