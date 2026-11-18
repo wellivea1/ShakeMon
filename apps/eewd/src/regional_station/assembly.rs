@@ -1,7 +1,8 @@
 use super::{MAX_REGIONAL_STATIONS, RegionalStationRuntime};
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::{
-    DevelopmentStationProcessor, RecordedTripletResponse, TripletDetector,
+    DevelopmentStationProcessor, RecordedTripletResponse, RefinementWindowPosition,
+    StationProcessorConfig, TripletDetector,
 };
 use eew_core::{DeclaredComponentTriplet, DevelopmentSeedLinkFormat, TripletRelease};
 use eew_domain::UtcTimestamp;
@@ -20,6 +21,8 @@ pub(crate) struct PhysicalAssembly {
     detector: Option<TripletDetector>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phase_history_window_nanos: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refinement_window: Option<RefinementWindowPosition>,
     triplets: Vec<PhysicalTriplet>,
 }
 
@@ -44,6 +47,7 @@ pub(crate) struct StationTriplet {
     response: RecordedTripletResponse,
     detector: TripletDetector,
     phase_history_window_nanos: Option<NonZeroU64>,
+    refinement_window: RefinementWindowPosition,
 }
 
 impl PhysicalAssembly {
@@ -88,6 +92,7 @@ impl PhysicalAssembly {
                 response,
                 detector: self.detector.unwrap_or_default(),
                 phase_history_window_nanos: self.phase_history_window_nanos,
+                refinement_window: self.refinement_window.unwrap_or_default(),
             };
             ensure!(
                 stations.insert(station, selection).is_none(),
@@ -103,14 +108,17 @@ impl StationTriplet {
         &self,
         producer: ProducerIdentity,
     ) -> Result<DevelopmentStationProcessor> {
-        Ok(DevelopmentStationProcessor::new_with_triplet_phase_history(
+        let mut config = StationProcessorConfig::unselected();
+        config.phase_history_window_nanos = self.phase_history_window_nanos;
+        config.refinement.window_position = self.refinement_window;
+        Ok(DevelopmentStationProcessor::new_with_triplet_processing(
             producer,
             self.triplet.clone(),
             self.release,
             self.maximum_wait_nanos,
             self.response,
             self.detector,
-            self.phase_history_window_nanos,
+            config,
         )?)
     }
 

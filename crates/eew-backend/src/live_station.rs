@@ -15,12 +15,15 @@ use eew_detect::{baer_kradolfer, recursive_sta_lta};
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
 use eew_station::{
     FrameOutcome, FrameResetReason, StationError, StationFrameDiagnostics, StationProcessor,
-    StationProcessorConfig, StationProcessorStatistics,
+    StationProcessorStatistics,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 type StationProcessorFor<D> = StationProcessor<D, fn(f64) -> Result<D, StationError>>;
+
+pub use eew_detect::refine::WindowPosition as RefinementWindowPosition;
+pub use eew_station::StationProcessorConfig;
 
 pub mod motion;
 pub mod nowcast;
@@ -258,13 +261,25 @@ pub struct DevelopmentStationProcessor {
 
 impl DevelopmentStationProcessor {
     pub fn new(producer: ProducerIdentity) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, false, None, TripletDetector::default(), None)
+        Self::new_profile(
+            producer,
+            false,
+            None,
+            TripletDetector::default(),
+            StationProcessorConfig::unselected(),
+        )
     }
 
     pub fn new_with_working_retirement(
         producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, true, None, TripletDetector::default(), None)
+        Self::new_profile(
+            producer,
+            true,
+            None,
+            TripletDetector::default(),
+            StationProcessorConfig::unselected(),
+        )
     }
 
     /// Uses the normal working physical pipeline with an explicit recorded triplet.
@@ -330,12 +345,35 @@ impl DevelopmentStationProcessor {
         detector: TripletDetector,
         phase_history_window_nanos: Option<NonZeroU64>,
     ) -> Result<Self, crate::BackendError> {
+        let mut config = StationProcessorConfig::unselected();
+        config.phase_history_window_nanos = phase_history_window_nanos;
+        Self::new_with_triplet_processing(
+            producer,
+            triplet,
+            release,
+            maximum_wait_nanos,
+            response,
+            detector,
+            config,
+        )
+    }
+
+    /// Uses the caller's declared station settings on the physical triplet.
+    pub fn new_with_triplet_processing(
+        producer: ProducerIdentity,
+        triplet: eew_core::DeclaredComponentTriplet,
+        release: eew_core::TripletRelease,
+        maximum_wait_nanos: u64,
+        response: RecordedTripletResponse,
+        detector: TripletDetector,
+        station_config: StationProcessorConfig,
+    ) -> Result<Self, crate::BackendError> {
         Self::new_profile(
             producer,
             true,
             Some((triplet, release, maximum_wait_nanos, response)),
             detector,
-            phase_history_window_nanos,
+            station_config,
         )
     }
 
@@ -349,12 +387,10 @@ impl DevelopmentStationProcessor {
             RecordedTripletResponse,
         )>,
         detector: TripletDetector,
-        phase_history_window_nanos: Option<NonZeroU64>,
+        station_config: StationProcessorConfig,
     ) -> Result<Self, crate::BackendError> {
         let declared_triplet = selection.is_some();
         let mut config = development_input_config()?;
-        let mut station_config = StationProcessorConfig::unselected();
-        station_config.phase_history_window_nanos = phase_history_window_nanos;
         let mut policy = eew_core::ComponentReleasePolicy::Deadline;
         let mut pipeline = None;
         let bytes = if let Some((triplet, release, wait, response)) = selection {

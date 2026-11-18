@@ -7,6 +7,7 @@ use eew_detect::{
     polarization::{Polarization, Unavailable},
     refine, s_pick,
 };
+use eew_domain::UtcTimestamp;
 use serde::Serialize;
 
 use crate::FrameResetReason;
@@ -29,6 +30,9 @@ pub struct StationFrameDiagnostics {
     /// Empty frames retain their earlier serialized diagnostic shape.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pick_assessments: Vec<PickAssessment>,
+    /// Original measurements for every candidate that reached AIC scoring.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refinement_assessments: Vec<RefinementAssessment>,
 }
 
 impl Default for StationFrameDiagnostics {
@@ -40,6 +44,7 @@ impl Default for StationFrameDiagnostics {
             deferred_picks: Vec::new(),
             discarded_pending_candidates: Vec::new(),
             pick_assessments: Vec::new(),
+            refinement_assessments: Vec::new(),
         }
     }
 }
@@ -155,6 +160,21 @@ pub struct DeferredPick {
 pub struct DiscardedPendingCandidate {
     pub candidate_id: String,
     pub reset_reason: FrameResetReason,
+}
+
+/// The score search and frame-end polarization from the same candidate review.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RefinementAssessment {
+    pub candidate_id: String,
+    pub first_crossing_index: u64,
+    pub first_crossing_utc: UtcTimestamp,
+    pub window: refine::ScoredWindow,
+    pub window_first_utc: UtcTimestamp,
+    pub window_last_utc: UtcTimestamp,
+    pub winning_utc: UtcTimestamp,
+    pub polarization: Result<Polarization, Unavailable>,
+    /// Rectilinearity, horizontality and horizontal energy fraction.
+    pub polarization_bits_le: Option<[[u8; 8]; 3]>,
 }
 
 /// Actual phase-assessment arguments, not a phase correctness label.

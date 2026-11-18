@@ -40,8 +40,8 @@ mod qualified_count;
 
 pub use diagnostics::{
     DeclinedPick, DeferredPick, DetectorObservationRange, DetectorSampleObservation,
-    DiscardedPendingCandidate, PickAssessment, PickRefusal, RefusalNumericBits,
-    STATION_FRAME_DIAGNOSTICS_SCHEMA, StationFrameDiagnostics,
+    DiscardedPendingCandidate, PickAssessment, PickRefusal, RefinementAssessment,
+    RefusalNumericBits, STATION_FRAME_DIAGNOSTICS_SCHEMA, StationFrameDiagnostics,
 };
 
 pub use qualified_count::{
@@ -216,7 +216,10 @@ impl StationProcessorConfig {
                 s_pick::PICKER,
                 s_pick::PICKER_VERSION,
             ),
-            (refine::METHOD, refine::METHOD_VERSION),
+            (
+                refine::METHOD,
+                self.refinement.window_position.method_version(),
+            ),
             configuration,
         ))
         .map_err(|error| StationError::IdentitySerialization {
@@ -450,10 +453,11 @@ struct EnergyRing {
     next: usize,
     filled: usize,
     latest_index: u64,
+    assessment_capacity: usize,
 }
 
 impl EnergyRing {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, assessment_capacity: usize) -> Self {
         let capacity = capacity.max(3);
         Self {
             vertical: vec![0.0; capacity],
@@ -462,6 +466,7 @@ impl EnergyRing {
             next: 0,
             filled: 0,
             latest_index: 0,
+            assessment_capacity,
         }
     }
 
@@ -492,6 +497,12 @@ impl EnergyRing {
         self.latest_index.saturating_sub(retained)
     }
 
+    fn assessment_start_index(&self) -> u64 {
+        let retained = u64::try_from(self.filled.min(self.assessment_capacity).saturating_sub(1))
+            .unwrap_or(u64::MAX);
+        self.latest_index.saturating_sub(retained)
+    }
+
     fn time_at(&self, index: u64) -> Result<UtcTimestamp, StationError> {
         if self.filled == 0 || index < self.oldest_index() || index > self.latest_index {
             return Err(StationError::UnretainedSourceTime { index });
@@ -512,7 +523,9 @@ impl EnergyRing {
     /// Returns `None` when either side is empty: a growth ratio computed from
     /// no samples is a number with no measurement behind it.
     fn split_energy(&self, split_index: u64) -> Option<(f64, f64, f64, f64)> {
-        if self.filled == 0 || split_index <= self.oldest_index() || split_index > self.latest_index
+        if self.filled == 0
+            || split_index <= self.assessment_start_index()
+            || split_index > self.latest_index
         {
             return None;
         }
@@ -520,7 +533,7 @@ impl EnergyRing {
         let start = if self.filled < capacity { 0 } else { self.next };
         let mut before = (0.0_f64, 0.0_f64, 0_u32);
         let mut after = (0.0_f64, 0.0_f64, 0_u32);
-        for offset in 0..self.filled {
+        for offset in self.filled.saturating_sub(self.assessment_capacity)..self.filled {
             let slot = (start + offset) % capacity;
             let index = self.oldest_index().saturating_add(offset as u64);
             let bucket = if index < split_index {
@@ -1160,9 +1173,18 @@ where
         };
         let pending = std::mem::take(&mut station.pending);
         for candidate in pending {
-            let refinement = station
-                .refinement
-                .refine(&self.config.refinement, candidate.first_crossing_index);
+            let mut scored = None;
+            let refinement = if diagnostics.is_some() {
+                station.refinement.refine_with_assessment(
+                    &self.config.refinement,
+                    candidate.first_crossing_index,
+                    |assessment| scored = Some(assessment),
+                )
+            } else {
+                station
+                    .refinement
+                    .refine(&self.config.refinement, candidate.first_crossing_index)
+            };
             if let Err(refusal @ refine::Refused::WindowIncomplete { .. }) = refinement {
                 // Not a decision yet. The observation wait has not elapsed, and
                 // saying how much is left is more useful than a guess.
@@ -1177,6 +1199,28 @@ where
             }
 
             let polarization = station.covariance.measure();
+            if let (Some(diagnostics), Some(window)) = (diagnostics.as_mut(), scored) {
+                diagnostics
+                    .refinement_assessments
+                    .push(RefinementAssessment {
+                        candidate_id: candidate.candidate_id.clone(),
+                        first_crossing_index: candidate.first_crossing_index,
+                        first_crossing_utc: candidate.first_crossing_utc,
+                        window,
+                        window_first_utc: station.energy.time_at(window.first_index)?,
+                        window_last_utc: station.energy.time_at(window.last_index)?,
+                        winning_utc: station.energy.time_at(window.winning_index)?,
+                        polarization,
+                        polarization_bits_le: polarization.as_ref().ok().map(|p| {
+                            [
+                                p.rectilinearity,
+                                p.horizontality,
+                                p.horizontal_energy_fraction,
+                            ]
+                            .map(f64::to_le_bytes)
+                        }),
+                    });
+            }
             let evolution = station
                 .energy
                 .split_energy(candidate.first_crossing_index)
@@ -1236,7 +1280,7 @@ where
                             },
                             first_crossing_index: candidate.first_crossing_index,
                             refined_onset_index: determination.refinement.onset_index,
-                            energy_start_index: station.energy.oldest_index(),
+                            energy_start_index: station.energy.assessment_start_index(),
                             energy_end_index_inclusive: station.energy.latest_index,
                             polarization,
                             amplitude_evolution: evolution,
@@ -1427,7 +1471,7 @@ fn build_pick(
             threshold_basis: Some(determination.threshold_basis),
             refiner: Some(RefinerIdentity {
                 algorithm: refine::METHOD.to_owned(),
-                algorithm_version: refine::METHOD_VERSION.to_owned(),
+                algorithm_version: refinement.window_position.method_version().to_owned(),
                 configuration_version: refinement.version.clone(),
                 threshold_basis: Some(refinement.basis),
             }),
@@ -1505,12 +1549,13 @@ impl<D: CandidateDetector> StationState<D> {
                 }
             })?;
         let capacity = refinement.capacity();
+        let (pre, post) = refinement.capacities();
         Ok(Self {
             detector,
             configuration_sha256,
             refinement,
             covariance,
-            energy: EnergyRing::new(capacity),
+            energy: EnergyRing::new(capacity, (pre + post).max(3)),
             sample_index: 0,
             state_start_utc: None,
             next_expected_utc: None,
@@ -2134,7 +2179,7 @@ mod tests {
 
     #[test]
     fn retained_source_times_follow_ring_wrap_and_reset_without_extrapolation() {
-        let mut ring = EnergyRing::new(3);
+        let mut ring = EnergyRing::new(3, 3);
         for index in 0..5 {
             let time = UtcTimestamp::from_unix_nanos(
                 1_000

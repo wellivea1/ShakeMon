@@ -1194,6 +1194,23 @@ fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result
         report["stations"][0]["processing"]["configuration_sha256"],
         alternate_hash
     );
+    let bounded_hash = report["stations"][0]["processing"]["configuration_sha256"].clone();
+    header["native_station_assembly"]["refinement_window"] = json!("crossing_aligned");
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    let aligned = run_series(&path, &root.join("aligned-refinement"), producer()?)?;
+    assert_eq!(
+        aligned["native_station_assembly"],
+        header["native_station_assembly"]
+    );
+    assert_eq!(aligned["stations"][0]["processing"]["records_consumed"], 36);
+    assert_ne!(
+        aligned["stations"][0]["processing"]["configuration_sha256"],
+        bounded_hash
+    );
+    header["native_station_assembly"]
+        .as_object_mut()
+        .ok_or("native station assembly")?
+        .remove("refinement_window");
     header["native_station_assembly"]["phase_history_window_nanos"] = json!(0);
     fs::write(&path, format!("{header}\n{tail}"))?;
     assert!(run_series(&path, &root.join("zero-phase-window"), producer()?).is_err());

@@ -524,6 +524,23 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
         assert_eq!(diagnostic.pick_assessments.len(), actual.picks().len());
         for (assessment, pick) in diagnostic.pick_assessments.iter().zip(actual.picks()) {
             assert_eq!(assessment.candidate_id, pick.candidate_id);
+            let scored = diagnostic
+                .refinement_assessments
+                .iter()
+                .find(|scored| scored.candidate_id == pick.candidate_id)
+                .ok_or("accepted fixture pick has no scored refiner window")?;
+            assert_eq!(scored.window.winning_index, assessment.refined_onset_index);
+            assert_eq!(scored.winning_utc, pick.onset_utc);
+            assert_eq!(scored.polarization_bits_le, assessment.polarization_bits_le);
+            assert_eq!(
+                scored.window.numeric_bits_le,
+                [
+                    scored.window.criterion,
+                    scored.window.before_variance,
+                    scored.window.following_variance
+                ]
+                .map(f64::to_le_bytes)
+            );
             assert_eq!(assessment.family, pick.family);
             assert_eq!(assessment.picker, pick.picker.algorithm);
             assert_eq!(assessment.polarization, covariance.measure());
