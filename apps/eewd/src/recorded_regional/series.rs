@@ -1,6 +1,7 @@
 //! Run one recorded regional host across independently pinned, bounded files.
 
 mod capture_epoch;
+mod loss_journal;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -61,6 +62,8 @@ enum IndexEntry {
         sha256: String,
         #[serde(default)]
         closed_capture_epochs: BTreeMap<String, capture_epoch::Pin>,
+        #[serde(default)]
+        observed_loss_journal: Option<loss_journal::Pin>,
         #[serde(default)]
         lost_connections: Vec<String>,
         #[serde(default)]
@@ -202,6 +205,7 @@ pub fn run_series_from_reader(
                 path,
                 sha256,
                 closed_capture_epochs,
+                observed_loss_journal,
                 mut lost_connections,
                 replacements,
                 clock_advances,
@@ -300,6 +304,13 @@ pub fn run_series_from_reader(
                     *closed_epoch_mode.get_or_insert(sealed) == sealed,
                     "closed capture epoch pins must cover the entire recorded series"
                 );
+                ensure!(
+                    observed_loss_journal.is_none() || sealed,
+                    "observed loss journal requires closed capture epoch pins"
+                );
+                let loss_journal = observed_loss_journal
+                    .map(|pin| loss_journal::OriginalLossJournal::open(pin, &cfg))
+                    .transpose()?;
                 let capture_epoch::VerifiedEpochs {
                     rows: epoch_rows,
                     changed: changed_sessions,
@@ -310,6 +321,7 @@ pub fn run_series_from_reader(
                         &storages,
                         &closed_capture_epochs,
                         &mut previous_epochs,
+                        loss_journal.as_ref(),
                     )?
                 } else {
                     capture_epoch::VerifiedEpochs::default()
@@ -337,6 +349,15 @@ pub fn run_series_from_reader(
                     "clock_boundary": "authored processing clocks; original transport stamps retained",
                     "warning_capability": false,
                 });
+                if let Some(journal) = loss_journal {
+                    header["clock_boundary"] = json!(
+                        "original host receipt and observed transport-loss clocks, with unqualified UTC"
+                    );
+                    header["observed_loss_journal"] = json!({
+                        "run_result_sha256":journal.run_sha256,
+                        "journal_sha256":journal.journal_sha256,
+                    });
+                }
                 if allow_cold_failover {
                     header["cold_failover_policy"] = json!("explicit_cold_replacement_v1");
                 }
@@ -421,12 +442,14 @@ pub fn run_series_from_reader(
                 }
                 let mut advances = clock_advances.into_iter().peekable();
                 for (index, delivery) in cfg.deliveries.iter().enumerate() {
-                    if let Some(boundary) = session_boundaries.get(&index) {
-                        let reading = delivery.processing_clock;
+                    for boundary in session_boundaries.get(&index).into_iter().flatten() {
+                        let reading = boundary
+                            .original_observation
+                            .map_or(delivery.processing_clock, |(reading, _)| reading);
                         host.advance_clock(reading.monotonic)?;
                         let affected = record_connection_loss(
                             host,
-                            &delivery.connection,
+                            &boundary.connection,
                             reading,
                             native_station_motion.is_some(),
                             LossCause::WithinClosedCapture(boundary),
@@ -443,7 +466,7 @@ pub fn run_series_from_reader(
                                 &mut file,
                             )?;
                         }
-                        invalidate_connection(host, &delivery.connection)?;
+                        invalidate_connection(host, &boundary.connection)?;
                     }
                     host.deliver_one(delivery, &storages, &snapshots, &mut file)?;
                     while let Some(advance) =
@@ -531,7 +554,12 @@ fn record_connection_loss(
         loss["evidence_class"] = json!("component_only");
     }
     let count_cause = if let LossCause::WithinClosedCapture(boundary) = cause {
-        loss["boundary_basis"] = json!("first_verified_receipt_in_new_session");
+        if let Some((_, line)) = boundary.original_observation {
+            loss["boundary_basis"] = json!("original_host_loss_observation");
+            loss["original_journal_line"] = json!(line);
+        } else {
+            loss["boundary_basis"] = json!("first_verified_receipt_in_new_session");
+        }
         loss["original_receipt_boundary"] = serde_json::to_value(boundary)?;
         "original_transport_session_changed"
     } else {

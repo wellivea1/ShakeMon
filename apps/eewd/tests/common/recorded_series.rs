@@ -145,26 +145,44 @@ fn select_motion(base: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
 #[test]
 fn closed_capture_epochs_reset_only_the_connection_that_changed_sessions()
 -> Result<(), Box<dyn Error>> {
-    closed_capture_epoch_case(false)
+    closed_capture_epoch_case(ClosedCaptureBoundary::BetweenRuns)
 }
 
 #[test]
 fn closed_capture_reconnect_resets_the_route_at_its_first_successor_receipt()
 -> Result<(), Box<dyn Error>> {
-    closed_capture_epoch_case(true)
+    closed_capture_epoch_case(ClosedCaptureBoundary::SuccessorReceipt)
 }
 
-fn closed_capture_epoch_case(reconnect_within_root: bool) -> Result<(), Box<dyn Error>> {
+#[test]
+fn closed_capture_loss_journal_resets_at_the_original_host_observation()
+-> Result<(), Box<dyn Error>> {
+    closed_capture_epoch_case(ClosedCaptureBoundary::ObservedJournal)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ClosedCaptureBoundary {
+    BetweenRuns,
+    SuccessorReceipt,
+    ObservedJournal,
+}
+
+fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
+    let reconnect_within_root = boundary != ClosedCaptureBoundary::BetweenRuns;
+    let config = br#"{"authored_fixture":true}"#;
+    let descriptor_sha256 = format!("{:x}", Sha256::digest(config));
     let xml = metadata("2000", "Authored closed capture epochs");
     let xml_path = temp.path().join("original.xml");
     fs::write(&xml_path, &xml)?;
     let mut segments = Vec::new();
     for epoch in 0..2_u32 {
+        let observed_journal = boundary == ClosedCaptureBoundary::ObservedJournal && epoch == 0;
         let mut connections = Vec::new();
         let mut stations = Vec::new();
         let mut deliveries = Vec::new();
         let mut pins = json!({});
+        let mut connection_results = Vec::new();
         for (id, station, session) in [
             (
                 "a",
@@ -194,6 +212,11 @@ fn closed_capture_epoch_case(reconnect_within_root: bool) -> Result<(), Box<dyn 
             for second in epoch * 3..(epoch + 1) * 3 {
                 for (channel_index, channel) in CHANNELS.iter().enumerate() {
                     let sequence = u64::from(second) * 3 + u64::try_from(channel_index)? + 1;
+                    let receipt_nanos = if boundary == ClosedCaptureBoundary::ObservedJournal {
+                        sequence * 10 + if id == "b" { 5 } else { 0 }
+                    } else {
+                        sequence
+                    };
                     let packet = capture_at(
                         &storage,
                         id,
@@ -205,16 +228,20 @@ fn closed_capture_epoch_case(reconnect_within_root: bool) -> Result<(), Box<dyn 
                         } else {
                             session
                         },
-                        sequence,
+                        receipt_nanos,
                     )?;
+                    let processing = if observed_journal {
+                        clock(receipt_nanos)?
+                    } else {
+                        clock(u64::from(second) * 1_000_000_000 + 10)?
+                    };
                     deliveries.push(json!({
                         "connection":id, "manifest_file":packet.receipt().manifest_file,
                         "manifest_sha256":packet.receipt().manifest_sha256, "metadata_index":0,
-                        "processing_clock":clock(u64::from(second) * 1_000_000_000 + 10)?,
+                        "processing_clock":processing,
                     }));
                 }
             }
-            let config = br#"{"authored_fixture":true}"#;
             let profile = b"# authored capture fixture";
             fs::write(root.join("regional-config.json"), config)?;
             fs::write(root.join("station-profile-0.toml"), profile)?;
@@ -223,23 +250,25 @@ fn closed_capture_epoch_case(reconnect_within_root: bool) -> Result<(), Box<dyn 
                 "execution_mode":"development_regional_provider", "started_at":clock(u64::from(epoch))?,
                 "endpoint_id":format!("seedlink4+plaintext://{id}.invalid:18000"),
                 "subscriptions":[{"station":format!("XF_{station}"),"selectors":selectors}],
-                "descriptor_sha256":format!("{:x}", Sha256::digest(config)),
+                "descriptor_sha256":descriptor_sha256,
                 "original_profile_sha256":[format!("{:x}", Sha256::digest(profile))], "warning_capability":false,
             }))?;
-            let closed = serde_json::to_vec(&json!({
+            let closed_result = json!({
                 "connection":id, "failure":null, "unresolved_complete_frames":0, "original_profiles":1,
                 "read_back_verified_records":9,
                 "observations":{"captured_frames":9,"connection_attempts":1 + u64::from(reconnect),
                     "transport_failures":u64::from(reconnect)},
                 "acquisition":{"captured_frames":9,"warning_capability":false,
                     "reconnects_scheduled":u64::from(reconnect)},
-            }))?;
+            });
+            let closed = serde_json::to_vec(&closed_result)?;
             fs::write(root.join("start.json"), &started)?;
             fs::write(root.join("connection-result.json"), &closed)?;
             pins[id] = json!({
                 "start_sha256":format!("{:x}", Sha256::digest(started)),
                 "result_sha256":format!("{:x}", Sha256::digest(closed)),
             });
+            connection_results.push(closed_result);
         }
         deliveries.sort_by_key(|row| row["processing_clock"]["monotonic"].as_u64());
         let descriptor = json!({
@@ -252,6 +281,32 @@ fn closed_capture_epoch_case(reconnect_within_root: bool) -> Result<(), Box<dyn 
         });
         let mut segment = pin(&temp.path().join(format!("{epoch}.json")), &descriptor)?;
         segment["closed_capture_epochs"] = pins;
+        if observed_journal {
+            let regional_root = temp.path().join("a-0");
+            let journal = format!(
+                "{}\n{}\n{}\n",
+                json!({"record_type":"header","warning_capability":false,
+                    "started_at":clock(0)?,"descriptor_sha256":descriptor_sha256}),
+                json!({"record_type":"capture_event","connection":"a",
+                    "capture_event":{"event":"transport_failure","session_id":"a-first"},
+                    "loss_observed_at":clock(63)?,"sample_loss":"unknown"}),
+                json!({"record_type":"finalization","warning_capability":false,
+                    "completed_at":clock(100)?,"authority_failure":null}),
+            );
+            fs::write(regional_root.join("regional.jsonl"), &journal)?;
+            let regional_result = serde_json::to_vec(&json!({
+                "status":"stopped", "execution_mode":"development_regional_provider",
+                "warning_capability":false,"authority_failure":null,"started_at":clock(0)?,
+                "completed_at":clock(100)?,"descriptor_sha256":descriptor_sha256,
+                "connections":connection_results,"journal":{"failure":null,
+                    "bytes_written":journal.len(),"lines_written":3,
+                    "sha256":format!("{:x}", Sha256::digest(journal.as_bytes()))},
+            }))?;
+            let path = regional_root.join("result.json");
+            fs::write(&path, &regional_result)?;
+            segment["observed_loss_journal"] =
+                json!({"result":path,"sha256":format!("{:x}", Sha256::digest(&regional_result))});
+        }
         segments.push(segment);
     }
     segments.push(json!({"record_type":"finish","processing_clock":clock(10_000_000_000)?}));
@@ -280,6 +335,36 @@ fn closed_capture_epoch_case(reconnect_within_root: bool) -> Result<(), Box<dyn 
             .try_into()
             .map_err(|_| "expected one loss")?;
         let (at, loss) = loss;
+        if boundary == ClosedCaptureBoundary::ObservedJournal {
+            assert_eq!(loss["boundary_basis"], "original_host_loss_observation");
+            assert_eq!(loss["original_journal_line"], 2);
+            assert_eq!(loss["processing_clock"], serde_json::to_value(clock(63)?)?);
+            assert_eq!(loss["connection"], "a");
+            assert_eq!(loss["sample_loss"], "unknown");
+            assert_eq!(first[at - 1]["normalization"]["transport_sequence"], 6);
+            assert_eq!(first[at - 1]["connection"], "a");
+            assert_eq!(first[at + 1]["connection"], "b");
+            assert_eq!(first[at + 1]["disposition"], "processed");
+            assert_eq!(first[at + 2]["connection"], "a");
+            assert_eq!(first[at + 2]["normalization"]["transport_sequence"], 7);
+            assert_eq!(
+                loss["affected_stations"],
+                json!([{"network":"XF","station":STATIONS[0]}])
+            );
+            let journal_path = temp.path().join("a-0/regional.jsonl");
+            let journal = fs::read_to_string(&journal_path)?;
+            let forged = journal.replace("\"monotonic\":63", "\"monotonic\":64");
+            assert_ne!(journal, forged);
+            fs::write(journal_path, forged)?;
+            let refused = temp.path().join("altered-journal");
+            assert!(
+                run_series(&recorded, &refused, producer()?).is_err_and(|error| error
+                    .to_string()
+                    .contains("journal digest or counts differ"))
+            );
+            assert!(!refused.join("segment-00000000.jsonl").exists());
+            return Ok(());
+        }
         assert_eq!(at, 14);
         assert_eq!(loss["connection"], "a");
         assert_eq!(loss["sample_loss"], "unknown");

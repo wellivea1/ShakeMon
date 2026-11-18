@@ -4,11 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use eew_capture::{CaptureStorage, verify_manifest_file};
+use eew_core::ClockReading;
 use eew_domain::{MonotonicTimestamp, TransportSessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{MAX_DESCRIPTOR_BYTES, RecordedRegionalConfig, hash, read_bounded};
+use super::{
+    MAX_DESCRIPTOR_BYTES, RecordedRegionalConfig, hash, loss_journal::OriginalLossJournal,
+    read_bounded,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,11 +32,15 @@ pub(super) struct Epoch {
 pub(super) struct VerifiedEpochs {
     pub(super) rows: Vec<Value>,
     pub(super) changed: BTreeSet<String>,
-    pub(super) session_boundaries: BTreeMap<usize, SessionBoundary>,
+    pub(super) session_boundaries: BTreeMap<usize, Vec<SessionBoundary>>,
 }
 
 #[derive(Serialize)]
 pub(super) struct SessionBoundary {
+    #[serde(skip)]
+    pub(super) connection: String,
+    #[serde(skip)]
+    pub(super) original_observation: Option<(ClockReading, u64)>,
     prior_session: TransportSessionId,
     original_session: TransportSessionId,
     prior_receipt_monotonic: MonotonicTimestamp,
@@ -44,6 +52,7 @@ pub(super) fn verify(
     storages: &BTreeMap<String, Box<dyn CaptureStorage>>,
     pins: &BTreeMap<String, Pin>,
     previous: &mut BTreeMap<String, Epoch>,
+    journal: Option<&OriginalLossJournal>,
 ) -> Result<VerifiedEpochs> {
     let delivered: BTreeSet<_> = config
         .deliveries
@@ -76,6 +85,9 @@ pub(super) fn verify(
         );
         let start: Value = serde_json::from_slice(&start_bytes)?;
         let result: Value = serde_json::from_slice(&result_bytes)?;
+        if let Some(journal) = journal {
+            journal.verify_connection(&start, &result)?;
+        }
         let profiles = start["original_profile_sha256"]
             .as_array()
             .context("missing original station profiles")?;
@@ -148,6 +160,13 @@ pub(super) fn verify(
             objects.insert(receipt.chunk_file.clone());
             let session = identity.session();
             let arrival = raw.arrival_monotonic();
+            if journal.is_some() {
+                ensure!(
+                    delivery.processing_clock.monotonic == arrival
+                        && delivery.processing_clock.utc == raw.arrival_utc(),
+                    "loss journal replay requires the original receipt reading for every delivery"
+                );
+            }
             if let Some((prior, previous_arrival)) = &last {
                 ensure!(
                     *previous_arrival <= arrival,
@@ -158,15 +177,32 @@ pub(super) fn verify(
                         *previous_arrival < arrival && sessions.insert(session.clone()),
                         "closed capture transport session repeats or has an ambiguous boundary"
                     );
-                    verified_epochs.session_boundaries.insert(
-                        index,
-                        SessionBoundary {
+                    let original_observation = journal
+                        .map(|journal| journal.loss(&connection.id, prior.as_str()))
+                        .transpose()?;
+                    let apply_at = if let Some((observed, _)) = original_observation {
+                        ensure!(
+                            *previous_arrival < observed.monotonic && observed.monotonic <= arrival,
+                            "original loss observation is outside its verified receipt boundary"
+                        );
+                        config.deliveries.partition_point(|delivery| {
+                            delivery.processing_clock.monotonic < observed.monotonic
+                        })
+                    } else {
+                        index
+                    };
+                    verified_epochs
+                        .session_boundaries
+                        .entry(apply_at)
+                        .or_default()
+                        .push(SessionBoundary {
+                            connection: connection.id.clone(),
+                            original_observation,
                             prior_session: prior.clone(),
                             original_session: session.clone(),
                             prior_receipt_monotonic: *previous_arrival,
                             next_receipt_monotonic: arrival,
-                        },
-                    );
+                        });
                 }
             } else {
                 sessions.insert(session.clone());
@@ -232,6 +268,13 @@ pub(super) fn verify(
                 result_sha256: pin.result_sha256.clone(),
             },
         );
+    }
+    for boundaries in verified_epochs.session_boundaries.values_mut() {
+        boundaries.sort_by_key(|boundary| {
+            boundary
+                .original_observation
+                .map(|(reading, line)| (reading.monotonic, line))
+        });
     }
     Ok(verified_epochs)
 }

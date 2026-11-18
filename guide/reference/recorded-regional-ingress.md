@@ -180,6 +180,17 @@ for the additional sessions. Replay places the reset immediately before the
 first verified record in each successor session, at that delivery's authored
 processing time. It reports the original receipt clocks on either side and
 leaves the time and amount of sample loss unknown.
+
+For an internally reconnected capture with a synced flat journal, a segment
+can also provide `"observed_loss_journal": {"result": "ABSOLUTE_RESULT_PATH",
+"sha256": "ORIGINAL_RESULT_SHA256"}` alongside its capture pins. Set every
+delivery's clock to the original receipt reading. The reader verifies the
+stopped result, its journal digest and counts, and the pinned connections'
+membership in that run. It applies each verified reconnect's reset at the
+journaled host observation, including when another connection delivers
+between the loss observation and the first successor receipt. The replay
+preserves the host clock domain. Source-clock and warning latency
+qualification require separate evidence.
 The original receipt clocks and the authored series processing clock have
 separate roles. The command only reads the stopped captures.
 

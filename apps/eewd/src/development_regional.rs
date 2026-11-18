@@ -69,10 +69,10 @@ pub const DEVELOPMENT_REGIONAL_SCHEMA: &str = "eew.development-regional/1";
 const MAX_CONNECTIONS: usize = 8;
 const MAX_PROFILES: usize = 128;
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
-const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const JOURNAL_QUEUE_CAPACITY: usize = 128;
-const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
-const MAX_JOURNAL_LINE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_JOURNAL_LINE_BYTES: usize = 8 * 1024 * 1024;
 const SCIENTIFIC_WORKERS: usize = 2;
 
 #[derive(Deserialize)]
