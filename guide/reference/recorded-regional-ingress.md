@@ -300,7 +300,11 @@ a verified cold replacement. A partial head waits for more input or its original
 deadline. An expired later window can force that older head to close first.
 The comparison journals each frame's release reason, first observation,
 deadline and window identity. The row's processing clock records when the
-caller actually serviced that release. Loss, finish and cold replacement
+caller actually serviced that release. To exercise expiry when a station goes
+quiet, supply a segment `clock_advances` entry at the intended monotonic
+deadline, with the number of deliveries already observed. A packet-driven
+replay can service an expired window on a later tick.
+Loss, finish and cold replacement
 continue to use their existing explicit boundaries.
 
 The count processor consumes the selected connection's verified vertical
