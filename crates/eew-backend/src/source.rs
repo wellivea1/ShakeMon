@@ -138,6 +138,11 @@ fn configuration_hash(config: &HistoricalSourceConfig) -> ContentHash {
         eew_source::SearchStrategy::RefineSeedBeamV1 => {
             hash.update(b"eew-source-development-interpreted-config/2\0refine_seed_beam_v1\0");
         }
+        eew_source::SearchStrategy::RevalidatePreviousFitsV1 => {
+            hash.update(
+                b"eew-source-development-interpreted-config/3\0revalidate_previous_fits_v1\0",
+            );
+        }
     }
     let f = &config.fitting;
     let g = &f.grid;
@@ -401,6 +406,20 @@ fn pinned_lineage(
 }
 
 impl<'a> Run<'a> {
+    fn associate_current(
+        &self,
+        fitting: &SourceConfig,
+        deadline: Option<Instant>,
+    ) -> Result<eew_source::AssociationResult, eew_source::SourceError> {
+        let previous =
+            if fitting.search_strategy == eew_source::SearchStrategy::RevalidatePreviousFitsV1 {
+                self.active.values().map(|track| &track.fit).collect()
+            } else {
+                Vec::new()
+            };
+        eew_source::associate_with_previous(&self.observations, fitting, &previous, deadline)
+    }
+
     fn new(
         config: &'a HistoricalSourceConfig,
         descriptor: &'a HistoricalSession,
@@ -1457,7 +1476,20 @@ fn execute_timeline(
         if state.observations.len() > config.fitting.maximum_observations {
             return Err(error("source observation capacity exceeded"));
         }
-        let result = eew_source::associate(&state.observations, &config.fitting).map_err(error)?;
+        let deadline = if config.fitting.search_strategy
+            == eew_source::SearchStrategy::RevalidatePreviousFitsV1
+        {
+            Some(
+                started
+                    .checked_add(Duration::from_secs(60))
+                    .ok_or_else(|| error("historical source preparation deadline overflow"))?,
+            )
+        } else {
+            None
+        };
+        let result = state
+            .associate_current(&config.fitting, deadline)
+            .map_err(error)?;
         state.output.summary.evaluations = state
             .output
             .summary
@@ -1540,6 +1572,11 @@ mod tests {
         assert_ne!(configuration_hash(&config), with_depths);
         config.fitting.additional_depths_km.clear();
         assert_eq!(configuration_hash(&config), legacy);
+        config.fitting.search_strategy = eew_source::SearchStrategy::RevalidatePreviousFitsV1;
+        assert_ne!(configuration_hash(&config), legacy);
+        let restored: HistoricalSourceConfig =
+            serde_json::from_value(serde_json::to_value(&config)?)?;
+        assert_eq!(configuration_hash(&restored), configuration_hash(&config));
         Ok(())
     }
 

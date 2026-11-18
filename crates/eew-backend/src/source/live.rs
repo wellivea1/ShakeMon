@@ -1194,7 +1194,6 @@ impl Publisher {
         deadline: Instant,
     ) -> Result<eew_source::AssociationResult, crate::BackendError> {
         let config = &self.summary.config.source;
-        let summary = &mut self.state.output.summary;
         let fitting = &config.fitting;
         let mut limited;
         let fitting = if let Some(window) = &mut self.regional_work {
@@ -1203,18 +1202,20 @@ impl Publisher {
             limited.maximum_evaluations = maximum_evaluations;
             &limited
         } else {
-            if summary.updates >= config.maximum_updates {
+            if self.state.output.summary.updates >= config.maximum_updates {
                 return Err(capacity("live source update capacity"));
             }
             fitting
         };
-        let result =
-            eew_source::associate_with_deadline(&self.state.observations, fitting, deadline)
-                .map_err(|failure| match failure {
-                    eew_source::SourceError::CapacityExceeded
-                    | eew_source::SourceError::DeadlineExceeded => capacity(failure),
-                    _ => error(failure),
-                })?;
+        let result = self
+            .state
+            .associate_current(fitting, Some(deadline))
+            .map_err(|failure| match failure {
+                eew_source::SourceError::CapacityExceeded
+                | eew_source::SourceError::DeadlineExceeded => capacity(failure),
+                _ => error(failure),
+            })?;
+        let summary = &mut self.state.output.summary;
         summary.evaluations = summary
             .evaluations
             .checked_add(result.evaluations)

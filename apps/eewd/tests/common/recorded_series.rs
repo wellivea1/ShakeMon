@@ -865,6 +865,7 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     let mut declared_source = source_config();
     let depths = json!([5.0, 20.0]);
     declared_source["source"]["fitting"]["additional_depths_km"] = depths.clone();
+    declared_source["source"]["fitting"]["search_strategy"] = json!("revalidate_previous_fits_v1");
     let source_bytes = serde_json::to_vec_pretty(&declared_source)?;
     fs::write(&source_ref, &source_bytes)?;
     let sha = format!("{:x}", Sha256::digest(&source_bytes));
@@ -911,6 +912,10 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     assert_eq!(
         science["config"]["source"]["fitting"]["additional_depths_km"],
         depths
+    );
+    assert_eq!(
+        science["config"]["source"]["fitting"]["search_strategy"],
+        "revalidate_previous_fits_v1"
     );
     assert!(
         science["source"]["qualification"]

@@ -29,6 +29,8 @@ pub enum SearchStrategy {
     CoarseConsensusV1,
     /// A bounded exploratory beam may refine points that are not yet accepted.
     RefineSeedBeamV1,
+    /// Revalidate still-admitted support from earlier fits alongside the beam.
+    RevalidatePreviousFitsV1,
 }
 
 impl SearchStrategy {
@@ -527,7 +529,7 @@ fn fit_at_depth(
     deadline: Option<Instant>,
 ) -> Result<Option<RefinedCandidate>, SourceError> {
     let explore =
-        config.search_strategy == SearchStrategy::RefineSeedBeamV1 && config.refinement_rounds > 0;
+        config.search_strategy != SearchStrategy::CoarseConsensusV1 && config.refinement_rounds > 0;
     let coarse = search(
         (&config.grid, depth_km),
         observations,
@@ -586,6 +588,69 @@ fn fit_at_depth(
     Ok(Some(fit))
 }
 
+fn revalidate_previous_fit(
+    prior: &LocatedHypothesis,
+    observations: &[&Observation],
+    anchor: UtcTimestamp,
+    config: &SourceConfig,
+    evaluations: &mut u64,
+    deadline: Option<Instant>,
+) -> Result<Option<RefinedCandidate>, SourceError> {
+    let position = prior.hypocenter;
+    let depth = position.depth_km();
+    if !config.contains(&position)
+        || !(std::slice::from_ref(&config.fixed_depth_km).contains(&depth)
+            || config.additional_depths_km.contains(&depth))
+    {
+        return Ok(None);
+    }
+    let assigned: BTreeSet<_> = prior.observation_ids.iter().map(String::as_str).collect();
+    let still_available: BTreeSet<_> = observations
+        .iter()
+        .filter(|observation| assigned.contains(observation.id.as_str()))
+        .map(|observation| observation.station_id.as_str())
+        .collect();
+    if still_available.len() < config.minimum_stations {
+        return Ok(None);
+    }
+    if deadline.is_some_and(|cut| Instant::now() >= cut) {
+        return Err(SourceError::DeadlineExceeded);
+    }
+    let origins = inferred_origins(position, observations, anchor, config, evaluations)?;
+    let remaining_support: Vec<_> = origins
+        .iter()
+        .copied()
+        .filter(|&(_, index)| assigned.contains(observations[index].id.as_str()))
+        .collect();
+    let Some(mut candidate) = consensus(position, observations, &remaining_support, config) else {
+        return Ok(None);
+    };
+    if let Some(extended) = consensus(position, observations, &origins, config)
+        && extended
+            .indices
+            .iter()
+            .any(|&index| assigned.contains(observations[index].id.as_str()))
+        && better(&extended, &candidate)
+    {
+        candidate = extended;
+    }
+    let mut steps = (
+        (config.grid.max_latitude_deg() - config.grid.min_latitude_deg())
+            / f64::from(config.grid.rows()),
+        (config.grid.max_longitude_deg() - config.grid.min_longitude_deg())
+            / f64::from(config.grid.columns()),
+    );
+    for _ in 0..config.refinement_rounds {
+        steps.0 *= 2.0 / 11.0;
+        steps.1 *= 2.0 / 11.0;
+    }
+    Ok(Some(RefinedCandidate {
+        candidate,
+        steps,
+        rounds: config.refinement_rounds,
+    }))
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "rounded relative time is explicitly bounded to 1e14 ns and converted with checked UTC addition"
@@ -639,7 +704,7 @@ pub fn associate(
     observations: &[Observation],
     config: &SourceConfig,
 ) -> Result<AssociationResult, SourceError> {
-    associate_impl(observations, config, None)
+    associate_impl(observations, config, &[], None)
 }
 
 /// Same scientific operator, with cooperative grid/refinement deadline refusal.
@@ -648,19 +713,48 @@ pub fn associate_with_deadline(
     config: &SourceConfig,
     deadline: Instant,
 ) -> Result<AssociationResult, SourceError> {
-    associate_impl(observations, config, Some(deadline))
+    associate_impl(observations, config, &[], Some(deadline))
+}
+
+/// Compare fresh fits with candidates from the locator's own active fits.
+///
+/// Only `RevalidatePreviousFitsV1` may use previous fits. It recomputes the
+/// origin and residuals at each previous location using current observations.
+/// A previous fit must still have sufficient original support. The usual
+/// ranking, distance and work limits apply to the complete result.
+///
+/// # Errors
+/// Invalid configuration or exhausted work returns no partial result.
+pub fn associate_with_previous(
+    observations: &[Observation],
+    config: &SourceConfig,
+    previous: &[&LocatedHypothesis],
+    deadline: Option<Instant>,
+) -> Result<AssociationResult, SourceError> {
+    if !previous.is_empty() && config.search_strategy != SearchStrategy::RevalidatePreviousFitsV1 {
+        return Err(SourceError::InvalidConfig(
+            "previous fits require an explicit search strategy",
+        ));
+    }
+    associate_impl(observations, config, previous, deadline)
 }
 
 fn associate_impl(
     observations: &[Observation],
     config: &SourceConfig,
+    previous: &[&LocatedHypothesis],
     deadline: Option<Instant>,
 ) -> Result<AssociationResult, SourceError> {
     config.validate()?;
     if deadline.is_some_and(|cut| Instant::now() >= cut) {
         return Err(SourceError::DeadlineExceeded);
     }
-    if observations.len() > config.maximum_observations {
+    if observations.len() > config.maximum_observations
+        || previous.len() > config.maximum_hypotheses
+        || previous
+            .iter()
+            .any(|fit| fit.observation_ids.len() > config.maximum_observations)
+    {
         return Err(SourceError::CapacityExceeded);
     }
     let mut ids = BTreeSet::new();
@@ -717,6 +811,21 @@ fn associate_impl(
         {
             if let Some(fit) = fit_at_depth(
                 depth_km,
+                &available,
+                anchor,
+                config,
+                &mut result.evaluations,
+                deadline,
+            )? && best
+                .as_ref()
+                .is_none_or(|old| better(&fit.candidate, &old.candidate))
+            {
+                best = Some(fit);
+            }
+        }
+        for prior in previous {
+            if let Some(fit) = revalidate_previous_fit(
+                prior,
                 &available,
                 anchor,
                 config,

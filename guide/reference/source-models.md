@@ -50,6 +50,14 @@ The bounded search is a heuristic, not exhaustive coverage. An authored off-grid
 case demonstrates the repaired search behavior; it does not establish natural-
 event accuracy, false-event rates, calibration or an operational model choice.
 
+The `revalidate_previous_fits_v1` strategy also compares the locator's own
+active fits with fresh search results. At each previous position it recomputes
+origin and residuals from currently available observations and requires enough
+originally assigned stations to fit again. It then checks for compatible new
+arrivals at that position. Both candidates compete under the same support and
+residual ranking and use the shared work budget. The event lifecycle and
+geometry checks still apply to the winning result.
+
 ## Search declared depth candidates
 
 The `fitting` object can specify `additional_depths_km` alongside

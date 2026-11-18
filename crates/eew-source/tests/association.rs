@@ -5,7 +5,9 @@ use eew_products::{
     geometry::{GeoPoint, great_circle_km},
     grid::Grid,
 };
-use eew_source::{Observation, SearchStrategy, SourceConfig, SourceError, associate};
+use eew_source::{
+    Observation, SearchStrategy, SourceConfig, SourceError, associate, associate_with_previous,
+};
 use std::{collections::BTreeSet, error::Error};
 
 fn config() -> Result<SourceConfig, Box<dyn Error>> {
@@ -180,6 +182,77 @@ fn off_grid_case() -> Result<(SourceConfig, Vec<Observation>), Box<dyn Error>> {
     .take(4)
     .collect();
     Ok((config, data))
+}
+
+#[test]
+fn previous_fit_is_recomputed_with_current_support_and_shared_limits() -> Result<(), Box<dyn Error>>
+{
+    let (mut config, mut inputs) = off_grid_case()?;
+    let first = associate(&inputs, &config)?;
+    let previous = &first.hypotheses[0];
+    assert!(matches!(
+        associate_with_previous(&inputs, &config, &[previous], None),
+        Err(SourceError::InvalidConfig(_))
+    ));
+    config.search_strategy = SearchStrategy::RevalidatePreviousFitsV1;
+    // Isolate evaluation at the previous location from another local grid search.
+    config.refinement_rounds = 0;
+    assert!(associate(&inputs, &config)?.hypotheses.is_empty());
+    let extra = observations(
+        &config,
+        GeoPoint::new(35.0, -118.0, 10.0)?,
+        ORIGIN,
+        "off-grid",
+    )?
+    .into_iter()
+    .find(|observation| {
+        observation.station_id == inputs[0].station_id && observation.phase == Phase::S
+    })
+    .ok_or("authored phase on the same station")?;
+    inputs.push(extra);
+    let result = associate_with_previous(&inputs, &config, &[previous], None)?;
+    assert_eq!(result.hypotheses.len(), 1);
+    assert_eq!(result.hypotheses[0].hypocenter, previous.hypocenter);
+    assert_eq!(result.hypotheses[0].observation_ids.len(), 5);
+    assert_eq!(result.hypotheses[0].distinct_stations, 4);
+    assert_eq!(
+        result.evaluations,
+        associate(&inputs, &config)?.evaluations + 5
+    );
+
+    let mut capped = config.clone();
+    capped.maximum_evaluations = result.evaluations - 1;
+    assert_eq!(
+        associate_with_previous(&inputs, &capped, &[previous], None),
+        Err(SourceError::CapacityExceeded)
+    );
+    assert_eq!(
+        associate_with_previous(
+            &inputs,
+            &config,
+            &[previous],
+            Some(std::time::Instant::now())
+        ),
+        Err(SourceError::DeadlineExceeded)
+    );
+    let expired = inputs.remove(1);
+    assert!(
+        associate_with_previous(&inputs, &config, &[previous], None)?
+            .hypotheses
+            .is_empty(),
+        "expired support must not sustain the fit"
+    );
+    inputs.push(Observation {
+        onset_utc: UtcTimestamp::from_unix_nanos(ORIGIN + 48_000_000_000)?,
+        ..expired
+    });
+    assert!(
+        associate_with_previous(&inputs, &config, &[previous], None)?
+            .hypotheses
+            .is_empty(),
+        "current residuals must be recomputed"
+    );
+    Ok(())
 }
 
 #[test]
