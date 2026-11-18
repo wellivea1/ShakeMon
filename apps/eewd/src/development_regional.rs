@@ -10,6 +10,7 @@ mod derived;
 mod journal_segments;
 mod nowcast;
 mod observed_policy;
+mod site_arrivals;
 pub use observed_policy::replay_observed_policy;
 mod predecessor;
 pub(crate) mod raw_epochs;
@@ -114,6 +115,8 @@ pub struct RegionalConfig {
     verified_raw_capture_epochs: Option<raw_epochs::Layout>,
     #[serde(default)]
     verified_source: Option<SourceSelection>,
+    #[serde(default)]
+    verified_source_sites: Option<site_arrivals::Selection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
 }
@@ -2031,6 +2034,15 @@ pub async fn run_with_options(
         .map(|selection| selection.read().map(|bytes| (selection, bytes)))
         .transpose()?;
     ensure!(
+        config.verified_source_sites.is_none() || source_config.is_some(),
+        "verified source sites require a verified regional source"
+    );
+    let source_sites = config
+        .verified_source_sites
+        .as_ref()
+        .map(site_arrivals::Selection::read)
+        .transpose()?;
+    ensure!(
         predecessor.is_none() || working_retirement,
         "regional predecessor requires native working-state mode"
     );
@@ -2087,6 +2099,9 @@ pub async fn run_with_options(
         authority: authority.clone(),
     });
     let started_at = clock.now()?;
+    if let Some(sites) = &source_sites {
+        sites.validate_time(started_at)?;
+    }
     let observed_config = config
         .verified_observed_policy
         .as_ref()
@@ -2429,27 +2444,27 @@ pub async fn run_with_options(
             )
         })
         .transpose()?;
-    let regional_source = source_config
-        .as_ref()
-        .map(|(selection, bytes)| {
-            let bindings = crate::regional_station::station_detector_bindings(
-                runtimes
-                    .values()
-                    .flat_map(RegionalStationRuntime::detector_configurations),
-            )?;
-            source::start(
-                run_directory,
-                minimum_free,
-                producer.clone(),
-                selection,
-                bytes,
-                started_at,
-                bindings,
-                has_verified_triplets,
-                clock.clone(),
-            )
-        })
-        .transpose()?;
+    let regional_source = if let Some((selection, bytes)) = &source_config {
+        let bindings = crate::regional_station::station_detector_bindings(
+            runtimes
+                .values()
+                .flat_map(RegionalStationRuntime::detector_configurations),
+        )?;
+        Some(source::start(
+            run_directory,
+            minimum_free,
+            producer.clone(),
+            selection,
+            bytes,
+            started_at,
+            bindings,
+            has_verified_triplets,
+            clock.clone(),
+            source_sites,
+        )?)
+    } else {
+        None
+    };
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
         let (sender, receiver) = mpsc::channel(config.station_queue_capacity);
@@ -2584,7 +2599,7 @@ pub async fn run_with_options(
             station_motion: options.station_motion,
             vertical_counts: count_lane,
             direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
-            source: regional_source.as_ref().map(|run| run.dispatch.clone()),
+            source: regional_source.as_ref().map(|run| run.dispatch().clone()),
             offered_receiver_epochs: BTreeMap::new(),
             reported_motion_failure: false,
             checkpoint_progress: initial_snapshot

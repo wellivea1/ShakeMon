@@ -289,6 +289,22 @@ The revising source owner releases terminal working records after constructing
 their final product batch. The journal retains terminal revisions and the
 allocator continues issuing unique event identities.
 
+Add `"verified_source_sites": {"path": "ABSOLUTE_SITE_SNAPSHOT_PATH",
+"sha256": "ORIGINAL_SITE_SNAPSHOT_SHA256"}` alongside `verified_source` to
+project conditional P/S arrivals at private nominal sites. The file contains
+an array of existing monitored-site records with local-file persistence.
+The daemon retains the selected bytes in the private primary run directory.
+
+The separate `regional-site-arrivals.journal` uses the original source and
+arrival envelopes after their journal admission. Each reference carries the
+site revision, parent hashes and the earliest applicable monotonic lease.
+The journal's `source_dispatch_clock` records when the admitted source heads
+were offered to the site worker. A
+missing, withdrawn or expired source yields a value-free reference when
+there are no other current sources. Sites outside the declared grid receive
+an explicit unavailable result. These references give conditional arrival
+times and carry no decision or warning authority.
+
 ## Verified cold standby
 
 With `--regional-working-state`, a fresh verified capture can declare one

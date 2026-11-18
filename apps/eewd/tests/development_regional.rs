@@ -3304,6 +3304,35 @@ async fn authored_regional_source_run(
         "path":source_config,"sha256":format!("{:x}",Sha256::digest(source_bytes)),
         "authority":"authored.regional.source.loopback",
     });
+    let site_config =
+        if !work_recovery {
+            let site_time =
+                eew_protocol::ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(ORIGIN)?);
+            let mut targets = vec![("authored.target", 34.01)];
+            if disjoint_clusters {
+                targets.push(("authored.healthy", 38.01));
+            }
+            targets.push(("authored.outside", 40.0));
+            let sites: Vec<_> = targets
+            .into_iter()
+            .map(|(id, latitude)| json!({
+                "schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
+                "site_id": id, "revision": 1, "label": id,
+                "latitude_degrees": latitude, "longitude_degrees": -118.0,
+                "horizontal_uncertainty_metres": 100.0, "location_source": "manual",
+                "acquired_utc": site_time, "created_utc": site_time, "updated_utc": site_time,
+                "persistence": "local_file", "privacy": "private_local_exact", "active": true,
+            })).collect();
+            let bytes = serde_json::to_vec(&sites)?;
+            let file = root.path().join("source-sites.json");
+            fs::write(&file, &bytes)?;
+            descriptor["verified_source_sites"] = json!({
+                "path": file, "sha256": format!("{:x}", Sha256::digest(&bytes)),
+            });
+            Some(bytes)
+        } else {
+            None
+        };
     fs::write(&path, serde_json::to_vec(&descriptor)?)?;
     let clock = Arc::new(ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
@@ -3585,6 +3614,12 @@ async fn authored_regional_source_run(
             || (simultaneous_clusters && other_cluster_survived_loss && terminal_withdrawals > 0),
         "simultaneous clusters {simultaneous_clusters}, independent loss recovery {other_cluster_survived_loss}, terminal withdrawals {terminal_withdrawals}"
     );
+    let site_evidence = site_config
+        .as_ref()
+        .map(|config| {
+            verify_site_arrival_trajectory(root.path(), source, &rows, config, disjoint_clusters)
+        })
+        .transpose()?;
     println!(
         "{}",
         json!({
@@ -3595,12 +3630,204 @@ async fn authored_regional_source_run(
             "registered_epochs":source["processing"]["registered_epochs"],
             "simultaneous_disjoint_clusters":simultaneous_clusters,
             "other_cluster_survived_provider_loss":other_cluster_survived_loss,
+            "site_arrival_evidence":site_evidence,
             "clock_boundary":"authored receipt UTC and monotonic schedule; actual localhost transport",
             "scripted_loss_monotonic_nanos":scripted_loss_nanos,
             "provider_contacted":false,"warning_capability":false,
         })
     );
     Ok(())
+}
+
+fn verify_site_arrival_trajectory(
+    root: &Path,
+    source: &Value,
+    source_rows: &[Value],
+    config: &[u8],
+    disjoint_clusters: bool,
+) -> Result<Value, Box<dyn Error>> {
+    use eew_protocol::{Lifecycle, ProductEnvelope, ProductKind};
+    use std::collections::BTreeMap;
+
+    let reference = &source["site_references"];
+    assert_eq!(reference["journal_terminal_state"], "closed");
+    assert!(reference["failure"].is_null(), "{reference:#}");
+    let site_count = if disjoint_clusters { 3 } else { 2 };
+    assert_eq!(reference["processing"]["site_count"], site_count);
+    let run = root.join("runs/a");
+    assert_eq!(fs::read(run.join("regional-source-sites.json"))?, config);
+    let rows = journal_rows(
+        &run.join("regional-site-arrivals.jsonl"),
+        &reference["journal"],
+        Some(8 * 1024 * 1024),
+    )?;
+    assert_eq!(
+        rows[0]["selection"]["site_configuration_sha256"],
+        format!("{:x}", Sha256::digest(config))
+    );
+    assert_eq!(
+        rows[0]["selection"]["source_configuration_sha256"],
+        source["processing"]["configuration_sha256"]
+    );
+    let loss_cut = source_rows
+        .iter()
+        .find(|row| {
+            row["withdrawal_trigger"] == "selected_station_generation_changed"
+                && row["products"].as_array().is_some_and(|products| {
+                    products.iter().any(|p| {
+                        p["product_kind"] == "source_revision" && p["lifecycle"] == "cancelled"
+                    })
+                })
+        })
+        .and_then(|row| row["processing_clock"]["monotonic"].as_u64())
+        .ok_or("original source loss cut")?;
+    let mut originals = BTreeMap::new();
+    for row in source_rows {
+        for original in row["products"].as_array().into_iter().flatten() {
+            let product: ProductEnvelope = serde_json::from_value(original.clone())?;
+            originals.insert(
+                (
+                    product.product_id.as_str().to_owned(),
+                    product.revision.get(),
+                ),
+                product,
+            );
+        }
+    }
+    let mut projected = 0;
+    let mut outside = 0;
+    let mut first_target_available = false;
+    let mut cleared_after_loss = false;
+    let mut healthy_after_loss = false;
+    let mut terminal = 0;
+    let mut previous = BTreeMap::new();
+    for row in &rows {
+        if row["record_type"] == "native_site_arrival_update" {
+            assert!(row.get("source_dispatch_clock").is_some());
+            assert!(row.get("station_admission_clock").is_none());
+        }
+        for raw in row["products"].as_array().into_iter().flatten() {
+            let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
+            product.validate()?;
+            assert_eq!(product.product_kind, ProductKind::SiteImpact);
+            let payload = &product.payload;
+            assert_eq!(payload["warning_capability"], false);
+            assert_eq!(payload["clock"]["mode"], "live");
+            assert_eq!(payload["clock"]["data_age_qualified"], false);
+            let prior = previous.insert(product.product_id.clone(), product.revision);
+            assert_eq!(
+                prior.map_or(
+                    Some(eew_protocol::Revision::FIRST),
+                    eew_protocol::Revision::next
+                ),
+                Some(product.revision)
+            );
+            if !product.lifecycle.is_current() {
+                assert_eq!(product.lifecycle, Lifecycle::Expired);
+                assert_eq!(payload["sources"], json!([]));
+                terminal += 1;
+                continue;
+            }
+            let site = payload["site_id"].as_str().ok_or("site identity")?;
+            let tracks = payload["sources"]
+                .as_array()
+                .ok_or("regional arrival references")?;
+            let has_values = tracks.iter().any(|track| !track["values"].is_null());
+            let at_or_after_loss = row["processing_clock"]["monotonic"]
+                .as_u64()
+                .is_some_and(|clock| clock >= loss_cut);
+            if site == "authored.target" {
+                if has_values {
+                    first_target_available = true;
+                } else {
+                    cleared_after_loss |= first_target_available && at_or_after_loss;
+                }
+            }
+            healthy_after_loss |= site == "authored.healthy" && cleared_after_loss && has_values;
+            for track in tracks {
+                let original = &track["source"];
+                for pin in std::iter::once(original).chain(
+                    track["original_arrivals"]
+                        .as_array()
+                        .ok_or("arrivals")?
+                        .iter()
+                        .filter(|value| !value.is_null()),
+                ) {
+                    let key = (
+                        pin["product_id"].as_str().ok_or("parent ID")?.to_owned(),
+                        pin["revision"].as_u64().ok_or("parent revision")?,
+                    );
+                    let parent = originals
+                        .get(&key)
+                        .ok_or("parent missing from the original source journal")?;
+                    assert!(parent.lifecycle.is_current());
+                    assert_eq!(
+                        pin["envelope_sha256"],
+                        format!("{:x}", Sha256::digest(serde_json::to_vec(&parent)?))
+                    );
+                    assert_eq!(
+                        pin["expiry_monotonic"],
+                        parent.payload["live_timing"]["expiry_monotonic"]
+                    );
+                }
+                let key = (
+                    original["product_id"]
+                        .as_str()
+                        .ok_or("source ID")?
+                        .to_owned(),
+                    original["revision"].as_u64().ok_or("source revision")?,
+                );
+                let parent = &originals[&key];
+                if parent.payload["geometry"]["representation"] == "unknown_tentative" {
+                    assert!(track["values"].is_null());
+                    assert_eq!(track["unavailable"], "tentative_source");
+                    continue;
+                }
+                if site == "authored.outside" {
+                    assert!(track["values"].is_null());
+                    assert_eq!(track["unavailable"], "outside_declared_grid");
+                    outside += 1;
+                    continue;
+                }
+                if disjoint_clusters && track["values"].is_null() {
+                    assert_eq!(track["unavailable"], "outside_declared_distance");
+                    continue;
+                }
+                let origin = parent.payload["origin_time"]["nominal_s"]
+                    .as_f64()
+                    .ok_or("source origin")?;
+                let distance = track["values"]["slant_distance_km"]
+                    .as_f64()
+                    .ok_or("nominal site distance")?;
+                for (phase, velocity) in [("p_sensitivity_s", 6.0), ("s_sensitivity_s", 3.5)] {
+                    let values = track["values"][phase].as_array().ok_or("arrival values")?;
+                    assert_eq!(values.len(), 3);
+                    let nominal = values[1].as_f64().ok_or("nominal arrival")?;
+                    assert!((nominal - (origin + distance / velocity)).abs() < 1e-8);
+                }
+                assert!(
+                    payload["clock"]["expiry_monotonic"]
+                        .as_u64()
+                        .ok_or("site lease")?
+                        <= original["expiry_monotonic"]
+                            .as_u64()
+                            .ok_or("source lease")?
+                );
+                projected += 1;
+            }
+        }
+    }
+    assert!(projected > 0 && outside > 0 && cleared_after_loss);
+    assert!(!disjoint_clusters || healthy_after_loss);
+    assert_eq!(terminal, site_count);
+    Ok(json!({
+        "sites":site_count,
+        "conditional_arrivals_verified":projected,
+        "outside_grid_refusals":outside,
+        "lost_target_values_cleared":cleared_after_loss,
+        "healthy_target_retained_values":healthy_after_loss,
+        "value_free_terminal_references":terminal,
+    }))
 }
 
 async fn wait_for_source_work(journal: &Path, state: &str) -> Result<Value, PeerError> {

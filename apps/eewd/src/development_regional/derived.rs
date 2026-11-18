@@ -71,6 +71,7 @@ pub(super) trait Track: Send + 'static {
     const NAME: &'static str;
     const UPDATE: &'static str;
     const JOURNAL_FILE: &'static str;
+    const ADMISSION_CLOCK: &'static str = "station_admission_clock";
 
     fn update(
         &mut self,
@@ -99,6 +100,11 @@ pub(super) trait Track: Send + 'static {
     }
     fn take_fit_work_transition(&mut self) -> Option<eew_backend::source::live::FitWorkTransition> {
         None
+    }
+    fn publication_expiry(product: &ProductEnvelope) -> Result<Option<MonotonicTimestamp>> {
+        Ok(Some(serde_json::from_value(
+            product.payload["live_timing"]["expiry_monotonic"].clone(),
+        )?))
     }
     fn admitted(&self, _heads: &BTreeMap<OpaqueId, ProductEnvelope>) {}
     fn summary(&self) -> Value;
@@ -510,7 +516,7 @@ impl<Engine: Track> Worker<Engine> {
             Engine::NAME,
         );
         let mut update = json!({
-            "record_type":Engine::UPDATE,"station_admission_clock":offered_at,
+            "record_type":Engine::UPDATE,(Engine::ADMISSION_CLOCK):offered_at,
             "products":products,"warning_capability":false,
         });
         if let Some((trigger, station)) = withdrawal_trigger {
@@ -557,10 +563,9 @@ impl<Engine: Track> Worker<Engine> {
             .iter()
             .filter(|product| product.lifecycle.is_current())
         {
-            let expiry: MonotonicTimestamp =
-                serde_json::from_value(product.payload["live_timing"]["expiry_monotonic"].clone())?;
             ensure!(
-                reading.monotonic < expiry,
+                Engine::publication_expiry(product)?
+                    .is_none_or(|expiry| reading.monotonic < expiry),
                 "regional {} publication missed its lease",
                 Engine::NAME
             );

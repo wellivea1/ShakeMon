@@ -6,10 +6,11 @@ use anyhow::{Context, Result, ensure};
 use eew_backend::{live_station::motion, source::live::Publisher};
 use eew_core::{Clock, ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord};
 use eew_ingest::SeedLinkStationKey;
-use eew_protocol::{ProducerIdentity, ProductEnvelope, ProductKind};
+use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
 
-use super::{AuthorityClock, SourceSelection, derived, hash};
+use super::{AuthorityClock, SourceSelection, derived, hash, site_arrivals};
+use std::collections::BTreeMap;
 
 const JOURNAL_NAME: &str = "regional-source.journal";
 pub(super) const CONFIG_NAME: &str = "regional-source-config.json";
@@ -26,7 +27,30 @@ pub(super) fn declaration(selection: &SourceSelection, bytes: &[u8]) -> Value {
 }
 
 pub(super) type Dispatch = derived::Dispatch<Work>;
-pub(super) type Run = derived::Run<Source>;
+pub(super) struct Run {
+    source: derived::Run<Source>,
+    sites: Option<site_arrivals::Run>,
+}
+
+impl Run {
+    pub(super) fn dispatch(&self) -> &Dispatch {
+        &self.source.dispatch
+    }
+
+    pub(super) async fn finish(self) -> Value {
+        let mut source = self.source.finish().await;
+        if let Some(sites) = self.sites {
+            if source["journal_terminal_state"] != "closed" || !source["failure"].is_null() {
+                sites
+                    .dispatch
+                    .status
+                    .fail("regional source upstream unconfirmed or failed");
+            }
+            source["site_references"] = sites.finish().await;
+        }
+        source
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Work {
@@ -86,6 +110,7 @@ pub(super) fn start(
     bindings: crate::regional_station::DetectorBindings,
     station_scoped: bool,
     clock: Arc<AuthorityClock>,
+    sites: Option<site_arrivals::Configuration>,
 ) -> Result<Run> {
     let mut header = json!({"selection":declaration(selection, bytes)});
     let publisher = if station_scoped {
@@ -108,18 +133,38 @@ pub(super) fn start(
         Publisher::new_regional(&producer, bytes, &selection.authority, started.utc.utc())?
     };
     header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
-    Run::start(
+    let sites = sites
+        .map(|sites| {
+            site_arrivals::start(
+                root,
+                minimum_free_bytes,
+                producer,
+                sites,
+                &publisher.summary,
+                started,
+                clock.clone(),
+            )
+        })
+        .transpose()?;
+    let source = derived::Run::start(
         root,
         minimum_free_bytes,
-        Source(publisher),
+        Source {
+            publisher,
+            sites: sites.as_ref().map(|run| run.dispatch.clone()),
+        },
         started,
         clock,
         header,
         None,
-    )
+    )?;
+    Ok(Run { source, sites })
 }
 
-pub(super) struct Source(Publisher);
+pub(super) struct Source {
+    publisher: Publisher,
+    sites: Option<site_arrivals::Dispatch>,
+}
 
 impl derived::Input for Work {
     fn accounted_bytes(&self) -> Result<usize> {
@@ -156,14 +201,14 @@ impl derived::Track for Source {
 
     fn update(&mut self, work: Option<&Work>, clock: &dyn Clock) -> Result<Vec<ProductEnvelope>> {
         let Some(work) = work else {
-            return Ok(self.0.update(&[], clock)?);
+            return Ok(self.publisher.update(&[], clock)?);
         };
         for retirement in &work.retirements {
-            self.0.retire_regional_receiver_group(retirement);
+            self.publisher.retire_regional_receiver_group(retirement);
         }
         if work.reset.is_some() {
             return Ok(self
-                .0
+                .publisher
                 .reset_stations(std::slice::from_ref(&work.station), clock)?);
         }
         if let Some(record) = &work.record {
@@ -171,10 +216,10 @@ impl derived::Track for Source {
                 record.capture().is_some(),
                 "regional source epoch requires verified raw custody"
             );
-            self.0.register(record, clock)?;
+            self.publisher.register(record, clock)?;
         }
         Ok(self
-            .0
+            .publisher
             .update_station(&work.station, &work.products, clock)?)
     }
 
@@ -184,20 +229,31 @@ impl derived::Track for Source {
         reading: ClockReading,
         reason: &str,
     ) -> Result<Vec<ProductEnvelope>> {
+        if let Some(sites) = self.sites.take() {
+            site_arrivals::offer(&sites, &BTreeMap::new());
+        }
         Ok(motion::withdrawals(confirmed, reading, reason)?)
     }
 
     fn fit_retry_at(&self) -> Option<eew_domain::MonotonicTimestamp> {
-        self.0.fit_retry().map(|retry| retry.retry_at_monotonic)
+        self.publisher
+            .fit_retry()
+            .map(|retry| retry.retry_at_monotonic)
     }
 
     fn take_fit_work_transition(&mut self) -> Option<eew_backend::source::live::FitWorkTransition> {
-        self.0.take_fit_work_transition()
+        self.publisher.take_fit_work_transition()
+    }
+
+    fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
+        if let Some(sites) = &self.sites {
+            site_arrivals::offer(sites, heads);
+        }
     }
 
     fn summary(&self) -> Value {
-        let mut summary = json!(&self.0.summary);
-        if let Some(refusals) = self.0.availability_refusals() {
+        let mut summary = json!(&self.publisher.summary);
+        if let Some(refusals) = self.publisher.availability_refusals() {
             summary["input_availability_refusals"] = json!(refusals);
         }
         summary

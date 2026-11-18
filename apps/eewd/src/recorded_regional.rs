@@ -716,7 +716,7 @@ impl RecordedHost {
     }
 }
 
-fn read_track_configuration(
+pub(crate) fn read_track_configuration(
     path: &Path,
     sha256: &str,
     bound: usize,

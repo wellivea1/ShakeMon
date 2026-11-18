@@ -1,7 +1,7 @@
 //! Bounded nominal-coordinate references to original source/arrival revisions.
 use crate::{BackendError, source::HistoricalSourceConfig};
-use eew_core::Clock;
-use eew_domain::UtcTimestamp;
+use eew_core::{Clock, ClockReading};
+use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use eew_products::{
     arrival::{ArrivalField, Phase},
     geometry::{GeoPoint, slant_distance_km},
@@ -13,10 +13,11 @@ use eew_products::{
     source_v2::SourceRevisionV2,
 };
 use eew_protocol::{
-    Lifecycle, LineageKind, MonitoredSite, ProducerIdentity, ProductEnvelope, ProductKind,
-    ProductStore, ProtocolTimestamp, Revision, Sha256Hex,
+    Lifecycle, LineageKind, MonitoredSite, OpaqueId, ProducerIdentity, ProductEnvelope,
+    ProductKind, ProductStore, ProtocolTimestamp, Revision, Sha256Hex,
 };
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mode<'a> {
@@ -57,6 +58,117 @@ pub(crate) fn products(
     context: &Context<'_>,
     byte_budget: usize,
 ) -> Result<Vec<ProductEnvelope>, BackendError> {
+    project(
+        &store.products(),
+        |id| store.get(id),
+        sites,
+        producer,
+        context,
+        byte_budget,
+    )
+}
+
+/// Projects a complete journal-admitted regional source cut at explicit private sites.
+pub fn regional_products(
+    originals: &[ProductEnvelope],
+    previous: &BTreeMap<OpaqueId, ProductEnvelope>,
+    sites: &[&MonitoredSite],
+    producer: &ProducerIdentity,
+    source: &crate::source::live::Summary,
+    clock: &dyn Clock,
+    byte_budget: usize,
+) -> Result<Vec<ProductEnvelope>, BackendError> {
+    project(
+        &originals.iter().collect::<Vec<_>>(),
+        |id| previous.get(id),
+        sites,
+        producer,
+        &Context {
+            config: &source.config.source,
+            system_config: None,
+            mode: Mode::Live {
+                clock,
+                configuration_sha256: &source.configuration_sha256,
+                available: true,
+            },
+        },
+        byte_budget,
+    )
+}
+
+/// Returns the original monotonic lease of a live regional site reference.
+pub fn regional_expiry(
+    product: &ProductEnvelope,
+) -> Result<Option<MonotonicTimestamp>, BackendError> {
+    if product.product_kind != ProductKind::SiteImpact
+        || product.payload_schema_version != site_arrival::SCHEMA
+    {
+        return Err(error(
+            "regional site arrival lease requires the site reference contract",
+        ));
+    }
+    let clock: SiteReferenceClock =
+        serde_json::from_value(product.payload["clock"].clone()).map_err(error)?;
+    match clock {
+        SiteReferenceClock::Live {
+            expiry_monotonic, ..
+        } => Ok(expiry_monotonic),
+        SiteReferenceClock::Replay { .. } => {
+            Err(error("regional site arrival requires live timing"))
+        }
+    }
+}
+
+/// Closes the last admitted site references with value-free terminal revisions.
+pub fn regional_withdrawals(
+    confirmed: &[ProductEnvelope],
+    reading: ClockReading,
+    reason: &str,
+) -> Result<Vec<ProductEnvelope>, BackendError> {
+    confirmed
+        .iter()
+        .map(|original| {
+            let mut withdrawn = original.clone();
+            let mut reference: NominalSiteArrivals =
+                serde_json::from_value(original.payload.clone()).map_err(error)?;
+            withdrawn.revision = original
+                .revision
+                .next()
+                .ok_or_else(|| error("regional site revision exhausted"))?;
+            withdrawn.lifecycle = Lifecycle::Expired;
+            withdrawn.created_utc = ProtocolTimestamp::from_utc(reading.utc.utc());
+            withdrawn.effective_utc = withdrawn.created_utc;
+            withdrawn.expiry_utc = Some(withdrawn.created_utc);
+            withdrawn.status_reason = Some(reason.to_owned());
+            reference.revision = withdrawn.revision.get();
+            reference.state = ArrivalReferenceState::NoCurrentSources;
+            reference.sources.clear();
+            reference.parent_count = 0;
+            reference.clock = SiteReferenceClock::Live {
+                evaluation_utc: reading.utc.utc(),
+                evaluation_monotonic: reading.monotonic,
+                published_utc: reading.utc.utc(),
+                published_monotonic: reading.monotonic,
+                expiry_monotonic: None,
+                clock_basis: site_arrival::LIVE_CLOCK_BASIS.to_owned(),
+                data_age_qualified: false,
+            };
+            reference.validate().map_err(error)?;
+            withdrawn.payload = serde_json::to_value(reference).map_err(error)?;
+            withdrawn.validate().map_err(error)?;
+            Ok(withdrawn)
+        })
+        .collect()
+}
+
+fn project<'a>(
+    originals: &[&ProductEnvelope],
+    previous: impl Fn(&OpaqueId) -> Option<&'a ProductEnvelope>,
+    sites: &[&MonitoredSite],
+    producer: &ProducerIdentity,
+    context: &Context<'_>,
+    byte_budget: usize,
+) -> Result<Vec<ProductEnvelope>, BackendError> {
     if sites.is_empty() {
         return Ok(Vec::new());
     }
@@ -64,7 +176,6 @@ pub(crate) fn products(
         Mode::Live { clock, .. } => Some(clock.now()?),
         Mode::Replay { .. } => None,
     };
-    let originals = store.products();
     let available = !matches!(
         context.mode,
         Mode::Live {
@@ -154,7 +265,7 @@ pub(crate) fn products(
             });
             let mut arrivals = [None, None];
             for (i, phase) in [Phase::P, Phase::S].into_iter().enumerate() {
-                for original in &originals {
+                for original in originals {
                     if original.product_kind != ProductKind::ArrivalField
                         || !original.lifecycle.is_current()
                         || original.payload_schema_version != ArrivalField::SCHEMA
@@ -211,7 +322,7 @@ pub(crate) fn products(
     let mut output = Vec::new();
     for site in sites {
         let id = crate::identity(&format!("site-arrivals/{}", site.site_id))?;
-        let previous = store.get(&id);
+        let previous = previous(&id);
         let revision = previous.map_or(Ok(Revision::FIRST), |p| {
             p.revision
                 .next()
