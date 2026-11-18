@@ -184,6 +184,11 @@ pub struct WaveformSourceIdentity {
 }
 
 impl WaveformSourceIdentity {
+    /// Parses the same canonical waveform identifier accepted in a miniSEED 3 header.
+    pub fn from_fdsn_source_id(value: &str) -> Result<Self, MiniSeedError> {
+        parse_v3_source(value)
+    }
+
     #[must_use]
     pub const fn source(&self) -> &SourceIdentity {
         &self.source

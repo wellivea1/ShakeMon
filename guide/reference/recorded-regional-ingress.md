@@ -281,6 +281,33 @@ qualification.
 
 ## Qualified vertical counts
 
+### Declared physical station triplets
+
+The recorded series header accepts `native_station_assembly` for a bounded
+comparison on actual native station processing. For example:
+
+```json
+{"native_station_assembly":{"release":"complete_triplet_or_deadline","maximum_wait_nanos":5000000000,"triplets":[["FDSN:CI_PASC_00_H_H_E","FDSN:CI_PASC_00_H_H_N","FDSN:CI_PASC_00_H_H_Z"]]}}
+```
+
+Each selected station declares three distinct sources in one instrument family.
+A verified record outside that set is observable as `outside_declared_triplet`.
+The coverage rule waits for all three channels to tile every index on their own
+native grids. The usual response, timing-precision, orientation, health and
+validity checks then decide whether a physical sample reaches the detector.
+The source identifiers specify membership. StationXML supplies the orientation.
+Use `deadline` with the same maximum for the matched control. Other assigned
+stations keep their original processing. Each selected physical processor has
+a configuration identity covering the triplet, wait and release rule.
+
+With `native_station_diagnostics`, physical frame rows report how many channels
+reached response correction and resampling, their validity counts, the
+orientation disposition and the SHA-256 of any available canonical vectors.
+The digest uses little-endian f64 bits in sample order, with axes Z, N, E.
+Supply explicit processing clock advances to service expiry during silence.
+
+### Qualified vertical counts
+
 Set `"qualified_vertical_counts": true` in the recorded **series header** to
 inspect count-domain candidates for `FDSN:CI_PASC_00_H_H_Z` and
 `FDSN:CI_GSC__H_N_Z`. The declaration lists the configured station assignments

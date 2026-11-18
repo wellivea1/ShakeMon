@@ -46,6 +46,11 @@ impl Station {
         let Some(working) = &mut self.working else {
             return Ok(());
         };
+        if self.processor.last_input_observation().is_some_and(|obs| {
+            obs.disposition == eew_core::ComponentInputDisposition::OutsideDeclaredTriplet
+        }) {
+            return Ok(());
+        }
         if self
             .processor
             .last_input_observation()
@@ -282,6 +287,34 @@ impl RegionalStationRuntime {
 
     pub(crate) fn enable_cold_failover(&mut self) {
         self.cold_failover = true;
+    }
+
+    pub(crate) fn configure_recorded_triplet(
+        &mut self,
+        key: &SeedLinkStationKey,
+        producer: ProducerIdentity,
+        triplet: eew_core::DeclaredComponentTriplet,
+        release: eew_core::TripletRelease,
+        wait: u64,
+    ) -> Result<()> {
+        ensure!(
+            self.last_clock.is_none(),
+            "physical triplet requires a fresh recorded station"
+        );
+        let station = self
+            .stations
+            .get_mut(key)
+            .context("declared physical triplet station is unassigned")?;
+        ensure!(
+            station.working.is_some()
+                && station.processor.summary().records_consumed == 0
+                && station.processor.motion_summary().is_none(),
+            "physical triplet requires fresh working station processing"
+        );
+        station.processor = DevelopmentStationProcessor::new_with_declared_triplet(
+            producer, triplet, release, wait,
+        )?;
+        Ok(())
     }
 
     pub(crate) fn enable_frame_observations(&mut self) {

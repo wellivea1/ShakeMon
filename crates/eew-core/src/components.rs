@@ -611,17 +611,21 @@ struct PendingWindow {
 
 impl PendingWindow {
     fn complete_channel_coverage(&self) -> bool {
-        let Some(first) = self.slices.first() else {
+        Self::complete_slices(self.slices.iter())
+    }
+
+    fn complete_slices<'a>(mut slices: impl Iterator<Item = &'a ComponentSampleSlice>) -> bool {
+        let Some(first) = slices.next() else {
             return false;
         };
         let grid = first.observed_grid;
-        if self.slices.len() == 1 {
+        let Some(second) = slices.next() else {
             return first.window_first_index == 0
                 && first.count == grid.rate().samples_per_window();
-        }
-        // A union count alone hides overlaps. Only a disjoint tiling on the
-        // same grid proves that every expected index has exactly one owner.
-        let mut parts = self.slices.iter().collect::<Vec<_>>();
+        };
+        let mut parts = vec![first, second];
+        parts.extend(slices);
+        // Only a disjoint tiling establishes unique ownership of every sample.
         parts.sort_unstable_by_key(|slice| slice.window_first_index);
         let mut next = 0;
         for part in parts {
@@ -631,6 +635,16 @@ impl PendingWindow {
             next += part.count;
         }
         next == grid.rate().samples_per_window()
+    }
+
+    fn covers_triplet(&self, triplet: &DeclaredComponentTriplet) -> bool {
+        triplet.sources.iter().all(|source| {
+            Self::complete_slices(
+                self.slices
+                    .iter()
+                    .filter(|part| canonical_source(&part.record) == source),
+            )
+        })
     }
 }
 
@@ -662,6 +676,8 @@ struct FinalizedWindow {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum ComponentInputDisposition {
+    /// Verified input outside the three channels explicitly selected for physical processing.
+    OutsideDeclaredTriplet,
     AcceptedPending,
     Duplicate,
     Late {
@@ -696,6 +712,8 @@ pub struct ComponentInputObservation {
 pub enum ComponentEmissionReason {
     /// The named channel fully covered the window on one exact sample grid.
     CompleteChannelCoverage,
+    /// Each declared source has a disjoint full native-grid tiling in this group.
+    CompleteTripletCoverage,
     /// An older pending window had to close for a later window's expired deadline.
     PrecedingExpiredWindow,
     Deadline,
@@ -725,6 +743,11 @@ pub enum ComponentReleasePolicy {
     /// One explicitly named channel can release its fully covered head windows
     /// immediately. An incomplete window retains its first-observation deadline.
     CompleteChannelOrDeadline { canonical_source: String },
+    /// Explicit physical channel set with an independently bounded release choice.
+    DeclaredTriplet {
+        triplet: DeclaredComponentTriplet,
+        release: TripletRelease,
+    },
     /// Only [`ComponentAssembler::release_through`] emits, ADR-0041.
     ///
     /// The monotonic clock still orders processing and still refuses to move
@@ -733,6 +756,83 @@ pub enum ComponentReleasePolicy {
     /// never applied, because a recorded deadline that nothing enforces is the
     /// kind of field that gets subtracted later.
     CoverageWatermark,
+}
+
+/// Three distinct full source identifiers from one station, location and channel family.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DeclaredComponentTriplet {
+    sources: [String; 3],
+}
+
+impl DeclaredComponentTriplet {
+    pub fn new(mut sources: [String; 3]) -> Result<Self, ComponentAssemblyError> {
+        sources.sort();
+        let mut family = None;
+        for source in &sources {
+            eew_ingest::WaveformSourceIdentity::from_fdsn_source_id(source).map_err(|_| {
+                ComponentAssemblyError::InvalidConfig {
+                    reason: "invalid declared triplet source identifier",
+                }
+            })?;
+            let (key, _) =
+                source
+                    .rsplit_once('_')
+                    .ok_or(ComponentAssemblyError::InvalidConfig {
+                        reason: "missing component in declared triplet",
+                    })?;
+            if family.replace(key).is_some_and(|old| old != key) {
+                return Err(ComponentAssemblyError::InvalidConfig {
+                    reason: "declared triplet crosses an instrument family",
+                });
+            }
+        }
+        if sources[0] == sources[1] || sources[1] == sources[2] {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "declared triplet repeats a source",
+            });
+        }
+        Ok(Self { sources })
+    }
+
+    #[must_use]
+    pub const fn sources(&self) -> &[String; 3] {
+        &self.sources
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TripletRelease {
+    Deadline,
+    CompleteTripletOrDeadline,
+}
+
+impl ComponentReleasePolicy {
+    fn coverage_reason(&self, window: &PendingWindow) -> Option<ComponentEmissionReason> {
+        match self {
+            Self::CompleteChannelOrDeadline { .. } if window.complete_channel_coverage() => {
+                Some(ComponentEmissionReason::CompleteChannelCoverage)
+            }
+            Self::DeclaredTriplet {
+                triplet,
+                release: TripletRelease::CompleteTripletOrDeadline,
+            } if window.covers_triplet(triplet) => {
+                Some(ComponentEmissionReason::CompleteTripletCoverage)
+            }
+            _ => None,
+        }
+    }
+
+    fn releases_on_coverage(&self) -> bool {
+        matches!(
+            self,
+            Self::CompleteChannelOrDeadline { .. }
+                | Self::DeclaredTriplet {
+                    release: TripletRelease::CompleteTripletOrDeadline,
+                    ..
+                }
+        )
+    }
 }
 
 /// Geometry class derived from admitted StationXML azimuth and dip.
@@ -1250,6 +1350,8 @@ pub struct ComponentAssemblyStatistics {
     pub input_records: u64,
     pub accepted_records: u64,
     pub duplicate_records: u64,
+    #[serde(skip_serializing_if = "is_zero_count")]
+    pub outside_declared_triplet: u64,
     pub late_records: u64,
     pub overload_rejections: u64,
     pub state_resets: u64,
@@ -1285,6 +1387,7 @@ struct Counters {
     input_records: u64,
     accepted_records: u64,
     duplicate_records: u64,
+    outside_declared_triplet: u64,
     late_records: u64,
     overload_rejections: u64,
     state_resets: u64,
@@ -1501,6 +1604,7 @@ impl ComponentAssembler {
             input_records: self.counters.input_records,
             accepted_records: self.counters.accepted_records,
             duplicate_records: self.counters.duplicate_records,
+            outside_declared_triplet: self.counters.outside_declared_triplet,
             late_records: self.counters.late_records,
             overload_rejections: self.counters.overload_rejections,
             state_resets: self.counters.state_resets,
@@ -1578,6 +1682,21 @@ impl ComponentAssembler {
             .canonical()
             .to_owned();
         let record_start_utc = record.admitted_miniseed().start_time_utc();
+        if let ComponentReleasePolicy::DeclaredTriplet { triplet, .. } = &self.release_policy
+            && !triplet.sources.contains(&canonical_source)
+        {
+            bump(&mut self.counters.outside_declared_triplet)?;
+            return Ok(ComponentIngestResult {
+                observation: ComponentInputObservation {
+                    capture_record_id,
+                    canonical_source,
+                    record_start_utc,
+                    disposition: ComponentInputDisposition::OutsideDeclaredTriplet,
+                    closed_prefix: None,
+                },
+                emitted,
+            });
+        }
         if self
             .pending_record_window_refs
             .contains_key(&capture_record_id)
@@ -1609,6 +1728,7 @@ impl ComponentAssembler {
         let local = if matches!(
             self.release_policy,
             ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
+                | ComponentReleasePolicy::DeclaredTriplet { .. }
         ) {
             // Metadata changes do not rewind the physical cut for this channel.
             self.finalized_through
@@ -1680,6 +1800,7 @@ impl ComponentAssembler {
 
         let deadline = match self.release_policy {
             ComponentReleasePolicy::Deadline
+            | ComponentReleasePolicy::DeclaredTriplet { .. }
             | ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
                 Some(MonotonicTimestamp::from_nanos(
                     observed_at
@@ -1777,11 +1898,9 @@ impl ComponentAssembler {
         self.tracked_streams.insert(stream_key(record));
         self.counters.accepted_records = accepted_records;
 
-        if matches!(
-            self.release_policy,
-            ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
-        ) || (self.release_policy == ComponentReleasePolicy::Deadline
-            && self.config.reorder_window_nanos == 0)
+        if self.release_policy.releases_on_coverage()
+            || (self.release_policy != ComponentReleasePolicy::CoverageWatermark
+                && self.config.reorder_window_nanos == 0)
         {
             emitted.append(&mut self.flush_ready(observed_at)?);
         }
@@ -2129,11 +2248,8 @@ impl ComponentAssembler {
         &mut self,
         now: MonotonicTimestamp,
     ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
-        if matches!(
-            self.release_policy,
-            ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
-        ) {
-            return self.flush_complete_channel(now);
+        if self.release_policy.releases_on_coverage() {
+            return self.flush_covered(now);
         }
         if self.release_policy == ComponentReleasePolicy::CoverageWatermark {
             return Ok(Vec::new());
@@ -2147,29 +2263,35 @@ impl ComponentAssembler {
         self.flush_keys(keys, ComponentEmissionReason::Deadline)
     }
 
-    fn flush_complete_channel(
+    fn flush_covered(
         &mut self,
         now: MonotonicTimestamp,
     ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
         // BTreeMap orders source windows chronologically. An out-of-order older
         // partial window must neither let a newer complete window jump the queue
         // nor push an already promised deadline into the future.
-        let last_due = self
-            .pending
-            .iter()
-            .rev()
-            .find(|(_, window)| window.deadline.is_some_and(|deadline| deadline <= now))
-            .map(|(key, _)| key);
+        let mut last_due = BTreeMap::new();
+        for (key, window) in &self.pending {
+            if window.deadline.is_some_and(|deadline| deadline <= now) {
+                last_due.insert(key.group.delivery_instrument(), key);
+            }
+        }
+        let mut blocked = BTreeSet::new();
         let mut decisions = Vec::new();
         for (key, window) in &self.pending {
+            let route = key.group.delivery_instrument();
+            if blocked.contains(&route) {
+                continue;
+            }
             let reason = if window.deadline.is_some_and(|deadline| deadline <= now) {
                 ComponentEmissionReason::Deadline
-            } else if window.complete_channel_coverage() {
-                ComponentEmissionReason::CompleteChannelCoverage
-            } else if last_due.is_some_and(|due| key < due) {
+            } else if let Some(reason) = self.release_policy.coverage_reason(window) {
+                reason
+            } else if last_due.get(&route).is_some_and(|due| key < *due) {
                 ComponentEmissionReason::PrecedingExpiredWindow
             } else {
-                break;
+                blocked.insert(route);
+                continue;
             };
             decisions.push((key.clone(), reason));
         }
@@ -2264,6 +2386,14 @@ impl ComponentAssembler {
             }
         }
     }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the scalar by reference"
+)]
+fn is_zero_count(value: &u64) -> bool {
+    *value == 0
 }
 
 fn bump(value: &mut u64) -> Result<(), ComponentAssemblyError> {
@@ -2848,6 +2978,9 @@ impl ComponentAssembler {
             schema_version: "eew.component-window.summary/2",
             assembler_identity: match self.release_policy {
                 ComponentReleasePolicy::Deadline => COMPONENT_ASSEMBLER_IDENTITY,
+                ComponentReleasePolicy::DeclaredTriplet { .. } => {
+                    "eew-core/bounded-declared-triplet-window/1"
+                }
                 ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
                     "eew-core/bounded-complete-channel-window/1"
                 }
@@ -3991,6 +4124,98 @@ mod tests {
             complete.summary().eligibility,
             ComponentEligibility::Eligible
         );
+        Ok(())
+    }
+
+    #[test]
+    fn declared_triplet_requires_three_separate_exact_tilings_before_early_release()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("TRIPL", "triplet", &zne_specs())?;
+        let group = group_records_in_second(&metadata, "TRIPL", 3, 0, 10, "a")?;
+        let sources: [String; 3] = std::array::from_fn(|i| canonical_source(&group[i]).to_owned());
+        let triplet = DeclaredComponentTriplet::new(sources.clone())?;
+        assert!(
+            DeclaredComponentTriplet::new([
+                sources[0].clone(),
+                sources[1].clone(),
+                sources[0].clone()
+            ])
+            .is_err()
+        );
+        assert!(
+            DeclaredComponentTriplet::new([
+                sources[0].clone(),
+                sources[1].clone(),
+                sources[2].replace("TRIPL", "WRONG")
+            ])
+            .is_err()
+        );
+        let mut assembler = ComponentAssembler::with_release_policy(
+            standard_config(16)?,
+            ComponentReleasePolicy::DeclaredTriplet {
+                triplet,
+                release: TripletRelease::CompleteTripletOrDeadline,
+            },
+        );
+        let t = MonotonicTimestamp::from_nanos;
+        for (record, time) in group.iter().take(2).zip([0, 1]) {
+            assert!(assembler.ingest(record, t(time))?.into_emitted().is_empty());
+        }
+        let last_channel = group[2].admitted_miniseed().source().channel();
+        let half = |ns, n, seq| {
+            normalized_record(
+                &metadata,
+                "TRIPL",
+                last_channel,
+                ns,
+                100.0,
+                vec![1; n],
+                seq,
+                "a",
+            )
+        };
+        assert!(
+            assembler
+                .ingest(&half(0, 50, 14)?, t(2))?
+                .into_emitted()
+                .is_empty()
+        );
+        let windows = assembler
+            .ingest(&half(500_000_000, 50, 15)?, t(3))?
+            .into_emitted();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            windows[0].summary().emission_reason,
+            ComponentEmissionReason::CompleteTripletCoverage
+        );
+        assert!(
+            windows[0]
+                .channels()
+                .iter()
+                .all(|channel| channel.covered_samples() == 100)
+        );
+        let other_meta = snapshot("OTHER", "other", &zne_specs())?;
+        let other = group_records_in_second(&other_meta, "OTHER", 4, 0, 20, "a")?;
+        assert_eq!(
+            assembler.ingest(&other[0], t(4))?.observation().disposition,
+            ComponentInputDisposition::OutsideDeclaredTriplet
+        );
+        assert_eq!(assembler.statistics().outside_declared_triplet, 1);
+        let next = group_records_in_second(&metadata, "TRIPL", 4, 0, 30, "a")?;
+        assembler.ingest(&next[0], t(5))?;
+        assembler.ingest(&next[1], t(6))?;
+        assert!(assembler.advance_to(t(254))?.is_empty());
+        assert_eq!(
+            assembler.advance_to(t(255))?[0].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        assert!(matches!(
+            assembler
+                .ingest(&next[2], t(256))?
+                .observation()
+                .disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
         Ok(())
     }
 

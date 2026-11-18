@@ -762,6 +762,79 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
 }
 
 #[test]
+fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let cfg = fixture(root, 12)?;
+    let input = pin(&root.join("physical.json"), &cfg)?;
+    let path = root.join("index.jsonl");
+    index(
+        &path,
+        &[
+            input,
+            json!({"record_type":"finish","processing_clock":cfg["finish_clock"]}),
+        ],
+        1,
+        64 * 1024 * 1024,
+    )?;
+    let contents = fs::read_to_string(&path)?;
+    let (header, tail) = contents.split_once('\n').ok_or("series header")?;
+    let mut header: Value = serde_json::from_str(header)?;
+    header["native_station_diagnostics"] = json!(true);
+    let mut hashes = Vec::new();
+    let mut numerical = Vec::new();
+    for release in ["deadline", "complete_triplet_or_deadline"] {
+        header["native_station_assembly"] = json!({"release":release,"maximum_wait_nanos":5_000_000_000_u64,
+            "triplets":[["FDSN:XF_REG01_00_H_H_Z","FDSN:XF_REG01_00_H_H_N","FDSN:XF_REG01_00_H_H_E"]]});
+        fs::write(&path, format!("{header}\n{tail}"))?;
+        let out = root.join(release);
+        let result = run_series(&path, &out, producer()?)?;
+        assert_eq!(
+            result["native_station_assembly"],
+            header["native_station_assembly"]
+        );
+        let proc = &result["stations"][0]["processing"];
+        assert!(proc["failure"].is_null());
+        assert_eq!(proc["records_consumed"], 36);
+        hashes.push(proc["configuration_sha256"].clone());
+        let mut trace = Vec::new();
+        let mut complete = 0;
+        for file in ["segment-00000000.jsonl", "finalization.jsonl"] {
+            for line in rows(&out.join(file), &["station_frame_observed"])? {
+                let row: Value = serde_json::from_str(&line)?;
+                let frame = &row["observation"];
+                let win = &frame["components"];
+                assert_eq!(
+                    win["assembler_identity"],
+                    "eew-core/bounded-declared-triplet-window/1"
+                );
+                let stage = &frame["physical_stages"];
+                assert!(stage["response_corrected_channels"].is_number());
+                trace.push((
+                    win["window_timing_basis"]["window_index"].clone(),
+                    frame["valid_samples_offered"].clone(),
+                    stage.clone(),
+                ));
+                if win["emission_reason"] == "complete_triplet_coverage" {
+                    complete += 1;
+                    assert_eq!(win["component_count"], 3);
+                }
+            }
+        }
+        assert!(!trace.is_empty());
+        assert_eq!(complete > 0, release == "complete_triplet_or_deadline");
+        numerical.push(trace);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+    assert_eq!(numerical[0], numerical[1]);
+    header["native_station_assembly"]["triplets"][0][2] = json!("FDSN:XF_REG02_00_H_H_E");
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    assert!(run_series(&path, &root.join("wrong-station"), producer()?).is_err());
+    Ok(())
+}
+
+#[test]
 fn selected_native_diagnostics_link_actual_frames_without_changing_original_products()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;

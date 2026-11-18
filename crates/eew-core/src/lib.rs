@@ -235,9 +235,9 @@ pub use components::{
     ComponentOrientationClass, ComponentProcessingResetReason, ComponentQualityReason,
     ComponentRecordSummary, ComponentReleasePolicy, ComponentSampleSlice,
     ComponentSliceBoundarySummary, ComponentSliceTimingObservation, ComponentTimingAlignment,
-    ComponentWindowTimingBasis, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
+    ComponentWindowTimingBasis, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS, DeclaredComponentTriplet,
     MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
-    RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity,
+    RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity, TripletRelease,
     classify_component_orientation,
 };
 pub use config::{

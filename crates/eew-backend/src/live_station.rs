@@ -60,9 +60,69 @@ pub struct StationFrameObservation {
     pub components: AssembledComponentWindowSummary,
     pub detector_input: DetectorInputFrameSummary,
     pub canonical_validity: Option<CanonicalOrientationValidity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub physical_stages: Option<PhysicalStageObservation>,
     pub valid_samples_offered: u64,
     pub station_frame_diagnostics: StationFrameDiagnostics,
     pub resets: Vec<FrameResetReason>,
+}
+
+/// Observations at the actual physical processing boundaries for a declared triplet.
+#[derive(Serialize)]
+pub struct PhysicalStageObservation {
+    pub channels: Vec<PhysicalChannelStage>,
+    pub response_corrected_channels: usize,
+    pub response_valid_channels: usize,
+    pub resampled_channels: usize,
+    pub resampled_valid_channels: usize,
+    pub orientation: eew_core::CanonicalOrientationAvailability,
+    pub canonical_zne_f64_le_sha256: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PhysicalChannelStage {
+    pub canonical_source: String,
+    pub detection_recommendation: eew_core::HealthUseRecommendation,
+    pub correction: eew_core::CausalResponseCorrectionAvailability,
+    pub resampling: Option<eew_core::CausalResamplingAvailability>,
+}
+
+impl PhysicalStageObservation {
+    fn from_frame(frame: &DetectorInputFrame) -> Self {
+        let response = frame.response_correction().summary();
+        let resampling = frame.resampling().summary();
+        let digest = frame.canonical().map(|canonical| {
+            let mut hash = Sha256::new();
+            for sample in canonical.values() {
+                for axis in [sample.z_up, sample.north, sample.east] {
+                    hash.update(axis.to_bits().to_le_bytes());
+                }
+            }
+            format!("{:x}", hash.finalize())
+        });
+        Self {
+            channels: response
+                .channels
+                .iter()
+                .map(|channel| PhysicalChannelStage {
+                    canonical_source: channel.canonical_source.clone(),
+                    detection_recommendation: channel.detection_recommendation,
+                    correction: channel.availability.clone(),
+                    resampling: resampling
+                        .channels
+                        .iter()
+                        .find(|r| r.canonical_source == channel.canonical_source)
+                        .map(|r| r.availability.clone()),
+                })
+                .collect(),
+            response_corrected_channels: response.corrected_channels,
+            response_valid_channels: response.channels_with_valid_samples,
+            resampled_channels: resampling.available_channels,
+            resampled_valid_channels: resampling.channels_with_valid_samples,
+            orientation: frame.orientation().summary().availability.clone(),
+            canonical_zne_f64_le_sha256: digest,
+        }
+    }
 }
 
 /// A hard failure stops processing until explicit continuity invalidation.
@@ -76,27 +136,60 @@ pub struct DevelopmentStationProcessor {
     nowcast: Option<nowcast::Publisher>,
     source: Option<crate::source::live::Publisher>,
     working_retirement: bool,
+    declared_triplet: bool,
     last_input_observation: Option<eew_core::ComponentInputObservation>,
     frame_observations: Option<Vec<StationFrameObservation>>,
 }
 
 impl DevelopmentStationProcessor {
     pub fn new(producer: ProducerIdentity) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, false)
+        Self::new_profile(producer, false, None)
     }
 
     pub fn new_with_working_retirement(
         producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, true)
+        Self::new_profile(producer, true, None)
+    }
+
+    /// Uses the normal working physical pipeline with an explicit recorded triplet.
+    pub fn new_with_declared_triplet(
+        producer: ProducerIdentity,
+        triplet: eew_core::DeclaredComponentTriplet,
+        release: eew_core::TripletRelease,
+        maximum_wait_nanos: u64,
+    ) -> Result<Self, crate::BackendError> {
+        Self::new_profile(producer, true, Some((triplet, release, maximum_wait_nanos)))
     }
 
     fn new_profile(
         mut producer: ProducerIdentity,
         working_retirement: bool,
+        selection: Option<(
+            eew_core::DeclaredComponentTriplet,
+            eew_core::TripletRelease,
+            u64,
+        )>,
     ) -> Result<Self, crate::BackendError> {
-        let config = development_input_config()?;
-        let bytes = if working_retirement {
+        let declared_triplet = selection.is_some();
+        let mut config = development_input_config()?;
+        let mut policy = eew_core::ComponentReleasePolicy::Deadline;
+        let bytes = if let Some((triplet, release, wait)) = selection {
+            let assembly = config
+                .component_assembly()
+                .with_reorder_window_nanos(wait)
+                .map_err(|e| failed(e.to_string()))?;
+            config = config.with_component_assembly(assembly);
+            policy = eew_core::ComponentReleasePolicy::DeclaredTriplet { triplet, release };
+            serde_json::to_vec(&(
+                "eew-backend/development-station-declared-triplet/1",
+                config,
+                &policy,
+                "retire_superseded_metadata_and_preserve_closed_progress_v1",
+                StationProcessorConfig::unselected(),
+                eew_detect::recursive_sta_lta::Config::unselected(),
+            ))
+        } else if working_retirement {
             serde_json::to_vec(&(
                 "eew-backend/development-station-working-state/1",
                 config,
@@ -119,13 +212,14 @@ impl DevelopmentStationProcessor {
         producer.configuration_sha256 =
             Sha256Hex::parse(&digest).map_err(|error| failed(error.to_string()))?;
         Ok(Self {
-            pipeline: DetectorInputPipeline::new(config),
+            pipeline: DetectorInputPipeline::with_release_policy(config, policy),
             processor: station_processor()?,
             producer,
             motion: None,
             nowcast: None,
             source: None,
             working_retirement,
+            declared_triplet,
             last_input_observation: None,
             frame_observations: None,
             summary: Summary {
@@ -580,6 +674,9 @@ impl DevelopmentStationProcessor {
                     components: frame.component_window().summary().clone(),
                     detector_input: frame.summary().clone(),
                     canonical_validity: frame.validity().cloned(),
+                    physical_stages: self
+                        .declared_triplet
+                        .then(|| PhysicalStageObservation::from_frame(&frame)),
                     valid_samples_offered: self.processor.statistics().samples_observed
                         - samples_before,
                     station_frame_diagnostics: diagnostics.clone(),

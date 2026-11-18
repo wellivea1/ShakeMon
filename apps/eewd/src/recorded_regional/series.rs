@@ -26,6 +26,42 @@ const MAX_INDEX_LINE_BYTES: u64 = 64 * 1024;
 const MAX_OUTPUT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PhysicalAssembly {
+    maximum_wait_nanos: u64,
+    release: eew_core::TripletRelease,
+    triplets: Vec<[String; 3]>,
+}
+
+impl PhysicalAssembly {
+    fn apply(&self, host: &mut RecordedHost, producer: &ProducerIdentity) -> Result<()> {
+        ensure!(
+            !self.triplets.is_empty() && self.triplets.len() <= super::MAX_REGIONAL_STATIONS,
+            "physical assembly requires a bounded nonempty triplet selection"
+        );
+        let mut stations = BTreeSet::new();
+        for sources in &self.triplets {
+            let triplet = eew_core::DeclaredComponentTriplet::new(sources.clone())?;
+            let first =
+                eew_ingest::WaveformSourceIdentity::from_fdsn_source_id(&triplet.sources()[0])?;
+            let station = eew_ingest::SeedLinkStationKey::new(first.network(), first.station())?;
+            ensure!(
+                stations.insert(station.clone()),
+                "duplicate physical triplet station"
+            );
+            host.runtime.configure_recorded_triplet(
+                &station,
+                producer.clone(),
+                triplet,
+                self.release,
+                self.maximum_wait_nanos,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "record_type", rename_all = "snake_case", deny_unknown_fields)]
 enum IndexEntry {
@@ -38,6 +74,8 @@ enum IndexEntry {
         allow_cold_failover: bool,
         #[serde(default)]
         native_station_diagnostics: bool,
+        #[serde(default)]
+        native_station_assembly: Option<Box<PhysicalAssembly>>,
         #[serde(default)]
         qualified_vertical_counts: super::vertical_counts::Selection,
         #[serde(default)]
@@ -117,6 +155,7 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
         minimum_free_bytes,
         allow_cold_failover,
         native_station_diagnostics,
+        native_station_assembly,
         qualified_vertical_counts,
         native_source,
         native_station_motion,
@@ -212,6 +251,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                         ColdFailover::admit_topology(&topology)?;
                     }
                     let mut new_host = RecordedHost::new(topology, producer.clone(), true)?;
+                    if let Some(selection) = &native_station_assembly {
+                        selection.apply(&mut new_host, &producer)?;
+                    }
                     if allow_cold_failover {
                         new_host.runtime.enable_cold_failover();
                         new_host.failover = Some(ColdFailover::default());
@@ -282,6 +324,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 }
                 if let Some(track) = &host.vertical_counts {
                     header["qualified_vertical_counts"] = track.declaration();
+                }
+                if let Some(selection) = &native_station_assembly {
+                    header["native_station_assembly"] = serde_json::to_value(selection)?;
                 }
                 if native_station_diagnostics {
                     header["native_station_diagnostics"] = json!(true);
@@ -426,6 +471,9 @@ pub fn run_series(index: &Path, output: &Path, producer: ProducerIdentity) -> Re
                 summary["index_sha256"] = json!(index_sha256);
                 summary["segments"] = json!(segments);
                 summary["segment_output_bytes"] = json!(bytes_before_finalization);
+                if let Some(selection) = &native_station_assembly {
+                    summary["native_station_assembly"] = serde_json::to_value(selection)?;
+                }
                 if native_station_diagnostics {
                     summary["native_station_diagnostics"] = json!(true);
                 }

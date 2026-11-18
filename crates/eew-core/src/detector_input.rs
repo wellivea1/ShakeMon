@@ -73,6 +73,12 @@ impl DetectorInputPipelineConfig {
     }
 
     #[must_use]
+    pub const fn with_component_assembly(mut self, assembly: ComponentAssemblyConfig) -> Self {
+        self.component_assembly = assembly;
+        self
+    }
+
+    #[must_use]
     pub const fn waveform_health(self) -> WaveformHealthConfig {
         self.waveform_health
     }
