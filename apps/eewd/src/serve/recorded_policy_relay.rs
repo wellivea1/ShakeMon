@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     sync::Semaphore,
     task::JoinSet,
     time::{Instant, timeout},
@@ -421,7 +421,10 @@ impl Timeline {
                 .context("replay deadline overflow")?;
             let next = Instant::now() + HEARTBEAT;
             heartbeat = next < due;
-            tokio::time::sleep_until(next.min(due)).await;
+            tokio::select! {
+                ended = wait_for_observer_close(&mut stream) => return ended,
+                () = tokio::time::sleep_until(next.min(due)) => {}
+            }
             if !heartbeat {
                 index += 1;
             }
@@ -471,6 +474,16 @@ fn validate_policy(store: &ProductStore, clock: ClockReading) -> Result<()> {
     Ok(())
 }
 
+/// After the hello, an idle observer can only close its read-only session.
+pub(super) async fn wait_for_observer_close<R: AsyncRead + Unpin>(stream: &mut R) -> Result<()> {
+    let mut unexpected_input = [0];
+    ensure!(
+        stream.read(&mut unexpected_input).await? == 0,
+        "unexpected input on the signed decision observer stream"
+    );
+    Ok(())
+}
+
 pub(super) async fn send<W: AsyncWrite + Unpin>(
     stream: &mut W,
     sender: &mut SignedSender,
@@ -515,8 +528,10 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eew_backend::site::policy::RecordedObservedPolicy;
+    use eew_backend::{client_hello, site::policy::RecordedObservedPolicy};
     use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+    use eew_protocol::signed::SignedMessage;
+    use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
     use serde_json::json;
 
     fn write_input(path: &Path, rows: &[Value]) -> Result<Vec<String>> {
@@ -531,8 +546,8 @@ mod tests {
             format!("{:x}", Sha256::digest(bytes)),
         ])
     }
-    #[test]
-    fn relay_pins_order_selection_and_actual_availability_before_serving() -> Result<()> {
+    #[tokio::test]
+    async fn relay_pins_original_cuts_and_releases_an_idle_receiver() -> Result<()> {
         let root = tempfile::tempdir()?;
         let utc = UtcTimestamp::from_unix_nanos(1_500_000_000_000_000_000)?;
         let reading = ClockReading {
@@ -572,7 +587,7 @@ mod tests {
         let tail = root.path().join("finish.jsonl");
         let mut inputs = write_input(&path, &segment)?;
         inputs.extend(write_input(&tail, &finalization)?);
-        let replay = Timeline::load(&inputs, None)?;
+        let mut replay = Timeline::load(&inputs, None)?;
         assert_eq!(replay.cuts.len(), 1);
         assert_eq!(replay.cuts[0].clock, reading);
         assert_eq!(replay.cuts[0].after, 0);
@@ -605,6 +620,40 @@ mod tests {
             .retain(|p| p["payload_schema_version"] != EVALUATIONS_SCHEMA);
         inputs.splice(0..2, write_input(&path, &segment)?);
         assert!(Timeline::load(&inputs, None).is_err());
+
+        // Hold the session open after the first snapshot while the next cut
+        // is still in the future.
+        replay.cuts.push(Cut {
+            clock: ClockReading {
+                monotonic: MonotonicTimestamp::from_nanos(60_000_000_000),
+                ..reading
+            },
+            after: 0,
+            sequence: replay.cuts[0].sequence.next().context("cut sequence")?,
+            products: Vec::new(),
+        });
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("generate authored replay key"))?;
+        let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+        let hello = client_hello(
+            "authored.archive-receiver",
+            super::super::development_producer()?.build,
+            ProtocolTimestamp::from_utc(replay.clock.now()?.utc.utc()),
+            u64::from(DEFAULT_MAX_FRAME_BYTES),
+        )?;
+        let request = SignedSessionRequest::new(hello)?;
+        let (mut client, server) = tokio::io::duplex(32 * 1024);
+        let worker = tokio::spawn(async move { replay.session(server, &signer).await });
+        write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+        let signed_limit = signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?;
+        for _ in 0..2 {
+            let _: SignedMessage =
+                timeout(IO_DEADLINE, read_frame(&mut client, signed_limit)).await??;
+        }
+        drop(client);
+        timeout(Duration::from_secs(1), worker)
+            .await
+            .context("idle archive receiver did not release its session")???;
         Ok(())
     }
 }
