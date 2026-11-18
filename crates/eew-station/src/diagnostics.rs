@@ -180,8 +180,8 @@ pub struct RefinementAssessment {
 /// Actual phase-assessment arguments, not a phase correctness label.
 /// Indices share the processor's sample counter since the last reset. Covariance
 /// is measured after the frame's valid suffix; energy is split at the candidate
-/// crossing over the retained ring, not at the refined onset. The caller's
-/// configuration carries thresholds. The P path ignores first motion for a
+/// crossing over the recorded bounds. The caller's configuration carries
+/// thresholds. The P path ignores first motion for a
 /// subsequent arrival; recording that argument does not make it S evidence.
 /// The little-endian f64 arrays are authoritative even if a nonfinite ordinary
 /// JSON measurement projects to null. Their order follows the named fields of

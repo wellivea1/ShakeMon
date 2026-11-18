@@ -63,6 +63,12 @@ Missing pre-crossing context is a typed refusal. The pick records the
 refinement method version, and station diagnostics retain the scored bounds,
 winning split, variances, and same-frame polarization.
 
+With crossing-aligned refinement, set `phase_energy_window` to
+`crossing_aligned` to measure amplitude growth and the first-motion
+background over the same sample bounds. The energy split is at the detector
+crossing. Polarization still uses the rolling covariance at frame completion.
+Omit `phase_energy_window` to use the latest retained energy samples.
+
 Set `verified_station_diagnostics` to `true` to include frame observations and their completion clocks in the ordered station journal. Each observed native input carries the exact assembly admission clock. Observations identify the original component inputs, release reason, calibration stages, valid samples and available canonical-vector digest. A delivery withheld across a worker generation change retains its capture receipt and the stage where processing stopped. These rows count toward the existing journal bounds. The station's source and observed-motion consumers bind the configured producers for that station. Cold restart requires matching triplets, release rules, waits and response generations. It restores verified closed progress with fresh filter history.
 
 In working-state mode, a processed station input records `assembly_started_at`

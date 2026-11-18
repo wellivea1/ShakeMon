@@ -420,24 +420,40 @@ fn opt_in_diagnostics_match_both_actual_detectors_without_changing_products()
         &waveform(4_000, WARMUP_SAMPLES),
         100,
     )?;
-    check_actual_diagnostics(&produced, build_detector)?;
-    check_actual_diagnostics(&produced, |rate_hz| {
-        eew_detect::baer_kradolfer::Detector::new(
-            eew_detect::baer_kradolfer::Config::unselected(),
-            rate_hz,
-        )
-        .map_err(|error| StationError::UnusableDetector {
-            rate_hz,
-            detail: error.to_string(),
-        })
-    })
+    check_actual_diagnostics(
+        &produced,
+        build_detector,
+        StationProcessorConfig::unselected(),
+    )?;
+    check_actual_diagnostics(
+        &produced,
+        |rate_hz| {
+            eew_detect::baer_kradolfer::Detector::new(
+                eew_detect::baer_kradolfer::Config::unselected(),
+                rate_hz,
+            )
+            .map_err(|error| StationError::UnusableDetector {
+                rate_hz,
+                detail: error.to_string(),
+            })
+        },
+        StationProcessorConfig::unselected(),
+    )?;
+    let mut aligned = StationProcessorConfig::unselected();
+    let crossing_aligned = eew_detect::refine::WindowPosition::CrossingAligned;
+    aligned.phase_energy_window = Some(crossing_aligned);
+    assert!(aligned.validate().is_err());
+    aligned.refinement.window_position = crossing_aligned;
+    check_actual_diagnostics(&produced, build_detector, aligned)
 }
 
 fn check_actual_diagnostics<D: CandidateDetector + Clone>(
     produced: &[DetectorInputFrame],
     make: fn(f64) -> Result<D, StationError>,
+    config: StationProcessorConfig,
 ) -> Result<(), Box<dyn Error>> {
-    let config = StationProcessorConfig::unselected();
+    let aligned_energy =
+        config.phase_energy_window == Some(eew_detect::refine::WindowPosition::CrossingAligned);
     let mut normal = StationProcessor::new(config.clone(), make)?;
     let mut observed = StationProcessor::new(config, make)?;
     let mut direct = make(50.0)?;
@@ -531,6 +547,13 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
                 .ok_or("accepted fixture pick has no scored refiner window")?;
             assert_eq!(scored.window.winning_index, assessment.refined_onset_index);
             assert_eq!(scored.winning_utc, pick.onset_utc);
+            if aligned_energy {
+                assert_eq!(assessment.energy_start_index, scored.window.first_index);
+                assert_eq!(
+                    assessment.energy_end_index_inclusive,
+                    scored.window.last_index
+                );
+            }
             assert_eq!(scored.polarization_bits_le, assessment.polarization_bits_le);
             assert_eq!(
                 scored.window.numeric_bits_le,

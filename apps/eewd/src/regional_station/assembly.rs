@@ -23,6 +23,8 @@ pub(crate) struct PhysicalAssembly {
     phase_history_window_nanos: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refinement_window: Option<RefinementWindowPosition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase_energy_window: Option<RefinementWindowPosition>,
     triplets: Vec<PhysicalTriplet>,
 }
 
@@ -48,6 +50,7 @@ pub(crate) struct StationTriplet {
     detector: TripletDetector,
     phase_history_window_nanos: Option<NonZeroU64>,
     refinement_window: RefinementWindowPosition,
+    phase_energy_window: Option<RefinementWindowPosition>,
 }
 
 impl PhysicalAssembly {
@@ -93,6 +96,7 @@ impl PhysicalAssembly {
                 detector: self.detector.unwrap_or_default(),
                 phase_history_window_nanos: self.phase_history_window_nanos,
                 refinement_window: self.refinement_window.unwrap_or_default(),
+                phase_energy_window: self.phase_energy_window,
             };
             ensure!(
                 stations.insert(station, selection).is_none(),
@@ -111,6 +115,7 @@ impl StationTriplet {
         let mut config = StationProcessorConfig::unselected();
         config.phase_history_window_nanos = self.phase_history_window_nanos;
         config.refinement.window_position = self.refinement_window;
+        config.phase_energy_window = self.phase_energy_window;
         Ok(DevelopmentStationProcessor::new_with_triplet_processing(
             producer,
             self.triplet.clone(),

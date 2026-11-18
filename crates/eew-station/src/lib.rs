@@ -110,6 +110,10 @@ pub struct StationProcessorConfig {
     /// same station arrival sequence. Measured from its first refined onset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_history_window_nanos: Option<NonZeroU64>,
+    /// Selects the samples used for phase-amplitude growth and first-motion
+    /// background. Crossing alignment uses the same bounds as the refiner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_energy_window: Option<refine::WindowPosition>,
 }
 
 impl StationProcessorConfig {
@@ -127,6 +131,7 @@ impl StationProcessorConfig {
             max_tracked_stations: MAX_TRACKED_STATIONS,
             max_pending_candidates: MAX_PENDING_CANDIDATES,
             phase_history_window_nanos: None,
+            phase_energy_window: None,
         }
     }
 
@@ -140,6 +145,14 @@ impl StationProcessorConfig {
                 detail: error.to_string(),
             }
         })?;
+        if self.phase_energy_window == Some(refine::WindowPosition::CrossingAligned)
+            && self.refinement.window_position != refine::WindowPosition::CrossingAligned
+        {
+            return Err(StationError::UnusableRefinementConfiguration {
+                detail: "crossing-aligned phase energy requires crossing-aligned refinement"
+                    .to_owned(),
+            });
+        }
         if !(1..=MAX_TRACKED_STATIONS).contains(&self.max_tracked_stations) {
             return Err(StationError::InvalidBound {
                 bound: "max_tracked_stations",
@@ -522,21 +535,30 @@ impl EnergyRing {
     ///
     /// Returns `None` when either side is empty: a growth ratio computed from
     /// no samples is a number with no measurement behind it.
-    fn split_energy(&self, split_index: u64) -> Option<(f64, f64, f64, f64)> {
+    fn split_energy(
+        &self,
+        split_index: u64,
+        (first_index, last_index): (u64, u64),
+    ) -> Option<(f64, f64, f64, f64)> {
+        let oldest_index = self.oldest_index();
         if self.filled == 0
-            || split_index <= self.assessment_start_index()
-            || split_index > self.latest_index
+            || first_index < oldest_index
+            || split_index <= first_index
+            || split_index > last_index
+            || last_index > self.latest_index
         {
             return None;
         }
+        let first_offset = usize::try_from(first_index - oldest_index).ok()?;
+        let last_offset = usize::try_from(last_index - oldest_index).ok()?;
         let capacity = self.vertical.len();
         let start = if self.filled < capacity { 0 } else { self.next };
+        let split_offset = usize::try_from(split_index - oldest_index).ok()?;
         let mut before = (0.0_f64, 0.0_f64, 0_u32);
         let mut after = (0.0_f64, 0.0_f64, 0_u32);
-        for offset in self.filled.saturating_sub(self.assessment_capacity)..self.filled {
+        for offset in first_offset..=last_offset {
             let slot = (start + offset) % capacity;
-            let index = self.oldest_index().saturating_add(offset as u64);
-            let bucket = if index < split_index {
+            let bucket = if offset < split_offset {
                 &mut before
             } else {
                 &mut after
@@ -1171,10 +1193,12 @@ where
         let Some(station) = self.stations.get_mut(group) else {
             return Ok(picks);
         };
+        let align_energy =
+            self.config.phase_energy_window == Some(refine::WindowPosition::CrossingAligned);
         let pending = std::mem::take(&mut station.pending);
         for candidate in pending {
             let mut scored = None;
-            let refinement = if diagnostics.is_some() {
+            let refinement = if diagnostics.is_some() || align_energy {
                 station.refinement.refine_with_assessment(
                     &self.config.refinement,
                     candidate.first_crossing_index,
@@ -1221,28 +1245,37 @@ where
                         }),
                     });
             }
-            let evolution = station
-                .energy
-                .split_energy(candidate.first_crossing_index)
-                .map_or(
-                    AmplitudeEvolution {
-                        horizontal_growth: 1.0,
-                        vertical_growth: 1.0,
-                    },
-                    |(before_v, before_h, after_v, after_h)| AmplitudeEvolution {
-                        horizontal_growth: growth_ratio(before_h, after_h),
-                        vertical_growth: growth_ratio(before_v, after_v),
-                    },
-                );
+            // A successful refinement always reports its scored bounds to the
+            // callback. A refusal without a score cannot produce a phase pick.
+            let energy_bounds = if align_energy {
+                scored.map(|window| (window.first_index, window.last_index))
+            } else {
+                Some((
+                    station.energy.assessment_start_index(),
+                    station.energy.latest_index,
+                ))
+            };
+            let phase_energy = energy_bounds.and_then(|bounds| {
+                station
+                    .energy
+                    .split_energy(candidate.first_crossing_index, bounds)
+            });
+            let evolution = phase_energy.map_or(
+                AmplitudeEvolution {
+                    horizontal_growth: 1.0,
+                    vertical_growth: 1.0,
+                },
+                |(before_v, before_h, after_v, after_h)| AmplitudeEvolution {
+                    horizontal_growth: growth_ratio(before_h, after_h),
+                    vertical_growth: growth_ratio(before_v, after_v),
+                },
+            );
             let first_motion = refinement.as_ref().ok().and_then(|refined| {
                 let amplitude = station.refinement.value_at(refined.onset_index)?;
-                let background = station
-                    .energy
-                    .split_energy(candidate.first_crossing_index)
-                    .map(|(before_v, _, _, _)| before_v.sqrt())?;
+                let (before_v, _, _, _) = phase_energy?;
                 Some(FirstMotion {
                     vertical_amplitude: amplitude,
-                    background_amplitude: background,
+                    background_amplitude: before_v.sqrt(),
                 })
             });
 
@@ -1267,7 +1300,9 @@ where
             );
             match determination {
                 Ok(determination) => {
-                    if let Some(diagnostics) = diagnostics.as_mut() {
+                    if let (Some(diagnostics), Some((energy_start, energy_end))) =
+                        (diagnostics.as_mut(), energy_bounds)
+                    {
                         diagnostics.pick_assessments.push(PickAssessment {
                             candidate_id: candidate.candidate_id.clone(),
                             family: determination.family,
@@ -1280,8 +1315,8 @@ where
                             },
                             first_crossing_index: candidate.first_crossing_index,
                             refined_onset_index: determination.refinement.onset_index,
-                            energy_start_index: station.energy.assessment_start_index(),
-                            energy_end_index_inclusive: station.energy.latest_index,
+                            energy_start_index: energy_start,
+                            energy_end_index_inclusive: energy_end,
                             polarization,
                             amplitude_evolution: evolution,
                             p_path_first_motion: first_motion,
@@ -1962,6 +1997,29 @@ mod tests {
     use eew_detect::StreamIdentity;
     use eew_domain::UtcTimestamp;
     use std::num::NonZeroU64;
+
+    #[test]
+    fn energy_split_uses_only_its_requested_retained_samples()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut energy = super::EnergyRing::new(8, 5);
+        let utc = UtcTimestamp::from_unix_nanos(1_500_000_000_000_000_000)?;
+        for index in 0..8 {
+            let (vertical, horizontal) = if index < 5 { (1.0, 9.0) } else { (16.0, 4.0) };
+            energy.push(index, utc, vertical, horizontal);
+        }
+        let expected = Some((1.0, 9.0, 16.0, 4.0));
+        assert_eq!(energy.split_energy(5, (3, 7)), expected);
+        for index in 8..11 {
+            energy.push(index, utc, 5_000.0, 6_000.0);
+        }
+        assert_eq!(energy.split_energy(5, (3, 7)), expected);
+        assert_eq!(energy.split_energy(5, (2, 7)), None);
+        assert_eq!(energy.split_energy(5, (5, 7)), None);
+        assert_eq!(energy.split_energy(5, (3, 11)), None);
+        energy.clear();
+        assert_eq!(energy.split_energy(5, (3, 7)), None);
+        Ok(())
+    }
 
     #[test]
     fn arrival_history_uses_a_half_open_window_from_the_first_onset()
