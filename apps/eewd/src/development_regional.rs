@@ -462,6 +462,8 @@ impl StationRoute {
 struct Delivery {
     connection: String,
     receipt: CaptureReceipt,
+    /// Relative manifest and chunk names stay bound to their original owner.
+    capture_storage: Arc<checkpoint::OwnedStorage>,
     enqueued_at: ClockReading,
     generation: u64,
     standby_generation: Option<u64>,
@@ -477,7 +479,6 @@ struct StationStandby {
 
 struct StationIngress {
     connection: SeedLinkIngressConnection,
-    storage: Arc<checkpoint::OwnedStorage>,
 }
 
 #[derive(Default, Serialize)]
@@ -815,12 +816,14 @@ impl StationWorker {
             .ingress
             .get_mut(&delivery.connection)
             .context("regional ingress disappeared")?;
-        let verified =
-            verify_manifest_file(ingress.storage.as_ref(), &delivery.receipt.manifest_file)
-                .inspect_err(|_| {
-                    self.authority
-                        .fail("regional durable capture verification failed");
-                })?;
+        let verified = verify_manifest_file(
+            delivery.capture_storage.as_ref(),
+            &delivery.receipt.manifest_file,
+        )
+        .inspect_err(|_| {
+            self.authority
+                .fail("regional durable capture verification failed");
+        })?;
         ensure!(
             verified.receipt() == &delivery.receipt,
             "regional durable receipt differs from the captured input"
@@ -1159,6 +1162,7 @@ fn disrupts_continuity(event: &SeedLinkCaptureEvent) -> bool {
 fn dispatch(
     id: &str,
     event: &SeedLinkCaptureEvent,
+    capture_storage: &Arc<checkpoint::OwnedStorage>,
     routes: &BTreeMap<String, StationRoute>,
     clock: &AuthorityClock,
     journal: &Journal,
@@ -1199,6 +1203,7 @@ fn dispatch(
         let delivery = Delivery {
             connection: id.to_owned(),
             receipt: capture.as_ref().clone(),
+            capture_storage: capture_storage.clone(),
             enqueued_at,
             generation,
             standby_generation,
@@ -1528,7 +1533,6 @@ fn station_ingress(
             group.profile.endpoint_id().clone(),
             session,
         )?,
-        storage: group.storage.clone(),
     }))
 }
 
@@ -1550,7 +1554,7 @@ async fn run_connection(
     let mut observations = DevelopmentCaptureObservations::default();
     let observe = |event: &SeedLinkCaptureEvent| {
         observations.observe(event);
-        dispatch(&group.id, event, &routes, &clock, &journal);
+        dispatch(&group.id, event, &group.storage, &routes, &clock, &journal);
         if let Some(shadow) = &shadow {
             shadow.transport_event(&group.id, event);
         }
@@ -2749,6 +2753,15 @@ mod tests {
     #[test]
     fn full_station_queue_cannot_hide_scoped_invalidation() -> Result<()> {
         let authority = authority();
+        let root = tempfile::tempdir()?;
+        let storage_a = Arc::new(checkpoint::OwnedStorage::new(
+            FilesystemCaptureStorage::new(root.path().join("a"))?,
+            authority.clone(),
+        ));
+        let storage_b = Arc::new(checkpoint::OwnedStorage::new(
+            FilesystemCaptureStorage::new(root.path().join("b"))?,
+            authority.clone(),
+        ));
         let clock = AuthorityClock {
             inner: Arc::new(SystemClock::new()),
             last: Mutex::new(None),
@@ -2777,8 +2790,8 @@ mod tests {
                 },
             );
         }
-        dispatch("a", &capture("XF_A"), &routes, &clock, &journal);
-        dispatch("a", &capture("XF_A"), &routes, &clock, &journal);
+        dispatch("a", &capture("XF_A"), &storage_a, &routes, &clock, &journal);
+        dispatch("a", &capture("XF_A"), &storage_a, &routes, &clock, &journal);
         let a = routes.get("XF_A").context("a")?;
         let b = routes.get("XF_B").context("b")?;
         assert_eq!(a.generation.load(Ordering::Acquire), 1);
@@ -2790,11 +2803,19 @@ mod tests {
             category: "authored_disconnect",
             message: "authored disconnect".to_owned(),
         };
-        dispatch("a", &loss, &routes, &clock, &journal);
+        dispatch("a", &loss, &storage_a, &routes, &clock, &journal);
         assert_eq!(a.generation.load(Ordering::Acquire), 2);
         assert_eq!(b.generation.load(Ordering::Acquire), 0);
-        dispatch("b", &capture("XF_B"), &routes, &clock, &journal);
-        assert_eq!(receivers[1].try_recv()?.generation, 0);
+        dispatch("b", &capture("XF_B"), &storage_b, &routes, &clock, &journal);
+        let first = receivers[0].try_recv()?;
+        let other = receivers[1].try_recv()?;
+        assert!(Arc::ptr_eq(&first.capture_storage, &storage_a));
+        assert!(Arc::ptr_eq(&other.capture_storage, &storage_b));
+        assert_eq!(other.generation, 0);
+        dispatch("a", &capture("XF_A"), &storage_b, &routes, &clock, &journal);
+        let successor = receivers[0].try_recv()?;
+        assert!(Arc::ptr_eq(&successor.capture_storage, &storage_b));
+        assert_eq!(successor.generation, 2);
         assert!(authority.failure().is_none());
         Ok(())
     }
