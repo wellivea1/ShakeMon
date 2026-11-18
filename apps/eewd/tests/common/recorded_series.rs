@@ -862,7 +862,10 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     index(&plain, &[one, two, terminal], 2, 32 * 1024 * 1024)?;
 
     let source_ref = root.join("original-source.json");
-    let source_bytes = serde_json::to_vec_pretty(&source_config())?;
+    let mut declared_source = source_config();
+    let depths = json!([5.0, 20.0]);
+    declared_source["source"]["fitting"]["additional_depths_km"] = depths.clone();
+    let source_bytes = serde_json::to_vec_pretty(&declared_source)?;
     fs::write(&source_ref, &source_bytes)?;
     let sha = format!("{:x}", Sha256::digest(&source_bytes));
     let source_index = root.join("with-source.jsonl");
@@ -905,6 +908,17 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     assert_eq!(result["cursors"], base["cursors"]);
     let science = &result["native_source"];
     assert_eq!(science["original_config_sha256"], sha);
+    assert_eq!(
+        science["config"]["source"]["fitting"]["additional_depths_km"],
+        depths
+    );
+    assert!(
+        science["source"]["qualification"]
+            .as_str()
+            .is_some_and(|text| {
+                text.contains("bounded discrete depth search with uncalibrated depth")
+            })
+    );
     assert_eq!(science["registered_epochs"], 18);
     assert!(
         science["onsets"]["picks_observed"]
@@ -950,7 +964,13 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     assert!(
         outputs
             .iter()
-            .any(|item| item["product_kind"] == "source_revision" && item["lifecycle"] == "active"),
+            .any(|item| item["product_kind"] == "source_revision"
+                && item["lifecycle"] == "active"
+                && item["payload"]["qualification"]
+                    .as_str()
+                    .is_some_and(|text| {
+                        text.contains("bounded discrete depth search with uncalibrated depth")
+                    })),
         "{active:#?}"
     );
     let mut heads = std::collections::BTreeMap::new();

@@ -175,6 +175,17 @@ fn configuration_hash(config: &HistoricalSourceConfig) -> ContentHash {
     ] {
         hash.update(value.to_le_bytes());
     }
+    if !f.additional_depths_km.is_empty() {
+        hash.update(b"declared-additional-depths-km/1\0");
+        hash.update(
+            u64::try_from(f.additional_depths_km.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        for depth in &f.additional_depths_km {
+            hash.update(depth.to_bits().to_le_bytes());
+        }
+    }
     ContentHash::from_bytes(hash.finalize().into())
 }
 
@@ -240,8 +251,8 @@ impl SourceBasis {
         }
     }
 
-    const fn qualification(self) -> &'static str {
-        match self {
+    fn qualification(self, fitting: &SourceConfig) -> std::borrow::Cow<'static, str> {
+        let baseline = match self {
             Self::ExternalReferences => QUALIFICATION,
             Self::SystemOnsets {
                 assume_indeterminate_p: false,
@@ -263,6 +274,16 @@ impl SourceBasis {
             } => {
                 "uncalibrated development constant-velocity fit from original unselected system assessments; explicit conditional P interpretation of indeterminate onsets retained, S remains S; fixed depth assumed; calibrated uncertainty and source/host UTC accuracy unknown; actual same-process fit/publication clocks and monotonic leases; no picking accuracy, H2, warning or qualified latency"
             }
+        };
+        if fitting.additional_depths_km.is_empty() {
+            baseline.into()
+        } else {
+            baseline
+                .replace(
+                    "fixed depth assumed",
+                    "bounded discrete depth search with uncalibrated depth",
+                )
+                .into()
         }
     }
 }
@@ -450,7 +471,7 @@ impl<'a> Run<'a> {
                 scheduled: Vec::new(),
                 summary: SourceRunSummary {
                     enabled: true,
-                    qualification: Some(basis.qualification().to_owned()),
+                    qualification: Some(basis.qualification(&config.fitting).into_owned()),
                     configuration_sha256: Some(config_hash.to_hex()),
                     ..SourceRunSummary::default()
                 },
@@ -692,6 +713,7 @@ impl<'a> Run<'a> {
         }
         lineage.sort_by(|a, b| a.id.cmp(&b.id));
         lineage.dedup();
+        let qualification = self.basis.qualification(&self.config.fitting);
         let hypothesis_payload = serde_json::json!({
             "schema_version": "eew.product.event-hypothesis/1", "hypothesis_id": id,
             "created_time_s": created_s, "lifecycle": lifecycle, "revisions": [revision],
@@ -702,7 +724,7 @@ impl<'a> Run<'a> {
             "distinct_stations": fit.distinct_stations, "azimuthal_gap_degrees": fit.azimuthal_gap_degrees,
             "near_scope_boundary": fit.near_scope_boundary, "search_scale_km": fit.search_scale_km,
             "cancelled_reason": if record.state.is_terminal() { Some("withdrawn or expired under declared development lifecycle") } else { None },
-            "probability": null, "qualification": self.basis.qualification()
+            "probability": null, "qualification": qualification
         });
         let mut hypothesis = crate::scenario::envelope(
             &self.producer,
@@ -825,11 +847,11 @@ impl<'a> Run<'a> {
             qualification: if magnitude.is_some() {
                 format!(
                     "{}; {}",
-                    self.basis.qualification(),
+                    qualification,
                     eew_products::local_magnitude::QUALIFICATION
                 )
             } else {
-                self.basis.qualification().to_owned()
+                qualification.into_owned()
             },
         };
         source.validate().map_err(error)?;
@@ -1473,7 +1495,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn search_strategy_preserves_legacy_hash_and_binds_the_opt_in_mode()
+    fn interpreted_hash_preserves_legacy_and_binds_opt_in_search()
     -> Result<(), Box<dyn std::error::Error>> {
         let original = serde_json::json!({
             "fitting": {
@@ -1506,6 +1528,18 @@ mod tests {
         config.fitting.search_strategy = eew_source::SearchStrategy::CoarseConsensusV1;
         assert_eq!(configuration_hash(&config), legacy);
         assert_eq!(serde_json::to_value(&config)?, original);
+        config.fitting.additional_depths_km = vec![5.0, 20.0];
+        let with_depths = configuration_hash(&config);
+        assert_ne!(with_depths, legacy);
+        let restored: HistoricalSourceConfig =
+            serde_json::from_value(serde_json::to_value(&config)?)?;
+        assert_eq!(configuration_hash(&restored), with_depths);
+        config.fitting.additional_depths_km.reverse();
+        assert_ne!(configuration_hash(&config), with_depths);
+        config.fitting.additional_depths_km[1] = 4.0;
+        assert_ne!(configuration_hash(&config), with_depths);
+        config.fitting.additional_depths_km.clear();
+        assert_eq!(configuration_hash(&config), legacy);
         Ok(())
     }
 
@@ -1520,6 +1554,7 @@ mod tests {
                 model: eew_products::arrival::VelocityModel::new("authored", 6.0, 3.5, 0.1)?,
                 grid: eew_products::grid::Grid::new("authored", 34.0, 36.0, -119.0, -117.0, 5, 5)?,
                 fixed_depth_km: 10.0,
+                additional_depths_km: Vec::new(),
                 residual_tolerance_s: 0.3,
                 minimum_stations: 4,
                 maximum_hypotheses: 4,

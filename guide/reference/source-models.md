@@ -10,7 +10,7 @@ model scenarios. Direct station motion remains independent of source association
 | --- | --- |
 | External phase references | Retrospective provider observations, not system-made picks |
 | System phase picks | Original unselected station products with their own publication clocks |
-| Source estimate | A bounded, fixed-depth development fit with explicit assumptions |
+| Source estimate | A bounded development fit at declared depths |
 | Arrival field | Declared velocity sensitivity conditional on that source |
 | Source ground motion / MMI | A reference scenario with its own model, component basis and uncertainty limits |
 
@@ -50,6 +50,22 @@ The bounded search is a heuristic, not exhaustive coverage. An authored off-grid
 case demonstrates the repaired search behavior; it does not establish natural-
 event accuracy, false-event rates, calibration or an operational model choice.
 
+## Search declared depth candidates
+
+The `fitting` object can specify `additional_depths_km` alongside
+`fixed_depth_km`. Both the primary depth and each additional depth receive
+the configured horizontal search and refinement. Use up to eight unique
+depths in the inclusive 0–80 km range. The existing residual and station
+requirements apply at every depth. The locator ranks completed fits by
+station support, assigned observations and residual RMS. Equal fits favor
+the primary depth and then the order in the configuration.
+
+The evaluation limit and deadline cover the entire search across depths and
+hypotheses. A budget refusal withholds the whole result. The configuration
+pin identifies the declared depth list. A nominated depth is conditional on
+that list and the velocity model. Calibrated depth uncertainty is unavailable.
+Omit `additional_depths_km` to use the original single depth.
+
 ## Fit sources from external phases
 
 Historical-session schema 4 adds an optional `source_development` configuration.
@@ -58,7 +74,7 @@ using provider event grouping, source coordinates, quality scores or catalogue
 parameters as inferred answers. Availability is onset plus the declared delay;
 this is a retrospective modeled schedule, not captured latency. The bounded
 constant-velocity search maximizes distinct station support, then observation
-support, then minimizes residual RMS. Depth is assumed; probabilities, calibrated
+support, then minimizes residual RMS. Depth comes from the declared candidates. Probabilities, calibrated
 origin/location coverage and magnitude are unavailable. Poor station geometry or
 a fit at the search boundary retains a tentative source without arrival fields.
 

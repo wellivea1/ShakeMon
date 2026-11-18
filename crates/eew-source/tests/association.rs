@@ -13,6 +13,7 @@ fn config() -> Result<SourceConfig, Box<dyn Error>> {
         model: VelocityModel::new("uncalibrated-authored-constant/1", 6.0, 3.5, 0.1)?,
         grid: Grid::new("authored-region", 34.5, 35.5, -118.5, -117.5, 51, 51)?,
         fixed_depth_km: 10.0,
+        additional_depths_km: Vec::new(),
         residual_tolerance_s: 0.3,
         minimum_stations: 4,
         maximum_hypotheses: 4,
@@ -325,6 +326,62 @@ fn fit_derives_origin_and_location_and_is_permutation_invariant() -> Result<(), 
     assert_eq!(fit.observation_ids.len(), 12);
     observations.reverse();
     assert_eq!(associate(&observations, &config)?, result);
+    Ok(())
+}
+
+#[test]
+fn declared_depths_recover_a_deep_source_and_share_one_work_budget() -> Result<(), Box<dyn Error>> {
+    let mut config = config()?;
+    let point = GeoPoint::new(35.013, -118.027, 28.0)?;
+    let mut data = observations(&config, point, ORIGIN, "deep")?;
+    let legacy = associate(&data, &config)?;
+    config.additional_depths_km = vec![5.0, 28.0, 40.0];
+
+    let result = associate(&data, &config)?;
+    assert_eq!(result.hypotheses.len(), 1);
+    let fit = &result.hypotheses[0];
+    assert_eq!(
+        fit.hypocenter.depth_km().to_bits(),
+        point.depth_km().to_bits()
+    );
+    assert_eq!(fit.observation_ids.len(), data.len());
+    assert!(great_circle_km(&fit.hypocenter, &point) < 0.1);
+    assert!((fit.origin_utc.unix_nanos() - ORIGIN).abs() < 10_000_000);
+    assert!(fit.rms_seconds < 0.01);
+    assert!(result.evaluations > legacy.evaluations);
+    data.reverse();
+    assert_eq!(associate(&data, &config)?, result);
+
+    config.maximum_evaluations = result.evaluations;
+    assert_eq!(associate(&data, &config)?, result);
+    config.maximum_evaluations -= 1;
+    assert_eq!(
+        associate(&data, &config),
+        Err(SourceError::CapacityExceeded)
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_or_repeated_declared_depths_are_refused() -> Result<(), Box<dyn Error>> {
+    let mut config = config()?;
+    for depths in [
+        vec![f64::NAN],
+        vec![-0.1],
+        vec![80.1],
+        vec![10.0],
+        vec![8.0, 8.0],
+        vec![-0.0, 0.0],
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    ] {
+        config.additional_depths_km = depths;
+        assert!(matches!(
+            config.validate(),
+            Err(SourceError::InvalidConfig(_))
+        ));
+    }
+    config.additional_depths_km = vec![0.0, 80.0];
+    config.validate()?;
     Ok(())
 }
 

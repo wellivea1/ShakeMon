@@ -1,4 +1,4 @@
-//! Scoped development association and fixed-depth point-source fitting.
+//! Scoped development association and point-source fitting at declared depths.
 //!
 //! Consensus maximizes distinct station support, then minimizes arrival residual
 //! RMS under the declared constant-velocity reference. It is deterministic and
@@ -44,6 +44,10 @@ pub struct SourceConfig {
     pub model: VelocityModel,
     pub grid: Grid,
     pub fixed_depth_km: f64,
+    /// Other discrete depths searched with the primary fixed depth. Equal
+    /// fits retain the primary depth or the earliest additional depth listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_depths_km: Vec<f64>,
     pub residual_tolerance_s: f64,
     pub minimum_stations: usize,
     pub maximum_hypotheses: usize,
@@ -97,6 +101,19 @@ impl SourceConfig {
             || !(1..=10_000_000).contains(&self.maximum_evaluations)
         {
             return Err(SourceError::InvalidConfig("scope/support/work limits"));
+        }
+        if self.additional_depths_km.len() > 7 {
+            return Err(SourceError::InvalidConfig("at most eight depth candidates"));
+        }
+        for (index, depth) in self.additional_depths_km.iter().enumerate() {
+            if !(0.0..=80.0).contains(depth)
+                || std::slice::from_ref(&self.fixed_depth_km).contains(depth)
+                || self.additional_depths_km[..index].contains(depth)
+            {
+                return Err(SourceError::InvalidConfig(
+                    "unique depth candidates in 0..=80 km",
+                ));
+            }
         }
         Ok(())
     }
@@ -386,7 +403,7 @@ struct SearchResult {
 }
 
 fn search(
-    grid: &Grid,
+    (grid, depth_km): (&Grid, f64),
     observations: &[&Observation],
     anchor: UtcTimestamp,
     config: &SourceConfig,
@@ -402,12 +419,8 @@ fn search(
         if deadline.is_some_and(|cut| Instant::now() >= cut) {
             return Err(SourceError::DeadlineExceeded);
         }
-        let position = GeoPoint::new(
-            point.latitude_deg(),
-            point.longitude_deg(),
-            config.fixed_depth_km,
-        )
-        .map_err(|_| SourceError::InvalidConfig("source geometry"))?;
+        let position = GeoPoint::new(point.latitude_deg(), point.longitude_deg(), depth_km)
+            .map_err(|_| SourceError::InvalidConfig("source geometry"))?;
         let origins = inferred_origins(position, observations, anchor, config, evaluations)?;
         if let Some(candidate) = consensus(position, observations, &origins, config)
             && result
@@ -471,7 +484,7 @@ fn refine_seeds(
         for seed in seeds {
             let grid = refinement_grid(&seed.position, steps.0, steps.1, config)?;
             let result = search(
-                &grid,
+                (&grid, seed.position.depth_km()),
                 observations,
                 anchor,
                 config,
@@ -503,6 +516,74 @@ fn refine_seeds(
         seeds = next;
     }
     Ok(None)
+}
+
+fn fit_at_depth(
+    depth_km: f64,
+    observations: &[&Observation],
+    anchor: UtcTimestamp,
+    config: &SourceConfig,
+    evaluations: &mut u64,
+    deadline: Option<Instant>,
+) -> Result<Option<RefinedCandidate>, SourceError> {
+    let explore =
+        config.search_strategy == SearchStrategy::RefineSeedBeamV1 && config.refinement_rounds > 0;
+    let coarse = search(
+        (&config.grid, depth_km),
+        observations,
+        anchor,
+        config,
+        evaluations,
+        deadline,
+        explore,
+    )?;
+    let lat_step = (config.grid.max_latitude_deg() - config.grid.min_latitude_deg())
+        / f64::from(config.grid.rows());
+    let lon_step = (config.grid.max_longitude_deg() - config.grid.min_longitude_deg())
+        / f64::from(config.grid.columns());
+    let mut fit = match coarse.accepted {
+        Some(candidate) => RefinedCandidate {
+            candidate,
+            steps: (lat_step, lon_step),
+            rounds: 0,
+        },
+        None if explore => {
+            let Some(fit) = refine_seeds(
+                coarse.seeds,
+                observations,
+                anchor,
+                config,
+                evaluations,
+                deadline,
+                (lat_step, lon_step),
+            )?
+            else {
+                return Ok(None);
+            };
+            fit
+        }
+        None => return Ok(None),
+    };
+    for _ in fit.rounds..config.refinement_rounds {
+        let grid = refinement_grid(&fit.candidate.position, fit.steps.0, fit.steps.1, config)?;
+        if let Some(refined) = search(
+            (&grid, depth_km),
+            observations,
+            anchor,
+            config,
+            evaluations,
+            deadline,
+            false,
+        )?
+        .accepted
+            && better(&refined, &fit.candidate)
+        {
+            fit.candidate = refined;
+        }
+        fit.steps.0 *= 2.0 / 11.0;
+        fit.steps.1 *= 2.0 / 11.0;
+    }
+    Ok(Some(fit))
 }
 
 #[expect(
@@ -630,60 +711,32 @@ fn associate_impl(
     while result.hypotheses.len() < config.maximum_hypotheses
         && available.len() >= config.minimum_stations
     {
-        let explore = config.search_strategy == SearchStrategy::RefineSeedBeamV1
-            && config.refinement_rounds > 0;
-        let coarse = search(
-            &config.grid,
-            &available,
-            anchor,
-            config,
-            &mut result.evaluations,
-            deadline,
-            explore,
-        )?;
-        let mut lat_step = (config.grid.max_latitude_deg() - config.grid.min_latitude_deg())
-            / f64::from(config.grid.rows());
-        let mut lon_step = (config.grid.max_longitude_deg() - config.grid.min_longitude_deg())
-            / f64::from(config.grid.columns());
-        let (mut best, first_round) = if let Some(best) = coarse.accepted {
-            (best, 0)
-        } else if explore {
-            let Some(refined) = refine_seeds(
-                coarse.seeds,
+        let mut best: Option<RefinedCandidate> = None;
+        for depth_km in std::iter::once(config.fixed_depth_km)
+            .chain(config.additional_depths_km.iter().copied())
+        {
+            if let Some(fit) = fit_at_depth(
+                depth_km,
                 &available,
                 anchor,
                 config,
                 &mut result.evaluations,
                 deadline,
-                (lat_step, lon_step),
-            )?
-            else {
-                break;
-            };
-            (lat_step, lon_step) = refined.steps;
-            (refined.candidate, refined.rounds)
-        } else {
+            )? && best
+                .as_ref()
+                .is_none_or(|old| better(&fit.candidate, &old.candidate))
+            {
+                best = Some(fit);
+            }
+        }
+        let Some(RefinedCandidate {
+            candidate: best,
+            steps: (lat_step, lon_step),
+            ..
+        }) = best
+        else {
             break;
         };
-        for _ in first_round..config.refinement_rounds {
-            let grid = refinement_grid(&best.position, lat_step, lon_step, config)?;
-            if let Some(refined) = search(
-                &grid,
-                &available,
-                anchor,
-                config,
-                &mut result.evaluations,
-                deadline,
-                false,
-            )?
-            .accepted
-                && better(&refined, &best)
-            {
-                best = refined;
-            }
-            lat_step *= 2.0 / 11.0;
-            lon_step *= 2.0 / 11.0;
-        }
         let selected: BTreeSet<_> = best.indices.iter().copied().collect();
         let origin_utc = origin_timestamp(anchor, best.origin_relative_s)?;
         let mut residual_seconds = Vec::new();
@@ -710,7 +763,7 @@ fn associate_impl(
         let corner = GeoPoint::new(
             (best.position.latitude_deg() + lat_step).min(90.0),
             (best.position.longitude_deg() + lon_step).min(180.0),
-            config.fixed_depth_km,
+            best.position.depth_km(),
         )
         .map_err(|_| SourceError::InvalidConfig("search scale"))?;
         result.hypotheses.push(LocatedHypothesis {

@@ -544,6 +544,7 @@ mod tests {
                 model: VelocityModel::new("authored.site", 6.0, 3.5, 0.1).unwrap(),
                 grid: Grid::new("authored.site", 33.0, 35.0, -119.0, -117.0, 2, 2).unwrap(),
                 fixed_depth_km: 10.0,
+                additional_depths_km: Vec::new(),
                 residual_tolerance_s: 0.3,
                 minimum_stations: 4,
                 maximum_hypotheses: 4,

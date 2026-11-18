@@ -73,6 +73,7 @@ fn config() -> Result<HistoricalSourceConfig, Box<dyn Error>> {
             model: VelocityModel::new("authored-constant-reference/1", 6.0, 3.5, 0.1)?,
             grid: Grid::new("source-authored", 34.5, 35.5, -118.5, -117.5, 21, 21)?,
             fixed_depth_km: 10.0,
+            additional_depths_km: Vec::new(),
             residual_tolerance_s: 0.3,
             minimum_stations: 4,
             maximum_hypotheses: 4,
