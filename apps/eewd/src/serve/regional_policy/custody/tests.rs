@@ -140,7 +140,24 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
             }))
         };
     let first = serde_json::to_vec(&cut(&decision, 1, None)?)?;
-    fs::write(path.join("cut-00000001.json"), &first)?;
+    let first_path = path.join("cut-00000001.json");
+    let mut writer_mismatch: Value = serde_json::from_slice(&first)?;
+    writer_mismatch["decision_view"]["current_writer"]["producer"]["configuration_sha256"] =
+        json!(digest(b"another configuration"));
+    let changed_view: DecisionView =
+        serde_json::from_value(writer_mismatch["decision_view"].clone())?;
+    assert!(changed_view.recorded_owner()?.is_some());
+    fs::write(&first_path, serde_json::to_vec(&writer_mismatch)?)?;
+    assert!(
+        chain
+            .next(&producer)
+            .await
+            .err()
+            .context("accepted decision settings from a different configuration")?
+            .to_string()
+            .contains("regional decision acknowledgement")
+    );
+    fs::write(&first_path, &first)?;
     let issued = chain.next(&producer).await?.context("verified issue")?;
     assert_eq!(issued.sequence, Sequence::new(1));
     assert_eq!(

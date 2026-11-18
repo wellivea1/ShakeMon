@@ -219,6 +219,8 @@ impl Chain {
         ensure!(
             view.mode == BackendMode::LiveShadow
                 && view.registration_sha256 == self.declaration.registration_sha256.content_hash()
+                && view.current_writer.producer.configuration_sha256
+                    == self.declaration.original_config_sha256.content_hash()
                 && !view.storage_faulted
                 && !view.lease_clock_faulted
                 && previous.is_none_or(|previous| {
