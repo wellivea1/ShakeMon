@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn acknowledged_decision_state_provenance_and_limits_reach_accessibility_tree() {
         let projected = crate::projection::Projected::from_envelopes(
-            &crate::projection::decision_envelopes_for_tests(),
+            &crate::projection::decision_envelopes_for_tests(None),
         );
         let update = tree_of(|ui| views::decision_details(ui, &projected));
         let text = readable(&update);
@@ -303,6 +303,23 @@ mod tests {
                 .sequence,
             1
         );
+    }
+
+    #[test]
+    fn the_final_regional_cut_reports_upstream_closure_or_loss_accessibly() {
+        for (reason, expected) in [
+            ("upstream_closed", "confirmed upstream closure"),
+            ("upstream_lost", "recorded upstream loss"),
+        ] {
+            let projected = crate::projection::Projected::from_envelopes(
+                &crate::projection::decision_envelopes_for_tests(Some(reason)),
+            );
+            let update = tree_of(|ui| views::decision_details(ui, &projected));
+            let text = readable(&update);
+            assert!(text.contains("final regional decision cut"), "{text}");
+            assert!(text.contains(expected), "{text}");
+            assert!(text.contains("notifications unavailable"), "{text}");
+        }
     }
 
     /// Nodes of an interactive role, as `(role, label)`.

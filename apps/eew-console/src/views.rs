@@ -411,6 +411,7 @@ pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
 }
 
 pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
+    use crate::projection::RegionalDecisionEnd;
     use eew_backend::decision::DecisionViewScope;
     section(ui, "Local decision lifecycle");
     note(
@@ -422,6 +423,21 @@ pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
     }
     for projection in projected.decision_views() {
         let view = &projection.view;
+        match projection.regional_end {
+            Some(RegionalDecisionEnd::UpstreamClosed) => {
+                note(
+                    ui,
+                    "Final regional decision cut. The producer confirmed upstream closure.",
+                );
+            }
+            Some(RegionalDecisionEnd::UpstreamLost) => {
+                note(
+                    ui,
+                    "Final regional decision cut. The producer recorded upstream loss.",
+                );
+            }
+            None => {}
+        }
         ui.label(format!(
             "Decision authority {}; evidence {:?}; acknowledged commit {}",
             view.authority_sha256.to_hex(),

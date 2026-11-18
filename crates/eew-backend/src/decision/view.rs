@@ -6,12 +6,30 @@ use super::{
 };
 use eew_core::{DecisionLifecycleOwner, MAX_DECISION_LIFECYCLE_CHECKPOINT_BYTES};
 use eew_domain::{ContentHash, EvidenceClass};
-use eew_protocol::BackendMode;
+use eew_protocol::{BackendMode, OpaqueId, Sha256Hex};
 use serde::{Deserialize, Serialize};
 
 pub const DECISION_VIEW_SCHEMA: &str = "eew.backend-decision.view/1";
 /// A regional relay epoch is this prefix followed by the declaration SHA-256.
 pub const REGIONAL_DECISION_EPOCH_PREFIX: &str = "regional-policy.";
+
+/// Reads the declaration pin carried by a regional shadow relay's stream epoch.
+///
+/// # Errors
+/// Returns an error if a regional relay epoch contains an invalid SHA-256.
+pub fn regional_decision_declaration(
+    mode: BackendMode,
+    epoch: &OpaqueId,
+) -> Result<Option<Sha256Hex>, &'static str> {
+    if mode != BackendMode::LiveShadow {
+        return Ok(None);
+    }
+    epoch
+        .as_str()
+        .strip_prefix(REGIONAL_DECISION_EPOCH_PREFIX)
+        .map(Sha256Hex::parse)
+        .transpose()
+}
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionViewScope {

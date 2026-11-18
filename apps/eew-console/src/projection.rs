@@ -15,9 +15,9 @@ use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
 
 mod decision;
 mod site_policy;
-pub use decision::DecisionProjection;
 #[cfg(test)]
 pub(crate) use decision::envelopes_for_tests as decision_envelopes_for_tests;
+pub use decision::{DecisionProjection, RegionalDecisionEnd};
 use eew_products::{
     arrival::ArrivalField,
     detection::DetectionCandidate,

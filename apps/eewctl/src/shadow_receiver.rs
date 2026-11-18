@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use eew_backend::{
     client_hello,
-    decision::{DECISION_VIEW_SCHEMA, DecisionView, REGIONAL_DECISION_EPOCH_PREFIX},
+    decision::{DECISION_VIEW_SCHEMA, DecisionView, regional_decision_declaration},
     frame::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame},
     site::policy::{EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview},
 };
@@ -233,15 +233,8 @@ struct LastCut {
 impl LastCut {
     fn read(reducer: &ClientReducer, mode: BackendMode) -> Result<Self> {
         let epoch = reducer.stream_epoch().context("missing stream epoch")?;
-        let regional_declaration = match (
-            mode,
-            epoch.as_str().strip_prefix(REGIONAL_DECISION_EPOCH_PREFIX),
-        ) {
-            (BackendMode::LiveShadow, Some(pin)) => {
-                Some(Sha256Hex::parse(pin).map_err(anyhow::Error::msg)?)
-            }
-            _ => None,
-        };
+        let regional_declaration =
+            regional_decision_declaration(mode, epoch).map_err(anyhow::Error::msg)?;
         let mut digest = Sha256::new();
         for envelope in reducer.products().into_iter().filter(|p| {
             p.product_kind == ProductKind::ExperimentalDecision

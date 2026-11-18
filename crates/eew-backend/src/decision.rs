@@ -24,7 +24,7 @@ mod continuation;
 mod view;
 pub use view::{
     DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope,
-    REGIONAL_DECISION_EPOCH_PREFIX,
+    REGIONAL_DECISION_EPOCH_PREFIX, regional_decision_declaration,
 };
 
 #[cfg(test)]

@@ -475,3 +475,8 @@ relay restarts for the same declaration. A slow receiver may reconnect to
 the latest cut after its bounded queue falls behind. The recorded view
 carries original producer clocks and unqualified local transport clocks.
 Warning and protective-action capability remain disabled.
+
+For read-only inspection in the reference console, set `EEW_BACKEND_ENDPOINT`
+to the relay's local endpoint and run `eew-console --trusted-backend-key
+PUBLIC_KEY_HEX`. Local decision details retain the recorded actions and
+indicate whether the final cut confirmed upstream closure or loss.
