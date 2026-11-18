@@ -115,6 +115,7 @@ pub(super) fn start(
         started,
         clock,
         header,
+        None,
     )
 }
 

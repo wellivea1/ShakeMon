@@ -89,12 +89,37 @@ pub(super) fn replay(
             Some("native_direct_motion_update") => {
                 let check: ClockReading =
                     serde_json::from_value(row["grid_input_check_clock"].clone())?;
-                let parents = match row["station_motion_batch_sha256"].as_str() {
-                    Some(hash) => inputs
+                let mut take_original = |hash: &str| {
+                    inputs
                         .get_mut(hash)
                         .and_then(VecDeque::pop_front)
-                        .ok_or("original station batch")?,
-                    None => Vec::new(),
+                        .ok_or("original station batch")
+                };
+                let parents = match row["station_motion_input_batches"].as_array() {
+                    Some(batches) => {
+                        assert!((1..=64).contains(&batches.len()));
+                        assert_eq!(batches[0]["offered_at"], row["station_admission_clock"]);
+                        let mut parents = Vec::new();
+                        for batch in batches {
+                            let offered_at: ClockReading =
+                                serde_json::from_value(batch["offered_at"].clone())?;
+                            assert!((0..2_000_000_000).contains(
+                                &(check.monotonic.nanos() - offered_at.monotonic.nanos())
+                            ));
+                            parents.extend(take_original(
+                                batch["sha256"].as_str().ok_or("station batch digest")?,
+                            )?);
+                        }
+                        assert_eq!(
+                            row["station_motion_batch_sha256"],
+                            format!("{:x}", Sha256::digest(serde_json::to_vec(&parents)?))
+                        );
+                        parents
+                    }
+                    None => match row["station_motion_batch_sha256"].as_str() {
+                        Some(hash) => take_original(hash)?,
+                        None => Vec::new(),
+                    },
                 };
                 assert_eq!(parents.is_empty(), row["station_admission_clock"].is_null());
                 let original: Vec<ProductEnvelope> =
@@ -131,7 +156,9 @@ pub(super) fn replay(
                         current.remove(&p.product_id);
                     }
                 }
-                changes.push(computed);
+                if !computed.is_empty() {
+                    changes.push(computed);
+                }
             }
             Some("finalization") => {
                 let at = serde_json::from_value(row["processing_clock"].clone())?;

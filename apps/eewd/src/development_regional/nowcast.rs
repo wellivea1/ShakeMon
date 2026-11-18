@@ -1,12 +1,12 @@
 //! Finite motion grids over revisions admitted by the ordered station journal.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use eew_backend::live_station::nowcast::Publisher;
 use eew_core::{Clock, ClockReading};
 use eew_domain::ContentHash;
-use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind};
+use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind, Sha256Hex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -15,7 +15,11 @@ use super::{AuthorityClock, DirectMotionSelection, derived, hash};
 const JOURNAL_NAME: &str = "regional-direct-motion.journal";
 pub(super) const CONFIG_NAME: &str = "regional-direct-motion-config.json";
 
-pub(super) fn declaration(selection: &DirectMotionSelection, bytes: &[u8]) -> Value {
+pub(super) fn declaration(
+    selection: &DirectMotionSelection,
+    bytes: &[u8],
+    projection_interval: Option<u64>,
+) -> Value {
     let mut value = derived::declaration(JOURNAL_NAME);
     value["authority"] = json!(selection.authority);
     value["original_config_sha256"] = json!(hash(bytes));
@@ -23,6 +27,11 @@ pub(super) fn declaration(selection: &DirectMotionSelection, bytes: &[u8]) -> Va
     value["maximum_cell_comparisons"] = json!(selection.maximum_cell_comparisons);
     value["comparison_budget_scope"] = json!("per_projection");
     value["input"] = json!("verified station motion admitted to the ordered regional journal");
+    if let Some(millis) = projection_interval {
+        value["projection_schedule"] = json!("bounded_fifo_collection/1");
+        value["projection_interval_millis"] = json!(millis);
+        value["in_flight_batches"] = json!(derived::MAX_PROJECTION_BATCHES);
+    }
     value
 }
 
@@ -48,6 +57,7 @@ pub(super) fn start(
     started: ClockReading,
     motion_config: eew_backend::live_station::nowcast::MotionConfigurations,
     clock: Arc<AuthorityClock>,
+    projection_interval: Option<u64>,
     policy: Option<Dispatch>,
 ) -> Result<Run> {
     let run_id = ContentHash::from_bytes(
@@ -58,7 +68,7 @@ pub(super) fn start(
         ))?)
         .into(),
     );
-    let mut header = json!({"selection":declaration(selection, bytes)});
+    let mut header = json!({"selection":declaration(selection, bytes, projection_interval)});
     let field = match &motion_config {
         eew_backend::live_station::nowcast::MotionConfigurations::Common(_) => {
             "station_motion_configuration_sha256"
@@ -88,13 +98,14 @@ pub(super) fn start(
         started,
         clock,
         header,
+        projection_interval.map(Duration::from_millis),
     )
 }
 
 pub(super) struct Motion {
     publisher: Publisher,
     policy: Option<Dispatch>,
-    input_cut: Option<(ClockReading, Option<ContentHash>)>,
+    input_cut: Option<derived::GridInputCut>,
 }
 
 impl derived::Input for Vec<ProductEnvelope> {
@@ -119,15 +130,35 @@ impl derived::Track for Motion {
             .update_measured(work.map_or(&[], Vec::as_slice), clock)?;
         self.input_cut = None;
         if !products.is_empty() {
-            let batch = work
-                .map(|parents| -> Result<ContentHash> {
-                    let mut digest = Sha256::new();
-                    serde_json::to_writer(&mut digest, parents)?;
-                    Ok(ContentHash::from_bytes(digest.finalize().into()))
-                })
-                .transpose()?;
-            self.input_cut = Some((checked, batch));
+            self.input_cut = Some(derived::GridInputCut {
+                checked,
+                combined_sha256: work.map(|parents| batch_digest(parents)).transpose()?,
+                batches: Vec::new(),
+            });
         }
+        Ok(products)
+    }
+
+    fn update_projection_cut(
+        &mut self,
+        batches: &mut [derived::Batch<Self::Input>],
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>> {
+        let mut combined = Vec::new();
+        let mut originals = Vec::with_capacity(batches.len());
+        for batch in batches {
+            originals.push(derived::ProjectionBatchIdentity {
+                offered_at: batch.offered_at,
+                sha256: batch_digest(&batch.work)?,
+            });
+            combined.append(&mut batch.work);
+        }
+        let (checked, products) = self.publisher.update_measured(&combined, clock)?;
+        self.input_cut = Some(derived::GridInputCut {
+            checked,
+            combined_sha256: Some(batch_digest(&combined)?),
+            batches: originals,
+        });
         Ok(products)
     }
 
@@ -142,8 +173,8 @@ impl derived::Track for Motion {
             .withdraw_published(confirmed, reading, reason)?)
     }
 
-    fn grid_input_cut(&self) -> Option<(ClockReading, Option<ContentHash>)> {
-        self.input_cut
+    fn grid_input_cut(&self) -> Option<&derived::GridInputCut> {
+        self.input_cut.as_ref()
     }
     fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
         if let Some(policy) = &self.policy {
@@ -153,4 +184,12 @@ impl derived::Track for Motion {
     fn summary(&self) -> Value {
         json!(&self.publisher.summary)
     }
+}
+
+fn batch_digest(parents: &[ProductEnvelope]) -> Result<Sha256Hex> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, parents)?;
+    Ok(Sha256Hex::from_content_hash(ContentHash::from_bytes(
+        digest.finalize().into(),
+    )))
 }

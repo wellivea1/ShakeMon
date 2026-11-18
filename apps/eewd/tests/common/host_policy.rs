@@ -58,19 +58,27 @@ pub(super) fn policy_selection(root: &Path) -> Result<Value, Box<dyn Error>> {
 #[tokio::test]
 async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Result<(), Box<dyn Error>>
 {
-    run_authored(false).await
+    run_authored(false, None).await
 }
 
 #[tokio::test]
 async fn unacknowledged_policy_commit_never_publishes_a_timed_revision()
 -> Result<(), Box<dyn Error>> {
-    run_authored(true).await
+    run_authored(true, None).await
 }
 
-async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn bounded_projection_replays_original_batches_and_preserves_issue_and_expiry()
+-> Result<(), Box<dyn Error>> {
+    run_authored(false, Some(500)).await
+}
+
+async fn run_authored(ack_fault: bool, interval_millis: Option<u64>) -> Result<(), Box<dyn Error>> {
     let temporary = TempDir::new()?;
     let destination = if ack_fault {
         "EEW_HOST_POLICY_ACK_FAULT_TEST_DIRECTORY"
+    } else if interval_millis.is_some() {
+        "EEW_HOST_POLICY_CADENCED_TEST_DIRECTORY"
     } else {
         "EEW_HOST_POLICY_TEST_DIRECTORY"
     };
@@ -110,6 +118,9 @@ async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
     )?;
     grid["maximum_cell_comparisons"] = json!(100_000);
     config["verified_direct_motion"] = grid;
+    if let Some(interval_millis) = interval_millis {
+        config["verified_direct_motion_interval_millis"] = json!(interval_millis);
+    }
     config["verified_observed_policy"] = policy_selection(root)?;
     fs::write(&path, serde_json::to_vec(&config)?)?;
     const SECONDS: u8 = 22;
@@ -322,6 +333,27 @@ async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
         result["verified_observed_policy"]["last_cut_sha256"],
         json!(previous)
     );
+    if let Some(interval_millis) = interval_millis {
+        let rows = journal_rows(
+            &run.join("regional-direct-motion.jsonl"),
+            &result["verified_direct_motion"]["journal"],
+            Some(8 * 1024 * 1024),
+        )?;
+        assert_eq!(
+            rows[0]["selection"]["projection_interval_millis"],
+            interval_millis
+        );
+        let batches = rows
+            .iter()
+            .filter_map(|row| row["station_motion_input_batches"].as_array());
+        assert!(batches.clone().any(|batch| batch.len() > 1));
+        let input_count = u64::try_from(batches.map(Vec::len).sum::<usize>())?;
+        let direct = &result["verified_direct_motion"];
+        assert_eq!(direct["accepted_batches"], input_count);
+        assert_eq!(direct["processed_batches"], input_count);
+        assert_eq!(direct["refused_batches"], 0);
+        assert_eq!(direct["unprocessed_accepted_batches"], 0);
+    }
     check_ordinary_assembly_clocks(&run)?;
     canonical::repeat(&run, &result).await?;
     let path = run.join("result.json");

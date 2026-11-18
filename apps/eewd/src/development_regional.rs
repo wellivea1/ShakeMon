@@ -91,6 +91,8 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_direct_motion: Option<DirectMotionSelection>,
     #[serde(default)]
+    verified_direct_motion_interval_millis: Option<u64>,
+    #[serde(default)]
     verified_observed_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
     verified_station_assembly: Option<PhysicalAssembly>,
@@ -1915,6 +1917,13 @@ pub async fn run_with_options(
         "verified physical triplets require native working-state mode"
     );
     let triplets = config.triplets()?;
+    let projection_interval = config.verified_direct_motion_interval_millis;
+    ensure!(
+        projection_interval.is_none_or(|millis| {
+            config.verified_direct_motion.is_some() && (1..=500).contains(&millis)
+        }),
+        "regional projection interval requires verified direct motion and 1 through 500 milliseconds"
+    );
     let direct_config = config
         .verified_direct_motion
         .as_ref()
@@ -2225,7 +2234,8 @@ pub async fn run_with_options(
         header["verified_station_motion"] = json!({"authority":authority,"input":"verified original capture","publication":"station generation and ordered journal acceptance","clock":"finite host UTC and monotonic processing, source accuracy unknown"});
     }
     if let Some((selection, bytes)) = &direct_config {
-        header["verified_direct_motion"] = nowcast::declaration(selection, bytes);
+        header["verified_direct_motion"] =
+            nowcast::declaration(selection, bytes, projection_interval);
     }
     if let Some((selection, bytes)) = &source_config {
         header["verified_source"] = source::declaration(selection, bytes);
@@ -2280,6 +2290,7 @@ pub async fn run_with_options(
                 started_at,
                 configurations,
                 clock.clone(),
+                projection_interval,
                 regional_policy.as_ref().map(|run| run.dispatch.clone()),
             )
         })
