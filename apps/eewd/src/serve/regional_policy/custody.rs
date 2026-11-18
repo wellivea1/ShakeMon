@@ -237,10 +237,16 @@ impl Chain {
         let mut revised = BTreeSet::new();
         for revision in &cut.decision_revisions {
             let id = revision.identity.decision_id;
+            let old = previous.and_then(|previous| previous.owner.record(id));
             ensure!(
                 revised.insert(id)
                     && owner.record(id) == Some(revision)
-                    && previous.is_none_or(|previous| previous.owner.record(id) != Some(revision)),
+                    && old.map_or(revision.identity.revision == 1, |old| {
+                        !old.state.is_terminal()
+                            && revision.supersedes_revision == Some(old.identity.revision)
+                            && revision.clock_epoch_sha256 == old.clock_epoch_sha256
+                            && revision.generated_at_monotonic >= old.generated_at_monotonic
+                    }),
                 "regional decision revision differs from acknowledged checkpoint"
             );
         }

@@ -213,6 +213,16 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
             .envelope,
         expired.envelope,
     );
+    let mut rewound = cut(&decision, 3, Some(digest(&fs::read(&next_path)?)))?;
+    let old: Value = serde_json::from_slice(&first)?;
+    rewound["decision_view"] = old["decision_view"].clone();
+    rewound["decision_view"]["acknowledged_head"]["sequence"] = json!(decision.head().sequence + 1);
+    rewound["decision_revisions"] = old["decision_revisions"].clone();
+    fs::write(
+        path.join("cut-00000003.json"),
+        serde_json::to_vec(&rewound)?,
+    )?;
+    assert!(restarted.next(&producer).await.is_err());
     signed_recovery(producer, issued, expired).await?;
     Ok(())
 }
