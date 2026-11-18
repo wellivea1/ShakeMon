@@ -432,6 +432,27 @@ See [Confirmed checkpoints and unknown input](native-working-state.md#confirmed-
 Segmentation leaves the authorized provider duration, capture limits, and
 storage stop floor in force.
 
+### Rollover of the primary gzip journal
+
+With gzip segmentation and `--regional-checkpoint`, the descriptor may set
+`verified_journal_maximum_epochs` to an integer from 2 through 16. This lets one
+finite capture continue across the 63-file limit of a single directory.
+`regional.journal/epoch-0000` holds the first group. Before writing the first
+event in the next group, the writer durably promotes the previous group's
+`manifest.json`. Each manifest pins all 63 sealed files and the preceding
+manifest. Segment ordinals and event ordinals continue across directories.
+The station processors, capture writer and host clock continue in the same run.
+
+Checkpoint /4 pins the completed manifests and the current group's sealed
+segments. Recovery reads every referenced manifest and verifies every stored
+and decoded segment before accepting a station frontier. The terminal record
+reports the total data segment count, stored data bytes and manifest bytes.
+In the result, `journal.segments.completed_epochs` lists the sealed manifest
+identities and `completed_segments` lists the final group's segments.
+The 64 MiB stored quota includes manifest storage and the terminal reserve.
+The 256 MiB decoded-event bound, provider record and duration limits, free-space
+floor and unknown-suffix rules apply throughout the run.
+
 ## Signed regional decision observation
 
 A separate `eewd --serve --regional-observed-policy DIRECTORY DECLARATION_SHA256

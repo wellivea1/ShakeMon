@@ -23,6 +23,7 @@ use super::{
 };
 
 pub(super) const SCHEMA: &str = "eew.development-regional.checkpoint/1";
+pub(super) const EPOCH_SCHEMA: &str = "eew.development-regional.checkpoint/4";
 pub(super) const GZIP_SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/3";
 pub(super) const SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/2";
 pub(super) const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -102,7 +103,15 @@ pub(super) struct VerifiedPrefix {
 pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPrefix> {
     let owner = acquire_owner(root, false)?;
     let mut observed = ObservedPrefix::default();
-    if matches!(
+    if snapshot["schema_version"] == EPOCH_SCHEMA {
+        let prefix: journal_segments::EpochPrefix =
+            serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
+                .context("checkpoint journal epoch index")?;
+        let layout = prefix.layout();
+        prefix.verify(root, |event| {
+            observed.observe(event, snapshot, Some(&layout))
+        })?;
+    } else if matches!(
         snapshot["schema_version"].as_str(),
         Some(SEGMENTED_SCHEMA | GZIP_SEGMENTED_SCHEMA)
     ) {

@@ -96,6 +96,8 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_journal_encoding: journal_segments::Encoding,
     #[serde(default)]
+    verified_journal_maximum_epochs: Option<u8>,
+    #[serde(default)]
     verified_source: Option<SourceSelection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
@@ -283,6 +285,7 @@ struct JournalSummary {
 #[derive(Clone, Copy)]
 struct JournalStoragePolicy {
     encoding: journal_segments::Encoding,
+    maximum_epochs: Option<u8>,
     minimum_free_bytes: u64,
     segment_bytes: Option<usize>,
 }
@@ -299,6 +302,7 @@ fn start_selected_journal(
             storage.minimum_free_bytes,
             segment_bytes,
             storage.encoding,
+            storage.maximum_epochs,
             authority,
             checkpoint,
         )
@@ -1479,7 +1483,7 @@ fn prepare(
         if let Some(segment_bytes) = options.journal_segment_bytes {
             start["segmented_journal"] = config
                 .verified_journal_encoding
-                .selection("regional.journal", segment_bytes);
+                .primary_selection(segment_bytes, config.verified_journal_maximum_epochs);
         }
         persist(diagnostics.as_ref(), "start.json", &start)?;
         let storage = Arc::new(checkpoint::OwnedStorage::new(
@@ -1785,6 +1789,15 @@ pub async fn run_with_options(
             || options.journal_segment_bytes.is_some(),
         "gzip verified journals require regional journal segmentation"
     );
+    if let Some(maximum) = config.verified_journal_maximum_epochs {
+        journal_segments::validate_epochs(maximum)?;
+        ensure!(
+            options.journal_segment_bytes.is_some()
+                && options.checkpoint
+                && config.verified_journal_encoding == journal_segments::Encoding::Gzip,
+            "verified journal epochs require gzip segments and a confirmed checkpoint"
+        );
+    }
     if let Some(segment_bytes) = options.journal_segment_bytes {
         ensure!(
             options.checkpoint || predecessor.is_none(),
@@ -1957,6 +1970,7 @@ pub async fn run_with_options(
         .run_directory();
     let journal_storage = JournalStoragePolicy {
         encoding: config.verified_journal_encoding,
+        maximum_epochs: config.verified_journal_maximum_epochs,
         minimum_free_bytes: minimum_free,
         segment_bytes: options.journal_segment_bytes,
     };
@@ -1968,6 +1982,7 @@ pub async fn run_with_options(
                 &groups,
                 JournalStoragePolicy {
                     encoding: journal_segments::Encoding::Jsonl,
+                    maximum_epochs: None,
                     ..journal_storage
                 },
                 snapshots.clone(),
@@ -2024,7 +2039,7 @@ pub async fn run_with_options(
     if let Some(segment_bytes) = options.journal_segment_bytes {
         header["segmented_journal"] = config
             .verified_journal_encoding
-            .selection("regional.journal", segment_bytes);
+            .primary_selection(segment_bytes, config.verified_journal_maximum_epochs);
     }
     if config.verified_buffered_capture {
         header["verified_buffered_capture"] = json!(true);
@@ -2390,7 +2405,7 @@ pub async fn run_with_options(
     if let Some(segment_bytes) = options.journal_segment_bytes {
         result["segmented_journal"] = config
             .verified_journal_encoding
-            .selection("regional.journal", segment_bytes);
+            .primary_selection(segment_bytes, config.verified_journal_maximum_epochs);
     }
     if working_retirement {
         result["schema_version"] = json!("eew.development-regional.result/2");

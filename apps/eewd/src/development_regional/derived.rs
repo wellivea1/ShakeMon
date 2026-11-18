@@ -200,6 +200,7 @@ impl<Engine: Track> Run<Engine> {
         });
         let storage = JournalStoragePolicy {
             encoding: journal_segments::Encoding::Jsonl,
+            maximum_epochs: None,
             minimum_free_bytes,
             segment_bytes: Some(SEGMENT_BYTES),
         };

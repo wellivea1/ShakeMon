@@ -1,8 +1,10 @@
 //! Immutable diagnostic segments within the existing finite run byte ceiling.
 
 mod encoding;
+mod epochs;
 pub(super) use encoding::Encoding;
 use encoding::{DecodedEvents, EventDigest, HashingReader, MAX_DECODED_EVENT_BYTES};
+pub(super) use epochs::{EpochPrefix, validate_epochs};
 
 use std::{
     fs::{self, File},
@@ -57,6 +59,8 @@ pub(super) fn selection(directory: &str, segment_bytes: usize) -> Value {
 #[derive(Serialize)]
 pub(super) struct Summary {
     completed_segments: Vec<Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completed_epochs: Option<Vec<epochs::ManifestRef>>,
     confirmed_event_count: u64,
     confirmed_bytes: usize,
     discarded_queued_events: u64,
@@ -99,25 +103,50 @@ impl Prefix {
         encoding: Encoding,
         mut observe: impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
-        validate(self.data_segment_bytes).context("checkpoint segment configuration")?;
+        let directory = directory(&root.join("regional.jsonl"));
+        Progress::default().verify(
+            &self.segments,
+            &directory,
+            self.data_segment_bytes,
+            encoding,
+            &mut observe,
+        )
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    ordinal: usize,
+    events: u64,
+    bytes: usize,
+    decoded: usize,
+}
+
+impl Progress {
+    fn verify(
+        &mut self,
+        segments: &[Receipt],
+        directory: &Path,
+        segment_bytes: usize,
+        encoding: Encoding,
+        observe: &mut impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        validate(segment_bytes).context("checkpoint segment configuration")?;
         ensure!(
-            (1..=MAX_DATA_SEGMENTS).contains(&self.segments.len()),
+            (1..=MAX_DATA_SEGMENTS).contains(&segments.len()),
             "checkpoint segment count"
         );
-        let directory = directory(&root.join("regional.jsonl"));
-        let mut events = 0_u64;
-        let mut bytes = 0_usize;
-        let mut decoded = 0_usize;
         let mut line = Vec::new();
-        for (ordinal, segment) in self.segments.iter().enumerate() {
+        for segment in segments {
+            let ordinal = self.ordinal;
             ensure!(
                 segment.ordinal == ordinal
                     && segment.file == encoding.data_name(ordinal)
-                    && segment.first_event_ordinal == events
+                    && segment.first_event_ordinal == self.events
                     && segment.event_count > 0
                     && segment.event_bytes > 0
                     && segment.file_bytes > segment.event_bytes
-                    && segment.file_bytes <= self.data_segment_bytes
+                    && segment.file_bytes <= segment_bytes
                     && segment.file_bytes - segment.event_bytes <= MAX_FOOTER_BYTES,
                 "checkpoint segment sequence or file bounds differ"
             );
@@ -125,22 +154,27 @@ impl Prefix {
                 (Encoding::Jsonl, None) => {}
                 (Encoding::Gzip, Some(logical)) => {
                     ensure!(
-                        logical.bytes > 0 && logical.bytes <= MAX_DECODED_EVENT_BYTES - decoded,
+                        logical.bytes > 0
+                            && logical.bytes <= MAX_DECODED_EVENT_BYTES - self.decoded,
                         "checkpoint decoded journal byte bound"
                     );
-                    decoded += logical.bytes;
+                    self.decoded += logical.bytes;
                 }
                 _ => anyhow::bail!("checkpoint segment encoding or decoded identity differs"),
             }
-            bytes += segment.file_bytes;
             ensure!(
-                bytes <= MAX_DATA_BYTES,
+                segment.file_bytes <= MAX_DATA_BYTES - self.bytes,
                 "checkpoint segment aggregate byte bound"
             );
+            self.bytes += segment.file_bytes;
             segment
-                .verify(&directory, encoding, &mut line, &mut observe)
+                .verify(directory, encoding, &mut line, observe)
                 .with_context(|| format!("checkpoint segment {ordinal} verification"))?;
-            events += segment.event_count;
+            self.events = self
+                .events
+                .checked_add(segment.event_count)
+                .context("checkpoint event count overflow")?;
+            self.ordinal += 1;
         }
         Ok(())
     }
@@ -238,11 +272,22 @@ pub(super) fn start(
     minimum_free_bytes: u64,
     segment_bytes: usize,
     encoding: Encoding,
+    maximum_epochs: Option<u8>,
     authority: Arc<Authority>,
     checkpoint: Option<checkpoint::Writer>,
 ) -> Result<(Journal, oneshot::Receiver<JournalSummary>)> {
     validate(segment_bytes)?;
+    if let Some(maximum) = maximum_epochs {
+        validate_epochs(maximum)?;
+        ensure!(
+            encoding == Encoding::Gzip && checkpoint.is_some(),
+            "journal epochs require gzip checkpoint storage"
+        );
+    }
     fs::create_dir(directory).context("reserve a fresh regional journal directory")?;
+    let epochs = maximum_epochs
+        .map(|maximum| epochs::Epochs::new(directory, maximum))
+        .transpose()?;
     let directory = directory.to_path_buf();
     let (sender, receiver) = mpsc::sync_channel(JOURNAL_QUEUE_CAPACITY);
     let sealed = Arc::new(AtomicBool::new(false));
@@ -259,6 +304,7 @@ pub(super) fn start(
             minimum_free_bytes,
             segment_bytes,
             encoding,
+            epochs,
             decoded_bytes: 0,
             segments: Vec::new(),
             active: None,
@@ -271,6 +317,7 @@ pub(super) fn start(
 }
 
 struct Writer {
+    epochs: Option<epochs::Epochs>,
     encoding: Encoding,
     decoded_bytes: usize,
     directory: PathBuf,
@@ -377,6 +424,7 @@ impl Writer {
             failure,
             segments: Some(Summary {
                 completed_segments: self.segments,
+                completed_epochs: self.epochs.map(|e| e.sealed),
                 confirmed_event_count: self.confirmed_events,
                 confirmed_bytes: self.confirmed_bytes,
                 discarded_queued_events: discarded,
@@ -393,9 +441,17 @@ impl Writer {
     ) -> Result<()> {
         ensure!(authority.failure().is_none(), "checkpoint authority failed");
         self.close_segment()?;
+        let mut prefix = json!({"data_segment_bytes":self.segment_bytes,"segments":self.segments});
+        let schema = if let Some(epochs) = &self.epochs {
+            prefix["maximum_epochs"] = json!(epochs.maximum);
+            prefix["completed_epochs"] = json!(epochs.sealed);
+            checkpoint::EPOCH_SCHEMA
+        } else {
+            self.encoding.checkpoint_schema()
+        };
         writer.publish_segments(
-            self.encoding.checkpoint_schema(),
-            json!({"data_segment_bytes":self.segment_bytes, "segments":self.segments}),
+            schema,
+            prefix,
             self.minimum_free_bytes
                 .saturating_add(TERMINAL_RESERVE_BYTES as u64),
         )
@@ -426,14 +482,15 @@ impl Writer {
         );
         self.check_space(line.len() + MAX_FOOTER_BYTES + TERMINAL_RESERVE_BYTES)?;
         if self.active.is_none() {
-            ensure!(
-                self.segments.len() < MAX_DATA_SEGMENTS,
-                "regional segmented journal file capacity"
-            );
-            let file = ImmutableObjectWriter::create(
-                &self.directory,
-                &self.encoding.data_name(self.segments.len()),
-            )?;
+            if self.segments.len() == MAX_DATA_SEGMENTS {
+                self.roll_epoch(line.len() + MAX_FOOTER_BYTES)?;
+            }
+            let ordinal = self.next_ordinal();
+            let directory = self
+                .epochs
+                .as_ref()
+                .map_or_else(|| self.directory.clone(), |e| e.current(&self.directory));
+            let file = ImmutableObjectWriter::create(directory, &self.encoding.data_name(ordinal))?;
             self.active = Some(Segment {
                 logical: (self.encoding == Encoding::Gzip).then(EventDigest::default),
                 file,
@@ -465,7 +522,7 @@ impl Writer {
         let Some(mut segment) = self.active.take() else {
             return Ok(());
         };
-        let ordinal = self.segments.len();
+        let ordinal = self.next_ordinal();
         let event_bytes_sha256 = format!("{:x}", segment.digest.clone().finalize());
         let decoded_events = segment.logical.map(EventDigest::finish);
         let raw_seal = seal(
@@ -521,6 +578,14 @@ impl Writer {
             "authority_failure_at_seal": authority_failure,
             "suffix_outcome_unknown": failure.is_some() || authority_failure.is_some(),
         }));
+        if let Some(epochs) = &self.epochs {
+            let state = &mut event["segmented_journal"];
+            state["schema_version"] = json!(epochs::LAYOUT_SCHEMA);
+            state["completed_segments"] = json!(self.next_ordinal());
+            state["completed_epochs"] = json!(epochs.sealed);
+            state["manifest_bytes"] = json!(epochs.bytes());
+            state["confirmed_data_bytes"] = json!(self.confirmed_bytes - epochs.bytes());
+        }
         let bytes = line(event)?;
         ensure!(
             self.confirmed_bytes + bytes.len() <= MAX_JOURNAL_BYTES,
@@ -531,6 +596,40 @@ impl Writer {
         terminal.write(&bytes)?;
         terminal.promote()?;
         self.confirmed_bytes += bytes.len();
+        Ok(())
+    }
+
+    fn next_ordinal(&self) -> usize {
+        self.epochs
+            .as_ref()
+            .map_or(0, |e| e.sealed.len() * MAX_DATA_SEGMENTS)
+            + self.segments.len()
+    }
+
+    fn roll_epoch(&mut self, next_event_bytes: usize) -> Result<()> {
+        let epochs = self
+            .epochs
+            .as_ref()
+            .context("regional segmented journal file capacity")?;
+        ensure!(
+            epochs.sealed.len() + 1 < usize::from(epochs.maximum),
+            "regional journal epoch capacity"
+        );
+        let manifest = epochs.manifest(&self.segments)?;
+        ensure!(
+            manifest.len() + next_event_bytes <= MAX_DATA_BYTES - self.confirmed_bytes,
+            "regional journal epoch aggregate byte capacity"
+        );
+        self.check_space(manifest.len() + next_event_bytes + TERMINAL_RESERVE_BYTES)?;
+        let epochs = self
+            .epochs
+            .as_mut()
+            .context("regional journal epochs absent")?;
+        epochs.seal(&self.directory, &manifest)?;
+        self.confirmed_bytes += manifest.len();
+        self.segments.clear();
+        fs::create_dir(epochs.current(&self.directory))
+            .context("reserve next regional journal epoch")?;
         Ok(())
     }
 
@@ -595,6 +694,7 @@ mod tests {
             0,
             MIN_SEGMENT_BYTES,
             Encoding::Jsonl,
+            None,
             authority.clone(),
             None,
         )?;
@@ -635,6 +735,7 @@ mod tests {
             0,
             MIN_SEGMENT_BYTES,
             Encoding::Gzip,
+            None,
             authority,
             None,
         )?;
@@ -699,6 +800,7 @@ mod tests {
     fn compressed_writer_enforces_both_byte_limits_before_creating_a_segment() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut writer = Writer {
+            epochs: None,
             encoding: Encoding::Gzip,
             decoded_bytes: MAX_DECODED_EVENT_BYTES,
             directory: root.path().to_path_buf(),

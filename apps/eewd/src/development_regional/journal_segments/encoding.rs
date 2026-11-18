@@ -60,6 +60,20 @@ impl Encoding {
         }
         value
     }
+    pub(in crate::development_regional) fn primary_selection(
+        self,
+        segment_bytes: usize,
+        maximum_epochs: Option<u8>,
+    ) -> Value {
+        let mut layout = self.selection("regional.journal", segment_bytes);
+        if let Some(maximum) = maximum_epochs {
+            layout["schema_version"] = json!(super::epochs::LAYOUT_SCHEMA);
+            layout["maximum_epochs"] = json!(maximum);
+            layout["segment_schema_version"] = json!(self.schema());
+            layout["maximum_epoch_manifest_bytes"] = json!(super::epochs::MAX_MANIFEST_BYTES);
+        }
+        layout
+    }
     pub(super) fn encode(self, source: &[u8]) -> Result<Cow<'_, [u8]>> {
         match self {
             Self::Jsonl => Ok(Cow::Borrowed(source)),
