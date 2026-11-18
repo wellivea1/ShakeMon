@@ -1356,8 +1356,20 @@ fn station_motion_uses_actual_compensated_frames_without_picks_and_recovers_loca
     let frames =
         run_complete_anchor_watermark(&records, ResponseCorrectionProfile::CompensatedAnchorV5)?;
     let mut observer = crate::StationMotionObserver::new(1)?;
+    let mut regularized = crate::StationMotionObserver::for_nyquist_regularized_response(1)?;
     let mut published = Vec::new();
     for frame in &frames {
+        let wrong_profile = regularized.observe(frame)?;
+        if frame.canonical().is_some() {
+            assert_eq!(
+                wrong_profile.pgv.unavailable,
+                Some(crate::MotionUnavailable::UnsupportedBasis)
+            );
+            assert_eq!(
+                wrong_profile.pga.unavailable,
+                Some(crate::MotionUnavailable::UnsupportedBasis)
+            );
+        }
         published.push(observer.observe(frame)?);
     }
     assert!(
