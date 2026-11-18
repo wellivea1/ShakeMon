@@ -91,6 +91,8 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_station_diagnostics: bool,
     #[serde(default)]
+    verified_journal_encoding: journal_segments::Encoding,
+    #[serde(default)]
     verified_source: Option<SourceSelection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
@@ -277,6 +279,7 @@ struct JournalSummary {
 
 #[derive(Clone, Copy)]
 struct JournalStoragePolicy {
+    encoding: journal_segments::Encoding,
     minimum_free_bytes: u64,
     segment_bytes: Option<usize>,
 }
@@ -292,6 +295,7 @@ fn start_selected_journal(
             &journal_segments::directory(path),
             storage.minimum_free_bytes,
             segment_bytes,
+            storage.encoding,
             authority,
             checkpoint,
         )
@@ -1470,8 +1474,9 @@ fn prepare(
             start["shadow_dsp"] = selection.clone();
         }
         if let Some(segment_bytes) = options.journal_segment_bytes {
-            start["segmented_journal"] =
-                journal_segments::selection("regional.journal", segment_bytes);
+            start["segmented_journal"] = config
+                .verified_journal_encoding
+                .selection("regional.journal", segment_bytes);
         }
         persist(diagnostics.as_ref(), "start.json", &start)?;
         let storage = Arc::new(checkpoint::OwnedStorage::new(
@@ -1772,6 +1777,11 @@ pub async fn run_with_options(
         !options.shadow_dsp || (!options.checkpoint && predecessor.is_none()),
         "regional shadow DSP requires a fresh run without checkpoint or predecessor"
     );
+    ensure!(
+        config.verified_journal_encoding == journal_segments::Encoding::Jsonl
+            || options.journal_segment_bytes.is_some(),
+        "gzip verified journals require regional journal segmentation"
+    );
     if let Some(segment_bytes) = options.journal_segment_bytes {
         ensure!(
             options.checkpoint || predecessor.is_none(),
@@ -1926,6 +1936,7 @@ pub async fn run_with_options(
         .context("regional development root")?
         .run_directory();
     let journal_storage = JournalStoragePolicy {
+        encoding: config.verified_journal_encoding,
         minimum_free_bytes: minimum_free,
         segment_bytes: options.journal_segment_bytes,
     };
@@ -1935,7 +1946,10 @@ pub async fn run_with_options(
             shadow::Run::start(
                 &config,
                 &groups,
-                journal_storage,
+                JournalStoragePolicy {
+                    encoding: journal_segments::Encoding::Jsonl,
+                    ..journal_storage
+                },
                 snapshots.clone(),
                 clock.clone(),
                 &descriptor,
@@ -1988,8 +2002,9 @@ pub async fn run_with_options(
         header["shadow_dsp"] = selection.clone();
     }
     if let Some(segment_bytes) = options.journal_segment_bytes {
-        header["segmented_journal"] =
-            journal_segments::selection("regional.journal", segment_bytes);
+        header["segmented_journal"] = config
+            .verified_journal_encoding
+            .selection("regional.journal", segment_bytes);
     }
     if config.verified_buffered_capture {
         header["verified_buffered_capture"] = json!(true);
@@ -2328,8 +2343,9 @@ pub async fn run_with_options(
         );
     }
     if let Some(segment_bytes) = options.journal_segment_bytes {
-        result["segmented_journal"] =
-            journal_segments::selection("regional.journal", segment_bytes);
+        result["segmented_journal"] = config
+            .verified_journal_encoding
+            .selection("regional.journal", segment_bytes);
     }
     if working_retirement {
         result["schema_version"] = json!("eew.development-regional.result/2");

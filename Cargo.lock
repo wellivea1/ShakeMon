@@ -1272,6 +1272,7 @@ dependencies = [
  "eew-domain",
  "eew-ingest",
  "eew-protocol",
+ "flate2",
  "fs4",
  "miniseed-rs",
  "serde",

@@ -312,13 +312,14 @@ pub(super) fn load(
                     | "eew.development-regional.result/5"
                     | checkpoint::SCHEMA
                     | checkpoint::SEGMENTED_SCHEMA
+                    | checkpoint::GZIP_SEGMENTED_SCHEMA
             )
         ),
         "predecessor requires a native working-state result"
     );
     let interrupted = matches!(
         result["schema_version"].as_str(),
-        Some(checkpoint::SCHEMA | checkpoint::SEGMENTED_SCHEMA)
+        Some(checkpoint::SCHEMA | checkpoint::SEGMENTED_SCHEMA | checkpoint::GZIP_SEGMENTED_SCHEMA)
     );
     ensure!(
         (!interrupted && result["schema_version"] != "eew.development-regional.result/5")

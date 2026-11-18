@@ -16,6 +16,7 @@ eew-core.workspace = true
 eew-domain.workspace = true
 eew-ingest.workspace = true
 eew-protocol.workspace = true
+flate2.workspace = true
 fs4.workspace = true
 serde.workspace = true
 serde_json.workspace = true

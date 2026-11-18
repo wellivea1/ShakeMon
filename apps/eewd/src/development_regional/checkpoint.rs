@@ -23,6 +23,7 @@ use super::{
 };
 
 pub(super) const SCHEMA: &str = "eew.development-regional.checkpoint/1";
+pub(super) const GZIP_SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/3";
 pub(super) const SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/2";
 pub(super) const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 const OWNER_FILE: &str = "regional-owner.lock";
@@ -101,12 +102,20 @@ pub(super) struct VerifiedPrefix {
 pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPrefix> {
     let owner = acquire_owner(root, false)?;
     let mut observed = ObservedPrefix::default();
-    if snapshot["schema_version"] == SEGMENTED_SCHEMA {
+    if matches!(
+        snapshot["schema_version"].as_str(),
+        Some(SEGMENTED_SCHEMA | GZIP_SEGMENTED_SCHEMA)
+    ) {
+        let encoding = if snapshot["schema_version"] == GZIP_SEGMENTED_SCHEMA {
+            journal_segments::Encoding::Gzip
+        } else {
+            journal_segments::Encoding::Jsonl
+        };
         let prefix: journal_segments::Prefix =
             serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
                 .context("checkpoint segmented journal index")?;
-        let layout = journal_segments::selection("regional.journal", prefix.data_segment_bytes);
-        prefix.verify(root, |event| {
+        let layout = encoding.selection("regional.journal", prefix.data_segment_bytes);
+        prefix.verify(root, encoding, |event| {
             observed.observe(event, snapshot, Some(&layout))
         })?;
     } else {
@@ -286,9 +295,14 @@ impl Writer {
         self.publish_snapshot(SCHEMA, "confirmed_journal_prefix", json!(prefix), None)
     }
 
-    pub fn publish_segments(&mut self, prefix: Value, minimum_remaining: u64) -> Result<()> {
+    pub fn publish_segments(
+        &mut self,
+        schema: &str,
+        prefix: Value,
+        minimum_remaining: u64,
+    ) -> Result<()> {
         self.publish_snapshot(
-            SEGMENTED_SCHEMA,
+            schema,
             "confirmed_journal_segments",
             prefix,
             Some(minimum_remaining),

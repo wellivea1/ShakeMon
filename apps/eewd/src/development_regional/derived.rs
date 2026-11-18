@@ -176,6 +176,7 @@ impl<Engine: Track> Run<Engine> {
             leases: Mutex::new(Vec::new()),
         });
         let storage = JournalStoragePolicy {
+            encoding: journal_segments::Encoding::Jsonl,
             minimum_free_bytes,
             segment_bytes: Some(SEGMENT_BYTES),
         };

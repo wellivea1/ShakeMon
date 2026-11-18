@@ -362,6 +362,24 @@ numbered journals with an 8 MiB data-file ceiling. Choose a ceiling between
 the primary run directory. The native journal uses `regional.journal`.
 When shadow DSP is selected, it uses its own `shadow-dsp.journal`.
 
+For lossless compression of the primary verified journal, set
+`"verified_journal_encoding": "gzip"` in the descriptor and supply
+`--regional-journal-segment-bytes`. The default encoding is `jsonl`.
+Each `segment-NNNNNNNN.jsonl.gz` contains standard concatenated gzip members.
+A multi-member gzip reader (for example, Python's `gzip.open`) returns the
+original event lines followed by the segment seal. The terminal file remains
+`finalization.jsonl`. The separate shadow, source and grid journals keep
+their declared formats.
+
+The /2 segment seal and receipt identify the stored event bytes and the exact
+decoded JSONL byte count and SHA-256, including newlines. The file digest covers
+the stored seal as well. Compression applies on the journal writer thread.
+The segment and aggregate storage limits apply to stored bytes. Each decoded
+line is at most 8 MiB and the primary run admits at most 256 MiB of decoded
+data events. A /3 checkpoint verifies the compressed segment prefix before
+restoring native progress. Earlier stream and plain segment checkpoints remain
+readable. A successor may select its own output encoding.
+
 Each journal keeps the 64 MiB aggregate byte ceiling and reserves up to 8 MiB
 for a separate `finalization.jsonl`. The data-file count is capped at 63.
 The writer checks the existing free-space floor with space reserved for the

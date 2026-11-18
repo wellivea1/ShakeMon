@@ -745,37 +745,57 @@ async fn killed_daemon_renews_the_confirmed_standby_before_warming() -> Result<(
 #[tokio::test]
 async fn killed_daemon_recovers_confirmed_prefix_and_withholds_unknown_raw_tail()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, false, false, None).await
+    interrupted_checkpoint_case(2, false, false, RecoveryJournal::Plain).await
 }
 
 #[tokio::test]
 async fn an_initial_checkpoint_never_declares_unprocessed_input_finalized()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(0, false, false, None).await
+    interrupted_checkpoint_case(0, false, false, RecoveryJournal::Plain).await
 }
 
 #[tokio::test]
 async fn prefix_capture_without_native_confirmation_stays_unknown_across_a_finalized_successor()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, true, true, None).await
+    interrupted_checkpoint_case(2, true, true, RecoveryJournal::Plain).await
 }
 
 #[tokio::test]
 async fn killed_segmented_daemon_recovers_only_pinned_progress_across_a_finalized_successor()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, false, true, Some(64 * 1024)).await
+    interrupted_checkpoint_case(2, false, true, RecoveryJournal::Segmented).await
+}
+
+#[tokio::test]
+async fn killed_gzip_daemon_verifies_sealed_members_and_recovers_unknown_tails()
+-> Result<(), Box<dyn Error>> {
+    interrupted_checkpoint_case(2, false, true, RecoveryJournal::Gzip).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RecoveryJournal {
+    Plain,
+    Segmented,
+    Gzip,
 }
 
 async fn interrupted_checkpoint_case(
     confirmed_frames: u64,
     pending_prefix: bool,
     quiet_successor: bool,
-    segment_bytes: Option<usize>,
+    journal: RecoveryJournal,
 ) -> Result<(), Box<dyn Error>> {
+    let gzip = journal == RecoveryJournal::Gzip;
+    let segment_bytes = (journal != RecoveryJournal::Plain).then_some(64 * 1024);
     let root = TempDir::new()?;
     let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
     let b = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
     let original = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
+    if gzip {
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&original)?)?;
+        cfg["verified_journal_encoding"] = json!("gzip");
+        fs::write(&original, serde_json::to_vec(&cfg)?)?;
+    }
     replace_profile_limits(&original, "max_records = 18", "max_records = 64")?;
     replace_profile_limits(&original, "max_file_count = 64", "max_file_count = 256")?;
     replace_profile_limits(
@@ -927,7 +947,11 @@ async fn interrupted_checkpoint_case(
         let snapshot: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
             snapshot["schema_version"],
-            "eew.development-regional.checkpoint/2"
+            if gzip {
+                "eew.development-regional.checkpoint/3"
+            } else {
+                "eew.development-regional.checkpoint/2"
+            }
         );
         assert!(snapshot.get("confirmed_journal_prefix").is_none());
         let receipts = snapshot["confirmed_journal_segments"]["segments"]
@@ -938,10 +962,14 @@ async fn interrupted_checkpoint_case(
         assert!(!directory.join("finalization.jsonl").exists());
         assert!(!original_run.join("regional.jsonl").exists());
         use std::io::Write as _;
-        fs::File::create_new(directory.join(format!("segment-{:08}.jsonl", receipts.len())))?
+        let suffix = if gzip { "jsonl.gz" } else { "jsonl" };
+        fs::File::create_new(directory.join(format!("segment-{:08}.{suffix}", receipts.len())))?
             .write_all(b"{authored incomplete unconfirmed tail")?;
         segment_path = Some(directory.join(receipts[0]["file"].as_str().ok_or("segment name")?));
         faults.extend(["segment_file", "segment_order", "segment_path"]);
+        if gzip {
+            faults.extend(["decoded_digest", "decoded_bytes", "wrong_encoding"]);
+        }
     } else {
         // Only the selected synced prefix can certify progress.
         use std::io::Write as _;
@@ -954,6 +982,17 @@ async fn interrupted_checkpoint_case(
         let mut altered: Value = serde_json::from_slice(&bytes)?;
         let mut original_segment = None;
         match fault {
+            "decoded_digest" => {
+                altered["confirmed_journal_segments"]["segments"][0]["decoded_events"]["sha256"] =
+                    json!("0".repeat(64))
+            }
+            "decoded_bytes" => {
+                altered["confirmed_journal_segments"]["segments"][0]["decoded_events"]["bytes"] =
+                    json!(1)
+            }
+            "wrong_encoding" => {
+                altered["schema_version"] = json!("eew.development-regional.checkpoint/2")
+            }
             "prefix_hash" if segmented => {
                 altered["confirmed_journal_segments"]["segments"][0]["file_sha256"] =
                     json!("0".repeat(64));
