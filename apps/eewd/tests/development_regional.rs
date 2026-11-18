@@ -2857,6 +2857,172 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
 }
 
 #[tokio::test]
+async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let path = descriptor(root.path(), listener.local_addr()?.port(), 1)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["format"] = json!("mini_seed2");
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"] = json!([{"network":"CI","station":"PASC","selected_connection":"a"}]);
+    config["station_queue_capacity"] = json!(64);
+    let profile = &mut config["connections"][0]["profiles"][0];
+    let profile_path = profile["path"].as_str().ok_or("profile path")?;
+    let profile_text = fs::read_to_string(profile_path)?
+        .replace("network = \"XF\"", "network = \"CI\"")
+        .replace("station = \"REG01\"", "station = \"PASC\"")
+        .replace("max_records = 18", "max_records = 26")
+        .replace("max_duration_millis = 5000", "max_duration_millis = 15000");
+    fs::write(profile_path, &profile_text)?;
+    profile["sha256"] = json!(format!("{:x}", Sha256::digest(profile_text.as_bytes())));
+    let metadata = &mut config["metadata"][0];
+    let xml_path = metadata["path"].as_str().ok_or("StationXML path")?;
+    let xml = fs::read_to_string(xml_path)?
+        .replace("Network code=\"XF\"", "Network code=\"CI\"")
+        .replace("Station code=\"REG01\"", "Station code=\"PASC\"");
+    fs::write(xml_path, &xml)?;
+    metadata["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
+    let source = "FDSN:CI_PASC_00_H_H_Z";
+    config["verified_vertical_counts"] = json!({"sources":[source],
+        "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":250_000_000}});
+    config["verified_station_assembly"] = json!({"maximum_wait_nanos":5_000_000_000_u64,
+        "release":"complete_triplet_or_deadline",
+        "triplets":[["FDSN:CI_PASC_00_H_H_E","FDSN:CI_PASC_00_H_H_N",source]]});
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let continued = continued_descriptor(root.path(), &path, None, "continued-counts")?;
+    let primary = root.path().join("runs/a/result.json");
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    for (descriptor, directory, seconds) in [
+        (&path, "a", (0..23).collect::<Vec<u8>>()),
+        (&continued, "continued-counts-a", vec![16, 23, 24]),
+    ] {
+        let predecessor = (directory != "a")
+            .then(|| {
+                Ok::<_, std::io::Error>(eewd::development_regional::PredecessorInput {
+                    sha256: format!("{:x}", Sha256::digest(fs::read(&primary)?)),
+                    result: primary.clone(),
+                })
+            })
+            .transpose()?;
+        let opts = eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            checkpoint: true,
+            predecessor,
+            ..Default::default()
+        };
+        let wires = seconds
+            .iter()
+            .enumerate()
+            .map(|(index, second)| {
+                regional_fixture::qualified_count_packet("HHZ", *second, (index + 1) as u64)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let journal = root
+            .path()
+            .join("runs")
+            .join(directory)
+            .join("regional.jsonl");
+        let observed = journal.clone();
+        let peer_listener = listener.clone();
+        let (stop, shutdown) = watch::channel(false);
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = peer_listener.accept().await?;
+            negotiate(&mut stream).await?;
+            for packet in &wires {
+                stream.write_all(packet).await?;
+            }
+            StationDeliveryProgress::default()
+                .wait(&observed, wires.len())
+                .await?;
+            stop.send_replace(true);
+            Ok::<_, PeerError>(())
+        });
+        let result = eewd::development_regional::run_with_options(
+            descriptor,
+            &context,
+            producer()?,
+            Arc::new(SystemClock::new()),
+            shutdown,
+            opts,
+        )
+        .await?;
+        peer.await?.map_err(|error| error.to_string())?;
+        assert_eq!(result["status"], "stopped", "{result}");
+        assert_eq!(
+            result["verified_vertical_counts"],
+            config["verified_vertical_counts"]
+        );
+        let station = &result["stations"][0];
+        assert_eq!(station["runtime"]["processing"]["candidates"], 0);
+        let counts = &station["qualified_vertical_counts"];
+        assert_eq!(counts["canonical_source"], source);
+        assert!(counts["failure"].is_null(), "{counts}");
+        let rows: Vec<Value> = fs::read_to_string(journal)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let updates: Vec<_> = rows
+            .iter()
+            .filter(|row| row["record_type"] == "qualified_vertical_count_update")
+            .collect();
+        if directory == "a" {
+            assert!(counts["counters"]["valid_samples"].as_u64().unwrap() > 1_000);
+            assert!(
+                counts["counters"]["opening_threshold_tests"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+            assert!(counts["counters"]["candidates"].as_u64().unwrap() > 0);
+            assert_eq!(
+                updates[0]["update"]["frames"][0]["window_release"]["emission_reason"],
+                "complete_channel_coverage"
+            );
+            let position = rows
+                .iter()
+                .position(|row| row == updates[0])
+                .ok_or("first count update")?;
+            assert!(
+                rows[..position]
+                    .iter()
+                    .all(|row| row["record_type"] != "station_delivery")
+            );
+            let candidates: Vec<_> = updates
+                .iter()
+                .flat_map(|row| row["update"]["frames"].as_array().into_iter().flatten())
+                .flat_map(|frame| frame["candidates"].as_array().into_iter().flatten())
+                .collect();
+            assert_eq!(json!(candidates.len()), counts["counters"]["candidates"]);
+            for candidate in candidates {
+                assert_eq!(
+                    candidate["producer"]["component"],
+                    "eew-backend/verified-regional-qualified-vertical"
+                );
+                assert_eq!(
+                    candidate["producer"]["configuration_sha256"],
+                    counts["configuration_sha256"]
+                );
+            }
+        } else {
+            assert_eq!(counts["counters"]["cold_overlap_withheld"], 1);
+            assert_eq!(counts["counters"]["candidates"], 0);
+            assert!(
+                updates
+                    .iter()
+                    .any(|row| row["update"]["reason"] == "overlaps_cold_native_prefix")
+            );
+            assert_eq!(counts["counters"]["frames"], 2);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wire()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;

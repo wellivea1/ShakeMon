@@ -5,7 +5,6 @@ use eew_domain::{
     EndpointId, EvidenceClass, ProviderId, RawRecordMetadata, RawTransportRecord, RecordIdentity,
     RecordSequence, SourceIdentity, TransportSessionId,
 };
-use miniseed_rs::{ByteOrder, EncodingFormat, MseedRecord, NanoTime, Samples, encode};
 
 fn original(
     storage: &Arc<FilesystemCaptureStorage>,
@@ -22,50 +21,7 @@ fn original_on(
     second: u8,
     seq: u64,
 ) -> Result<Value, Box<dyn Error>> {
-    // A separate high-amplitude packet requires a Steim frame count outside
-    // the admitted secondary domain. Preserve that refusal as well as a
-    // resolvable onset under the unchanged detector configuration.
-    let scale = match second {
-        16 | 39 => 4,
-        20 => 1000,
-        _ => 1,
-    };
-    let signal = (0..100)
-        .map(|i| scale * ([1, 3, 5, 2, -1, -3, -5, -2][i % 8]))
-        .collect();
-    let mut m = MseedRecord::new()
-        .with_nslc("CI", "PASC", "00", channel)
-        .with_start_time(NanoTime {
-            year: 2017,
-            day: 10,
-            hour: 0,
-            minute: 0,
-            second,
-            nanosecond: 0,
-        })
-        .with_sample_rate(100.0)
-        .with_encoding(EncodingFormat::Steim2)
-        .with_samples(Samples::Int(signal))
-        .with_record_length(512)
-        .with_clock_locked(true)
-        .with_timing_quality(100);
-    m.byte_order = ByteOrder::Big;
-    let mut payload = encode(&m)?;
-    assert_eq!(&payload[56..58], &1001_u16.to_be_bytes());
-    payload[61] = 93;
-    payload[62] = 70;
-    payload[63] = u8::try_from(
-        payload[64..]
-            .chunks_exact(64)
-            .filter(|block| block[..4] != [0; 4])
-            .count(),
-    )?;
-    let mut wire = b"SE2D".to_vec();
-    wire.extend_from_slice(&u32::try_from(payload.len())?.to_le_bytes());
-    wire.extend_from_slice(&seq.to_le_bytes());
-    wire.push(7);
-    wire.extend_from_slice(b"CI_PASC");
-    wire.extend_from_slice(&payload);
+    let wire = crate::regional_fixture::qualified_count_packet(channel, second, seq)?;
     let source = "SEEDLINK:CI_PASC:00_H_H_Z.2D";
     let identity = RecordIdentity::new(
         ProviderId::new(format!("provider-{provider}"))?,

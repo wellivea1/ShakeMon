@@ -16,6 +16,7 @@ pub(crate) mod raw_epochs;
 mod shadow;
 mod source;
 mod standby;
+mod vertical_counts;
 pub use predecessor::PredecessorInput;
 
 use std::{
@@ -103,6 +104,8 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_station_diagnostics: bool,
     #[serde(default)]
+    verified_vertical_counts: Option<vertical_counts::Selection>,
+    #[serde(default)]
     verified_journal_encoding: journal_segments::Encoding,
     #[serde(default)]
     verified_journal_maximum_epochs: Option<u8>,
@@ -115,6 +118,14 @@ pub struct RegionalConfig {
 }
 
 impl RegionalConfig {
+    fn vertical_count_sources(&self) -> Result<BTreeMap<SeedLinkStationKey, &'static str>> {
+        self.verified_vertical_counts
+            .as_ref()
+            .map(|selection| selection.resolve(self.format))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
     fn triplets(&self) -> Result<BTreeMap<SeedLinkStationKey, StationTriplet>> {
         self.verified_station_assembly
             .as_ref()
@@ -645,6 +656,7 @@ struct StationWorker {
     authority: Arc<Authority>,
     working_retirement: bool,
     station_motion: bool,
+    vertical_counts: Option<Box<vertical_counts::Lane>>,
     direct_motion: Option<nowcast::Dispatch>,
     source: Option<source::Dispatch>,
     offered_receiver_epochs: BTreeMap<String, (eew_domain::ContentHash, eew_domain::ContentHash)>,
@@ -711,6 +723,9 @@ impl StationWorker {
         let mut snapshot = self.summary();
         // This checkpoint attests only to the native scientific frontier.
         // Journal admission happens after this snapshot is attached to the row.
+        if let Some(station) = snapshot.as_object_mut() {
+            station.remove("qualified_vertical_counts");
+        }
         if self.station_motion {
             if let Some(station) = snapshot.as_object_mut() {
                 station.remove("journal_admitted_motion_heads");
@@ -872,6 +887,7 @@ impl StationWorker {
                     }
                 }
             }
+            let previous = self.selected.clone();
             if !self.select_verified_standby(generation)? {
                 if let Some(standby) = &mut self.standby {
                     standby.proof.clear_loss(&self.runtime, &self.selected);
@@ -882,6 +898,9 @@ impl StationWorker {
             self.reported_motion_failure = false;
             self.counters.generation_resets += 1;
             let mut event = json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":self.observed_generation});
+            if let Some(lane) = &mut self.vertical_counts {
+                event["qualified_vertical_counts"] = lane.reset(self.selected != previous);
+            }
             if self.working_retirement {
                 event["closed_progress_snapshot"] = json!(self.runtime.summaries());
             }
@@ -1083,6 +1102,29 @@ impl StationWorker {
             }
         }
         self.activity.enter(StationStage::ProcessingInput);
+        if delivery.connection == self.selected
+            && self.generation.load(Ordering::Acquire) == self.observed_generation
+            && let Some(lane) = &mut self.vertical_counts
+            && let Some(update) = lane.ingest(&record, self.clock.as_ref())
+        {
+            if self.generation.load(Ordering::Acquire) != self.observed_generation {
+                self.withhold_stale_delivery(&delivery, "after_vertical_count_processing");
+                self.reset_if_needed()?;
+                return Ok(());
+            }
+            if self.authority.failure().is_some() {
+                return Ok(());
+            }
+            self.journal
+                .emit(json!({"record_type":"qualified_vertical_count_update",
+                "network":self.key.network(),"station":self.key.station(),
+                "connection":self.selected,"generation":self.observed_generation,
+                "capture_record_id":delivery.receipt.record_id,"canonical_source":lane.source,
+                "update":update,"warning_capability":false}));
+            if self.authority.failure().is_some() {
+                return Ok(());
+            }
+        }
         let update =
             self.runtime
                 .ingest(&delivery.connection, record.clone(), self.clock.as_ref())?;
@@ -1151,6 +1193,25 @@ impl StationWorker {
         } else {
             StationStage::Advancing
         });
+        if let Some(lane) = &mut self.vertical_counts
+            && let Some(update) = lane.advance(self.clock.as_ref(), finish)
+        {
+            if self.generation.load(Ordering::Acquire) != generation {
+                self.reset_if_needed()?;
+                return Ok(());
+            }
+            if self.authority.failure().is_some() {
+                return Ok(());
+            }
+            self.journal
+                .emit(json!({"record_type":"qualified_vertical_count_update",
+                "network":self.key.network(),"station":self.key.station(),
+                "connection":self.selected,"generation":generation,"finished":finish,
+                "canonical_source":lane.source,"update":update,"warning_capability":false}));
+            if self.authority.failure().is_some() {
+                return Ok(());
+            }
+        }
         let updates = self.runtime.advance(self.clock.as_ref(), finish)?;
         if self.generation.load(Ordering::Acquire) != generation {
             self.counters.stale_generation_withheld += 1;
@@ -1198,6 +1259,9 @@ impl StationWorker {
     fn summary(&mut self) -> Value {
         self.counters.queue_drops = self.queue_drops.load(Ordering::Acquire);
         let mut summary = json!({"network":self.key.network(), "station":self.key.station(), "selected_connection":self.selected, "counters":self.counters, "runtime":self.runtime.summaries().pop()});
+        if let Some(lane) = &self.vertical_counts {
+            summary["qualified_vertical_counts"] = lane.summary();
+        }
         if self.station_motion {
             summary["journal_admitted_motion_heads"] =
                 json!(self.runtime.admitted_motion_heads(&self.key));
@@ -1489,6 +1553,7 @@ fn prepare(
         groups.push((connection.id.clone(), first, successors));
     }
     let mut triplets = config.triplets()?;
+    let mut vertical_sources = config.vertical_count_sources()?;
     let mut assignments = BTreeSet::new();
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
@@ -1511,10 +1576,17 @@ fn prepare(
         if let Some(triplet) = triplets.remove(&key) {
             triplet.check_subscription(&key, subscription.selectors(), config.format)?;
         }
+        if let Some(source) = vertical_sources.remove(&key) {
+            vertical_counts::check_subscription(source, subscription.selectors())?;
+        }
     }
     ensure!(
         triplets.is_empty(),
         "declared physical triplet station is unassigned"
+    );
+    ensure!(
+        vertical_sources.is_empty(),
+        "registered regional vertical count station is unassigned"
     );
     let mut used_standbys = BTreeSet::new();
     for standby in &config.verified_standbys {
@@ -1920,6 +1992,11 @@ pub async fn run_with_options(
         config.verified_station_assembly.is_none() || working_retirement,
         "verified physical triplets require native working-state mode"
     );
+    ensure!(
+        config.verified_vertical_counts.is_none() || working_retirement,
+        "verified regional vertical counts require native working-state mode"
+    );
+    let vertical_sources = config.vertical_count_sources()?;
     let triplets = config.triplets()?;
     let has_verified_triplets = !triplets.is_empty();
     ensure!(
@@ -2245,6 +2322,9 @@ pub async fn run_with_options(
     if let Some(preparation) = &response_preparation {
         header["station_response_preparation"] = preparation.clone();
     }
+    if let Some(selection) = &config.verified_vertical_counts {
+        header["verified_vertical_counts"] = json!(selection);
+    }
     if working_retirement {
         header["schema_version"] = json!("eew.development-regional/2");
         header["working_state_policy"] = json!("retire_superseded_metadata_v1");
@@ -2462,6 +2542,31 @@ pub async fn run_with_options(
                 .insert(wire.clone(), route.clone());
         }
         let activity = Arc::new(StationActivity::new());
+        let count_lane = config
+            .verified_vertical_counts
+            .as_ref()
+            .zip(vertical_sources.get(&key))
+            .map(|(selection, source)| {
+                let closed = restored
+                    .as_ref()
+                    .and_then(|progress| progress.stations.get(&key))
+                    .into_iter()
+                    .flatten()
+                    .map(|frontier| frontier.finalized_through_start_utc)
+                    .max()
+                    .map(|start| -> Result<_> {
+                        Ok(UtcTimestamp::from_unix_nanos(
+                            start
+                                .unix_nanos()
+                                .checked_add(1_000_000_000)
+                                .context("regional count cold frontier exceeds UTC range")?,
+                        )?)
+                    })
+                    .transpose()?;
+                vertical_counts::Lane::new(source, producer.clone(), selection.assembly, closed)
+                    .map(Box::new)
+            })
+            .transpose()?;
         let worker = StationWorker {
             key: key.clone(),
             selected,
@@ -2477,6 +2582,7 @@ pub async fn run_with_options(
             authority: authority.clone(),
             working_retirement,
             station_motion: options.station_motion,
+            vertical_counts: count_lane,
             direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
             source: regional_source.as_ref().map(|run| run.dispatch.clone()),
             offered_receiver_epochs: BTreeMap::new(),
@@ -2636,6 +2742,9 @@ pub async fn run_with_options(
     }
     if let Some(selection) = &config.verified_station_assembly {
         result["verified_station_assembly"] = json!(selection);
+    }
+    if let Some(selection) = &config.verified_vertical_counts {
+        result["verified_vertical_counts"] = json!(selection);
     }
     if let Some(preparation) = response_preparation {
         result["station_response_preparation"] = preparation;

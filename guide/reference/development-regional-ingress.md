@@ -44,6 +44,36 @@ stamps are available with the ordinary journal settings. They identify the
 assembly boundary for replay even when detailed frame observations are omitted.
 An older row without the field has no exact assembly stamp at that boundary.
 
+## Registered vertical-count observations
+
+A native working-state MiniSEED 2 run can select the registered PASC and GSC
+verticals in `verified_vertical_counts`. Subscribe to each exact source on its
+selected station connection. The count processor uses read-back-verified raw
+records and its own one-channel assembly and recursive STA/LTA state.
+
+```json
+{
+  "verified_vertical_counts": {
+    "sources": ["FDSN:CI_PASC_00_H_H_Z", "FDSN:CI_GSC__H_N_Z"],
+    "assembly": {
+      "release": "complete_channel_or_deadline",
+      "maximum_wait_nanos": 5000000000
+    }
+  }
+}
+```
+
+`complete_channel_or_deadline` can release a complete channel window as soon as
+its original slices cover the input grid. `deadline` uses the same timer
+without coverage release. The `qualified_vertical_count_update` journal rows
+carry raw lineage, window release, valid sample counts, threshold tests, and
+experimental count-domain candidates. Each station result records the selected
+configuration, counters and fault state. The count lane resets on a selected
+route generation change, and a cold successor withholds packets overlapping the
+verified native predecessor prefix. These rows support private count-domain
+diagnostics. Physical phases, source and decision products use their own
+admission paths.
+
 ## Independent observed station motion
 
 Select `--regional-station-motion --regional-working-state` to journal

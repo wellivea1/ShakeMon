@@ -92,6 +92,7 @@ pub struct Station {
     vertical: &'static str,
     producer: ProducerIdentity,
     selection: Option<CountAssembly>,
+    regional: bool,
     assembler: ComponentAssembler,
     health: WaveformHealthAnalyzer,
     input: QualifiedCountDetectorInputAnalyzer,
@@ -106,7 +107,7 @@ impl Station {
         vertical: &'static str,
         producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
-        Self::build(vertical, producer, None)
+        Self::build(vertical, producer, None, false)
     }
 
     pub fn with_assembly(
@@ -114,13 +115,22 @@ impl Station {
         producer: ProducerIdentity,
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
-        Self::build(vertical, producer, Some(selection))
+        Self::build(vertical, producer, Some(selection), false)
+    }
+
+    pub fn with_verified_regional_assembly(
+        vertical: &'static str,
+        producer: ProducerIdentity,
+        selection: CountAssembly,
+    ) -> Result<Self, crate::BackendError> {
+        Self::build(vertical, producer, Some(selection), true)
     }
 
     fn build(
         vertical: &'static str,
         mut producer: ProducerIdentity,
         selection: Option<CountAssembly>,
+        regional: bool,
     ) -> Result<Self, crate::BackendError> {
         let configured = selection.unwrap_or_default();
         if !SOURCES.contains(&vertical) {
@@ -147,8 +157,19 @@ impl Station {
                 }
             }
         };
+        let (component, identity) = if regional {
+            (
+                "eew-backend/verified-regional-qualified-vertical",
+                "eew-backend/verified-regional-qualified-vertical/1",
+            )
+        } else {
+            (
+                "eew-backend/recorded-qualified-vertical",
+                "eew-backend/recorded-qualified-vertical/1",
+            )
+        };
         let bytes = serde_json::to_vec(&(
-            "eew-backend/recorded-qualified-vertical/1",
+            identity,
             SOURCES,
             assembly,
             &release,
@@ -158,13 +179,14 @@ impl Station {
             Config::unselected(),
         ))
         .map_err(fail)?;
-        producer.component = "eew-backend/recorded-qualified-vertical".to_owned();
+        producer.component = component.to_owned();
         producer.configuration_sha256 =
             Sha256Hex::parse(&format!("{:x}", Sha256::digest(bytes))).map_err(fail)?;
         Ok(Self {
             vertical,
             producer,
             selection,
+            regional,
             assembler: ComponentAssembler::with_release_policy(assembly, release),
             health: WaveformHealthAnalyzer::new(base.waveform_health()),
             input: QualifiedCountDetectorInputAnalyzer::new(cfg),
@@ -190,7 +212,12 @@ impl Station {
             .assembler
             .reset_preserving_closed_progress()
             .map_err(fail)?;
-        let mut fresh = Self::build(self.vertical, self.producer.clone(), self.selection)?;
+        let mut fresh = Self::build(
+            self.vertical,
+            self.producer.clone(),
+            self.selection,
+            self.regional,
+        )?;
         if !replacement {
             std::mem::swap(&mut self.assembler, &mut fresh.assembler);
         }
