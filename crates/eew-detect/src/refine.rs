@@ -449,9 +449,13 @@ impl Window {
             following_variance: minimum.after,
             numeric_bits_le: [minimum.score, minimum.before, minimum.after].map(f64::to_le_bytes),
         });
-        // Constrained search, so a minimum at its boundary means the change is
-        // outside the searchable region rather than at its edge by chance.
-        if best <= margin || best + margin >= ordered.len() {
+        // Reject a minimum at the edge of the searchable interval. The
+        // crossing-aligned mode checks both scored endpoints. The legacy
+        // configuration retains its original lower-endpoint guard.
+        if best == margin
+            || (self.position == WindowPosition::CrossingAligned
+                && best == ordered.len() - margin - 1)
+        {
             return Err(Refused::MinimumAtWindowEdge);
         }
 

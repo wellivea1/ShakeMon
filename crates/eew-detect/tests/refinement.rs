@@ -184,6 +184,32 @@ fn crossing_aligned_refinement_scores_the_same_samples_with_frame_overhang()
 }
 
 #[test]
+fn crossing_aligned_refinement_refuses_either_scored_endpoint() -> Result<(), Box<dyn Error>> {
+    let mut config = Config::unselected();
+    config.window_position = WindowPosition::CrossingAligned;
+    let crossing = 1_020;
+    for (onset, expected_split) in [(941, 940), (1_051, 1_050)] {
+        let values = (0..1_071)
+            .map(|index| {
+                let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
+                if index < onset { sign } else { 25.0 * sign }
+            })
+            .collect::<Vec<_>>();
+        let mut window = Window::new(&config, RATE_HZ)?;
+        feed(&mut window, &values);
+        let mut scored = None;
+        let outcome =
+            window.refine_with_assessment(&config, crossing, |review| scored = Some(review));
+        assert_eq!(outcome, Err(Refused::MinimumAtWindowEdge));
+        assert_eq!(
+            scored.ok_or("missing scored window")?.winning_index,
+            expected_split
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn refinement_waits_rather_than_guessing_before_the_window_has_filled() -> Result<(), Box<dyn Error>>
 {
     // Until the post-onset samples exist there is nothing to compare against.
