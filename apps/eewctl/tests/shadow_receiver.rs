@@ -202,6 +202,91 @@ async fn independent_signed_receiver_reconstructs_on_reconnect_and_process_resta
 }
 
 #[tokio::test]
+async fn declaration_bound_receiver_rejects_a_lower_cut_after_relay_restart()
+-> Result<(), TestError> {
+    use eew_backend::{
+        DEFAULT_MAX_FRAME_BYTES, decision::REGIONAL_DECISION_EPOCH_PREFIX, read_frame, write_frame,
+    };
+    use eew_protocol::{
+        BackendMode, BackendPublication, HelloDirection, LogicalMessage, PROTOCOL_VERSION,
+        SERVER_HELLO_SCHEMA, Sequence, ServerHello,
+        signed::{SignedSessionRequest, signed_frame_limit},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let mut listener = Listener::bind(temp.path())?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let output_path = temp.path().join("regional-restart.jsonl");
+    let child = receiver(
+        &listener.endpoint,
+        &signer.public_key_hex(),
+        &output_path,
+        2,
+        2,
+    )?;
+    let epoch = OpaqueId::new(
+        "stream epoch",
+        format!("{REGIONAL_DECISION_EPOCH_PREFIX}{}", "a".repeat(64)),
+    )?;
+    let maximum = signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?;
+
+    for ordinal in [3, 2] {
+        let mut wire = tokio::time::timeout(Duration::from_secs(7), listener.accept()).await??;
+        let request: SignedSessionRequest = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES).await?;
+        let mut session = signer.session(request.session_nonce);
+        let mut backend = service()?;
+        let mut snapshot = backend.snapshot();
+        snapshot.service_instance_id = OpaqueId::new("service", format!("relay.{ordinal}"))?;
+        snapshot.stream_epoch = epoch.clone();
+        snapshot.mode = BackendMode::LiveShadow;
+        snapshot.capabilities.modes = vec![snapshot.mode];
+        snapshot.sequence = Sequence::new(ordinal);
+        snapshot.earliest_journal_sequence_available = snapshot.sequence;
+        snapshot.products.clear();
+        let at = snapshot.generated_utc;
+        snapshot.backend_publication = Some(BackendPublication::host_unqualified(
+            at,
+            SystemClock::new().now()?.monotonic,
+        ));
+        snapshot.validate(snapshot.capabilities.limits)?;
+        let hello = ServerHello {
+            schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            direction: HelloDirection::ServerToClient,
+            message_id: OpaqueId::new("message", "authored.regional.restart")?,
+            generated_utc: at,
+            service_instance_id: snapshot.service_instance_id.clone(),
+            stream_epoch: epoch.clone(),
+            mode: snapshot.mode,
+            build: backend.producer().build.clone(),
+            selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+            capabilities: snapshot.capabilities.clone(),
+            resnapshot_required: true,
+        };
+        for message in [
+            LogicalMessage::ServerHello(Box::new(hello)),
+            LogicalMessage::Snapshot(Box::new(snapshot)),
+        ] {
+            let frame = session.sign(&message, at, DEFAULT_MAX_FRAME_BYTES)?;
+            write_frame(&mut wire, &frame, maximum).await?;
+        }
+    }
+
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(!output.status.success());
+    let rows = rows(&output_path)?;
+    let adopted: Vec<_> = rows.iter().filter(|row| row["adopted"] == true).collect();
+    assert_eq!(adopted.len(), 1, "{rows:#?}");
+    assert_eq!(adopted[0]["logical_sequence"], 3);
+    assert_eq!(
+        rows.last().ok_or("missing receiver summary")?["last_session_failure"],
+        "same-authority logical cut moved backwards"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn independent_receiver_adopts_only_acknowledged_decision_revisions() -> Result<(), TestError>
 {
     use eew_backend::decision::{BackendDecision, BackendDecisionSettings};

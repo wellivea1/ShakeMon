@@ -22,7 +22,10 @@ use tokio::sync::oneshot;
 
 mod continuation;
 mod view;
-pub use view::{DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope};
+pub use view::{
+    DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope,
+    REGIONAL_DECISION_EPOCH_PREFIX,
+};
 
 #[cfg(test)]
 pub(crate) mod tests;

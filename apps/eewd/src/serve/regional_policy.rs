@@ -9,7 +9,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use eew_backend::{DEFAULT_MAX_FRAME_BYTES, decision::DECISION_VIEW_SCHEMA, read_frame};
+use eew_backend::{
+    DEFAULT_MAX_FRAME_BYTES,
+    decision::{DECISION_VIEW_SCHEMA, REGIONAL_DECISION_EPOCH_PREFIX},
+    read_frame,
+};
 use eew_core::{Clock, SystemClock};
 use eew_domain::ContentHash;
 use eew_protocol::{
@@ -268,7 +272,7 @@ pub(crate) async fn run(
         )?,
         epoch: OpaqueId::new(
             "stream_epoch",
-            format!("regional-policy.{}", expected.to_hex()),
+            format!("{REGIONAL_DECISION_EPOCH_PREFIX}{}", expected.to_hex()),
         )?,
         producer,
         clock: SystemClock::new(),

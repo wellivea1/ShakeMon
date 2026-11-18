@@ -10,6 +10,8 @@ use eew_protocol::BackendMode;
 use serde::{Deserialize, Serialize};
 
 pub const DECISION_VIEW_SCHEMA: &str = "eew.backend-decision.view/1";
+/// A regional relay epoch is this prefix followed by the declaration SHA-256.
+pub const REGIONAL_DECISION_EPOCH_PREFIX: &str = "regional-policy.";
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionViewScope {

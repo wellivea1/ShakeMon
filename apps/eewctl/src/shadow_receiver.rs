@@ -11,14 +11,14 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use eew_backend::{
     client_hello,
-    decision::{DECISION_VIEW_SCHEMA, DecisionView},
+    decision::{DECISION_VIEW_SCHEMA, DecisionView, REGIONAL_DECISION_EPOCH_PREFIX},
     frame::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame},
     site::policy::{EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview},
 };
 use eew_core::{Clock, SystemClock};
 use eew_protocol::{
     BackendMode, BuildIdentity, ClientReducer, Lifecycle, Limits, LogicalMessage, OpaqueId,
-    PROTOCOL_VERSION, ProductKind, ProtocolTimestamp,
+    PROTOCOL_VERSION, ProductKind, ProtocolTimestamp, Sha256Hex,
     signed::{
         ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
         VerifiedMessage, signed_frame_limit,
@@ -225,17 +225,35 @@ fn acknowledged_decision_cut(reducer: &ClientReducer, mode: BackendMode) -> Resu
 struct LastCut {
     service: OpaqueId,
     epoch: OpaqueId,
+    regional_declaration: Option<Sha256Hex>,
     sequence: eew_protocol::Sequence,
     policy_digest: [u8; 32],
 }
 
 impl LastCut {
-    fn read(reducer: &ClientReducer) -> Result<Self> {
+    fn read(reducer: &ClientReducer, mode: BackendMode) -> Result<Self> {
+        let epoch = reducer.stream_epoch().context("missing stream epoch")?;
+        let regional_declaration = match (
+            mode,
+            epoch.as_str().strip_prefix(REGIONAL_DECISION_EPOCH_PREFIX),
+        ) {
+            (BackendMode::LiveShadow, Some(pin)) => {
+                Some(Sha256Hex::parse(pin).map_err(anyhow::Error::msg)?)
+            }
+            _ => None,
+        };
         let mut digest = Sha256::new();
         for envelope in reducer.products().into_iter().filter(|p| {
             p.product_kind == ProductKind::ExperimentalDecision
                 || p.payload_schema_version == DECISION_VIEW_SCHEMA
         }) {
+            if envelope.payload_schema_version == DECISION_VIEW_SCHEMA {
+                ensure!(
+                    regional_declaration
+                        .is_none_or(|pin| envelope.producer.configuration_sha256 == pin),
+                    "signed regional decision owner differs from the declaration-bound epoch"
+                );
+            }
             serde_json::to_writer(&mut digest, envelope)?;
             digest.update([0]);
         }
@@ -244,10 +262,8 @@ impl LastCut {
                 .service_instance_id()
                 .context("missing service identity")?
                 .clone(),
-            epoch: reducer
-                .stream_epoch()
-                .context("missing stream epoch")?
-                .clone(),
+            epoch: epoch.clone(),
+            regional_declaration,
             sequence: reducer.applied_sequence(),
             policy_digest: digest.finalize().into(),
         })
@@ -258,7 +274,13 @@ impl LastCut {
         };
         if self.service != prior.service || self.epoch != prior.epoch {
             ensure!(snapshot, "new authority requires a snapshot");
-            return Ok("new_authority_snapshot");
+            // The regional journal's declaration identifies its immutable
+            // cuts across restarts of the relay process.
+            if self.regional_declaration.is_none()
+                || self.regional_declaration != prior.regional_declaration
+            {
+                return Ok("new_authority_snapshot");
+            }
         }
         ensure!(
             self.sequence >= prior.sequence,
@@ -387,7 +409,12 @@ impl Observer<'_> {
                 }
                 _ => bail!("unexpected message in read-only signed shadow session"),
             }
-            let next_cut = adopted.then(|| LastCut::read(&reducer)).transpose()?;
+            let (_, _, mode) = identity
+                .as_ref()
+                .context("missing authenticated server mode")?;
+            let next_cut = adopted
+                .then(|| LastCut::read(&reducer, *mode))
+                .transpose()?;
             let relation = next_cut
                 .as_ref()
                 .map(|cut| {
@@ -403,9 +430,6 @@ impl Observer<'_> {
                 Vec::new()
             };
             let owner = if adopted {
-                let (_, _, mode) = identity
-                    .as_ref()
-                    .context("missing authenticated server mode")?;
                 acknowledged_decision_cut(&reducer, *mode)?
             } else {
                 None

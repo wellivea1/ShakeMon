@@ -449,7 +449,8 @@ head, degraded scope and signed wire bytes. The relay signs a final
 disposition when an original cut confirms upstream closure or loss. If the
 stream is interrupted before a terminal cut, finalization remains
 unconfirmed. A new session can recover the last acknowledged cut from
-storage under a fresh challenge. A slow receiver may reconnect to the latest
-cut after its bounded queue falls behind. The recorded view carries original
-producer clocks and unqualified local transport clocks. Warning and
-protective-action capability remain disabled.
+storage under a fresh challenge. An ongoing receiver keeps cut order across
+relay restarts for the same declaration. A slow receiver may reconnect to
+the latest cut after its bounded queue falls behind. The recorded view
+carries original producer clocks and unqualified local transport clocks.
+Warning and protective-action capability remain disabled.
