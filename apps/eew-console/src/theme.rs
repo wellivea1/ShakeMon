@@ -252,7 +252,7 @@ pub const SWATCH_W: f32 = 34.0;
 /// A swatch drawn by a different code path than the map is a picture of the
 /// map rather than a key to it, so each arm here mirrors the corresponding
 /// renderer call: the ramp is sampled, the phase strokes are cased, the
-/// hatches use the painted pitch.
+/// field qualifications use the native cell symbols.
 pub fn swatch(ui: &mut Ui, swatch: &Swatch) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(SWATCH_W, SWATCH_H), egui::Sense::hover());
     let painter = ui.painter_at(rect);
@@ -342,31 +342,9 @@ pub fn swatch(ui: &mut Ui, swatch: &Swatch) {
                 painter.line_segment(ends, Stroke::new(*width, paint(*colour)));
             }
         }
-        Swatch::Hatch {
-            colour,
-            rising,
-            pitch,
-            alpha,
-        } => {
+        Swatch::Hatch { rising, .. } => {
             painter.rect_filled(rect, 1.0, paint(neutral::SURFACE_3));
-            let stroke = Stroke::new(1.0_f32, translucent(*colour, *alpha));
-            let span = rect.width() + rect.height();
-            let mut offset = 0.0_f32;
-            while offset <= span {
-                let (start, end) = if *rising {
-                    (
-                        egui::pos2(rect.left() + offset - rect.height(), rect.bottom()),
-                        egui::pos2(rect.left() + offset, rect.top()),
-                    )
-                } else {
-                    (
-                        egui::pos2(rect.left() + offset - rect.height(), rect.top()),
-                        egui::pos2(rect.left() + offset, rect.bottom()),
-                    )
-                };
-                painter.line_segment([start, end], stroke);
-                offset += *pitch;
-            }
+            crate::paint::paint_cell_quality(&painter, rect, *rising);
         }
         Swatch::Disc { colour, radius } => {
             let centre = rect.center();

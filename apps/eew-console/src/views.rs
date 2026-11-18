@@ -10,7 +10,7 @@
 //! so, rather than filling the space.
 
 use crate::{
-    paint::paint_scene,
+    paint::paint_surface,
     panels,
     projection::{Projected, StationProduct},
     theme::{self, Tone, chip, field, note, paint, section},
@@ -1197,7 +1197,7 @@ fn product_card(
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_thumbnail.clone())
         });
         match thumbnail {
-            Ok(scene) => paint_scene(&ui.painter_at(rect), &scene),
+            Ok(scene) => paint_surface(&ui.painter_at(rect), &scene),
             Err(error) => {
                 ui.painter_at(rect).text(
                     rect.center(),

@@ -2,12 +2,10 @@
 //!
 //! This is the second backend for the scene model. The first is the software
 //! rasterizer in `eew-viz`, which the tests use. Both consume the same command
-//! list, so they can differ only in fidelity — never in what is drawn, in what
-//! order, or in which colour.
+//! list. The native map shows field qualifications as individual cell marks.
 //!
-//! Nothing here decides anything. Every colour, width, dash, and ordering
-//! arrives already determined by the pure `eew_viz` rendering modules, which keeps the
-//! rendered map and the tested scene the same picture.
+//! Field geometry, measurements and qualification states come from the scene.
+//! The native surface and its legend share the same dot and dash geometry.
 
 use eew_viz::{
     color::Rgb,
@@ -80,10 +78,51 @@ pub fn paint_surface(painter: &Painter, scene: &Scene) {
             .iter()
             .skip_while(|c| !matches!(c, Command::FieldCell { .. }))
         {
-            if !matches!(command, Command::FieldCell { .. }) {
-                paint_command(painter, command);
+            match command {
+                Command::FieldCell { .. } => {}
+                Command::Hatch {
+                    x,
+                    y,
+                    width,
+                    height,
+                    rising,
+                    ..
+                } => {
+                    let rect = Rect::from_min_size(Pos2::new(*x, *y), egui::vec2(*width, *height));
+                    paint_cell_quality(painter, rect, *rising);
+                }
+                other => paint_command(painter, other),
             }
         }
+    }
+}
+
+/// Paint one qualification inside the original cell. The marks use opposite
+/// sides of the centre so both can be read without creating crossing lines.
+/// The map legend uses this same geometry.
+pub(super) fn paint_cell_quality(painter: &Painter, rect: Rect, extrapolated: bool) {
+    let rect = rect.intersect(painter.clip_rect());
+    if !rect.is_positive() {
+        return;
+    }
+    let size = rect.width().min(rect.height());
+    let x = rect.center().x;
+    let y = rect.center().y;
+    let offset = (size * 0.19).min(4.0);
+    // At regional zoom the marks are tightly spaced. Restore contrast as
+    // individual cells become large enough for detailed inspection.
+    let ink = translucent(context_colours::LABEL, (size / 60.0).clamp(0.20, 0.65));
+    if extrapolated {
+        painter.circle_filled(Pos2::new(x - offset, y), (size * 0.078).min(1.4), ink);
+    } else {
+        let half = (size * 0.112).min(2.3);
+        painter.line_segment(
+            [
+                Pos2::new(x + offset - half, y),
+                Pos2::new(x + offset + half, y),
+            ],
+            Stroke::new((size * 0.092).min(1.35), ink),
+        );
     }
 }
 

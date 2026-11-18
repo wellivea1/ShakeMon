@@ -688,7 +688,8 @@ impl Console {
                 View::Map
             },
             tab: SideTab::Inspect,
-            inspector_visible: context.content_rect().width() >= 990.0,
+            // Reserve room for a regional map beside the navigation and inspector.
+            inspector_visible: context.content_rect().width() >= 1120.0,
             shortcuts_visible: false,
             layers: {
                 let mut layers = LayerSet::default();

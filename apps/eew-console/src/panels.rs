@@ -2110,6 +2110,25 @@ pub fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Lege
                                 },
                             );
                             theme::wide_ramp(ui, &entry.swatch, section.domain.as_ref());
+                            let symbols = [
+                                (Layer::Extrapolation, "• Extrapolated"),
+                                (Layer::Age, "– Stale"),
+                            ]
+                            .into_iter()
+                            .filter(|(layer, _)| legend.sections.iter().any(|s| s.layer == *layer))
+                            .map(|(_, label)| label)
+                            .collect::<Vec<_>>()
+                            .join("    ");
+                            if !symbols.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(symbols)
+                                            .size(theme::CAPTION_PT)
+                                            .color(paint(neutral::TEXT_SECONDARY)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                         },
                     );
                 })
@@ -2704,6 +2723,7 @@ mod tests {
                 "FIXED LOG SCALE",
                 "0.1",
                 "1000 cm/s²",
+                "• Extrapolated    – Stale",
             ] {
                 assert!(
                     labels.iter().any(|(label, _)| *label == expected),
