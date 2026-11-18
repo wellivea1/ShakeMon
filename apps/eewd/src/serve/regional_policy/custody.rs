@@ -1,0 +1,406 @@
+//! Verify the bounded immutable prefix before a cut can enter signed transport.
+
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use eew_backend::decision::{BackendDecisionSettings, DECISION_VIEW_SCHEMA, DecisionView};
+use eew_core::{
+    ClockReading, DecisionLifecycleLedgerHead, DecisionLifecycleOwner, DecisionLifecycleRecord,
+};
+use eew_domain::ContentHash;
+use eew_protocol::{
+    BackendMode, Lifecycle, LineageKind, LineageReference, OpaqueId, PRODUCT_ENVELOPE_SCHEMA,
+    ProducerIdentity, ProductEnvelope, ProductKind, ProtocolTimestamp, Revision, Sequence,
+    Sha256Hex,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+const DECLARATION_BYTES: u64 = 16 * 1024;
+const MAX_CUTS: u64 = 512;
+const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONTENT_OBJECTS: usize = 4_096;
+const MAX_PUBLICATION_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DIRECTORY_ENTRIES: usize = 528;
+const GAP_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    schema_version: String,
+    authority: String,
+    original_config_sha256: ContentHash,
+    registration_sha256: ContentHash,
+    started_at: ClockReading,
+    maximum_cuts: u64,
+    maximum_object_bytes: u64,
+    maximum_content_objects: usize,
+    maximum_publication_bytes: u64,
+    warning_capability: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cut {
+    schema_version: String,
+    ordinal: u64,
+    authority: String,
+    previous_cut_sha256: Option<ContentHash>,
+    trigger: String,
+    grid_admission_clock: Option<ClockReading>,
+    evaluation_clock: ClockReading,
+    policy_sha256: ContentHash,
+    evaluation_sha256: ContentHash,
+    reference_payload_sha256: Option<ContentHash>,
+    decision_view: DecisionView,
+    decision_revisions: Vec<DecisionLifecycleRecord>,
+    warning_capability: bool,
+}
+
+pub(super) struct Publication {
+    pub sequence: Sequence,
+    pub envelope: ProductEnvelope,
+}
+
+struct Acknowledged {
+    clock: ClockReading,
+    file_sha256: ContentHash,
+    head: DecisionLifecycleLedgerHead,
+    checkpoint: ContentHash,
+    authority: ContentHash,
+    writer: BackendDecisionSettings,
+    owner: DecisionLifecycleOwner,
+    created_utc: ProtocolTimestamp,
+}
+
+pub(super) struct Chain {
+    root: PathBuf,
+    declaration: Declaration,
+    next_ordinal: u64,
+    bytes: u64,
+    content: BTreeSet<ContentHash>,
+    previous: Option<Acknowledged>,
+    last_gap_scan: Option<Instant>,
+}
+
+impl Chain {
+    pub(super) async fn open(root: &Path, expected: ContentHash) -> Result<Self> {
+        ensure!(
+            root.is_absolute(),
+            "regional decision directory must be absolute"
+        );
+        let root = root.to_path_buf();
+        let root = tokio::task::spawn_blocking(move || fs::canonicalize(root)).await??;
+        let bytes = read(&root.join("declaration.json"), DECLARATION_BYTES)
+            .await?
+            .context("missing regional decision declaration")?;
+        ensure!(
+            digest(&bytes) == expected,
+            "regional decision declaration hash mismatch"
+        );
+        let declaration: Declaration = serde_json::from_slice(&bytes)?;
+        ensure!(
+            declaration.schema_version == "eew.development-regional.observed-policy/1"
+                && !declaration.warning_capability
+                && !declaration.authority.is_empty()
+                && declaration.authority.len() <= 256
+                && (1..=MAX_CUTS).contains(&declaration.maximum_cuts)
+                && (1..=MAX_OBJECT_BYTES).contains(&declaration.maximum_object_bytes)
+                && (1..=MAX_CONTENT_OBJECTS).contains(&declaration.maximum_content_objects)
+                && (1..=MAX_PUBLICATION_BYTES).contains(&declaration.maximum_publication_bytes),
+            "regional decision declaration exceeds its supported bounds"
+        );
+        let config = declaration.original_config_sha256;
+        let mut chain = Self {
+            root,
+            declaration,
+            next_ordinal: 1,
+            bytes: bytes.len() as u64,
+            content: BTreeSet::new(),
+            previous: None,
+            last_gap_scan: None,
+        };
+        chain.verify_content(config).await?;
+        Ok(chain)
+    }
+
+    async fn verify_content(&mut self, hash: ContentHash) -> Result<()> {
+        if self.content.contains(&hash) {
+            return Ok(());
+        }
+        ensure!(
+            self.content.len() < self.declaration.maximum_content_objects,
+            "regional decision content count exceeded"
+        );
+        let path = self
+            .root
+            .join("content")
+            .join(format!("{}.bin", hash.to_hex()));
+        let bytes = read(&path, self.declaration.maximum_object_bytes)
+            .await?
+            .context("missing regional decision content")?;
+        ensure!(
+            digest(&bytes) == hash,
+            "regional decision content hash mismatch"
+        );
+        self.charge(bytes.len())?;
+        self.content.insert(hash);
+        Ok(())
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(u64::try_from(bytes)?)
+            .context("regional decision byte count overflow")?;
+        ensure!(
+            self.bytes <= self.declaration.maximum_publication_bytes,
+            "regional decision publication byte bound"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        producer: &ProducerIdentity,
+    ) -> Result<Option<Publication>> {
+        let name = format!("cut-{:08}.json", self.next_ordinal);
+        let Some(bytes) = read(
+            &self.root.join(&name),
+            self.declaration.maximum_object_bytes,
+        )
+        .await?
+        else {
+            if self
+                .last_gap_scan
+                .is_none_or(|last| last.elapsed() >= GAP_SCAN_INTERVAL)
+            {
+                let root = self.root.clone();
+                let expected = self.next_ordinal;
+                tokio::task::spawn_blocking(move || check_gap(&root, expected)).await??;
+                self.last_gap_scan = Some(Instant::now());
+            }
+            return Ok(None);
+        };
+        ensure!(
+            self.next_ordinal <= self.declaration.maximum_cuts,
+            "regional decision cut capacity exceeded"
+        );
+        let file_sha256 = digest(&bytes);
+        let cut: Cut = serde_json::from_slice(&bytes)?;
+        let previous = self.previous.as_ref();
+        let clock_floor = previous.map_or(self.declaration.started_at, |previous| previous.clock);
+        ensure!(
+            cut.schema_version == "eew.development-regional.observed-policy-cut/1"
+                && cut.ordinal == self.next_ordinal
+                && cut.authority == self.declaration.authority
+                && cut.previous_cut_sha256 == previous.map(|previous| previous.file_sha256)
+                && !cut.warning_capability
+                && !cut.trigger.is_empty()
+                && cut.trigger.len() <= 128
+                && cut.evaluation_clock.monotonic >= clock_floor.monotonic
+                && cut.grid_admission_clock.is_none_or(|grid| {
+                    grid.monotonic >= self.declaration.started_at.monotonic
+                        && grid.monotonic <= cut.evaluation_clock.monotonic
+                }),
+            "regional decision cut chain or evaluation clock differs"
+        );
+        let view = &cut.decision_view;
+        ensure!(
+            view.mode == BackendMode::LiveShadow
+                && view.registration_sha256 == self.declaration.registration_sha256
+                && !view.storage_faulted
+                && !view.lease_clock_faulted
+                && previous.is_none_or(|previous| {
+                    view.authority_sha256 == previous.authority
+                        && view.current_writer == previous.writer
+                        && (view.acknowledged_head.sequence > previous.head.sequence
+                            || (view.acknowledged_head == previous.head
+                                && view.checkpoint_sha256 == previous.checkpoint
+                                && cut.decision_revisions.is_empty()))
+                }),
+            "regional decision acknowledgement differs or is faulted"
+        );
+        let owner = view
+            .recorded_owner()?
+            .context("regional decision checkpoint unavailable")?;
+        let mut revised = BTreeSet::new();
+        for revision in &cut.decision_revisions {
+            let id = revision.identity.decision_id;
+            ensure!(
+                revised.insert(id)
+                    && owner.record(id) == Some(revision)
+                    && previous.is_none_or(|previous| previous.owner.record(id) != Some(revision)),
+                "regional decision revision differs from acknowledged checkpoint"
+            );
+        }
+        for record in owner.records() {
+            let id = record.identity.decision_id;
+            ensure!(
+                revised.contains(&id)
+                    || previous.is_some_and(|previous| previous.owner.record(id) == Some(record)),
+                "regional decision cut omits an acknowledged revision"
+            );
+        }
+        if let Some(previous) = previous {
+            ensure!(
+                previous.owner.records().all(|old| {
+                    old.state.is_terminal() || owner.record(old.identity.decision_id).is_some()
+                }),
+                "regional decision cut removed a nonterminal revision"
+            );
+        }
+        let at = ProtocolTimestamp::from_utc(cut.evaluation_clock.utc.utc());
+        let created_utc = previous.map_or(at, |previous| previous.created_utc);
+
+        self.charge(bytes.len())?;
+        self.verify_content(cut.policy_sha256).await?;
+        self.verify_content(cut.evaluation_sha256).await?;
+        if let Some(reference) = cut.reference_payload_sha256 {
+            self.verify_content(reference).await?;
+        }
+        for revision in &cut.decision_revisions {
+            ensure!(
+                revision.basis.policy_sha256 == cut.policy_sha256
+                    && revision.basis.policy_class == eew_core::DecisionPolicyClass::Human
+                    && revision.basis.event_refs.is_empty(),
+                "regional decision revision exceeds the observed human policy scope"
+            );
+            self.verify_content(revision.basis.evaluation_sha256)
+                .await?;
+            for target in &revision.basis.targets {
+                self.verify_content(target.snapshot_sha256).await?;
+            }
+            for hash in &revision.basis.evidence_refs {
+                self.verify_content(*hash).await?;
+            }
+        }
+        let mut lineage = vec![
+            pin(LineageKind::Diagnostic, &name, file_sha256)?,
+            pin(
+                LineageKind::Configuration,
+                "observed-policy-config",
+                self.declaration.original_config_sha256,
+            )?,
+            pin(
+                LineageKind::Configuration,
+                "observed-policy-profile",
+                cut.policy_sha256,
+            )?,
+            pin(
+                LineageKind::Diagnostic,
+                "policy-evaluation",
+                cut.evaluation_sha256,
+            )?,
+        ];
+        if let Some(reference) = cut.reference_payload_sha256 {
+            lineage.push(pin(LineageKind::Product, "nominal-site-motion", reference)?);
+        }
+        let envelope = ProductEnvelope {
+            schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+            product_id: OpaqueId::new("product_id", "decision.owner")?,
+            product_kind: ProductKind::DiagnosticEvent,
+            payload_schema_version: DECISION_VIEW_SCHEMA.to_owned(),
+            revision: Revision::new(cut.ordinal)?,
+            lifecycle: Lifecycle::Active,
+            created_utc,
+            effective_utc: at,
+            expiry_utc: None,
+            producer: producer.clone(),
+            lineage,
+            status_reason: None,
+            canonical_content: None,
+            payload: serde_json::to_value(view)?,
+        };
+        envelope.validate()?;
+        self.previous = Some(Acknowledged {
+            clock: cut.evaluation_clock,
+            file_sha256,
+            head: view.acknowledged_head,
+            checkpoint: view.checkpoint_sha256,
+            authority: view.authority_sha256,
+            writer: view.current_writer.clone(),
+            owner,
+            created_utc,
+        });
+        self.next_ordinal += 1;
+        Ok(Some(Publication {
+            sequence: Sequence::new(cut.ordinal),
+            envelope,
+        }))
+    }
+}
+
+async fn read(path: &Path, maximum: u64) -> Result<Option<Vec<u8>>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_file(&path, maximum)).await?
+}
+
+fn read_file(path: &Path, maximum: u64) -> Result<Option<Vec<u8>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.file_type().is_file() && metadata.len() <= maximum,
+        "regional decision artifact is not a bounded regular file"
+    );
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(maximum + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 == metadata.len(),
+        "regional decision artifact length changed"
+    );
+    Ok(Some(bytes))
+}
+
+fn check_gap(root: &Path, expected: u64) -> Result<()> {
+    for (index, entry) in fs::read_dir(root)?.enumerate() {
+        ensure!(
+            index < MAX_DIRECTORY_ENTRIES,
+            "regional decision directory entry bound"
+        );
+        let name = entry?.file_name();
+        let Some(ordinal) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("cut-"))
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .filter(|digits| digits.len() == 8 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if ordinal > expected {
+            // The writer may have promoted the expected cut since the read.
+            ensure!(
+                root.join(format!("cut-{expected:08}.json")).try_exists()?,
+                "regional decision cut {expected} is missing before observed cut {ordinal}"
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn digest(bytes: &[u8]) -> ContentHash {
+    ContentHash::from_bytes(Sha256::digest(bytes).into())
+}
+
+fn pin(kind: LineageKind, id: &str, hash: ContentHash) -> Result<LineageReference> {
+    Ok(LineageReference {
+        kind,
+        id: OpaqueId::new("lineage", id)?,
+        sha256: Some(Sha256Hex::parse(&hash.to_hex()).map_err(anyhow::Error::msg)?),
+    })
+}

@@ -157,6 +157,11 @@ struct Cli {
     #[arg(long, num_args=2,value_names=["PATH","SHA256"],action=clap::ArgAction::Append,
         requires_all=["serve","development_signing_key"],conflicts_with_all=["dry_run","development_live_shadow","development_capture","development_regional","recorded_regional","site_registry","lifecycle_root","decision_root","development_replay_checkpoint","lifecycle_demo"])]
     recorded_policy_file: Vec<String>,
+    /// Follow a private regional observed-policy directory over signed local IPC.
+    /// Pin the exact SHA-256 of that directory's declaration.json.
+    #[arg(long, num_args=2, value_names=["DIRECTORY","DECLARATION_SHA256"],
+        requires_all=["serve","development_signing_key"],conflicts_with_all=["dry_run","development_live_shadow","development_capture","development_regional","recorded_regional","site_registry","lifecycle_root","decision_root","development_replay_checkpoint","lifecycle_demo","recorded_policy_file"])]
+    regional_observed_policy: Vec<String>,
     /// Private development replay checkpoint; requires explicit persistent sites.
     #[arg(long, requires_all = ["serve", "site_registry"], conflicts_with_all = ["lifecycle_root", "decision_root"])]
     development_replay_checkpoint: Option<PathBuf>,
@@ -188,7 +193,8 @@ fn main() -> ExitCode {
     };
     let development = cli.development_capture
         || cli.development_live_shadow
-        || cli.development_regional.is_some();
+        || cli.development_regional.is_some()
+        || !cli.regional_observed_policy.is_empty();
     let outcome = runtime.block_on(run(cli));
     if development {
         runtime.shutdown_timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
@@ -300,17 +306,28 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     if cli.serve {
-        if !cli.recorded_policy_file.is_empty() {
+        if !cli.recorded_policy_file.is_empty() || !cli.regional_observed_policy.is_empty() {
             let endpoint = match cli.endpoint {
                 Some(endpoint) => endpoint,
                 None => serve::default_endpoint()?,
             };
+            let key = cli
+                .development_signing_key
+                .as_deref()
+                .context("signed observed policy requires a development key")?;
+            if !cli.regional_observed_policy.is_empty() {
+                return serve::run_regional_policy(
+                    &cli.regional_observed_policy,
+                    &endpoint,
+                    key,
+                    cli.service_instance_id.as_deref(),
+                )
+                .await;
+            }
             return serve::run_recorded_policy(
                 &cli.recorded_policy_file,
                 &endpoint,
-                cli.development_signing_key
-                    .as_deref()
-                    .context("signed recorded policy requires a development key")?,
+                key,
                 cli.service_instance_id.as_deref(),
             )
             .await;

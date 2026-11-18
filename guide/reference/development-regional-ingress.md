@@ -400,3 +400,22 @@ checkpoint pins complete segments and a successor can consume that prefix.
 See [Confirmed checkpoints and unknown input](native-working-state.md#confirmed-checkpoints-and-unknown-input).
 Segmentation leaves the authorized provider duration, capture limits, and
 storage stop floor in force.
+
+## Signed regional decision observation
+
+A separate `eewd --serve --regional-observed-policy DIRECTORY DECLARATION_SHA256
+--development-signing-key KEY --endpoint LOCAL_ENDPOINT` follows acknowledged
+cuts from a private regional observed-policy directory. Pin the SHA-256 of
+`declaration.json` after the producing daemon creates it. The relay validates
+the contiguous original cuts and their referenced immutable content before
+admitting them to the signed local stream.
+
+Use `eewctl decision receive-shadow --endpoint LOCAL_ENDPOINT --trusted-key
+PUBLIC_KEY_HEX --output NEW_TRANSCRIPT.jsonl` from an independent process.
+Set `--maximum-updates` to observe advancing cuts after the initial snapshot.
+The receiver records the original acknowledged decision records, the ledger
+head, degraded scope and signed wire bytes. A new session can recover the
+last acknowledged cut from storage under a fresh challenge. A slow receiver
+may reconnect to the latest cut after its bounded queue falls behind. The
+recorded view carries original producer clocks and unqualified local
+transport clocks. Warning and protective-action capability remain disabled.

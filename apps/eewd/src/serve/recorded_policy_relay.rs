@@ -471,7 +471,7 @@ fn validate_policy(store: &ProductStore, clock: ClockReading) -> Result<()> {
     Ok(())
 }
 
-async fn send<W: AsyncWrite + Unpin>(
+pub(super) async fn send<W: AsyncWrite + Unpin>(
     stream: &mut W,
     sender: &mut SignedSender,
     message: LogicalMessage,
