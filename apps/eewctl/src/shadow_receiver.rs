@@ -178,10 +178,16 @@ fn acknowledged_decision_cut(reducer: &ClientReducer, mode: BackendMode) -> Resu
     let Some(envelope) = reducer.get(&id) else {
         return Ok(None);
     };
+    let regional_final = mode == BackendMode::LiveShadow
+        && envelope.lifecycle == Lifecycle::Final
+        && matches!(
+            envelope.status_reason.as_deref(),
+            Some("upstream_closed" | "upstream_lost")
+        );
     ensure!(
         envelope.product_kind == ProductKind::DiagnosticEvent
             && envelope.payload_schema_version == DECISION_VIEW_SCHEMA
-            && envelope.lifecycle == Lifecycle::Active
+            && (envelope.lifecycle == Lifecycle::Active || regional_final)
             && envelope.expiry_utc.is_none(),
         "invalid signed decision owner envelope"
     );
@@ -191,9 +197,18 @@ fn acknowledged_decision_cut(reducer: &ClientReducer, mode: BackendMode) -> Resu
         "signed decision mode differs from authenticated hello"
     );
     let owner = view.recorded_owner()?;
+    ensure!(
+        !regional_final
+            || owner
+                .as_ref()
+                .is_some_and(|owner| owner.records().all(|record| record.state.is_terminal())),
+        "signed final regional decision owner still has active or unavailable records"
+    );
     Ok(Some(json!({
         "product_id": envelope.product_id,
         "revision": envelope.revision,
+        "publication_lifecycle": envelope.lifecycle,
+        "status_reason": envelope.status_reason,
         "scope": view.scope,
         "authority_sha256": view.authority_sha256,
         "registration_sha256": view.registration_sha256,

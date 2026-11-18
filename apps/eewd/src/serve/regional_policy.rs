@@ -14,9 +14,9 @@ use eew_core::{Clock, SystemClock};
 use eew_domain::ContentHash;
 use eew_protocol::{
     BackendMode, BackendPublication, Capabilities, Change, ClockRunState, ClockState, DELTA_SCHEMA,
-    Delta, HelloDirection, Limits, LogicalMessage, OpaqueId, Operation, PROTOCOL_VERSION,
-    ProducerIdentity, ProtocolTimestamp, Rate, SERVER_HELLO_SCHEMA, SNAPSHOT_SCHEMA, Sequence,
-    ServerHello, Sha256Hex, Snapshot,
+    Delta, HelloDirection, Lifecycle, Limits, LogicalMessage, OpaqueId, Operation,
+    PROTOCOL_VERSION, ProducerIdentity, ProtocolTimestamp, Rate, SERVER_HELLO_SCHEMA,
+    SNAPSHOT_SCHEMA, Sequence, ServerHello, Sha256Hex, Snapshot,
     signed::{DevelopmentSigner, SignedSessionRequest},
 };
 use tokio::{
@@ -188,7 +188,11 @@ impl Stream {
                     );
                     sequence = cut.sequence;
                     vec![Change {
-                        operation: Operation::Upsert,
+                        operation: if cut.envelope.lifecycle == Lifecycle::Final {
+                            Operation::Finalize
+                        } else {
+                            Operation::Upsert
+                        },
                         product: cut.envelope.clone(),
                     }]
                 }

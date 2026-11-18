@@ -445,8 +445,11 @@ Use `eewctl decision receive-shadow --endpoint LOCAL_ENDPOINT --trusted-key
 PUBLIC_KEY_HEX --output NEW_TRANSCRIPT.jsonl` from an independent process.
 Set `--maximum-updates` to observe advancing cuts after the initial snapshot.
 The receiver records the original acknowledged decision records, the ledger
-head, degraded scope and signed wire bytes. A new session can recover the
-last acknowledged cut from storage under a fresh challenge. A slow receiver
-may reconnect to the latest cut after its bounded queue falls behind. The
-recorded view carries original producer clocks and unqualified local
-transport clocks. Warning and protective-action capability remain disabled.
+head, degraded scope and signed wire bytes. The relay signs a final
+disposition when an original cut confirms upstream closure or loss. If the
+stream is interrupted before a terminal cut, finalization remains
+unconfirmed. A new session can recover the last acknowledged cut from
+storage under a fresh challenge. A slow receiver may reconnect to the latest
+cut after its bounded queue falls behind. The recorded view carries original
+producer clocks and unqualified local transport clocks. Warning and
+protective-action capability remain disabled.

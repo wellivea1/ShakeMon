@@ -80,6 +80,7 @@ struct Acknowledged {
     writer: BackendDecisionSettings,
     owner: DecisionLifecycleOwner,
     created_utc: ProtocolTimestamp,
+    finalized: bool,
 }
 
 pub(super) struct Chain {
@@ -198,6 +199,10 @@ impl Chain {
         let file_sha256 = digest(&bytes);
         let cut: Cut = serde_json::from_slice(&bytes)?;
         let previous = self.previous.as_ref();
+        ensure!(
+            previous.is_none_or(|previous| !previous.finalized),
+            "regional decision cut follows confirmed upstream termination"
+        );
         let clock_floor = previous.map_or(self.declaration.started_at, |previous| previous.clock);
         ensure!(
             cut.schema_version == "eew.development-regional.observed-policy-cut/1"
@@ -236,6 +241,14 @@ impl Chain {
         let owner = view
             .recorded_owner()?
             .context("regional decision checkpoint unavailable")?;
+        let final_reason = match cut.trigger.as_str() {
+            reason @ ("upstream_closed" | "upstream_lost") => Some(reason),
+            _ => None,
+        };
+        ensure!(
+            final_reason.is_none() || owner.records().all(|record| record.state.is_terminal()),
+            "regional decision terminal cut retains a recorded active decision"
+        );
         let mut revised = BTreeSet::new();
         for revision in &cut.decision_revisions {
             let id = revision.identity.decision_id;
@@ -326,13 +339,17 @@ impl Chain {
             product_kind: ProductKind::DiagnosticEvent,
             payload_schema_version: DECISION_VIEW_SCHEMA.to_owned(),
             revision: Revision::new(cut.ordinal)?,
-            lifecycle: Lifecycle::Active,
+            lifecycle: if final_reason.is_some() {
+                Lifecycle::Final
+            } else {
+                Lifecycle::Active
+            },
             created_utc,
             effective_utc: at,
             expiry_utc: None,
             producer: producer.clone(),
             lineage,
-            status_reason: None,
+            status_reason: final_reason.map(str::to_owned),
             canonical_content: None,
             payload: serde_json::to_value(view)?,
         };
@@ -346,6 +363,7 @@ impl Chain {
             writer: view.current_writer.clone(),
             owner,
             created_utc,
+            finalized: final_reason.is_some(),
         });
         self.next_ordinal += 1;
         Ok(Some(Publication {

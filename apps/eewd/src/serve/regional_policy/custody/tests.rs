@@ -16,7 +16,7 @@ use eew_domain::{
     DurationNanos, EvidenceClass, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp,
 };
 use eew_protocol::{
-    LogicalMessage,
+    LogicalMessage, Operation,
     signed::{
         DevelopmentSigner, ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest,
         TrustedBackendKey, VerifiedMessage, signed_frame_limit,
@@ -157,6 +157,18 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
             .to_string()
             .contains("regional decision acknowledgement")
     );
+    let mut early_final: Value = serde_json::from_slice(&first)?;
+    early_final["trigger"] = json!("upstream_lost");
+    fs::write(&first_path, serde_json::to_vec(&early_final)?)?;
+    assert!(
+        chain
+            .next(&producer)
+            .await
+            .err()
+            .context("accepted terminal cut with an active decision")?
+            .to_string()
+            .contains("terminal cut retains a recorded active decision")
+    );
     fs::write(&first_path, &first)?;
     let issued = chain.next(&producer).await?.context("verified issue")?;
     assert_eq!(issued.sequence, Sequence::new(1));
@@ -236,17 +248,44 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
             .envelope,
         expired.envelope,
     );
-    let mut rewound = cut(&decision, 3, Some(digest(&fs::read(&next_path)?)))?;
+    let third_path = path.join("cut-00000003.json");
+    let second_hash = digest(&fs::read(&next_path)?);
+    let mut rewound = cut(&decision, 3, Some(second_hash))?;
     let old: Value = serde_json::from_slice(&first)?;
     rewound["decision_view"] = old["decision_view"].clone();
     rewound["decision_view"]["acknowledged_head"]["sequence"] = json!(decision.head().sequence + 1);
     rewound["decision_revisions"] = old["decision_revisions"].clone();
-    fs::write(
-        path.join("cut-00000003.json"),
-        serde_json::to_vec(&rewound)?,
-    )?;
+    fs::write(&third_path, serde_json::to_vec(&rewound)?)?;
     assert!(restarted.next(&producer).await.is_err());
-    signed_recovery(producer, issued, expired).await?;
+
+    let mut closed = cut(&decision, 3, Some(second_hash))?;
+    closed["trigger"] = json!("upstream_closed");
+    closed["decision_revisions"] = json!([]);
+    let closed = serde_json::to_vec(&closed)?;
+    fs::write(&third_path, &closed)?;
+    let finalized = restarted
+        .next(&producer)
+        .await?
+        .context("verified final cut")?;
+    assert_eq!(finalized.envelope.lifecycle, Lifecycle::Final);
+    assert_eq!(
+        finalized.envelope.status_reason.as_deref(),
+        Some("upstream_closed")
+    );
+    fs::write(
+        path.join("cut-00000004.json"),
+        serde_json::to_vec(&cut(&decision, 4, Some(digest(&closed)))?)?,
+    )?;
+    assert!(
+        restarted
+            .next(&producer)
+            .await
+            .err()
+            .context("accepted a cut after confirmed upstream termination")?
+            .to_string()
+            .contains("follows confirmed upstream termination")
+    );
+    signed_recovery(producer, issued, expired, finalized).await?;
     Ok(())
 }
 
@@ -312,6 +351,7 @@ async fn signed_recovery(
     producer: ProducerIdentity,
     issue: Publication,
     expire: Publication,
+    finalized: Publication,
 ) -> Result<()> {
     let clock = SystemClock::new();
     let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
@@ -333,8 +373,12 @@ async fn signed_recovery(
     assert_eq!(initial.sequence, Sequence::ORIGIN);
     assert!(initial.products.is_empty());
 
-    let expected_terminal = expire.envelope.clone();
-    for (previous, publication) in [(Sequence::ORIGIN, issue), (Sequence::new(1), expire)] {
+    let expected_terminal = finalized.envelope.clone();
+    for (previous, operation, publication) in [
+        (Sequence::ORIGIN, Operation::Upsert, issue),
+        (Sequence::new(1), Operation::Upsert, expire),
+        (Sequence::new(2), Operation::Finalize, finalized),
+    ] {
         let sequence = publication.sequence;
         let expected = publication.envelope.clone();
         stream.publish(publication)?;
@@ -345,6 +389,7 @@ async fn signed_recovery(
         assert_eq!(delta.previous_sequence, previous);
         assert_eq!(delta.sequence, sequence);
         assert_eq!(delta.changes.len(), 1);
+        assert_eq!(delta.changes[0].operation, operation);
         assert_eq!(delta.changes[0].product, expected);
     }
     worker.abort();
@@ -353,7 +398,7 @@ async fn signed_recovery(
     else {
         anyhow::bail!("missing recovered regional snapshot");
     };
-    assert_eq!(terminal.sequence, Sequence::new(2));
+    assert_eq!(terminal.sequence, Sequence::new(3));
     assert_eq!(terminal.products, vec![expected_terminal]);
     worker.abort();
     Ok(())
