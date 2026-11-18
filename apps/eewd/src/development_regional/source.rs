@@ -187,6 +187,14 @@ impl derived::Track for Source {
         Ok(motion::withdrawals(confirmed, reading, reason)?)
     }
 
+    fn fit_retry_at(&self) -> Option<eew_domain::MonotonicTimestamp> {
+        self.0.fit_retry().map(|retry| retry.retry_at_monotonic)
+    }
+
+    fn take_fit_work_transition(&mut self) -> Option<eew_backend::source::live::FitWorkTransition> {
+        self.0.take_fit_work_transition()
+    }
+
     fn summary(&self) -> Value {
         let mut summary = json!(&self.0.summary);
         if let Some(refusals) = self.0.availability_refusals() {

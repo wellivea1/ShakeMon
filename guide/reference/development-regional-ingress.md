@@ -268,9 +268,16 @@ The regional source worker retains exact pick witnesses for the configured
 observation window starting at each original pick's monotonic availability.
 Picks whose original windows have closed are withheld. The worker applies
 `maximum_updates` and `maximum_total_evaluations` to fitting updates started
-within the same rolling monotonic observation window. Each fit also respects
-`fitting.maximum_evaluations` and the existing computation deadline. A budget
-refusal closes this finite source track. Summary counts cover the full run.
+within the same rolling monotonic observation window. A saturated window
+withdraws current source products and records a `source_fit_work` deferral with
+the limiting budget and earliest monotonic retry time. The worker continues
+admitting bounded input and retries with the still-eligible observations when
+work ages out, including during quiet input. The journal records resumption.
+Each fit also respects `fitting.maximum_evaluations` and the computation
+deadline. An over-limit fit with a fresh window, other source resource
+refusals, and computation deadline failures close the track.
+Successful fit counts cover the full run. An aborted search against the
+remaining window allowance spends that allowance before the next attempt.
 When input fails an availability check, the source summary separates
 pre-reset products, elapsed monotonic processing windows and onset times
 that fall ahead of host UTC or outside the configured onset-age window.

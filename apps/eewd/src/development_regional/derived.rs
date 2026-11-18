@@ -94,6 +94,12 @@ pub(super) trait Track: Send + 'static {
     fn grid_input_cut(&self) -> Option<&GridInputCut> {
         None
     }
+    fn fit_retry_at(&self) -> Option<MonotonicTimestamp> {
+        None
+    }
+    fn take_fit_work_transition(&mut self) -> Option<eew_backend::source::live::FitWorkTransition> {
+        None
+    }
     fn admitted(&self, _heads: &BTreeMap<OpaqueId, ProductEnvelope>) {}
     fn summary(&self) -> Value;
 }
@@ -416,8 +422,17 @@ impl<Engine: Track> Worker<Engine> {
             }
             let next = match inbox.receive() {
                 Ok(work) => Some(work),
-                Err(mpsc::RecvTimeoutError::Timeout) if !self.heads.is_empty() => None,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.heads.is_empty() {
+                        let Some(retry_at) = self.engine.fit_retry_at() else {
+                            continue;
+                        };
+                        if self.clock.now()?.monotonic < retry_at {
+                            continue;
+                        }
+                    }
+                    None
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             };
             match next {
@@ -480,9 +495,13 @@ impl<Engine: Track> Worker<Engine> {
         offered_at: Option<ClockReading>,
         withdrawal_trigger: Option<(&'static str, &SeedLinkStationKey)>,
     ) -> Result<()> {
+        let source_fit_work = self.engine.take_fit_work_transition();
         let input = self.engine.grid_input_cut();
         let has_products = !products.is_empty();
-        if !has_products && input.is_none_or(|cut| cut.batches.is_empty()) {
+        if !has_products
+            && input.is_none_or(|cut| cut.batches.is_empty())
+            && source_fit_work.is_none()
+        {
             return Ok(());
         }
         ensure!(
@@ -506,6 +525,9 @@ impl<Engine: Track> Worker<Engine> {
             if !input.batches.is_empty() {
                 update["station_motion_input_batches"] = json!(input.batches);
             }
+        }
+        if let Some(transition) = source_fit_work {
+            update["source_fit_work"] = json!(transition);
         }
         let mut prospective: BTreeMap<_, _> = self.heads.iter().collect();
         for product in &products {

@@ -3162,7 +3162,24 @@ async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wir
 #[ignore = "explicit sustained authored six-station source fit through the regional transport"]
 async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
 -> Result<(), Box<dyn Error>> {
-    authored_regional_source_run(&STATIONS, &AUTHORED_SOURCE_RECEIVERS, false).await
+    authored_regional_source_run(
+        &STATIONS,
+        &AUTHORED_SOURCE_RECEIVERS,
+        AuthoredSourceCase::Loss,
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "explicit authored regional budget saturation with quiet connected peers"]
+async fn verified_regional_source_resumes_at_the_work_boundary_during_socket_silence()
+-> Result<(), Box<dyn Error>> {
+    authored_regional_source_run(
+        &STATIONS,
+        &AUTHORED_SOURCE_RECEIVERS,
+        AuthoredSourceCase::WorkRecovery,
+    )
+    .await
 }
 
 const AUTHORED_SOURCE_RECEIVERS: [(f64, f64); 6] = [
@@ -3190,7 +3207,14 @@ async fn verified_regional_source_keeps_simultaneous_disjoint_hypotheses_on_loss
                 .map(|(latitude, longitude)| (latitude + 4.0, longitude)),
         )
         .collect();
-    authored_regional_source_run(&stations, &receivers, true).await
+    authored_regional_source_run(&stations, &receivers, AuthoredSourceCase::DisjointLoss).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthoredSourceCase {
+    Loss,
+    DisjointLoss,
+    WorkRecovery,
 }
 
 #[expect(
@@ -3200,9 +3224,9 @@ async fn verified_regional_source_keeps_simultaneous_disjoint_hypotheses_on_loss
 async fn authored_regional_source_run(
     stations: &[&str],
     locations: &[(f64, f64)],
-    disjoint_clusters: bool,
+    case: AuthoredSourceCase,
 ) -> Result<(), Box<dyn Error>> {
-    use eew_core::ManualClock;
+    use eew_core::{Clock, ManualClock};
     use eew_domain::{DurationNanos, MonotonicTimestamp};
     use eew_protocol::{ProductEnvelope, ProductKind};
     use std::collections::BTreeMap;
@@ -3211,6 +3235,8 @@ async fn authored_regional_source_run(
     const SECONDS: u8 = 25;
     const ORIGIN: i64 = 1_484_006_400_000_000_000;
     const PACKET_BATCH_STEP: DurationNanos = DurationNanos::from_nanos(250_000_000);
+    let disjoint_clusters = case == AuthoredSourceCase::DisjointLoss;
+    let work_recovery = case == AuthoredSourceCase::WorkRecovery;
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -3268,6 +3294,9 @@ async fn authored_regional_source_run(
         grid["max_latitude_deg"] = json!(38.1);
         grid["rows"] = json!(43);
     }
+    if work_recovery {
+        source_config["source"]["maximum_updates"] = json!(1);
+    }
     let source_bytes = serde_json::to_vec(&source_config)?;
     let source_config = root.path().join("authored-source.json");
     fs::write(&source_config, &source_bytes)?;
@@ -3285,6 +3314,7 @@ async fn authored_regional_source_run(
     let peer_clock = Arc::clone(&clock);
     let station_journal = root.path().join("runs/a/regional.jsonl");
     let peer_journal = station_journal.clone();
+    let source_journal = root.path().join("runs/a/regional-source.journal");
     let input_a = frames(first, SECONDS)?;
     let input_b = frames(second, SECONDS)?;
     let (stop, shutdown) = watch::channel(false);
@@ -3310,6 +3340,26 @@ async fn authored_regional_source_run(
             progress
                 .wait(&peer_journal, (index + 1) * records_per_second * 2)
                 .await?;
+        }
+        if work_recovery {
+            let deferred = wait_for_source_work(&source_journal, "deferred").await?;
+            let retry_at = deferred["source_fit_work"]["retry_at_monotonic"]
+                .as_u64()
+                .ok_or("source monotonic retry clock")?;
+            // Drain the last already-offered station batches at the original
+            // clock before moving the quiet peers to the budget boundary.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let before = peer_clock.now()?.monotonic.nanos();
+            peer_clock.advance(DurationNanos::from_nanos(
+                retry_at
+                    .checked_sub(before + 1)
+                    .ok_or("retry already due")?,
+            ))?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            peer_clock.advance(DurationNanos::from_nanos(1))?;
+            wait_for_source_work(&source_journal, "resumed").await?;
+            stop.send_replace(true);
+            return Ok::<_, PeerError>(());
         }
         peer_clock
             .advance(PACKET_BATCH_STEP)
@@ -3362,17 +3412,51 @@ async fn authored_regional_source_run(
             records_per_connection
         );
     }
+    let rows = journal_rows(
+        &root.path().join("runs/a/regional-source.jsonl"),
+        &source["journal"],
+        Some(8 * 1024 * 1024),
+    )?;
+    if work_recovery {
+        let transitions: Vec<_> = rows
+            .iter()
+            .filter(|row| row.get("source_fit_work").is_some())
+            .collect();
+        assert_eq!(transitions.len(), 2, "{transitions:#?}");
+        let deferred = transitions[0];
+        let resumed = transitions[1];
+        assert_eq!(deferred["source_fit_work"]["state"], "deferred");
+        assert_eq!(deferred["source_fit_work"]["limit"], "updates");
+        assert_eq!(deferred["products"], json!([]));
+        assert_eq!(resumed["source_fit_work"]["state"], "resumed");
+        assert!(resumed["station_admission_clock"].is_null());
+        assert_eq!(
+            resumed["processing_clock"]["monotonic"],
+            deferred["source_fit_work"]["retry_at_monotonic"]
+        );
+        assert_eq!(
+            source["processing"]["onsets"]["scientific_path_available"],
+            true
+        );
+        assert_eq!(source["processing"]["source"]["updates"], 2);
+        println!(
+            "{}",
+            json!({
+                "verified_raw_records": records_per_connection * 2,
+                "source_fit_work_deferred": deferred["source_fit_work"],
+                "source_fit_work_resumed": resumed["processing_clock"],
+                "clock_boundary": "authored monotonic time with quiet localhost peers",
+                "warning_capability": false,
+            })
+        );
+        return Ok(());
+    }
     assert!(
         source["processing"]["source"]["births"]
             .as_u64()
             .is_some_and(|n| n > 0),
         "{source:#}"
     );
-    let rows = journal_rows(
-        &root.path().join("runs/a/regional-source.jsonl"),
-        &source["journal"],
-        Some(8 * 1024 * 1024),
-    )?;
     let station = fs::read_to_string(station_journal)?;
     let station_picks: BTreeMap<_, _> = station
         .lines()
@@ -3517,6 +3601,35 @@ async fn authored_regional_source_run(
         })
     );
     Ok(())
+}
+
+async fn wait_for_source_work(journal: &Path, state: &str) -> Result<Value, PeerError> {
+    Ok(
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                if let Ok(files) = fs::read_dir(journal) {
+                    for file in files.flatten() {
+                        let name = file.file_name();
+                        let name = name.to_string_lossy();
+                        if !name.starts_with(".eew-object-") && !name.starts_with("segment-") {
+                            continue;
+                        }
+                        let data = fs::read(file.path()).unwrap_or_default();
+                        if let Some(row) = data
+                            .split(|byte| *byte == b'\n')
+                            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                            .find(|row| row["source_fit_work"]["state"] == state)
+                        {
+                            return row;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| format!("regional source did not become {state}"))?,
+    )
 }
 
 async fn wait_for_station_motion(journal: &Path, stations: &[&str]) -> Result<(), PeerError> {

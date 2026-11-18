@@ -191,12 +191,16 @@ impl Track {
             ),
             Err(error) => return Err(error.into()),
         };
-        if !products.is_empty() || failure.is_some() {
+        let source_fit_work = self.source.take_fit_work_transition();
+        if !products.is_empty() || failure.is_some() || source_fit_work.is_some() {
             let mut row = json!({
                 "record_type":"native_source_update", "processing_clock":reading,
                 "after_delivery_count":deliveries, "withdrawal_trigger":withdrawal.map(|(reason, _)| reason),
                 "source_failure":failure, "products":products, "warning_capability":false,
             });
+            if let Some(transition) = source_fit_work {
+                row["source_fit_work"] = json!(transition);
+            }
             if let Some((_, stations)) = withdrawal
                 && !stations.is_empty()
             {

@@ -243,7 +243,11 @@ their authored availability clocks. Declared selected-connection loss closes
 only hypotheses that used its affected stations before later input is admitted.
 The source update records the affected network and station codes. A source
 capacity refusal withdraws the track and leaves native station processing
-available. This recorded development consumer uses unselected station inputs
+available. With the regional observation-window budget, saturation instead
+withdraws current source products until fitting can resume. Journal rows
+include the `source_fit_work` state, the limiting budget and the retry clock
+when deferred. Recorded deliveries and explicit clock advances drive recovery.
+This recorded development consumer uses unselected station inputs
 and has no warning authority. The terminal index row confirms the run ended.
 
 ### Independent station motion

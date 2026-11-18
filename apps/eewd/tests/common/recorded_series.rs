@@ -1029,17 +1029,17 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
         &source_output.join("segment-00000001.jsonl"),
         &["connection_loss", "native_source_update", "delivery"],
     )?;
-    let first: Value = serde_json::from_str(&after[0])?;
+    let loss_row: Value = serde_json::from_str(&after[0])?;
     let update: Value = serde_json::from_str(&after[1])?;
-    assert_eq!(first["record_type"], "connection_loss");
+    assert_eq!(loss_row["record_type"], "connection_loss");
     assert_eq!(update["record_type"], "native_source_update");
     assert_eq!(update["withdrawal_trigger"], "selected_connection_loss");
-    assert_eq!(update["withdrawal_stations"], first["affected_stations"]);
+    assert_eq!(update["withdrawal_stations"], loss_row["affected_stations"]);
     let affected = update["withdrawal_stations"]
         .as_array()
         .ok_or("source loss stations")?;
     assert!(!affected.is_empty());
-    assert_eq!(update["processing_clock"], first["processing_clock"]);
+    assert_eq!(update["processing_clock"], loss_row["processing_clock"]);
     assert!(update["products"].as_array().is_some_and(|products| {
         !products.is_empty()
             && products
@@ -1148,6 +1148,60 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
         );
         assert!(!product.lifecycle.is_current());
     }
+    declared_source["source"]["maximum_updates"] = json!(1);
+    let budget_config = root.join("bounded-source.json");
+    let budget_bytes = serde_json::to_vec(&declared_source)?;
+    fs::write(&budget_config, &budget_bytes)?;
+    let mut bounded_segment = first;
+    bounded_segment["finish_clock"] = json!(clock(61_000_000_000)?);
+    let advance = clock(60_000_000_000)?;
+    let deliveries = bounded_segment["deliveries"]
+        .as_array()
+        .ok_or("deliveries")?
+        .len();
+    let mut bounded_input = pin(&root.join("bounded-segment.json"), &bounded_segment)?;
+    bounded_input["clock_advances"] = json!([{
+        "after_delivery_count": deliveries,
+        "processing_clock": advance,
+    }]);
+    let controls = [
+        bounded_input,
+        json!({"record_type": "finish", "processing_clock": bounded_segment["finish_clock"]}),
+    ];
+    let bounded_index = root.join("bounded.jsonl");
+    index(&bounded_index, &controls, 1, 32 * 1024 * 1024)?;
+    let recovery_index = root.join("bounded-with-source.jsonl");
+    write_source_index(
+        &bounded_index,
+        &recovery_index,
+        &budget_config,
+        &format!("{:x}", Sha256::digest(&budget_bytes)),
+        Some("regional_observation_window"),
+    )?;
+    let recovery_output = root.join("bounded-source");
+    let recovery = run_series(&recovery_index, &recovery_output, producer()?)?;
+    let mut transitions = Vec::new();
+    for row in rows(
+        &recovery_output.join("segment-00000000.jsonl"),
+        &["native_source_update"],
+    )? {
+        let row: Value = serde_json::from_str(&row)?;
+        assert!(row["source_failure"].is_null(), "{row:#}");
+        if row.get("source_fit_work").is_some() {
+            transitions.push(row);
+        }
+    }
+    assert_eq!(transitions.len(), 2, "{transitions:#?}");
+    assert_eq!(transitions[0]["source_fit_work"]["state"], "deferred");
+    assert_eq!(transitions[0]["source_fit_work"]["limit"], "updates");
+    assert_eq!(transitions[1]["source_fit_work"]["state"], "resumed");
+    assert_eq!(transitions[1]["processing_clock"], json!(advance));
+    assert_eq!(transitions[1]["after_delivery_count"], deliveries);
+    assert_eq!(recovery["deliveries"], deliveries);
+    assert_eq!(
+        recovery["native_source"]["onsets"]["scientific_path_available"],
+        true
+    );
     Ok(())
 }
 

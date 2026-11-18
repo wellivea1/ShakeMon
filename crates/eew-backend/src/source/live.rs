@@ -117,12 +117,53 @@ struct FittingWorkWindow {
     evaluations: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FitWorkLimit {
+    Updates,
+    Evaluations,
+}
+
+impl FitWorkLimit {
+    fn unavailable_reason(self) -> &'static str {
+        match self {
+            Self::Updates => "regional source observation-window update capacity",
+            Self::Evaluations => "regional source observation-window evaluation capacity",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct FitRetry {
+    pub limit: FitWorkLimit,
+    pub retry_at_monotonic: MonotonicTimestamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FitWorkTransition {
+    Deferred(FitRetry),
+    Resumed,
+}
+
+#[derive(Debug, PartialEq)]
+enum WorkAllowance {
+    Granted(u64),
+    Deferred(FitRetry),
+}
+
+#[derive(Debug, PartialEq)]
+enum FitAttempt {
+    Complete(eew_source::AssociationResult),
+    Deferred(FitRetry),
+}
+
 impl FittingWorkWindow {
-    fn evaluation_limit(
+    fn allowance(
         &mut self,
         started: MonotonicTimestamp,
         config: &HistoricalSourceConfig,
-    ) -> Result<u64, crate::BackendError> {
+    ) -> Result<WorkAllowance, crate::BackendError> {
         while let Some(&(previous, evaluations)) = self.updates.front() {
             if started.nanos().saturating_sub(previous.nanos()) < config.observation_window_nanos {
                 break;
@@ -131,17 +172,35 @@ impl FittingWorkWindow {
             self.evaluations -= evaluations;
         }
         if self.updates.len() >= config.maximum_updates {
-            return Err(capacity(
-                "regional source observation-window update capacity",
-            ));
+            return self
+                .retry(config, FitWorkLimit::Updates)
+                .map(WorkAllowance::Deferred);
         }
         let remaining = config.maximum_total_evaluations - self.evaluations;
         if remaining == 0 {
-            return Err(capacity(
-                "regional source observation-window evaluation capacity",
-            ));
+            return self
+                .retry(config, FitWorkLimit::Evaluations)
+                .map(WorkAllowance::Deferred);
         }
-        Ok(remaining.min(config.fitting.maximum_evaluations))
+        Ok(WorkAllowance::Granted(
+            remaining.min(config.fitting.maximum_evaluations),
+        ))
+    }
+
+    fn retry(
+        &self,
+        config: &HistoricalSourceConfig,
+        limit: FitWorkLimit,
+    ) -> Result<FitRetry, crate::BackendError> {
+        let released = self
+            .updates
+            .iter()
+            .find(|(_, evaluations)| limit == FitWorkLimit::Updates || *evaluations != 0)
+            .ok_or_else(|| error("missing charged source work"))?;
+        Ok(FitRetry {
+            limit,
+            retry_at_monotonic: observation_deadline(released.0, config.observation_window_nanos)?,
+        })
     }
 
     fn record(&mut self, started: MonotonicTimestamp, evaluations: u64) {
@@ -159,6 +218,8 @@ pub struct Publisher {
     candidates: BTreeMap<String, Candidate>,
     picks: BTreeMap<String, PickWitness>,
     regional_work: Option<FittingWorkWindow>,
+    fit_retry: Option<FitRetry>,
+    fit_work_transition: Option<FitWorkTransition>,
     epochs: BTreeMap<(String, ContentHash), Epoch>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
@@ -416,6 +477,8 @@ impl Publisher {
             candidates: BTreeMap::new(),
             picks: BTreeMap::new(),
             regional_work: matches!(profile, Profile::Regional).then(FittingWorkWindow::default),
+            fit_retry: None,
+            fit_work_transition: None,
             epochs: BTreeMap::new(),
             last_monotonic: None,
             invalidated: false,
@@ -497,6 +560,15 @@ impl Publisher {
     pub fn availability_refusals(&self) -> Option<&AvailabilityRefusals> {
         (self.availability_refusals != AvailabilityRefusals::default())
             .then_some(&self.availability_refusals)
+    }
+
+    /// Retry from the current observation set once charged regional work ages out.
+    pub fn fit_retry(&self) -> Option<FitRetry> {
+        self.fit_retry
+    }
+
+    pub fn take_fit_work_transition(&mut self) -> Option<FitWorkTransition> {
+        self.fit_work_transition.take()
     }
 
     fn refuse_availability(&mut self, reason: AvailabilityRefusal) {
@@ -806,6 +878,7 @@ impl Publisher {
         lost_stations: &[SeedLinkStationKey],
         station: Option<&SeedLinkStationKey>,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        self.fit_work_transition = None;
         if self.disabled {
             return Ok(Vec::new());
         }
@@ -855,6 +928,7 @@ impl Publisher {
             self.state.observations.clear();
             self.state.inputs.clear();
             self.candidates.clear();
+            self.fit_retry = None;
             self.invalidated = false;
             if self.withdrawal_already_published {
                 self.state.output.scheduled.clear();
@@ -962,23 +1036,47 @@ impl Publisher {
             .iter()
             .map(|o| o.id.clone())
             .collect();
-        if changed {
-            let result = self.fit_observations(
+        let try_fit = self.fit_retry.map_or(changed, |retry| {
+            started.monotonic >= retry.retry_at_monotonic
+        });
+        let mut fitted = false;
+        if try_fit {
+            match self.fit_observations(
                 started.monotonic,
                 began
                     .checked_add(COMPUTE_BUDGET)
                     .ok_or_else(|| error("source deadline overflow"))?,
-            )?;
-            self.state.output.summary.out_of_scope_observations = result.out_of_scope_ids.len();
-            self.state.actual_clock = Some(clock.now()?);
-            self.state.revise(result.hypotheses, at)?;
-            self.state.output.summary.updates = self
-                .state
-                .output
-                .summary
-                .updates
-                .checked_add(1)
-                .ok_or_else(|| error("source update count overflow"))?;
+            )? {
+                FitAttempt::Complete(result) => {
+                    self.state.output.summary.out_of_scope_observations =
+                        result.out_of_scope_ids.len();
+                    self.state.actual_clock = Some(clock.now()?);
+                    self.state.revise(result.hypotheses, at)?;
+                    self.state.output.summary.updates = self
+                        .state
+                        .output
+                        .summary
+                        .updates
+                        .checked_add(1)
+                        .ok_or_else(|| error("source update count overflow"))?;
+                    fitted = true;
+                    if self.fit_retry.take().is_some() {
+                        self.summary.onsets.scientific_path_available = true;
+                        self.summary.onsets.scientific_path_unavailable_reason = None;
+                        self.fit_work_transition = Some(FitWorkTransition::Resumed);
+                    }
+                }
+                FitAttempt::Deferred(retry) => {
+                    if self.fit_retry.is_none() {
+                        self.state.revise(Vec::new(), at)?;
+                    }
+                    self.summary.onsets.scientific_path_available = false;
+                    self.summary.onsets.scientific_path_unavailable_reason =
+                        Some(retry.limit.unavailable_reason().to_owned());
+                    self.fit_retry = Some(retry);
+                    self.fit_work_transition = Some(FitWorkTransition::Deferred(retry));
+                }
+            }
         }
         let completed = clock.now()?;
         if completed.monotonic < started.monotonic {
@@ -1053,7 +1151,7 @@ impl Publisher {
             )
             .map_err(error)?;
             let timing = LiveSourceTiming {
-                fitting_performed: changed && scheduled.envelope.lifecycle.is_current(),
+                fitting_performed: fitted && scheduled.envelope.lifecycle.is_current(),
                 session_start_utc: self.state.origin,
                 fitting_started_utc: started.utc.utc(),
                 fitting_started_monotonic: started.monotonic,
@@ -1192,12 +1290,15 @@ impl Publisher {
         &mut self,
         started: MonotonicTimestamp,
         deadline: Instant,
-    ) -> Result<eew_source::AssociationResult, crate::BackendError> {
+    ) -> Result<FitAttempt, crate::BackendError> {
         let config = &self.summary.config.source;
         let fitting = &config.fitting;
         let mut limited;
         let fitting = if let Some(window) = &mut self.regional_work {
-            let maximum_evaluations = window.evaluation_limit(started, config)?;
+            let maximum_evaluations = match window.allowance(started, config)? {
+                WorkAllowance::Granted(limit) => limit,
+                WorkAllowance::Deferred(retry) => return Ok(FitAttempt::Deferred(retry)),
+            };
             limited = fitting.clone();
             limited.maximum_evaluations = maximum_evaluations;
             &limited
@@ -1207,14 +1308,33 @@ impl Publisher {
             }
             fitting
         };
-        let result = self
-            .state
-            .associate_current(fitting, Some(deadline))
-            .map_err(|failure| match failure {
-                eew_source::SourceError::CapacityExceeded
-                | eew_source::SourceError::DeadlineExceeded => capacity(failure),
-                _ => error(failure),
-            })?;
+        let result = match self.state.associate_current(fitting, Some(deadline)) {
+            Ok(result) => result,
+            Err(eew_source::SourceError::CapacityExceeded)
+                if fitting.maximum_evaluations
+                    < config
+                        .maximum_total_evaluations
+                        .min(config.fitting.maximum_evaluations) =>
+            {
+                // The shortened search ran out of rolling-window work. Charge its
+                // entire allowance before retrying any new search.
+                let window = self
+                    .regional_work
+                    .as_mut()
+                    .ok_or_else(|| error("missing regional source work"))?;
+                window.record(started, fitting.maximum_evaluations);
+                return window
+                    .retry(config, FitWorkLimit::Evaluations)
+                    .map(FitAttempt::Deferred);
+            }
+            Err(failure) => {
+                return Err(match failure {
+                    eew_source::SourceError::CapacityExceeded
+                    | eew_source::SourceError::DeadlineExceeded => capacity(failure),
+                    _ => error(failure),
+                });
+            }
+        };
         let summary = &mut self.state.output.summary;
         summary.evaluations = summary
             .evaluations
@@ -1228,7 +1348,7 @@ impl Publisher {
                 summary.evaluations, config.maximum_total_evaluations
             )));
         }
-        Ok(result)
+        Ok(FitAttempt::Complete(result))
     }
 
     pub fn invalidate(&mut self) {
@@ -1258,6 +1378,8 @@ impl Publisher {
         self.published_heads.clear();
         self.state.output.scheduled.clear();
         self.disabled = true;
+        self.fit_retry = None;
+        self.fit_work_transition = None;
         self.summary.onsets.scientific_path_available = false;
         self.summary.onsets.scientific_path_unavailable_reason = Some(reason.to_owned());
         self.summary.source.enabled = false;
@@ -1389,20 +1511,30 @@ mod tests {
                 Instant::now() + COMPUTE_BUDGET,
             )
         };
-        assert_eq!(fit(&mut regional, 0)?.evaluations, reference.evaluations);
-        assert!(matches!(
-            fit(&mut regional, window - 1),
-            Err(crate::BackendError::DevelopmentSourceCapacity { .. })
-        ));
+        let complete = FitAttempt::Complete(reference.clone());
+        assert_eq!(fit(&mut regional, 0)?, complete);
+        let at_boundary = MonotonicTimestamp::from_nanos(window);
+        assert_eq!(
+            fit(&mut regional, window - 1)?,
+            FitAttempt::Deferred(FitRetry {
+                limit: FitWorkLimit::Evaluations,
+                retry_at_monotonic: at_boundary,
+            })
+        );
+        assert_eq!(
+            regional
+                .regional_work
+                .as_ref()
+                .ok_or("work window")?
+                .evaluations,
+            reference.evaluations + 1
+        );
         assert_eq!(
             regional.state.output.summary.evaluations,
             reference.evaluations
         );
         for ordinal in 1..=3 {
-            assert_eq!(
-                fit(&mut regional, window * ordinal)?.evaluations,
-                reference.evaluations
-            );
+            assert_eq!(fit(&mut regional, window * ordinal)?, complete);
         }
         assert_eq!(
             regional.state.output.summary.evaluations,
@@ -1418,13 +1550,28 @@ mod tests {
             1
         );
 
-        assert_eq!(fit(&mut legacy, 0)?.evaluations, reference.evaluations);
+        assert_eq!(fit(&mut legacy, 0)?, complete);
         assert!(
             fit(&mut legacy, window)
                 .expect_err("legacy budget remains cumulative")
                 .to_string()
                 .contains("attempted cumulative")
         );
+        config.source.maximum_total_evaluations = 1;
+        let mut undersized = Publisher::new_regional(
+            &producer,
+            &serde_json::to_vec(&config)?,
+            "regional.undersized",
+            origin,
+        )?;
+        undersized
+            .state
+            .observations
+            .clone_from(&legacy.state.observations);
+        assert!(matches!(
+            fit(&mut undersized, 0),
+            Err(crate::BackendError::DevelopmentSourceCapacity { .. })
+        ));
         Ok(())
     }
 
@@ -1439,26 +1586,34 @@ mod tests {
         let first = MonotonicTimestamp::from_nanos(0);
         let inside = MonotonicTimestamp::from_nanos(config.observation_window_nanos - 1);
         let boundary = MonotonicTimestamp::from_nanos(config.observation_window_nanos);
-        assert_eq!(work.evaluation_limit(first, &config)?, 5);
+        assert_eq!(work.allowance(first, &config)?, WorkAllowance::Granted(5));
         work.record(first, 0);
-        assert_eq!(work.evaluation_limit(inside, &config)?, 5);
+        assert_eq!(work.allowance(inside, &config)?, WorkAllowance::Granted(5));
         work.record(inside, 5);
-        assert!(
-            work.evaluation_limit(inside, &config)
-                .expect_err("zero-cost fit still uses one update")
-                .to_string()
-                .contains("update capacity")
+        assert_eq!(
+            work.allowance(inside, &config)?,
+            WorkAllowance::Deferred(FitRetry {
+                limit: FitWorkLimit::Updates,
+                retry_at_monotonic: boundary,
+            })
         );
-        assert_eq!(work.evaluation_limit(boundary, &config)?, 2);
+        assert_eq!(
+            work.allowance(boundary, &config)?,
+            WorkAllowance::Granted(2)
+        );
         let mut exhausted = FittingWorkWindow::default();
         config.maximum_total_evaluations = 5;
-        exhausted.record(first, 5);
-        assert!(
-            exhausted
-                .evaluation_limit(inside, &config)
-                .expect_err("no remaining evaluations")
-                .to_string()
-                .contains("evaluation capacity")
+        exhausted.record(first, 0);
+        exhausted.record(inside, 5);
+        config.maximum_updates = 3;
+        assert_eq!(
+            exhausted.allowance(inside, &config)?,
+            WorkAllowance::Deferred(FitRetry {
+                limit: FitWorkLimit::Evaluations,
+                retry_at_monotonic: MonotonicTimestamp::from_nanos(
+                    inside.nanos() + config.observation_window_nanos
+                ),
+            })
         );
         Ok(())
     }
@@ -1532,8 +1687,11 @@ mod tests {
         clock.advance(DurationNanos::from_nanos(ready_at))?;
         let reading = clock.now()?;
         publisher.state.actual_clock = Some(reading);
-        let fitted =
-            publisher.fit_observations(reading.monotonic, Instant::now() + COMPUTE_BUDGET)?;
+        let FitAttempt::Complete(fitted) =
+            publisher.fit_observations(reading.monotonic, Instant::now() + COMPUTE_BUDGET)?
+        else {
+            return Err("authored fit unexpectedly deferred".into());
+        };
         assert_eq!(fitted.hypotheses.len(), 2);
         let lost = fitted
             .hypotheses
@@ -1600,6 +1758,133 @@ mod tests {
         assert!(!publisher.state.inputs.contains_key(&event_inputs[0][1]));
         assert!(publisher.reset_stations(&stations, &clock)?.is_empty());
         assert_eq!(publisher.published_heads, kept);
+        Ok(())
+    }
+
+    #[test]
+    fn regional_work_deferral_closes_old_heads_and_refits_only_current_observations()
+    -> Result<(), Box<dyn Error>> {
+        use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+
+        let mut config = fixture_config()?;
+        config.source.maximum_updates = 1;
+        let window = config.source.observation_window_nanos;
+        let start = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(start),
+            MonotonicTimestamp::from_nanos(0),
+        );
+        let mut publisher = Publisher::new_regional(
+            &crate::test_support::producer(),
+            &serde_json::to_vec(&config)?,
+            "regional.work-deferral",
+            start,
+        )?;
+        let add_observations = |publisher: &mut Publisher,
+                                first_id,
+                                onset_utc,
+                                expires_monotonic|
+         -> Result<(), Box<dyn Error>> {
+            for (station, (lat, lon)) in [
+                (33.95, -118.05),
+                (33.95, -117.95),
+                (34.05, -118.05),
+                (34.05, -117.95),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = format!("{:064x}", first_id + station);
+                publisher.state.inputs.insert(
+                    id.clone(),
+                    InputProvenance {
+                        original_id: id.clone(),
+                        lineage: Vec::new(),
+                        payload: serde_json::json!({"reference_id": id}),
+                        expires_monotonic: Some(MonotonicTimestamp::from_nanos(expires_monotonic)),
+                    },
+                );
+                publisher.state.observations.push(Observation {
+                    id,
+                    station_id: format!("XF.R{station}"),
+                    onset_utc,
+                    phase: Phase::P,
+                    receiver: GeoPoint::new(lat, lon, 0.0)?,
+                });
+            }
+            Ok(())
+        };
+        let ready_at = 5_000_000_000;
+        let retry_at = ready_at + window;
+        clock.advance(DurationNanos::from_nanos(ready_at))?;
+        add_observations(&mut publisher, 1, clock.now()?.utc.utc(), retry_at)?;
+        publisher.state.actual_clock = Some(clock.now()?);
+        let FitAttempt::Complete(initial) =
+            publisher.fit_observations(clock.now()?.monotonic, Instant::now() + COMPUTE_BUDGET)?
+        else {
+            return Err("initial fit unexpectedly deferred".into());
+        };
+        assert_eq!(initial.hypotheses.len(), 1);
+        publisher.state.revise(initial.hypotheses, ready_at)?;
+        let initial = publisher.update(&[], &clock)?;
+        assert_eq!(initial.len(), 4);
+
+        clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
+        let age_out = publisher.state.observations[0].id.clone();
+        publisher
+            .state
+            .inputs
+            .get_mut(&age_out)
+            .ok_or("initial support")?
+            .expires_monotonic = Some(clock.now()?.monotonic);
+        let withdrawn = publisher.update(&[], &clock)?;
+        assert_eq!(withdrawn.len(), initial.len());
+        for product in withdrawn {
+            let old = initial
+                .iter()
+                .find(|old| old.product_id == product.product_id)
+                .ok_or("missing original source head")?;
+            assert_eq!(old.revision.next(), Some(product.revision));
+            assert_eq!(product.lifecycle, Lifecycle::Cancelled);
+        }
+        let retry = FitRetry {
+            limit: FitWorkLimit::Updates,
+            retry_at_monotonic: MonotonicTimestamp::from_nanos(retry_at),
+        };
+        assert_eq!(
+            publisher.take_fit_work_transition(),
+            Some(FitWorkTransition::Deferred(retry))
+        );
+        assert!(!publisher.summary.onsets.scientific_path_available);
+        assert!(publisher.published_heads.is_empty());
+
+        clock.advance(DurationNanos::from_nanos(9_000_000_000))?;
+        add_observations(
+            &mut publisher,
+            5,
+            clock.now()?.utc.utc(),
+            retry_at + 10_000_000_000,
+        )?;
+        clock.advance(DurationNanos::from_nanos(window - 10_000_000_001))?;
+        assert!(publisher.update(&[], &clock)?.is_empty());
+        assert_eq!(publisher.fit_retry(), Some(retry));
+        assert_eq!(publisher.take_fit_work_transition(), None);
+        clock.advance(DurationNanos::from_nanos(1))?;
+        let resumed = publisher.update(&[], &clock)?;
+        assert_eq!(
+            publisher.take_fit_work_transition(),
+            Some(FitWorkTransition::Resumed)
+        );
+        assert_eq!(publisher.fit_retry(), None);
+        assert!(publisher.summary.onsets.scientific_path_available);
+        assert_eq!(resumed.len(), 4);
+        assert!(resumed.iter().all(|item| {
+            item.lifecycle.is_current()
+                && initial.iter().all(|old| old.product_id != item.product_id)
+        }));
+        assert!(publisher.state.active.values().all(|track| {
+            track.fit.observation_ids == (5..9).map(|id| format!("{id:064x}")).collect::<Vec<_>>()
+        }));
         Ok(())
     }
 
