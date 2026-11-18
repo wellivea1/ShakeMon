@@ -118,8 +118,26 @@ impl Prefix {
 pub(super) fn read_closed_derived(
     directory: &Path,
     journal: &JournalSummary,
-    mut observe: impl FnMut(Value) -> Result<()>,
+    observe: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
+    read_closed(
+        directory,
+        journal,
+        super::derived::SEGMENT_BYTES,
+        Encoding::Jsonl,
+        observe,
+    )?;
+    Ok(())
+}
+
+/// Read the closed data segments and return their separately sealed final row.
+pub(super) fn read_closed(
+    directory: &Path,
+    journal: &JournalSummary,
+    segment_bytes: usize,
+    encoding: Encoding,
+    mut observe: impl FnMut(Value) -> Result<()>,
+) -> Result<Value> {
     let summary = journal
         .segments
         .as_ref()
@@ -131,14 +149,14 @@ pub(super) fn read_closed_derived(
             && !summary.suffix_outcome_unknown
             && summary.discarded_queued_events == 0
             && summary.completed_epochs.is_none(),
-        "derived journal lacks complete confirmed custody"
+        "regional journal lacks complete confirmed custody"
     );
     let mut progress = Progress::default();
     progress.verify(
         &summary.completed_segments,
         directory,
-        super::derived::SEGMENT_BYTES,
-        Encoding::Jsonl,
+        segment_bytes,
+        encoding,
         &mut observe,
     )?;
     let terminal = crate::recorded_regional::read_bounded(
@@ -153,7 +171,7 @@ pub(super) fn read_closed_derived(
             && progress.events == summary.confirmed_event_count
             && progress.events + 1 == journal.lines_written
             && row["record_type"] == "finalization"
-            && seal["schema_version"] == SCHEMA
+            && seal["schema_version"] == encoding.schema()
             && seal["completed_segments"] == progress.ordinal
             && seal["confirmed_data_bytes"] == progress.bytes
             && seal["confirmed_event_count"] == progress.events
@@ -161,9 +179,9 @@ pub(super) fn read_closed_derived(
             && seal["suffix_outcome_unknown"] == false
             && seal["writer_failure"].is_null()
             && seal["authority_failure_at_seal"].is_null(),
-        "derived journal terminal accounting differs"
+        "regional journal terminal accounting differs"
     );
-    Ok(())
+    Ok(row)
 }
 
 #[derive(Default)]
@@ -805,6 +823,19 @@ mod tests {
         journal.seal(json!({"record_type":"finalization"}));
         drop(journal);
         let summary = tokio::time::timeout(Duration::from_secs(3), done).await??;
+        let mut closed_events = Vec::new();
+        let terminal = read_closed(
+            &directory,
+            &summary,
+            MIN_SEGMENT_BYTES,
+            Encoding::Gzip,
+            |event| {
+                closed_events.push(event);
+                Ok(())
+            },
+        )?;
+        assert_eq!(closed_events, original);
+        assert_eq!(terminal["record_type"], "finalization");
         let segments = summary.segments.context("gzip journal summary")?;
         assert!(segments.terminal_confirmed && !segments.suffix_outcome_unknown);
         assert_eq!(segments.completed_segments.len(), 1);

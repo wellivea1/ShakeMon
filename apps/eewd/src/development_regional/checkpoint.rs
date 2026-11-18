@@ -164,6 +164,17 @@ fn verify_stream_prefix(
     observed: &mut ObservedPrefix,
 ) -> Result<()> {
     let prefix: Prefix = serde_json::from_value(snapshot["confirmed_journal_prefix"].clone())?;
+    read_flat(root, &prefix, false, |event| {
+        observed.observe(event, snapshot, None)
+    })
+}
+
+pub(super) fn read_flat(
+    root: &Path,
+    prefix: &Prefix,
+    closed: bool,
+    mut observe: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
     ensure!(
         prefix.bytes_written > 0 && prefix.bytes_written <= MAX_JOURNAL_BYTES,
         "checkpoint journal prefix byte bound"
@@ -171,12 +182,17 @@ fn verify_stream_prefix(
     eew_protocol::Sha256Hex::parse(&prefix.sha256).map_err(anyhow::Error::msg)?;
     let file = File::open(root.join("regional.jsonl"))?;
     ensure!(
-        file.metadata()?.len() >= prefix.bytes_written as u64,
-        "checkpoint journal prefix is truncated"
+        if closed {
+            file.metadata()?.len() == prefix.bytes_written as u64
+        } else {
+            file.metadata()?.len() >= prefix.bytes_written as u64
+        },
+        "regional journal byte bound differs"
     );
-    let mut reader = BufReader::new(file.take(prefix.bytes_written as u64));
+    let mut reader = BufReader::new((&file).take(prefix.bytes_written as u64));
     let mut digest = Sha256::new();
     let mut bytes = 0_usize;
+    let mut lines = 0;
     let mut line = Vec::new();
     loop {
         let amount = read_event_line(&mut reader, &mut line)?;
@@ -185,11 +201,13 @@ fn verify_stream_prefix(
         }
         digest.update(&line);
         bytes += amount;
-        observed.observe(serde_json::from_slice(&line)?, snapshot, None)?;
+        lines += 1;
+        observe(serde_json::from_slice(&line)?)?;
     }
     ensure!(
         bytes == prefix.bytes_written
-            && observed.lines == prefix.lines_written
+            && lines == prefix.lines_written
+            && (!closed || file.metadata()?.len() == prefix.bytes_written as u64)
             && format!("{:x}", digest.finalize()) == prefix.sha256,
         "checkpoint journal prefix identity differs"
     );

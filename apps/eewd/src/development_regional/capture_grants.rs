@@ -141,22 +141,12 @@ impl Validated {
     }
 
     pub(super) fn verify_successor(&self, next: &Self) -> Result<()> {
-        let terms = self.configs[0]
-            .development_capture()
-            .context("regional capture terms")?;
-        let next_terms = next.configs[0]
-            .development_capture()
-            .context("regional successor terms")?;
-        ensure!(
-            self.profile.provider_id() == next.profile.provider_id()
-                && self.profile.endpoint_id() == next.profile.endpoint_id()
-                && self.profile.session() == next.profile.session()
-                && terms.source_terms_id() == next_terms.source_terms_id()
-                && terms.rights_reference() == next_terms.rights_reference()
-                && terms.retention_days() == next_terms.retention_days(),
-            "regional successor must retain the original provider, session configuration and terms"
-        );
-        Ok(())
+        verify_successor_registration(
+            &self.profile,
+            &self.configs[0],
+            &next.profile,
+            &next.configs[0],
+        )
     }
 
     pub(super) fn reserve(
@@ -237,6 +227,30 @@ impl Validated {
             continuation: None,
         })
     }
+}
+
+pub(super) fn verify_successor_registration(
+    profile: &ValidatedSeedLinkProvider,
+    first: &ValidatedConfig,
+    next_profile: &ValidatedSeedLinkProvider,
+    next: &ValidatedConfig,
+) -> Result<()> {
+    let terms = first
+        .development_capture()
+        .context("regional capture terms")?;
+    let next_terms = next
+        .development_capture()
+        .context("regional successor terms")?;
+    ensure!(
+        profile.provider_id() == next_profile.provider_id()
+            && profile.endpoint_id() == next_profile.endpoint_id()
+            && profile.session() == next_profile.session()
+            && terms.source_terms_id() == next_terms.source_terms_id()
+            && terms.rights_reference() == next_terms.rights_reference()
+            && terms.retention_days() == next_terms.retention_days(),
+        "regional successor must retain the original provider, session configuration and terms"
+    );
+    Ok(())
 }
 
 pub(super) struct Continuation {

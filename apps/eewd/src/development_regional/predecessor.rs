@@ -1,6 +1,7 @@
 //! Cold initialization from an explicitly pinned, finalized development result.
 //! Raw coverage witnesses do not replay or certify the predecessor's science.
 
+mod grants;
 #[cfg(test)]
 mod natural;
 
@@ -24,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    MAX_CONFIGURATION_BYTES, MAX_DESCRIPTOR_BYTES, MAX_RESULT_BYTES, RegionalConfig, checkpoint,
-    hash, load_snapshots, read_bounded, standby, validate_shape,
+    MAX_CONFIGURATION_BYTES, MAX_DESCRIPTOR_BYTES, MAX_RESULT_BYTES, RegionalConfig,
+    capture_grants, checkpoint, hash, load_snapshots, read_bounded, standby, validate_shape,
 };
 use crate::recorded_regional::failover;
 
@@ -581,7 +582,10 @@ pub(super) fn load(
         previous.connections.len() == current.connections.len(),
         "predecessor provider connection count differs"
     );
-    let connection_results = if interrupted {
+    let mut grant_routes = capture_grants::configured(&previous.connections)
+        .then(|| grants::read(primary, &result, &previous))
+        .transpose()?;
+    let connection_results = if interrupted || grant_routes.is_some() {
         None
     } else {
         let connections = result["connections"]
@@ -661,6 +665,14 @@ pub(super) fn load(
         "inherited standby witness bound"
     );
     for (connection_index, old) in previous.connections.iter().enumerate() {
+        let mut owned_grants = grant_routes
+            .as_mut()
+            .map(|routes| {
+                routes
+                    .remove(&old.id)
+                    .context("missing predecessor capture grant route")
+            })
+            .transpose()?;
         let new = current
             .connections
             .iter()
@@ -672,6 +684,11 @@ pub(super) fn load(
         );
         let mut root = if connection_index == 0 {
             Some(primary.to_path_buf())
+        } else if let Some(root) = owned_grants
+            .as_ref()
+            .and_then(|grants| grants[0].root.clone())
+        {
+            Some(root)
         } else {
             result["capture_roots"]
                 .get(&old.id)
@@ -745,6 +762,67 @@ pub(super) fn load(
         let original = original_profiles
             .first()
             .context("predecessor has no profiles")?;
+        let mut successor_configs = Vec::new();
+        if let Some(grants) = &owned_grants {
+            grants[0].verify_files(
+                root.as_deref().context("predecessor capture root")?,
+                &old.id,
+                &old.profiles,
+                &descriptor,
+            )?;
+            if !old.verified_capture_successors.is_empty() {
+                let pooled = ValidatedSeedLinkProvider::multiplexed_development(
+                    &original_profiles,
+                    previous.format,
+                )?;
+                for (registration, grant) in
+                    old.verified_capture_successors.iter().zip(&grants[1..])
+                {
+                    let root = grant
+                        .root
+                        .as_deref()
+                        .context("predecessor successor root")?;
+                    grant.verify_files(root, &old.id, &registration.profiles, &descriptor)?;
+                    let configs = registration
+                        .profiles
+                        .iter()
+                        .enumerate()
+                        .map(|(index, profile)| {
+                            let bytes = read_bounded(
+                                &root.join(format!("station-profile-{index}.toml")),
+                                MAX_CONFIGURATION_BYTES,
+                            )?;
+                            ensure!(
+                                hash(&bytes) == profile.sha256,
+                                "retained predecessor successor profile differs"
+                            );
+                            Ok(ValidatedConfig::from_regional_station_profile(
+                                &bytes, context,
+                            )?)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let successor = ValidatedSeedLinkProvider::multiplexed_development(
+                        &configs,
+                        previous.format,
+                    )?;
+                    capture_grants::verify_successor_registration(
+                        &pooled,
+                        original,
+                        &successor,
+                        &configs[0],
+                    )?;
+                    let run = configs[0]
+                        .development_capture()
+                        .context("predecessor successor profile")?
+                        .run_directory();
+                    ensure!(
+                        root == run,
+                        "predecessor successor capture root differs from original profile"
+                    );
+                    successor_configs.push(configs);
+                }
+            }
+        }
         let mut standby_ingress = if standbys
             .values()
             .any(|standby| standby.connection == old.id)
@@ -761,7 +839,7 @@ pub(super) fn load(
         } else {
             None
         };
-        let summary = connection_results
+        let legacy_summary = connection_results
             .map(|connections| {
                 connections
                     .iter()
@@ -769,117 +847,130 @@ pub(super) fn load(
                     .context("missing predecessor connection result")
             })
             .transpose()?;
-        ensure!(
-            summary.is_none_or(|summary| summary.get("failure") == Some(&Value::Null)
-                && summary["unresolved_complete_frames"] == 0),
-            "predecessor connection finalization incomplete"
-        );
-        let maximum = usize::try_from(
-            original
-                .capture_run_policy()
-                .context("predecessor finite policy")?
-                .max_records(),
-        )?;
-        let storage = super::raw_epochs::open_recorded(original.capture_directory())?;
-        let captures = verify_capture_directory_bounded(storage.as_ref(), maximum)?;
-        ensure!(
-            summary.is_none_or(|summary| summary["read_back_verified_records"].as_u64()
-                == Some(captures.len() as u64)),
-            "predecessor raw count differs"
-        );
-        verified_records += captures.len();
         let provider = original
             .provider()
             .seedlink()
             .context("predecessor provider")?;
-        for capture in &captures {
+        for (ordinal, original) in std::iter::once(original)
+            .chain(successor_configs.iter().map(|configs| &configs[0]))
+            .enumerate()
+        {
+            let mut grant = owned_grants.as_mut().map(|grants| &mut grants[ordinal]);
+            let summary = grant.as_ref().map(|grant| grant.summary).or(legacy_summary);
             ensure!(
-                capture.record().metadata().identity().provider() == provider.provider_id()
-                    && capture.record().metadata().identity().endpoint() == provider.endpoint_id(),
-                "predecessor raw delivery identity differs"
+                summary.is_none_or(|summary| summary.get("failure") == Some(&Value::Null)
+                    && summary["unresolved_complete_frames"] == 0),
+                "predecessor connection finalization incomplete"
             );
-            let confirmed = if prefix.is_some() {
-                if let Some(reference) = confirmed_captures
-                    .remove(&(old.id.clone(), capture.receipt().record_id.clone()))
-                {
-                    ensure!(
-                        reference == CaptureReceiptReference::from(capture.receipt()),
-                        "checkpoint confirmed receipt differs from raw capture"
-                    );
-                    true
-                } else {
-                    unknown_tail_records += 1;
-                    false
+            let maximum = usize::try_from(
+                original
+                    .capture_run_policy()
+                    .context("predecessor finite policy")?
+                    .max_records(),
+            )?;
+            let storage = super::raw_epochs::open_recorded(original.capture_directory())?;
+            let captures = verify_capture_directory_bounded(storage.as_ref(), maximum)?;
+            ensure!(
+                summary.is_none_or(|summary| summary["read_back_verified_records"].as_u64()
+                    == Some(captures.len() as u64)),
+                "predecessor raw count differs"
+            );
+            verified_records += captures.len();
+            for capture in &captures {
+                if let Some(grant) = &mut grant {
+                    grant.verify_capture(capture)?;
                 }
-            } else {
-                true
-            };
-            if confirmed && let Some(ingress) = &mut standby_ingress {
-                for (key, standby) in &mut standbys {
-                    if standby.connection == old.id {
-                        standby.consider(
-                            key,
-                            original.capture_directory(),
-                            capture,
-                            &snapshot_refs,
-                            ingress,
+                ensure!(
+                    capture.record().metadata().identity().provider() == provider.provider_id()
+                        && capture.record().metadata().identity().endpoint()
+                            == provider.endpoint_id(),
+                    "predecessor raw delivery identity differs"
+                );
+                let confirmed = if prefix.is_some() {
+                    if let Some(reference) = confirmed_captures
+                        .remove(&(old.id.clone(), capture.receipt().record_id.clone()))
+                    {
+                        ensure!(
+                            reference == CaptureReceiptReference::from(capture.receipt()),
+                            "checkpoint confirmed receipt differs from raw capture"
                         );
+                        true
+                    } else {
+                        unknown_tail_records += 1;
+                        false
+                    }
+                } else {
+                    true
+                };
+                if confirmed && let Some(ingress) = &mut standby_ingress {
+                    for (key, standby) in &mut standbys {
+                        if standby.connection == old.id {
+                            standby.consider(
+                                key,
+                                original.capture_directory(),
+                                capture,
+                                &snapshot_refs,
+                                ingress,
+                            );
+                        }
                     }
                 }
-            }
-            // Unrouted or previously refused input remains verified raw evidence;
-            // it cannot witness any native closed frontier.
-            if direct_witnesses.is_some() {
-                continue;
-            }
-            let Ok(record) =
-                normalize_verified_seedlink_capture(capture, SeedLinkProtocol::V4, &snapshot_refs)
-            else {
-                continue;
-            };
-            let group = ComponentGroupKey::for_record(&record)?;
-            if prefix.is_some() {
-                if owns(
-                    &SeedLinkStationKey::new(group.network(), group.station())?,
-                    &old.id,
-                ) {
-                    retain_unknown(
-                        &mut unknown_tail,
-                        UnknownTailFloor::for_record(
-                            &record,
-                            RawCaptureWitness {
-                                raw_directory: original.capture_directory().to_path_buf(),
-                                capture: capture.receipt().into(),
-                            },
-                        )?,
-                    )?;
-                }
-                if !confirmed {
+                // Unrouted or previously refused input remains verified raw evidence;
+                // it cannot witness any native closed frontier.
+                if direct_witnesses.is_some() {
                     continue;
                 }
-            }
-            let encoded = serde_json::to_string(&serde_json::to_value(&group)?)?;
-            if let Some((key, requested)) = wanted.get(&encoded) {
-                ensure!(
-                    owns(key, &old.id),
-                    "predecessor frontier belongs to a nonselected provider connection"
-                );
-                let frontier = ComponentGroupRetirement {
-                    group,
-                    finalized_through: WindowIndex::from_index(requested.finalized_through),
-                    finalized_through_start_utc: requested.finalized_through_start_utc,
+                let Ok(record) = normalize_verified_seedlink_capture(
+                    capture,
+                    SeedLinkProtocol::V4,
+                    &snapshot_refs,
+                ) else {
+                    continue;
                 };
-                if frontier.is_covered_by(&record)? {
-                    witnesses.push(ClosedProgressWitness {
-                        frontier: requested.clone(),
-                        raw_directory: original.capture_directory().to_path_buf(),
-                        capture: capture.receipt().into(),
-                    });
-                    stations
-                        .get_mut(key)
-                        .context("predecessor station owner")?
-                        .push(frontier);
-                    wanted.remove(&encoded);
+                let group = ComponentGroupKey::for_record(&record)?;
+                if prefix.is_some() {
+                    if owns(
+                        &SeedLinkStationKey::new(group.network(), group.station())?,
+                        &old.id,
+                    ) {
+                        retain_unknown(
+                            &mut unknown_tail,
+                            UnknownTailFloor::for_record(
+                                &record,
+                                RawCaptureWitness {
+                                    raw_directory: original.capture_directory().to_path_buf(),
+                                    capture: capture.receipt().into(),
+                                },
+                            )?,
+                        )?;
+                    }
+                    if !confirmed {
+                        continue;
+                    }
+                }
+                let encoded = serde_json::to_string(&serde_json::to_value(&group)?)?;
+                if let Some((key, requested)) = wanted.get(&encoded) {
+                    ensure!(
+                        owns(key, &old.id),
+                        "predecessor frontier belongs to a nonselected provider connection"
+                    );
+                    let frontier = ComponentGroupRetirement {
+                        group,
+                        finalized_through: WindowIndex::from_index(requested.finalized_through),
+                        finalized_through_start_utc: requested.finalized_through_start_utc,
+                    };
+                    if frontier.is_covered_by(&record)? {
+                        witnesses.push(ClosedProgressWitness {
+                            frontier: requested.clone(),
+                            raw_directory: original.capture_directory().to_path_buf(),
+                            capture: capture.receipt().into(),
+                        });
+                        stations
+                            .get_mut(key)
+                            .context("predecessor station owner")?
+                            .push(frontier);
+                        wanted.remove(&encoded);
+                    }
                 }
             }
         }

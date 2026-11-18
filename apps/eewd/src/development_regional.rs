@@ -2488,6 +2488,7 @@ pub async fn run_with_options(
     if capture_successors {
         result["capture_successors_complete"] =
             json!(capture_successors_complete && status == "stopped");
+        result["capture_roots"] = json!(capture_roots);
     }
     if config.verified_buffered_capture {
         result["verified_buffered_capture"] = json!(true);

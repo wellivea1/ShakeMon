@@ -401,7 +401,10 @@ route preserves closed progress and sequence admission state while resetting
 signal continuity with an unknown sample loss. Independent routes can
 continue. Every grant's `start.json` and `connection-result.json` records its
 ordinal and root. The first run directory owns the regional result and
-journal. Checkpoint, predecessor, and provisional DSP modes use single-grant
+journal. A later run can use a complete stopped plan as its cold predecessor.
+The daemon verifies every original grant's journal receipts, profile pins,
+clock bounds, and raw files before restoring closed station time.
+Checkpoint writers, recovery runs, and provisional DSP runs use single-grant
 descriptors.
 
 ## Retained output and scope

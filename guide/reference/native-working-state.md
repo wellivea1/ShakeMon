@@ -124,11 +124,18 @@ Cold successors emit `/4` regional, connection-start and result identities,
 retain predecessor provenance, every provider root and one direct original raw
 receipt reference per frontier, and journal
 `closed_progress_restored`. The original v1/default and v2/fresh-run outputs remain
-unchanged. A v2 predecessor additionally needs the original first-profile path
-for each secondary provider to locate its retained root. A v3 predecessor uses
+unchanged. A v2 predecessor without a root index needs the original
+first-profile path for each secondary provider to locate its retained root.
+A v3 predecessor uses
 its pinned root index and immutable profile copies. Both legacy formats require
 a covering raw record in that predecessor's own capture; inherited progress from
 an entirely quiet provider can be insufficient evidence in v3.
+
+A complete stopped [loopback capture plan](development-regional-ingress.md#consecutive-capture-grants-on-loopback)
+is also a cold predecessor. Recovery verifies the sealed journal and each
+grant's retained profile, result, raw inventory and receipt clocks. A raw
+record copied to a different grant cannot cover a frontier there. The next
+single-grant run restores only the closed station frontiers.
 
 A v4 successor carries an unchanged frontier's original witness across quiet
 runs. Advancing a frontier replaces its witness with a covering current raw

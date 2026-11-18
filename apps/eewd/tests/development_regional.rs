@@ -3016,8 +3016,8 @@ async fn capture_successor_keeps_station_owner_and_scopes_the_grant_cut()
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
     let root = TempDir::new()?;
-    let a = TcpListener::bind("127.0.0.1:0").await?;
-    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let b = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
     let station_a = STATIONS[0];
     let station_b = STATIONS[1];
     let path = pooled_descriptor(
@@ -3045,14 +3045,16 @@ async fn capture_successor_keeps_station_owner_and_scopes_the_grant_cut()
         .enumerate()
         .map(|(index, channel)| frame(station_a, channel, 4, 7 + index as u64, 0))
         .collect::<Result<Vec<_>, _>>()?;
+    let initial_a = a.clone();
+    let initial_b = b.clone();
     let a_peer = tokio::spawn(async move {
-        let (mut first, _) = a.accept().await?;
+        let (mut first, _) = initial_a.accept().await?;
         negotiate(&mut first).await?;
         for frame in &a_frames {
             first.write_all(frame).await?;
         }
         assert_eq!(first.read(&mut [0]).await?, 0);
-        let (mut second, _) = a.accept().await?;
+        let (mut second, _) = initial_a.accept().await?;
         negotiate(&mut second).await?;
         tokio::time::timeout(Duration::from_secs(6), async {
             while !fs::read_to_string(&a_journal).is_ok_and(|text| {
@@ -3076,7 +3078,7 @@ async fn capture_successor_keeps_station_owner_and_scopes_the_grant_cut()
         Ok::<_, PeerError>(())
     });
     let b_peer = tokio::spawn(async move {
-        let (mut stream, _) = b.accept().await?;
+        let (mut stream, _) = initial_b.accept().await?;
         negotiate(&mut stream).await?;
         for frame in &b_frames[..3] {
             stream.write_all(frame).await?;
@@ -3112,13 +3114,14 @@ async fn capture_successor_keeps_station_owner_and_scopes_the_grant_cut()
     assert_eq!(result["capture_successors_complete"], true);
     let connections = result["connections"].as_array().ok_or("connections")?;
     assert_eq!(connections.len(), 3);
-    let a: Vec<_> = connections
+    let grants_a: Vec<_> = connections
         .iter()
         .filter(|row| row["connection"] == "a")
         .collect();
-    for (ordinal, (row, records, directory)) in [(a[0], 6, "a"), (a[1], 4, "a-successor")]
-        .into_iter()
-        .enumerate()
+    for (ordinal, (row, records, directory)) in
+        [(grants_a[0], 6, "a"), (grants_a[1], 4, "a-successor")]
+            .into_iter()
+            .enumerate()
     {
         assert_eq!(row["capture_grant"]["ordinal"], ordinal);
         assert_eq!(row["read_back_verified_records"], records);
@@ -3168,6 +3171,155 @@ async fn capture_successor_keeps_station_owner_and_scopes_the_grant_cut()
     assert_eq!(primary["counters"]["generation_resets"], 1);
     assert_eq!(healthy["counters"]["processed_records"], 6);
     assert_eq!(healthy["counters"]["generation_resets"], 0);
+    verify_closed_grant_restart(root.path(), &path, a, b).await?;
+    Ok(())
+}
+
+async fn verify_closed_grant_restart(
+    root: &Path,
+    descriptor: &Path,
+    a: Arc<TcpListener>,
+    b: Arc<TcpListener>,
+) -> Result<(), Box<dyn Error>> {
+    use eewd::development_regional::{PredecessorInput, run_with_predecessor};
+    let next = continued_descriptor(root, descriptor, None, "cold-grant")?;
+    let mut next_config: Value = serde_json::from_slice(&fs::read(&next)?)?;
+    next_config["connections"][0]
+        .as_object_mut()
+        .ok_or("connection")?
+        .remove("verified_capture_successors");
+    fs::write(&next, serde_json::to_vec(&next_config)?)?;
+    let old_config: Value = serde_json::from_slice(&fs::read(descriptor)?)?;
+    for registration in [
+        &old_config["connections"][0],
+        &old_config["connections"][0]["verified_capture_successors"][0],
+        &old_config["connections"][1],
+    ] {
+        for pin in registration["profiles"].as_array().ok_or("profile pins")? {
+            let original = Path::new(pin["path"].as_str().ok_or("original profile path")?);
+            fs::rename(original, original.with_extension("moved"))?;
+        }
+    }
+    let first = root.join("runs/a/raw");
+    let second = root.join("runs/a-successor/raw");
+    let predecessor = root.join("runs/a/result.json");
+    let preceding_sha = format!("{:x}", Sha256::digest(fs::read(&predecessor)?));
+
+    let first_capture =
+        verify_capture_directory(&FilesystemCaptureStorage::open_existing(&first)?)?;
+    let second_capture =
+        verify_capture_directory(&FilesystemCaptureStorage::open_existing(&second)?)?;
+    let original = first_capture[0].receipt();
+    let successor = second_capture[0].receipt();
+    let swaps = [
+        (
+            first.join(&original.manifest_file),
+            second.join(&original.manifest_file),
+        ),
+        (
+            first.join(&original.chunk_file),
+            second.join(&original.chunk_file),
+        ),
+        (
+            second.join(&successor.manifest_file),
+            first.join(&successor.manifest_file),
+        ),
+        (
+            second.join(&successor.chunk_file),
+            first.join(&successor.chunk_file),
+        ),
+    ];
+    for (from, to) in &swaps {
+        fs::rename(from, to)?;
+    }
+    let context = ConfigValidationContext::new(None, root.join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        run_with_predecessor(
+            &next,
+            &context,
+            producer()?,
+            Arc::new(SystemClock::new()),
+            shutdown,
+            true,
+            Some(PredecessorInput {
+                result: predecessor.clone(),
+                sha256: preceding_sha.clone(),
+            }),
+        ),
+    )
+    .await?;
+    for (from, to) in swaps {
+        fs::rename(to, from)?;
+    }
+    let refused = refused
+        .err()
+        .ok_or("intact raw receipts from the wrong grant must be refused")?;
+    assert!(format!("{refused:#}").contains("receipt differs from its journal owner"));
+    assert!(!root.join("runs/cold-grant-a").exists());
+    assert!(!root.join("runs/cold-grant-b").exists());
+    for peer in [&a, &b] {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), peer.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    let mut tasks = Vec::new();
+    for (listener, station, old_time) in [(a, STATIONS[0], 4), (b, STATIONS[1], 1)] {
+        let mut inputs = Vec::new();
+        for (window, second) in [old_time, 7].into_iter().enumerate() {
+            for (channel_index, channel) in CHANNELS.iter().enumerate() {
+                inputs.push(frame(
+                    station,
+                    channel,
+                    second,
+                    (3 * window + channel_index + 1) as u64,
+                    0,
+                )?);
+            }
+        }
+        tasks.push(tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            negotiate(&mut stream).await?;
+            for frame in inputs {
+                stream.write_all(&frame).await?;
+            }
+            assert_eq!(stream.read(&mut [0]).await?, 0);
+            Ok::<_, PeerError>(())
+        }));
+    }
+    daemon_process_profile(
+        &next,
+        Some((&predecessor, &preceding_sha)),
+        &root.join("cold-grant-process"),
+        false,
+        None,
+        false,
+    )
+    .await?;
+    for task in tasks {
+        task.await?.map_err(|error| error.to_string())?;
+    }
+    let resumed: Value =
+        serde_json::from_slice(&fs::read(root.join("runs/cold-grant-a/result.json"))?)?;
+    assert_eq!(resumed["status"], "stopped");
+    assert_eq!(resumed["predecessor"]["verified_raw_records"], 16);
+    assert_eq!(resumed["predecessor"]["restored_frontiers"], 2);
+    assert_eq!(
+        resumed["predecessor"]["old_monotonic_clock_restored"],
+        false
+    );
+    for station in resumed["stations"].as_array().ok_or("stations")? {
+        assert_eq!(station["runtime"]["working_state"]["restored_frontiers"], 1);
+        assert_eq!(
+            station["runtime"]["working_state"]["late_or_duplicate_inputs_withheld"],
+            3
+        );
+        assert_eq!(station["runtime"]["processing"]["frames_consumed"], 1);
+    }
     Ok(())
 }
 
