@@ -390,11 +390,15 @@ same provider, session configuration, and terms record. Each run applies its
 own capture limits. A successor starts after an eligible bounded stop,
 successful raw read-back, and acknowledgement from each subscribed station's
 queue. Successor storage reservation has a five-second observation limit.
-Final raw read-back for the rotating route also times out after five seconds
-without verifying a record. Shutdown, safety stops, and unconfirmed storage
-or drain outcomes withhold pending successors. A late reservation may leave
-files in its reserved directory without opening a transport session. The
-regional result records whether the plan completed.
+Final raw read-back on each route times out after five seconds without
+verifying a record. A timeout or inaccessible store leaves that route's
+read-back unconfirmed and withholds its pending successors. Independent
+routes can finish their own read-back and start later grants. The journal
+records the affected route and why verification was unconfirmed. A missing
+or inconsistent acknowledged object stops the regional run. Shutdown, safety
+stops, and unconfirmed drain outcomes also withhold pending successors. A late
+reservation may leave files in its reserved directory without opening a
+transport session. The regional result records whether the plan completed.
 
 The daemon records the cut before the successor can deliver. The selected
 route preserves closed progress and sequence admission state while resetting

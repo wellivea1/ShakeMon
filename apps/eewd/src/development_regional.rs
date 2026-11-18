@@ -34,8 +34,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use eew_capture::{
-    CaptureReceipt, CaptureStorage, verify_capture_directory_count_bounded_with_progress,
-    verify_manifest_file,
+    CaptureError, CaptureReceipt, CaptureStorage,
+    verify_capture_directory_count_bounded_with_progress, verify_manifest_file,
 };
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
@@ -334,14 +334,14 @@ fn start_selected_journal(
 
 fn spawn_journal_writer(
     operation: impl FnOnce() -> JournalSummary + Send + 'static,
-) -> Result<oneshot::Receiver<JournalSummary>> {
+) -> std::io::Result<oneshot::Receiver<JournalSummary>> {
     spawn_owned_io("eew-regional-journal", operation)
 }
 
 fn spawn_owned_io<T: Send + 'static>(
     name: &str,
     operation: impl FnOnce() -> T + Send + 'static,
-) -> Result<oneshot::Receiver<T>> {
+) -> std::io::Result<oneshot::Receiver<T>> {
     let (completed, completion) = oneshot::channel();
     let worker = thread::Builder::new()
         .name(name.to_owned())
@@ -369,45 +369,79 @@ async fn observe_owned_io<T: Send + 'static>(
         .with_context(|| format!("{name} outcome unknown"))?
 }
 
+#[derive(Debug, thiserror::Error)]
+enum RawReadBackError {
+    #[error("regional raw read-back stalled; outcome unknown")]
+    Stalled,
+    #[error("regional raw read-back worker could not start: {0}")]
+    WorkerStart(#[source] std::io::Error),
+    #[error("regional raw read-back worker ended without an outcome")]
+    WorkerLost,
+    #[error("regional raw read-back storage unavailable: {0}")]
+    Storage(#[source] CaptureError),
+    #[error(transparent)]
+    Invalid(CaptureError),
+}
+
+impl From<CaptureError> for RawReadBackError {
+    fn from(error: CaptureError) -> Self {
+        match &error {
+            CaptureError::Io { source, .. } if source.kind() != std::io::ErrorKind::NotFound => {
+                Self::Storage(error)
+            }
+            CaptureError::StorageFailure { .. } => Self::Storage(error),
+            _ => Self::Invalid(error),
+        }
+    }
+}
+
+impl RawReadBackError {
+    fn unconfirmed_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Stalled => Some("no_verified_progress"),
+            Self::WorkerStart(_) | Self::WorkerLost => Some("worker_unavailable"),
+            Self::Storage(_) => Some("storage_unavailable"),
+            Self::Invalid(_) => None,
+        }
+    }
+}
+
 async fn reconcile_raw_capture(
-    storage: Arc<checkpoint::OwnedStorage>,
+    storage: Arc<dyn CaptureStorage>,
     limit: usize,
-    grant_deadline: bool,
-) -> Result<usize> {
-    let (verified, progress) = grant_deadline.then(|| watch::channel(())).unzip();
+    stall_timeout: Duration,
+) -> Result<usize, RawReadBackError> {
+    let (verified, mut progress) = watch::channel(());
     let mut completion = spawn_owned_io("regional raw read-back", move || {
         verify_capture_directory_count_bounded_with_progress(storage.as_ref(), limit, || {
-            if let Some(verified) = &verified {
-                verified.send(()).unwrap_or(());
-            }
+            verified.send(()).unwrap_or(());
         })
-    })?;
-    if let Some(mut progress) = progress {
-        // A large grant can take longer than the drain interval while records
-        // are still verifying. Only observed progress renews the deadline.
-        let deadline = tokio::time::sleep(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                biased;
-                () = &mut deadline => anyhow::bail!("regional raw read-back stalled; outcome unknown"),
-                result = &mut completion => return Ok(result.context("regional raw read-back outcome unknown")??),
-                advanced = progress.changed() => {
-                    if advanced.is_err() {
-                        break;
-                    }
-                    deadline.as_mut().reset(tokio::time::Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
+    })
+    .map_err(RawReadBackError::WorkerStart)?;
+
+    // A large grant can take longer than one interval while records are still
+    // verifying. A stalled worker retains its original storage owner.
+    let deadline = tokio::time::sleep(stall_timeout);
+    tokio::pin!(deadline);
+    let mut progress_open = true;
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut deadline => return Err(RawReadBackError::Stalled),
+            result = &mut completion => {
+                return result
+                    .map_err(|_| RawReadBackError::WorkerLost)?
+                    .map_err(RawReadBackError::from);
+            }
+            advanced = progress.changed(), if progress_open => {
+                if advanced.is_ok() {
+                    deadline.as_mut().reset(tokio::time::Instant::now() + stall_timeout);
+                } else {
+                    progress_open = false;
                 }
             }
         }
-        return Ok(tokio::time::timeout_at(deadline.deadline(), completion)
-            .await
-            .context("regional raw read-back stalled; outcome unknown")?
-            .context("regional raw read-back outcome unknown")??);
     }
-    Ok(completion
-        .await
-        .context("regional raw read-back outcome unknown")??)
 }
 
 fn start_journal(
@@ -519,13 +553,18 @@ fn start_journal(
 #[derive(Clone)]
 struct StationRoute {
     sender: mpsc::Sender<StationMessage>,
-    generation: Arc<AtomicU64>,
     queue_drops: Arc<AtomicU64>,
+    continuity: StationContinuity,
+}
+
+#[derive(Clone)]
+struct StationContinuity {
+    generation: Arc<AtomicU64>,
     selected_connection: String,
     standby: Option<Arc<standby::Route>>,
 }
 
-impl StationRoute {
+impl StationContinuity {
     fn break_continuity(&self, connection: &str, transport_loss: bool, authority: &Authority) {
         if let Some(standby) = &self.standby {
             if let Err(error) = standby.break_continuity(
@@ -1268,7 +1307,9 @@ fn dispatch(
     journal.emit(row);
     if disrupts_continuity(event) {
         for route in routes.values() {
-            route.break_continuity(id, transport_loss, &journal.authority);
+            route
+                .continuity
+                .break_continuity(id, transport_loss, &journal.authority);
         }
     }
     if let SeedLinkCaptureEvent::Captured {
@@ -1286,8 +1327,8 @@ fn dispatch(
         let Ok(enqueued_at) = clock.now() else {
             return;
         };
-        let (generation, standby_generation) = if let Some(standby) = &route.standby {
-            match standby.stamp(id, &route.generation) {
+        let (generation, standby_generation) = if let Some(standby) = &route.continuity.standby {
+            match standby.stamp(id, &route.continuity.generation) {
                 Ok(stamp) => stamp,
                 Err(error) => {
                     journal.authority.fail(error.to_string());
@@ -1295,7 +1336,7 @@ fn dispatch(
                 }
             }
         } else {
-            (route.generation.load(Ordering::Acquire), None)
+            (route.continuity.generation.load(Ordering::Acquire), None)
         };
         let delivery = Delivery {
             connection: id.to_owned(),
@@ -1310,7 +1351,9 @@ fn dispatch(
             .try_send(StationMessage::Delivery(Box::new(delivery)))
         {
             route.queue_drops.fetch_add(1, Ordering::AcqRel);
-            route.break_continuity(id, false, &journal.authority);
+            route
+                .continuity
+                .break_continuity(id, false, &journal.authority);
             let reason = match error {
                 mpsc::error::TrySendError::Full(_) => "station_queue_full",
                 mpsc::error::TrySendError::Closed(_) => {
@@ -1674,12 +1717,14 @@ async fn run_connection(
             shadow.invalidate_connection(&group.id);
         }
         for route in routes.values() {
-            route.break_continuity(&group.id, false, &authority);
+            route
+                .continuity
+                .break_continuity(&group.id, false, &authority);
         }
     }
     // No more receipts can enter these queues. Let stations with no remaining
     // subscribed connection drain and finalize while capture is reconciled.
-    drop(routes);
+    let continuity: Vec<_> = routes.into_values().map(|route| route.continuity).collect();
     let pipeline =
         tokio::time::timeout(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, pipeline.shutdown()).await;
     let mut failure = acquisition.as_ref().err().map(ToString::to_string);
@@ -1691,6 +1736,7 @@ async fn run_connection(
         }
     };
     let mut verified_count = None;
+    let mut read_back_withheld = None;
     if pipeline.is_some() {
         let limit = usize::try_from(
             first
@@ -1698,8 +1744,12 @@ async fn run_connection(
                 .context("regional capture policy")?
                 .max_records(),
         )?;
-        let verified =
-            reconcile_raw_capture(group.storage.clone(), limit, group.grant.is_some()).await;
+        let verified = reconcile_raw_capture(
+            group.storage.clone(),
+            limit,
+            DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+        )
+        .await;
         match verified {
             Ok(count) => {
                 verified_count = Some(count);
@@ -1709,7 +1759,19 @@ async fn run_connection(
                 }
             }
             Err(error) => {
-                authority.fail("regional immutable capture read-back failed");
+                if let Some(reason) = error.unconfirmed_reason() {
+                    journal.emit(json!({
+                        "record_type":"capture_read_back_unconfirmed",
+                        "connection":group.id, "capture_grant":group.grant,
+                        "observed_at":clock.now().ok(), "reason":reason, "failure":error.to_string(),
+                    }));
+                    for station in &continuity {
+                        station.break_continuity(&group.id, false, &authority);
+                    }
+                    read_back_withheld = Some(reason);
+                } else {
+                    authority.fail("regional immutable capture read-back failed");
+                }
                 failure = Some(error.to_string());
             }
         }
@@ -1723,6 +1785,9 @@ async fn run_connection(
     let mut summary = json!({"connection":group.id, "failure":failure, "original_profiles":group.original_profiles, "observations":observations, "acquisition":acquisition.ok(), "pipeline":pipeline, "read_back_verified_records":verified_count, "unresolved_complete_frames":unresolved});
     if let Some(grant) = &group.grant {
         summary["capture_grant"] = json!(grant);
+    }
+    if let Some(reason) = read_back_withheld {
+        summary["read_back_unconfirmed_reason"] = json!(reason);
     }
     let diagnostics = group.diagnostics;
     let persisted = summary.clone();
@@ -2321,10 +2386,12 @@ pub async fn run_with_options(
         let wire = wire_station(&key);
         let route = StationRoute {
             sender,
-            generation: generation.clone(),
             queue_drops: queue_drops.clone(),
-            selected_connection: station.selected_connection.clone(),
-            standby: standby_route,
+            continuity: StationContinuity {
+                generation: generation.clone(),
+                selected_connection: station.selected_connection.clone(),
+                standby: standby_route,
+            },
         };
         for connection in ingress.keys() {
             routes_by_connection
@@ -2839,6 +2906,105 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn stalled_read_back_keeps_its_outcome_unconfirmed_after_late_worker_completion()
+    -> Result<()> {
+        struct BlockedReadBack {
+            release: synchronous::Receiver<()>,
+            entered: oneshot::Sender<()>,
+        }
+
+        // The sender is taken while holding the same lock as the one-shot gate.
+        struct BlockedInventory(Mutex<Option<BlockedReadBack>>);
+
+        impl CaptureStorage for BlockedInventory {
+            fn write_immutable(&self, _: &str, _: &[u8]) -> Result<(), CaptureError> {
+                unreachable!("read-back never writes")
+            }
+
+            fn read(&self, _: &str) -> Result<Vec<u8>, CaptureError> {
+                unreachable!("authored inventory is empty")
+            }
+
+            fn read_optional(&self, _: &str) -> Result<Option<Vec<u8>>, CaptureError> {
+                unreachable!("authored inventory is empty")
+            }
+
+            fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
+                let gate = self.0.lock().unwrap().take().unwrap();
+                gate.entered.send(()).unwrap_or(());
+                gate.release.recv().unwrap_or(());
+                Ok(Vec::new())
+            }
+        }
+
+        let (release, wait) = synchronous::channel::<()>();
+        let (entered, started) = oneshot::channel();
+        let stalled = Arc::new(BlockedInventory(Mutex::new(Some(BlockedReadBack {
+            release: wait,
+            entered,
+        }))));
+        let protected = Arc::downgrade(&stalled);
+        let task = tokio::spawn(reconcile_raw_capture(
+            stalled,
+            1,
+            Duration::from_millis(100),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), started).await??;
+        let error = tokio::time::timeout(Duration::from_secs(3), task)
+            .await??
+            .expect_err("unobserved read-back must remain unknown");
+        assert_eq!(error.unconfirmed_reason(), Some("no_verified_progress"));
+        assert!(
+            protected.upgrade().is_some(),
+            "late worker owns its storage"
+        );
+        let healthy = tempfile::tempdir()?;
+        let independent = Arc::new(FilesystemCaptureStorage::open_existing(healthy.path())?);
+        assert_eq!(
+            reconcile_raw_capture(independent, 1, Duration::from_secs(3)).await?,
+            0
+        );
+        release.send(())?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while protected.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert_eq!(error.unconfirmed_reason(), Some("no_verified_progress"));
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledged_capture_inconsistency_remains_an_integrity_failure() {
+        let storage_unavailable = CaptureError::io(
+            "read_manifest",
+            "test-manifest",
+            std::io::ErrorKind::PermissionDenied.into(),
+        );
+        let missing_manifest = CaptureError::io(
+            "read_manifest",
+            "test-manifest",
+            std::io::ErrorKind::NotFound.into(),
+        );
+        let missing_chunk = CaptureError::MissingChunk {
+            file_name: "test.chunk".to_owned(),
+        };
+        assert_eq!(
+            RawReadBackError::from(storage_unavailable).unconfirmed_reason(),
+            Some("storage_unavailable")
+        );
+        assert_eq!(
+            RawReadBackError::from(missing_manifest).unconfirmed_reason(),
+            None
+        );
+        assert_eq!(
+            RawReadBackError::from(missing_chunk).unconfirmed_reason(),
+            None
+        );
+    }
+
     fn receipt() -> CaptureReceipt {
         CaptureReceipt {
             result_schema_version: "eew.capture.receipt/1",
@@ -2903,10 +3069,12 @@ mod tests {
                 station.to_owned(),
                 StationRoute {
                     sender,
-                    generation: Arc::new(AtomicU64::new(0)),
                     queue_drops: Arc::new(AtomicU64::new(0)),
-                    selected_connection: selected.to_owned(),
-                    standby: None,
+                    continuity: StationContinuity {
+                        generation: Arc::new(AtomicU64::new(0)),
+                        selected_connection: selected.to_owned(),
+                        standby: None,
+                    },
                 },
             );
         }
@@ -2914,9 +3082,9 @@ mod tests {
         dispatch("a", &capture("XF_A"), &storage_a, &routes, &clock, &journal);
         let a = routes.get("XF_A").context("a")?;
         let b = routes.get("XF_B").context("b")?;
-        assert_eq!(a.generation.load(Ordering::Acquire), 1);
+        assert_eq!(a.continuity.generation.load(Ordering::Acquire), 1);
         assert_eq!(a.queue_drops.load(Ordering::Acquire), 1);
-        assert_eq!(b.generation.load(Ordering::Acquire), 0);
+        assert_eq!(b.continuity.generation.load(Ordering::Acquire), 0);
         let loss = SeedLinkCaptureEvent::TransportFailure {
             connection_attempt: 1,
             session_id: None,
@@ -2924,8 +3092,8 @@ mod tests {
             message: "authored disconnect".to_owned(),
         };
         dispatch("a", &loss, &storage_a, &routes, &clock, &journal);
-        assert_eq!(a.generation.load(Ordering::Acquire), 2);
-        assert_eq!(b.generation.load(Ordering::Acquire), 0);
+        assert_eq!(a.continuity.generation.load(Ordering::Acquire), 2);
+        assert_eq!(b.continuity.generation.load(Ordering::Acquire), 0);
         dispatch("b", &capture("XF_B"), &storage_b, &routes, &clock, &journal);
         let StationMessage::Delivery(first) = receivers[0].try_recv()? else {
             anyhow::bail!("missing station delivery");

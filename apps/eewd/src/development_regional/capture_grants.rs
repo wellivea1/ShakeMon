@@ -632,6 +632,7 @@ pub(super) async fn run(
         )
         .await?;
         let may_continue = completed_grant(&result);
+        let unconfirmed = result["read_back_unconfirmed_reason"].is_string();
         results.push(result);
         let ordinal = previous + 1;
         if !may_continue || *authority.stop.borrow() {
@@ -640,7 +641,11 @@ pub(super) async fn run(
                 &id,
                 ordinal,
                 total,
-                "prior_grant_not_eligible_or_stopping",
+                if unconfirmed {
+                    "prior_grant_read_back_unconfirmed"
+                } else {
+                    "prior_grant_not_eligible_or_stopping"
+                },
             );
             return Ok((results, false));
         }
@@ -665,7 +670,7 @@ pub(super) async fn run(
             return Ok((results, false));
         }
         for route in routes.values() {
-            route.break_continuity(&id, false, &authority);
+            route.continuity.break_continuity(&id, false, &authority);
         }
         let next = match next {
             SuccessorPlan::Ready(grant) => *grant,
