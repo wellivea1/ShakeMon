@@ -2648,6 +2648,8 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
     config["stations"].as_array_mut().unwrap().truncate(1);
     let triplet = CHANNELS.map(|channel| format!("FDSN:XF_REG01_00_H_H_{}", &channel[2..]));
     config["verified_station_assembly"] = json!({"maximum_wait_nanos":500_000_000u64, "release":"complete_triplet_or_deadline", "triplets":[triplet]});
+    config["verified_station_assembly"]["refinement_window"] = json!("crossing_aligned");
+    config["verified_station_assembly"]["phase_energy_window"] = json!("crossing_aligned");
     let sample_epoch = 1_484_006_400_000_000_000_i64;
     config["verified_station_response_preparation_utc_nanos"] = json!(sample_epoch);
     config["verified_station_diagnostics"] = json!(true);
