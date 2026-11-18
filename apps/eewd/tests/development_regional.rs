@@ -568,8 +568,9 @@ async fn killed_daemon_renews_the_confirmed_standby_before_warming() -> Result<(
     let next_journal = root.path().join("runs/continued-standby-a/regional.jsonl");
     let observed = next_journal.clone();
     let (stop, shutdown) = watch::channel(false);
+    let (first, second) = (a.clone(), b.clone());
     let peer = tokio::spawn(async move {
-        let ((mut a_peer, _), (mut b_peer, _)) = tokio::try_join!(a.accept(), b.accept())?;
+        let ((mut a_peer, _), (mut b_peer, _)) = tokio::try_join!(first.accept(), second.accept())?;
         tokio::try_join!(negotiate(&mut a_peer), negotiate(&mut b_peer))?;
         let mut progress = StationDeliveryProgress::default();
         b_peer
@@ -650,6 +651,93 @@ async fn killed_daemon_renews_the_confirmed_standby_before_warming() -> Result<(
     assert_eq!(
         restored["runtime"]["working_state"]["restart_supported"],
         true
+    );
+
+    let mut missing_witness = result.clone();
+    let affected = missing_witness["stations"]
+        .as_array_mut()
+        .ok_or("fault fixture station results")?
+        .iter_mut()
+        .find(|row| row["station"] == station)
+        .ok_or("fault fixture selected station")?;
+    assert!(
+        affected["checkpoint_standby_selection"]["channels"]
+            .as_array_mut()
+            .ok_or("fault fixture channel pins")?
+            .pop()
+            .is_some()
+    );
+    let faulted_path = root
+        .path()
+        .join("runs/continued-standby-a/authored-incomplete-selection.json");
+    let faulted_bytes = serde_json::to_vec(&missing_witness)?;
+    fs::write(&faulted_path, &faulted_bytes)?;
+    let successor = continued_descriptor(
+        root.path(),
+        &next,
+        Some("continued-standby"),
+        "incomplete-standby",
+    )?;
+    let journal = root.path().join("runs/incomplete-standby-a/regional.jsonl");
+    let observed = journal.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let peer = tokio::spawn(async move {
+        let ((mut a_peer, _), (mut b_peer, _)) = tokio::try_join!(a.accept(), b.accept())?;
+        tokio::try_join!(negotiate(&mut a_peer), negotiate(&mut b_peer))?;
+        b_peer
+            .write_all(&frame(station, "HHZ", 6, 1, 0).map_err(|e| e.to_string())?)
+            .await?;
+        b_peer
+            .write_all(&frame(healthy, "HHZ", 6, 2, 0).map_err(|e| e.to_string())?)
+            .await?;
+        wait_for_standby_row(&observed, "standby_input_withheld", None).await?;
+        StationDeliveryProgress::default()
+            .wait(&observed, 1)
+            .await?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let isolated = eewd::development_regional::run_with_options(
+        &successor,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            checkpoint: true,
+            predecessor: Some(eewd::development_regional::PredecessorInput {
+                result: faulted_path,
+                sha256: format!("{:x}", Sha256::digest(&faulted_bytes)),
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(isolated["status"], "stopped");
+    let stations = isolated["stations"]
+        .as_array()
+        .ok_or("isolated station results")?;
+    let affected = stations
+        .iter()
+        .find(|row| row["station"] == station)
+        .ok_or("withheld station")?;
+    let healthy = stations
+        .iter()
+        .find(|row| row["station"] == healthy)
+        .ok_or("independent station")?;
+    assert_eq!(
+        affected["standby_recovery"],
+        "confirmed_standby_witnesses_incomplete"
+    );
+    assert_eq!(affected["counters"]["processed_records"], 0);
+    assert_eq!(healthy["counters"]["processed_records"], 1);
+    let rows = journal_rows(&journal, &isolated, None)?;
+    assert!(
+        rows.iter()
+            .any(|row| row["record_type"] == "standby_input_withheld"
+                && row["withheld"]["reason"] == "confirmed_standby_witnesses_incomplete")
     );
     Ok(())
 }
