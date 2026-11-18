@@ -154,20 +154,12 @@ pub struct Presentation {
     pub audible: bool,
 }
 
-/// What the router is currently showing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Held {
-    revision: Revision,
-    level: Level,
-    audible: bool,
-}
-
 /// The local notification router.
 #[derive(Clone, Debug)]
 pub struct Router {
     preferences: Preferences,
     gate: Gate,
-    presented: BTreeMap<OpaqueId, Held>,
+    presented: BTreeMap<OpaqueId, Presentation>,
     acknowledged: BTreeSet<OpaqueId>,
     /// The backend identity these presentations belong to.
     ///
@@ -333,6 +325,23 @@ impl Router {
     fn observe_one(&mut self, envelope: &ProductEnvelope, feed_stale: bool) -> Vec<Action> {
         let id = &envelope.product_id;
 
+        if let Some(held) = self.presented.get_mut(id)
+            && envelope.revision <= held.revision
+        {
+            if feed_stale == held.feed_stale || (!feed_stale && envelope.revision < held.revision) {
+                return Vec::new();
+            }
+            // A lagging view can mark a decision stale. Clearing that mark
+            // requires its latest revision to be present again.
+            held.feed_stale = feed_stale;
+            let mut actions = Vec::new();
+            if feed_stale && std::mem::take(&mut held.audible) {
+                actions.push(Action::StopAudio { id: id.clone() });
+            }
+            actions.push(Action::Present(held.clone()));
+            return actions;
+        }
+
         if !envelope.lifecycle.is_current() {
             let Some(held) = self.presented.remove(id) else {
                 return Vec::new();
@@ -370,21 +379,13 @@ impl Router {
             .unwrap_or("A decision was published without a headline.")
             .to_owned();
 
-        let previous = self.presented.get(id).copied();
-        if let Some(held) = previous {
-            // A repeat of what is already shown, or an older revision arriving
-            // late. Neither is a new event, and re-presenting would flash a
-            // notification the user has already read.
-            if envelope.revision <= held.revision {
-                return Vec::new();
-            }
-        }
-
+        let previous = self.presented.get(id);
         // Sound only on a first alert or an escalation. An update that lowers
         // or holds the level is information, not a new emergency, and a console
         // that sounded on every revision would train a user to silence it.
         let escalated = previous.is_none_or(|held| level > held.level);
         let audible = self.preferences.audio
+            && !feed_stale
             && !self.preferences.snoozed
             && self.preferences.volume_percent > 0
             && !self.acknowledged.contains(id)
@@ -395,15 +396,7 @@ impl Router {
         if previous.is_some_and(|held| held.audible) && !audible {
             actions.push(Action::StopAudio { id: id.clone() });
         }
-        self.presented.insert(
-            id.clone(),
-            Held {
-                revision: envelope.revision,
-                level,
-                audible,
-            },
-        );
-        actions.push(Action::Present(Presentation {
+        let presentation = Presentation {
             id: id.clone(),
             revision: envelope.revision,
             level,
@@ -411,7 +404,9 @@ impl Router {
             label: EXPERIMENTAL_LABEL,
             feed_stale,
             audible,
-        }));
+        };
+        self.presented.insert(id.clone(), presentation.clone());
+        actions.push(Action::Present(presentation));
         if audible {
             actions.push(Action::StartAudio {
                 id: id.clone(),
@@ -637,6 +632,74 @@ mod tests {
         // is that the reader is told the view behind it is not current.
         assert!(present(&actions)[0].feed_stale);
         assert_eq!(router.presented_ids().len(), 1);
+    }
+
+    #[test]
+    fn freshness_changes_preserve_the_held_revision_and_acknowledgement() {
+        let mut router = live_router(Preferences::default());
+        let envelope = decision("decision.1", 2, Lifecycle::Active, "warning");
+        let snapshot = std::slice::from_ref(&envelope);
+        let issued = router.observe(snapshot, Some("service.1"), false);
+        let original = present(&issued)[0];
+        router.acknowledge(&envelope.product_id);
+
+        let mut duplicate = envelope.clone();
+        duplicate.payload = serde_json::json!({"level": "advisory", "headline": "Duplicate."});
+        let marked = router.observe(&[duplicate], Some("service.1"), true);
+        let mut stale = original.clone();
+        stale.feed_stale = true;
+        assert_eq!(marked, vec![Action::Present(stale)]);
+        let shown = present(&marked)[0];
+        let tree = crate::a11y::tree_of(|ui| {
+            crate::panels::alerts(ui, &mut router, std::slice::from_ref(shown));
+        });
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.label()
+                .into_iter()
+                .chain(node.value())
+                .any(|text| text.contains("input not current"))
+        }));
+        assert!(router.observe(snapshot, Some("service.1"), true).is_empty());
+        assert!(
+            router
+                .observe(
+                    &[decision("decision.1", 1, Lifecycle::Expired, "warning")],
+                    Some("service.1"),
+                    false,
+                )
+                .is_empty()
+        );
+        assert_eq!(
+            router.observe(snapshot, Some("service.1"), false),
+            vec![Action::Present(original.clone())]
+        );
+        assert!(router.is_acknowledged(&envelope.product_id));
+    }
+
+    #[test]
+    fn going_stale_stops_sound_and_reconnecting_does_not_restart_it() {
+        let mut router = live_router(Preferences {
+            audio: true,
+            ..Preferences::default()
+        });
+        let watch = decision("decision.1", 1, Lifecycle::Active, "watch");
+        let snapshot = std::slice::from_ref(&watch);
+        assert!(present(&router.observe(snapshot, Some("service.1"), false))[0].audible);
+        let stale = router.observe(snapshot, Some("service.1"), true);
+        assert_eq!(
+            stale.first(),
+            Some(&Action::StopAudio {
+                id: watch.product_id.clone()
+            })
+        );
+        assert!(!present(&stale)[0].audible);
+
+        let warning = decision("decision.1", 2, Lifecycle::Active, "warning");
+        let snapshot = std::slice::from_ref(&warning);
+        for feed_stale in [true, false] {
+            let actions = router.observe(snapshot, Some("service.1"), feed_stale);
+            assert!(matches!(actions.as_slice(), [Action::Present(p)] if !p.audible));
+        }
     }
 
     #[test]
