@@ -1,6 +1,8 @@
 use super::{MAX_REGIONAL_STATIONS, RegionalStationRuntime};
 use anyhow::{Context, Result, ensure};
-use eew_backend::live_station::{DevelopmentStationProcessor, RecordedTripletResponse};
+use eew_backend::live_station::{
+    DevelopmentStationProcessor, RecordedTripletResponse, TripletDetector,
+};
 use eew_core::{DeclaredComponentTriplet, DevelopmentSeedLinkFormat, TripletRelease};
 use eew_domain::UtcTimestamp;
 use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkStationKey, WaveformSourceIdentity};
@@ -14,6 +16,8 @@ use std::collections::BTreeMap;
 pub(crate) struct PhysicalAssembly {
     maximum_wait_nanos: u64,
     release: eew_core::TripletRelease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detector: Option<TripletDetector>,
     triplets: Vec<PhysicalTriplet>,
 }
 
@@ -36,6 +40,7 @@ pub(crate) struct StationTriplet {
     release: TripletRelease,
     maximum_wait_nanos: u64,
     response: RecordedTripletResponse,
+    detector: TripletDetector,
 }
 
 impl PhysicalAssembly {
@@ -78,6 +83,7 @@ impl PhysicalAssembly {
                 release: self.release,
                 maximum_wait_nanos: wait,
                 response,
+                detector: self.detector.unwrap_or_default(),
             };
             ensure!(
                 stations.insert(station, selection).is_none(),
@@ -93,12 +99,13 @@ impl StationTriplet {
         &self,
         producer: ProducerIdentity,
     ) -> Result<DevelopmentStationProcessor> {
-        Ok(DevelopmentStationProcessor::new_with_triplet_response(
+        Ok(DevelopmentStationProcessor::new_with_triplet_detector(
             producer,
             self.triplet.clone(),
             self.release,
             self.maximum_wait_nanos,
             self.response,
+            self.detector,
         )?)
     }
 

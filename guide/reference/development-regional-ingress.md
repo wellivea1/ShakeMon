@@ -42,6 +42,12 @@ five seconds. An explicit triplet using `complete_triplet_or_deadline` can
 select up to eight seconds. An object entry can omit `response_profile` to
 use compensated-anchor /5.
 
+The assembly object can select `detector` as `baer_kradolfer` for a fixed
+unselected comparison on the same declared triplets. The default
+`recursive_sta_lta` uses the existing producer identities. The alternate
+detector has its own producer configuration pin. Component release, physical
+preprocessing and phase assessment use the same settings for both methods.
+
 Set `verified_station_diagnostics` to `true` to include frame observations and their completion clocks in the ordered station journal. Each observed native input carries the exact assembly admission clock. Observations identify the original component inputs, release reason, calibration stages, valid samples and available canonical-vector digest. A delivery withheld across a worker generation change retains its capture receipt and the stage where processing stopped. These rows count toward the existing journal bounds. The station's source and observed-motion consumers bind the configured producers for that station. Cold restart requires matching triplets, release rules, waits and response generations. It restores verified closed progress with fresh filter history.
 
 In working-state mode, a processed station input records `assembly_started_at`

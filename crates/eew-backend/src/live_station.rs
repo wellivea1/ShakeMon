@@ -8,19 +8,19 @@
 use std::sync::Arc;
 
 use eew_core::{
-    AssembledComponentWindowSummary, CanonicalOrientationValidity, Clock, DetectorInputFrame,
-    DetectorInputFrameSummary, DetectorInputPipeline, NormalizedWaveformRecord,
+    AssembledComponentWindowSummary, CanonicalOrientationValidity, Clock, ComponentGroupKey,
+    DetectorInputFrame, DetectorInputFrameSummary, DetectorInputPipeline, NormalizedWaveformRecord,
 };
-use eew_detect::recursive_sta_lta::Detector;
+use eew_detect::{baer_kradolfer, recursive_sta_lta};
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
 use eew_station::{
-    FrameResetReason, StationError, StationFrameDiagnostics, StationProcessor,
-    StationProcessorConfig,
+    FrameOutcome, FrameResetReason, StationError, StationFrameDiagnostics, StationProcessor,
+    StationProcessorConfig, StationProcessorStatistics,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-type Processor = StationProcessor<Detector, fn(f64) -> Result<Detector, StationError>>;
+type StationProcessorFor<D> = StationProcessor<D, fn(f64) -> Result<D, StationError>>;
 
 pub mod motion;
 pub mod nowcast;
@@ -164,6 +164,79 @@ impl RecordedTripletResponse {
     }
 }
 
+/// Unselected methods available to an explicitly declared development triplet.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TripletDetector {
+    #[default]
+    RecursiveStaLta,
+    BaerKradolfer,
+}
+
+enum Processor {
+    RecursiveStaLta(StationProcessorFor<recursive_sta_lta::Detector>),
+    BaerKradolfer(StationProcessorFor<baer_kradolfer::Detector>),
+}
+
+impl Processor {
+    fn new(detector: TripletDetector) -> Result<Self, crate::BackendError> {
+        let config = StationProcessorConfig::unselected();
+        match detector {
+            TripletDetector::RecursiveStaLta => StationProcessor::new(
+                config,
+                crate::detection::build_detector
+                    as fn(f64) -> Result<recursive_sta_lta::Detector, StationError>,
+            )
+            .map(Self::RecursiveStaLta),
+            TripletDetector::BaerKradolfer => StationProcessor::new(
+                config,
+                build_baer_detector as fn(f64) -> Result<baer_kradolfer::Detector, StationError>,
+            )
+            .map(Self::BaerKradolfer),
+        }
+        .map_err(|error| failed(error.to_string()))
+    }
+
+    fn detector(&self) -> TripletDetector {
+        match self {
+            Self::RecursiveStaLta(_) => TripletDetector::RecursiveStaLta,
+            Self::BaerKradolfer(_) => TripletDetector::BaerKradolfer,
+        }
+    }
+
+    fn statistics(&self) -> StationProcessorStatistics {
+        match self {
+            Self::RecursiveStaLta(processor) => processor.statistics(),
+            Self::BaerKradolfer(processor) => processor.statistics(),
+        }
+    }
+
+    fn retire_group(&mut self, group: &ComponentGroupKey) -> Option<usize> {
+        match self {
+            Self::RecursiveStaLta(processor) => processor.retire_group(group),
+            Self::BaerKradolfer(processor) => processor.retire_group(group),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        frame: &DetectorInputFrame,
+        clock: &dyn Clock,
+        diagnostics: bool,
+    ) -> Result<FrameOutcome, StationError> {
+        match (self, diagnostics) {
+            (Self::RecursiveStaLta(processor), false) => processor.observe(frame, clock),
+            (Self::RecursiveStaLta(processor), true) => {
+                processor.observe_with_diagnostics(frame, clock)
+            }
+            (Self::BaerKradolfer(processor), false) => processor.observe(frame, clock),
+            (Self::BaerKradolfer(processor), true) => {
+                processor.observe_with_diagnostics(frame, clock)
+            }
+        }
+    }
+}
+
 /// A hard failure stops processing until explicit continuity invalidation.
 /// No failed frame is skipped while preserving downstream state.
 pub struct DevelopmentStationProcessor {
@@ -182,13 +255,13 @@ pub struct DevelopmentStationProcessor {
 
 impl DevelopmentStationProcessor {
     pub fn new(producer: ProducerIdentity) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, false, None)
+        Self::new_profile(producer, false, None, TripletDetector::default())
     }
 
     pub fn new_with_working_retirement(
         producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, true, None)
+        Self::new_profile(producer, true, None, TripletDetector::default())
     }
 
     /// Uses the normal working physical pipeline with an explicit recorded triplet.
@@ -214,10 +287,30 @@ impl DevelopmentStationProcessor {
         maximum_wait_nanos: u64,
         response: RecordedTripletResponse,
     ) -> Result<Self, crate::BackendError> {
+        Self::new_with_triplet_detector(
+            producer,
+            triplet,
+            release,
+            maximum_wait_nanos,
+            response,
+            TripletDetector::default(),
+        )
+    }
+
+    /// Selects a fixed unselected detector on the declared physical input.
+    pub fn new_with_triplet_detector(
+        producer: ProducerIdentity,
+        triplet: eew_core::DeclaredComponentTriplet,
+        release: eew_core::TripletRelease,
+        maximum_wait_nanos: u64,
+        response: RecordedTripletResponse,
+        detector: TripletDetector,
+    ) -> Result<Self, crate::BackendError> {
         Self::new_profile(
             producer,
             true,
             Some((triplet, release, maximum_wait_nanos, response)),
+            detector,
         )
     }
 
@@ -230,6 +323,7 @@ impl DevelopmentStationProcessor {
             u64,
             RecordedTripletResponse,
         )>,
+        detector: TripletDetector,
     ) -> Result<Self, crate::BackendError> {
         let declared_triplet = selection.is_some();
         let mut config = development_input_config()?;
@@ -256,19 +350,7 @@ impl DevelopmentStationProcessor {
                 config = config.with_component_assembly(assembly);
             }
             policy = eew_core::ComponentReleasePolicy::DeclaredTriplet { triplet, release };
-            let basis = (
-                "eew-backend/development-station-declared-triplet/1",
-                config,
-                &policy,
-                "retire_superseded_metadata_and_preserve_closed_progress_v1",
-                StationProcessorConfig::unselected(),
-                eew_detect::recursive_sta_lta::Config::unselected(),
-            );
-            if extended {
-                serde_json::to_vec(&("declared-triplet-coverage-wait/1", basis, wait))
-            } else {
-                serde_json::to_vec(&basis)
-            }
+            declared_configuration(config, &policy, extended.then_some(wait), detector)
         } else if working_retirement {
             serde_json::to_vec(&(
                 "eew-backend/development-station-working-state/1",
@@ -294,7 +376,7 @@ impl DevelopmentStationProcessor {
         Ok(Self {
             pipeline: pipeline
                 .unwrap_or_else(|| DetectorInputPipeline::with_release_policy(config, policy)),
-            processor: station_processor()?,
+            processor: Processor::new(detector)?,
             producer,
             motion: None,
             nowcast: None,
@@ -526,7 +608,7 @@ impl DevelopmentStationProcessor {
             return Ok(());
         }
         self.pipeline = DetectorInputPipeline::new(development_input_config()?);
-        self.processor = station_processor()?;
+        self.processor = Processor::new(self.processor.detector())?;
         if let Some(motion) = self.motion.as_mut() {
             motion.invalidate()?;
         }
@@ -620,7 +702,7 @@ impl DevelopmentStationProcessor {
         self.clear_withdrawn_working_motion()?;
         let result = self.pipeline.reset_preserving_closed_progress();
         let discarded = self.admit(result)?;
-        self.processor = station_processor()?;
+        self.processor = Processor::new(self.processor.detector())?;
         if let Some(motion) = self.motion.as_mut() {
             motion.summary.failure = None;
         }
@@ -763,11 +845,9 @@ impl DevelopmentStationProcessor {
             let samples_before = observations
                 .is_some()
                 .then(|| self.processor.statistics().samples_observed);
-            let result = if samples_before.is_some() {
-                self.processor.observe_with_diagnostics(&frame, clock)
-            } else {
-                self.processor.observe(&frame, clock)
-            };
+            let result = self
+                .processor
+                .observe(&frame, clock, samples_before.is_some());
             let outcome = self.admit(result)?;
             self.summary.frames_consumed = self.summary.frames_consumed.saturating_add(1);
             if frame.canonical().is_some() {
@@ -903,12 +983,49 @@ pub fn development_input_config()
     ))
 }
 
-fn station_processor() -> Result<Processor, crate::BackendError> {
-    StationProcessor::new(
-        StationProcessorConfig::unselected(),
-        crate::detection::build_detector as fn(f64) -> Result<Detector, StationError>,
-    )
-    .map_err(|error| failed(error.to_string()))
+fn declared_configuration(
+    config: eew_core::DetectorInputPipelineConfig,
+    policy: &eew_core::ComponentReleasePolicy,
+    coverage_wait: Option<u64>,
+    detector: TripletDetector,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let retirement = "retire_superseded_metadata_and_preserve_closed_progress_v1";
+    let station = StationProcessorConfig::unselected();
+    match detector {
+        TripletDetector::RecursiveStaLta => {
+            let basis = (
+                "eew-backend/development-station-declared-triplet/1",
+                config,
+                policy,
+                retirement,
+                station,
+                recursive_sta_lta::Config::unselected(),
+            );
+            if let Some(wait) = coverage_wait {
+                serde_json::to_vec(&("declared-triplet-coverage-wait/1", basis, wait))
+            } else {
+                serde_json::to_vec(&basis)
+            }
+        }
+        TripletDetector::BaerKradolfer => serde_json::to_vec(&(
+            "eew-backend/development-station-declared-triplet-baer-kradolfer/1",
+            config,
+            policy,
+            retirement,
+            station,
+            baer_kradolfer::Config::unselected(),
+            coverage_wait,
+        )),
+    }
+}
+
+fn build_baer_detector(rate_hz: f64) -> Result<baer_kradolfer::Detector, StationError> {
+    baer_kradolfer::Detector::new(baer_kradolfer::Config::unselected(), rate_hz).map_err(|error| {
+        StationError::UnusableDetector {
+            rate_hz,
+            detail: error.to_string(),
+        }
+    })
 }
 
 fn failed(reason: String) -> crate::BackendError {

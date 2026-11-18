@@ -1156,6 +1156,38 @@ fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result
     }
     assert_ne!(hashes[0], hashes[1]);
     assert_eq!(numerical[0], numerical[1]);
+    header["native_station_assembly"]["detector"] = json!("baer_kradolfer");
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    let out = root.join("baer");
+    let result = run_series(&path, &out, producer()?)?;
+    assert_eq!(
+        result["native_station_assembly"],
+        header["native_station_assembly"]
+    );
+    let processing = &result["stations"][0]["processing"];
+    assert!(processing["failure"].is_null());
+    assert_eq!(processing["records_consumed"], 36);
+    assert_ne!(processing["configuration_sha256"], hashes[1]);
+    let mut alternate_frames = Vec::new();
+    for file in ["segment-00000000.jsonl", "finalization.jsonl"] {
+        for line in rows(&out.join(file), &["station_frame_observed"])? {
+            let row: Value = serde_json::from_str(&line)?;
+            let frame = &row["observation"];
+            alternate_frames.push((
+                frame["components"]["window_timing_basis"]["window_index"].clone(),
+                frame["valid_samples_offered"].clone(),
+                frame["physical_stages"].clone(),
+            ));
+        }
+    }
+    assert_eq!(alternate_frames, numerical[1]);
+    header["native_station_assembly"]["detector"] = json!("unregistered");
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    assert!(run_series(&path, &root.join("bad-detector"), producer()?).is_err());
+    header["native_station_assembly"]
+        .as_object_mut()
+        .ok_or("native station assembly")?
+        .remove("detector");
     let original_sources = header["native_station_assembly"]["triplets"][0].clone();
     for (name, regularized) in [
         ("compensated_anchor_v5", false),
