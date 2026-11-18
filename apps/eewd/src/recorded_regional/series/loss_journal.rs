@@ -64,6 +64,12 @@ impl OriginalLossJournal {
             "loss journal requires a closed regional result without authority failure"
         );
         let journal = &result["journal"];
+        let started: ClockReading = serde_json::from_value(result["started_at"].clone())?;
+        let completed: ClockReading = serde_json::from_value(result["completed_at"].clone())?;
+        ensure!(
+            started.monotonic <= completed.monotonic,
+            "original loss journal run clock regresses"
+        );
         let expected_hash = journal["sha256"]
             .as_str()
             .context("missing synced flat journal digest")?;
@@ -130,7 +136,12 @@ impl OriginalLossJournal {
                     row["sample_loss"] == "unknown",
                     "invalid original loss observation"
                 );
-                let reading = serde_json::from_value(row["loss_observed_at"].clone())?;
+                let reading: ClockReading =
+                    serde_json::from_value(row["loss_observed_at"].clone())?;
+                ensure!(
+                    (started.monotonic..=completed.monotonic).contains(&reading.monotonic),
+                    "original loss observation is outside its run clock bounds"
+                );
                 ensure!(
                     observations
                         .insert(
@@ -168,10 +179,9 @@ impl OriginalLossJournal {
         Ok(())
     }
 
-    pub(super) fn loss(&self, connection: &str, session: &str) -> Result<(ClockReading, u64)> {
+    pub(super) fn loss(&self, connection: &str, session: &str) -> Option<(ClockReading, u64)> {
         self.observations
             .get(&(connection.to_owned(), session.to_owned()))
             .copied()
-            .context("missing original loss observation for the verified reconnect")
     }
 }

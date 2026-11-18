@@ -443,30 +443,13 @@ pub fn run_series_from_reader(
                 let mut advances = clock_advances.into_iter().peekable();
                 for (index, delivery) in cfg.deliveries.iter().enumerate() {
                     for boundary in session_boundaries.get(&index).into_iter().flatten() {
-                        let reading = boundary
-                            .original_observation
-                            .map_or(delivery.processing_clock, |(reading, _)| reading);
-                        host.advance_clock(reading.monotonic)?;
-                        let affected = record_connection_loss(
+                        apply_capture_boundary(
                             host,
-                            &boundary.connection,
-                            reading,
+                            boundary,
+                            Some(delivery.processing_clock),
                             native_station_motion.is_some(),
-                            LossCause::WithinClosedCapture(boundary),
                             &mut file,
                         )?;
-                        if !affected.is_empty()
-                            && let Some(source) = &mut host.source
-                        {
-                            source.withdraw_stations(
-                                &affected,
-                                reading,
-                                host.deliveries,
-                                "selected_connection_loss",
-                                &mut file,
-                            )?;
-                        }
-                        invalidate_connection(host, &boundary.connection)?;
                     }
                     host.deliver_one(delivery, &storages, &snapshots, &mut file)?;
                     while let Some(advance) =
@@ -483,6 +466,19 @@ pub fn run_series_from_reader(
                     advances.peek().is_none(),
                     "recorded segment clock advance uses an invalid delivery count"
                 );
+                for boundary in session_boundaries
+                    .get(&cfg.deliveries.len())
+                    .into_iter()
+                    .flatten()
+                {
+                    apply_capture_boundary(
+                        host,
+                        boundary,
+                        None,
+                        native_station_motion.is_some(),
+                        &mut file,
+                    )?;
+                }
                 file.record(&json!({
                     "record_type": "segment_consumed", "deliveries": cfg.deliveries.len(),
                     "next_delivery_index": host.deliveries,
@@ -527,6 +523,41 @@ enum LossCause<'a> {
     WithinClosedCapture(&'a capture_epoch::SessionBoundary),
 }
 
+fn apply_capture_boundary(
+    host: &mut RecordedHost,
+    boundary: &capture_epoch::SessionBoundary,
+    delivery_clock: Option<ClockReading>,
+    station_motion: bool,
+    file: &mut impl RecordOutput,
+) -> Result<()> {
+    let reading = boundary
+        .original_observation
+        .map(|(reading, _)| reading)
+        .or(delivery_clock)
+        .context("missing recorded loss clock")?;
+    host.advance_clock(reading.monotonic)?;
+    let affected = record_connection_loss(
+        host,
+        &boundary.connection,
+        reading,
+        station_motion,
+        LossCause::WithinClosedCapture(boundary),
+        file,
+    )?;
+    if !affected.is_empty()
+        && let Some(source) = &mut host.source
+    {
+        source.withdraw_stations(
+            &affected,
+            reading,
+            host.deliveries,
+            "selected_connection_loss",
+            file,
+        )?;
+    }
+    invalidate_connection(host, &boundary.connection)
+}
+
 fn record_connection_loss(
     host: &mut RecordedHost,
     connection: &str,
@@ -561,7 +592,12 @@ fn record_connection_loss(
             loss["boundary_basis"] = json!("first_verified_receipt_in_new_session");
         }
         loss["original_receipt_boundary"] = serde_json::to_value(boundary)?;
-        "original_transport_session_changed"
+        if boundary.original_session.is_none() {
+            loss["cause"] = json!("original_transport_session_ended");
+            "original_transport_session_ended"
+        } else {
+            "original_transport_session_changed"
+        }
     } else {
         "declared_connection_loss"
     };

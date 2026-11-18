@@ -195,9 +195,18 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
                     "a-second"
                 },
             ),
-            ("b", STATIONS[1], "b-unchanged"),
+            (
+                "b",
+                STATIONS[1],
+                if boundary == ClosedCaptureBoundary::ObservedJournal && epoch == 1 {
+                    "b-successor"
+                } else {
+                    "b-unchanged"
+                },
+            ),
         ] {
             let reconnect = reconnect_within_root && id == "a" && epoch == 0;
+            let transport_failure = reconnect || (observed_journal && id == "b");
             let root = temp.path().join(format!("{id}-{epoch}"));
             fs::create_dir(&root)?;
             let storage = Arc::new(FilesystemCaptureStorage::new(root.join("raw"))?);
@@ -257,7 +266,7 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
                 "connection":id, "failure":null, "unresolved_complete_frames":0, "original_profiles":1,
                 "read_back_verified_records":9,
                 "observations":{"captured_frames":9,"connection_attempts":1 + u64::from(reconnect),
-                    "transport_failures":u64::from(reconnect)},
+                    "transport_failures":u64::from(transport_failure)},
                 "acquisition":{"captured_frames":9,"warning_capability":false,
                     "reconnects_scheduled":u64::from(reconnect)},
             });
@@ -284,12 +293,15 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
         if observed_journal {
             let regional_root = temp.path().join("a-0");
             let journal = format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n",
                 json!({"record_type":"header","warning_capability":false,
                     "started_at":clock(0)?,"descriptor_sha256":descriptor_sha256}),
                 json!({"record_type":"capture_event","connection":"a",
                     "capture_event":{"event":"transport_failure","session_id":"a-first"},
                     "loss_observed_at":clock(63)?,"sample_loss":"unknown"}),
+                json!({"record_type":"capture_event","connection":"b",
+                    "capture_event":{"event":"transport_failure","session_id":"b-unchanged"},
+                    "loss_observed_at":clock(96)?,"sample_loss":"unknown"}),
                 json!({"record_type":"finalization","warning_capability":false,
                     "completed_at":clock(100)?,"authority_failure":null}),
             );
@@ -299,7 +311,7 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
                 "warning_capability":false,"authority_failure":null,"started_at":clock(0)?,
                 "completed_at":clock(100)?,"descriptor_sha256":descriptor_sha256,
                 "connections":connection_results,"journal":{"failure":null,
-                    "bytes_written":journal.len(),"lines_written":3,
+                    "bytes_written":journal.len(),"lines_written":4,
                     "sha256":format!("{:x}", Sha256::digest(journal.as_bytes()))},
             }))?;
             let path = regional_root.join("result.json");
@@ -327,15 +339,14 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
         assert_eq!(first[0]["original_session"], "a-first");
         assert_eq!(first[0]["last_original_session"], "a-middle");
         assert_eq!(first[0]["original_session_count"], 2);
-        let [loss] = first
+        let losses = first
             .iter()
             .enumerate()
             .filter(|(_, row)| row["record_type"] == "connection_loss")
-            .collect::<Vec<_>>()
-            .try_into()
-            .map_err(|_| "expected one loss")?;
-        let (at, loss) = loss;
+            .collect::<Vec<_>>();
+        let (at, loss) = *losses.first().ok_or("missing original reconnect")?;
         if boundary == ClosedCaptureBoundary::ObservedJournal {
+            assert_eq!(losses.len(), 2);
             assert_eq!(loss["boundary_basis"], "original_host_loss_observation");
             assert_eq!(loss["original_journal_line"], 2);
             assert_eq!(loss["processing_clock"], serde_json::to_value(clock(63)?)?);
@@ -351,6 +362,27 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
                 loss["affected_stations"],
                 json!([{"network":"XF","station":STATIONS[0]}])
             );
+            let (end, terminal) = losses[1];
+            assert_eq!(end + 1, first.len());
+            assert_eq!(terminal["connection"], "b");
+            assert_eq!(terminal["original_journal_line"], 3);
+            assert_eq!(
+                terminal["processing_clock"],
+                serde_json::to_value(clock(96)?)?
+            );
+            assert_eq!(terminal["cause"], "original_transport_session_ended");
+            assert_eq!(terminal["sample_loss"], "unknown");
+            assert_eq!(
+                terminal["affected_stations"],
+                json!([{"network":"XF","station":STATIONS[1]}])
+            );
+            assert_eq!(
+                terminal["original_receipt_boundary"],
+                json!({
+                    "prior_session":"b-unchanged", "prior_receipt_monotonic":95,
+                })
+            );
+            assert!(rows(&output.join("segment-00000001.jsonl"), &["connection_loss"])?.is_empty());
             let journal_path = temp.path().join("a-0/regional.jsonl");
             let journal = fs::read_to_string(&journal_path)?;
             let forged = journal.replace("\"monotonic\":63", "\"monotonic\":64");
@@ -365,6 +397,7 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
             assert!(!refused.join("segment-00000000.jsonl").exists());
             return Ok(());
         }
+        assert_eq!(losses.len(), 1);
         assert_eq!(at, 14);
         assert_eq!(loss["connection"], "a");
         assert_eq!(loss["sample_loss"], "unknown");

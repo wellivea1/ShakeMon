@@ -188,7 +188,9 @@ delivery's clock to the original receipt reading. The reader verifies the
 stopped result, its journal digest and counts, and the pinned connections'
 membership in that run. It applies each verified reconnect's reset at the
 journaled host observation, including when another connection delivers
-between the loss observation and the first successor receipt. The replay
+between the loss observation and the first successor receipt. It also applies
+an observed loss after the last verified receipt for a transport session that
+ends without a successor in the capture. The replay
 preserves the host clock domain. Source-clock and warning latency
 qualification require separate evidence.
 The original receipt clocks and the authored series processing clock have

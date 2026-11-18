@@ -26,6 +26,7 @@ pub(super) struct Epoch {
     last_arrival: MonotonicTimestamp,
     start_sha256: String,
     result_sha256: String,
+    ended: bool,
 }
 
 #[derive(Default)]
@@ -42,9 +43,11 @@ pub(super) struct SessionBoundary {
     #[serde(skip)]
     pub(super) original_observation: Option<(ClockReading, u64)>,
     prior_session: TransportSessionId,
-    original_session: TransportSessionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) original_session: Option<TransportSessionId>,
     prior_receipt_monotonic: MonotonicTimestamp,
-    next_receipt_monotonic: MonotonicTimestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_receipt_monotonic: Option<MonotonicTimestamp>,
 }
 
 pub(super) fn verify(
@@ -178,7 +181,11 @@ pub(super) fn verify(
                         "closed capture transport session repeats or has an ambiguous boundary"
                     );
                     let original_observation = journal
-                        .map(|journal| journal.loss(&connection.id, prior.as_str()))
+                        .map(|journal| {
+                            journal.loss(&connection.id, prior.as_str()).context(
+                                "missing original loss observation for the verified reconnect",
+                            )
+                        })
                         .transpose()?;
                     let apply_at = if let Some((observed, _)) = original_observation {
                         ensure!(
@@ -199,9 +206,9 @@ pub(super) fn verify(
                             connection: connection.id.clone(),
                             original_observation,
                             prior_session: prior.clone(),
-                            original_session: session.clone(),
+                            original_session: Some(session.clone()),
                             prior_receipt_monotonic: *previous_arrival,
-                            next_receipt_monotonic: arrival,
+                            next_receipt_monotonic: Some(arrival),
                         });
                 }
             } else {
@@ -220,6 +227,29 @@ pub(super) fn verify(
         );
         let (session, first_arrival) = first.context("missing closed transport session")?;
         let (last_session, last_arrival) = last.context("missing closed arrival clock")?;
+        let terminal_loss =
+            journal.and_then(|journal| journal.loss(&connection.id, last_session.as_str()));
+        if let Some((observed, _)) = terminal_loss {
+            ensure!(
+                last_arrival < observed.monotonic,
+                "original terminal loss does not follow the last verified receipt"
+            );
+            let apply_at = config.deliveries.partition_point(|delivery| {
+                delivery.processing_clock.monotonic < observed.monotonic
+            });
+            verified_epochs
+                .session_boundaries
+                .entry(apply_at)
+                .or_default()
+                .push(SessionBoundary {
+                    connection: connection.id.clone(),
+                    original_observation: terminal_loss,
+                    prior_session: last_session.clone(),
+                    original_session: None,
+                    prior_receipt_monotonic: last_arrival,
+                    next_receipt_monotonic: None,
+                });
+        }
         if sessions.len() > 1 {
             let session_count = u64::try_from(sessions.len())?;
             ensure!(
@@ -238,10 +268,14 @@ pub(super) fn verify(
         let prior = previous.get(&connection.id);
         let session_changed = prior.is_some_and(|old| old.session != session);
         if session_changed {
-            verified_epochs.changed.insert(connection.id.clone());
+            if prior.is_some_and(|old| !old.ended) {
+                verified_epochs.changed.insert(connection.id.clone());
+            }
         } else if let Some(old) = prior {
             ensure!(
-                (old.start_sha256 != pin.start_sha256 || old.result_sha256 != pin.result_sha256)
+                !old.ended
+                    && (old.start_sha256 != pin.start_sha256
+                        || old.result_sha256 != pin.result_sha256)
                     && first_arrival >= old.last_arrival,
                 "closed capture epoch repeats or regresses within the original transport session"
             );
@@ -266,6 +300,7 @@ pub(super) fn verify(
                 last_arrival,
                 start_sha256: pin.start_sha256.clone(),
                 result_sha256: pin.result_sha256.clone(),
+                ended: terminal_loss.is_some(),
             },
         );
     }
