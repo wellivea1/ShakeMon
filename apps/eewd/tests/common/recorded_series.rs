@@ -123,12 +123,16 @@ fn write_source_index(
     selected: &Path,
     source: &Path,
     hash: &str,
+    work_budget: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     let original = fs::read_to_string(baseline)?;
     let (header, tail) = original.split_once('\n').ok_or("index header")?;
     let mut header: Value = serde_json::from_str(header)?;
     header["native_source"] =
         json!({"path":source,"sha256":hash,"authority":"authored.recorded.regional.source"});
+    if let Some(work_budget) = work_budget {
+        header["native_source_work_budget"] = json!(work_budget);
+    }
     fs::write(selected, format!("{header}\n{tail}"))?;
     Ok(())
 }
@@ -870,9 +874,9 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     fs::write(&source_ref, &source_bytes)?;
     let sha = format!("{:x}", Sha256::digest(&source_bytes));
     let source_index = root.join("with-source.jsonl");
-    write_source_index(&plain, &source_index, &source_ref, &sha)?;
+    write_source_index(&plain, &source_index, &source_ref, &sha, None)?;
     let invalid = root.join("invalid-source.jsonl");
-    write_source_index(&plain, &invalid, &source_ref, &"0".repeat(64))?;
+    write_source_index(&plain, &invalid, &source_ref, &"0".repeat(64), None)?;
     let invalid_output = root.join("invalid");
     let refusal = run_series(&invalid, &invalid_output, producer()?)
         .expect_err("mismatched original configuration cannot initialize source work");
@@ -883,6 +887,38 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     let source_output = root.join("selected");
     let base = run_series(&plain, &plain_output, producer()?)?;
     let result = run_series(&source_index, &source_output, producer()?)?;
+    let rolling_index = root.join("with-regional-source.jsonl");
+    write_source_index(
+        &plain,
+        &rolling_index,
+        &source_ref,
+        &sha,
+        Some("regional_observation_window"),
+    )?;
+    let rolling_output = root.join("regional-source");
+    let rolling = run_series(&rolling_index, &rolling_output, producer()?)?;
+    let rolling_header: Value = serde_json::from_str(
+        &rows(
+            &rolling_output.join("segment-00000000.jsonl"),
+            &["segment_header"],
+        )?[0],
+    )?;
+    assert_eq!(
+        rolling_header["native_source"]["work_budget"],
+        "regional_observation_window"
+    );
+    assert_eq!(rolling["stations"], base["stations"]);
+    assert_eq!(rolling["cursors"], base["cursors"]);
+    assert_eq!(rolling["native_source"]["original_config_sha256"], sha);
+    assert_ne!(
+        rolling["native_source"]["configuration_sha256"],
+        result["native_source"]["configuration_sha256"]
+    );
+    assert_eq!(
+        rolling["native_source"]["source"]["births"],
+        result["native_source"]["source"]["births"]
+    );
+    assert_eq!(rolling["native_source"]["active_hypotheses"], 0);
     let mut limited_config = source_config();
     limited_config["source"]["maximum_total_evaluations"] = json!(1);
     let limited_source = root.join("limited-source.json");
@@ -894,6 +930,7 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
         &limited_index,
         &limited_source,
         &format!("{:x}", Sha256::digest(&limited_bytes)),
+        None,
     )?;
     let limited_output = root.join("limited");
     let limited = run_series(&limited_index, &limited_output, producer()?)?;

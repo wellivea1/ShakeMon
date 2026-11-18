@@ -230,6 +230,14 @@ configuration and response profile for each station. Candidate streams and
 their linked picks must agree with the originating station. Products created
 before that station's last continuity reset are withheld.
 
+Add `"native_source_work_budget": "regional_observation_window"` to the index header
+to exercise the regional publisher on the recorded timeline. Its update and
+evaluation budgets apply over the configured observation window. Its pick
+witnesses age out, and it retires receiver context when the station owner
+closes the corresponding metadata group. The selected budget and the regional
+publisher's configuration hash appear in each segment header. Omitting this
+field selects the finite replay publisher, whose budgets cover the entire run.
+
 `native_source_update` rows carry the original source/arrival products and
 their authored availability clocks. Declared selected-connection loss closes
 only hypotheses that used its affected stations before later input is admitted.

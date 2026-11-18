@@ -51,6 +51,8 @@ enum IndexEntry {
         #[serde(default)]
         native_source: Option<source::Selection>,
         #[serde(default)]
+        native_source_work_budget: source::WorkBudget,
+        #[serde(default)]
         native_station_motion: Option<MotionSelection>,
         #[serde(default)]
         native_direct_motion: Option<Box<direct_motion::Selection>>,
@@ -142,6 +144,7 @@ pub fn run_series_from_reader(
         native_station_assembly,
         qualified_vertical_counts,
         native_source,
+        native_source_work_budget,
         native_station_motion,
         native_direct_motion,
         native_observed_policy,
@@ -158,6 +161,10 @@ pub fn run_series_from_reader(
         "recorded series requires positive output bounds"
     );
     let count_selection = qualified_vertical_counts.resolve()?;
+    ensure!(
+        native_source.is_some() || native_source_work_budget == source::WorkBudget::Finite,
+        "recorded source work budget requires selected native source"
+    );
     let source_config = native_source
         .map(|selected| {
             let bytes = selected.read()?;
@@ -273,6 +280,7 @@ pub fn run_series_from_reader(
                             authority,
                             start,
                             native_station_assembly.is_some(),
+                            native_source_work_budget,
                         )?);
                     }
                     if let Some((selection, bytes)) = &direct_config {

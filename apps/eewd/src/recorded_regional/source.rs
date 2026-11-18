@@ -7,7 +7,7 @@ use eew_backend::{BackendError, source::live};
 use eew_core::{ClockReading, ComponentInputDisposition, ManualClock, NormalizedWaveformRecord};
 use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{ProducerIdentity, ProductEnvelope, Sha256Hex};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{RecordOutput, RecordedHost, read_track_configuration};
@@ -19,6 +19,14 @@ pub(crate) struct Selection {
     path: PathBuf,
     sha256: String,
     pub authority: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WorkBudget {
+    #[default]
+    Finite,
+    RegionalObservationWindow,
 }
 
 impl Selection {
@@ -45,26 +53,32 @@ impl Track {
         authority: &str,
         reading: ClockReading,
         station_scoped: bool,
+        work_budget: WorkBudget,
     ) -> Result<Self> {
         let mut stations = host.runtime.detector_configurations();
+        let regional = work_budget == WorkBudget::RegionalObservationWindow;
         let (source, pins) = if station_scoped {
             let configured = crate::regional_station::station_detector_bindings(stations)?;
             let pins = crate::regional_station::station_detector_pins(&configured);
+            let publisher = if regional {
+                live::Publisher::new_regional_station_scoped
+            } else {
+                live::Publisher::new_recorded_station_scoped
+            };
             (
-                live::Publisher::new_recorded_station_scoped(
-                    &producer,
-                    bytes,
-                    authority,
-                    reading.utc.utc(),
-                    configured,
-                )?,
+                publisher(&producer, bytes, authority, reading.utc.utc(), configured)?,
                 Some(pins),
             )
         } else {
             let (_, hash, _) = stations.next().context("recorded station owner")?;
             producer.configuration_sha256 = Sha256Hex::parse(hash).map_err(anyhow::Error::msg)?;
+            let publisher = if regional {
+                live::Publisher::new_regional
+            } else {
+                live::Publisher::new_recorded
+            };
             (
-                live::Publisher::new_recorded(&producer, bytes, authority, reading.utc.utc())?,
+                publisher(&producer, bytes, authority, reading.utc.utc())?,
                 None,
             )
         };
@@ -75,6 +89,9 @@ impl Track {
         });
         if let Some(pins) = pins {
             declaration["station_detector_configurations"] = json!(pins);
+        }
+        if regional {
+            declaration["work_budget"] = json!(work_budget);
         }
         Ok(Self {
             source,
@@ -99,6 +116,9 @@ impl Track {
         deliveries: u64,
         output: &mut impl RecordOutput,
     ) -> Result<()> {
+        for (retirement, _) in &update.retired_groups {
+            self.source.retire_regional_receiver_group(retirement);
+        }
         if update.failure.is_some() {
             return self.withdraw_stations(
                 std::slice::from_ref(station),
