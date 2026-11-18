@@ -396,12 +396,13 @@ impl DevelopmentStationProcessor {
         let bytes = if let Some((triplet, release, wait, response)) = selection {
             config = config.with_response_correction_profile(response.profile());
             let extended = wait > eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS
-                && release == eew_core::TripletRelease::CompleteTripletOrDeadline;
+                && release != eew_core::TripletRelease::Deadline;
             if extended {
                 pipeline = Some(
-                    DetectorInputPipeline::with_declared_triplet_coverage_wait(
+                    DetectorInputPipeline::with_declared_triplet_wait(
                         config,
                         triplet.clone(),
+                        release,
                         wait,
                     )
                     .map_err(|error| failed(error.to_string()))?,

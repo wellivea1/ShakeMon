@@ -38,8 +38,12 @@ A complete triplet can close its window when each source covers every native sam
 
 An object entry can override the shared wait for that triplet with
 `maximum_wait_nanos`. The shared wait and deadline-only release accept up to
-five seconds. An explicit triplet using `complete_triplet_or_deadline` can
-select up to eight seconds. An object entry can omit `response_profile` to
+five seconds. An explicit triplet using `complete_triplet_or_deadline` or
+`precision_aligned_triplet_or_deadline` can select up to eight seconds.
+The precision-aligned setting uses the assembled window's existing timing
+basis and precision limits to accept contiguous, uniquely owned coverage.
+Late delivery and incomplete, conflicting or discontinuous coverage retain
+the deadline behavior. An object entry can omit `response_profile` to
 use compensated-anchor /5.
 
 The assembly object can select `detector` as `baer_kradolfer` for a fixed

@@ -563,12 +563,24 @@ impl DetectorInputPipeline {
         triplet: crate::DeclaredComponentTriplet,
         wait_nanos: u64,
     ) -> Result<Self, ComponentAssemblyError> {
+        Self::with_declared_triplet_wait(
+            config,
+            triplet,
+            crate::TripletRelease::CompleteTripletOrDeadline,
+            wait_nanos,
+        )
+    }
+
+    /// Uses the same bounded detector stages with the selected triplet coverage rule.
+    pub fn with_declared_triplet_wait(
+        config: DetectorInputPipelineConfig,
+        triplet: crate::DeclaredComponentTriplet,
+        release: crate::TripletRelease,
+        wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
         let assembler = ComponentAssembler::with_coverage_wait(
             config.component_assembly(),
-            ComponentReleasePolicy::DeclaredTriplet {
-                triplet,
-                release: crate::TripletRelease::CompleteTripletOrDeadline,
-            },
+            ComponentReleasePolicy::DeclaredTriplet { triplet, release },
             wait_nanos,
         )?;
         Ok(Self::with_assembler(config, assembler))

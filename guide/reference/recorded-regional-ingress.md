@@ -360,6 +360,11 @@ Use `deadline` with the same maximum for the matched control. Other assigned
 stations keep their original processing. Each selected physical processor has
 a configuration identity covering the triplet, wait, response and release rule.
 
+Select `precision_aligned_triplet_or_deadline` to allow early closure when
+all three channels have unique, continuous coverage and align within the
+existing representational precision of the selected window basis. Original
+slice times and residuals remain in the frame diagnostics.
+
 A three-source array selects the existing `compensated_anchor_v5` response.
 To select the Nyquist-regularized degree-five response for one instrument,
 use a triplet entry of this form.
