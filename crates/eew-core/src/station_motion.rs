@@ -156,6 +156,7 @@ struct Stream {
 /// Bounded scientific state independent of candidates, picks and sources.
 #[derive(Clone, Debug)]
 pub struct StationMotionObserver {
+    response_profile: ResponseCorrectionProfile,
     maximum_groups: usize,
     streams: BTreeMap<ComponentGroupKey, Stream>,
 }
@@ -173,13 +174,39 @@ impl StationMotionObserver {
     }
 
     pub fn new(maximum_groups: usize) -> Result<Self, StationMotionError> {
+        Self::with_expected_response(
+            maximum_groups,
+            ResponseCorrectionProfile::CompensatedAnchorV5,
+        )
+    }
+
+    /// Observes only canonical frames from the explicitly selected /6 correction.
+    pub fn for_nyquist_regularized_response(
+        maximum_groups: usize,
+    ) -> Result<Self, StationMotionError> {
+        Self::with_expected_response(
+            maximum_groups,
+            ResponseCorrectionProfile::NyquistRegularizedV6,
+        )
+    }
+
+    fn with_expected_response(
+        maximum_groups: usize,
+        response_profile: ResponseCorrectionProfile,
+    ) -> Result<Self, StationMotionError> {
         if !(1..=2048).contains(&maximum_groups) {
             return Err(StationMotionError::InvalidCapacity);
         }
         Ok(Self {
+            response_profile,
             maximum_groups,
             streams: BTreeMap::new(),
         })
+    }
+
+    /// Discards all causal histories while preserving the selected input contract.
+    pub fn reset_all(&mut self) {
+        self.streams.clear();
     }
 
     /// Clears only the named instrument's conversion history.
@@ -193,7 +220,7 @@ impl StationMotionObserver {
         frame: &DetectorInputFrame,
     ) -> Result<StationMotionFrame, StationMotionError> {
         let group = &frame.component_window().summary().group;
-        let input = match admit_physical(frame)? {
+        let input = match admit_response(frame, self.response_profile)? {
             PhysicalAdmission::Ready(input) => input,
             PhysicalAdmission::Unavailable { reason, reset } => {
                 self.reset(group);
@@ -325,6 +352,13 @@ pub(crate) enum PhysicalAdmission<'a> {
 pub(crate) fn admit_physical(
     frame: &DetectorInputFrame,
 ) -> Result<PhysicalAdmission<'_>, StationMotionError> {
+    admit_response(frame, ResponseCorrectionProfile::CompensatedAnchorV5)
+}
+
+fn admit_response(
+    frame: &DetectorInputFrame,
+    expected: ResponseCorrectionProfile,
+) -> Result<PhysicalAdmission<'_>, StationMotionError> {
     let Some(canonical) = frame.canonical() else {
         return Ok(PhysicalAdmission::Unavailable {
             reason: MotionUnavailable::CanonicalInputUnavailable,
@@ -337,8 +371,7 @@ pub(crate) fn admit_physical(
         PhysicalUnit::MetresPerSecond | PhysicalUnit::MetresPerSecondSquared
     ) || canonical.basis().target_sample_rate_hz != MOTION_SAMPLE_RATE_HZ
         || !canonical.basis().response_removed
-        || frame.response_correction().summary().correction_identity
-            != ResponseCorrectionProfile::CompensatedAnchorV5.identity()
+        || frame.response_correction().summary().correction_identity != expected.identity()
         || passband.high_pass_hz() != 0.5
         || passband.low_pass_hz() != 20.0
     {

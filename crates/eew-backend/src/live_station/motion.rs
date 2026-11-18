@@ -57,10 +57,23 @@ impl Publisher {
         authority: &str,
         start: UtcTimestamp,
         working: bool,
+        response: eew_core::ResponseCorrectionProfile,
     ) -> Result<Self, crate::BackendError> {
         eew_protocol::OpaqueId::new("live_motion_authority", authority)?;
+        let observer = match response {
+            eew_core::ResponseCorrectionProfile::CompensatedAnchorV5 => {
+                StationMotionObserver::new(MAX_GROUPS)
+            }
+            eew_core::ResponseCorrectionProfile::NyquistRegularizedV6 if working => {
+                StationMotionObserver::for_nyquist_regularized_response(MAX_GROUPS)
+            }
+            _ => return Err(bad("unsupported physical response for station motion")),
+        }
+        .map_err(bad)?;
         let configuration = serde_json::to_vec(&(
-            if working {
+            if response == eew_core::ResponseCorrectionProfile::NyquistRegularizedV6 {
+                "eew-backend/working-station-motion-regularized/1"
+            } else if working {
                 "eew-backend/working-station-motion/1"
             } else {
                 "eew-backend/live-station-motion/1"
@@ -83,7 +96,7 @@ impl Publisher {
             .into(),
         );
         Ok(Self {
-            observer: StationMotionObserver::new(MAX_GROUPS).map_err(bad)?,
+            observer,
             producer,
             namespace,
             start,
@@ -282,7 +295,7 @@ impl Publisher {
     }
 
     pub fn invalidate(&mut self) -> Result<(), crate::BackendError> {
-        self.observer = StationMotionObserver::new(MAX_GROUPS).map_err(bad)?;
+        self.observer.reset_all();
         self.invalidated = true;
         Ok(())
     }

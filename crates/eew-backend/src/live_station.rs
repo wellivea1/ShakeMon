@@ -314,6 +314,7 @@ impl DevelopmentStationProcessor {
             authority,
             start,
             self.working_retirement,
+            self.pipeline.config().response_correction_profile(),
         )?);
         Ok(())
     }

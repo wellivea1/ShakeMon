@@ -316,6 +316,9 @@ use a triplet entry of this form.
 ```
 
 The regularized processor accepts its explicitly supported response family.
+When `native_station_motion` is also selected, its observer requires that same
+response generation and the existing 50 Hz, 0.5–20 Hz canonical basis. Native
+peaks and causal FIR-converted peaks retain separate support and warmup.
 Per-channel diagnostics retain its correction identity, input and output
 value hashes and warmup mask when those values are available.
 
