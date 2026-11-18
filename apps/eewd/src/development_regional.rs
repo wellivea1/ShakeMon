@@ -1170,9 +1170,14 @@ fn dispatch(
     clock: &AuthorityClock,
     journal: &Journal,
 ) {
-    journal.emit(json!({"record_type":"capture_event", "connection":id, "capture_event":event}));
+    let transport_loss = matches!(event, SeedLinkCaptureEvent::TransportFailure { .. });
+    let mut row = json!({"record_type":"capture_event", "connection":id, "capture_event":event});
+    if transport_loss {
+        row["loss_observed_at"] = json!(clock.now().ok());
+        row["sample_loss"] = json!("unknown");
+    }
+    journal.emit(row);
     if disrupts_continuity(event) {
-        let transport_loss = matches!(event, SeedLinkCaptureEvent::TransportFailure { .. });
         for route in routes.values() {
             route.break_continuity(id, transport_loss, &journal.authority);
         }

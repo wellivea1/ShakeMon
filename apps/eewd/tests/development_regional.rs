@@ -2169,11 +2169,31 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
         assert_eq!(event["replacement_connection"], "b");
         assert_eq!(event["sample_loss"], "unknown");
         assert_eq!(event["signal_history_restored"], false);
-        assert!(rows[..handover].iter().any(|row| {
-            row["record_type"] == "capture_event"
-                && row["connection"] == "a"
-                && row["capture_event"]["event"] == "transport_failure"
-        }));
+        let loss_index = rows[..handover]
+            .iter()
+            .position(|row| {
+                row["record_type"] == "capture_event"
+                    && row["connection"] == "a"
+                    && row["capture_event"]["event"] == "transport_failure"
+            })
+            .ok_or("selected transport loss observation")?;
+        let loss = &rows[loss_index];
+        let observed = loss["loss_observed_at"]["monotonic"]
+            .as_u64()
+            .ok_or("loss clock")?;
+        assert!(loss["loss_observed_at"]["utc"].is_i64());
+        assert_eq!(loss["sample_loss"], "unknown");
+        let prior = rows[..loss_index]
+            .iter()
+            .rev()
+            .find(|row| row["record_type"] == "station_delivery" && row["connection"] == "a")
+            .ok_or("last processed primary delivery")?;
+        assert!(
+            observed
+                >= prior["processing_started_at"]["monotonic"]
+                    .as_u64()
+                    .ok_or("processing clock")?
+        );
         let after = &rows[handover + 1..];
         assert!(after.iter().any(|row| {
             row["record_type"] == "station_delivery"

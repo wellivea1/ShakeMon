@@ -351,6 +351,11 @@ connections and withholds subsequent native results. Observed queue residence an
 receipt-to-processing intervals are monotonic host measurements; they do not
 qualify source clocks, sample age or warning latency.
 
+Each transport-failure event retains `loss_observed_at` on the run's host clock
+before the scoped continuity invalidation. The event reports sample loss as
+unknown. This reading locates the host's observation, independently of any
+provider failure time or missing sample count.
+
 The separate journal queue holds 128 records. Its dedicated writer checks a
 64 MiB total / 8 MiB line bound and the configured storage stop floor. Journal
 pressure/failure explicitly stops the run. Raw capture retains its original
