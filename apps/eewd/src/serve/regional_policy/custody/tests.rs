@@ -1,15 +1,30 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use eew_backend::decision::BackendDecision;
+use eew_backend::{
+    DEFAULT_MAX_FRAME_BYTES, client_hello, decision::BackendDecision, read_frame, write_frame,
+};
 use eew_core::{
     Clock, DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer,
-    DecisionPolicyClass, DecisionTargetRef, ManualClock,
+    DecisionPolicyClass, DecisionTargetRef, ManualClock, SystemClock,
 };
 use eew_domain::{
     DurationNanos, EvidenceClass, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp,
 };
+use eew_protocol::{
+    LogicalMessage,
+    signed::{
+        DevelopmentSigner, ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest,
+        TrustedBackendKey, VerifiedMessage, signed_frame_limit,
+    },
+};
+use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
 use serde_json::{Value, json};
+use tokio::{io::DuplexStream, sync::broadcast, task::JoinHandle};
 
+use super::super::Stream;
 use super::*;
 
 fn retain(root: &Path, bytes: &[u8]) -> Result<ContentHash> {
@@ -197,5 +212,115 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
             .envelope,
         expired.envelope,
     );
+    signed_recovery(producer, issued, expired).await?;
+    Ok(())
+}
+
+async fn read_signed(
+    wire: &mut DuplexStream,
+    verifier: &mut SignedReceiver,
+    clock: &SystemClock,
+) -> Result<LogicalMessage> {
+    let frame: SignedMessage = tokio::time::timeout(
+        Duration::from_secs(3),
+        read_frame(wire, signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?),
+    )
+    .await??;
+    let received = clock.now()?;
+    match verifier.verify(
+        &frame,
+        ReceiveClock {
+            utc: ProtocolTimestamp::from_utc(received.utc.utc()),
+            monotonic: received.monotonic,
+        },
+    )? {
+        VerifiedMessage::New(message) => Ok(*message),
+        VerifiedMessage::Duplicate => anyhow::bail!("repeated test frame"),
+    }
+}
+
+async fn attach(
+    stream: &Arc<Stream>,
+    signer: &DevelopmentSigner,
+    clock: &SystemClock,
+) -> Result<(DuplexStream, SignedReceiver, JoinHandle<Result<()>>)> {
+    let (mut wire, server) = tokio::io::duplex(32 * 1024);
+    let worker = {
+        let stream = stream.clone();
+        let signer = signer.clone();
+        tokio::spawn(async move { stream.session(server, &signer).await })
+    };
+    let mut hello = client_hello(
+        "authored.regional-receiver",
+        stream.producer.build.clone(),
+        ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
+        u64::from(DEFAULT_MAX_FRAME_BYTES),
+    )?;
+    hello
+        .supported_product_schema_versions
+        .push(DECISION_VIEW_SCHEMA.to_owned());
+    let request = SignedSessionRequest::new(hello)?;
+    let mut verifier = SignedReceiver::new(
+        vec![TrustedBackendKey::from_hex(&signer.public_key_hex())?],
+        request.session_nonce,
+        DEFAULT_MAX_FRAME_BYTES,
+    )?;
+    write_frame(&mut wire, &request, DEFAULT_MAX_FRAME_BYTES).await?;
+    let LogicalMessage::ServerHello(hello) = read_signed(&mut wire, &mut verifier, clock).await?
+    else {
+        anyhow::bail!("missing authenticated regional hello");
+    };
+    assert_eq!(hello.mode, BackendMode::LiveShadow);
+    Ok((wire, verifier, worker))
+}
+
+async fn signed_recovery(
+    producer: ProducerIdentity,
+    issue: Publication,
+    expire: Publication,
+) -> Result<()> {
+    let clock = SystemClock::new();
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| anyhow::anyhow!("generate authored test key"))?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let stream = Arc::new(Stream {
+        latest: Mutex::new(None),
+        updates: broadcast::channel(16).0,
+        instance: OpaqueId::new("instance", "authored.regional-policy")?,
+        epoch: OpaqueId::new("epoch", "authored.regional-policy")?,
+        producer,
+        clock: SystemClock::new(),
+    });
+    let (mut wire, mut verifier, worker) = attach(&stream, &signer, &clock).await?;
+    let LogicalMessage::Snapshot(initial) = read_signed(&mut wire, &mut verifier, &clock).await?
+    else {
+        anyhow::bail!("missing initial regional snapshot");
+    };
+    assert_eq!(initial.sequence, Sequence::ORIGIN);
+    assert!(initial.products.is_empty());
+
+    let expected_terminal = expire.envelope.clone();
+    for (previous, publication) in [(Sequence::ORIGIN, issue), (Sequence::new(1), expire)] {
+        let sequence = publication.sequence;
+        let expected = publication.envelope.clone();
+        stream.publish(publication)?;
+        let LogicalMessage::Delta(delta) = read_signed(&mut wire, &mut verifier, &clock).await?
+        else {
+            anyhow::bail!("missing advancing regional cut");
+        };
+        assert_eq!(delta.previous_sequence, previous);
+        assert_eq!(delta.sequence, sequence);
+        assert_eq!(delta.changes.len(), 1);
+        assert_eq!(delta.changes[0].product, expected);
+    }
+    worker.abort();
+    let (mut wire, mut verifier, worker) = attach(&stream, &signer, &clock).await?;
+    let LogicalMessage::Snapshot(terminal) = read_signed(&mut wire, &mut verifier, &clock).await?
+    else {
+        anyhow::bail!("missing recovered regional snapshot");
+    };
+    assert_eq!(terminal.sequence, Sequence::new(2));
+    assert_eq!(terminal.products, vec![expected_terminal]);
+    worker.abort();
     Ok(())
 }

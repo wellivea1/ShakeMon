@@ -29,6 +29,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 miniseed-rs.workspace = true
+ring.workspace = true
 
 [lints]
 workspace = true

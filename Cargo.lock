@@ -1275,6 +1275,7 @@ dependencies = [
  "flate2",
  "fs4",
  "miniseed-rs",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
