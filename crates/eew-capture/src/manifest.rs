@@ -322,16 +322,35 @@ pub fn verify_capture_directory_bounded(
     storage: &dyn CaptureStorage,
     max_records: usize,
 ) -> Result<Vec<VerifiedCapture>, CaptureError> {
-    if max_records == 0 {
-        return Err(CaptureError::InvalidVerificationLimit);
-    }
     verify_capture_directory_with_limit(storage, max_records)
+}
+
+/// Verifies the same bounded directory while retaining only the verified count.
+pub fn verify_capture_directory_count_bounded(
+    storage: &dyn CaptureStorage,
+    max_records: usize,
+) -> Result<usize, CaptureError> {
+    visit_capture_directory(storage, max_records, |_| {})
 }
 
 fn verify_capture_directory_with_limit(
     storage: &dyn CaptureStorage,
     max_records: usize,
 ) -> Result<Vec<VerifiedCapture>, CaptureError> {
+    let mut verified = Vec::new();
+    visit_capture_directory(storage, max_records, |record| verified.push(record))?;
+    verified.sort_by(|left, right| left.receipt().record_id.cmp(&right.receipt().record_id));
+    Ok(verified)
+}
+
+fn visit_capture_directory(
+    storage: &dyn CaptureStorage,
+    max_records: usize,
+    mut visit: impl FnMut(VerifiedCapture),
+) -> Result<usize, CaptureError> {
+    if max_records == 0 {
+        return Err(CaptureError::InvalidVerificationLimit);
+    }
     let names = storage.list_file_names()?;
     for name in &names {
         if name.starts_with(".eew-capture-") && name.ends_with(".tmp") {
@@ -341,36 +360,30 @@ fn verify_capture_directory_with_limit(
         }
     }
 
-    let manifests: Vec<String> = names
-        .iter()
-        .filter(|name| name.ends_with(MANIFEST_SUFFIX))
-        .cloned()
-        .collect();
-    if manifests.len() > max_records {
+    let manifests = names.iter().filter(|name| name.ends_with(MANIFEST_SUFFIX));
+    let count = manifests.clone().count();
+    if count > max_records {
         return Err(CaptureError::CaptureDirectoryLimitExceeded {
-            observed: manifests.len(),
+            observed: count,
             maximum: max_records,
         });
     }
-    let chunks: BTreeSet<String> = names
+    let mut chunks: BTreeSet<_> = names
         .iter()
+        .map(String::as_str)
         .filter(|name| name.ends_with(CHUNK_SUFFIX))
-        .cloned()
         .collect();
-    let mut referenced = BTreeSet::new();
-    let mut verified = Vec::with_capacity(manifests.len());
     for manifest in manifests {
-        let capture = verify_manifest_file(storage, &manifest)?;
-        referenced.insert(capture.receipt().chunk_file.clone());
-        verified.push(capture);
+        let capture = verify_manifest_file(storage, manifest)?;
+        chunks.remove(capture.receipt().chunk_file.as_str());
+        visit(capture);
     }
-    for chunk in chunks {
-        if !referenced.contains(&chunk) {
-            return Err(CaptureError::OrphanChunk { file_name: chunk });
-        }
+    if let Some(chunk) = chunks.first() {
+        return Err(CaptureError::OrphanChunk {
+            file_name: (*chunk).to_owned(),
+        });
     }
-    verified.sort_by(|left, right| left.receipt().record_id.cmp(&right.receipt().record_id));
-    Ok(verified)
+    Ok(count)
 }
 
 /// Verifies one versioned manifest and its referenced chunk.
@@ -588,7 +601,8 @@ mod tests {
     use crate::{
         CaptureError, CaptureFormatV1ObjectPlan, CaptureStorage, CaptureWriter,
         FilesystemCaptureStorage, MAX_CAPTURE_MANIFEST_BYTES, verify_capture_directory,
-        verify_capture_directory_bounded, verify_manifest_bytes, verify_manifest_file,
+        verify_capture_directory_bounded, verify_capture_directory_count_bounded,
+        verify_manifest_bytes, verify_manifest_file,
     };
 
     fn record(payload: &[u8]) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
@@ -617,6 +631,10 @@ mod tests {
         let receipt = writer.capture(&original)?;
         let verified = verify_capture_directory(storage.as_ref())?;
         assert_eq!(verified.len(), 1);
+        assert_eq!(
+            verify_capture_directory_count_bounded(storage.as_ref(), 1)?,
+            1
+        );
         assert_eq!(verified[0].record().payload(), original.payload());
         assert_eq!(verified[0].receipt(), &receipt);
 
@@ -687,6 +705,13 @@ mod tests {
             verify_capture_directory_bounded(&storage, 0),
             Err(CaptureError::InvalidVerificationLimit)
         ));
+        assert!(matches!(
+            verify_capture_directory_count_bounded(&storage, 1),
+            Err(CaptureError::CaptureDirectoryLimitExceeded {
+                observed: 2,
+                maximum: 1
+            })
+        ));
         Ok(())
     }
 
@@ -710,6 +735,10 @@ mod tests {
         assert!(matches!(
             error,
             CaptureError::IncompleteTemporaryWrite { .. }
+        ));
+        assert!(matches!(
+            verify_capture_directory_count_bounded(&storage, 1),
+            Err(CaptureError::IncompleteTemporaryWrite { .. })
         ));
         Ok(())
     }

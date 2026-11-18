@@ -33,8 +33,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use eew_capture::{
-    CaptureReceipt, CaptureStorage, FilesystemCaptureStorage, verify_capture_directory_bounded,
-    verify_manifest_file,
+    CaptureReceipt, CaptureStorage, FilesystemCaptureStorage,
+    verify_capture_directory_count_bounded, verify_manifest_file,
 };
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
@@ -1652,13 +1652,13 @@ async fn run_connection(
         )?;
         let storage = group.storage.clone();
         let verified = tokio::task::spawn_blocking(move || {
-            verify_capture_directory_bounded(storage.as_ref(), limit)
+            verify_capture_directory_count_bounded(storage.as_ref(), limit)
         })
         .await?;
         match verified {
-            Ok(records) => {
-                verified_count = Some(records.len());
-                if observations.captured_frames != records.len() as u64 {
+            Ok(count) => {
+                verified_count = Some(count);
+                if observations.captured_frames != count as u64 {
                     authority.fail("regional capture read-back count differs");
                     failure = Some("capture reconciliation".to_owned());
                 }
