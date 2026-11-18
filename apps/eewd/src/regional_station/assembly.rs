@@ -9,7 +9,7 @@ use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkStationKey, WaveformSourceI
 use eew_protocol::ProducerIdentity;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +18,8 @@ pub(crate) struct PhysicalAssembly {
     release: eew_core::TripletRelease,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detector: Option<TripletDetector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase_history_window_nanos: Option<NonZeroU64>,
     triplets: Vec<PhysicalTriplet>,
 }
 
@@ -41,6 +43,7 @@ pub(crate) struct StationTriplet {
     maximum_wait_nanos: u64,
     response: RecordedTripletResponse,
     detector: TripletDetector,
+    phase_history_window_nanos: Option<NonZeroU64>,
 }
 
 impl PhysicalAssembly {
@@ -84,6 +87,7 @@ impl PhysicalAssembly {
                 maximum_wait_nanos: wait,
                 response,
                 detector: self.detector.unwrap_or_default(),
+                phase_history_window_nanos: self.phase_history_window_nanos,
             };
             ensure!(
                 stations.insert(station, selection).is_none(),
@@ -99,13 +103,14 @@ impl StationTriplet {
         &self,
         producer: ProducerIdentity,
     ) -> Result<DevelopmentStationProcessor> {
-        Ok(DevelopmentStationProcessor::new_with_triplet_detector(
+        Ok(DevelopmentStationProcessor::new_with_triplet_phase_history(
             producer,
             self.triplet.clone(),
             self.release,
             self.maximum_wait_nanos,
             self.response,
             self.detector,
+            self.phase_history_window_nanos,
         )?)
     }
 

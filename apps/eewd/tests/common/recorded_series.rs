@@ -1181,6 +1181,26 @@ fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result
         }
     }
     assert_eq!(alternate_frames, numerical[1]);
+    let alternate_hash = processing["configuration_sha256"].clone();
+    header["native_station_assembly"]["phase_history_window_nanos"] = json!(60_000_000_000_u64);
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    let report = run_series(&path, &root.join("baer-phase-window"), producer()?)?;
+    assert_eq!(
+        report["native_station_assembly"],
+        header["native_station_assembly"]
+    );
+    assert_eq!(report["stations"][0]["processing"]["records_consumed"], 36);
+    assert_ne!(
+        report["stations"][0]["processing"]["configuration_sha256"],
+        alternate_hash
+    );
+    header["native_station_assembly"]["phase_history_window_nanos"] = json!(0);
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    assert!(run_series(&path, &root.join("zero-phase-window"), producer()?).is_err());
+    header["native_station_assembly"]
+        .as_object_mut()
+        .ok_or("native station assembly")?
+        .remove("phase_history_window_nanos");
     header["native_station_assembly"]["detector"] = json!("unregistered");
     fs::write(&path, format!("{header}\n{tail}"))?;
     assert!(run_series(&path, &root.join("bad-detector"), producer()?).is_err());

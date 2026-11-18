@@ -5,7 +5,7 @@
 //! watermark. This is an unselected development consumer, not a live source,
 //! alert producer, or qualification of another region/instrument.
 
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 use eew_core::{
     AssembledComponentWindowSummary, CanonicalOrientationValidity, Clock, ComponentGroupKey,
@@ -179,8 +179,10 @@ enum Processor {
 }
 
 impl Processor {
-    fn new(detector: TripletDetector) -> Result<Self, crate::BackendError> {
-        let config = StationProcessorConfig::unselected();
+    fn new(
+        detector: TripletDetector,
+        config: StationProcessorConfig,
+    ) -> Result<Self, crate::BackendError> {
         match detector {
             TripletDetector::RecursiveStaLta => StationProcessor::new(
                 config,
@@ -197,11 +199,12 @@ impl Processor {
         .map_err(|error| failed(error.to_string()))
     }
 
-    fn detector(&self) -> TripletDetector {
+    fn fresh(&self) -> Result<Self, crate::BackendError> {
         match self {
-            Self::RecursiveStaLta(_) => TripletDetector::RecursiveStaLta,
-            Self::BaerKradolfer(_) => TripletDetector::BaerKradolfer,
+            Self::RecursiveStaLta(processor) => processor.fresh().map(Self::RecursiveStaLta),
+            Self::BaerKradolfer(processor) => processor.fresh().map(Self::BaerKradolfer),
         }
+        .map_err(|error| failed(error.to_string()))
     }
 
     fn statistics(&self) -> StationProcessorStatistics {
@@ -255,13 +258,13 @@ pub struct DevelopmentStationProcessor {
 
 impl DevelopmentStationProcessor {
     pub fn new(producer: ProducerIdentity) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, false, None, TripletDetector::default())
+        Self::new_profile(producer, false, None, TripletDetector::default(), None)
     }
 
     pub fn new_with_working_retirement(
         producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, true, None, TripletDetector::default())
+        Self::new_profile(producer, true, None, TripletDetector::default(), None)
     }
 
     /// Uses the normal working physical pipeline with an explicit recorded triplet.
@@ -306,11 +309,33 @@ impl DevelopmentStationProcessor {
         response: RecordedTripletResponse,
         detector: TripletDetector,
     ) -> Result<Self, crate::BackendError> {
+        Self::new_with_triplet_phase_history(
+            producer,
+            triplet,
+            release,
+            maximum_wait_nanos,
+            response,
+            detector,
+            None,
+        )
+    }
+
+    /// Selects a detector and explicit arrival-history limit for a physical triplet.
+    pub fn new_with_triplet_phase_history(
+        producer: ProducerIdentity,
+        triplet: eew_core::DeclaredComponentTriplet,
+        release: eew_core::TripletRelease,
+        maximum_wait_nanos: u64,
+        response: RecordedTripletResponse,
+        detector: TripletDetector,
+        phase_history_window_nanos: Option<NonZeroU64>,
+    ) -> Result<Self, crate::BackendError> {
         Self::new_profile(
             producer,
             true,
             Some((triplet, release, maximum_wait_nanos, response)),
             detector,
+            phase_history_window_nanos,
         )
     }
 
@@ -324,9 +349,12 @@ impl DevelopmentStationProcessor {
             RecordedTripletResponse,
         )>,
         detector: TripletDetector,
+        phase_history_window_nanos: Option<NonZeroU64>,
     ) -> Result<Self, crate::BackendError> {
         let declared_triplet = selection.is_some();
         let mut config = development_input_config()?;
+        let mut station_config = StationProcessorConfig::unselected();
+        station_config.phase_history_window_nanos = phase_history_window_nanos;
         let mut policy = eew_core::ComponentReleasePolicy::Deadline;
         let mut pipeline = None;
         let bytes = if let Some((triplet, release, wait, response)) = selection {
@@ -350,14 +378,20 @@ impl DevelopmentStationProcessor {
                 config = config.with_component_assembly(assembly);
             }
             policy = eew_core::ComponentReleasePolicy::DeclaredTriplet { triplet, release };
-            declared_configuration(config, &policy, extended.then_some(wait), detector)
+            declared_configuration(
+                config,
+                &policy,
+                extended.then_some(wait),
+                detector,
+                &station_config,
+            )
         } else if working_retirement {
             serde_json::to_vec(&(
                 "eew-backend/development-station-working-state/1",
                 config,
                 "component_release_policy:deadline",
                 "retire_superseded_metadata_and_preserve_closed_progress_v1",
-                StationProcessorConfig::unselected(),
+                &station_config,
                 eew_detect::recursive_sta_lta::Config::unselected(),
             ))
         } else {
@@ -365,7 +399,7 @@ impl DevelopmentStationProcessor {
                 "eew-backend/development-station-deadline/1",
                 config,
                 "component_release_policy:deadline",
-                StationProcessorConfig::unselected(),
+                &station_config,
                 eew_detect::recursive_sta_lta::Config::unselected(),
             ))
         }
@@ -376,7 +410,7 @@ impl DevelopmentStationProcessor {
         Ok(Self {
             pipeline: pipeline
                 .unwrap_or_else(|| DetectorInputPipeline::with_release_policy(config, policy)),
-            processor: Processor::new(detector)?,
+            processor: Processor::new(detector, station_config)?,
             producer,
             motion: None,
             nowcast: None,
@@ -608,7 +642,7 @@ impl DevelopmentStationProcessor {
             return Ok(());
         }
         self.pipeline = DetectorInputPipeline::new(development_input_config()?);
-        self.processor = Processor::new(self.processor.detector())?;
+        self.processor = self.processor.fresh()?;
         if let Some(motion) = self.motion.as_mut() {
             motion.invalidate()?;
         }
@@ -702,7 +736,7 @@ impl DevelopmentStationProcessor {
         self.clear_withdrawn_working_motion()?;
         let result = self.pipeline.reset_preserving_closed_progress();
         let discarded = self.admit(result)?;
-        self.processor = Processor::new(self.processor.detector())?;
+        self.processor = self.processor.fresh()?;
         if let Some(motion) = self.motion.as_mut() {
             motion.summary.failure = None;
         }
@@ -988,9 +1022,9 @@ fn declared_configuration(
     policy: &eew_core::ComponentReleasePolicy,
     coverage_wait: Option<u64>,
     detector: TripletDetector,
+    station: &StationProcessorConfig,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let retirement = "retire_superseded_metadata_and_preserve_closed_progress_v1";
-    let station = StationProcessorConfig::unselected();
     match detector {
         TripletDetector::RecursiveStaLta => {
             let basis = (

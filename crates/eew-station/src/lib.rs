@@ -53,7 +53,7 @@ pub use qualified_count::{
     QualifiedCountStationResetReason,
 };
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU64};
 
 use eew_core::{
     CanonicalOrientationBasis, Clock, ClockError, ClockReading, ComponentEligibility,
@@ -106,6 +106,10 @@ pub struct StationProcessorConfig {
     pub s_thresholds: SThresholds,
     pub max_tracked_stations: usize,
     pub max_pending_candidates: usize,
+    /// Optional sample-time limit for treating later onsets as part of the
+    /// same station arrival sequence. Measured from its first refined onset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_history_window_nanos: Option<NonZeroU64>,
 }
 
 impl StationProcessorConfig {
@@ -122,6 +126,7 @@ impl StationProcessorConfig {
             s_thresholds: SThresholds::unselected(),
             max_tracked_stations: MAX_TRACKED_STATIONS,
             max_pending_candidates: MAX_PENDING_CANDIDATES,
+            phase_history_window_nanos: None,
         }
     }
 
@@ -423,6 +428,7 @@ pub struct StationProcessorStatistics {
 struct PendingCandidate {
     candidate_id: String,
     first_crossing_index: u64,
+    first_crossing_utc: UtcTimestamp,
     sample_rate_hz: f64,
 }
 
@@ -564,9 +570,25 @@ struct StationState<D> {
     sample_rate_hz: Option<u32>,
     unit: Option<PhysicalUnit>,
     metadata_epoch: Option<String>,
-    history: ArrivalHistory,
+    history: Option<ArrivalEpisode>,
     pending: Vec<PendingCandidate>,
     last_reset: FrameResetReason,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArrivalEpisode {
+    first_onset_utc: UtcTimestamp,
+    previous_onset_index: u64,
+}
+
+impl ArrivalEpisode {
+    fn includes(self, crossing_utc: UtcTimestamp, window: Option<NonZeroU64>) -> bool {
+        window.is_none_or(|limit| {
+            let age = i128::from(crossing_utc.unix_nanos())
+                - i128::from(self.first_onset_utc.unix_nanos());
+            age < i128::from(limit.get())
+        })
+    }
 }
 
 /// Drives one detector and one picker per station over detector-input frames.
@@ -605,6 +627,17 @@ where
                 ..StationProcessorStatistics::default()
             },
         })
+    }
+
+    /// Builds an empty processor with the same settings and detector factory.
+    ///
+    /// # Errors
+    /// Returns an error if those settings fail validation.
+    pub fn fresh(&self) -> Result<Self, StationError>
+    where
+        F: Clone,
+    {
+        Self::new(self.config.clone(), self.make_detector.clone())
     }
 
     #[must_use]
@@ -945,6 +978,7 @@ where
             station.pending.push(PendingCandidate {
                 candidate_id: candidate.candidate_id.clone(),
                 first_crossing_index: crossing.onset.first_crossing_index,
+                first_crossing_utc: crossing.first_crossing_utc,
                 sample_rate_hz: f64::from(rate_hz),
             });
             outcome.candidates.push(candidate);
@@ -1168,9 +1202,20 @@ where
                 })
             });
 
+            let episode = station.history.filter(|episode| {
+                episode.includes(
+                    candidate.first_crossing_utc,
+                    self.config.phase_history_window_nanos,
+                )
+            });
+            let history = episode.map_or(ArrivalHistory::First, |episode| {
+                ArrivalHistory::Subsequent {
+                    previous_onset_index: episode.previous_onset_index,
+                }
+            });
             let determination = determine(
                 &self.config,
-                station.history,
+                history,
                 polarization,
                 refinement,
                 evolution,
@@ -1183,7 +1228,7 @@ where
                             candidate_id: candidate.candidate_id.clone(),
                             family: determination.family,
                             picker: determination.picker,
-                            previous_onset_index: match station.history {
+                            previous_onset_index: match history {
                                 ArrivalHistory::First => None,
                                 ArrivalHistory::Subsequent {
                                     previous_onset_index,
@@ -1224,9 +1269,11 @@ where
                         &determination,
                         &self.config.refinement,
                     ));
-                    station.history = ArrivalHistory::Subsequent {
+                    station.history = Some(ArrivalEpisode {
+                        first_onset_utc: episode
+                            .map_or(onset_utc, |episode| episode.first_onset_utc),
                         previous_onset_index: determination.refinement.onset_index,
-                    };
+                    });
                 }
                 Err(refusal) => {
                     if let Some(diagnostics) = diagnostics.as_mut() {
@@ -1471,7 +1518,7 @@ impl<D: CandidateDetector> StationState<D> {
             sample_rate_hz: None,
             unit: None,
             metadata_epoch: None,
-            history: ArrivalHistory::First,
+            history: None,
             pending: Vec::new(),
             last_reset: FrameResetReason::FirstFrame,
         })
@@ -1549,7 +1596,7 @@ impl<D: CandidateDetector> StationState<D> {
         // The arrival history resets with the state: after a discontinuity the
         // next arrival is the first one this stream has seen, which is what
         // makes it eligible to be a P again.
-        self.history = ArrivalHistory::First;
+        self.history = None;
         self.last_reset = reason;
     }
 }
@@ -1866,9 +1913,27 @@ fn bump(value: &mut u64) -> Result<(), StationError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EnergyRing, StationError, candidate_identity, precision_limits};
+    use super::{ArrivalEpisode, EnergyRing, StationError, candidate_identity, precision_limits};
     use eew_detect::StreamIdentity;
     use eew_domain::UtcTimestamp;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn arrival_history_uses_a_half_open_window_from_the_first_onset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let origin = 1_500_000_000_000_000_000_i64;
+        let end = origin + 60_000_000_000;
+        let window = NonZeroU64::new(60_000_000_000);
+        let episode = ArrivalEpisode {
+            first_onset_utc: UtcTimestamp::from_unix_nanos(origin)?,
+            previous_onset_index: 2_900,
+        };
+        assert!(episode.includes(UtcTimestamp::from_unix_nanos(end - 1)?, window));
+        assert!(!episode.includes(UtcTimestamp::from_unix_nanos(end)?, window));
+        assert!(!episode.includes(UtcTimestamp::from_unix_nanos(end + 1)?, window));
+        assert!(episode.includes(UtcTimestamp::from_unix_nanos(end + 1)?, None));
+        Ok(())
+    }
 
     #[test]
     fn determination_retains_actual_terminal_paths_and_all_supported_families() {
