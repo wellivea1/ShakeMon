@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ProductError,
-    geometry::{GeoPoint, slant_distance_km},
+    geometry::{GeoPoint, great_circle_km, slant_distance_km},
     grid::Grid,
     rupture::FaultPatch,
 };
@@ -106,7 +106,22 @@ impl VelocityModel {
     /// This reference calculation does not represent regional crustal structure.
     #[must_use]
     pub fn travel_time_s(&self, phase: Phase, source: &GeoPoint, receiver: &GeoPoint) -> f64 {
-        slant_distance_km(source, receiver) / self.velocity(phase)
+        self.travel_time_for_surface_arc_s(
+            phase,
+            great_circle_km(source, receiver),
+            receiver.depth_km() - source.depth_km(),
+        )
+    }
+
+    /// Nominal duration given a known great-circle arc and a signed depth difference in km.
+    #[must_use]
+    pub fn travel_time_for_surface_arc_s(
+        &self,
+        phase: Phase,
+        surface_arc_km: f64,
+        depth_difference_km: f64,
+    ) -> f64 {
+        surface_arc_km.hypot(depth_difference_km) / self.velocity(phase)
     }
 
     /// Conditional fast/nominal/slow arrivals at one receiver. These model

@@ -215,13 +215,15 @@ fn inferred_origins(
         if *evaluations > config.maximum_evaluations {
             return Err(SourceError::CapacityExceeded);
         }
-        if great_circle_km(&position, &observation.receiver) > config.maximum_distance_km {
+        let surface_arc_km = great_circle_km(&position, &observation.receiver);
+        if surface_arc_km > config.maximum_distance_km {
             continue;
         }
-        let travel =
-            config
-                .model
-                .travel_time_s(observation.phase, &position, &observation.receiver);
+        let travel = config.model.travel_time_for_surface_arc_s(
+            observation.phase,
+            surface_arc_km,
+            observation.receiver.depth_km() - position.depth_km(),
+        );
         let inferred = relative_seconds(observation.onset_utc, anchor) - travel;
         if !inferred.is_finite() {
             return Err(SourceError::InvalidObservation("non-finite travel time"));
@@ -242,10 +244,13 @@ fn consensus(
     config: &SourceConfig,
 ) -> Option<Candidate> {
     let mut best = None;
-    for start in 0..origins.len() {
-        let end = origins.partition_point(|entry| {
-            entry.0 <= origins[start].0 + 2.0 * config.residual_tolerance_s
-        });
+    let last_start = origins.len().checked_sub(config.minimum_stations)?;
+    for start in 0..=last_start {
+        let limit = origins[start].0 + 2.0 * config.residual_tolerance_s;
+        let end = start + origins[start..].partition_point(|entry| entry.0 <= limit);
+        if end - start < config.minimum_stations {
+            continue;
+        }
         let middle = (origins[start].0 + origins[end - 1].0) / 2.0;
         let mut chosen: BTreeMap<(&str, &str), (f64, usize)> = BTreeMap::new();
         for &(origin, index) in &origins[start..end] {
@@ -258,13 +263,14 @@ fn consensus(
                 chosen.insert(key, (origin, index));
             }
         }
+        // Map values remain in station/phase order when a residual is removed.
         let mut selected: Vec<_> = chosen.into_values().collect();
         loop {
             let stations = selected
-                .iter()
-                .map(|&(_, index)| observations[index].station_id.as_str())
-                .collect::<BTreeSet<_>>()
-                .len();
+                .chunk_by(|&(_, left), &(_, right)| {
+                    observations[left].station_id == observations[right].station_id
+                })
+                .count();
             if stations < config.minimum_stations {
                 break;
             }
@@ -345,7 +351,8 @@ fn exploration_seed(
     minimum_stations: usize,
 ) -> Option<ExplorationSeed> {
     let mut best = None;
-    for start in 0..origins.len() {
+    let last_start = origins.len().checked_sub(minimum_stations)?;
+    for start in 0..=last_start {
         let mut stations = BTreeSet::new();
         let mut end = start;
         while end < origins.len() && stations.len() < minimum_stations {
