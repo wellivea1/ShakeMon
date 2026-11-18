@@ -45,12 +45,26 @@ impl ProjectionCache {
         });
         let time_valid = self.checked_at.is_some_and(|at| now >= at)
             && self.refresh_at.is_none_or(|at| now < at);
+        let same_stream = self.input.as_ref().is_some_and(|prior| {
+            prior.mode == backend.mode
+                && prior.stream_epoch == backend.stream_epoch
+                && prior.service_instance_id == backend.service_instance_id
+        });
         self.input = Some(Arc::clone(backend));
         self.checked_at = Some(now);
         if unchanged && time_valid {
             return false;
         }
+        let selected = projected.map_source.take();
         *projected = Projected::from_backend(backend, now);
+        if same_stream {
+            projected.map_source = selected.filter(|id| {
+                projected
+                    .source_predictions()
+                    .iter()
+                    .any(|p| &p.payload.source.product_id == id)
+            });
+        }
         self.refresh_at = live::next_repaint_after(backend, now)
             .map(|delay| now.checked_add(delay).unwrap_or(now));
         // Checked same-process arithmetic still withholds values at overflow.

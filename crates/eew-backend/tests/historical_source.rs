@@ -368,6 +368,11 @@ fn backend_publishes_computed_source_at_modeled_availability_then_expires()
 #[test]
 fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
 -> Result<(), Box<dyn Error>> {
+    check_reference_replay(false)?;
+    check_reference_replay(true)
+}
+
+fn check_reference_replay(model_footprint: bool) -> Result<(), Box<dyn Error>> {
     use eew_products::source_prediction::{
         DistanceBasis, FIELD_SCHEMA, FaultStyle, FieldConfig, MODEL_ID, ReferenceSiteScenario,
         Region, SourcePredictionField, UnavailableReason,
@@ -380,7 +385,7 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         .ok_or("source config")?
         .ground_motion = Some(FieldConfig {
         model_id: MODEL_ID.to_owned(),
-        grid: Grid::new(
+        grid: Some(Grid::new(
             "native-reference-scenario",
             34.5,
             35.5,
@@ -388,7 +393,7 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
             -117.5,
             2,
             2,
-        )?,
+        )?),
         region: Region::WesternNorthAmericaActiveShallowCrust,
         fault_style: FaultStyle::Unspecified,
         distance_basis: DistanceBasis::PointSurfaceProjectionScenario,
@@ -409,7 +414,14 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         distance_basis:
             eew_products::source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
     });
-    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut input = serde_json::to_value(&descriptor)?;
+    if model_footprint {
+        input["source_development"]["ground_motion"]
+            .as_object_mut()
+            .ok_or("model request")?
+            .remove("grid");
+    }
+    fs::write(&path, serde_json::to_vec(&input)?)?;
     let mut service = service()?;
     let opened = service.handle(&command(
         &service,
@@ -509,7 +521,10 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         assert_eq!(child.revision, parent.revision);
         assert_eq!(child.created_utc, parent.created_utc);
         assert_eq!(child.expiry_utc, parent.expiry_utc);
-        assert_eq!(field.config.grid.rows(), 2);
+        assert_eq!(
+            field.config.grid.rows(),
+            if model_footprint { 1 } else { 2 }
+        );
         assert!(field.cells.iter().all(|c| c.prediction.is_none()
             && c.unavailable_reason == Some(UnavailableReason::IncompatibleMagnitude)));
     }

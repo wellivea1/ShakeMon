@@ -137,13 +137,24 @@ regional calibration and operational qualification remain open.
 
 An optional `ground_motion` inside either historical source configuration enables
 named original Boore–Atkinson (2008) reference scenarios for PGA, PGV and up to
-three published SA periods. It requires an explicit WNA active-crust region,
-fault style, grid (at most 256 cells), `point_surface_projection_scenario`
-distance basis and labelled uniform `reference_site` Vs30 scenario. The model
-accepts full Mw 5–8, distance below 200 km and Vs30 180–<1300 m/s; native ML,
-lower bounds, unknown geometry and incompatible inputs yield unavailable cells.
-The existing waveform ML estimate is retained unchanged, so it does not supply
-Mw for this model. Prediction children retain the original source revision,
+three published SA periods. It requires an explicit WNA active-crust region, fault style, `point_surface_projection_scenario` distance basis and labelled uniform `reference_site` Vs30 scenario.
+
+Omit `ground_motion.grid` to compute the full model footprint for each located, eligible source. On every revision the backend encloses the spherical footprint around the current epicentre, adds a margin where the regional coordinate system permits, and evaluates a 15 × 15 native grid. This includes the epicentre and fits the released 256-cell budget. A supplied `ground_motion.grid` requests the original fixed spatial scenario. The location-search grid remains independent. Example model request:
+
+```json
+{
+  "model_id": "boore-atkinson-2008-original-usgs-reference/1",
+  "region": "western_north_america_active_shallow_crust",
+  "fault_style": "unspecified",
+  "distance_basis": "point_surface_projection_scenario",
+  "reference_site": { "vs30_mps": 760.0, "label": "uniform reference rock scenario" },
+  "selected_sa_periods_s": []
+}
+```
+
+For the admitted point scenario, the original model accepts Mw 5–8, a surface-projection distance below 200 km and Vs30 from 180 to below 1300 m/s. Earthquake magnitude changes the predicted amplitudes throughout that footprint. Local ML, lower bounds, unsupported geometry and withdrawn sources yield unavailable cells. The source estimates available from the current waveform pipeline do not provide Mw for this model. The regional grid profile cannot wrap the antimeridian or represent a pole-spanning footprint. The native regional camera supports latitudes through 85°.
+
+Prediction children retain the original source revision,
 payload hash, lease and cancellation; the console shows native-grid medians,
 conditional model scatter and unknown total uncertainty. SA remains available
 in textual inspection. These whole-event GMRotI50 scenarios are separate from

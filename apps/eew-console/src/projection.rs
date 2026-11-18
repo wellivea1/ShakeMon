@@ -153,6 +153,8 @@ impl<T> SiteProduct<T> {
 /// of U0: the drawing code did not need to change to stop being a producer.
 #[derive(Clone, Debug, Default)]
 pub struct Projected {
+    /// Explicit user choice for the scalar map, keyed to the earthquake across revisions.
+    pub(super) map_source: Option<String>,
     backend_mode: Option<eew_protocol::BackendMode>,
     grid: Option<Grid>,
     patches: Vec<FaultPatch>,
@@ -1608,12 +1610,34 @@ impl Projected {
             .find(|f| measure.legacy_unit_scale(&f.measure, &f.units).is_some())
     }
 
+    pub(crate) fn map_prefers_direct(&self) -> bool {
+        self.map_source.is_none() && !self.direct_nowcasts.is_empty()
+    }
+
+    pub(crate) fn map_prediction(
+        &self,
+        measure: eew_viz::ramp::Measure,
+    ) -> Option<&eew_products::source_prediction::SourcePredictionField> {
+        if let Some(id) = &self.map_source {
+            let measure = match measure {
+                eew_viz::ramp::Measure::Pga => eew_products::source_prediction::Measure::Pga,
+                eew_viz::ramp::Measure::Pgv => eew_products::source_prediction::Measure::Pgv,
+            };
+            self.source_predictions
+                .iter()
+                .map(|p| &p.payload)
+                .find(|p| p.source.product_id == *id && p.measure == measure)
+        } else {
+            self.source_prediction(measure)
+        }
+    }
+
     /// The preferred published field for this measure, in the same order as the renderer.
     pub fn map_field_info(
         &self,
         measure: eew_viz::ramp::Measure,
     ) -> Option<(ProductKind, &Grid, &str, &str)> {
-        if !self.direct_nowcasts.is_empty() {
+        if self.map_prefers_direct() {
             self.direct_nowcast(measure).map(|f| {
                 (
                     ProductKind::DirectObservedNowcast,
@@ -1622,13 +1646,15 @@ impl Projected {
                     f.qualification.as_str(),
                 )
             })
-        } else if let Some(f) = self.source_prediction(measure) {
+        } else if let Some(f) = self.map_prediction(measure) {
             Some((
                 ProductKind::SourcePrediction,
                 &f.config.grid,
                 f.product_id.as_str(),
                 f.qualification.as_str(),
             ))
+        } else if self.map_source.is_some() {
+            None
         } else {
             self.legacy_motion_for(measure).map(|f| {
                 (
@@ -1651,12 +1677,14 @@ impl Projected {
 
     /// Number of published numeric cells in the selected field.
     pub fn numeric_cells(&self, measure: eew_viz::ramp::Measure) -> usize {
-        if !self.direct_nowcasts.is_empty() {
+        if self.map_prefers_direct() {
             self.direct_nowcast(measure).map_or(0, |f| {
                 f.cells.iter().filter(|c| c.value_si.is_some()).count()
             })
-        } else if let Some(f) = self.source_prediction(measure) {
+        } else if let Some(f) = self.map_prediction(measure) {
             f.cells.iter().filter(|c| c.prediction.is_some()).count()
+        } else if self.map_source.is_some() {
+            0
         } else {
             self.legacy_motion_for(measure).map_or(0, |f| {
                 f.quality
@@ -1670,7 +1698,7 @@ impl Projected {
     /// The kind the map is painting, when there is one.
     #[must_use]
     pub fn dominant(&self) -> Option<ProductKind> {
-        if !self.direct_nowcasts.is_empty() {
+        if self.map_prefers_direct() {
             Some(ProductKind::DirectObservedNowcast)
         } else if !self.source_predictions.is_empty() {
             Some(ProductKind::SourcePrediction)
@@ -2858,6 +2886,49 @@ mod tests {
         fields.extend(intensity_fields.iter().cloned());
         let projected = Projected::from_envelopes(&fields);
         assert_eq!(projected.source_predictions().len(), 5);
+        // A second earthquake has its own model extent even when the first
+        // remains in the snapshot. Choosing it must change every map lookup.
+        let mut second = source.clone();
+        second.product_id = "event.second.source".to_owned();
+        second.geometry = SourceGeometry::PointSource {
+            hypocenter: GeoPoint::new(38.2, -122.3, 8.0)?,
+        };
+        let mut raw = serde_json::to_value(&config)?;
+        raw.as_object_mut()
+            .ok_or("forecast request")?
+            .remove("grid");
+        let req = serde_json::from_value(raw)?;
+        let resolved =
+            eew_source::ground_motion::resolve_field_config(&req, &second, &config.grid)?;
+        let second_field = eew_source::ground_motion::predict_field(
+            &resolved,
+            &second,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            source_prediction::Measure::Pga,
+        )?;
+        let mut item = fields[0].clone();
+        item.product_id = id(&second_field.product_id);
+        item.lineage[0].id = id(&format!("{}:1", second.product_id));
+        item.payload = serde_json::to_value(&second_field)?;
+        let mut both = fields.clone();
+        both.push(item);
+        let mut selected = Projected::from_envelopes(&both);
+        selected.map_source = Some(second.product_id.clone());
+        let (_, selected_grid, product, _) = selected
+            .map_field_info(Measure::Pga)
+            .ok_or("selected PGA")?;
+        assert_eq!(product, second_field.product_id);
+        assert_eq!(selected_grid, &resolved.grid);
+        assert_eq!(selected.inspection_grid(Measure::Pga), Some(&resolved.grid));
+        assert_eq!(
+            crate::scene::map_bounds(&selected)?,
+            Some(eew_viz::camera::GeographicBounds::from_grid(
+                &resolved.grid
+            )?)
+        );
+        assert!(selected.map_field_info(Measure::Pgv).is_none());
+
         assert_eq!(projected.source_intensities().len(), 2);
         assert!(projected.source_intensities().iter().all(|p| {
             p.payload

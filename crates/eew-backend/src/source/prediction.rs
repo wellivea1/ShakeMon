@@ -2,7 +2,7 @@
 use super::error;
 use crate::{BackendError, scenario::ScheduledProduct};
 use eew_products::{
-    source_prediction::{COEFFICIENT_BITS_SHA256, FIELD_SCHEMA, FieldConfig, MODEL_ID},
+    source_prediction::{COEFFICIENT_BITS_SHA256, FIELD_SCHEMA, FieldRequest, MODEL_ID},
     source_v2::SourceRevisionV2,
 };
 use eew_protocol::{LineageKind, ProductKind, Sha256Hex};
@@ -10,8 +10,9 @@ use sha2::{Digest, Sha256};
 
 pub(super) fn children(
     parent: &ScheduledProduct,
-    config: &FieldConfig,
+    request: &FieldRequest,
     source: &SourceRevisionV2,
+    source_search: &eew_products::grid::Grid,
     intensity_config: Option<&eew_products::source_intensity::FieldConfig>,
 ) -> Result<Vec<ScheduledProduct>, BackendError> {
     if parent.envelope.payload_schema_version != SourceRevisionV2::SCHEMA
@@ -22,14 +23,20 @@ pub(super) fn children(
             "prediction parent does not match the original source payload",
         ));
     }
+    let config = eew_source::ground_motion::resolve_field_config(request, source, source_search)
+        .map_err(error)?;
     let source_hash = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&parent.envelope.payload).map_err(error)?)
     );
     let mut hash = Sha256::new();
-    hash.update(b"eew-source-prediction-consumed-config/1\0");
+    if request.grid.is_some() {
+        hash.update(b"eew-source-prediction-consumed-config/1\0");
+    } else {
+        hash.update(b"eew-source-prediction-model-footprint/1\0");
+    }
     hash.update(COEFFICIENT_BITS_SHA256.as_bytes());
-    hash.update(serde_json::to_vec(config).map_err(error)?);
+    hash.update(serde_json::to_vec(&config).map_err(error)?);
     let config_hash = format!("{:x}", hash.finalize());
     let mut producer = parent.envelope.producer.clone();
     producer.component = "eew-backend/source-prediction-reference".to_owned();
@@ -44,7 +51,7 @@ pub(super) fn children(
     let mut output = Vec::new();
     for measure in config.measures() {
         let field = eew_source::ground_motion::predict_field(
-            config,
+            &config,
             source,
             &source_hash,
             &config_hash,

@@ -47,7 +47,7 @@ const QUALIFICATION: &str = "uncalibrated development constant-velocity fit; fix
 pub struct HistoricalSourceConfig {
     /// Opt-in named conditional reference model; native ML remains unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ground_motion: Option<eew_products::source_prediction::FieldConfig>,
+    pub ground_motion: Option<eew_products::source_prediction::FieldRequest>,
     /// Separate opt-in component-aware California GMICE consumer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intensity: Option<eew_products::source_intensity::FieldConfig>,
@@ -63,7 +63,11 @@ impl HistoricalSourceConfig {
     pub fn validate(&self) -> Result<(), eew_source::SourceError> {
         self.fitting.validate()?;
         if let Some(config) = &self.ground_motion {
-            config.validate().map_err(|_| {
+            let validation = match &config.grid {
+                Some(grid) => config.on_grid(grid.clone()).validate(),
+                None => config.validate_parameters(),
+            };
+            validation.map_err(|_| {
                 eew_source::SourceError::InvalidConfig("source prediction reference configuration")
             })?;
         }
@@ -858,6 +862,7 @@ impl<'a> Run<'a> {
                 &source_product,
                 config,
                 &source,
+                &self.config.fitting.grid,
                 self.config.intensity.as_ref(),
             )?
         } else {
@@ -1637,7 +1642,7 @@ mod tests {
         authored_source.qualification =
             "authored Mw publisher test; no natural inference".to_owned();
         authored.envelope.payload = serde_json::to_value(&authored_source)?;
-        let prediction_config: eew_products::source_prediction::FieldConfig =
+        let prediction_config: eew_products::source_prediction::FieldRequest =
             serde_json::from_value(serde_json::json!({
                 "model_id": eew_products::source_prediction::MODEL_ID,"grid": config.fitting.grid,
                 "region": "western_north_america_active_shallow_crust","fault_style": "unspecified",
@@ -1654,6 +1659,7 @@ mod tests {
             &authored,
             &prediction_config,
             &authored_source,
+            &config.fitting.grid,
             Some(&intensity_config),
         )?;
         assert_eq!(children.len(), 4);
@@ -1687,6 +1693,37 @@ mod tests {
             assert_eq!(child.at_ns, authored.at_ns);
             assert_eq!(child.operation, authored.operation);
             assert_eq!(child.envelope.created_utc, authored.envelope.created_utc);
+            assert_eq!(child.envelope.expiry_utc, authored.envelope.expiry_utc);
+        }
+        let adaptive = eew_products::source_prediction::FieldRequest {
+            grid: None,
+            ..prediction_config.clone()
+        };
+        let model_children = prediction::children(
+            &authored,
+            &adaptive,
+            &authored_source,
+            &config.fitting.grid,
+            Some(&intensity_config),
+        )?;
+        assert_eq!(model_children.len(), 4);
+        for child in model_children.iter().filter(|p| {
+            p.envelope.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
+        }) {
+            let field: eew_products::source_intensity::SourceIntensityField =
+                serde_json::from_value(child.envelope.payload.clone())?;
+            field.validate()?;
+            let original = model_children
+                .iter()
+                .find(|p| p.envelope.product_id.as_str() == field.input_prediction.product_id)
+                .ok_or("adaptive original prediction")?;
+            assert_eq!(
+                serde_json::to_value(&field.input_prediction)?,
+                original.envelope.payload
+            );
+            assert_eq!(field.cells.len(), 225);
+            assert!(field.cells.iter().any(|c| c.estimate.is_some()));
+            assert!(field.cells.iter().any(|c| c.estimate.is_none()));
             assert_eq!(child.envelope.expiry_utc, authored.envelope.expiry_utc);
         }
         let parent = run

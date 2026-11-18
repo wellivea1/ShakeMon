@@ -120,6 +120,13 @@ pub fn fitted_camera(
 /// original motion positions. Padding is only camera whitespace, never a
 /// product grid, support radius or measured position uncertainty.
 pub(crate) fn map_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, CameraError> {
+    if projected.map_source.is_some()
+        && let Some(field) = projected
+            .map_prediction(Measure::Pga)
+            .or_else(|| projected.map_prediction(Measure::Pgv))
+    {
+        return GeographicBounds::from_grid(&field.config.grid).map(Some);
+    }
     let mut grids = projected.map_grids();
     let field = grids.next().map(GeographicBounds::from_grid).transpose()?;
     let mut points = projected
@@ -289,7 +296,16 @@ pub fn inspect(
         motions: &motions,
         dominant: projected.dominant()?,
         stations: projected.stations(),
-        hypocenter: projected.hypocenter(),
+        hypocenter: if projected.dominant()
+            == Some(eew_products::ground_motion::ProductKind::SourcePrediction)
+        {
+            projected
+                .map_prediction(measure)
+                .and_then(|f| f.source.geometry.hypocenter())
+                .or_else(|| projected.hypocenter())
+        } else {
+            projected.hypocenter()
+        },
         patches: projected.patches(),
         clock_s,
         scenario: if projected.is_live_shadow() {
@@ -300,7 +316,9 @@ pub fn inspect(
     };
     let mut inspection = probe(&subject, &projection, focus.point, focus.hold)?;
     let clock_s = clock_s.unwrap_or(f64::NAN);
-    if let Some(frame) = projected.direct_nowcast(measure) {
+    if projected.map_prefers_direct()
+        && let Some(frame) = projected.direct_nowcast(measure)
+    {
         use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
         let cell = frame.cells.get(inspection.target.index)?;
         let elapsed = clock_s
@@ -366,9 +384,9 @@ pub fn inspect(
             });
         }
     }
-    if let Some(field) = projected.source_prediction(measure) {
+    if let Some(field) = projected.map_prediction(measure) {
         use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
-        if projected.direct_nowcasts().is_empty() {
+        if !projected.map_prefers_direct() {
             inspection.qualification = field.qualification.clone();
         }
         let compatible = eew_viz::inspect::same_geometry(grid, &field.config.grid);
@@ -399,7 +417,7 @@ pub fn inspect(
                     support_count: 0,
                     age_s: (clock_s - field.source.generated_time_s).max(0.0),
                     extrapolated: true,
-                    dominant: projected.direct_nowcasts().is_empty(),
+                    dominant: !projected.map_prefers_direct(),
                     qualification: format!(
                         "{}; unavailable {:?}",
                         field.qualification, cell.unavailable_reason
@@ -487,7 +505,8 @@ pub fn build_layers(
             show_age: options.layers.is_on(Layer::Age),
             ..FieldOptions::default()
         };
-        if let Some(frame) = projected.direct_nowcast(options.measure)
+        if projected.map_prefers_direct()
+            && let Some(frame) = projected.direct_nowcast(options.measure)
             && (clock_s.is_some() || frame.live_timing.is_some())
         {
             push_direct_motion_nowcast(
@@ -497,12 +516,13 @@ pub fn build_layers(
                 clock_s.unwrap_or(0.0),
                 &fields,
             );
-        } else if projected.direct_nowcasts().is_empty()
-            && let Some(field) = projected.source_prediction(options.measure)
+        } else if !projected.map_prefers_direct()
+            && let Some(field) = projected.map_prediction(options.measure)
             && let Some(clock_s) = clock_s
         {
             push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
-        } else if projected.direct_nowcasts().is_empty()
+        } else if projected.map_source.is_none()
+            && projected.direct_nowcasts().is_empty()
             && let Some(motion) = projected.legacy_motion_for(options.measure)
         {
             push_ground_motion_grid(&mut surface, &projection, motion, options.measure, &fields);

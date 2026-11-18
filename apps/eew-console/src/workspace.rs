@@ -305,6 +305,33 @@ impl Console {
             }
             return;
         }
+        let sources: std::collections::BTreeSet<_> = self
+            .projected
+            .source_predictions()
+            .iter()
+            .map(|p| p.payload.source.product_id.as_str())
+            .collect();
+        if sources.len() > 1
+            || (!sources.is_empty() && !self.projected.direct_nowcasts().is_empty())
+        {
+            section(ui, "Displayed map");
+            let mut selected = self.projected.map_source.clone();
+            egui::ComboBox::from_id_salt("map-earthquake")
+                .width(ui.available_width())
+                .selected_text(selected.as_deref().unwrap_or("Automatic"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, None, "Automatic");
+                    for id in &sources {
+                        ui.selectable_value(&mut selected, Some((*id).to_owned()), *id);
+                    }
+                });
+            if selected != self.projected.map_source {
+                self.projected.map_source = selected;
+                self.pinned = None;
+                self.field_pinned = None;
+                self.map_camera = None;
+            }
+        }
         section(ui, "Field selection");
         if field_ui::picker(ui, &self.projected, &mut self.selected_field) {
             self.field_pinned = None;
