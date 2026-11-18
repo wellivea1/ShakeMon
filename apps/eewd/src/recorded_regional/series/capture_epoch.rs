@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use eew_capture::{CaptureStorage, FilesystemCaptureStorage, verify_manifest_file};
+use eew_capture::{CaptureStorage, verify_manifest_file};
 use eew_domain::{MonotonicTimestamp, TransportSessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ pub(super) struct Epoch {
 
 pub(super) fn verify(
     config: &RecordedRegionalConfig,
-    storages: &BTreeMap<String, FilesystemCaptureStorage>,
+    storages: &BTreeMap<String, Box<dyn CaptureStorage>>,
     pins: &BTreeMap<String, Pin>,
     previous: &mut BTreeMap<String, Epoch>,
 ) -> Result<(Vec<Value>, BTreeSet<String>)> {
@@ -119,7 +119,7 @@ pub(super) fn verify(
         let mut first = None;
         let mut last = None;
         for delivery in &deliveries {
-            let verified = verify_manifest_file(storage, &delivery.manifest_file)?;
+            let verified = verify_manifest_file(storage.as_ref(), &delivery.manifest_file)?;
             let receipt = verified.receipt();
             let raw = verified.record().metadata();
             let identity = raw.identity();

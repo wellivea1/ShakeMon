@@ -11,6 +11,7 @@ mod nowcast;
 mod observed_policy;
 pub use observed_policy::replay_observed_policy;
 mod predecessor;
+pub(crate) mod raw_epochs;
 mod shadow;
 mod source;
 mod standby;
@@ -98,6 +99,8 @@ pub struct RegionalConfig {
     verified_journal_encoding: journal_segments::Encoding,
     #[serde(default)]
     verified_journal_maximum_epochs: Option<u8>,
+    #[serde(default)]
+    verified_raw_capture_epochs: Option<raw_epochs::Layout>,
     #[serde(default)]
     verified_source: Option<SourceSelection>,
     #[serde(default)]
@@ -1332,6 +1335,14 @@ fn prepare(
             originals.push(bytes);
         }
         let profile = ValidatedSeedLinkProvider::multiplexed_development(&configs, config.format)?;
+        if let Some(layout) = config.verified_raw_capture_epochs {
+            layout.validate(
+                configs[0]
+                    .capture_run_policy()
+                    .context("regional capture policy")?
+                    .max_records(),
+            )?;
+        }
         ensure!(
             !config.verified_buffered_capture || configs[0].channel_capacity() >= 2,
             "verified capture read-ahead requires at least two configured capture slots per connection"
@@ -1492,11 +1503,21 @@ fn prepare(
                 .verified_journal_encoding
                 .primary_selection(segment_bytes, config.verified_journal_maximum_epochs);
         }
+        if let Some(layout) = config.verified_raw_capture_epochs {
+            start["verified_raw_capture_epochs"] = serde_json::to_value(layout)?;
+        }
         persist(diagnostics.as_ref(), "start.json", &start)?;
-        let storage = Arc::new(checkpoint::OwnedStorage::new(
-            FilesystemCaptureStorage::new(configs[0].capture_directory())?,
-            authority.clone(),
-        ));
+        let raw_root = configs[0].capture_directory();
+        let storage = Arc::new(match config.verified_raw_capture_epochs {
+            Some(layout) => checkpoint::OwnedStorage::new(
+                raw_epochs::RawEpochStorage::create(raw_root, layout)?,
+                authority.clone(),
+            ),
+            None => checkpoint::OwnedStorage::new(
+                FilesystemCaptureStorage::new(raw_root)?,
+                authority.clone(),
+            ),
+        });
         prepared.push(PreparedConnection {
             id,
             configs,

@@ -321,6 +321,18 @@ monotonic wait for an observed persistence outcome. The capture journal records
 `verified_intake_waiting` with the current count, bytes and oldest pending age
 when the reader pauses at a reservation or slot limit.
 
+Set `"verified_raw_capture_epochs": {"records_per_epoch": 512, "maximum_epochs": 8}`
+to store a connection's original capture objects in successive directories
+starting at `raw/epoch-0000`. Each layout allows 1–4096 records per directory
+and 2–64 directories, with enough slots to cover each connection's registered
+record limit. The daemon verifies the complete chunk and manifest pairs in
+each full directory before it creates the next one. Receipt identities and
+transport sessions carry across directory boundaries, and station processing
+continues in order. The original run policy covers all directories together,
+including record and byte limits, free-space stops, duration, and reconnects.
+The recorded regional reader and cold checkpoint recovery use the layout
+retained in the original `start.json`.
+
 Station reference queues have the configured capacity, 1–64, plus at most one
 in-flight record per station. Two science slots run blocking work outside the
 async executor. Each physical station owns its processor, selected input cache,

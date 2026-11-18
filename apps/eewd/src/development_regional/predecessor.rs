@@ -9,8 +9,8 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
 use eew_capture::{
-    CaptureReceiptReference, FilesystemCaptureStorage, VerifiedCapture,
-    verify_capture_directory_bounded, verify_manifest_file,
+    CaptureReceiptReference, VerifiedCapture, verify_capture_directory_bounded,
+    verify_manifest_file,
 };
 use eew_core::{
     ComponentGroupKey, ComponentGroupRetirement, ConfigValidationContext, NormalizedWaveformRecord,
@@ -241,9 +241,9 @@ fn verify_raw(
         "frontier witness raw directory must be absolute"
     );
     let expected = receipt.clone().into_capture_receipt()?;
-    let storage = FilesystemCaptureStorage::open_existing(directory)
+    let storage = super::raw_epochs::open_recorded(directory)
         .context("frontier witness raw capture unavailable or corrupt")?;
-    let capture = verify_manifest_file(&storage, &expected.manifest_file)
+    let capture = verify_manifest_file(storage.as_ref(), &expected.manifest_file)
         .context("frontier witness raw capture unavailable or corrupt")?;
     ensure!(
         capture.receipt() == &expected,
@@ -780,8 +780,8 @@ pub(super) fn load(
                 .context("predecessor finite policy")?
                 .max_records(),
         )?;
-        let storage = FilesystemCaptureStorage::open_existing(original.capture_directory())?;
-        let captures = verify_capture_directory_bounded(&storage, maximum)?;
+        let storage = super::raw_epochs::open_recorded(original.capture_directory())?;
+        let captures = verify_capture_directory_bounded(storage.as_ref(), maximum)?;
         ensure!(
             summary.is_none_or(|summary| summary["read_back_verified_records"].as_u64()
                 == Some(captures.len() as u64)),
@@ -1103,8 +1103,8 @@ pub(super) fn retain_witnesses(
         {
             continue;
         }
-        let storage = FilesystemCaptureStorage::open_existing(&source.raw_directory)?;
-        for capture in verify_capture_directory_bounded(&storage, source.maximum)? {
+        let storage = super::raw_epochs::open_recorded(&source.raw_directory)?;
+        for capture in verify_capture_directory_bounded(storage.as_ref(), source.maximum)? {
             let Ok(record) =
                 normalize_verified_seedlink_capture(&capture, SeedLinkProtocol::V4, &snapshot_refs)
             else {

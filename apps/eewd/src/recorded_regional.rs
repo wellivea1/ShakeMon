@@ -25,7 +25,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use eew_capture::{FilesystemCaptureStorage, verify_manifest_file};
+use eew_capture::{CaptureStorage, verify_manifest_file};
 use eew_core::{ClockReading, ManualClock, SeedLinkIngressConnection};
 use eew_domain::{
     EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
@@ -286,13 +286,15 @@ impl RecordedRegionalConfig {
         load_snapshots(&self.metadata)
     }
 
-    fn capture_storages(&self) -> Result<BTreeMap<String, FilesystemCaptureStorage>> {
+    fn capture_storages(&self) -> Result<BTreeMap<String, Box<dyn CaptureStorage>>> {
         self.connections
             .iter()
             .map(|connection| {
                 Ok((
                     connection.id.clone(),
-                    FilesystemCaptureStorage::open_existing(&connection.capture_directory)?,
+                    crate::development_regional::raw_epochs::open_recorded(
+                        &connection.capture_directory,
+                    )?,
                 ))
             })
             .collect()
@@ -440,7 +442,7 @@ impl RecordedHost {
     fn deliver(
         &mut self,
         deliveries: &[Delivery],
-        storages: &BTreeMap<String, FilesystemCaptureStorage>,
+        storages: &BTreeMap<String, Box<dyn CaptureStorage>>,
         snapshots: &[AdmittedStationXmlSnapshot],
         output: &mut impl RecordOutput,
     ) -> Result<()> {
@@ -453,7 +455,7 @@ impl RecordedHost {
     fn deliver_one(
         &mut self,
         delivery: &Delivery,
-        storages: &BTreeMap<String, FilesystemCaptureStorage>,
+        storages: &BTreeMap<String, Box<dyn CaptureStorage>>,
         snapshots: &[AdmittedStationXmlSnapshot],
         output: &mut impl RecordOutput,
     ) -> Result<()> {
@@ -470,7 +472,7 @@ impl RecordedHost {
         let storage = storages
             .get(&delivery.connection)
             .context("validated capture root disappeared")?;
-        let verified = verify_manifest_file(storage, &delivery.manifest_file)?;
+        let verified = verify_manifest_file(storage.as_ref(), &delivery.manifest_file)?;
         ensure!(
             verified.receipt().manifest_sha256 == delivery.manifest_sha256,
             "capture manifest SHA-256 differs from the descriptor"

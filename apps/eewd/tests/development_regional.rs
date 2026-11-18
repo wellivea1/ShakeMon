@@ -748,31 +748,37 @@ async fn killed_daemon_renews_the_confirmed_standby_before_warming() -> Result<(
 #[tokio::test]
 async fn killed_daemon_recovers_confirmed_prefix_and_withholds_unknown_raw_tail()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, false, false, RecoveryJournal::Plain).await
+    interrupted_checkpoint_case(2, false, false, RecoveryJournal::Plain, false).await
+}
+
+#[tokio::test]
+async fn killed_raw_epoch_daemon_restores_checkpoint_and_withholds_unknown_tail()
+-> Result<(), Box<dyn Error>> {
+    interrupted_checkpoint_case(2, false, true, RecoveryJournal::Plain, true).await
 }
 
 #[tokio::test]
 async fn an_initial_checkpoint_never_declares_unprocessed_input_finalized()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(0, false, false, RecoveryJournal::Plain).await
+    interrupted_checkpoint_case(0, false, false, RecoveryJournal::Plain, false).await
 }
 
 #[tokio::test]
 async fn prefix_capture_without_native_confirmation_stays_unknown_across_a_finalized_successor()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, true, true, RecoveryJournal::Plain).await
+    interrupted_checkpoint_case(2, true, true, RecoveryJournal::Plain, false).await
 }
 
 #[tokio::test]
 async fn killed_segmented_daemon_recovers_only_pinned_progress_across_a_finalized_successor()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, false, true, RecoveryJournal::Segmented).await
+    interrupted_checkpoint_case(2, false, true, RecoveryJournal::Segmented, false).await
 }
 
 #[tokio::test]
 async fn killed_gzip_daemon_verifies_sealed_members_and_recovers_unknown_tails()
 -> Result<(), Box<dyn Error>> {
-    interrupted_checkpoint_case(2, false, true, RecoveryJournal::Gzip).await
+    interrupted_checkpoint_case(2, false, true, RecoveryJournal::Gzip, false).await
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -787,6 +793,7 @@ async fn interrupted_checkpoint_case(
     pending_prefix: bool,
     quiet_successor: bool,
     journal: RecoveryJournal,
+    raw_epochs: bool,
 ) -> Result<(), Box<dyn Error>> {
     let gzip = journal == RecoveryJournal::Gzip;
     let segment_bytes = (journal != RecoveryJournal::Plain).then_some(64 * 1024);
@@ -794,9 +801,14 @@ async fn interrupted_checkpoint_case(
     let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
     let b = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
     let original = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
-    if gzip {
+    if gzip || raw_epochs {
         let mut cfg: Value = serde_json::from_slice(&fs::read(&original)?)?;
-        cfg["verified_journal_encoding"] = json!("gzip");
+        if gzip {
+            cfg["verified_journal_encoding"] = json!("gzip");
+        }
+        if raw_epochs {
+            cfg["verified_raw_capture_epochs"] = json!({"records_per_epoch":8,"maximum_epochs":8});
+        }
         fs::write(&original, serde_json::to_vec(&cfg)?)?;
     }
     replace_profile_limits(&original, "max_records = 18", "max_records = 64")?;
@@ -888,11 +900,19 @@ async fn interrupted_checkpoint_case(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         let complete = ["a", "b"].iter().all(|connection| {
-            FilesystemCaptureStorage::open_existing(
-                root.path().join(format!("runs/{connection}/raw")),
-            )
-            .and_then(|storage| verify_capture_directory(&storage))
-            .is_ok_and(|captures| captures.len() == 21)
+            let raw = root.path().join(format!("runs/{connection}/raw"));
+            let verified_count = |path, expected| {
+                FilesystemCaptureStorage::open_existing(path)
+                    .and_then(|storage| verify_capture_directory(&storage))
+                    .is_ok_and(|captures| captures.len() == expected)
+            };
+            if raw_epochs {
+                verified_count(raw.join("epoch-0000"), 8)
+                    && verified_count(raw.join("epoch-0001"), 8)
+                    && verified_count(raw.join("epoch-0002"), 5)
+            } else {
+                verified_count(raw, 21)
+            }
         });
         if complete {
             break;
@@ -2927,16 +2947,25 @@ async fn wait_for_station_motion(journal: &Path, stations: &[&str]) -> Result<()
 
 #[tokio::test]
 async fn a_station_finishes_before_an_unrelated_provider_stops() -> Result<(), Box<dyn Error>> {
-    check_independent_provider_retirement(false).await
+    check_independent_provider_retirement(false, false).await
 }
 
 #[tokio::test]
 async fn verified_capture_read_ahead_preserves_regional_checkpoint_and_station_closure()
 -> Result<(), Box<dyn Error>> {
-    check_independent_provider_retirement(true).await
+    check_independent_provider_retirement(true, false).await
 }
 
-async fn check_independent_provider_retirement(buffered: bool) -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn raw_epoch_rotation_preserves_one_capture_budget_and_closed_station_state()
+-> Result<(), Box<dyn Error>> {
+    check_independent_provider_retirement(true, true).await
+}
+
+async fn check_independent_provider_retirement(
+    buffered: bool,
+    raw_epochs: bool,
+) -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
 
     let root = TempDir::new()?;
@@ -2961,6 +2990,10 @@ async fn check_independent_provider_retirement(buffered: bool) -> Result<(), Box
     if buffered {
         let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
         config["verified_buffered_capture"] = json!(true);
+        if raw_epochs {
+            config["verified_raw_capture_epochs"] =
+                json!({"records_per_epoch":2,"maximum_epochs":3});
+        }
         fs::write(&path, serde_json::to_vec(&config)?)?;
     }
     let journal = root.path().join("runs/a/regional.jsonl");
@@ -3047,6 +3080,41 @@ async fn check_independent_provider_retirement(buffered: bool) -> Result<(), Box
             "registered_record_limit"
         );
         assert_eq!(connection["read_back_verified_records"], 6);
+        if raw_epochs {
+            let id = connection["connection"]
+                .as_str()
+                .ok_or("connection identity")?;
+            assert_eq!(connection["observations"]["connection_attempts"], 1);
+            assert_eq!(
+                connection["acquisition"]["registered_run_policy"]["max_records"],
+                6
+            );
+            let owned = root.path().join("runs").join(id);
+            let start: Value = serde_json::from_slice(&fs::read(owned.join("start.json"))?)?;
+            assert_eq!(
+                start["verified_raw_capture_epochs"],
+                json!({"records_per_epoch":2,"maximum_epochs":3})
+            );
+            let mut sessions = std::collections::BTreeSet::new();
+            let mut verified_bytes = 0;
+            for index in 0..3 {
+                let raw = FilesystemCaptureStorage::open_existing(
+                    owned.join("raw").join(format!("epoch-{index:04}")),
+                )?;
+                let verified = eew_capture::verify_capture_directory_bounded(&raw, 2)?;
+                assert_eq!(verified.len(), 2);
+                verified_bytes +=
+                    eew_capture::CaptureStorageMonitor::snapshot(&raw)?.finalized_bytes();
+                for capture in verified {
+                    sessions.insert(capture.record().metadata().identity().session().clone());
+                }
+            }
+            assert_eq!(sessions.len(), 1);
+            assert!(!owned.join("raw/epoch-0003").exists());
+            assert_eq!(connection["acquisition"]["finalized_file_count"], 12);
+            assert_eq!(connection["acquisition"]["finalized_bytes"], verified_bytes);
+            assert_eq!(connection["acquisition"]["temporary_file_count"], 0);
+        }
         if buffered {
             let intake = &connection["acquisition"]["verified_intake"];
             assert_eq!(intake["pending_limit"], 4);
@@ -4069,5 +4137,41 @@ async fn changed_or_disabled_original_profiles_are_refused_before_reservation_an
                 .is_err()
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn insufficient_raw_epoch_capacity_is_refused_before_reservation_and_contact()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["verified_raw_capture_epochs"] = json!({"records_per_epoch":2,"maximum_epochs":2});
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let error = eewd::development_regional::run(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+    )
+    .await
+    .expect_err("raw epoch layout must cover the registered record limit");
+    assert!(
+        error
+            .to_string()
+            .contains("does not cover the original capture record bound")
+    );
+    assert!(!root.path().join("runs/a").exists());
+    assert!(!root.path().join("runs/b").exists());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
     Ok(())
 }

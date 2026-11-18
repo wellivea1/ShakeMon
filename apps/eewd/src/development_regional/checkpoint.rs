@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eew_capture::{
     CaptureError, CaptureReceiptReference, CaptureStorage, CaptureStorageIdentity,
-    CaptureStorageMonitor, CaptureStorageSnapshot, FilesystemCaptureStorage,
+    CaptureStorageMonitor, CaptureStorageSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -50,14 +50,20 @@ pub(super) fn acquire_owner(root: &Path, create: bool) -> Result<Arc<File>> {
 /// An asynchronous raw or diagnostic write retains the authority's leases even
 /// if its awaiting controller is cancelled or reports an unknown drain outcome.
 pub(super) struct OwnedStorage {
-    inner: FilesystemCaptureStorage,
+    inner: Box<dyn MonitoredStorage>,
     _authority: Arc<Authority>,
 }
 
+trait MonitoredStorage: CaptureStorage + CaptureStorageMonitor {}
+impl<S: CaptureStorage + CaptureStorageMonitor> MonitoredStorage for S {}
+
 impl OwnedStorage {
-    pub fn new(inner: FilesystemCaptureStorage, authority: Arc<Authority>) -> Self {
+    pub fn new(
+        inner: impl CaptureStorage + CaptureStorageMonitor + 'static,
+        authority: Arc<Authority>,
+    ) -> Self {
         Self {
-            inner,
+            inner: Box::new(inner),
             _authority: authority,
         }
     }
@@ -382,6 +388,7 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eew_capture::FilesystemCaptureStorage;
     use std::sync::{Mutex, mpsc};
 
     #[test]
