@@ -97,11 +97,13 @@ support exact projection replay from the retained station batches.
 
 Set `verified_direct_motion_interval_millis` in a live regional descriptor to
 collect several station batches for one projection. Use a value from 1
-through 500. The interval starts when the worker dequeues the first batch.
-The worker processes up to 64 batches in FIFO order at one measured cut and
-checks every batch against the existing two-second age ceiling. The 16
-pending slots and the 16 MiB shared payload budget also apply during
-collection. Without the option, the worker makes a projection per batch.
+through 500. The interval starts when the collector dequeues the first batch.
+The collector continues receiving station batches while the projector works.
+It hands off up to 64 batches in FIFO order at a time. At most one completed
+cut waits for the projector. The projector checks each batch against the
+two-second age ceiling. The input queue has 16 slots. The 16 MiB payload
+budget covers the queue and all collected cuts. Without the option, the
+worker makes a projection per batch.
 
 The direct-motion journal records each original batch digest and offer clock
 in `station_motion_input_batches`, with one digest for the full ordered input

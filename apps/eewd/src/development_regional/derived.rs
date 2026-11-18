@@ -28,6 +28,7 @@ use super::{
 
 const TASKS: usize = 16;
 pub(super) const MAX_PROJECTION_BATCHES: usize = 64;
+pub(super) const PENDING_PROJECTIONS: usize = 1;
 const INPUT_BYTES: usize = 16 * 1024 * 1024;
 const PRODUCTS_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
@@ -49,7 +50,8 @@ pub(super) trait Input: Send + 'static {
     }
 }
 
-#[derive(Serialize)]
+#[derive(serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ProjectionBatchIdentity {
     pub(super) offered_at: ClockReading,
     pub(super) sha256: Sha256Hex,
@@ -247,6 +249,14 @@ impl<Engine: Track> Run<Engine> {
             Engine::NAME,
         );
         let (dispatch, receiver) = Dispatch::channel(Engine::NAME, clock.clone());
+        let inbox = match projection_interval {
+            Some(interval) => Inbox::Projections(start_projection_collector(
+                receiver,
+                interval,
+                dispatch.status.clone(),
+            )?),
+            None => Inbox::Batches(receiver),
+        };
         let (complete, completed) = oneshot::channel();
         let worker = Worker {
             clock: clock.clone(),
@@ -257,12 +267,11 @@ impl<Engine: Track> Run<Engine> {
             processed: 0,
             admitted_products: 0,
             maximum_age: 0,
-            projection_interval,
         };
         thread::Builder::new()
             .name(format!("eew-regional-{}", Engine::NAME))
             .spawn(move || {
-                complete.send(worker.run(&receiver)).unwrap_or(());
+                complete.send(worker.run(&inbox)).unwrap_or(());
             })?;
         Ok(Self {
             dispatch,
@@ -322,7 +331,54 @@ struct Worker<Engine> {
     processed: u64,
     admitted_products: u64,
     maximum_age: u64,
-    projection_interval: Option<Duration>,
+}
+
+enum Inbox<Work> {
+    Batches(mpsc::Receiver<Batch<Work>>),
+    Projections(mpsc::Receiver<Vec<Batch<Work>>>),
+}
+
+enum PendingWork<Work> {
+    Batch(Batch<Work>),
+    Projection(Vec<Batch<Work>>),
+}
+
+impl<Work> Inbox<Work> {
+    fn receive(&self) -> Result<PendingWork<Work>, mpsc::RecvTimeoutError> {
+        match self {
+            Self::Batches(receiver) => receiver.recv_timeout(POLL).map(PendingWork::Batch),
+            Self::Projections(receiver) => receiver.recv_timeout(POLL).map(PendingWork::Projection),
+        }
+    }
+}
+
+fn start_projection_collector<Work: Send + 'static>(
+    receiver: mpsc::Receiver<Batch<Work>>,
+    interval: Duration,
+    status: Arc<Status>,
+) -> std::io::Result<mpsc::Receiver<Vec<Batch<Work>>>> {
+    let (send_projection, projections) = mpsc::sync_channel(PENDING_PROJECTIONS);
+    drop(
+        thread::Builder::new()
+            .name("eew-regional-direct-motion-collection".to_owned())
+            .spawn(move || {
+                while status.failure().is_none() {
+                    let first = match receiver.recv_timeout(POLL) {
+                        Ok(batch) => batch,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let cut = collect_projection(first, &receiver, interval);
+                    if let Err(error) = send_projection.try_send(cut) {
+                        if matches!(error, mpsc::TrySendError::Full(_)) {
+                            status.fail("regional direct-motion pending projections exceeded");
+                        }
+                        break;
+                    }
+                }
+            })?,
+    );
+    Ok(projections)
 }
 
 fn collect_projection<Work>(
@@ -347,7 +403,7 @@ fn collect_projection<Work>(
 }
 
 impl<Engine: Track> Worker<Engine> {
-    fn process(&mut self, receiver: &mpsc::Receiver<Batch<Engine::Input>>) -> Result<()> {
+    fn process(&mut self, inbox: &Inbox<Engine::Input>) -> Result<()> {
         loop {
             if self.status.failure().is_some()
                 || self.clock.authority.failure().is_some()
@@ -355,15 +411,14 @@ impl<Engine: Track> Worker<Engine> {
             {
                 return Ok(());
             }
-            let next = match receiver.recv_timeout(POLL) {
-                Ok(batch) => Some(batch),
+            let next = match inbox.receive() {
+                Ok(work) => Some(work),
                 Err(mpsc::RecvTimeoutError::Timeout) if !self.heads.is_empty() => None,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             };
-            match (self.projection_interval, next) {
-                (Some(interval), Some(first)) => {
-                    let mut batches = collect_projection(first, receiver, interval);
+            match next {
+                Some(PendingWork::Projection(mut batches)) => {
                     let reading = self.clock.now()?;
                     for batch in &batches {
                         self.observe_input_age(reading, batch.offered_at)?;
@@ -382,20 +437,20 @@ impl<Engine: Track> Worker<Engine> {
                     self.publish(products, Some(offered_at), None)?;
                     self.processed += u64::try_from(batches.len())?;
                 }
-                (_, next) => {
-                    if let Some(batch) = &next {
-                        self.observe_input_age(self.clock.now()?, batch.offered_at)?;
-                    } else {
-                        self.clock.now()?;
-                    }
-                    let work = next.as_ref().map(|batch| &batch.work);
-                    let products = self.engine.update(work, self.clock.as_ref())?;
+                Some(PendingWork::Batch(batch)) => {
+                    self.observe_input_age(self.clock.now()?, batch.offered_at)?;
+                    let products = self.engine.update(Some(&batch.work), self.clock.as_ref())?;
                     self.publish(
                         products,
-                        next.as_ref().map(|batch| batch.offered_at),
-                        work.and_then(Input::withdrawal_trigger),
+                        Some(batch.offered_at),
+                        batch.work.withdrawal_trigger(),
                     )?;
-                    self.processed += u64::from(next.is_some());
+                    self.processed += 1;
+                }
+                None => {
+                    self.clock.now()?;
+                    let products = self.engine.update(None, self.clock.as_ref())?;
+                    self.publish(products, None, None)?;
                 }
             }
         }
@@ -506,8 +561,8 @@ impl<Engine: Track> Worker<Engine> {
         Ok(())
     }
 
-    fn run(mut self, receiver: &mpsc::Receiver<Batch<Engine::Input>>) -> Value {
-        if let Err(error) = self.process(receiver) {
+    fn run(mut self, inbox: &Inbox<Engine::Input>) -> Value {
+        if let Err(error) = self.process(inbox) {
             self.status.fail(error.to_string());
         }
         let reading = self.clock.now().ok();
@@ -540,5 +595,44 @@ impl<Engine: Track> Worker<Engine> {
             "products":terminal,"projection":result,"warning_capability":false,
         }));
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eew_core::SystemClock;
+
+    #[test]
+    fn collector_accepts_more_than_the_staging_queue_while_a_projection_is_held() -> Result<()> {
+        let (offer, staging) = mpsc::sync_channel(TASKS);
+        let status = Arc::new(Status::default());
+        let cuts = start_projection_collector(staging, Duration::from_millis(500), status.clone())?;
+        let bytes = Arc::new(Semaphore::new(64));
+        let clock = SystemClock::new();
+        let work = |ordinal| -> Result<_> {
+            Ok(Batch {
+                work: ordinal,
+                offered_at: clock.now()?,
+                _bytes: bytes.clone().try_acquire_owned()?,
+            })
+        };
+        offer.send(work(0)?)?;
+        let first = cuts.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(first.len(), 1);
+        for ordinal in 1..=32 {
+            offer.send(work(ordinal)?)?;
+        }
+        drop(offer);
+        // The held first cut and the completed second cut still own each
+        // original budget permit until the projector releases them.
+        let second = cuts.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(
+            second.iter().map(|batch| batch.work).collect::<Vec<_>>(),
+            (1..=32).collect::<Vec<_>>()
+        );
+        assert_eq!(bytes.available_permits(), 31);
+        assert!(status.failure().is_none());
+        Ok(())
     }
 }

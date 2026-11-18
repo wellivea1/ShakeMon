@@ -3,7 +3,9 @@
 use super::{
     AuthorityClock, DIRECTORY, MAX_CUTS, MAX_OBJECT, MAX_PUBLICATION, PolicyOrigin, Worker, digest,
 };
-use crate::development_regional::{Authority, JournalSummary, MAX_RESULT_BYTES, journal_segments};
+use crate::development_regional::{
+    Authority, JournalSummary, MAX_RESULT_BYTES, derived, journal_segments, nowcast,
+};
 use crate::recorded_regional::read_bounded;
 use anyhow::{Context, Result, ensure};
 use eew_backend::{decision::BackendDecision, site::policy::HostObservedPolicy};
@@ -177,6 +179,7 @@ fn read_schedule(original: &Path, count: usize) -> Result<VecDeque<(OriginalCut,
 
 fn replay_grids(root: &Path, journal: &JournalSummary, schedule: &mut Schedule) -> Result<usize> {
     let mut header = false;
+    let mut grouped_projection = false;
     let mut batches = 0;
     let mut heads = BTreeMap::<OpaqueId, ProductEnvelope>::new();
     journal_segments::read_closed_derived(
@@ -188,6 +191,8 @@ fn replay_grids(root: &Path, journal: &JournalSummary, schedule: &mut Schedule) 
                     row["record_type"] == "header" && row["warning_capability"] == false,
                     "invalid direct-motion journal header"
                 );
+                grouped_projection =
+                    row["selection"]["projection_schedule"] == nowcast::PROJECTION_SCHEDULE;
                 header = true;
                 return Ok(());
             }
@@ -197,7 +202,9 @@ fn replay_grids(root: &Path, journal: &JournalSummary, schedule: &mut Schedule) 
                 "unexpected direct-motion update"
             );
             let products: Vec<ProductEnvelope> = serde_json::from_value(row["products"].take())?;
-            ensure!(!products.is_empty(), "invalid updated grid batch size");
+            if products.is_empty() {
+                return verify_input_only_projection(&row, grouped_projection);
+            }
             for product in products {
                 product.validate()?;
                 ensure!(
@@ -219,6 +226,34 @@ fn replay_grids(root: &Path, journal: &JournalSummary, schedule: &mut Schedule) 
     )?;
     ensure!(header, "missing grid journal header");
     Ok(batches)
+}
+
+fn verify_input_only_projection(row: &Value, grouped_projection: bool) -> Result<()> {
+    ensure!(grouped_projection, "invalid updated grid batch size");
+    let entries = row["station_motion_input_batches"]
+        .as_array()
+        .context("missing collected inputs")?;
+    ensure!(
+        (1..=derived::MAX_PROJECTION_BATCHES).contains(&entries.len()),
+        "invalid collected input count"
+    );
+    let _: Sha256Hex = serde_json::from_value(row["station_motion_batch_sha256"].clone())?;
+    let checked: ClockReading = serde_json::from_value(row["grid_input_check_clock"].clone())?;
+    let published: ClockReading = serde_json::from_value(row["processing_clock"].clone())?;
+    ensure!(
+        checked.monotonic <= published.monotonic,
+        "invalid collected input clocks"
+    );
+    let first: ClockReading = serde_json::from_value(row["station_admission_clock"].clone())?;
+    for (ordinal, entry) in entries.iter().enumerate() {
+        let batch: derived::ProjectionBatchIdentity = serde_json::from_value(entry.clone())?;
+        ensure!(
+            batch.offered_at.monotonic <= checked.monotonic
+                && (ordinal != 0 || batch.offered_at == first),
+            "invalid collected input clocks"
+        );
+    }
+    Ok(())
 }
 
 fn compare_file(fresh: &Path, original: &Path, name: &str, maximum: usize) -> Result<()> {
@@ -410,4 +445,28 @@ fn compare_replay(
         )?;
     }
     Ok(batches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_input_only_projection;
+    use serde_json::json;
+
+    #[test]
+    fn stopped_grid_replay_accepts_only_attested_input_only_cuts() {
+        let mut row = json!({
+            "station_admission_clock":{"monotonic":1,"utc":1},
+            "grid_input_check_clock":{"monotonic":2,"utc":2},
+            "processing_clock":{"monotonic":3,"utc":3},
+            "station_motion_batch_sha256":"1".repeat(64),
+            "station_motion_input_batches":[{
+                "offered_at":{"monotonic":1,"utc":1},
+                "sha256":"2".repeat(64),
+            }],
+        });
+        assert!(verify_input_only_projection(&row, false).is_err());
+        assert!(verify_input_only_projection(&row, true).is_ok());
+        row["station_motion_input_batches"][0]["offered_at"]["monotonic"] = json!(3);
+        assert!(verify_input_only_projection(&row, true).is_err());
+    }
 }

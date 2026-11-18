@@ -14,6 +14,7 @@ use super::{AuthorityClock, DirectMotionSelection, derived, hash};
 
 const JOURNAL_NAME: &str = "regional-direct-motion.journal";
 pub(super) const CONFIG_NAME: &str = "regional-direct-motion-config.json";
+pub(super) const PROJECTION_SCHEDULE: &str = "bounded_fifo_collection/1";
 
 pub(super) fn declaration(
     selection: &DirectMotionSelection,
@@ -28,8 +29,10 @@ pub(super) fn declaration(
     value["comparison_budget_scope"] = json!("per_projection");
     value["input"] = json!("verified station motion admitted to the ordered regional journal");
     if let Some(millis) = projection_interval {
-        value["projection_schedule"] = json!("bounded_fifo_collection/1");
+        value["projection_schedule"] = json!(PROJECTION_SCHEDULE);
         value["projection_interval_millis"] = json!(millis);
+        value["collecting_batches"] = json!(derived::MAX_PROJECTION_BATCHES);
+        value["pending_projections"] = json!(derived::PENDING_PROJECTIONS);
         value["in_flight_batches"] = json!(derived::MAX_PROJECTION_BATCHES);
     }
     value
