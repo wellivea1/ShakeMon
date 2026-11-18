@@ -31,7 +31,17 @@ const MAX_OUTPUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 struct PhysicalAssembly {
     maximum_wait_nanos: u64,
     release: eew_core::TripletRelease,
-    triplets: Vec<[String; 3]>,
+    triplets: Vec<PhysicalTriplet>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum PhysicalTriplet {
+    Sources([String; 3]),
+    Profiled {
+        sources: [String; 3],
+        response_profile: eew_backend::live_station::RecordedTripletResponse,
+    },
 }
 
 impl PhysicalAssembly {
@@ -41,7 +51,17 @@ impl PhysicalAssembly {
             "physical assembly requires a bounded nonempty triplet selection"
         );
         let mut stations = BTreeSet::new();
-        for sources in &self.triplets {
+        for selected in &self.triplets {
+            let (sources, response) = match selected {
+                PhysicalTriplet::Sources(sources) => (
+                    sources,
+                    eew_backend::live_station::RecordedTripletResponse::default(),
+                ),
+                PhysicalTriplet::Profiled {
+                    sources,
+                    response_profile,
+                } => (sources, *response_profile),
+            };
             let triplet = eew_core::DeclaredComponentTriplet::new(sources.clone())?;
             let first =
                 eew_ingest::WaveformSourceIdentity::from_fdsn_source_id(&triplet.sources()[0])?;
@@ -56,6 +76,7 @@ impl PhysicalAssembly {
                 triplet,
                 self.release,
                 self.maximum_wait_nanos,
+                response,
             )?;
         }
         Ok(())

@@ -828,6 +828,44 @@ fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result
     }
     assert_ne!(hashes[0], hashes[1]);
     assert_eq!(numerical[0], numerical[1]);
+    let original_sources = header["native_station_assembly"]["triplets"][0].clone();
+    for (name, regularized) in [
+        ("compensated_anchor_v5", false),
+        ("nyquist_regularized_v6", true),
+    ] {
+        header["native_station_assembly"]["triplets"][0] =
+            json!({"sources":original_sources,"response_profile":name});
+        fs::write(&path, format!("{header}\n{tail}"))?;
+        let out = root.join(name);
+        let report = run_series(&path, &out, producer()?)?;
+        let processing = &report["stations"][0]["processing"];
+        assert!(processing["failure"].is_null());
+        assert_eq!(processing["configuration_sha256"] != hashes[1], regularized);
+        let mut observed = 0;
+        for file in ["segment-00000000.jsonl", "finalization.jsonl"] {
+            for line in rows(&out.join(file), &["station_frame_observed"])? {
+                let r: Value = serde_json::from_str(&line)?;
+                for ch in r["observation"]["physical_stages"]["channels"]
+                    .as_array()
+                    .ok_or("physical channels")?
+                {
+                    assert_eq!(ch.get("regularized_response").is_some(), regularized);
+                    if regularized {
+                        assert_eq!(
+                            ch["regularized_response"]["correction_identity"],
+                            "eew-core/causal-sensitivity-anchored-pz-correction/6"
+                        );
+                    }
+                    observed += 1;
+                }
+            }
+        }
+        assert!(observed > 0);
+    }
+    header["native_station_assembly"]["triplets"][0]["response_profile"] = json!("unregistered");
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    assert!(run_series(&path, &root.join("bad-profile"), producer()?).is_err());
+    header["native_station_assembly"]["triplets"][0] = original_sources;
     header["native_station_assembly"]["triplets"][0][2] = json!("FDSN:XF_REG02_00_H_H_E");
     fs::write(&path, format!("{header}\n{tail}"))?;
     assert!(run_series(&path, &root.join("wrong-station"), producer()?).is_err());

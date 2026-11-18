@@ -85,6 +85,16 @@ pub struct PhysicalChannelStage {
     pub detection_recommendation: eew_core::HealthUseRecommendation,
     pub correction: eew_core::CausalResponseCorrectionAvailability,
     pub resampling: Option<eew_core::CausalResamplingAvailability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regularized_response: Option<RegularizedResponseObservation>,
+}
+
+#[derive(Serialize)]
+pub struct RegularizedResponseObservation {
+    pub correction_identity: &'static str,
+    pub input_scalar_physical_value_sha256: Option<eew_domain::ContentHash>,
+    pub output_response_corrected_value_sha256: Option<eew_domain::ContentHash>,
+    pub validity: Option<eew_core::ResponseCorrectionValidity>,
 }
 
 impl PhysicalStageObservation {
@@ -108,6 +118,16 @@ impl PhysicalStageObservation {
                     canonical_source: channel.canonical_source.clone(),
                     detection_recommendation: channel.detection_recommendation,
                     correction: channel.availability.clone(),
+                    regularized_response: (channel.correction_identity
+                        == eew_core::ResponseCorrectionProfile::NyquistRegularizedV6.identity())
+                    .then(|| RegularizedResponseObservation {
+                        correction_identity: channel.correction_identity,
+                        input_scalar_physical_value_sha256: channel
+                            .input_scalar_physical_value_sha256,
+                        output_response_corrected_value_sha256: channel
+                            .output_response_corrected_value_sha256,
+                        validity: channel.validity.clone(),
+                    }),
                     resampling: resampling
                         .channels
                         .iter()
@@ -121,6 +141,25 @@ impl PhysicalStageObservation {
             resampled_valid_channels: resampling.channels_with_valid_samples,
             orientation: frame.orientation().summary().availability.clone(),
             canonical_zne_f64_le_sha256: digest,
+        }
+    }
+}
+
+/// Explicit recorded-station response generation. The default matches the
+/// compensated-anchor development processor.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedTripletResponse {
+    #[default]
+    CompensatedAnchorV5,
+    NyquistRegularizedV6,
+}
+
+impl RecordedTripletResponse {
+    fn profile(self) -> eew_core::ResponseCorrectionProfile {
+        match self {
+            Self::CompensatedAnchorV5 => eew_core::ResponseCorrectionProfile::CompensatedAnchorV5,
+            Self::NyquistRegularizedV6 => eew_core::ResponseCorrectionProfile::NyquistRegularizedV6,
         }
     }
 }
@@ -159,7 +198,27 @@ impl DevelopmentStationProcessor {
         release: eew_core::TripletRelease,
         maximum_wait_nanos: u64,
     ) -> Result<Self, crate::BackendError> {
-        Self::new_profile(producer, true, Some((triplet, release, maximum_wait_nanos)))
+        Self::new_with_triplet_response(
+            producer,
+            triplet,
+            release,
+            maximum_wait_nanos,
+            RecordedTripletResponse::default(),
+        )
+    }
+
+    pub fn new_with_triplet_response(
+        producer: ProducerIdentity,
+        triplet: eew_core::DeclaredComponentTriplet,
+        release: eew_core::TripletRelease,
+        maximum_wait_nanos: u64,
+        response: RecordedTripletResponse,
+    ) -> Result<Self, crate::BackendError> {
+        Self::new_profile(
+            producer,
+            true,
+            Some((triplet, release, maximum_wait_nanos, response)),
+        )
     }
 
     fn new_profile(
@@ -169,17 +228,20 @@ impl DevelopmentStationProcessor {
             eew_core::DeclaredComponentTriplet,
             eew_core::TripletRelease,
             u64,
+            RecordedTripletResponse,
         )>,
     ) -> Result<Self, crate::BackendError> {
         let declared_triplet = selection.is_some();
         let mut config = development_input_config()?;
         let mut policy = eew_core::ComponentReleasePolicy::Deadline;
-        let bytes = if let Some((triplet, release, wait)) = selection {
+        let bytes = if let Some((triplet, release, wait, response)) = selection {
             let assembly = config
                 .component_assembly()
                 .with_reorder_window_nanos(wait)
                 .map_err(|e| failed(e.to_string()))?;
-            config = config.with_component_assembly(assembly);
+            config = config
+                .with_component_assembly(assembly)
+                .with_response_correction_profile(response.profile());
             policy = eew_core::ComponentReleasePolicy::DeclaredTriplet { triplet, release };
             serde_json::to_vec(&(
                 "eew-backend/development-station-declared-triplet/1",

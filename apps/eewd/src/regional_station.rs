@@ -296,6 +296,7 @@ impl RegionalStationRuntime {
         triplet: eew_core::DeclaredComponentTriplet,
         release: eew_core::TripletRelease,
         wait: u64,
+        response: eew_backend::live_station::RecordedTripletResponse,
     ) -> Result<()> {
         ensure!(
             self.last_clock.is_none(),
@@ -311,8 +312,8 @@ impl RegionalStationRuntime {
                 && station.processor.motion_summary().is_none(),
             "physical triplet requires fresh working station processing"
         );
-        station.processor = DevelopmentStationProcessor::new_with_declared_triplet(
-            producer, triplet, release, wait,
+        station.processor = DevelopmentStationProcessor::new_with_triplet_response(
+            producer, triplet, release, wait, response,
         )?;
         Ok(())
     }

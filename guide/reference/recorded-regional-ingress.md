@@ -286,12 +286,12 @@ recorded mode exercises declared loss and explicit selection under authored
 clocks. It provides no automatic choice, seamless handover, or live latency
 qualification.
 
-## Qualified vertical counts
+## Recorded station assembly
 
 ### Declared physical station triplets
 
 The recorded series header accepts `native_station_assembly` for a bounded
-comparison on actual native station processing. For example:
+comparison on actual native station processing. This header selects one triplet.
 
 ```json
 {"native_station_assembly":{"release":"complete_triplet_or_deadline","maximum_wait_nanos":5000000000,"triplets":[["FDSN:CI_PASC_00_H_H_E","FDSN:CI_PASC_00_H_H_N","FDSN:CI_PASC_00_H_H_Z"]]}}
@@ -305,7 +305,19 @@ validity checks then decide whether a physical sample reaches the detector.
 The source identifiers specify membership. StationXML supplies the orientation.
 Use `deadline` with the same maximum for the matched control. Other assigned
 stations keep their original processing. Each selected physical processor has
-a configuration identity covering the triplet, wait and release rule.
+a configuration identity covering the triplet, wait, response and release rule.
+
+A three-source array selects the existing `compensated_anchor_v5` response.
+To select the Nyquist-regularized degree-five response for one instrument,
+use a triplet entry of this form.
+
+```json
+{"sources":["FDSN:CI_GR2__H_H_E","FDSN:CI_GR2__H_H_N","FDSN:CI_GR2__H_H_Z"],"response_profile":"nyquist_regularized_v6"}
+```
+
+The regularized processor accepts its explicitly supported response family.
+Per-channel diagnostics retain its correction identity, input and output
+value hashes and warmup mask when those values are available.
 
 With `native_station_diagnostics`, physical frame rows report how many channels
 reached response correction and resampling, their validity counts, the
