@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{ClientHello, LogicalMessage, ProtocolTimestamp, Sha256Hex};
 
+pub mod capture_grant;
+
 pub const REQUEST_SCHEMA: &str = "eew.local-client.development-signed-session/1";
 pub const MESSAGE_SCHEMA: &str = "eew.local-client.development-signed-message/1";
 pub const QUALIFICATION: &str = "authenticated experimental local-message bytes; host UTC unqualified; no operator, scientific qualification, warning-delivery or protective-action authority";

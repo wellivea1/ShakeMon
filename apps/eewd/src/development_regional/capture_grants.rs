@@ -16,6 +16,10 @@ use eew_core::{
     DevelopmentSeedLinkFormat, MAX_CONFIGURATION_BYTES, ValidatedConfig, ValidatedSeedLinkProvider,
     find_repository_root,
 };
+use eew_protocol::{
+    Sha256Hex,
+    signed::capture_grant::{MAX_AUTHORIZATION_BYTES, PublicKey},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{sync::oneshot, time::Instant};
@@ -28,7 +32,8 @@ use super::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Successor {
-    pub(super) profiles: Vec<Profile>,
+    #[serde(default)]
+    profiles: Vec<Profile>,
     #[serde(default)]
     pub(super) deferred: Option<DeferredRegistration>,
 }
@@ -40,6 +45,96 @@ pub(super) struct DeferredRegistration {
     wait_millis: u64,
     max_records: usize,
     stop_free_bytes: u64,
+    #[serde(default)]
+    authorization: Option<RegisteredAuthorization>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisteredAuthorization {
+    path: PathBuf,
+    public_key_hex: String,
+    profile_count: usize,
+}
+
+const RETAINED_AUTHORIZATION: &str = "capture-grant-authorization.json";
+pub(super) const AUTHORIZATION_SHA256: &str = "capture_grant_authorization_sha256";
+
+pub(super) fn admission_digest(event: &Value) -> Result<Option<Sha256Hex>> {
+    if event["record_type"] != "capture_successor_admitted" {
+        return Ok(None);
+    }
+    event
+        .get(AUTHORIZATION_SHA256)
+        .map(|digest| {
+            serde_json::from_value(digest.clone()).context("capture grant admission SHA-256")
+        })
+        .transpose()
+}
+
+struct GrantScope {
+    descriptor_sha256: String,
+    connection: String,
+    ordinal: usize,
+}
+
+impl RegisteredAuthorization {
+    fn verify(&self, bytes: &[u8], scope: &GrantScope) -> Result<Vec<Profile>> {
+        let authorization = PublicKey::from_hex(&self.public_key_hex)?
+            .verify(bytes)
+            .context("signed capture grant authorization verification failed")?;
+        ensure!(
+            authorization.descriptor_sha256
+                == eew_protocol::Sha256Hex::parse(&scope.descriptor_sha256)
+                    .map_err(anyhow::Error::msg)?
+                && authorization.connection == scope.connection
+                && authorization.ordinal == scope.ordinal
+                && authorization.profiles.len() == self.profile_count,
+            "signed capture grant authorization differs from the registered slot"
+        );
+        Ok(authorization.profiles)
+    }
+}
+
+impl Successor {
+    fn authorization(&self) -> Option<&RegisteredAuthorization> {
+        self.deferred.as_ref()?.authorization.as_ref()
+    }
+
+    pub(super) fn profile_count(&self) -> Result<usize> {
+        if let Some(authorization) = self.authorization() {
+            ensure!(
+                self.profiles.is_empty() && authorization.path.is_absolute(),
+                "signed capture grant requires an absolute authorization path and no static profile pins"
+            );
+            PublicKey::from_hex(&authorization.public_key_hex)?;
+            Ok(authorization.profile_count)
+        } else {
+            Ok(self.profiles.len())
+        }
+    }
+
+    pub(super) fn retained_pins(
+        &self,
+        root: &Path,
+        descriptor_sha256: &str,
+        connection: &str,
+        ordinal: usize,
+    ) -> Result<(Vec<Profile>, Option<String>)> {
+        let Some(authorization) = self.authorization() else {
+            return Ok((self.profiles.clone(), None));
+        };
+        let bytes = read_bounded(&root.join(RETAINED_AUTHORIZATION), MAX_AUTHORIZATION_BYTES)?;
+        let profiles = authorization.verify(
+            &bytes,
+            &GrantScope {
+                descriptor_sha256: descriptor_sha256.to_owned(),
+                connection: connection.to_owned(),
+                ordinal,
+            },
+        )?;
+        Ok((profiles, Some(hash(&bytes))))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -106,7 +201,7 @@ impl SuccessorPlan {
         total_profiles: &mut usize,
     ) -> Result<Self> {
         if let Some(registration) = &successor.deferred {
-            count_profiles(&successor.profiles, total_profiles)?;
+            count_profiles(successor.profile_count()?, total_profiles)?;
             for profile in &successor.profiles {
                 ensure!(
                     profile.path.is_absolute(),
@@ -157,39 +252,51 @@ impl Deferred {
         context: ConfigValidationContext,
         original: (&ValidatedSeedLinkProvider, &ValidatedConfig),
         authority: &Authority,
+        scope: GrantScope,
     ) -> Result<Validated> {
         let mut stop = authority.stop.subscribe();
         let deadline = Instant::now() + Duration::from_millis(self.registration.wait_millis);
+        let scope = Arc::new(scope);
         let read = async {
             loop {
-                let profiles = self.profiles.clone();
+                let declared_profiles = self.profiles.clone();
+                let authorization = self.registration.authorization.clone();
+                let scope = scope.clone();
                 let context = context.clone();
-                let probe = super::spawn_owned_io("regional successor validation", move || {
-                    for profile in profiles.iter() {
-                        match fs::symlink_metadata(&profile.path) {
-                            Ok(metadata) => ensure!(
-                                metadata.is_file(),
-                                "deferred capture profile is not a regular file"
-                            ),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let probe = super::spawn_owned_io(
+                    "regional successor validation",
+                    move || -> Result<Option<Validated>> {
+                        let (profiles, authorization_bytes) = match authorization {
+                            Some(registration) => {
+                                if !regular_file_exists(&registration.path)? {
+                                    return Ok(None);
+                                }
+                                let bytes =
+                                    read_bounded(&registration.path, MAX_AUTHORIZATION_BYTES)?;
+                                (Arc::from(registration.verify(&bytes, &scope)?), Some(bytes))
+                            }
+                            None => (declared_profiles, None),
+                        };
+                        for profile in profiles.iter() {
+                            if !regular_file_exists(&profile.path)? {
                                 return Ok(None);
                             }
-                            Err(error) => return Err(error.into()),
                         }
-                    }
-                    let mut roots = BTreeSet::new();
-                    let mut profile_count = 0;
-                    Validated::load(
-                        format,
-                        selection,
-                        &context,
-                        &profiles,
-                        &mut roots,
-                        &mut profile_count,
-                        true,
-                    )
-                    .map(Some)
-                })?;
+                        let mut roots = BTreeSet::new();
+                        let mut profile_count = 0;
+                        let mut grant = Validated::load(
+                            format,
+                            selection,
+                            &context,
+                            &profiles,
+                            &mut roots,
+                            &mut profile_count,
+                            true,
+                        )?;
+                        grant.authorization = authorization_bytes;
+                        Ok(Some(grant))
+                    },
+                )?;
                 if let Some(grant) = probe
                     .await
                     .context("deferred capture validation outcome unknown")??
@@ -229,6 +336,7 @@ pub(super) struct Validated {
     pub(super) profile: ValidatedSeedLinkProvider,
     originals: Vec<Vec<u8>>,
     resolved_root: PathBuf,
+    authorization: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy)]
@@ -237,10 +345,11 @@ pub(super) struct StorageSelection {
     pub(super) raw_epochs: Option<raw_epochs::Layout>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Identity {
-    ordinal: usize,
-    run_directory: PathBuf,
+    pub(super) ordinal: usize,
+    pub(super) run_directory: PathBuf,
 }
 
 impl Validated {
@@ -253,7 +362,7 @@ impl Validated {
         total_profiles: &mut usize,
         loopback_plan: bool,
     ) -> Result<Self> {
-        count_profiles(profiles, total_profiles)?;
+        count_profiles(profiles.len(), total_profiles)?;
         let mut configs = Vec::with_capacity(profiles.len());
         let mut originals = Vec::with_capacity(profiles.len());
         for profile in profiles {
@@ -309,6 +418,7 @@ impl Validated {
             profile,
             originals,
             resolved_root: resolved,
+            authorization: None,
         })
     }
 
@@ -375,6 +485,10 @@ impl Validated {
         if let Some(grant) = &grant {
             start["capture_grant"] = json!(grant);
         }
+        if let Some(bytes) = &self.authorization {
+            diagnostics.write_immutable(RETAINED_AUTHORIZATION, bytes)?;
+            start[AUTHORIZATION_SHA256] = json!(hash(bytes));
+        }
         let raw_root = self.configs[0].capture_directory();
         let storage = Arc::new(match selection.raw_epochs {
             Some(layout) => checkpoint::OwnedStorage::new(
@@ -403,17 +517,28 @@ impl Validated {
     }
 }
 
-fn count_profiles(profiles: &[Profile], total: &mut usize) -> Result<()> {
+fn count_profiles(count: usize, total: &mut usize) -> Result<()> {
+    ensure!(count > 0, "regional connection has no original profiles");
     ensure!(
-        !profiles.is_empty(),
-        "regional connection has no original profiles"
-    );
-    ensure!(
-        profiles.len() <= MAX_PROFILES - *total,
+        count <= MAX_PROFILES - *total,
         "regional original profile capacity"
     );
-    *total += profiles.len();
+    *total += count;
     Ok(())
+}
+
+fn regular_file_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "deferred capture input is not a regular file"
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn register_root(run: &Path, run_roots: &mut BTreeSet<PathBuf>, fresh: bool) -> Result<PathBuf> {
@@ -559,14 +684,23 @@ pub(super) async fn run(
                         continuation.context.clone(),
                         (&original_profile, &original_config),
                         &authority,
+                        GrantScope {
+                            descriptor_sha256: hash(&continuation.descriptor),
+                            connection: id.clone(),
+                            ordinal,
+                        },
                     )
                     .await
                 {
                     Ok(grant) => {
-                        if !journal.try_emit(json!({
+                        let mut admitted = json!({
                             "record_type":"capture_successor_admitted", "connection":id,
                             "successor_grant":ordinal, "observed_at":clock.now()?,
-                        })) {
+                        });
+                        if let Some(bytes) = &grant.authorization {
+                            admitted[AUTHORIZATION_SHA256] = json!(hash(bytes));
+                        }
+                        if !journal.try_emit(admitted) {
                             return Ok((results, false));
                         }
                         grant

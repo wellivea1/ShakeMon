@@ -8,11 +8,12 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eew_capture::{CaptureReceiptReference, VerifiedCapture};
 use eew_core::ClockReading;
+use eew_protocol::Sha256Hex;
 use serde_json::{Value, json};
 
 use super::super::{
-    JournalSummary, MAX_DESCRIPTOR_BYTES, MAX_PROFILES, Profile, RegionalConfig, checkpoint,
-    journal_segments, read_bounded,
+    JournalSummary, MAX_DESCRIPTOR_BYTES, MAX_PROFILES, Profile, RegionalConfig, capture_grants,
+    checkpoint, journal_segments, read_bounded,
 };
 
 pub(super) struct Grant<'a> {
@@ -20,6 +21,7 @@ pub(super) struct Grant<'a> {
     pub(super) root: Option<PathBuf>,
     expected_count: usize,
     started_at: Option<ClockReading>,
+    authorization_sha256: Option<Sha256Hex>,
     ends_at: ClockReading,
     captures: BTreeMap<String, CaptureReceiptReference>,
 }
@@ -47,19 +49,20 @@ pub(super) fn read<'a>(
         .connections
         .iter()
         .try_fold(0_usize, |count, route| {
-            std::iter::once(&route.profiles)
+            std::iter::once(Ok(route.profiles.len()))
                 .chain(
                     route
                         .verified_capture_successors
                         .iter()
-                        .map(|item| &item.profiles),
+                        .map(|item| item.profile_count()),
                 )
-                .try_fold(count, |count, profiles| {
+                .try_fold(count, |count, slots| {
+                    let slots = slots?;
                     ensure!(
-                        !profiles.is_empty() && profiles.len() <= MAX_PROFILES - count,
+                        slots > 0 && slots <= MAX_PROFILES - count,
                         "capture grant predecessor profile capacity"
                     );
-                    Ok(count + profiles.len())
+                    Ok(count + slots)
                 })
         })?;
     let summaries = result["connections"]
@@ -129,6 +132,7 @@ pub(super) fn read<'a>(
                     summary["read_back_verified_records"].clone(),
                 )?,
                 started_at: (number == 0).then_some(started),
+                authorization_sha256: None,
                 ends_at: completed,
                 captures: BTreeMap::new(),
             });
@@ -194,6 +198,28 @@ pub(super) fn read<'a>(
                 .context("capture grant boundary exceeds the declared plan")?;
             grant.started_at = Some(cut);
             *ordinal = next;
+        } else if let Some(digest) = capture_grants::admission_digest(&event)? {
+            let connection = event["connection"]
+                .as_str()
+                .context("signed capture grant connection")?;
+            let ordinal = *current
+                .get(connection)
+                .context("unknown signed capture grant connection")?;
+            let grant = &mut routes
+                .get_mut(connection)
+                .context("signed capture grant route")?[ordinal];
+            let observed: ClockReading = serde_json::from_value(event["observed_at"].clone())?;
+            ensure!(
+                ordinal > 0
+                    && event["successor_grant"] == ordinal
+                    && grant
+                        .started_at
+                        .is_some_and(|start| start.monotonic <= observed.monotonic)
+                    && observed.monotonic <= completed.monotonic
+                    && grant.captures.is_empty()
+                    && grant.authorization_sha256.replace(digest).is_none(),
+                "invalid signed capture grant admission"
+            );
         } else if event["record_type"] == "capture_event"
             && matches!(
                 event["capture_event"]["event"].as_str(),
@@ -280,6 +306,7 @@ impl Grant<'_> {
         connection: &str,
         profiles: &[Profile],
         descriptor: &[u8],
+        authorization_sha256: Option<&str>,
     ) -> Result<()> {
         if let Some(registered) = &self.root {
             ensure!(
@@ -288,7 +315,11 @@ impl Grant<'_> {
                 "capture grant predecessor root differs"
             );
         }
-        let start = verify_start(root, connection, profiles, descriptor)?;
+        ensure!(
+            self.authorization_sha256.map(Sha256Hex::to_hex).as_deref() == authorization_sha256,
+            "retained capture grant authorization differs from the closed journal"
+        );
+        let start = verify_start(root, connection, profiles, descriptor, authorization_sha256)?;
         let connection_result: Value = serde_json::from_slice(&read_bounded(
             &root.join("connection-result.json"),
             MAX_DESCRIPTOR_BYTES,
@@ -321,6 +352,7 @@ fn verify_start(
     connection: &str,
     profiles: &[Profile],
     descriptor: &[u8],
+    authorization_sha256: Option<&str>,
 ) -> Result<Value> {
     let stored = read_bounded(&root.join("regional-config.json"), MAX_DESCRIPTOR_BYTES)?;
     ensure!(
@@ -341,6 +373,8 @@ fn verify_start(
                         .map(|profile| &profile.sha256)
                         .collect::<Vec<_>>()
                 )
+            && start.get(capture_grants::AUTHORIZATION_SHA256)
+                == authorization_sha256.map(|digest| json!(digest)).as_ref()
             && start["execution_mode"] == "development_regional_provider"
             && start["warning_capability"] == false,
         "capture grant predecessor start differs"
@@ -355,12 +389,22 @@ pub(super) fn verify_checkpoint_start(
     descriptor: &[u8],
     ordinal: Option<usize>,
     confirmed_start: Option<ClockReading>,
+    authorization_sha256: Option<&str>,
 ) -> Result<ClockReading> {
-    let start = verify_start(root, connection, profiles, descriptor)?;
+    let start = verify_start(root, connection, profiles, descriptor, authorization_sha256)?;
     let clock: ClockReading = serde_json::from_value(start["started_at"].clone())?;
-    let identity = ordinal.map(|ordinal| json!({"ordinal":ordinal, "run_directory":root}));
+    let identity = ordinal.map(|ordinal| capture_grants::Identity {
+        ordinal,
+        run_directory: root.to_path_buf(),
+    });
+    let stored_identity = start
+        .get("capture_grant")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .context("retained capture grant identity")?;
     ensure!(
-        start.get("capture_grant") == identity.as_ref()
+        stored_identity == identity
             && start["schema_version"] == "eew.development-regional.start/5"
             && start["checkpoint_policy"] == "cold_confirmed_prefix_unknown_tail_withheld_v1"
             && confirmed_start.is_none_or(|confirmed| confirmed == clock),

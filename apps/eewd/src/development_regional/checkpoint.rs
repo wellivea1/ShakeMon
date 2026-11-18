@@ -104,11 +104,13 @@ pub(super) struct Prefix {
 }
 
 pub(super) type GrantRoots = BTreeMap<String, Vec<PathBuf>>;
+type GrantAuthorizations = BTreeMap<(String, usize), eew_protocol::Sha256Hex>;
 
 pub(super) struct VerifiedPrefix {
     pub captures: BTreeMap<(String, String), (usize, CaptureReceiptReference)>,
     pub grant_roots: Option<GrantRoots>,
     pub grant_starts: BTreeMap<String, Vec<ClockReading>>,
+    pub grant_authorizations: GrantAuthorizations,
     pub owner: Arc<File>,
 }
 
@@ -175,6 +177,7 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
     Ok(VerifiedPrefix {
         captures: observed.captures,
         grant_starts: observed.grant_starts,
+        grant_authorizations: observed.grant_authorizations,
         grant_roots,
         owner,
     })
@@ -255,6 +258,7 @@ struct ObservedPrefix<'a> {
     captures: BTreeMap<(String, String), (usize, CaptureReceiptReference)>,
     grant_roots: Option<&'a GrantRoots>,
     grant_starts: BTreeMap<String, Vec<ClockReading>>,
+    grant_authorizations: GrantAuthorizations,
 }
 
 impl ObservedPrefix<'_> {
@@ -309,6 +313,27 @@ impl ObservedPrefix<'_> {
                 "invalid checkpoint capture grant boundary"
             );
             starts.push(cut);
+        }
+        if let Some(digest) = super::capture_grants::admission_digest(&event)? {
+            let connection = event["connection"]
+                .as_str()
+                .context("checkpoint signed capture grant connection")?;
+            let starts = self
+                .grant_starts
+                .get(connection)
+                .context("unknown checkpoint signed capture grant connection")?;
+            let ordinal = starts.len() - 1;
+            let observed: ClockReading = serde_json::from_value(event["observed_at"].clone())?;
+            ensure!(
+                ordinal > 0
+                    && event["successor_grant"] == ordinal
+                    && starts[ordinal].monotonic <= observed.monotonic
+                    && self
+                        .grant_authorizations
+                        .insert((connection.to_owned(), ordinal), digest)
+                        .is_none(),
+                "invalid checkpoint signed capture grant admission"
+            );
         }
         if let Some(station) = event.get("checkpoint_station") {
             let key = format!(

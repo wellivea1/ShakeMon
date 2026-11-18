@@ -802,6 +802,7 @@ pub(super) fn load(
                     .as_ref()
                     .and_then(|prefix| prefix.grant_starts[&old.id].first())
                     .copied(),
+                None,
             )?);
         }
         let mut successor_configs = Vec::new();
@@ -811,6 +812,7 @@ pub(super) fn load(
                 &old.id,
                 &old.profiles,
                 &descriptor,
+                None,
             )?;
         }
         if !old.verified_capture_successors.is_empty() {
@@ -821,13 +823,10 @@ pub(super) fn load(
             for (index, registration) in old.verified_capture_successors.iter().enumerate() {
                 let ordinal = index + 1;
                 let root = if let Some(grants) = &owned_grants {
-                    let grant = &grants[ordinal];
-                    let root = grant
+                    grants[ordinal]
                         .root
                         .as_deref()
-                        .context("predecessor successor root")?;
-                    grant.verify_files(root, &old.id, &registration.profiles, &descriptor)?;
-                    root
+                        .context("predecessor successor root")?
                 } else {
                     let root =
                         &registered.context("missing checkpoint successor registration")?[ordinal];
@@ -849,17 +848,46 @@ pub(super) fn load(
                         }
                         Err(error) => return Err(error.into()),
                     }
-                    let confirmed_start = prefix
+                    root
+                };
+                let (profiles, authorization_sha256) =
+                    registration.retained_pins(root, &hash(&descriptor), &old.id, ordinal)?;
+                if let Some(grants) = &owned_grants {
+                    grants[ordinal].verify_files(
+                        root,
+                        &old.id,
+                        &profiles,
+                        &descriptor,
+                        authorization_sha256.as_deref(),
+                    )?;
+                } else {
+                    let prefix = prefix
                         .as_ref()
-                        .and_then(|prefix| prefix.grant_starts[&old.id].get(ordinal))
-                        .copied();
+                        .context("missing confirmed checkpoint prefix")?;
+                    let confirmed_authorization = prefix
+                        .grant_authorizations
+                        .get(&(old.id.clone(), ordinal))
+                        .map(|digest| digest.to_hex());
+                    if confirmed_authorization.is_some()
+                        || authorization_sha256.is_some()
+                            && prefix.captures.iter().any(|((connection, _), (grant, _))| {
+                                connection == &old.id && *grant == ordinal
+                            })
+                    {
+                        ensure!(
+                            confirmed_authorization == authorization_sha256,
+                            "retained capture grant authorization differs from the confirmed checkpoint"
+                        );
+                    }
+                    let confirmed_start = prefix.grant_starts[&old.id].get(ordinal).copied();
                     let clock = grants::verify_checkpoint_start(
                         root,
                         &old.id,
-                        &registration.profiles,
+                        &profiles,
                         &descriptor,
                         Some(ordinal),
                         confirmed_start,
+                        authorization_sha256.as_deref(),
                     )?;
                     ensure!(
                         grant_starts
@@ -868,10 +896,8 @@ pub(super) fn load(
                         "checkpoint capture grant start clock regressed"
                     );
                     grant_starts.push(clock);
-                    root
-                };
-                let configs = registration
-                    .profiles
+                }
+                let configs = profiles
                     .iter()
                     .enumerate()
                     .map(|(index, profile)| {

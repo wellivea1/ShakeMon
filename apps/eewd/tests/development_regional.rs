@@ -9,7 +9,13 @@ use eew_domain::{
     EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
 };
 use eew_ingest::StationXmlSnapshotProvenance;
-use eew_protocol::{BuildIdentity, OpaqueId, ProducerIdentity, Sha256Hex};
+use eew_protocol::{
+    BuildIdentity, OpaqueId, ProducerIdentity, Sha256Hex,
+    signed::{
+        DevelopmentSigner,
+        capture_grant::{Authorization, ProfilePin},
+    },
+};
 use eewd::development_regional::DEVELOPMENT_REGIONAL_SCHEMA;
 use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
 use serde_json::{Value, json};
@@ -819,16 +825,27 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
     let bytes = fs::read_to_string(other_profile)?.replace("max_records = 6", "max_records = 12");
     fs::write(other_profile, &bytes)?;
     other["sha256"] = json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
-    let opened = &config["connections"][0]["verified_capture_successors"][0]["profiles"][0];
-    let unopened_profile = root.path().join("never-opened.toml");
-    let unopened_bytes = fs::read_to_string(opened["path"].as_str().ok_or("successor path")?)?
-        .replace("/runs/a-successor\"", "/runs/a-unopened\"");
-    fs::write(&unopened_profile, &unopened_bytes)?;
-    config["connections"][0]["verified_capture_successors"].as_array_mut()
-        .ok_or("capture successors")?.push(json!({"profiles":[{
-            "path":unopened_profile, "sha256":format!("{:x}", Sha256::digest(unopened_bytes.as_bytes())),
-        }]}));
-    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let signer = grant_signer()?;
+    let authorization_path = root.path().join("rotated-grant.json");
+    let successors = config["connections"][0]["verified_capture_successors"]
+        .as_array_mut()
+        .ok_or("capture successors")?;
+    let next_profile: ProfilePin = serde_json::from_value(successors[0]["profiles"][0].clone())?;
+    successors[0] = json!({"deferred":{
+        "run_directory":root.path().join("runs/a-successor"),"wait_millis":10000,
+        "max_records":12,"stop_free_bytes":8388608,"authorization":{
+            "path":authorization_path,"public_key_hex":signer.public_key_hex(),"profile_count":1
+        }
+    }});
+    successors.push(json!({"deferred":{
+        "run_directory":root.path().join("runs/a-unopened"),"wait_millis":10000,
+        "max_records":12,"stop_free_bytes":8388608,"authorization":{
+            "path":root.path().join("unopened-grant.json"),
+            "public_key_hex":signer.public_key_hex(),"profile_count":1
+        }
+    }}));
+    let descriptor = serde_json::to_vec(&config)?;
+    fs::write(&path, &descriptor)?;
     let segment_bytes = Some(64 * 1024);
     let mut daemon = checkpoint_daemon(
         &path,
@@ -869,6 +886,16 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
             .await?;
     }
     assert_eq!(first.read(&mut [0]).await?, 0);
+    assert!(!authorization_path.exists());
+    let mut authorization = Authorization {
+        descriptor_sha256: Sha256Hex::from_content_hash(eew_domain::ContentHash::from_bytes(
+            Sha256::digest(&descriptor).into(),
+        )),
+        connection: "a".to_owned(),
+        ordinal: 1,
+        profiles: vec![next_profile.clone()],
+    };
+    publish_authorization(&authorization_path, &authorization, &signer)?;
     let (mut successor, _) = tokio::time::timeout(Duration::from_secs(8), a.accept()).await??;
     negotiate(&mut successor)
         .await
@@ -930,6 +957,14 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
     drop(independent);
     assert!(!root.path().join("runs/a/result.json").exists());
     assert!(!root.path().join("runs/a-unopened").exists());
+    fs::rename(
+        &authorization_path,
+        authorization_path.with_extension("withdrawn"),
+    )?;
+    fs::rename(
+        &next_profile.path,
+        next_profile.path.with_extension("withdrawn"),
+    )?;
 
     for (label, pinned, outside, old_a, old_b) in [
         ("before-cut", before, 11, 0, 0),
@@ -947,14 +982,10 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
             .ok_or("connection")?
             .remove("verified_capture_successors");
         fs::write(&next, serde_json::to_vec(&new_config)?)?;
-        if label == "before-cut" {
-            let successor = root.path().join("runs/a-successor");
-            let raw = successor.join("raw");
-            let unavailable = successor.join("temporarily-unavailable");
-            fs::rename(&raw, &unavailable)?;
+        let validate_predecessor = async || -> Result<_, Box<dyn Error>> {
             let (_stop, shutdown) = watch::channel(false);
             let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
-            let refused = tokio::time::timeout(
+            Ok(tokio::time::timeout(
                 Duration::from_secs(4),
                 eewd::development_regional::run_with_options(
                     &next,
@@ -974,15 +1005,51 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
                     },
                 ),
             )
-            .await;
+            .await?)
+        };
+        let successor = root.path().join("runs/a-successor");
+        let retained_authorization = successor.join("capture-grant-authorization.json");
+        if label == "before-cut" {
+            let raw = successor.join("raw");
+            let unavailable = successor.join("temporarily-unavailable");
+            fs::rename(&raw, &unavailable)?;
+            let refused = validate_predecessor().await;
             fs::rename(&unavailable, &raw)?;
-            let error = refused?
-                .err()
-                .ok_or("a started grant with missing raw storage must be refused")?;
+            let error =
+                refused?.expect_err("a started grant with missing raw storage must be refused");
             assert!(format!("{error:#}").contains("started but its raw root is missing"));
-            assert!(!root.path().join("runs/before-cut-a").exists());
-            assert!(!root.path().join("runs/before-cut-b").exists());
+
+            let original = fs::read(&retained_authorization)?;
+            fs::write(&retained_authorization, b"{}")?;
+            let refused = validate_predecessor().await;
+            fs::write(&retained_authorization, original)?;
+            let error = refused?.expect_err("an invalid signed authorization must be refused");
+            assert!(
+                format!("{error:#}")
+                    .contains("signed capture grant authorization verification failed")
+            );
+        } else {
+            let original = fs::read(&retained_authorization)?;
+            let start_path = successor.join("start.json");
+            let original_start = fs::read(&start_path)?;
+            let mut altered_start: Value = serde_json::from_slice(&original_start)?;
+            authorization.profiles[0].path = next_profile.path.with_extension("alternate");
+            let alternate = authorization.sign(&signer)?;
+            altered_start["capture_grant_authorization_sha256"] =
+                json!(format!("{:x}", Sha256::digest(&alternate)));
+            fs::write(&retained_authorization, alternate)?;
+            fs::write(&start_path, serde_json::to_vec(&altered_start)?)?;
+            let refused = validate_predecessor().await;
+            fs::write(&retained_authorization, original)?;
+            fs::write(&start_path, original_start)?;
+            let error = refused?
+                .expect_err("a valid alternate authorization must not replace the confirmed one");
+            assert!(format!("{error:#}").contains(
+                "retained capture grant authorization differs from the confirmed checkpoint"
+            ));
         }
+        assert!(!root.path().join("runs").join(format!("{label}-a")).exists());
+        assert!(!root.path().join("runs").join(format!("{label}-b")).exists());
         let mut peers = Vec::new();
         for (listener, station, old_time) in [(&a, STATIONS[0], old_a), (&b, STATIONS[1], old_b)] {
             let listener = listener.clone();
@@ -3278,6 +3345,23 @@ fn attach_capture_successor(path: &Path, port: Option<u16>) -> Result<(), Box<dy
     Ok(())
 }
 
+fn grant_signer() -> Result<DevelopmentSigner, Box<dyn Error>> {
+    let key = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .map_err(|_| "generate capture grant key")?;
+    Ok(DevelopmentSigner::from_pkcs8(key.as_ref())?)
+}
+
+fn publish_authorization(
+    path: &Path,
+    authorization: &Authorization,
+    signer: &DevelopmentSigner,
+) -> Result<(), Box<dyn Error>> {
+    let staged = path.with_extension("staged");
+    fs::write(&staged, authorization.sign(signer)?)?;
+    fs::rename(staged, path)?;
+    Ok(())
+}
+
 async fn wait_for_grant_journal(
     journal: &Path,
     matches: impl Fn(&Value) -> bool,
@@ -3310,7 +3394,15 @@ async fn deferred_capture_profiles_admit_only_the_pinned_successor_without_stopp
         ("changed", 10_000),
         ("storage", 10_000),
         ("absent", 2_000),
+        ("signed", 10_000),
+        ("wrong-key", 10_000),
+        ("wrong-descriptor", 10_000),
+        ("wrong-connection", 10_000),
+        ("wrong-ordinal", 10_000),
+        ("wrong-profile-count", 10_000),
     ] {
+        let accepted = matches!(mode, "valid" | "signed");
+        let signed = mode == "signed" || mode.starts_with("wrong-");
         let root = TempDir::new()?;
         let a = TcpListener::bind("127.0.0.1:0").await?;
         let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -3344,7 +3436,20 @@ async fn deferred_capture_profiles_admit_only_the_pinned_successor_without_stopp
             "run_directory":next_root,"wait_millis":wait,
             "max_records":if mode == "storage" { 5 } else { 4 },"stop_free_bytes":8_388_608,
         });
-        fs::write(&path, serde_json::to_vec(&document)?)?;
+        let authorization_path = root.path().join("next-capture.json");
+        let signer = grant_signer()?;
+        let profile_pin: ProfilePin = serde_json::from_value(planned["profiles"][0].clone())?;
+        if signed {
+            planned
+                .as_object_mut()
+                .ok_or("successor")?
+                .remove("profiles");
+            planned["deferred"]["authorization"] = json!({
+                "path":authorization_path,"public_key_hex":signer.public_key_hex(),"profile_count":1
+            });
+        }
+        let original_descriptor = serde_json::to_vec(&document)?;
+        fs::write(&path, &original_descriptor)?;
         let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
         let (_stop, shutdown) = watch::channel(false);
         let producer_identity = producer()?;
@@ -3403,9 +3508,42 @@ async fn deferred_capture_profiles_admit_only_the_pinned_successor_without_stopp
                 .await
                 .is_err()
         );
+        if signed {
+            assert!(!authorization_path.exists());
+            fs::rename(&staged, &profile)?;
+            let signing_key = if mode == "wrong-key" {
+                grant_signer()?
+            } else {
+                signer
+            };
+            let digest = if mode == "wrong-descriptor" {
+                Sha256::digest(b"a different descriptor")
+            } else {
+                Sha256::digest(&original_descriptor)
+            };
+            let profiles = if mode == "wrong-profile-count" {
+                vec![profile_pin.clone(), profile_pin]
+            } else {
+                vec![profile_pin]
+            };
+            publish_authorization(
+                &authorization_path,
+                &Authorization {
+                    descriptor_sha256: Sha256Hex::from_content_hash(
+                        eew_domain::ContentHash::from_bytes(digest.into()),
+                    ),
+                    connection: if mode == "wrong-connection" { "b" } else { "a" }.to_owned(),
+                    ordinal: if mode == "wrong-ordinal" { 2 } else { 1 },
+                    profiles,
+                },
+                &signing_key,
+            )?;
+        }
         match mode {
-            "valid" => {
-                fs::rename(&staged, &profile)?;
+            "valid" | "signed" => {
+                if !signed {
+                    fs::rename(&staged, &profile)?;
+                }
                 let (mut successor, _) =
                     tokio::time::timeout(Duration::from_secs(8), a.accept()).await??;
                 negotiate(&mut successor)
@@ -3427,7 +3565,7 @@ async fn deferred_capture_profiles_admit_only_the_pinned_successor_without_stopp
         }
         let result = tokio::time::timeout(Duration::from_secs(12), daemon).await???;
         assert_eq!(result["status"], "stopped");
-        assert_eq!(result["capture_successors_complete"], mode == "valid");
+        assert_eq!(result["capture_successors_complete"], accepted);
         let healthy_station = result["stations"]
             .as_array()
             .ok_or("stations")?
@@ -3440,7 +3578,7 @@ async fn deferred_capture_profiles_admit_only_the_pinned_successor_without_stopp
             .lines()
             .map(serde_json::from_str::<Value>)
             .collect::<Result<Vec<_>, _>>()?;
-        if mode == "valid" {
+        if accepted {
             let captured = result["connections"]
                 .as_array()
                 .ok_or("capture connections")?
@@ -3476,6 +3614,23 @@ async fn deferred_capture_profiles_admit_only_the_pinned_successor_without_stopp
                         && row["connection"] == "b"
                         && row["normalization"]["transport_sequence"] == 6)
             );
+            if signed {
+                let original = fs::read(&authorization_path)?;
+                assert_eq!(
+                    fs::read(next_root.join("capture-grant-authorization.json"))?,
+                    original
+                );
+                let start: Value =
+                    serde_json::from_slice(&fs::read(next_root.join("start.json"))?)?;
+                assert_eq!(
+                    start["capture_grant_authorization_sha256"],
+                    format!("{:x}", Sha256::digest(&original))
+                );
+                fs::rename(
+                    &authorization_path,
+                    authorization_path.with_extension("withdrawn"),
+                )?;
+            }
             let next = continued_descriptor(root.path(), &path, None, "recovered-deferred")?;
             let mut next_document: Value = serde_json::from_slice(&fs::read(&next)?)?;
             next_document["connections"][0]
@@ -3520,7 +3675,9 @@ async fn deferred_capture_profiles_admit_only_the_pinned_successor_without_stopp
             assert!(refusal.contains(match mode {
                 "changed" => "SHA-256 mismatch",
                 "storage" => "root or storage policy differs",
-                _ => "deadline expired",
+                "absent" => "deadline expired",
+                "wrong-key" => "signed capture grant authorization verification failed",
+                _ => "signed capture grant authorization differs from the registered slot",
             }));
         }
     }

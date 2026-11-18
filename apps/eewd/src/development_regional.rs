@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{BufWriter, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -127,12 +127,7 @@ pub struct Connection {
     verified_capture_successors: Vec<capture_grants::Successor>,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Profile {
-    pub path: PathBuf,
-    pub sha256: String,
-}
+pub use eew_protocol::signed::capture_grant::ProfilePin as Profile;
 
 struct PreparedConnection {
     id: String,

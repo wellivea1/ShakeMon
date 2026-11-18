@@ -435,6 +435,53 @@ keep processing. Changed files, a deadline, and
 operator stop can leave the successor unstarted. A checkpoint pins the same
 registered roots even when their profile files have yet to arrive.
 
+### Sign new profile pins during a run
+
+For a deferred successor whose profile hashes are unknown at startup, reserve a
+fresh directory, storage limits, exact profile count, and Ed25519 public key
+in the descriptor. Omit the successor's `profiles` field.
+
+```json
+{
+  "deferred": {
+    "run_directory": "ABSOLUTE_NEXT_RUN_DIRECTORY",
+    "wait_millis": 10000,
+    "max_records": 100,
+    "stop_free_bytes": 8388608,
+    "authorization": {
+      "path": "ABSOLUTE_AUTHORIZATION_JSON",
+      "public_key_hex": "ED25519_PUBLIC_KEY_HEX",
+      "profile_count": 1
+    }
+  }
+}
+```
+
+Generate a dedicated key with
+`eewctl --json development-signing-key --output capture-authority.pkcs8`.
+Use its `public_key_hex` in the descriptor. When the original profile files are
+available, publish the authorization with the same private key. Supply
+`--profile` once per profile, in order. Ordinal 1 is the first successor.
+
+```text
+eewctl development-capture-grant --descriptor regional.json --connection archive --ordinal 1 --profile next.toml --signing-key capture-authority.pkcs8 --output ABSOLUTE_AUTHORIZATION_JSON
+```
+
+The command hashes the exact descriptor and profile bytes and publishes a new
+authorization file atomically. The daemon verifies the signature, descriptor
+hash, connection, ordinal, and profile count. It then applies the same
+provider, subscriptions, terms, fresh-directory, and storage checks as for other
+successors. The scope is the descriptor's registered loopback route and slot.
+The profile count draws from the descriptor's existing 128-profile limit.
+
+The successor retains the exact signed file as
+`capture-grant-authorization.json`. Its SHA-256 appears in the admission
+journal entry and `start.json`. Closed recovery checks the signed file and
+retained profile bytes against the complete journal. Checkpoint recovery
+checks the admission digest in the confirmed prefix when it is present and
+keeps later captures outside the restored frontier. Both recoveries read the
+retained files after the original publication path becomes unavailable.
+
 ## Retained output and scope
 
 Every connection writes immutable `start.json`, `regional-config.json`, original
