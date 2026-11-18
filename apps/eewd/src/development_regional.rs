@@ -6,6 +6,7 @@
 
 mod capture_grants;
 mod checkpoint;
+mod conditional_policy;
 mod derived;
 mod journal_segments;
 mod nowcast;
@@ -120,6 +121,8 @@ pub struct RegionalConfig {
     verified_source_sites: Option<site_arrivals::Selection>,
     #[serde(default)]
     verified_source_prediction: Option<source_prediction::Selection>,
+    #[serde(default)]
+    verified_conditional_source_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
 }
@@ -2114,6 +2117,20 @@ pub async fn run_with_options(
     if let Some(sites) = &source_sites {
         sites.validate_time(started_at)?;
     }
+    let conditional_source_policy = config
+        .verified_conditional_source_policy
+        .as_ref()
+        .map(|selection| -> Result<_> {
+            let sites = source_sites.as_ref().context("conditional source policy requires verified source sites")?;
+            ensure!(source_prediction.is_some(), "conditional source policy requires verified source prediction");
+            ensure!(!selection.authority.trim().is_empty() && selection.authority.len() <= 256,
+                "invalid regional conditional source policy authority");
+            let original = selection.read()?;
+            let policy = eew_backend::site::policy::HostSourcePolicy::new(&original, started_at)?;
+            ensure!(sites.contains(policy.site()), "conditional source policy requires the same private site snapshot as the arrival worker");
+            Ok(conditional_policy::Configuration { original, policy, authority: selection.authority.clone() })
+        })
+        .transpose()?;
     let observed_config = config
         .verified_observed_policy
         .as_ref()
@@ -2474,6 +2491,7 @@ pub async fn run_with_options(
             clock.clone(),
             source_sites,
             source_prediction,
+            conditional_source_policy,
         )?)
     } else {
         None

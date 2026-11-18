@@ -25,7 +25,7 @@ impl Selection {
             &self.path,
             &self.sha256,
             RecordedObservedPolicy::MAX_CONFIG_BYTES,
-            "observed policy",
+            "site policy",
         )
     }
 }

@@ -108,6 +108,7 @@ pub(super) trait Track: Send + 'static {
     }
     fn admitted(&self, _heads: &BTreeMap<OpaqueId, ProductEnvelope>) {}
     fn admitted_batch(&self, _products: &[ProductEnvelope]) {}
+    fn stopped(&self) {}
     fn summary(&self) -> Value;
 }
 
@@ -597,6 +598,7 @@ impl<Engine: Track> Worker<Engine> {
         if let Err(error) = self.process(inbox) {
             self.status.fail(error.to_string());
         }
+        self.engine.stopped();
         let reading = self.clock.now().ok();
         let last_admitted_heads = self.heads.len();
         let failure = self

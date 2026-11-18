@@ -796,6 +796,159 @@ mod tests {
             MonotonicTimestamp::from_nanos(nanos),
         )
     }
+
+    #[test]
+    fn host_source_policy_joins_exact_live_parents_and_caps_positive_score_at_lead_boundary()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::site::policy::{ConditionUnavailable, HostSourcePolicy};
+        use crate::source::{
+            IndeterminatePhasePolicy, SystemSourceConfig, live::Publisher,
+            prediction::RegionalPredictionRequest,
+        };
+        use eew_products::source_prediction::{MODEL_ID, Measure};
+
+        let config = config();
+        let regional = Publisher::new_regional(
+            &producer(),
+            &serde_json::to_vec(&SystemSourceConfig {
+                source: config.clone(),
+                indeterminate_phase: IndeterminatePhasePolicy::Exclude,
+            })?,
+            "authored.policy",
+            origin().utc(),
+        )?;
+        let mut originals: Vec<_> = fixture(true).products().into_iter().cloned().collect();
+        for input in &mut originals {
+            input.producer.configuration_sha256 =
+                Sha256Hex::parse(&regional.summary.configuration_sha256)?;
+            if input.product_kind == ProductKind::SourceRevision {
+                input.payload["model_hashes"][0][1] =
+                    serde_json::json!(regional.summary.configuration_sha256);
+                input.payload["magnitude"] = serde_json::to_value(
+                    eew_products::source::MagnitudeEstimate::ProvisionalUncalibrated {
+                        value: 6.0,
+                        scale: "Mw".to_owned(),
+                        uncertainty: None,
+                    },
+                )?;
+            }
+        }
+        let source = originals
+            .iter()
+            .find(|p| p.product_kind == ProductKind::SourceRevision)
+            .ok_or("authored source")?;
+        let mut site = super::super::motion::tests::site();
+        site.latitude_degrees = 34.45;
+        site.longitude_degrees = -118.0;
+        site.persistence = eew_protocol::SitePersistencePolicy::LocalFile;
+        let point = GeoPoint::new(site.latitude_degrees, site.longitude_degrees, 0.0)?;
+        let now = clock(10_000_000_000, 10_000_000_000);
+        let arrivals = regional_products(
+            &originals,
+            &BTreeMap::new(),
+            &[&site],
+            &producer(),
+            &regional.summary,
+            &now,
+            65_536,
+        )?
+        .pop()
+        .ok_or("authored arrival output")?;
+        let forecast = RegionalPredictionRequest::from_bytes(&serde_json::to_vec(&serde_json::json!({
+            "model_id": MODEL_ID, "grid": config.fitting.grid,
+            "region": "western_north_america_active_shallow_crust", "fault_style": "unspecified",
+            "distance_basis": "point_surface_projection_scenario",
+            "reference_site": {"vs30_mps":760.0,"label":"authored uniform rock"},
+            "selected_sa_periods_s": [],
+        }))?)?.bind(&regional.summary).products(source, &now)?.into_iter()
+            .find(|p| p.payload["measure"] == serde_json::to_value(Measure::Pga).unwrap())
+            .ok_or("authored forecast")?;
+        let field: eew_products::source_prediction::SourcePredictionField =
+            serde_json::from_value(forecast.payload.clone())?;
+        let threshold = eew_source::ground_motion::predict_point(
+            &field.config,
+            &field.source,
+            &point,
+            Measure::Pga,
+        )?
+        .prediction
+        .ok_or("authored Mw should predict")?
+        .median_si;
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "site": site, "evidence_class": "component_only",
+            "policy":{"profiles":[{
+                "policy_id":"authored-conditional", "policy_class":"human", "measure":"pga",
+                "rule":{"kind":"conditional_source", "exceedance_threshold_si":threshold,
+                    "minimum_nominal_lead_s":2.0, "velocity_model":config.fitting.model},
+                "levels":[{"ordinal":1,"issue_score":0.4,"retain_score":0.2}],
+                "maximum_lease_nanos":60_000_000_000_u64,
+            }]}
+        }))?;
+        let policy = HostSourcePolicy::new(&bytes, now.now()?)?;
+        let accepted = policy.assess(&forecast, &arrivals, now.now()?)?;
+        assert!(
+            (accepted
+                .score
+                .value
+                .ok_or("positive conditional probability")?
+                - 0.5)
+                .abs()
+                < 1e-13
+        );
+        let nominal = 1.25
+            + slant_distance_km(
+                field.source.geometry.hypocenter().ok_or("hypocenter")?,
+                &point,
+            ) / 3.5
+            - 10.0;
+        assert!((accepted.score.nominal_s_lead_s.ok_or("nominal lead")? - nominal).abs() < 1e-12);
+        let lease = accepted
+            .valid_until_monotonic
+            .ok_or("lead deadline")?
+            .nanos()
+            - 10_000_000_000;
+        assert_eq!(
+            accepted.valid_until_utc_nanos,
+            Some(instant(10_000_000_000 + i64::try_from(lease)?).unix_nanos())
+        );
+        assert!(lease < 10_000_000_000);
+        assert!(
+            (std::time::Duration::from_nanos(lease).as_secs_f64() - (nominal - 2.0)).abs() < 2e-9
+        );
+        assert!(!accepted.warning_capability);
+        let late = clock(19_000_000_000, 19_000_000_000);
+        let refused = policy.assess(&forecast, &arrivals, late.now()?)?;
+        assert_eq!(
+            refused.score.unavailable,
+            Some(ConditionUnavailable::NominalLeadRequirementNotMet)
+        );
+        assert!(
+            refused
+                .score
+                .nominal_s_lead_s
+                .is_some_and(|lead| lead < 0.0)
+        );
+        let mut unmatched = arrivals.clone();
+        unmatched.payload["sources"][0]["source"]["envelope_sha256"] =
+            serde_json::json!("a".repeat(64));
+        let refused = policy.assess(&forecast, &unmatched, now.now()?)?;
+        assert_eq!(
+            refused.score.unavailable,
+            Some(ConditionUnavailable::ReferenceUnavailable)
+        );
+        assert!(refused.source_envelope_sha256.is_none());
+        let mut wrong_model: serde_json::Value = serde_json::from_slice(&bytes)?;
+        wrong_model["policy"]["profiles"][0]["rule"]["velocity_model"]["s_velocity_km_s"] =
+            serde_json::json!(3.6);
+        let policy = HostSourcePolicy::new(&serde_json::to_vec(&wrong_model)?, now.now()?)?;
+        let refused = policy.assess(&forecast, &arrivals, now.now()?)?;
+        assert_eq!(
+            refused.score.unavailable,
+            Some(ConditionUnavailable::IncompatibleTrack)
+        );
+        Ok(())
+    }
+
     #[test]
     fn nominal_site_arrivals_match_hand_vertical_path_and_original_grid_without_interpolation() {
         for live in [false, true] {

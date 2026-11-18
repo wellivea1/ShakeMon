@@ -1039,7 +1039,7 @@ fn position_deadline(clock: ClockReading, lease: u64) -> Option<u64> {
 // Floor a finite nonnegative nominal duration so rounding cannot extend it.
 // The cast saturates; callers also cap it by their <=60-second policy lease.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn floor_nonnegative_nanos(seconds: f64) -> u64 {
+pub(super) fn floor_nonnegative_nanos(seconds: f64) -> u64 {
     if !seconds.is_finite() || seconds <= 0.0 {
         return 0;
     }

@@ -18,7 +18,7 @@ use eew_protocol::{OpaqueId, ProductEnvelope, ProductKind, ProtocolTimestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AuthorityClock, derived, hash};
+use super::{AuthorityClock, conditional_policy, derived, hash};
 use crate::recorded_regional::read_track_configuration;
 
 const CONFIG_NAME: &str = "regional-source-prediction-config.json";
@@ -89,6 +89,7 @@ pub(super) fn start(
     source: &live::Summary,
     started: ClockReading,
     clock: Arc<AuthorityClock>,
+    policy: Option<conditional_policy::Parents>,
 ) -> Result<Run> {
     let request_sha256 = hash(&config.bytes);
     let mut original = ImmutableObjectWriter::create(root, CONFIG_NAME)?;
@@ -104,6 +105,7 @@ pub(super) fn start(
         heads: BTreeMap::new(),
         late_active_revisions: 0,
         late_active_fields: 0,
+        policy,
     };
     Run::start(
         root,
@@ -122,6 +124,7 @@ pub(super) struct Forecasts {
     heads: BTreeMap<OpaqueId, ProductEnvelope>,
     late_active_revisions: u64,
     late_active_fields: u64,
+    policy: Option<conditional_policy::Parents>,
 }
 
 impl derived::Track for Forecasts {
@@ -193,6 +196,18 @@ impl derived::Track for Forecasts {
 
     fn publication_expiry(product: &ProductEnvelope) -> Result<Option<MonotonicTimestamp>> {
         Ok(Some(prediction::regional_expiry(product)?))
+    }
+
+    fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
+        if let Some(policy) = &self.policy {
+            policy.forecasts(heads);
+        }
+    }
+
+    fn stopped(&self) {
+        if let Some(policy) = &self.policy {
+            policy.closed();
+        }
     }
 
     fn withdraw(

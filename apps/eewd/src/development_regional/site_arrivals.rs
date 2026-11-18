@@ -18,7 +18,7 @@ use eew_protocol::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{AuthorityClock, derived, hash};
+use super::{AuthorityClock, conditional_policy, derived, hash};
 use crate::recorded_regional::read_track_configuration;
 
 const CONFIG_NAME: &str = "regional-source-sites.json";
@@ -61,6 +61,10 @@ impl Selection {
 }
 
 impl Configuration {
+    pub(super) fn contains(&self, site: &MonitoredSite) -> bool {
+        self.sites.contains(site)
+    }
+
     pub(super) fn validate_time(&self, started: ClockReading) -> Result<()> {
         ensure!(
             self.sites
@@ -88,6 +92,7 @@ pub(super) fn offer(dispatch: &Dispatch, source: &BTreeMap<OpaqueId, ProductEnve
     dispatch.offer(Work(source.values().cloned().collect()));
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     root: &Path,
     minimum_free: u64,
@@ -96,6 +101,7 @@ pub(super) fn start(
     source: &live::Summary,
     started: ClockReading,
     clock: Arc<AuthorityClock>,
+    policy: Option<conditional_policy::Parents>,
 ) -> Result<Run> {
     let site_hash = hash(&configuration.bytes);
     let mut original = ImmutableObjectWriter::create(root, CONFIG_NAME)?;
@@ -121,6 +127,7 @@ pub(super) fn start(
         sites: configuration.sites,
         parents: Vec::new(),
         previous: BTreeMap::new(),
+        policy,
     };
     let run = Run::start(
         root,
@@ -141,6 +148,7 @@ pub(super) struct References {
     sites: Vec<MonitoredSite>,
     parents: Vec<ProductEnvelope>,
     previous: BTreeMap<OpaqueId, ProductEnvelope>,
+    policy: Option<conditional_policy::Parents>,
 }
 
 impl derived::Track for References {
@@ -195,6 +203,18 @@ impl derived::Track for References {
     fn summary(&self) -> Value {
         json!({"site_count":self.sites.len(),"configuration_sha256":self.producer.configuration_sha256,
             "source_configuration_sha256":self.source.configuration_sha256,"warning_capability":false})
+    }
+
+    fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
+        if let Some(policy) = &self.policy {
+            policy.arrivals(heads);
+        }
+    }
+
+    fn stopped(&self) {
+        if let Some(policy) = &self.policy {
+            policy.closed();
+        }
     }
 }
 

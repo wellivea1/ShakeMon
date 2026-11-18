@@ -3,13 +3,16 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use eew_backend::{live_station::motion, source::live::Publisher};
+use eew_backend::{live_station::motion, site::policy::PolicyRule, source::live::Publisher};
 use eew_core::{Clock, ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord};
 use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
 
-use super::{AuthorityClock, SourceSelection, derived, hash, site_arrivals, source_prediction};
+use super::{
+    AuthorityClock, SourceSelection, conditional_policy, derived, hash, site_arrivals,
+    source_prediction,
+};
 use std::collections::BTreeMap;
 
 const JOURNAL_NAME: &str = "regional-source.journal";
@@ -31,6 +34,7 @@ pub(super) struct Run {
     source: derived::Run<Source>,
     sites: Option<site_arrivals::Run>,
     prediction: Option<source_prediction::Run>,
+    policy: Option<conditional_policy::Run>,
 }
 
 impl Run {
@@ -59,6 +63,20 @@ impl Run {
                     .fail("regional source upstream unconfirmed or failed");
             }
             source["predictions"] = prediction.finish().await;
+        }
+        if let Some(policy) = self.policy {
+            let parents_closed = [&source["site_references"], &source["predictions"]]
+                .into_iter()
+                .all(|track| {
+                    track["journal_terminal_state"] == "closed" && track["failure"].is_null()
+                });
+            if !upstream_closed || !parents_closed {
+                policy
+                    .dispatch
+                    .status
+                    .fail("regional conditional policy parents unconfirmed or failed");
+            }
+            source["conditional_policy"] = policy.finish().await;
         }
         source
     }
@@ -124,6 +142,7 @@ pub(super) fn start(
     clock: Arc<AuthorityClock>,
     sites: Option<site_arrivals::Configuration>,
     prediction: Option<source_prediction::Configuration>,
+    policy: Option<conditional_policy::Configuration>,
 ) -> Result<Run> {
     let mut header = json!({"selection":declaration(selection, bytes)});
     let publisher = if station_scoped {
@@ -146,6 +165,23 @@ pub(super) fn start(
         Publisher::new_regional(&producer, bytes, &selection.authority, started.utc.utc())?
     };
     header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
+    let policy = policy
+        .map(|config| {
+            ensure!(
+                matches!(&config.policy.profile().rule, PolicyRule::ConditionalSource { velocity_model, .. }
+                    if velocity_model == &publisher.summary.config.source.fitting.model),
+                "conditional source policy velocity model differs from the regional source"
+            );
+            conditional_policy::start(
+                root,
+                minimum_free_bytes,
+                producer.clone(),
+                config,
+                started,
+                clock.clone(),
+            )
+        })
+        .transpose()?;
     let prediction = prediction
         .map(|configuration| {
             source_prediction::start(
@@ -155,6 +191,7 @@ pub(super) fn start(
                 &publisher.summary,
                 started,
                 clock.clone(),
+                policy.as_ref().map(|(_, parents)| parents.clone()),
             )
         })
         .transpose()?;
@@ -168,6 +205,7 @@ pub(super) fn start(
                 &publisher.summary,
                 started,
                 clock.clone(),
+                policy.as_ref().map(|(_, parents)| parents.clone()),
             )
         })
         .transpose()?;
@@ -188,6 +226,7 @@ pub(super) fn start(
         source,
         sites,
         prediction,
+        policy: policy.map(|(run, _)| run),
     })
 }
 

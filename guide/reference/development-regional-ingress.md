@@ -316,6 +316,22 @@ Tentative geometry, a missing compatible Mw and an out-of-scope cell produce
 explicit unavailable results. An expired or withdrawn source closes its
 dependent fields. This experimental forecast track carries no warning authority.
 
+With both projections selected, an optional `"verified_conditional_source_policy":
+{"path": "ABSOLUTE_POLICY_PATH", "sha256": "ORIGINAL_POLICY_SHA256",
+"authority": "PRIVATE_RUN_AUTHORITY"}` selects one active private site, the
+`component_only` evidence class and one human `conditional_source` profile.
+The policy's `site` matches the exact configured site snapshot. The profile
+declares PGA or PGV, a positive SI exceedance threshold, a minimum nominal S
+lead, explicit levels and a maximum lease. Its velocity model matches the
+regional source configuration.
+
+`regional-conditional-source-policy.journal` retains each assessment's two
+original envelope hashes. Evaluation joins the same source revision across the
+projections and checks both leases. Compatible inputs yield conditional model
+aleatory probability through the lead cutoff. An unavailable prediction can
+still carry the modeled nominal lead. These private assessments are
+experimental diagnostic products with warning capability disabled.
+
 ## Verified cold standby
 
 With `--regional-working-state`, a fresh verified capture can declare one

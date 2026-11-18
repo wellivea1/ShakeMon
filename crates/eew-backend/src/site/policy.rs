@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 mod host;
 pub use host::{HostAssessment, HostObservedPolicy, HostReference};
+mod host_source;
+pub use host_source::{HostSourceAssessment, HostSourcePolicy};
 mod preview;
 mod recorded;
 pub(crate) use preview::Runtime;

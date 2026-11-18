@@ -3349,6 +3349,26 @@ async fn authored_regional_source_run(
             descriptor["verified_source_sites"] = json!({
                 "path": file, "sha256": format!("{:x}", Sha256::digest(&bytes)),
             });
+            let policy = serde_json::to_vec(&json!({
+                "site": sites[if disjoint_clusters { 1 } else { 0 }],
+                "evidence_class": "component_only",
+                "policy": {"profiles": [{
+                    "policy_id": "authored conditional policy",
+                    "policy_class": "human",
+                    "measure": "pga",
+                    "rule": {"kind": "conditional_source", "exceedance_threshold_si": 0.1,
+                        "minimum_nominal_lead_s": 0.25,
+                        "velocity_model": source_config["source"]["fitting"]["model"]},
+                    "levels": [{"ordinal": 1, "issue_score": 0.4, "retain_score": 0.2}],
+                    "maximum_lease_nanos": 4_000_000_000_u64,
+                }]}
+            }))?;
+            let policy_path = root.path().join("conditional-source-policy.json");
+            fs::write(&policy_path, &policy)?;
+            descriptor["verified_conditional_source_policy"] = json!({
+                "path": policy_path, "sha256": format!("{:x}", Sha256::digest(&policy)),
+                "authority": "authored.regional.conditional.policy",
+            });
             Some(bytes)
         } else {
             None
@@ -3652,6 +3672,7 @@ async fn authored_regional_source_run(
             )
         })
         .transpose()?;
+    let policy_evidence = verify_conditional_policy_trajectory(root.path(), source)?;
     println!(
         "{}",
         json!({
@@ -3664,12 +3685,101 @@ async fn authored_regional_source_run(
             "other_cluster_survived_provider_loss":other_cluster_survived_loss,
             "site_arrival_evidence":site_evidence,
             "source_prediction_evidence":forecast_evidence,
+            "conditional_policy_evidence":policy_evidence,
             "clock_boundary":"authored receipt UTC and monotonic schedule; actual localhost transport",
             "scripted_loss_monotonic_nanos":scripted_loss_nanos,
             "provider_contacted":false,"warning_capability":false,
         })
     );
     Ok(())
+}
+
+fn verify_conditional_policy_trajectory(
+    root: &Path,
+    source: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    use eew_protocol::ProductEnvelope;
+    use std::collections::BTreeMap;
+
+    let run = root.join("runs/a");
+    let status = &source["conditional_policy"];
+    assert_eq!(status["journal_terminal_state"], "closed");
+    assert!(status["failure"].is_null(), "{status:#}");
+    assert_eq!(status["processing"]["scored_assessments"], 0);
+    let policy = fs::read(root.join("conditional-source-policy.json"))?;
+    assert_eq!(
+        fs::read(run.join("regional-conditional-source-policy.json"))?,
+        policy
+    );
+    let policy_rows = journal_rows(
+        &run.join("regional-conditional-source-policy.jsonl"),
+        &status["journal"],
+        Some(8 * 1024 * 1024),
+    )?;
+    assert_eq!(
+        policy_rows[0]["selection"]["original_configuration_sha256"],
+        format!("{:x}", Sha256::digest(&policy))
+    );
+    let mut parents = BTreeMap::new();
+    for (track, file) in [
+        ("predictions", "regional-source-prediction.jsonl"),
+        ("site_references", "regional-site-arrivals.jsonl"),
+    ] {
+        for row in journal_rows(
+            &run.join(file),
+            &source[track]["journal"],
+            Some(8 * 1024 * 1024),
+        )? {
+            for raw in row["products"].as_array().into_iter().flatten() {
+                let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
+                let id = format!("{:x}", Sha256::digest(serde_json::to_vec(&product)?));
+                parents.insert(id, product);
+            }
+        }
+    }
+    let mut paired = 0_u64;
+    let mut magnitude_refusals = 0;
+    for row in policy_rows {
+        for raw in row["products"].as_array().into_iter().flatten() {
+            let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
+            product.validate()?;
+            assert!(!product.lifecycle.is_current());
+            let content = &product.payload;
+            let field = &parents[content["forecast_envelope_sha256"]
+                .as_str()
+                .ok_or("forecast hash")?];
+            let arrival = &parents[content["arrival_envelope_sha256"]
+                .as_str()
+                .ok_or("arrival hash")?];
+            let source_digest = content["source_envelope_sha256"]
+                .as_str()
+                .ok_or("source hash")?;
+            assert_eq!(field.payload["measure"]["measure"], "pga");
+            assert!(
+                arrival.payload["sources"]
+                    .as_array()
+                    .ok_or("arrival sources")?
+                    .iter()
+                    .any(|row| row["source"]["envelope_sha256"] == source_digest
+                        && row["source"]["product_id"] == field.payload["source"]["product_id"]
+                        && row["source"]["revision"] == field.payload["source"]["revision"])
+            );
+            assert!(content["score"]["value"].is_null());
+            assert_eq!(content["warning_capability"], false);
+            assert!(content["valid_until_monotonic"].is_null());
+            if content["score"]["unavailable"] == "source_prediction_unavailable" {
+                assert!(content["score"]["nominal_s_lead_s"].as_f64().is_some());
+                magnitude_refusals += 1;
+            }
+            paired += 1;
+        }
+    }
+    assert!(magnitude_refusals > 0);
+    assert_eq!(status["processing"]["paired_assessments"], paired);
+    Ok(
+        json!({"paired_assessments": paired, "magnitude_refusals_with_lead": magnitude_refusals,
+        "scored_assessments": 0}),
+    )
 }
 
 fn verify_source_prediction_trajectory(
