@@ -2070,8 +2070,10 @@ impl Console {
             rendered_context.is_some(),
         );
         let (camera_note, camera_limited) = self.camera_map_note();
+        let catalogue_note = self.projected.catalogue_map_origin().map_or_else(String::new, |(authority,point)|
+            format!("Reviewed catalogue epicentre from {authority}, {:.3} degrees latitude, {:.3} degrees longitude.",point.latitude_deg(),point.longitude_deg()));
         let accessible_map = format!(
-            "{camera_text} {camera_note}. {} {} {} {}",
+            "{camera_text} {camera_note}. {catalogue_note} {} {} {} {}",
             self.context_accessibility_text(rendered_context.as_deref()),
             site_ui::map_accessibility_text(&self.projected, self.site_ui.selected_site_id(),),
             motion_ui::accessibility_text(&self.projected, self.selected_motion.as_ref()),
@@ -2106,6 +2108,13 @@ impl Console {
             }
         }
         paint::paint_scene(ui.painter(), scientific_layers.marks());
+        let reference_label = self
+            .projected
+            .catalogue_map_origin()
+            .zip(projection)
+            .and_then(|((authority, point), proj)| {
+                paint::catalogue_origin(&map_painter, proj.project_point(point), authority)
+            });
         if self.layers.is_on(Layer::Stations)
             && let (Some(id), Some(proj)) =
                 (self.selected_station_observation.as_deref(), projection)
@@ -2262,6 +2271,7 @@ impl Console {
             .collect::<Vec<_>>();
             occupied.extend([map_controls.response.rect, key_rect, map_notices.inner_rect]);
             occupied.extend(scale_rect);
+            occupied.extend(reference_label);
             if self.layers.is_on(Layer::Graticule) {
                 let data_rect = proj.content();
                 let rect = egui::Rect::from_min_size(

@@ -423,6 +423,9 @@ impl Console {
                 "No field with this measure and supported units is available.",
             );
         }
+        if self.projected.catalogue_map_origin().is_some() {
+            panels::external_reference(ui, &self.projected);
+        }
         if let Some(point) = self.projected.hypocenter() {
             section(ui, "Source geometry");
             theme::card(ui, |ui| {

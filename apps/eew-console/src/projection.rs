@@ -1785,6 +1785,21 @@ impl Projected {
         self.external.as_ref()
     }
 
+    /// A reviewed origin can locate a raw replay. It is never a system hypocentre.
+    pub(crate) fn catalogue_map_origin(&self) -> Option<(&str, &GeoPoint)> {
+        if self.grid.is_some()
+            || self.dominant().is_some()
+            || self.hypocenter().is_some()
+            || !self.source_estimates.is_empty()
+        {
+            return None;
+        }
+        Some((
+            self.external_authority()?,
+            self.external_reference()?.geometry.hypocenter()?,
+        ))
+    }
+
     /// The authority that published the external reference.
     #[must_use]
     pub fn external_authority(&self) -> Option<&str> {
@@ -2186,6 +2201,30 @@ pub(crate) fn bundled_with_external_reference_for_tests() -> Projected {
 #[cfg(test)]
 mod tests {
     use super::Projected;
+
+    #[test]
+    fn a_catalogue_only_replay_has_camera_context_without_a_shaking_field() {
+        let fixture = super::bundled_with_external_reference_for_tests();
+        let external = fixture.external_reference().unwrap().clone();
+        let view = Projected {
+            external: Some(external),
+            ..Projected::default()
+        };
+        let (authority, point) = view.catalogue_map_origin().unwrap();
+        assert_eq!(authority, "usgs");
+        let bounds = crate::scene::map_bounds(&view).unwrap().unwrap();
+        assert!(
+            bounds.south_deg() < point.latitude_deg() && bounds.north_deg() > point.latitude_deg()
+        );
+        assert!(
+            bounds.west_deg() < point.longitude_deg() && bounds.east_deg() > point.longitude_deg()
+        );
+        assert!(
+            view.hypocenter().is_none()
+                && view.inspection_grid(eew_viz::ramp::Measure::Pga).is_none()
+        );
+        assert!(fixture.catalogue_map_origin().is_none());
+    }
 
     #[test]
     fn development_station_health_is_typed_and_refuses_false_qualification() {

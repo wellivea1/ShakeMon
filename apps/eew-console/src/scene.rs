@@ -161,6 +161,22 @@ pub(crate) fn map_bounds(projected: &Projected) -> Result<Option<GeographicBound
             first.longitude_deg(),
             first.longitude_deg(),
         )
+    } else if let Some((_, origin)) = projected.catalogue_map_origin() {
+        // This is geographic orientation for one isolated catalogue point.
+        // No scientific cell, support radius or inferred source is created.
+        let lat = origin.latitude_deg();
+        let lon = origin.longitude_deg();
+        if lat.abs() > REGIONAL_LATITUDE_LIMIT_DEG {
+            return Err(CameraError::HighLatitudeUnsupported);
+        }
+        let half_span = 8.0;
+        return GeographicBounds::new(
+            (lat - half_span).max(-REGIONAL_LATITUDE_LIMIT_DEG),
+            (lat + half_span).min(REGIONAL_LATITUDE_LIMIT_DEG),
+            (lon - half_span).max(-180.0),
+            (lon + half_span).min(180.0),
+        )
+        .map(Some);
     } else {
         return Ok(None);
     };

@@ -126,6 +126,37 @@ pub(super) fn paint_cell_quality(painter: &Painter, rect: Rect, extrapolated: bo
     }
 }
 
+/// An open ring and its authority label locate an external catalogue reference.
+pub(super) fn catalogue_origin(painter: &Painter, point: Point, authority: &str) -> Option<Rect> {
+    let anchor = position(point);
+    if !painter.clip_rect().contains(anchor) {
+        return None;
+    }
+    let ink = solid(eew_viz::tokens::neutral::TEXT_PRIMARY);
+    let galley = painter.layout_no_wrap(
+        format!("Reviewed epicentre · {authority}"),
+        FontId::proportional(12.0),
+        ink,
+    );
+    let rect = Rect::from_min_size(
+        anchor + egui::vec2(12.0, -galley.size().y / 2.0),
+        galley.size(),
+    );
+    painter.circle_filled(anchor, 6.0, solid(eew_viz::tokens::neutral::CANVAS));
+    painter.circle_stroke(anchor, 6.0, Stroke::new(1.5_f32, ink));
+    painter.circle_filled(anchor, 1.7, ink);
+    painter.rect_filled(
+        rect.expand(3.0),
+        2.0,
+        solid(eew_viz::tokens::neutral::SURFACE_1),
+    );
+    painter.galley(rect.min, galley, ink);
+    Some(
+        rect.expand(4.0)
+            .union(Rect::from_center_size(anchor, egui::vec2(15.0, 15.0))),
+    )
+}
+
 /// Paints only the land and water fill from an admitted context scene.
 ///
 /// The scientific field follows this pass. Context linework is deliberately a
