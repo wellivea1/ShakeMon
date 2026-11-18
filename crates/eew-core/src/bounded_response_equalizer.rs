@@ -1266,13 +1266,46 @@ fn frequency_at(low: f64, high: f64, point: usize, points: usize) -> f64 {
     }
 }
 
+const GRAM_ZERO_LAG: usize = FULL_RESPONSE_MAX_TAPS - 1;
+const GRAM_DIAGONAL_COUNT: usize = 2 * GRAM_ZERO_LAG + 1;
+
+// Each matrix entry depends on row minus column. Accumulate each signed lag
+// in the original frequency order, including its own compensation residual.
+fn accumulate_gram_diagonals(
+    diagonals: &mut [f64; GRAM_DIAGONAL_COUNT],
+    errors: &mut [f64; GRAM_DIAGONAL_COUNT],
+    omega: f64,
+    magnitude_squared: f64,
+    compensated: bool,
+) {
+    for (index, value) in diagonals.iter_mut().enumerate() {
+        let lag = bounded_index_as_f64(index) - bounded_index_as_f64(GRAM_ZERO_LAG);
+        let term = magnitude_squared * (omega * lag).cos();
+        if compensated {
+            compensated_add(value, &mut errors[index], term);
+        } else {
+            *value += term;
+        }
+    }
+}
+
+fn expand_gram_diagonals(diagonals: &[f64; GRAM_DIAGONAL_COUNT]) -> Vec<f64> {
+    let mut matrix = Vec::with_capacity(FULL_RESPONSE_MAX_TAPS * FULL_RESPONSE_MAX_TAPS);
+    for row in 0..FULL_RESPONSE_MAX_TAPS {
+        for column in 0..FULL_RESPONSE_MAX_TAPS {
+            matrix.push(diagonals[GRAM_ZERO_LAG + row - column]);
+        }
+    }
+    matrix
+}
+
 fn build_normal_system(
     context: &ResponseContext<'_>,
     compensated: bool,
 ) -> Result<(Vec<f64>, Vec<f64>), BoundedResponseCorrectionRejection> {
-    let mut gram = vec![0.0_f64; FULL_RESPONSE_MAX_TAPS * FULL_RESPONSE_MAX_TAPS];
+    let mut diagonals = [0.0_f64; GRAM_DIAGONAL_COUNT];
     let mut vector = vec![0.0_f64; FULL_RESPONSE_MAX_TAPS];
-    let mut gram_errors = vec![0.0_f64; gram.len()];
+    let mut diagonal_errors = [0.0_f64; GRAM_DIAGONAL_COUNT];
     let mut vector_errors = vec![0.0_f64; vector.len()];
     for point in 0..FULL_RESPONSE_DESIGN_POINTS {
         let frequency_hz = frequency_at(
@@ -1307,20 +1340,17 @@ fn build_normal_system(
             } else {
                 vector[row] += term;
             }
-            for column in 0..FULL_RESPONSE_MAX_TAPS {
-                let index = row * FULL_RESPONSE_MAX_TAPS + column;
-                let term = q_magnitude_squared
-                    * (omega * (bounded_index_as_f64(row) - bounded_index_as_f64(column))).cos();
-                if compensated {
-                    compensated_add(&mut gram[index], &mut gram_errors[index], term);
-                } else {
-                    gram[index] += term;
-                }
-            }
         }
+        accumulate_gram_diagonals(
+            &mut diagonals,
+            &mut diagonal_errors,
+            omega,
+            q_magnitude_squared,
+            compensated,
+        );
     }
     let divisor = 2.0 * bounded_index_as_f64(FULL_RESPONSE_DESIGN_POINTS);
-    for (value, error) in gram.iter_mut().zip(gram_errors) {
+    for (value, error) in diagonals.iter_mut().zip(diagonal_errors) {
         if compensated {
             *value += error;
         }
@@ -1332,10 +1362,14 @@ fn build_normal_system(
         }
         *value /= divisor;
     }
-    if gram.iter().chain(&vector).any(|value| !value.is_finite()) {
+    if diagonals
+        .iter()
+        .chain(&vector)
+        .any(|value| !value.is_finite())
+    {
         return Err(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse);
     }
-    Ok((gram, vector))
+    Ok((expand_gram_diagonals(&diagonals), vector))
 }
 
 /// Neumaier accumulation; retain the rounding residual even when the new term
@@ -1708,6 +1742,45 @@ mod tests {
                 compensated_add(&mut sum, &mut error, term);
             }
             assert_eq!(sum + error, 1.0);
+        }
+    }
+
+    #[test]
+    fn gram_diagonals_match_direct_cell_accumulation_bit_for_bit() {
+        let points = [
+            (0.0_f64, 1.0e-12_f64),
+            (0.013, 1.0e15),
+            (0.27, 3.5),
+            (1.85, 1.0e-5),
+            (2.7, 2.0e14),
+        ];
+        for compensated in [false, true] {
+            let mut diagonals = [0.0; GRAM_DIAGONAL_COUNT];
+            let mut errors = [0.0; GRAM_DIAGONAL_COUNT];
+            for (omega, power) in points {
+                accumulate_gram_diagonals(&mut diagonals, &mut errors, omega, power, compensated);
+            }
+            let sums = expand_gram_diagonals(&diagonals);
+            let residuals = expand_gram_diagonals(&errors);
+            for row in 0..FULL_RESPONSE_MAX_TAPS {
+                for column in 0..FULL_RESPONSE_MAX_TAPS {
+                    let mut expected = 0.0;
+                    let mut residual = 0.0;
+                    for (omega, power) in points {
+                        let term = power
+                            * (omega * (bounded_index_as_f64(row) - bounded_index_as_f64(column)))
+                                .cos();
+                        if compensated {
+                            compensated_add(&mut expected, &mut residual, term);
+                        } else {
+                            expected += term;
+                        }
+                    }
+                    let index = row * FULL_RESPONSE_MAX_TAPS + column;
+                    assert_eq!(sums[index].to_bits(), expected.to_bits());
+                    assert_eq!(residuals[index].to_bits(), residual.to_bits());
+                }
+            }
         }
     }
 
