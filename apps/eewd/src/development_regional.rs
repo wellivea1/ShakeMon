@@ -1506,7 +1506,7 @@ fn station_ingress(
 async fn run_connection(
     group: PreparedConnection,
     format: DevelopmentSeedLinkFormat,
-    routes: Arc<BTreeMap<String, StationRoute>>,
+    routes: BTreeMap<String, StationRoute>,
     clock: Arc<AuthorityClock>,
     journal: Journal,
     authority: Arc<Authority>,
@@ -1564,6 +1564,9 @@ async fn run_connection(
             route.break_continuity(&group.id, false, &authority);
         }
     }
+    // No more receipts can enter these queues. Let stations with no remaining
+    // subscribed connection drain and finalize while capture is reconciled.
+    drop(routes);
     let pipeline =
         tokio::time::timeout(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, pipeline.shutdown()).await;
     let mut failure = acquisition.as_ref().err().map(ToString::to_string);
@@ -1983,7 +1986,7 @@ pub async fn run_with_options(
     }
     journal.emit(header);
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
-    let mut routes = BTreeMap::new();
+    let mut routes_by_connection = BTreeMap::<String, BTreeMap<String, StationRoute>>::new();
     let mut workers = Vec::new();
     let regional_direct = direct_config
         .as_ref()
@@ -2105,6 +2108,20 @@ pub async fn run_with_options(
             journal
                 .emit(json!({"record_type":"station_initialized","checkpoint_station":snapshot}));
         }
+        let wire = wire_station(&key);
+        let route = StationRoute {
+            sender,
+            generation: generation.clone(),
+            queue_drops: queue_drops.clone(),
+            selected_connection: station.selected_connection.clone(),
+            standby: standby_route,
+        };
+        for connection in ingress.keys() {
+            routes_by_connection
+                .entry(connection.clone())
+                .or_default()
+                .insert(wire.clone(), route.clone());
+        }
         let activity = Arc::new(StationActivity::new());
         let worker = StationWorker {
             key: key.clone(),
@@ -2112,9 +2129,9 @@ pub async fn run_with_options(
             runtime,
             ingress,
             metadata: snapshots.clone(),
-            generation: generation.clone(),
+            generation,
             observed_generation: 0,
-            queue_drops: queue_drops.clone(),
+            queue_drops,
             counters: StationCounters::default(),
             clock: clock.clone(),
             journal: journal.clone(),
@@ -2142,18 +2159,8 @@ pub async fn run_with_options(
             standby: station_standby,
             activity: activity.clone(),
         };
-        routes.insert(
-            wire_station(&key),
-            StationRoute {
-                sender,
-                generation,
-                queue_drops,
-                selected_connection: station.selected_connection.clone(),
-                standby: standby_route,
-            },
-        );
         workers.push((
-            wire_station(&key),
+            wire,
             tokio::spawn(run_station(worker, receiver, slots.clone())),
             activity,
         ));
@@ -2172,20 +2179,21 @@ pub async fn run_with_options(
             }
         }
     });
-    let routes = Arc::new(routes);
     let mut connections = tokio::task::JoinSet::new();
     for group in groups {
+        let routes = routes_by_connection
+            .remove(&group.id)
+            .context("prepared connection has no subscribed station routes")?;
         connections.spawn(run_connection(
             group,
             config.format,
-            routes.clone(),
+            routes,
             clock.clone(),
             journal.clone(),
             authority.clone(),
             shadow.as_ref().map(|shadow| shadow.dispatch.clone()),
         ));
     }
-    drop(routes);
     let mut connection_results = Vec::new();
     while let Some(result) = connections.join_next().await {
         match result {

@@ -2788,6 +2788,121 @@ async fn wait_for_station_motion(journal: &Path, stations: &[&str]) -> Result<()
 }
 
 #[tokio::test]
+async fn a_station_finishes_before_an_unrelated_provider_stops() -> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let station_a = STATIONS[0];
+    let station_b = STATIONS[1];
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        &[station_a, station_b],
+        &metadata("2000", "Independent provider retirement"),
+    )?;
+    replace_profile_limits(&path, "max_records = 18", "max_records = 6")?;
+    replace_profile_limits(
+        &path,
+        "max_duration_millis = 5000",
+        "max_duration_millis = 20000",
+    )?;
+    replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 12000")?;
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let a_journal = journal.clone();
+    let a_frames = frames(&[station_a], 2)?;
+    let b_frames = frames(&[station_b], 2)?;
+    let a_peer = tokio::spawn(async move {
+        let (mut stream, _) = a.accept().await?;
+        negotiate(&mut stream).await?;
+        for frame in &a_frames[..3] {
+            stream.write_all(frame).await?;
+        }
+        wait_for_station_motion(&a_journal, &[station_a]).await?;
+        for frame in &a_frames[3..] {
+            stream.write_all(frame).await?;
+        }
+        let mut reader = [0];
+        assert_eq!(stream.read(&mut reader).await?, 0, "first capture closed");
+        Ok::<_, PeerError>(())
+    });
+    let b_peer = tokio::spawn(async move {
+        let (mut stream, _) = b.accept().await?;
+        negotiate(&mut stream).await?;
+        for frame in &b_frames[..3] {
+            stream.write_all(frame).await?;
+        }
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let retained = fs::read(&journal).unwrap_or_default();
+                let finished = retained
+                    .split(|byte| *byte == b'\n')
+                    .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+                    .any(|row| {
+                        row["record_type"] == "station_finished"
+                            && row["station"] == station_a
+                            && row["products"].as_array().is_some_and(|products| {
+                                products.iter().any(|product| {
+                                    product["product_kind"] == "station_ground_motion"
+                                        && product["lifecycle"] == "expired"
+                                })
+                            })
+                    });
+                if finished {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| "station A did not close its motion while provider B remained connected")?;
+        for frame in &b_frames[3..] {
+            stream.write_all(frame).await?;
+        }
+        let mut reader = [0];
+        assert_eq!(stream.read(&mut reader).await?, 0, "second capture closed");
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            station_motion: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    a_peer.await?.map_err(|error| error.to_string())?;
+    b_peer.await?.map_err(|error| error.to_string())?;
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(
+        result["verified_station_motion"]["journal_terminal_state"],
+        "closed"
+    );
+    for connection in result["connections"].as_array().ok_or("connections")? {
+        assert_eq!(
+            connection["acquisition"]["termination"],
+            "registered_record_limit"
+        );
+        assert_eq!(connection["read_back_verified_records"], 6);
+    }
+    for station in result["stations"].as_array().ok_or("stations")? {
+        assert_eq!(station["counters"]["processed_records"], 6);
+        assert_eq!(station["counters"]["generation_resets"], 0);
+        assert_eq!(station["journal_admitted_motion_heads"], 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn authority_loss_with_published_motion_leaves_its_terminal_status_unconfirmed()
 -> Result<(), Box<dyn Error>> {
     use std::sync::atomic::{AtomicBool, Ordering};

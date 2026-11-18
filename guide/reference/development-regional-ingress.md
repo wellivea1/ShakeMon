@@ -233,6 +233,9 @@ in-flight record per station. Two science slots run blocking work outside the
 async executor. Each physical station owns its processor, selected input cache,
 normalization cursors and failure state. Native products are written incrementally
 and are not accumulated into a lifetime output vector.
+When a station's last subscribed connection finishes intake, the station drains
+its queued deliveries and closes its motion heads while other stations can
+continue receiving data.
 
 Full primary queues, primary normalization refusal, connection failure and
 excluded input invalidate only stations selected from that connection. A reserved
