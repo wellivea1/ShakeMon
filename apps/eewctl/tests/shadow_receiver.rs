@@ -97,6 +97,10 @@ fn receiver(
     updates: u32,
     sessions: u32,
 ) -> std::io::Result<std::process::Child> {
+    receiver_command(endpoint, key, out, updates, sessions).spawn()
+}
+
+fn receiver_command(endpoint: &str, key: &str, out: &Path, updates: u32, sessions: u32) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eewctl"));
     cmd.args([
         "--json",
@@ -124,7 +128,7 @@ fn receiver(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.spawn()
+    cmd
 }
 
 fn rows(path: &Path) -> Result<Vec<Value>, TestError> {
@@ -204,15 +208,6 @@ async fn independent_signed_receiver_reconstructs_on_reconnect_and_process_resta
 #[tokio::test]
 async fn declaration_bound_receiver_rejects_a_lower_cut_after_relay_restart()
 -> Result<(), TestError> {
-    use eew_backend::{
-        DEFAULT_MAX_FRAME_BYTES, decision::REGIONAL_DECISION_EPOCH_PREFIX, read_frame, write_frame,
-    };
-    use eew_protocol::{
-        BackendMode, BackendPublication, HelloDirection, LogicalMessage, PROTOCOL_VERSION,
-        SERVER_HELLO_SCHEMA, Sequence, ServerHello,
-        signed::{SignedSessionRequest, signed_frame_limit},
-    };
-
     let temp = tempfile::tempdir()?;
     let mut listener = Listener::bind(temp.path())?;
     let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "test key")?;
@@ -225,52 +220,9 @@ async fn declaration_bound_receiver_rejects_a_lower_cut_after_relay_restart()
         2,
         2,
     )?;
-    let epoch = OpaqueId::new(
-        "stream epoch",
-        format!("{REGIONAL_DECISION_EPOCH_PREFIX}{}", "a".repeat(64)),
-    )?;
-    let maximum = signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?;
 
     for ordinal in [3, 2] {
-        let mut wire = tokio::time::timeout(Duration::from_secs(7), listener.accept()).await??;
-        let request: SignedSessionRequest = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES).await?;
-        let mut session = signer.session(request.session_nonce);
-        let mut backend = service()?;
-        let mut snapshot = backend.snapshot();
-        snapshot.service_instance_id = OpaqueId::new("service", format!("relay.{ordinal}"))?;
-        snapshot.stream_epoch = epoch.clone();
-        snapshot.mode = BackendMode::LiveShadow;
-        snapshot.capabilities.modes = vec![snapshot.mode];
-        snapshot.sequence = Sequence::new(ordinal);
-        snapshot.earliest_journal_sequence_available = snapshot.sequence;
-        snapshot.products.clear();
-        let at = snapshot.generated_utc;
-        snapshot.backend_publication = Some(BackendPublication::host_unqualified(
-            at,
-            SystemClock::new().now()?.monotonic,
-        ));
-        snapshot.validate(snapshot.capabilities.limits)?;
-        let hello = ServerHello {
-            schema_version: SERVER_HELLO_SCHEMA.to_owned(),
-            protocol_version: PROTOCOL_VERSION.to_owned(),
-            direction: HelloDirection::ServerToClient,
-            message_id: OpaqueId::new("message", "authored.regional.restart")?,
-            generated_utc: at,
-            service_instance_id: snapshot.service_instance_id.clone(),
-            stream_epoch: epoch.clone(),
-            mode: snapshot.mode,
-            build: backend.producer().build.clone(),
-            selected_protocol_version: PROTOCOL_VERSION.to_owned(),
-            capabilities: snapshot.capabilities.clone(),
-            resnapshot_required: true,
-        };
-        for message in [
-            LogicalMessage::ServerHello(Box::new(hello)),
-            LogicalMessage::Snapshot(Box::new(snapshot)),
-        ] {
-            let frame = session.sign(&message, at, DEFAULT_MAX_FRAME_BYTES)?;
-            write_frame(&mut wire, &frame, maximum).await?;
-        }
+        regional_snapshot(&mut listener, &signer, ordinal).await?;
     }
 
     let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
@@ -283,6 +235,151 @@ async fn declaration_bound_receiver_rejects_a_lower_cut_after_relay_restart()
         rows.last().ok_or("missing receiver summary")?["last_session_failure"],
         "same-authority logical cut moved backwards"
     );
+    Ok(())
+}
+
+async fn regional_snapshot(
+    listener: &mut Listener,
+    signer: &DevelopmentSigner,
+    ordinal: u64,
+) -> Result<(), TestError> {
+    use eew_backend::{
+        DEFAULT_MAX_FRAME_BYTES, decision::REGIONAL_DECISION_EPOCH_PREFIX, read_frame, write_frame,
+    };
+    use eew_protocol::{
+        BackendMode, BackendPublication, HelloDirection, LogicalMessage, PROTOCOL_VERSION,
+        SERVER_HELLO_SCHEMA, Sequence, ServerHello,
+        signed::{SignedSessionRequest, signed_frame_limit},
+    };
+
+    let epoch = OpaqueId::new(
+        "stream epoch",
+        format!("{REGIONAL_DECISION_EPOCH_PREFIX}{}", "a".repeat(64)),
+    )?;
+    let maximum = signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?;
+
+    let mut wire = tokio::time::timeout(Duration::from_secs(7), listener.accept()).await??;
+    let request: SignedSessionRequest = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES).await?;
+    let mut session = signer.session(request.session_nonce);
+    let mut backend = service()?;
+    let mut snapshot = backend.snapshot();
+    snapshot.service_instance_id = OpaqueId::new("service", format!("relay.{ordinal}"))?;
+    snapshot.stream_epoch = epoch.clone();
+    snapshot.mode = BackendMode::LiveShadow;
+    snapshot.capabilities.modes = vec![snapshot.mode];
+    snapshot.sequence = Sequence::new(ordinal);
+    snapshot.earliest_journal_sequence_available = snapshot.sequence;
+    snapshot.products.clear();
+    let at = snapshot.generated_utc;
+    snapshot.backend_publication = Some(BackendPublication::host_unqualified(
+        at,
+        SystemClock::new().now()?.monotonic,
+    ));
+    snapshot.validate(snapshot.capabilities.limits)?;
+    let hello = ServerHello {
+        schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        direction: HelloDirection::ServerToClient,
+        message_id: OpaqueId::new("message", "authored.regional.restart")?,
+        generated_utc: at,
+        service_instance_id: snapshot.service_instance_id.clone(),
+        stream_epoch: epoch.clone(),
+        mode: snapshot.mode,
+        build: backend.producer().build.clone(),
+        selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+        capabilities: snapshot.capabilities.clone(),
+        resnapshot_required: true,
+    };
+    for message in [
+        LogicalMessage::ServerHello(Box::new(hello)),
+        LogicalMessage::Snapshot(Box::new(snapshot)),
+    ] {
+        let frame = session.sign(&message, at, DEFAULT_MAX_FRAME_BYTES)?;
+        write_frame(&mut wire, &frame, maximum).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restarted_observer_keeps_the_pinned_cut_and_accepts_forward_progress()
+-> Result<(), TestError> {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir()?;
+    let mut listener = Listener::bind(temp.path())?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let public = signer.public_key_hex();
+    let prior = temp.path().join("prior.jsonl");
+    let first = receiver(&listener.endpoint, &public, &prior, 1, 1)?;
+    regional_snapshot(&mut listener, &signer, 3).await?;
+    let output = tokio::task::spawn_blocking(move || first.wait_with_output()).await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let original = std::fs::read(&prior)?;
+    let digest = format!("{:x}", Sha256::digest(&original));
+
+    for (key, expected, reason) in [
+        (
+            public.clone(),
+            "0".repeat(64),
+            "transcript SHA-256 mismatch",
+        ),
+        ("0".repeat(64), digest.clone(), "receiver key pin mismatch"),
+    ] {
+        let refused = temp.path().join("refused.jsonl");
+        let child = receiver_command(&listener.endpoint, &key, &refused, 1, 1)
+            .arg("--resume-from")
+            .arg(&prior)
+            .args(["--resume-sha256", &expected])
+            .spawn()?;
+        let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+        assert!(!output.status.success());
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains(reason), "{text}");
+        assert!(!refused.exists());
+    }
+
+    let resumed = temp.path().join("resumed.jsonl");
+    let receiver = receiver_command(&listener.endpoint, &public, &resumed, 1, 2)
+        .arg("--resume-from")
+        .arg(&prior)
+        .args(["--resume-sha256", &digest])
+        .spawn()?;
+    for ordinal in [2, 4] {
+        regional_snapshot(&mut listener, &signer, ordinal).await?;
+    }
+    let output = tokio::task::spawn_blocking(move || receiver.wait_with_output()).await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let received = rows(&resumed)?;
+    assert_eq!(received[0]["resumed_transcript_sha256"], digest);
+    assert!(
+        received
+            .iter()
+            .any(|row| row["reason"] == "same-authority logical cut moved backwards")
+    );
+    let adopted: Vec<_> = received
+        .iter()
+        .filter(|row| row["adopted"] == true)
+        .collect();
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0]["logical_sequence"], 4);
+    assert_eq!(adopted[0]["continuity"], "later_snapshot");
+    assert_eq!(
+        received.last().ok_or("receiver footer")?["regional_resume"]["cut"]["sequence"],
+        4
+    );
+    assert_eq!(std::fs::read(&prior)?, original);
     Ok(())
 }
 

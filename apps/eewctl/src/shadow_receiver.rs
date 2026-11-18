@@ -2,8 +2,8 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
-    path::PathBuf,
+    io::{Read, Write},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -24,12 +24,16 @@ use eew_protocol::{
         VerifiedMessage, signed_frame_limit,
     },
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::{Instant, timeout_at},
 };
+
+const MAX_TRANSCRIPT_BYTES: u64 = 268_435_456;
+const FOOTER_BYTES: usize = 4096;
 
 #[derive(Debug, Args)]
 pub(crate) struct Options {
@@ -42,6 +46,12 @@ pub(crate) struct Options {
     /// New private JSONL transcript, including original authenticated messages.
     #[arg(long)]
     output: PathBuf,
+    /// Closed private transcript from an earlier observer of the same regional declaration.
+    #[arg(long, requires = "resume_sha256")]
+    resume_from: Option<PathBuf>,
+    /// Independently retained SHA-256 of the complete previous transcript.
+    #[arg(long, requires = "resume_from")]
+    resume_sha256: Option<String>,
     /// Finish after this many coherent signed snapshots or advancing deltas.
     #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..=4096))]
     maximum_updates: u32,
@@ -49,7 +59,7 @@ pub(crate) struct Options {
     maximum_sessions: u32,
     #[arg(long,default_value_t=30_000,value_parser=clap::value_parser!(u64).range(100..=600_000))]
     deadline_millis: u64,
-    #[arg(long,default_value_t=67_108_864,value_parser=clap::value_parser!(u64).range(8192..=268_435_456))]
+    #[arg(long,default_value_t=67_108_864,value_parser=clap::value_parser!(u64).range(8192..=MAX_TRANSCRIPT_BYTES))]
     maximum_output_bytes: u64,
 }
 
@@ -71,7 +81,7 @@ impl Transcript {
         let budget = if terminal {
             self.limit
         } else {
-            self.limit - 4096
+            self.limit - FOOTER_BYTES as u64
         };
         if next > budget {
             self.exhausted = true;
@@ -222,12 +232,76 @@ fn acknowledged_decision_cut(reducer: &ClientReducer, mode: BackendMode) -> Resu
     })))
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct LastCut {
     service: OpaqueId,
     epoch: OpaqueId,
     regional_declaration: Option<Sha256Hex>,
     sequence: eew_protocol::Sequence,
     policy_digest: [u8; 32],
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RegionalResume {
+    trusted_key_sha256: Sha256Hex,
+    cut: LastCut,
+}
+
+fn resume_cut(path: &Path, expected: Sha256Hex, key: Sha256Hex) -> Result<LastCut> {
+    let file = File::open(path).context("open prior private receiver transcript")?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_TRANSCRIPT_BYTES,
+        "prior receiver transcript is not a bounded regular file"
+    );
+    let mut reader = file.take(MAX_TRANSCRIPT_BYTES + 1);
+    let mut digest = Sha256::new();
+    let mut tail = Vec::with_capacity(FOOTER_BYTES);
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let chunk = &buffer[..count];
+        digest.update(chunk);
+        let keep = FOOTER_BYTES.saturating_sub(count);
+        tail.drain(..tail.len().saturating_sub(keep));
+        tail.extend_from_slice(&chunk[count.saturating_sub(FOOTER_BYTES)..]);
+    }
+    ensure!(reader.limit() > 0, "prior receiver transcript byte ceiling");
+    ensure!(
+        format!("{:x}", digest.finalize()) == expected.to_hex(),
+        "prior receiver transcript SHA-256 mismatch"
+    );
+    let footer = tail
+        .strip_suffix(b"\n")
+        .and_then(|bytes| bytes.rsplit(|byte| *byte == b'\n').next())
+        .context("prior receiver transcript has no complete footer")?;
+    let footer: Value =
+        serde_json::from_slice(footer).context("parse prior receiver transcript footer")?;
+    ensure!(
+        footer["record_type"] == "receiver_stopped"
+            && footer["state_updates"]
+                .as_u64()
+                .is_some_and(|count| count > 0),
+        "prior receiver transcript has no closed adopted state"
+    );
+    let RegionalResume {
+        trusted_key_sha256,
+        cut,
+    } = serde_json::from_value(footer["regional_resume"].clone())
+        .context("missing prior regional continuity state")?;
+    ensure!(trusted_key_sha256 == key, "prior receiver key pin mismatch");
+    let declaration = regional_decision_declaration(BackendMode::LiveShadow, &cut.epoch)
+        .map_err(anyhow::Error::msg)?;
+    ensure!(
+        declaration.is_some() && cut.regional_declaration == declaration,
+        "invalid prior regional declaration binding"
+    );
+    Ok(cut)
 }
 
 impl LastCut {
@@ -302,6 +376,7 @@ struct Observer<'a> {
     sessions: u32,
     updates: u32,
     last_cut: Option<LastCut>,
+    resume_declaration: Option<Sha256Hex>,
 }
 impl Observer<'_> {
     async fn session<S: AsyncRead + AsyncWrite + Unpin>(&mut self, mut stream: S) -> Result<()> {
@@ -373,6 +448,14 @@ impl Observer<'_> {
                             && hello.selected_protocol_version == PROTOCOL_VERSION,
                         "unsupported signed server version"
                     );
+                    if let Some(expected) = self.resume_declaration {
+                        ensure!(
+                            regional_decision_declaration(hello.mode, &hello.stream_epoch)
+                                .map_err(anyhow::Error::msg)?
+                                == Some(expected),
+                            "signed server differs from the resumed regional declaration"
+                        );
+                    }
                     identity = Some((
                         hello.service_instance_id.clone(),
                         hello.stream_epoch.clone(),
@@ -383,9 +466,10 @@ impl Observer<'_> {
                     ensure!(
                         identity
                             .as_ref()
-                            .is_some_and(|(instance, epoch, _)| instance
+                            .is_some_and(|(instance, epoch, mode)| instance
                                 == &snapshot.service_instance_id
-                                && epoch == &snapshot.stream_epoch),
+                                && epoch == &snapshot.stream_epoch
+                                && *mode == snapshot.mode),
                         "snapshot differs from authenticated hello"
                     );
                     ensure!(
@@ -455,6 +539,19 @@ impl Observer<'_> {
 
 pub(crate) async fn run(options: &Options) -> Result<Value> {
     let pin = TrustedBackendKey::from_hex(&options.trusted_key)?;
+    let resume_sha256 = options
+        .resume_sha256
+        .as_deref()
+        .map(Sha256Hex::parse)
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let last_cut = options
+        .resume_from
+        .as_deref()
+        .zip(resume_sha256)
+        .map(|(path, expected)| resume_cut(path, expected, pin.identity()))
+        .transpose()?;
+    let resume_declaration = last_cut.as_ref().and_then(|cut| cut.regional_declaration);
     let endpoint = match &options.endpoint {
         Some(endpoint) => endpoint.clone(),
         None => eew_backend::local_endpoint::default_endpoint()?,
@@ -483,11 +580,16 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
         deadline: Instant::now() + Duration::from_millis(options.deadline_millis),
         sessions: 0,
         updates: 0,
-        last_cut: None,
+        last_cut,
+        resume_declaration,
     };
-    observer.transcript.record(&json!({"record_type":"receiver_started","trusted_public_key":options.trusted_key,
+    let mut started = json!({"record_type":"receiver_started","trusted_public_key":options.trusted_key,
         "clock_boundary":"signed transport freshness on receiver host clocks; decision states retain their original audit clocks",
-        "warning_capability":false,"protective_action_capability":false}),false)?;
+        "warning_capability":false,"protective_action_capability":false});
+    if let Some(expected) = resume_sha256 {
+        started["resumed_transcript_sha256"] = json!(expected);
+    }
+    observer.transcript.record(&started, false)?;
     let mut last_error = None;
     while observer.sessions < options.maximum_sessions
         && Instant::now() < observer.deadline
@@ -523,9 +625,18 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
         }
     }
     let complete = observer.updates == options.maximum_updates;
-    let summary = json!({"record_type":"receiver_stopped","sessions":observer.sessions,"state_updates":observer.updates,
+    let mut summary = json!({"record_type":"receiver_stopped","sessions":observer.sessions,"state_updates":observer.updates,
         "requested_updates":options.maximum_updates,"complete":complete,"last_session_failure":last_error,
         "warning_capability":false,"protective_action_capability":false});
+    if observer.updates > 0
+        && let Some(cut) = observer.last_cut
+        && cut.regional_declaration.is_some()
+    {
+        summary["regional_resume"] = json!(RegionalResume {
+            trusted_key_sha256: observer.pin.identity(),
+            cut,
+        });
+    }
     observer.transcript.record(&summary, true)?;
     observer.transcript.file.sync_all()?;
     ensure!(

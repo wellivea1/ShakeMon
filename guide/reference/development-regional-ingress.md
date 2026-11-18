@@ -499,6 +499,14 @@ the latest cut after its bounded queue falls behind. The recorded view
 carries original producer clocks and unqualified local transport clocks.
 Warning and protective-action capability remain disabled.
 
+To resume after the observer process exits, retain its closed transcript
+and record the complete file's SHA-256. Start a new observer with
+`--resume-from PRIOR_TRANSCRIPT.jsonl --resume-sha256 PRIOR_TRANSCRIPT_SHA256`
+and a new output path. It restores the last adopted cut for the same signer
+and regional declaration, then authenticates a fresh session. It refuses a
+lower cut or conflicting content at the restored ordinal. If a process stops
+before writing its footer, use the latest closed, pinned transcript you have.
+
 The relay serves up to four local signed receivers. A receiver's disconnect
 releases its slot even while the producer is quiet.
 
