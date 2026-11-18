@@ -83,8 +83,8 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
     let declaration = serde_json::to_vec(&json!({
         "schema_version": "eew.development-regional.observed-policy/1",
         "authority": "authored.region",
-        "original_config_sha256": config,
-        "registration_sha256": decision.registration_sha256(),
+        "original_config_sha256": config.to_hex(),
+        "registration_sha256": decision.registration_sha256().to_hex(),
         "started_at": clock.now()?,
         "maximum_cuts": MAX_CUTS,
         "maximum_object_bytes": MAX_OBJECT_BYTES,
@@ -121,13 +121,13 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
                 "schema_version": "eew.development-regional.observed-policy-cut/1",
                 "ordinal": ordinal,
                 "authority": "authored.region",
-                "previous_cut_sha256": previous,
+            "previous_cut_sha256": previous.map(|hash| hash.to_hex()),
                 "trigger": "authored",
                 "grid_admission_clock": null,
                 "evaluation_clock": clock.now()?,
-                "policy_sha256": policy,
-                "evaluation_sha256": evaluation,
-                "reference_payload_sha256": reference,
+            "policy_sha256": policy.to_hex(),
+            "evaluation_sha256": evaluation.to_hex(),
+            "reference_payload_sha256": reference.to_hex(),
                 "decision_view": owner.view(BackendMode::LiveShadow)?,
                 "decision_revisions": owner.records().collect::<Vec<_>>(),
                 "warning_capability": false,
@@ -160,7 +160,8 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
     let next_path = path.join("cut-00000002.json");
     let exact_cut = cut(&decision, 2, Some(digest(&first)))?;
     for malformed in [
-        ("previous_cut_sha256", json!(config)),
+        ("previous_cut_sha256", json!(config.to_hex())),
+        ("reference_payload_sha256", json!(reference)),
         ("decision_revisions", json!([])),
         (
             "decision_view",
@@ -178,7 +179,7 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
     }
 
     let mut absent = exact_cut.clone();
-    absent["evaluation_sha256"] = json!(digest(b"missing content"));
+    absent["evaluation_sha256"] = json!(digest(b"missing content").to_hex());
     fs::write(&next_path, serde_json::to_vec(&absent)?)?;
     let mut replay = Chain::open(&path, exact).await?;
     replay

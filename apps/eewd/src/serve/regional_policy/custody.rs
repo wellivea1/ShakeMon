@@ -38,8 +38,8 @@ mod tests;
 struct Declaration {
     schema_version: String,
     authority: String,
-    original_config_sha256: ContentHash,
-    registration_sha256: ContentHash,
+    original_config_sha256: Sha256Hex,
+    registration_sha256: Sha256Hex,
     started_at: ClockReading,
     maximum_cuts: u64,
     maximum_object_bytes: u64,
@@ -54,13 +54,13 @@ struct Cut {
     schema_version: String,
     ordinal: u64,
     authority: String,
-    previous_cut_sha256: Option<ContentHash>,
+    previous_cut_sha256: Option<Sha256Hex>,
     trigger: String,
     grid_admission_clock: Option<ClockReading>,
     evaluation_clock: ClockReading,
-    policy_sha256: ContentHash,
-    evaluation_sha256: ContentHash,
-    reference_payload_sha256: Option<ContentHash>,
+    policy_sha256: Sha256Hex,
+    evaluation_sha256: Sha256Hex,
+    reference_payload_sha256: Option<Sha256Hex>,
     decision_view: DecisionView,
     decision_revisions: Vec<DecisionLifecycleRecord>,
     warning_capability: bool,
@@ -119,7 +119,7 @@ impl Chain {
                 && (1..=MAX_PUBLICATION_BYTES).contains(&declaration.maximum_publication_bytes),
             "regional decision declaration exceeds its supported bounds"
         );
-        let config = declaration.original_config_sha256;
+        let config = declaration.original_config_sha256.content_hash();
         let mut chain = Self {
             root,
             declaration,
@@ -203,7 +203,8 @@ impl Chain {
             cut.schema_version == "eew.development-regional.observed-policy-cut/1"
                 && cut.ordinal == self.next_ordinal
                 && cut.authority == self.declaration.authority
-                && cut.previous_cut_sha256 == previous.map(|previous| previous.file_sha256)
+                && cut.previous_cut_sha256.map(Sha256Hex::content_hash)
+                    == previous.map(|previous| previous.file_sha256)
                 && !cut.warning_capability
                 && !cut.trigger.is_empty()
                 && cut.trigger.len() <= 128
@@ -217,7 +218,7 @@ impl Chain {
         let view = &cut.decision_view;
         ensure!(
             view.mode == BackendMode::LiveShadow
-                && view.registration_sha256 == self.declaration.registration_sha256
+                && view.registration_sha256 == self.declaration.registration_sha256.content_hash()
                 && !view.storage_faulted
                 && !view.lease_clock_faulted
                 && previous.is_none_or(|previous| {
@@ -263,14 +264,16 @@ impl Chain {
         let created_utc = previous.map_or(at, |previous| previous.created_utc);
 
         self.charge(bytes.len())?;
-        self.verify_content(cut.policy_sha256).await?;
-        self.verify_content(cut.evaluation_sha256).await?;
+        self.verify_content(cut.policy_sha256.content_hash())
+            .await?;
+        self.verify_content(cut.evaluation_sha256.content_hash())
+            .await?;
         if let Some(reference) = cut.reference_payload_sha256 {
-            self.verify_content(reference).await?;
+            self.verify_content(reference.content_hash()).await?;
         }
         for revision in &cut.decision_revisions {
             ensure!(
-                revision.basis.policy_sha256 == cut.policy_sha256
+                revision.basis.policy_sha256 == cut.policy_sha256.content_hash()
                     && revision.basis.policy_class == eew_core::DecisionPolicyClass::Human
                     && revision.basis.event_refs.is_empty(),
                 "regional decision revision exceeds the observed human policy scope"
@@ -285,7 +288,11 @@ impl Chain {
             }
         }
         let mut lineage = vec![
-            pin(LineageKind::Diagnostic, &name, file_sha256)?,
+            pin(
+                LineageKind::Diagnostic,
+                &name,
+                Sha256Hex::from_content_hash(file_sha256),
+            )?,
             pin(
                 LineageKind::Configuration,
                 "observed-policy-config",
@@ -397,10 +404,10 @@ fn digest(bytes: &[u8]) -> ContentHash {
     ContentHash::from_bytes(Sha256::digest(bytes).into())
 }
 
-fn pin(kind: LineageKind, id: &str, hash: ContentHash) -> Result<LineageReference> {
+fn pin(kind: LineageKind, id: &str, hash: Sha256Hex) -> Result<LineageReference> {
     Ok(LineageReference {
         kind,
         id: OpaqueId::new("lineage", id)?,
-        sha256: Some(Sha256Hex::parse(&hash.to_hex()).map_err(anyhow::Error::msg)?),
+        sha256: Some(hash),
     })
 }

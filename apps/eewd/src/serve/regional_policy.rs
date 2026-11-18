@@ -254,8 +254,7 @@ pub(crate) async fn run(
     let signer = super::load_development_signer(key)?;
     let mut producer = super::development_producer()?;
     producer.component = "eewd/regional-policy-relay".to_owned();
-    producer.configuration_sha256 =
-        Sha256Hex::parse(&expected.to_hex()).map_err(anyhow::Error::msg)?;
+    producer.configuration_sha256 = Sha256Hex::from_content_hash(expected);
     let stream = Arc::new(Stream {
         latest: Mutex::new(None),
         updates: broadcast::channel(usize::from(HISTORY)).0,
