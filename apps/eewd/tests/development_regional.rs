@@ -3278,6 +3278,255 @@ fn attach_capture_successor(path: &Path, port: Option<u16>) -> Result<(), Box<dy
     Ok(())
 }
 
+async fn wait_for_grant_journal(
+    journal: &Path,
+    matches: impl Fn(&Value) -> bool,
+) -> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(7), async {
+        loop {
+            if fs::read_to_string(journal).is_ok_and(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .any(|row| matches(&row))
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deferred_capture_profiles_admit_only_the_pinned_successor_without_stopping_the_other_route()
+-> Result<(), Box<dyn Error>> {
+    use eewd::development_regional::{RegionalRunOptions, run_with_options};
+    use std::time::Duration;
+
+    for (mode, wait) in [
+        ("valid", 10_000),
+        ("changed", 10_000),
+        ("storage", 10_000),
+        ("absent", 2_000),
+    ] {
+        let root = TempDir::new()?;
+        let a = TcpListener::bind("127.0.0.1:0").await?;
+        let b = TcpListener::bind("127.0.0.1:0").await?;
+        let path = pooled_descriptor(
+            root.path(),
+            a.local_addr()?.port(),
+            b.local_addr()?.port(),
+            &STATIONS[..2],
+            &metadata("2000", "Authored deferred capture"),
+        )?;
+        replace_profile_limits(&path, "max_records = 18", "max_records = 6")?;
+        replace_profile_limits(
+            &path,
+            "max_duration_millis = 5000",
+            "max_duration_millis = 20000",
+        )?;
+        replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 12000")?;
+        attach_capture_successor(&path, None)?;
+        let mut document: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let next_root = root.path().join("runs/a-successor");
+        let planned = &mut document["connections"][0]["verified_capture_successors"][0];
+        let profile = Path::new(
+            planned["profiles"][0]["path"]
+                .as_str()
+                .ok_or("successor profile")?,
+        )
+        .to_path_buf();
+        let staged = profile.with_extension("staged");
+        fs::rename(&profile, &staged)?;
+        planned["deferred"] = json!({
+            "run_directory":next_root,"wait_millis":wait,
+            "max_records":if mode == "storage" { 5 } else { 4 },"stop_free_bytes":8_388_608,
+        });
+        fs::write(&path, serde_json::to_vec(&document)?)?;
+        let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+        let (_stop, shutdown) = watch::channel(false);
+        let producer_identity = producer()?;
+        let current = path.clone();
+        let daemon = tokio::spawn(async move {
+            run_with_options(
+                &current,
+                &context,
+                producer_identity,
+                Arc::new(SystemClock::new()),
+                shutdown,
+                RegionalRunOptions {
+                    working_retirement: true,
+                    checkpoint: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        let ((mut first, _), (mut healthy, _)) =
+            tokio::time::timeout(Duration::from_secs(7), async {
+                tokio::try_join!(a.accept(), b.accept())
+            })
+            .await??;
+        tokio::try_join!(negotiate(&mut first), negotiate(&mut healthy))
+            .map_err(|error| error.to_string())?;
+        let a_input = frames(&STATIONS[..1], 2)?;
+        let b_input = frames(&STATIONS[1..2], 2)?;
+        for input in &b_input[..3] {
+            healthy.write_all(input).await?;
+        }
+        for input in &a_input {
+            first.write_all(input).await?;
+        }
+        assert_eq!(first.read(&mut [0]).await?, 0);
+        let journal = root.path().join("runs/a/regional.jsonl");
+        wait_for_grant_journal(&journal, |row| {
+            row["record_type"] == "capture_successor_waiting" && row["connection"] == "a"
+        })
+        .await?;
+        assert!(!profile.exists());
+        assert!(!next_root.exists());
+        for input in &b_input[3..] {
+            healthy.write_all(input).await?;
+        }
+        assert_eq!(healthy.read(&mut [0]).await?, 0);
+        wait_for_grant_journal(&journal, |row| {
+            row["record_type"] == "station_delivery"
+                && row["connection"] == "b"
+                && row["normalization"]["transport_sequence"] == 6
+        })
+        .await?;
+        assert!(!next_root.exists());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), a.accept())
+                .await
+                .is_err()
+        );
+        match mode {
+            "valid" => {
+                fs::rename(&staged, &profile)?;
+                let (mut successor, _) =
+                    tokio::time::timeout(Duration::from_secs(8), a.accept()).await??;
+                negotiate(&mut successor)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                for (index, channel) in CHANNELS.iter().enumerate() {
+                    successor
+                        .write_all(&frame(STATIONS[0], channel, 2, index as u64 + 7, 0)?)
+                        .await?;
+                }
+                successor
+                    .write_all(&frame(STATIONS[0], CHANNELS[0], 3, 10, 0)?)
+                    .await?;
+                assert_eq!(successor.read(&mut [0]).await?, 0);
+            }
+            "changed" => fs::write(&profile, b"a different profile")?,
+            "storage" => fs::rename(&staged, &profile)?,
+            _ => {}
+        }
+        let result = tokio::time::timeout(Duration::from_secs(12), daemon).await???;
+        assert_eq!(result["status"], "stopped");
+        assert_eq!(result["capture_successors_complete"], mode == "valid");
+        let healthy_station = result["stations"]
+            .as_array()
+            .ok_or("stations")?
+            .iter()
+            .find(|station| station["selected_connection"] == "b")
+            .ok_or("healthy station")?;
+        assert_eq!(healthy_station["counters"]["processed_records"], 6);
+        assert_eq!(healthy_station["counters"]["generation_resets"], 0);
+        let rows = fs::read_to_string(&journal)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        if mode == "valid" {
+            let captured = result["connections"]
+                .as_array()
+                .ok_or("capture connections")?
+                .iter()
+                .find(|row| row["connection"] == "a" && row["capture_grant"]["ordinal"] == 1)
+                .ok_or("admitted successor")?;
+            assert_eq!(captured["read_back_verified_records"], 4);
+            assert_eq!(
+                fs::read(next_root.join("station-profile-0.toml"))?,
+                fs::read(&profile)?
+            );
+            let waiting = rows
+                .iter()
+                .position(|row| row["record_type"] == "capture_successor_waiting")
+                .ok_or("waiting row")?;
+            let successor = rows
+                .iter()
+                .position(|row| {
+                    row["record_type"] == "station_delivery"
+                        && row["connection"] == "a"
+                        && row["generation"] == 1
+                })
+                .ok_or("successor delivery")?;
+            let admitted = rows
+                .iter()
+                .position(|row| row["record_type"] == "capture_successor_admitted")
+                .ok_or("profile admission")?;
+            assert!(waiting < admitted && admitted < successor);
+            assert!(
+                rows[waiting..admitted]
+                    .iter()
+                    .any(|row| row["record_type"] == "station_delivery"
+                        && row["connection"] == "b"
+                        && row["normalization"]["transport_sequence"] == 6)
+            );
+            let next = continued_descriptor(root.path(), &path, None, "recovered-deferred")?;
+            let mut next_document: Value = serde_json::from_slice(&fs::read(&next)?)?;
+            next_document["connections"][0]
+                .as_object_mut()
+                .ok_or("connection")?
+                .remove("verified_capture_successors");
+            fs::write(&next, serde_json::to_vec(&next_document)?)?;
+            fs::rename(profile, staged)?;
+            let preceding = root.path().join("runs/a/result.json");
+            let digest = format!("{:x}", Sha256::digest(fs::read(&preceding)?));
+            let (_stop, shutdown) = watch::channel(true);
+            let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+            let reopened = tokio::time::timeout(
+                Duration::from_secs(7),
+                run_with_options(
+                    &next,
+                    &context,
+                    producer()?,
+                    Arc::new(SystemClock::new()),
+                    shutdown,
+                    RegionalRunOptions {
+                        working_retirement: true,
+                        checkpoint: true,
+                        predecessor: Some(eewd::development_regional::PredecessorInput {
+                            result: preceding,
+                            sha256: digest,
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await??;
+            assert_eq!(reopened["predecessor"]["verified_raw_records"], 16);
+            assert_eq!(reopened["predecessor"]["restored_frontiers"], 2);
+        } else {
+            assert!(!next_root.exists());
+            let refusal = rows
+                .iter()
+                .find(|row| row["record_type"] == "capture_successors_withheld")
+                .and_then(|row| row["reason"].as_str())
+                .ok_or("explicit successor refusal")?;
+            assert!(refusal.contains(match mode {
+                "changed" => "SHA-256 mismatch",
+                "storage" => "root or storage policy differs",
+                _ => "deadline expired",
+            }));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn capture_successor_keeps_station_owner_and_scopes_the_grant_cut()
 -> Result<(), Box<dyn Error>> {

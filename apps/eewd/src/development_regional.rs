@@ -127,7 +127,7 @@ pub struct Connection {
     verified_capture_successors: Vec<capture_grants::Successor>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub path: PathBuf,
@@ -147,12 +147,17 @@ struct PreparedConnection {
 }
 
 impl PreparedConnection {
-    fn capture_registrations(&self) -> impl Iterator<Item = &ValidatedConfig> {
-        std::iter::once(&self.configs[0]).chain(
-            self.continuation
+    fn capture_registrations(
+        &self,
+    ) -> impl Iterator<Item = Result<capture_grants::StorageRegistration>> {
+        std::iter::once(capture_grants::StorageRegistration::from_config(
+            &self.configs[0],
+        ))
+        .chain(self.continuation.iter().flat_map(|plan| {
+            plan.successors
                 .iter()
-                .flat_map(|plan| plan.successors.iter().map(|item| &item.configs[0])),
-        )
+                .map(capture_grants::SuccessorPlan::storage)
+        }))
     }
 }
 
@@ -1426,19 +1431,17 @@ fn prepare(
         );
         let mut successors = Vec::new();
         for successor in &connection.verified_capture_successors {
-            let next = capture_grants::Validated::load(
+            successors.push(capture_grants::SuccessorPlan::prepare(
+                successor,
+                &first,
                 config.format,
                 storage_selection,
                 context,
-                &successor.profiles,
                 &mut run_roots,
                 &mut total_profiles,
-                loopback_plan,
-            )?;
-            first.verify_successor(&next)?;
-            successors.push(next);
+            )?);
         }
-        // All configuration and assignment checks precede reservation or contact.
+        // Initial profiles and planned storage are validated before any contact.
         groups.push((connection.id.clone(), first, successors));
     }
     let mut triplets = config.triplets()?;
@@ -1570,6 +1573,7 @@ fn prepare(
         if !successors.is_empty() {
             group.continuation = Some(capture_grants::Continuation {
                 successors,
+                context: context.clone(),
                 selection: storage_selection,
                 descriptor: retained_descriptor.clone(),
                 start,
@@ -2002,56 +2006,41 @@ pub async fn run_with_options(
         predecessor_provenance,
         &authority,
     )?;
-    let capture_roots = groups
+    let registrations = groups
         .iter()
         .map(|group| {
             Ok((
                 group.id.clone(),
-                group.configs[0]
-                    .development_capture()
-                    .context("regional capture root")?
-                    .run_directory()
-                    .to_path_buf(),
+                group.capture_registrations().collect::<Result<Vec<_>>>()?,
             ))
         })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let grant_roots = (options.checkpoint && capture_successors)
-        .then(|| {
-            groups
-                .iter()
-                .map(|group| {
-                    let roots = group
-                        .capture_registrations()
-                        .map(|registration| {
-                            Ok(registration
-                                .development_capture()
-                                .context("regional capture grant root")?
-                                .run_directory()
-                                .to_path_buf())
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok((group.id.clone(), roots))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()
-        })
-        .transpose()?;
-    let capture_sources = groups
+        .collect::<Result<Vec<_>>>()?;
+    let capture_roots = registrations
         .iter()
-        .flat_map(|group| {
-            group.capture_registrations().map(|registration| {
-                Ok(predecessor::CaptureSource {
-                    connection: group.id.clone(),
-                    raw_directory: registration.capture_directory().to_path_buf(),
-                    maximum: usize::try_from(
-                        registration
-                            .capture_run_policy()
-                            .context("regional capture policy")?
-                            .max_records(),
-                    )?,
-                })
+        .map(|(id, grants)| (id.clone(), grants[0].run_directory.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let grant_roots = (options.checkpoint && capture_successors).then(|| {
+        registrations
+            .iter()
+            .map(|(id, grants)| {
+                let roots = grants
+                    .iter()
+                    .map(|grant| grant.run_directory.clone())
+                    .collect::<Vec<_>>();
+                (id.clone(), roots)
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
+    let capture_sources = registrations
+        .iter()
+        .flat_map(|(id, grants)| {
+            grants.iter().map(|grant| predecessor::CaptureSource {
+                connection: id.clone(),
+                raw_directory: grant.run_directory.join("raw"),
+                maximum: grant.max_records,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     let primary = groups[0].diagnostics.clone();
     if let Some((_, bytes)) = &direct_config {
         primary.write_immutable(nowcast::CONFIG_NAME, bytes)?;
@@ -2073,11 +2062,10 @@ pub async fn run_with_options(
         );
         primary.write_immutable(&format!("metadata-{index}.xml"), &bytes)?;
     }
-    let minimum_free = groups
+    let minimum_free = registrations
         .iter()
-        .flat_map(PreparedConnection::capture_registrations)
-        .filter_map(ValidatedConfig::capture_run_policy)
-        .map(|p| p.stop_free_bytes())
+        .flat_map(|(_, grants)| grants)
+        .map(|grant| grant.stop_free_bytes)
         .max()
         .context("regional storage floor")?;
     let run_directory = groups[0].configs[0]

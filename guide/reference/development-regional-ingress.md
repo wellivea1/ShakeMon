@@ -371,8 +371,8 @@ while retaining ownership of its original files.
 ## Consecutive capture grants on loopback
 
 In working-state mode, a connection can list successor profile groups with
-independent hashes. The daemon validates the full plan before it reserves a
-run directory or contacts a peer.
+independent hashes. By default, the daemon verifies every profile before it
+reserves a run directory or contacts a peer.
 
 ```json
 {
@@ -409,6 +409,31 @@ its own successor grants. The optional [checkpoint mode](native-working-state.md
 also supports interrupted plans. It withholds unknown captured input from
 grants beyond the selected checkpoint. Provisional DSP uses single-grant
 descriptors.
+
+An operator can publish already pinned profile bytes while the daemon runs.
+The successor entry includes a `deferred` registration for its wait and storage limits.
+
+```json
+{
+  "profiles": [{"path": "ABSOLUTE_NEXT_PROFILE", "sha256": "NEXT_SHA256"}],
+  "deferred": {
+    "run_directory": "ABSOLUTE_NEXT_RUN_DIRECTORY",
+    "wait_millis": 10000,
+    "max_records": 100,
+    "stop_free_bytes": 8388608
+  }
+}
+```
+
+The daemon registers the profile hashes, fresh directory, and storage limits
+before contact. The wait begins at the scoped cut from the preceding grant and
+can last up to 60 seconds. Publish each profile by atomic rename to its pinned
+path. Once every file arrives, the daemon verifies the bytes, original provider
+and subscriptions, and exact registered storage limits before reserving a
+directory. The journal records the wait and admission clocks. Other routes
+keep processing. Changed files, a deadline, and
+operator stop can leave the successor unstarted. A checkpoint pins the same
+registered roots even when their profile files have yet to arrive.
 
 ## Retained output and scope
 

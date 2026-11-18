@@ -4,8 +4,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     net::IpAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -17,7 +18,7 @@ use eew_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time::Instant};
 
 use super::{
     Authority, AuthorityClock, Journal, MAX_PROFILES, PreparedConnection, Profile, StationMessage,
@@ -28,6 +29,199 @@ use super::{
 #[serde(deny_unknown_fields)]
 pub(super) struct Successor {
     pub(super) profiles: Vec<Profile>,
+    #[serde(default)]
+    pub(super) deferred: Option<DeferredRegistration>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeferredRegistration {
+    run_directory: PathBuf,
+    wait_millis: u64,
+    max_records: usize,
+    stop_free_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct StorageRegistration {
+    pub(super) run_directory: PathBuf,
+    pub(super) max_records: usize,
+    pub(super) stop_free_bytes: u64,
+}
+
+impl StorageRegistration {
+    pub(super) fn from_config(config: &ValidatedConfig) -> Result<Self> {
+        let policy = config
+            .capture_run_policy()
+            .context("regional capture policy")?;
+        Ok(Self {
+            run_directory: config
+                .development_capture()
+                .context("regional capture root")?
+                .run_directory()
+                .to_path_buf(),
+            max_records: usize::try_from(policy.max_records())?,
+            stop_free_bytes: policy.stop_free_bytes(),
+        })
+    }
+}
+
+impl DeferredRegistration {
+    fn storage(&self) -> StorageRegistration {
+        StorageRegistration {
+            run_directory: self.run_directory.clone(),
+            max_records: self.max_records,
+            stop_free_bytes: self.stop_free_bytes,
+        }
+    }
+
+    pub(super) fn verify(&self, config: &ValidatedConfig) -> Result<()> {
+        ensure!(
+            self.storage() == StorageRegistration::from_config(config)?,
+            "deferred capture grant root or storage policy differs from its registration"
+        );
+        Ok(())
+    }
+}
+
+pub(super) enum SuccessorPlan {
+    Ready(Box<Validated>),
+    Deferred(Deferred),
+}
+
+pub(super) struct Deferred {
+    registration: DeferredRegistration,
+    resolved_root: PathBuf,
+    profiles: Arc<[Profile]>,
+}
+
+impl SuccessorPlan {
+    pub(super) fn prepare(
+        successor: &Successor,
+        original: &Validated,
+        format: DevelopmentSeedLinkFormat,
+        selection: StorageSelection,
+        context: &ConfigValidationContext,
+        run_roots: &mut BTreeSet<PathBuf>,
+        total_profiles: &mut usize,
+    ) -> Result<Self> {
+        if let Some(registration) = &successor.deferred {
+            count_profiles(&successor.profiles, total_profiles)?;
+            for profile in &successor.profiles {
+                ensure!(
+                    profile.path.is_absolute(),
+                    "original profile path must be absolute"
+                );
+                eew_protocol::Sha256Hex::parse(&profile.sha256).map_err(anyhow::Error::msg)?;
+            }
+            ensure!(
+                (1..=60_000).contains(&registration.wait_millis) && registration.max_records > 0,
+                "deferred capture grant requires a positive record bound and a wait of at most 60 seconds"
+            );
+            if let Some(layout) = selection.raw_epochs {
+                layout.validate(u64::try_from(registration.max_records)?)?;
+            }
+            let resolved_root = register_root(&registration.run_directory, run_roots, true)?;
+            return Ok(Self::Deferred(Deferred {
+                registration: registration.clone(),
+                resolved_root,
+                profiles: Arc::from(successor.profiles.clone()),
+            }));
+        }
+        let next = Validated::load(
+            format,
+            selection,
+            context,
+            &successor.profiles,
+            run_roots,
+            total_profiles,
+            true,
+        )?;
+        original.verify_successor(&next)?;
+        Ok(Self::Ready(Box::new(next)))
+    }
+
+    pub(super) fn storage(&self) -> Result<StorageRegistration> {
+        match self {
+            Self::Ready(grant) => StorageRegistration::from_config(&grant.configs[0]),
+            Self::Deferred(grant) => Ok(grant.registration.storage()),
+        }
+    }
+}
+
+impl Deferred {
+    async fn admit(
+        self,
+        format: DevelopmentSeedLinkFormat,
+        selection: StorageSelection,
+        context: ConfigValidationContext,
+        original: (&ValidatedSeedLinkProvider, &ValidatedConfig),
+        authority: &Authority,
+    ) -> Result<Validated> {
+        let mut stop = authority.stop.subscribe();
+        let deadline = Instant::now() + Duration::from_millis(self.registration.wait_millis);
+        let read = async {
+            loop {
+                let profiles = self.profiles.clone();
+                let context = context.clone();
+                let probe = super::spawn_owned_io("regional successor validation", move || {
+                    for profile in profiles.iter() {
+                        match fs::symlink_metadata(&profile.path) {
+                            Ok(metadata) => ensure!(
+                                metadata.is_file(),
+                                "deferred capture profile is not a regular file"
+                            ),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                return Ok(None);
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    let mut roots = BTreeSet::new();
+                    let mut profile_count = 0;
+                    Validated::load(
+                        format,
+                        selection,
+                        &context,
+                        &profiles,
+                        &mut roots,
+                        &mut profile_count,
+                        true,
+                    )
+                    .map(Some)
+                })?;
+                if let Some(grant) = probe
+                    .await
+                    .context("deferred capture validation outcome unknown")??
+                {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "deferred capture admission deadline expired"
+                    );
+                    self.registration.verify(&grant.configs[0])?;
+                    ensure!(
+                        grant.resolved_root == self.resolved_root,
+                        "deferred capture grant parent changed after preflight"
+                    );
+                    verify_successor_registration(
+                        original.0,
+                        original.1,
+                        &grant.profile,
+                        &grant.configs[0],
+                    )?;
+                    return Ok(grant);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => anyhow::bail!("stopping during deferred capture admission"),
+            result = tokio::time::timeout_at(deadline, read) => {
+                result.context("deferred capture admission deadline expired")?
+            }
+        }
+    }
 }
 
 pub(super) struct Validated {
@@ -59,15 +253,7 @@ impl Validated {
         total_profiles: &mut usize,
         loopback_plan: bool,
     ) -> Result<Self> {
-        ensure!(
-            !profiles.is_empty(),
-            "regional connection has no original profiles"
-        );
-        *total_profiles += profiles.len();
-        ensure!(
-            *total_profiles <= MAX_PROFILES,
-            "regional original profile capacity"
-        );
+        count_profiles(profiles, total_profiles)?;
         let mut configs = Vec::with_capacity(profiles.len());
         let mut originals = Vec::with_capacity(profiles.len());
         for profile in profiles {
@@ -106,12 +292,6 @@ impl Validated {
             .development_capture()
             .context("regional development profile")?
             .run_directory();
-        let parent = fs::canonicalize(run.parent().context("regional run parent")?)?;
-        ensure!(
-            parent.is_dir() && find_repository_root(&parent).is_none(),
-            "regional run parent must already exist outside Git"
-        );
-        let resolved = parent.join(run.file_name().context("regional run name")?);
         if loopback_plan {
             ensure!(
                 profile
@@ -122,16 +302,8 @@ impl Validated {
                     .is_ok_and(|ip| ip.is_loopback()),
                 "regional capture successors require loopback endpoints"
             );
-            ensure!(
-                fs::symlink_metadata(&resolved)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-                "regional capture grant requires a fresh run directory"
-            );
         }
-        ensure!(
-            run_roots.insert(resolved.clone()),
-            "regional connections share a run directory"
-        );
+        let resolved = register_root(run, run_roots, loopback_plan)?;
         Ok(Self {
             configs,
             profile,
@@ -231,6 +403,41 @@ impl Validated {
     }
 }
 
+fn count_profiles(profiles: &[Profile], total: &mut usize) -> Result<()> {
+    ensure!(
+        !profiles.is_empty(),
+        "regional connection has no original profiles"
+    );
+    ensure!(
+        profiles.len() <= MAX_PROFILES - *total,
+        "regional original profile capacity"
+    );
+    *total += profiles.len();
+    Ok(())
+}
+
+fn register_root(run: &Path, run_roots: &mut BTreeSet<PathBuf>, fresh: bool) -> Result<PathBuf> {
+    ensure!(run.is_absolute(), "regional run directory must be absolute");
+    let parent = fs::canonicalize(run.parent().context("regional run parent")?)?;
+    ensure!(
+        parent.is_dir() && find_repository_root(&parent).is_none(),
+        "regional run parent must already exist outside Git"
+    );
+    let resolved = parent.join(run.file_name().context("regional run name")?);
+    if fresh {
+        ensure!(
+            fs::symlink_metadata(&resolved)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+            "regional capture grant requires a fresh run directory"
+        );
+    }
+    ensure!(
+        run_roots.insert(resolved.clone()),
+        "regional connections share a run directory"
+    );
+    Ok(resolved)
+}
+
 pub(super) fn verify_successor_registration(
     profile: &ValidatedSeedLinkProvider,
     first: &ValidatedConfig,
@@ -256,7 +463,8 @@ pub(super) fn verify_successor_registration(
 }
 
 pub(super) struct Continuation {
-    pub(super) successors: Vec<Validated>,
+    pub(super) successors: Vec<SuccessorPlan>,
+    pub(super) context: ConfigValidationContext,
     pub(super) selection: StorageSelection,
     pub(super) descriptor: Arc<[u8]>,
     pub(super) start: Value,
@@ -283,6 +491,8 @@ pub(super) async fn run(
         return Ok((vec![result], true));
     };
     let id = group.id.clone();
+    let original_profile = group.profile.clone();
+    let original_config = group.configs[0].clone();
     let total = continuation.successors.len() + 1;
     let mut results = Vec::with_capacity(total);
     for (previous, next) in continuation.successors.into_iter().enumerate() {
@@ -331,6 +541,52 @@ pub(super) async fn run(
         }
         for route in routes.values() {
             route.break_continuity(&id, false, &authority);
+        }
+        let next = match next {
+            SuccessorPlan::Ready(grant) => *grant,
+            SuccessorPlan::Deferred(grant) => {
+                if !journal.try_emit(
+                    json!({"record_type":"capture_successor_waiting", "connection":id,
+                    "successor_grant":ordinal, "observed_at":started_at,
+                    "wait_millis":grant.registration.wait_millis}),
+                ) {
+                    return Ok((results, false));
+                }
+                match grant
+                    .admit(
+                        format,
+                        continuation.selection,
+                        continuation.context.clone(),
+                        (&original_profile, &original_config),
+                        &authority,
+                    )
+                    .await
+                {
+                    Ok(grant) => {
+                        if !journal.try_emit(json!({
+                            "record_type":"capture_successor_admitted", "connection":id,
+                            "successor_grant":ordinal, "observed_at":clock.now()?,
+                        })) {
+                            return Ok((results, false));
+                        }
+                        grant
+                    }
+                    Err(error) => {
+                        withheld(
+                            &journal,
+                            &id,
+                            ordinal,
+                            total,
+                            &format!("successor validation: {error}"),
+                        );
+                        return Ok((results, false));
+                    }
+                }
+            }
+        };
+        if *authority.stop.borrow() {
+            withheld(&journal, &id, ordinal, total, "stopping_before_reservation");
+            return Ok((results, false));
         }
         let mut start = continuation.start.clone();
         start["started_at"] = serde_json::to_value::<ClockReading>(started_at)?;

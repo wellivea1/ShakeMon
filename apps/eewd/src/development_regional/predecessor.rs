@@ -904,6 +904,9 @@ pub(super) fn load(
                     root == run,
                     "predecessor successor capture root differs from original profile"
                 );
+                if let Some(deferred) = &registration.deferred {
+                    deferred.verify(&configs[0])?;
+                }
                 successor_configs.push(configs);
             }
         }
