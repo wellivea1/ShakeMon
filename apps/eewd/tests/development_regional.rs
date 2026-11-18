@@ -363,18 +363,28 @@ fn replace_profile_limits(path: &Path, from: &str, to: &str) -> Result<(), Box<d
 }
 
 async fn wait_checkpoint(path: &Path, frames: u64) -> Result<Vec<u8>, Box<dyn Error>> {
+    wait_checkpoint_for(path, |snapshot| {
+        snapshot["stations"].as_array().is_some_and(|stations| {
+            stations.len() == 6
+                && stations.iter().all(|station| {
+                    station["runtime"]["processing"]["frames_consumed"]
+                        .as_u64()
+                        .is_some_and(|count| count >= frames)
+                })
+        })
+    })
+    .await
+}
+
+async fn wait_checkpoint_for(
+    path: &Path,
+    matches: impl Fn(&Value) -> bool,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
         if let Ok(bytes) = fs::read(path)
             && let Ok(snapshot) = serde_json::from_slice::<Value>(&bytes)
-            && snapshot["stations"].as_array().is_some_and(|stations| {
-                stations.len() == 6
-                    && stations.iter().all(|station| {
-                        station["runtime"]["processing"]["frames_consumed"]
-                            .as_u64()
-                            .is_some_and(|count| count >= frames)
-                    })
-            })
+            && matches(&snapshot)
         {
             return Ok(bytes);
         }
@@ -383,6 +393,265 @@ async fn wait_checkpoint(path: &Path, frames: u64) -> Result<Vec<u8>, Box<dyn Er
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn killed_daemon_renews_the_confirmed_standby_before_warming() -> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let b = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
+    let station = STATIONS[0];
+    let healthy = STATIONS[3];
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        &[station, healthy],
+        &metadata("2000", "Authored standby restart"),
+    )?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["connections"][1]["profiles"]
+        .as_array_mut()
+        .ok_or("standby profiles")?
+        .push(profile(root.path(), "b", station, b.local_addr()?.port())?);
+    config["verified_standbys"] = json!([{"network":"XF","station":station,"connection":"b"}]);
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    replace_profile_limits(
+        &path,
+        "max_duration_millis = 5000",
+        "max_duration_millis = 20000",
+    )?;
+    replace_profile_limits(
+        &path,
+        "reconnect_initial_ms = 10",
+        "reconnect_initial_ms = 3000",
+    )?;
+    replace_profile_limits(
+        &path,
+        "reconnect_maximum_ms = 20",
+        "reconnect_maximum_ms = 3000",
+    )?;
+
+    let run = root.path().join("runs/a");
+    let journal = run.join("regional.jsonl");
+    let mut daemon = checkpoint_daemon(&path, &root.path().join("standby-crash"), None)?;
+    let ((mut a_peer, _), (mut b_peer, _)) = tokio::time::timeout(Duration::from_secs(7), async {
+        tokio::try_join!(a.accept(), b.accept())
+    })
+    .await??;
+    tokio::try_join!(negotiate(&mut a_peer), negotiate(&mut b_peer))
+        .map_err(|error| error.to_string())?;
+    for input in frames(&[station], 2)? {
+        a_peer.write_all(&input).await?;
+    }
+    let mut progress = StationDeliveryProgress::default();
+    progress
+        .wait(&journal, 6)
+        .await
+        .map_err(|error| error.to_string())?;
+    let primary_cut = wait_checkpoint_for(&run.join("checkpoint.json"), |snapshot| {
+        snapshot["stations"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| {
+                r["station"] == station
+                    && r["selected_connection"] == "a"
+                    && r["runtime"]["processing"]["frames_consumed"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0)
+            })
+        })
+    })
+    .await?;
+    for (index, channel) in CHANNELS.iter().enumerate() {
+        b_peer
+            .write_all(&frame(station, channel, 1, u64::try_from(index)? + 1, 0)?)
+            .await?;
+    }
+    progress
+        .wait(&journal, 9)
+        .await
+        .map_err(|error| error.to_string())?;
+    a_peer.shutdown().await?;
+    let selected_cut = wait_checkpoint_for(&run.join("checkpoint.json"), |snapshot| {
+        snapshot["stations"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| {
+                r["station"] == station
+                    && r["selected_connection"] == "b"
+                    && r["checkpoint_standby_selection"]["channels"]
+                        .as_array()
+                        .is_some_and(|pins| pins.len() == 3)
+            })
+        })
+    })
+    .await?;
+    b_peer.write_all(&frame(station, "HHZ", 2, 4, 0)?).await?;
+    progress
+        .wait(&journal, 10)
+        .await
+        .map_err(|error| error.to_string())?;
+    daemon.0.kill()?;
+    daemon.0.wait()?;
+    drop(a_peer);
+    drop(b_peer);
+    assert!(!run.join("result.json").exists());
+    let earlier: Value = serde_json::from_slice(&primary_cut)?;
+    assert!(
+        earlier["stations"]
+            .as_array()
+            .ok_or("station snapshots")?
+            .iter()
+            .all(|row| row.get("checkpoint_standby_selection").is_none())
+    );
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let earlier_path = run.join("unconfirmed-standby-checkpoint.json");
+    fs::write(&earlier_path, &primary_cut)?;
+    let earlier_descriptor = continued_descriptor(root.path(), &path, None, "earlier-standby")?;
+    let earlier_journal = root.path().join("runs/earlier-standby-a/regional.jsonl");
+    let observed = earlier_journal.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let (first, second) = (a.clone(), b.clone());
+    let peer = tokio::spawn(async move {
+        let ((mut a_peer, _), (mut b_peer, _)) = tokio::try_join!(first.accept(), second.accept())?;
+        tokio::try_join!(negotiate(&mut a_peer), negotiate(&mut b_peer))?;
+        a_peer
+            .write_all(&frame(station, "HHZ", 2, 1, 0).map_err(|e| e.to_string())?)
+            .await?;
+        a_peer
+            .write_all(&frame(station, "HHZ", 4, 2, 0).map_err(|e| e.to_string())?)
+            .await?;
+        b_peer
+            .write_all(&frame(healthy, "HHZ", 4, 1, 0).map_err(|e| e.to_string())?)
+            .await?;
+        StationDeliveryProgress::default()
+            .wait(&observed, 2)
+            .await?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let earlier_result = eewd::development_regional::run_with_options(
+        &earlier_descriptor,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            checkpoint: true,
+            predecessor: Some(eewd::development_regional::PredecessorInput {
+                result: earlier_path,
+                sha256: format!("{:x}", Sha256::digest(&primary_cut)),
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    let earlier_rows = journal_rows(&earlier_journal, &earlier_result, None)?;
+    assert!(earlier_rows.iter().any(|row| {
+        row["record_type"] == "unknown_tail_withheld"
+            && row["connection"] == "a"
+            && row["unknown_tail"]["group"]["waveform_provider"] == "authored-b"
+    }));
+    let earlier_station = earlier_result["stations"]
+        .as_array()
+        .ok_or("earlier stations")?
+        .iter()
+        .find(|row| row["station"] == station)
+        .ok_or("earlier station")?;
+    assert_eq!(earlier_station["selected_connection"], "a");
+    assert_eq!(earlier_station["counters"]["processed_records"], 1);
+
+    let pinned = run.join("selected-standby-checkpoint.json");
+    fs::write(&pinned, &selected_cut)?;
+    let next = continued_descriptor(root.path(), &path, None, "continued-standby")?;
+    let next_journal = root.path().join("runs/continued-standby-a/regional.jsonl");
+    let observed = next_journal.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let peer = tokio::spawn(async move {
+        let ((mut a_peer, _), (mut b_peer, _)) = tokio::try_join!(a.accept(), b.accept())?;
+        tokio::try_join!(negotiate(&mut a_peer), negotiate(&mut b_peer))?;
+        let mut progress = StationDeliveryProgress::default();
+        b_peer
+            .write_all(&frame(healthy, "HHZ", 3, 1, 0).map_err(|e| e.to_string())?)
+            .await?;
+        progress.wait(&observed, 1).await?;
+        for (index, channel) in CHANNELS.iter().take(2).enumerate() {
+            let sequence = u64::try_from(index)? + 2;
+            b_peer
+                .write_all(&frame(station, channel, 1, sequence, 0).map_err(|e| e.to_string())?)
+                .await?;
+        }
+        b_peer
+            .write_all(&frame(station, "HHZ", 3, 4, 0).map_err(|e| e.to_string())?)
+            .await?;
+        wait_for_standby_row(&observed, "standby_session_overlap", Some("withheld")).await?;
+        b_peer
+            .write_all(&frame(station, CHANNELS[2], 1, 5, 0).map_err(|e| e.to_string())?)
+            .await?;
+        wait_for_standby_row(&observed, "standby_session_overlap", Some("renewed")).await?;
+        b_peer
+            .write_all(&frame(station, "HHZ", 2, 6, 0).map_err(|e| e.to_string())?)
+            .await?;
+        b_peer
+            .write_all(&frame(station, "HHZ", 4, 7, 0).map_err(|e| e.to_string())?)
+            .await?;
+        progress.wait(&observed, 2).await?;
+        stop.send_replace(true);
+        Ok::<_, PeerError>(())
+    });
+    let result = eewd::development_regional::run_with_options(
+        &next,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            checkpoint: true,
+            predecessor: Some(eewd::development_regional::PredecessorInput {
+                result: pinned,
+                sha256: format!("{:x}", Sha256::digest(&selected_cut)),
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    peer.await?.map_err(|e| e.to_string())?;
+    assert_eq!(result["status"], "stopped", "{result}");
+    assert_eq!(result["predecessor"]["mode"], "cold_confirmed_checkpoint");
+    assert!(
+        result["predecessor"]["raw_records_outside_confirmed_prefix"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
+    let rows = journal_rows(&next_journal, &result, None)?;
+    assert!(
+        rows.iter()
+            .any(|r| r["record_type"] == "standby_session_overlap"
+                && r["normalization"]["transport_sequence"] == 4
+                && r["proof"]["confirmed_channels"] == 2
+                && r["proof"]["status"] == "withheld")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r["record_type"] == "unknown_tail_withheld"
+                && r["capture"]["record_id"].as_str().is_some())
+    );
+    let restored = result["stations"]
+        .as_array()
+        .ok_or("station results")?
+        .iter()
+        .find(|row| row["station"] == station)
+        .ok_or("restored station")?;
+    assert_eq!(restored["selected_connection"], "b");
+    assert_eq!(restored["counters"]["processed_records"], 1);
+    assert_eq!(restored["counters"]["unknown_tail_withheld"], 1);
+    assert_eq!(
+        restored["runtime"]["working_state"]["restart_supported"],
+        true
+    );
+    Ok(())
 }
 
 #[tokio::test]

@@ -441,6 +441,8 @@ struct StationStandby {
     route: Arc<standby::Route>,
     proof: ColdFailover,
     observed_generation: u64,
+    proved_generation: Option<standby::ProofGeneration>,
+    recovery_blocked: bool,
 }
 
 struct StationIngress {
@@ -531,6 +533,20 @@ impl StationActivity {
 }
 
 impl StationWorker {
+    fn checkpoint_identity(snapshot: &Value) -> Value {
+        let progress = &snapshot["runtime"]["working_state"]["closed_progress"];
+        if let Some(selection) = snapshot.get("checkpoint_standby_selection") {
+            json!([
+                progress,
+                snapshot["selected_connection"],
+                selection["proved_generation"],
+                selection["channels"][0]["transport_session"]
+            ])
+        } else {
+            progress.clone()
+        }
+    }
+
     fn checkpoint_snapshot(&mut self) -> Option<Value> {
         self.checkpoint_progress.as_ref()?;
         let mut snapshot = self.summary();
@@ -544,7 +560,7 @@ impl StationWorker {
                 runtime.remove("motion");
             }
         }
-        let progress = snapshot["runtime"]["working_state"]["closed_progress"].clone();
+        let progress = Self::checkpoint_identity(&snapshot);
         if self.checkpoint_progress.as_ref() == Some(&progress) {
             return None;
         }
@@ -656,17 +672,25 @@ impl StationWorker {
         event["standby_transport_generation"] = json!(state.standby_generation);
         event["sample_loss"] = json!("unknown");
         event["warning_capability"] = json!(false);
-        ensure!(
-            self.journal.try_emit(event),
-            "regional standby proof journal unavailable"
-        );
         state.selected_transport_loss = None;
         if selected {
             self.selected.clone_from(next);
             self.offered_receiver_epochs.clear();
             state.selected = true;
             self.observed_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            standby.proved_generation = Some(standby::ProofGeneration {
+                station_generation: self.observed_generation,
+                transport_generation: state.standby_generation,
+            });
         }
+        drop(state);
+        if selected && let Some(snapshot) = self.checkpoint_snapshot() {
+            event["checkpoint_station"] = snapshot;
+        }
+        ensure!(
+            self.journal.try_emit(event),
+            "regional standby proof journal unavailable"
+        );
         Ok(selected)
     }
 
@@ -803,17 +827,6 @@ impl StationWorker {
         ) {
             return Ok(());
         }
-        if delivery.connection == self.selected {
-            for floor in &self.unknown_tail {
-                if floor.withholds(&admission.record)? {
-                    self.counters.unknown_tail_withheld += 1;
-                    self.journal.emit(json!({"record_type":"unknown_tail_withheld","connection":delivery.connection,
-                        "network":self.key.network(),"station":self.key.station(),"capture":delivery.receipt,
-                        "unknown_tail":floor,"reason":"whole packet overlaps captured input with an unknown prior native outcome; no finalized progress inferred"}));
-                    return Ok(());
-                }
-            }
-        }
         let normalization = admission.record.summary();
         let record = Arc::new(admission.record);
         if let Some(standby) = &mut self.standby
@@ -827,18 +840,39 @@ impl StationWorker {
                 self.counters.stale_generation_withheld += 1;
                 return Ok(());
             }
+            if standby.recovery_blocked {
+                self.counters.withheld_redundant += 1;
+                self.journal
+                    .emit(json!({"record_type":"standby_input_withheld",
+                    "network":self.key.network(),"station":self.key.station(),
+                    "connection":delivery.connection,"capture":delivery.receipt,
+                    "normalization":normalization,
+                    "withheld":{"reason":"confirmed_standby_witnesses_incomplete"}}));
+                return Ok(());
+            }
             if let Some(proof) =
                 standby
                     .proof
                     .observe_live_renewal(&self.key, &record, &normalization)
             {
+                let renewed = proof["status"] == "renewed";
+                if renewed {
+                    standby.proved_generation = Some(standby::ProofGeneration {
+                        station_generation: self.observed_generation,
+                        transport_generation: state.standby_generation,
+                    });
+                }
+                drop(state);
                 self.counters.withheld_redundant += 1;
-                self.journal
-                    .emit(json!({"record_type":"standby_session_overlap",
+                let mut event = json!({"record_type":"standby_session_overlap",
                     "network":self.key.network(),"station":self.key.station(),
                     "connection":delivery.connection,"capture":delivery.receipt,
                     "normalization":normalization,"generation":self.observed_generation,
-                    "proof":proof,"warning_capability":false}));
+                    "proof":proof,"warning_capability":false});
+                if renewed && let Some(snapshot) = self.checkpoint_snapshot() {
+                    event["checkpoint_station"] = snapshot;
+                }
+                self.journal.emit(event);
                 return Ok(());
             }
         }
@@ -856,6 +890,22 @@ impl StationWorker {
                 "connection":delivery.connection,"network":self.key.network(),"station":self.key.station(),
                 "capture":delivery.receipt,"normalization":normalization,"withheld":reason}));
             return Ok(());
+        }
+        if delivery.connection == self.selected {
+            for floor in &self.unknown_tail {
+                let withheld = if self.standby.is_some() {
+                    floor.withholds_across_routes(&record)?
+                } else {
+                    floor.withholds(&record)?
+                };
+                if withheld {
+                    self.counters.unknown_tail_withheld += 1;
+                    self.journal.emit(json!({"record_type":"unknown_tail_withheld","connection":delivery.connection,
+                        "network":self.key.network(),"station":self.key.station(),"capture":delivery.receipt,
+                        "unknown_tail":floor,"reason":"whole packet overlaps captured input with an unknown prior native outcome; no finalized progress inferred"}));
+                    return Ok(());
+                }
+            }
         }
         self.activity.enter(StationStage::ProcessingInput);
         let update =
@@ -965,6 +1015,22 @@ impl StationWorker {
         if self.checkpoint_progress.is_some() {
             summary["unknown_tail_admission"] = json!({"policy":"cold_confirmed_prefix_unknown_tail_withheld_v1","floors":self.unknown_tail,
                 "withheld_records":self.counters.unknown_tail_withheld,"signal_history_restored":false,"old_monotonic_clock_restored":false});
+            if let Some(standby) = &self.standby
+                && let Some(proved_generation) = standby.proved_generation
+                && let Some(channels) = standby.proof.checkpoint_pins(&self.runtime, &self.key)
+            {
+                summary["checkpoint_standby_selection"] = json!(standby::CheckpointSelection {
+                    proved_generation,
+                    channels,
+                });
+            }
+            if self
+                .standby
+                .as_ref()
+                .is_some_and(|standby| standby.recovery_blocked)
+            {
+                summary["standby_recovery"] = json!("confirmed_standby_witnesses_incomplete");
+            }
         }
         summary
     }
@@ -1145,9 +1211,8 @@ fn prepare(
         config.verified_standbys.is_empty()
             || (working_retirement
                 && !options.shadow_dsp
-                && !options.checkpoint
-                && options.predecessor.is_none()),
-        "live standby handover requires verified working ingress without provisional DSP or predecessor state"
+                && (options.checkpoint || options.predecessor.is_none())),
+        "live standby handover requires verified working ingress and explicit checkpoint mode for predecessor recovery"
     );
     let mut ids = BTreeSet::new();
     let mut providers = BTreeSet::new();
@@ -1733,14 +1798,25 @@ pub async fn run_with_options(
             )
         })
         .transpose()?;
-    let checkpoint = options.checkpoint.then(|| checkpoint::Writer::new(
-        run_directory.join("checkpoint.json"),
-        json!({"descriptor_sha256":hash(&descriptor), "capture_roots":capture_roots,
+    let standby_witnesses =
+        (options.checkpoint && !config.verified_standbys.is_empty()).then(|| {
+            json!(
+                restored
+                    .as_ref()
+                    .map_or_else(Vec::new, predecessor::RestoredProgress::standby_witnesses)
+            )
+        });
+    let checkpoint = options.checkpoint.then(|| {
+        let mut template = json!({"descriptor_sha256":hash(&descriptor), "capture_roots":capture_roots,
             "authority_failure":null,
             "inherited_closed_progress_witnesses":restored.as_ref().map_or_else(Vec::new, |progress| progress.witnesses.clone()),
             "unknown_tail_witnesses":restored.as_ref().map_or_else(Vec::new, |progress| progress.unknown_tail.iter().map(|floor| floor.witness.clone()).collect()),
-        }), config.stations.len(),
-    ));
+        });
+        if let Some(witnesses) = &standby_witnesses {
+            template["inherited_standby_witnesses"] = witnesses.clone();
+        }
+        checkpoint::Writer::new(run_directory.join("checkpoint.json"), template, config.stations.len())
+    });
     let (journal, writer) = start_selected_journal(
         &run_directory.join("regional.jsonl"),
         journal_storage,
@@ -1772,6 +1848,9 @@ pub async fn run_with_options(
     if options.checkpoint {
         header["schema_version"] = json!("eew.development-regional/5");
         header["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
+        if let Some(witnesses) = &standby_witnesses {
+            header["inherited_standby_witnesses"] = witnesses.clone();
+        }
     }
     if let Some(selection) = &shadow_selection {
         header["shadow_dsp"] = selection.clone();
@@ -1812,7 +1891,14 @@ pub async fn run_with_options(
                 Err(error) => Some(Err(error)),
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let assignments = vec![(key.clone(), station.selected_connection.clone())];
+        let recovery = restored
+            .as_ref()
+            .and_then(|restored| restored.standbys.get(&key));
+        let selected = recovery.map_or_else(
+            || station.selected_connection.clone(),
+            |standby| standby.connection.clone(),
+        );
+        let assignments = vec![(key.clone(), selected.clone())];
         let mut runtime = if working_retirement {
             RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?
         } else {
@@ -1826,6 +1912,13 @@ pub async fn run_with_options(
         if standby_route.is_some() {
             runtime.enable_cold_failover();
         }
+        let mut station_standby = standby_route.as_ref().map(|route| StationStandby {
+            route: route.clone(),
+            proof: ColdFailover::default(),
+            observed_generation: 0,
+            proved_generation: None,
+            recovery_blocked: false,
+        });
         if let Some(restored) = &restored {
             let progress = restored
                 .stations
@@ -1838,7 +1931,32 @@ pub async fn run_with_options(
             }
             journal.emit(json!({"record_type":"closed_progress_restored","network":key.network(),"station":key.station(),"closed_progress":progress,"signal_history_restored":false,"old_monotonic_clock_restored":false}));
         }
-        let initial_snapshot = options.checkpoint.then(|| json!({"network":key.network(),"station":key.station(),"selected_connection":station.selected_connection,"runtime":runtime.summaries().pop()}));
+        if let Some(recovery) = recovery {
+            let standby = station_standby
+                .as_mut()
+                .context("missing restored standby route")?;
+            standby.route.state()?.selected = true;
+            if let Some(selection) = &recovery.selection {
+                standby
+                    .proof
+                    .restore_live_renewal(&runtime, &key, recovery.originals.clone())?;
+                standby.proved_generation = Some(selection.proved_generation);
+            } else {
+                standby.recovery_blocked = true;
+            }
+        }
+        let initial_snapshot = options.checkpoint.then(|| {
+            let mut snapshot = json!({"network":key.network(),"station":key.station(),
+                "selected_connection":selected,"runtime":runtime.summaries().pop()});
+            if let Some(recovery) = recovery {
+                if let Some(selection) = &recovery.selection {
+                    snapshot["checkpoint_standby_selection"] = json!(selection);
+                } else {
+                    snapshot["standby_recovery"] = json!("confirmed_standby_witnesses_incomplete");
+                }
+            }
+            snapshot
+        });
         if let Some(snapshot) = &initial_snapshot {
             journal
                 .emit(json!({"record_type":"station_initialized","checkpoint_station":snapshot}));
@@ -1886,7 +2004,7 @@ pub async fn run_with_options(
         let activity = Arc::new(StationActivity::new());
         let worker = StationWorker {
             key: key.clone(),
-            selected: station.selected_connection.clone(),
+            selected,
             runtime,
             ingress,
             metadata: snapshots.clone(),
@@ -1904,7 +2022,8 @@ pub async fn run_with_options(
             offered_receiver_epochs: BTreeMap::new(),
             reported_motion_failure: false,
             checkpoint_progress: initial_snapshot
-                .map(|snapshot| snapshot["runtime"]["working_state"]["closed_progress"].clone()),
+                .as_ref()
+                .map(StationWorker::checkpoint_identity),
             unknown_tail: restored.as_ref().map_or_else(Vec::new, |progress| {
                 progress
                     .unknown_tail
@@ -1916,11 +2035,7 @@ pub async fn run_with_options(
                     .cloned()
                     .collect()
             }),
-            standby: standby_route.as_ref().map(|route| StationStandby {
-                route: route.clone(),
-                proof: ColdFailover::default(),
-                observed_generation: 0,
-            }),
+            standby: station_standby,
             activity: activity.clone(),
         };
         routes.insert(
@@ -2093,6 +2208,9 @@ pub async fn run_with_options(
         result["schema_version"] = json!("eew.development-regional.result/5");
         result["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
         result["capture_roots"] = json!(capture_roots);
+        if let Some(witnesses) = standby_witnesses {
+            result["inherited_standby_witnesses"] = witnesses;
+        }
         result["closed_progress_witnesses"] = json!(closed_progress_witnesses);
         result["unknown_tail_witnesses"] = json!(unknown_tail_witnesses);
         result["qualification"] = json!(

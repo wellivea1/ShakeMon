@@ -19,7 +19,7 @@ use crate::regional_station::{
     RegionalDeliveryDisposition, RegionalStationRuntime, equivalent, same_interval,
 };
 
-const MAX_CHANNELS: usize = 16;
+pub(crate) const MAX_CHANNELS: usize = 16;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +116,37 @@ impl Witness {
     }
 }
 
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StandbyChannelPin {
+    pub canonical_source: String,
+    pub capture_record_id: String,
+    pub capture_manifest_sha256: String,
+    pub original_sample_bits_sha256: String,
+    pub metadata_epoch_sha256: String,
+    pub transport_session: String,
+}
+
+impl From<&Witness> for StandbyChannelPin {
+    fn from(witness: &Witness) -> Self {
+        Self {
+            canonical_source: witness.canonical_source.clone(),
+            capture_record_id: witness.record_id.clone(),
+            capture_manifest_sha256: witness.manifest_sha256.clone(),
+            original_sample_bits_sha256: witness.sample_bits_sha256.clone(),
+            metadata_epoch_sha256: witness.metadata_epoch_sha256.clone(),
+            transport_session: witness.transport_session.clone(),
+        }
+    }
+}
+
+impl StandbyChannelPin {
+    pub(crate) fn matches(&self, record: &NormalizedWaveformRecord) -> bool {
+        let original = Witness::from(&record.summary());
+        self == &Self::from(&original)
+    }
+}
+
 #[derive(Serialize)]
 struct ChannelProof {
     selected: Witness,
@@ -137,6 +168,66 @@ struct SessionRenewal {
 }
 
 impl ColdFailover {
+    pub(crate) fn checkpoint_pins(
+        &self,
+        runtime: &RegionalStationRuntime,
+        station: &SeedLinkStationKey,
+    ) -> Option<Vec<StandbyChannelPin>> {
+        let basis = self.active.get(station)?;
+        if let Some(recent) = runtime.latest_selected_inputs(station)
+            && recent.keys().eq(basis.witnesses.keys())
+        {
+            let mut pins = Vec::with_capacity(recent.len());
+            for (source, record) in recent {
+                let current = record.summary();
+                let prior = &basis.witnesses[source];
+                if current.session_id != prior.transport_session || !prior.same_metadata(&current) {
+                    break;
+                }
+                pins.push(StandbyChannelPin::from(&Witness::from(&current)));
+            }
+            if pins.len() == recent.len() {
+                return Some(pins);
+            }
+        }
+        Some(
+            basis
+                .witnesses
+                .values()
+                .map(StandbyChannelPin::from)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn restore_live_renewal(
+        &mut self,
+        runtime: &RegionalStationRuntime,
+        station: &SeedLinkStationKey,
+        original: BTreeMap<String, Arc<NormalizedWaveformRecord>>,
+    ) -> Result<()> {
+        let mut closed_before = BTreeMap::new();
+        retain_physical_progress(
+            &mut closed_before,
+            &runtime.closed_progress_for_replacement(station)?,
+        )?;
+        let witnesses = original
+            .iter()
+            .map(|(source, record)| (source.clone(), Witness::from(&record.summary())))
+            .collect();
+        self.active.insert(
+            station.clone(),
+            ReplacementBasis {
+                witnesses,
+                closed_before,
+                renewal: Some(SessionRenewal {
+                    previous: original,
+                    ..SessionRenewal::default()
+                }),
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn admit_topology(topology: &Topology) -> Result<()> {
         ensure!(
             topology.connections.values().all(|(_, ingress)| {

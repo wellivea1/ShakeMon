@@ -6,6 +6,23 @@ use std::sync::{
 };
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::recorded_regional::failover::StandbyChannelPin;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProofGeneration {
+    pub station_generation: u64,
+    pub transport_generation: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckpointSelection {
+    pub proved_generation: ProofGeneration,
+    pub channels: Vec<StandbyChannelPin>,
+}
 
 pub(super) struct Route {
     pub connection: String,

@@ -14,7 +14,8 @@ use eew_capture::{
 };
 use eew_core::{
     ComponentGroupKey, ComponentGroupRetirement, ConfigValidationContext, NormalizedWaveformRecord,
-    ValidatedConfig, WindowIndex, normalize_verified_seedlink_capture,
+    SeedLinkIngressConnection, ValidatedConfig, ValidatedSeedLinkProvider, WindowIndex,
+    normalize_verified_seedlink_capture,
 };
 use eew_domain::UtcTimestamp;
 use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkProtocol, SeedLinkStationKey};
@@ -24,8 +25,9 @@ use serde_json::{Value, json};
 
 use super::{
     MAX_CONFIGURATION_BYTES, MAX_DESCRIPTOR_BYTES, MAX_RESULT_BYTES, RegionalConfig, checkpoint,
-    hash, load_snapshots, read_bounded, validate_shape,
+    hash, load_snapshots, read_bounded, standby, validate_shape,
 };
+use crate::recorded_regional::failover;
 
 pub struct PredecessorInput {
     pub result: PathBuf,
@@ -34,10 +36,73 @@ pub struct PredecessorInput {
 
 pub(super) struct RestoredProgress {
     pub stations: BTreeMap<SeedLinkStationKey, Vec<ComponentGroupRetirement>>,
+    pub standbys: BTreeMap<SeedLinkStationKey, RestoredStandby>,
     pub provenance: Value,
     pub witnesses: Vec<ClosedProgressWitness>,
     pub unknown_tail: Vec<UnknownTailFloor>,
     pub owner: Option<Arc<std::fs::File>>,
+}
+
+pub(super) struct RestoredStandby {
+    pub connection: String,
+    pub selection: Option<standby::CheckpointSelection>,
+    pub originals: BTreeMap<String, Arc<NormalizedWaveformRecord>>,
+    witnesses: Vec<RawCaptureWitness>,
+}
+
+impl RestoredStandby {
+    fn consider(
+        &mut self,
+        key: &SeedLinkStationKey,
+        raw_directory: &std::path::Path,
+        capture: &VerifiedCapture,
+        snapshots: &[&AdmittedStationXmlSnapshot],
+        ingress: &mut SeedLinkIngressConnection,
+    ) {
+        let Some(pin) = self.selection.as_ref().and_then(|selection| {
+            selection.channels.iter().find(|pin| {
+                pin.capture_record_id == capture.receipt().record_id
+                    && pin.capture_manifest_sha256 == capture.receipt().manifest_sha256
+            })
+        }) else {
+            return;
+        };
+        let Ok(admission) = ingress.admit_verified(capture, snapshots) else {
+            return;
+        };
+        if admission.station == *key
+            && pin.matches(&admission.record)
+            && !self.originals.contains_key(&pin.canonical_source)
+        {
+            self.originals
+                .insert(pin.canonical_source.clone(), Arc::new(admission.record));
+            self.witnesses.push(RawCaptureWitness {
+                raw_directory: raw_directory.to_path_buf(),
+                capture: capture.receipt().into(),
+            });
+        }
+    }
+
+    fn complete(&mut self, configured_channels: Option<usize>) {
+        let complete = self.selection.as_ref().is_some_and(|selection| {
+            configured_channels == Some(selection.channels.len())
+                && selection.channels.len() == self.originals.len()
+        });
+        if !complete {
+            self.selection = None;
+            self.originals.clear();
+            self.witnesses.clear();
+        }
+    }
+}
+
+impl RestoredProgress {
+    pub(super) fn standby_witnesses(&self) -> Vec<RawCaptureWitness> {
+        self.standbys
+            .values()
+            .flat_map(|standby| standby.witnesses.iter().cloned())
+            .collect()
+    }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -108,6 +173,18 @@ impl UnknownTailFloor {
             record,
         )
     }
+
+    pub(super) fn withholds_across_routes(
+        &self,
+        record: &NormalizedWaveformRecord,
+    ) -> Result<bool> {
+        let group = ComponentGroupKey::for_record(record)?;
+        Ok(group.network() == self.group.network()
+            && group.station() == self.group.station()
+            && group.location() == self.group.location()
+            && group.channel_family() == self.group.channel_family()
+            && overlaps_unknown_time(self.withhold_before_utc, self.confirmed_before_utc, record))
+    }
 }
 
 fn overlaps_unknown_input(
@@ -118,10 +195,18 @@ fn overlaps_unknown_input(
 ) -> Result<bool> {
     let group = ComponentGroupKey::for_record(record)?;
     Ok(instrument.same_delivery_instrument(&group)
-        && record.admitted_miniseed().start_time_utc() < withhold_before
+        && overlaps_unknown_time(withhold_before, confirmed_before, record))
+}
+
+fn overlaps_unknown_time(
+    withhold_before: UtcTimestamp,
+    confirmed_before: Option<UtcTimestamp>,
+    record: &NormalizedWaveformRecord,
+) -> bool {
+    record.admitted_miniseed().start_time_utc() < withhold_before
         && confirmed_before.is_none_or(|closed| {
             record.admitted_miniseed().expected_next_sample_time_utc() > closed
-        }))
+        })
 }
 
 fn retain_unknown(floors: &mut Vec<UnknownTailFloor>, candidate: UnknownTailFloor) -> Result<()> {
@@ -312,6 +397,27 @@ pub(super) fn load(
         );
         Ok(old)
     })?;
+    let standby_assignments = |config: &RegionalConfig| -> Result<BTreeMap<_, _>> {
+        config
+            .verified_standbys
+            .iter()
+            .map(|standby| {
+                Ok((
+                    SeedLinkStationKey::new(&standby.network, &standby.station)?,
+                    standby.connection.clone(),
+                ))
+            })
+            .collect()
+    };
+    let alternate = standby_assignments(&previous)?;
+    ensure!(
+        alternate == standby_assignments(current)?,
+        "predecessor standby assignments differ"
+    );
+    let owns = |key: &SeedLinkStationKey, connection: &str| {
+        assignments.get(key).is_some_and(|id| id == connection)
+            || alternate.get(key).is_some_and(|id| id == connection)
+    };
     ensure!(
         previous.metadata.len() == current.metadata.len(),
         "predecessor metadata set differs"
@@ -349,19 +455,48 @@ pub(super) fn load(
     );
     let mut wanted = BTreeMap::new();
     let mut stations = BTreeMap::new();
+    let mut standbys = BTreeMap::new();
     for station in station_results {
         let key = SeedLinkStationKey::new(
             station["network"].as_str().context("predecessor network")?,
             station["station"].as_str().context("predecessor station")?,
         )?;
-        let selected = assignments
+        let primary = assignments
             .get(&key)
             .context("unknown predecessor station")?;
+        let selected = station["selected_connection"]
+            .as_str()
+            .context("predecessor selected connection")?;
         ensure!(
-            station["selected_connection"] == *selected
-                && station["runtime"]["selected_connection"] == *selected,
+            station["runtime"]["selected_connection"] == selected && owns(&key, selected),
             "predecessor selected connection differs"
         );
+        if selected != primary {
+            ensure!(
+                allow_checkpoint,
+                "predecessor standby requires checkpoint mode"
+            );
+            let selection = serde_json::from_value::<standby::CheckpointSelection>(
+                station["checkpoint_standby_selection"].clone(),
+            )
+            .ok()
+            .filter(|selection| {
+                !selection.channels.is_empty()
+                    && selection.channels.len() <= failover::MAX_CHANNELS
+                    && selection.channels.iter().all(|channel| {
+                        channel.transport_session == selection.channels[0].transport_session
+                    })
+            });
+            standbys.insert(
+                key.clone(),
+                RestoredStandby {
+                    connection: selected.to_owned(),
+                    selection,
+                    originals: BTreeMap::new(),
+                    witnesses: Vec::new(),
+                },
+            );
+        }
         ensure!(
             stations.insert(key.clone(), Vec::new()).is_none(),
             "duplicate predecessor station result"
@@ -494,6 +629,15 @@ pub(super) fn load(
         unknown_witnesses.len() <= 32 * assignments.len(),
         "inherited unknown-tail witness bound"
     );
+    let inherited_standbys: Vec<RawCaptureWitness> = result
+        .get("inherited_standby_witnesses")
+        .map(|witnesses| serde_json::from_value(witnesses.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    ensure!(
+        inherited_standbys.len() <= failover::MAX_CHANNELS * standbys.len(),
+        "inherited standby witness bound"
+    );
     for (connection_index, old) in previous.connections.iter().enumerate() {
         let new = current
             .connections
@@ -516,7 +660,7 @@ pub(super) fn load(
             root.as_ref().is_none_or(|root| root.is_absolute()),
             "predecessor capture root must be absolute"
         );
-        let mut original_config = None;
+        let mut original_profiles = Vec::new();
         for (index, (old_profile, new_profile)) in
             old.profiles.iter().zip(&new.profiles).enumerate()
         {
@@ -574,11 +718,27 @@ pub(super) fn load(
                 retained == old_bytes,
                 "retained predecessor profile differs"
             );
-            if original_config.is_none() {
-                original_config = Some(old_config);
-            }
+            original_profiles.push(old_config);
         }
-        let original = original_config.context("predecessor has no profiles")?;
+        let original = original_profiles
+            .first()
+            .context("predecessor has no profiles")?;
+        let mut standby_ingress = if standbys
+            .values()
+            .any(|standby| standby.connection == old.id)
+        {
+            let pooled = ValidatedSeedLinkProvider::multiplexed_development(
+                &original_profiles,
+                previous.format,
+            )?;
+            Some(SeedLinkIngressConnection::new(
+                pooled.provider_id().clone(),
+                pooled.endpoint_id().clone(),
+                pooled.session().clone(),
+            )?)
+        } else {
+            None
+        };
         let summary = connection_results
             .map(|connections| {
                 connections
@@ -632,6 +792,19 @@ pub(super) fn load(
             } else {
                 true
             };
+            if confirmed && let Some(ingress) = &mut standby_ingress {
+                for (key, standby) in &mut standbys {
+                    if standby.connection == old.id {
+                        standby.consider(
+                            key,
+                            original.capture_directory(),
+                            capture,
+                            &snapshot_refs,
+                            ingress,
+                        );
+                    }
+                }
+            }
             // Unrouted or previously refused input remains verified raw evidence;
             // it cannot witness any native closed frontier.
             if direct_witnesses.is_some() {
@@ -644,9 +817,10 @@ pub(super) fn load(
             };
             let group = ComponentGroupKey::for_record(&record)?;
             if prefix.is_some() {
-                if assignments.get(&SeedLinkStationKey::new(group.network(), group.station())?)
-                    == Some(&old.id)
-                {
+                if owns(
+                    &SeedLinkStationKey::new(group.network(), group.station())?,
+                    &old.id,
+                ) {
                     retain_unknown(
                         &mut unknown_tail,
                         UnknownTailFloor::for_record(
@@ -665,7 +839,7 @@ pub(super) fn load(
             let encoded = serde_json::to_string(&serde_json::to_value(&group)?)?;
             if let Some((key, requested)) = wanted.get(&encoded) {
                 ensure!(
-                    assignments.get(key) == Some(&old.id),
+                    owns(key, &old.id),
                     "predecessor frontier belongs to a nonselected provider connection"
                 );
                 let frontier = ComponentGroupRetirement {
@@ -687,11 +861,53 @@ pub(super) fn load(
                 }
             }
         }
+        for (key, standby) in &mut standbys {
+            if standby.connection != old.id {
+                continue;
+            }
+            let ingress = standby_ingress
+                .as_mut()
+                .context("predecessor standby connection")?;
+            for witness in &inherited_standbys {
+                if standby.selection.as_ref().is_some_and(|selection| {
+                    selection.channels.iter().any(|pin| {
+                        pin.capture_record_id == witness.capture.record_id
+                            && pin.capture_manifest_sha256 == witness.capture.manifest_sha256
+                    })
+                }) {
+                    let Ok(capture) = verify_raw(&witness.raw_directory, &witness.capture) else {
+                        continue;
+                    };
+                    let identity = capture.record().metadata().identity();
+                    if identity.provider() == provider.provider_id()
+                        && identity.endpoint() == provider.endpoint_id()
+                    {
+                        standby.consider(
+                            key,
+                            &witness.raw_directory,
+                            &capture,
+                            &snapshot_refs,
+                            ingress,
+                        );
+                    }
+                }
+            }
+            standby.complete(
+                ingress
+                    .session()
+                    .subscriptions()
+                    .iter()
+                    .find(|subscription| subscription.key() == key)
+                    .map(|subscription| subscription.selectors().len()),
+            );
+        }
         for witness in &inherited {
             let encoded = serde_json::to_string(&witness.frontier.group)?;
             if let Some((key, requested)) = wanted.get(&encoded)
-                && assignments.get(key) == Some(&old.id)
+                && owns(key, &old.id)
                 && requested == &witness.frontier
+                && requested.group["waveform_provider"] == provider.provider_id().as_str()
+                && requested.group["waveform_endpoint"] == provider.endpoint_id().as_str()
             {
                 let frontier = witness.verify(&snapshot_refs)?;
                 ensure!(
@@ -719,8 +935,10 @@ pub(super) fn load(
                 && group.waveform_endpoint() == provider.endpoint_id()
             {
                 ensure!(
-                    assignments.get(&SeedLinkStationKey::new(group.network(), group.station())?)
-                        == Some(&old.id),
+                    owns(
+                        &SeedLinkStationKey::new(group.network(), group.station())?,
+                        &old.id
+                    ),
                     "unknown-tail witness station or connection differs"
                 );
                 retain_unknown(
@@ -733,7 +951,11 @@ pub(super) fn load(
         if let Some(direct) = &direct_witnesses {
             let selected: Vec<_> = wanted
                 .iter()
-                .filter(|(_, (key, _))| assignments.get(key) == Some(&old.id))
+                .filter(|(_, (key, frontier))| {
+                    owns(key, &old.id)
+                        && frontier.group["waveform_provider"] == provider.provider_id().as_str()
+                        && frontier.group["waveform_endpoint"] == provider.endpoint_id().as_str()
+                })
                 .map(|(group, (key, _))| (group.clone(), key.clone()))
                 .collect();
             for (group, key) in selected {
@@ -797,6 +1019,7 @@ pub(super) fn load(
     );
     Ok(RestoredProgress {
         stations,
+        standbys,
         witnesses,
         provenance: json!({"result":input.result,"result_sha256":input.sha256,"verified_raw_records":verified_records,"restored_frontiers":frontier_count,"mode":if interrupted {"cold_confirmed_checkpoint"} else {"cold_finalized_predecessor"},"raw_records_outside_confirmed_prefix":unknown_tail_records,"unknown_tail_instruments":unknown_tail.len(),"signal_history_restored":false,"old_monotonic_clock_restored":false,"provider_resume_restored":false,"pending_refinements_recovered":false,"crash_tail_recovered":false,"qualification":"pinned producer-reported progress with verified original configuration, metadata and raw coverage; interrupted unknown input is conservatively withheld, never declared finalized; no replay certification or continuous/latency qualification"}),
         unknown_tail,
@@ -818,6 +1041,9 @@ pub(super) fn retain_witnesses(
         let selected = station["selected_connection"]
             .as_str()
             .context("frontier owner")?;
+        let sole_owner = (station.get("checkpoint_standby_selection").is_none()
+            && station.get("standby_recovery").is_none())
+        .then(|| selected.to_owned());
         let frontiers = station["runtime"]["working_state"]["closed_progress"]
             .as_array()
             .context("finalized native progress")?;
@@ -830,7 +1056,7 @@ pub(super) fn retain_witnesses(
             let encoded = serde_json::to_string(&frontier.group)?;
             ensure!(
                 wanted
-                    .insert(encoded, (selected.to_owned(), frontier))
+                    .insert(encoded, (sole_owner.clone(), frontier))
                     .is_none(),
                 "duplicate finalized native frontier"
             );
@@ -851,7 +1077,7 @@ pub(super) fn retain_witnesses(
     for source in sources {
         if !wanted
             .values()
-            .any(|(selected, _)| selected == &source.connection)
+            .any(|(selected, _)| selected.as_ref().is_none_or(|id| id == &source.connection))
         {
             continue;
         }
@@ -866,7 +1092,7 @@ pub(super) fn retain_witnesses(
                 ComponentGroupKey::for_record(&record)?,
             )?)?;
             if let Some((selected, frontier)) = wanted.get(&group)
-                && selected == &source.connection
+                && selected.as_ref().is_none_or(|id| id == &source.connection)
                 && prove_coverage(frontier, &capture, &snapshot_refs)?.is_some()
             {
                 witnesses.push(ClosedProgressWitness {

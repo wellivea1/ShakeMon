@@ -186,6 +186,8 @@ impl ObservedPrefix {
                 event["record_type"] == "header"
                     && event["schema_version"] == "eew.development-regional/5"
                     && event["descriptor_sha256"] == snapshot["descriptor_sha256"]
+                    && event.get("inherited_standby_witnesses")
+                        == snapshot.get("inherited_standby_witnesses")
                     && layout.is_none_or(|layout| event.get("segmented_journal") == Some(layout)),
                 "checkpoint journal header differs"
             );

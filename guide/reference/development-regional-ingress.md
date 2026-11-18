@@ -108,9 +108,17 @@ witnessed standby session and metadata pins. After a standby transport loss,
 a new session on that connection must match the latest verified interval for
 every channel. The journal retains those overlap packets as evidence, and
 subsequent verified input starts fresh processing beyond closed sample time.
-The route stays on the standby through the rest of the finite run. The option
-requires verified working ingress in a fresh run and excludes provisional DSP
-and predecessor recovery.
+The route stays on the standby once selected. With `--regional-checkpoint`,
+the confirmed cut binds the selected route and session generation to bounded
+original per-channel overlap witnesses. A cold successor verifies those
+witnesses against the pinned input, restores the closed physical frontier and
+waits for a new all-channel overlap on the standby before warming. A station
+with an incomplete witness set withholds input while the other stations
+continue. A cut taken before promotion keeps the configured primary, and
+captured input beyond confirmed progress remains subject to unknown-tail
+withholding across both configured routes.
+
+This option uses verified working ingress and excludes provisional DSP.
 Sample loss at the handover remains unknown.
 
 ## Descriptor
