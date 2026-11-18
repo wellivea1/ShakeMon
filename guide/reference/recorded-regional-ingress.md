@@ -159,6 +159,26 @@ connections and preserves their closed sample progress. The other stations
 continue through the boundary. The journal records the declared loss at the first
 delivery's authored clock. It leaves the number of lost samples unknown.
 
+For a series of complete, stopped development captures, add
+`closed_capture_epochs` to every segment. For each connection delivering records
+in that segment, provide the lowercase SHA-256 of its original `start.json`
+and `connection-result.json`:
+
+```json
+{"closed_capture_epochs":{"CONNECTION_ID":{"start_sha256":"START_SHA256","result_sha256":"CONNECTION_RESULT_SHA256"}}}
+```
+
+Point the descriptor at the connection's original `raw` directory. Provide
+every captured manifest once, in original receipt order for that connection.
+This mode checks the original descriptor and profile bytes, the stopped
+connection counts, and all manifested raw objects before processing a segment.
+It accepts one original transport session per connection in each epoch.
+An unchanged session can carry station state into the next pinned root.
+A changed session records an unknown-loss boundary and resets the stations
+selected from that connection. Other stations retain their current state.
+The original receipt clocks and the authored series processing clock have
+separate roles. The command only reads the stopped captures.
+
 A segment can also declare `"clock_advances": [{"after_delivery_count": 1,
 "processing_clock": {"utc": 1800000000250000000, "monotonic": 250000000}}]`.
 The count is local to the segment and must follow at least one delivery.

@@ -1,7 +1,9 @@
 //! Run one recorded regional host across independently pinned, bounded files.
 
+mod capture_epoch;
+
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -56,6 +58,8 @@ enum IndexEntry {
     Segment {
         path: PathBuf,
         sha256: String,
+        #[serde(default)]
+        closed_capture_epochs: BTreeMap<String, capture_epoch::Pin>,
         #[serde(default)]
         lost_connections: Vec<String>,
         #[serde(default)]
@@ -185,6 +189,8 @@ pub fn run_series_from_reader(
     };
     let mut host: Option<RecordedHost> = None;
     let mut segments = 0_u64;
+    let mut closed_epoch_mode = None;
+    let mut previous_epochs = BTreeMap::new();
     loop {
         match index
             .next_entry()?
@@ -194,7 +200,8 @@ pub fn run_series_from_reader(
             IndexEntry::Segment {
                 path,
                 sha256,
-                lost_connections,
+                closed_capture_epochs,
+                mut lost_connections,
                 replacements,
                 clock_advances,
             } => {
@@ -285,6 +292,28 @@ pub fn run_series_from_reader(
                 };
                 host.advance_clock(start.monotonic)?;
                 validate_losses(host, &lost_connections)?;
+                let snapshots = cfg.snapshots()?;
+                let storages = cfg.capture_storages()?;
+                let sealed = !closed_capture_epochs.is_empty();
+                ensure!(
+                    *closed_epoch_mode.get_or_insert(sealed) == sealed,
+                    "closed capture epoch pins must cover the entire recorded series"
+                );
+                let (epoch_rows, changed_sessions) = if sealed {
+                    capture_epoch::verify(
+                        &cfg,
+                        &storages,
+                        &closed_capture_epochs,
+                        &mut previous_epochs,
+                    )?
+                } else {
+                    (Vec::new(), BTreeSet::new())
+                };
+                for connection in &changed_sessions {
+                    if !lost_connections.contains(connection) {
+                        lost_connections.push(connection.clone());
+                    }
+                }
                 ensure!(
                     allow_cold_failover || replacements.is_empty(),
                     "recorded replacements require explicit cold failover selection"
@@ -295,8 +324,6 @@ pub fn run_series_from_reader(
                     &lost_connections,
                     &replacements,
                 )?;
-                let snapshots = cfg.snapshots()?;
-                let storages = cfg.capture_storages()?;
                 let mut file = quota.open(&format!("segment-{segments:08}.jsonl"))?;
                 let mut header = json!({
                     "record_type": "segment_header", "schema_version": SERIES_SCHEMA, "segment": segments,
@@ -330,6 +357,9 @@ pub fn run_series_from_reader(
                     header["native_observed_policy"] = track.declaration().clone();
                 }
                 file.record(&header)?;
+                for row in epoch_rows {
+                    file.record(&row)?;
+                }
                 let mut source_loss_stations = Vec::new();
                 for connection in &lost_connections {
                     let stations: Vec<_> = host
@@ -347,6 +377,10 @@ pub fn run_series_from_reader(
                         "affected_stations": affected, "closed_progress_preserved": true,
                         "sample_loss": "unknown", "evidence_class": "authored",
                     });
+                    if changed_sessions.contains(connection) {
+                        loss["cause"] = json!("original_transport_session_changed");
+                        loss["evidence_class"] = json!("component_only");
+                    }
                     let terminal = if native_station_motion.is_some() {
                         let clock = ManualClock::new(start.utc, start.monotonic);
                         let products = host.runtime.withdraw_recorded_motion(connection, &clock)?;

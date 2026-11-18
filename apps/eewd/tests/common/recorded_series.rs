@@ -143,6 +143,131 @@ fn select_motion(base: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn closed_capture_epochs_reset_only_the_connection_that_changed_sessions()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let xml = metadata("2000", "Authored closed capture epochs");
+    let xml_path = temp.path().join("original.xml");
+    fs::write(&xml_path, &xml)?;
+    let mut segments = Vec::new();
+    for epoch in 0..2_u32 {
+        let mut connections = Vec::new();
+        let mut stations = Vec::new();
+        let mut deliveries = Vec::new();
+        let mut pins = json!({});
+        for (id, station, session) in [
+            (
+                "a",
+                STATIONS[0],
+                if epoch == 0 { "a-first" } else { "a-second" },
+            ),
+            ("b", STATIONS[1], "b-unchanged"),
+        ] {
+            let root = temp.path().join(format!("{id}-{epoch}"));
+            fs::create_dir(&root)?;
+            let storage = Arc::new(FilesystemCaptureStorage::new(root.join("raw"))?);
+            let mut definition = connection_json(id, storage.root());
+            definition["subscriptions"]
+                .as_array_mut()
+                .ok_or("subscriptions")?
+                .retain(|subscription| subscription["station"] == station);
+            let selectors = definition["subscriptions"][0]["selectors"].clone();
+            connections.push(definition);
+            stations.push(json!({"network":"XF","station":station,"selected_connection":id}));
+            for second in epoch * 3..(epoch + 1) * 3 {
+                for (channel_index, channel) in CHANNELS.iter().enumerate() {
+                    let sequence = u64::from(second) * 3 + u64::try_from(channel_index)? + 1;
+                    let packet = capture(
+                        &storage,
+                        id,
+                        station,
+                        sequence,
+                        frame_at(station, channel, second, sequence, 0)?,
+                        session,
+                    )?;
+                    deliveries.push(json!({
+                        "connection":id, "manifest_file":packet.receipt().manifest_file,
+                        "manifest_sha256":packet.receipt().manifest_sha256, "metadata_index":0,
+                        "processing_clock":clock(u64::from(second) * 1_000_000_000 + 10)?,
+                    }));
+                }
+            }
+            let config = br#"{"authored_fixture":true}"#;
+            let profile = b"# authored capture fixture";
+            fs::write(root.join("regional-config.json"), config)?;
+            fs::write(root.join("station-profile-0.toml"), profile)?;
+            let started = serde_json::to_vec(&json!({
+                "connection":id, "provider_id":format!("provider-{id}"),
+                "execution_mode":"development_regional_provider", "started_at":clock(u64::from(epoch))?,
+                "endpoint_id":format!("seedlink4+plaintext://{id}.invalid:18000"),
+                "subscriptions":[{"station":format!("XF_{station}"),"selectors":selectors}],
+                "descriptor_sha256":format!("{:x}", Sha256::digest(config)),
+                "original_profile_sha256":[format!("{:x}", Sha256::digest(profile))], "warning_capability":false,
+            }))?;
+            let closed = serde_json::to_vec(&json!({
+                "connection":id, "failure":null, "unresolved_complete_frames":0, "original_profiles":1,
+                "read_back_verified_records":9, "observations":{"captured_frames":9},
+                "acquisition":{"captured_frames":9,"warning_capability":false},
+            }))?;
+            fs::write(root.join("start.json"), &started)?;
+            fs::write(root.join("connection-result.json"), &closed)?;
+            pins[id] = json!({
+                "start_sha256":format!("{:x}", Sha256::digest(started)),
+                "result_sha256":format!("{:x}", Sha256::digest(closed)),
+            });
+        }
+        deliveries.sort_by_key(|row| row["processing_clock"]["monotonic"].as_u64());
+        let descriptor = json!({
+            "schema_version":RECORDED_REGIONAL_SCHEMA, "connections":connections, "stations":stations,
+            "metadata":[{"path":xml_path,"sha256":format!("{:x}", Sha256::digest(xml.as_bytes())),
+                "provider_id":"metadata","endpoint_id":"metadata-endpoint","session_id":"metadata-session",
+                "retrieved_at":clock(0)?.utc,"source_url":"https://metadata.invalid/station.xml",
+                "parser_identity":snapshot(&xml)?.provenance().parser_identity()}],
+            "deliveries":deliveries,"finish_clock":clock(10_000_000_000)?,
+        });
+        let mut segment = pin(&temp.path().join(format!("{epoch}.json")), &descriptor)?;
+        segment["closed_capture_epochs"] = pins;
+        segments.push(segment);
+    }
+    segments.push(json!({"record_type":"finish","processing_clock":clock(10_000_000_000)?}));
+    let recorded = temp.path().join("epochs.jsonl");
+    index(&recorded, &segments, 2, 64 * 1024 * 1024)?;
+    let output = temp.path().join("epochs");
+    let result = run_series(&recorded, &output, producer()?)?;
+    assert_eq!(result["deliveries"], 36);
+    assert_eq!(result["refused"], 0);
+    let observed: Vec<Value> = rows(
+        &output.join("segment-00000001.jsonl"),
+        &["capture_epoch", "connection_loss"],
+    )?
+    .iter()
+    .map(|line| serde_json::from_str(line))
+    .collect::<Result<_, _>>()?;
+    assert_eq!(observed.len(), 3);
+    assert_eq!(observed[0]["session_changed"], true);
+    assert_eq!(observed[0]["prior_session"], "a-first");
+    assert_eq!(observed[0]["original_session"], "a-second");
+    assert_eq!(observed[1]["session_changed"], false);
+    assert_eq!(observed[2]["connection"], "a");
+    assert_eq!(observed[2]["cause"], "original_transport_session_changed");
+    assert_eq!(
+        observed[2]["affected_stations"],
+        json!([{"network":"XF","station":STATIONS[0]}])
+    );
+
+    segments[1]["closed_capture_epochs"]["a"]["start_sha256"] = json!("0".repeat(64));
+    index(&recorded, &segments, 2, 64 * 1024 * 1024)?;
+    let refused = temp.path().join("refused");
+    assert!(
+        run_series(&recorded, &refused, producer()?)
+            .is_err_and(|error| error.to_string().contains("start or result SHA-256"))
+    );
+    assert!(!refused.join("segment-00000001.jsonl").exists());
+    assert!(!refused.join("finalization.jsonl").exists());
+    Ok(())
+}
+
+#[test]
 fn recorded_direct_projection_closes_current_grids_without_stopping_station_motion()
 -> Result<(), Box<dyn Error>> {
     recorded_direct_case(None)
