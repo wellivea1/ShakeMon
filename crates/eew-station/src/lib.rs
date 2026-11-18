@@ -53,7 +53,10 @@ pub use qualified_count::{
     QualifiedCountStationResetReason,
 };
 
-use std::{collections::BTreeMap, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    num::NonZeroU64,
+};
 
 use eew_core::{
     CanonicalOrientationBasis, Clock, ClockError, ClockReading, ComponentEligibility,
@@ -114,6 +117,9 @@ pub struct StationProcessorConfig {
     /// background. Crossing alignment uses the same bounds as the refiner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase_energy_window: Option<refine::WindowPosition>,
+    /// Assess rolling covariance through the last sample scored by the refiner.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub phase_polarization_at_refinement_end: bool,
 }
 
 impl StationProcessorConfig {
@@ -132,6 +138,7 @@ impl StationProcessorConfig {
             max_pending_candidates: MAX_PENDING_CANDIDATES,
             phase_history_window_nanos: None,
             phase_energy_window: None,
+            phase_polarization_at_refinement_end: false,
         }
     }
 
@@ -150,6 +157,14 @@ impl StationProcessorConfig {
         {
             return Err(StationError::UnusableRefinementConfiguration {
                 detail: "crossing-aligned phase energy requires crossing-aligned refinement"
+                    .to_owned(),
+            });
+        }
+        if self.phase_polarization_at_refinement_end
+            && self.refinement.window_position != refine::WindowPosition::CrossingAligned
+        {
+            return Err(StationError::UnusableRefinementConfiguration {
+                detail: "refinement-end polarization requires crossing-aligned refinement"
                     .to_owned(),
             });
         }
@@ -277,6 +292,8 @@ pub enum StationError {
     ContradictoryCanonicalValidity,
     #[error("source time for sample {index} is outside the retained refinement window")]
     UnretainedSourceTime { index: u64 },
+    #[error("station polarization state for sample index {index} is no longer retained")]
+    UnretainedPolarization { index: u64 },
     #[error(transparent)]
     DetectorInputTiming(#[from] DetectorInputTimingError),
     #[error(transparent)]
@@ -588,6 +605,8 @@ struct StationState<D> {
     detector: D,
     refinement: RefinementWindow,
     covariance: Covariance,
+    covariance_history: VecDeque<Covariance>,
+    covariance_history_capacity: usize,
     energy: EnergyRing,
     /// Absolute sample counter since the last reset.
     sample_index: u64,
@@ -947,6 +966,12 @@ where
                     north: vector.north,
                     east: vector.east,
                 });
+                if station.covariance_history_capacity > 0 {
+                    if station.covariance_history.len() == station.covariance_history_capacity {
+                        station.covariance_history.pop_front();
+                    }
+                    station.covariance_history.push_back(station.covariance);
+                }
                 station.refinement.push(index, vector.z_up);
                 station.energy.push(
                     index,
@@ -1195,10 +1220,11 @@ where
         };
         let align_energy =
             self.config.phase_energy_window == Some(refine::WindowPosition::CrossingAligned);
+        let align_polarization = self.config.phase_polarization_at_refinement_end;
         let pending = std::mem::take(&mut station.pending);
         for candidate in pending {
             let mut scored = None;
-            let refinement = if diagnostics.is_some() || align_energy {
+            let refinement = if diagnostics.is_some() || align_energy || align_polarization {
                 station.refinement.refine_with_assessment(
                     &self.config.refinement,
                     candidate.first_crossing_index,
@@ -1222,7 +1248,13 @@ where
                 continue;
             }
 
-            let polarization = station.covariance.measure();
+            let polarization_end_index = scored
+                .filter(|_| align_polarization)
+                .map(|window| window.last_index);
+            let polarization = match polarization_end_index {
+                Some(index) => station.covariance_at(index)?.measure(),
+                None => station.covariance.measure(),
+            };
             if let (Some(diagnostics), Some(window)) = (diagnostics.as_mut(), scored) {
                 diagnostics
                     .refinement_assessments
@@ -1234,6 +1266,7 @@ where
                         window_first_utc: station.energy.time_at(window.first_index)?,
                         window_last_utc: station.energy.time_at(window.last_index)?,
                         winning_utc: station.energy.time_at(window.winning_index)?,
+                        polarization_end_index,
                         polarization,
                         polarization_bits_le: polarization.as_ref().ok().map(|p| {
                             [
@@ -1585,11 +1618,21 @@ impl<D: CandidateDetector> StationState<D> {
             })?;
         let capacity = refinement.capacity();
         let (pre, post) = refinement.capacities();
+        // A retained crossing-aligned scored window uses pre + post + 1
+        // samples. Only its possible frame overhang can precede the current
+        // covariance, so keep one snapshot per possible distance to that end.
+        let covariance_history_capacity = if config.phase_polarization_at_refinement_end {
+            capacity - (pre + post)
+        } else {
+            0
+        };
         Ok(Self {
             detector,
             configuration_sha256,
             refinement,
             covariance,
+            covariance_history: VecDeque::with_capacity(covariance_history_capacity),
+            covariance_history_capacity,
             energy: EnergyRing::new(capacity, (pre + post).max(3)),
             sample_index: 0,
             state_start_utc: None,
@@ -1602,6 +1645,20 @@ impl<D: CandidateDetector> StationState<D> {
             pending: Vec::new(),
             last_reset: FrameResetReason::FirstFrame,
         })
+    }
+
+    fn covariance_at(&self, index: u64) -> Result<&Covariance, StationError> {
+        let back = self
+            .energy
+            .latest_index
+            .checked_sub(index)
+            .and_then(|back| usize::try_from(back).ok())
+            .ok_or(StationError::UnretainedPolarization { index })?;
+        self.covariance_history
+            .iter()
+            .rev()
+            .nth(back)
+            .ok_or(StationError::UnretainedPolarization { index })
     }
 
     /// Every reason this frame breaks continuity with the last one.
@@ -1667,6 +1724,7 @@ impl<D: CandidateDetector> StationState<D> {
         self.detector.reset(reason.detector_reason());
         self.refinement.clear();
         self.covariance.clear();
+        self.covariance_history.clear();
         self.energy.clear();
         self.sample_index = 0;
         self.state_start_utc = None;

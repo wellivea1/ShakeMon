@@ -1242,6 +1242,21 @@ fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result
         aligned_energy["stations"][0]["processing"]["configuration_sha256"],
         aligned["stations"][0]["processing"]["configuration_sha256"]
     );
+    header["native_station_assembly"]["phase_polarization_at_refinement_end"] = json!(true);
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    let aligned_polarization = run_series(&path, &root.join("aligned-polarization"), producer()?)?;
+    assert_eq!(
+        aligned_polarization["native_station_assembly"],
+        header["native_station_assembly"]
+    );
+    assert_ne!(
+        aligned_polarization["stations"][0]["processing"]["configuration_sha256"],
+        aligned_energy["stations"][0]["processing"]["configuration_sha256"]
+    );
+    header["native_station_assembly"]
+        .as_object_mut()
+        .ok_or("native station assembly")?
+        .remove("phase_polarization_at_refinement_end");
     header["native_station_assembly"]
         .as_object_mut()
         .ok_or("native station assembly")?

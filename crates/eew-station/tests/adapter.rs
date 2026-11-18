@@ -441,9 +441,14 @@ fn opt_in_diagnostics_match_both_actual_detectors_without_changing_products()
     )?;
     let mut aligned = StationProcessorConfig::unselected();
     let crossing_aligned = eew_detect::refine::WindowPosition::CrossingAligned;
+    aligned.phase_polarization_at_refinement_end = true;
+    assert!(aligned.validate().is_err());
+    aligned.phase_polarization_at_refinement_end = false;
     aligned.phase_energy_window = Some(crossing_aligned);
     assert!(aligned.validate().is_err());
     aligned.refinement.window_position = crossing_aligned;
+    check_actual_diagnostics(&produced, build_detector, aligned.clone())?;
+    aligned.phase_polarization_at_refinement_end = true;
     check_actual_diagnostics(&produced, build_detector, aligned)
 }
 
@@ -454,11 +459,14 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
 ) -> Result<(), Box<dyn Error>> {
     let aligned_energy =
         config.phase_energy_window == Some(eew_detect::refine::WindowPosition::CrossingAligned);
+    let aligned_polarization = config.phase_polarization_at_refinement_end;
     let mut normal = StationProcessor::new(config.clone(), make)?;
     let mut observed = StationProcessor::new(config, make)?;
     let mut direct = make(50.0)?;
     let mut covariance = eew_detect::polarization::Covariance::new(1.0, 50.0)
         .map_err(|reason| format!("unusable diagnostic covariance: {reason:?}"))?;
+    let mut covariance_by_index = Vec::new();
+    let mut saw_covariance_change_after_cutoff = false;
     let clock = manual_clock()?;
     let mut warmup = 0;
     let mut noise_updates = 0;
@@ -487,6 +495,7 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
         for reason in actual.resets() {
             direct.reset(reason.detector_reason());
             covariance.clear();
+            covariance_by_index.clear();
         }
         let mut expected_reports = Vec::new();
         if let Some(samples) = frame.canonical() {
@@ -505,6 +514,9 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
                     north: vector.north,
                     east: vector.east,
                 });
+                if aligned_polarization {
+                    covariance_by_index.push(covariance.measure());
+                }
                 let phase_before = direct.phase();
                 let available_before = direct.characteristic_value().is_some();
                 let seen_before = direct.samples_seen();
@@ -538,6 +550,19 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
             .collect::<Vec<_>>();
         assert_eq!(expanded, expected_reports);
         assert_eq!(diagnostic.pick_assessments.len(), actual.picks().len());
+        for scored in &diagnostic.refinement_assessments {
+            let frame_end = covariance.measure();
+            if aligned_polarization {
+                let cutoff = scored.window.last_index;
+                assert_eq!(scored.polarization_end_index, Some(cutoff));
+                let expected = covariance_by_index[usize::try_from(cutoff)?];
+                assert_eq!(scored.polarization, expected);
+                saw_covariance_change_after_cutoff |= expected != frame_end;
+            } else {
+                assert_eq!(scored.polarization_end_index, None);
+                assert_eq!(scored.polarization, frame_end);
+            }
+        }
         for (assessment, pick) in diagnostic.pick_assessments.iter().zip(actual.picks()) {
             assert_eq!(assessment.candidate_id, pick.candidate_id);
             let scored = diagnostic
@@ -566,7 +591,7 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
             );
             assert_eq!(assessment.family, pick.family);
             assert_eq!(assessment.picker, pick.picker.algorithm);
-            assert_eq!(assessment.polarization, covariance.measure());
+            assert_eq!(assessment.polarization, scored.polarization);
             assert!(assessment.energy_start_index <= assessment.first_crossing_index);
             assert!(assessment.first_crossing_index <= assessment.energy_end_index_inclusive);
             assert!(assessment.energy_start_index <= assessment.refined_onset_index);
@@ -575,7 +600,7 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
                 assessment.previous_onset_index.is_none(),
                 assessment.picker == eew_detect::p_pick::PICKER
             );
-            let measured = covariance.measure().map_err(|reason| {
+            let measured = scored.polarization.map_err(|reason| {
                 format!("accepted fixture pick has unavailable covariance: {reason:?}")
             })?;
             assert_eq!(
@@ -646,6 +671,7 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
         candidates += actual.candidates().len();
         picks += actual.picks().len();
     }
+    assert!(!aligned_polarization || saw_covariance_change_after_cutoff);
     assert!(warmup > 0 && noise_updates > 0 && candidates > 0 && picks > 0);
     Ok(())
 }
