@@ -64,6 +64,8 @@ pub enum ReferenceKind {
     CaptureReceipt,
     /// Retrospective SCEDC STP phase references, not system picks or arrival clocks.
     ExternalStpPhases,
+    /// Post-event JMA station observations, bound to the reviewed catalogue event.
+    ReviewedJmaIntensities,
 }
 
 /// One file the session depends on.
@@ -550,6 +552,8 @@ pub struct ExternalReference {
 /// that will be worked around.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum SessionError {
+    #[error("one reviewed JMA bulletin requires a schema-6 session with a catalogue event")]
+    InvalidJmaBulletin,
     #[error("historical session preparation cancelled")]
     PreparationCancelled,
     #[error(
@@ -860,7 +864,17 @@ fn verify_cancellable(
         }
     }
     let mut path_set = BTreeSet::new();
+    let mut has_bulletin = false;
     for reference in &descriptor.files {
+        if reference.kind == ReferenceKind::ReviewedJmaIntensities {
+            if has_bulletin
+                || descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+                || descriptor.external_reference.is_none()
+            {
+                return Err(SessionError::InvalidJmaBulletin);
+            }
+            has_bulletin = true;
+        }
         if reference.kind == ReferenceKind::ExternalStpPhases
             && !matches!(
                 descriptor.schema_version.as_str(),
@@ -892,7 +906,8 @@ fn verify_cancellable(
             (
                 ReferenceKind::StationMetadata
                 | ReferenceKind::CaptureReceipt
-                | ReferenceKind::ExternalStpPhases,
+                | ReferenceKind::ExternalStpPhases
+                | ReferenceKind::ReviewedJmaIntensities,
                 Some(_),
             ) => {
                 return Err(SessionError::UnexpectedFileSource {
@@ -1023,7 +1038,9 @@ fn verify_file(
         path: reference.path.clone(),
     })?;
     let size_bytes = metadata.len();
-    let maximum = if reference.kind == ReferenceKind::ExternalStpPhases {
+    let maximum = if reference.kind == ReferenceKind::ReviewedJmaIntensities {
+        4 * 1024 * 1024
+    } else if reference.kind == ReferenceKind::ExternalStpPhases {
         u64::try_from(eew_ingest::stp_phase::MAX_STP_PHASE_BYTES).unwrap_or(u64::MAX)
     } else {
         MAX_REFERENCED_FILE_BYTES

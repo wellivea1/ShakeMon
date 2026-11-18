@@ -20,6 +20,7 @@ mod context;
 mod field_ui;
 mod frame_report;
 mod glyphs;
+mod jma_map;
 mod map_interaction;
 mod motion_ui;
 mod paint;
@@ -605,6 +606,7 @@ struct Console {
     /// Exact original window identity; expiry does not leave its values visible.
     selected_motion: Option<eew_protocol::OpaqueId>,
     selected_station_observation: Option<String>,
+    selected_jma_station: String,
     /// Original field identity and a held geographic point, independent of the
     /// painted surface's native row/column and camera pixels.
     selected_field: Option<String>,
@@ -677,6 +679,7 @@ impl Console {
             reveal_waveform_channel: false,
             selected_motion: None,
             selected_station_observation: None,
+            selected_jma_station: String::new(),
             selected_field: None,
             field_pinned: None,
             system_visible: false,
@@ -1214,6 +1217,9 @@ impl eframe::App for Console {
             ctx.request_repaint_after(delay);
         }
         self.site_ui.reconcile(&self.projected, &self.backend);
+        if self.projected.jma_bulletin().is_none() {
+            self.selected_jma_station.clear();
+        }
 
         let context_ready = scene::map_bounds(&self.projected).is_ok_and(|bounds| bounds.is_some())
             && self.map_context.ready().is_some();
@@ -1729,12 +1735,15 @@ impl Console {
                             None,
                         );
                         ui.add_space(rhythm::CONTROL_GAP);
-                        let _station_metric = panels::app_bar_metric(
-                            ui,
-                            "observations",
-                            &self.projected.observation_count().to_string(),
-                            None,
-                        );
+                        let (label, count) = self
+                            .projected
+                            .jma_bulletin()
+                            .filter(|_| self.view == View::Map)
+                            .map_or(("observations", self.projected.observation_count()), |b| {
+                                ("JMA reports", b.data.stations.len())
+                            });
+                        let _station_metric =
+                            panels::app_bar_metric(ui, label, &count.to_string(), None);
                     });
                 });
             });
@@ -1764,6 +1773,9 @@ impl Console {
                 let caption = self.projected.session().map_or_else(
                     || TRANSPORT_CAPTION.to_owned(),
                     |session| {
+                        if self.view==View::Map && self.projected.jma_bulletin().is_some() {
+                            return "Historical replay · Final JMA station intensity bulletin · Reviewed catalogue origin".to_owned();
+                        }
                         format!(
                             "Historical session {} \u{b7} {} \u{b7} raw counts as admitted",
                             session
@@ -2107,6 +2119,11 @@ impl Console {
                 atlas.roads(&map_painter, projection);
             }
         }
+        if self.layers.is_on(Layer::Stations)
+            && let Some((review, proj)) = self.projected.jma_bulletin().zip(projection)
+        {
+            review.paint(&map_painter, proj, Some(self.selected_jma_station.as_str()));
+        }
         paint::paint_scene(ui.painter(), scientific_layers.marks());
         let reference_label = self
             .projected
@@ -2354,6 +2371,7 @@ impl Console {
                     .accept_map_pick(latitude, longitude, client::now_timestamp())
             });
             self.selected_station_observation = None;
+            self.selected_jma_station.clear();
             if captured {
                 self.selected_motion = None;
                 self.field_pinned = None;
@@ -2373,6 +2391,18 @@ impl Console {
                 self.tab = SideTab::Sites;
                 self.inspector_visible = true;
                 self.pinned = None;
+            } else if !self.site_ui.map_pick_armed()
+                && self.layers.is_on(Layer::Stations)
+                && let Some((review, proj)) = self.projected.jma_bulletin().zip(projection)
+                && let Some(station) = review.station_at(proj, point)
+            {
+                self.selected_jma_station.clone_from(&station.code);
+                self.selected_motion = None;
+                self.field_pinned = None;
+                self.pinned = None;
+                self.selected_field = None;
+                self.inspector_visible = true;
+                self.tab = SideTab::Inspect;
             } else if !self.site_ui.map_pick_armed()
                 && self.layers.is_on(Layer::Stations)
                 && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)

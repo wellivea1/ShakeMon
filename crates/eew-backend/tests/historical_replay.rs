@@ -706,3 +706,110 @@ fn an_external_reviewed_source_is_told_apart_by_its_geometry() -> Result<(), Box
     assert_eq!(published.payload["magnitude"]["scale"].as_str(), Some("Mw"));
     Ok(())
 }
+
+#[test]
+fn final_jma_points_are_bound_to_the_event_and_rewind_with_the_archive()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("final-jma-bulletin")?;
+    let path = write_session_with(
+        &scratch,
+        Some(ExternalReference {
+            authority: "test-catalogue".into(),
+            event_id: "event.one".into(),
+            origin_unix_nanos: ORIGIN_NANOS,
+            latitude_degrees: 27.8,
+            longitude_degrees: 140.5,
+            depth_km: 664.0,
+            magnitude: None,
+            magnitude_scale: None,
+        }),
+    )?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.schema_version = "eew.historical-session/6".into();
+    let original = serde_json::json!({
+        "schema_version":eew_products::jma_bulletin::SCHEMA,"catalog_event_id":"event.one",
+        "bulletin_sha256":"a".repeat(64),"station_epochs_sha256":"b".repeat(64),
+        "stations":[{"code":"1234567","name":"Test site","latitude_deg":35.3,"longitude_deg":139.25,"class":"5 upper"}]
+    });
+    let file = scratch.directory.join("bulletin.json");
+    let bytes = serde_json::to_vec(&original)?;
+    fs::write(&file, &bytes)?;
+    descriptor.files.push(FileReference {
+        kind: ReferenceKind::ReviewedJmaIntensities,
+        path: file.clone(),
+        sha256: hex(&Sha256::digest(&bytes)),
+        canonical_source: None,
+        metadata_source_url: None,
+    });
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let open = CommandArguments {
+        descriptor_path: Some(path.display().to_string()),
+        ..Default::default()
+    };
+    let mut service = service()?;
+    let outcome = service.handle(&command(
+        "c.jma-open",
+        CommandType::OpenVerifiedReplay,
+        open.clone(),
+    )?)?;
+    assert_eq!(outcome.result.status, CommandStatus::Completed);
+    let mut epoch = epoch_after_open(&outcome)?;
+    for (index, (time, visible)) in [
+        (5_999_999_999, false),
+        (6_000_000_000, true),
+        (1, false),
+        (6_000_000_000, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = service.handle(&command_in(
+            &epoch,
+            &format!("c.jma-seek.{index}"),
+            CommandType::Seek,
+            CommandArguments {
+                seek_position_ns: Some(time),
+                ..Default::default()
+            },
+        )?)?;
+        assert_eq!(result.result.status, CommandStatus::Completed);
+        let snapshot = service.snapshot();
+        epoch = snapshot.stream_epoch.as_str().to_owned();
+        let found = snapshot
+            .products
+            .iter()
+            .find(|p| p.payload_schema_version == eew_products::jma_bulletin::SCHEMA);
+        assert_eq!(found.map(|p| &p.payload), visible.then_some(&original));
+        if let Some(p) = found {
+            assert_eq!(p.lifecycle, eew_protocol::Lifecycle::Final);
+            let metadata = snapshot
+                .products
+                .iter()
+                .find(|p| p.product_id.as_str() == "session.open")
+                .ok_or("session")?;
+            assert_eq!(
+                metadata.payload["jma_bulletin"]["payload_sha256"],
+                hex(&Sha256::digest(serde_json::to_vec(&p.payload)?))
+            );
+            assert_eq!(
+                p.lineage[0].sha256.ok_or("parent hash")?.to_hex(),
+                hex(&Sha256::digest(serde_json::to_vec(&metadata.payload)?))
+            );
+        }
+    }
+    descriptor
+        .external_reference
+        .as_mut()
+        .ok_or("event")?
+        .event_id = "event.two".into();
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let rejected = service.handle(&command_in(
+        &epoch,
+        "c.jma-wrong-event",
+        CommandType::OpenVerifiedReplay,
+        open,
+    )?)?;
+    assert_eq!(rejected.result.status, CommandStatus::Rejected);
+    assert_eq!(service.snapshot().stream_epoch.as_str(), epoch);
+    Ok(())
+}

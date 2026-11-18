@@ -120,6 +120,35 @@ pub fn fitted_camera(
 /// original motion positions. Padding is only camera whitespace, never a
 /// product grid, support radius or measured position uncertainty.
 pub(crate) fn map_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, CameraError> {
+    let native = native_bounds(projected)?;
+    let Some(review) = projected.jma_bulletin() else {
+        return Ok(native);
+    };
+    let (mut south, mut north, mut west, mut east) = review.bounds;
+    if let Some((_, point)) = projected.catalogue_map_origin() {
+        south = south.min(point.latitude_deg());
+        north = north.max(point.latitude_deg());
+        west = west.min(point.longitude_deg());
+        east = east.max(point.longitude_deg());
+    }
+    let dy = ((north - south) * 0.04).max(0.05);
+    let dx = ((east - west) * 0.04).max(0.05);
+    // Leave the southernmost reported sites above the map notices in the fitted view.
+    let notice_padding = ((north - south) * 0.14).max(dy);
+    south = (south - notice_padding).max(-REGIONAL_LATITUDE_LIMIT_DEG);
+    north = (north + dy).min(REGIONAL_LATITUDE_LIMIT_DEG);
+    west = (west - dx).max(-180.0);
+    east = (east + dx).min(180.0);
+    if let Some(existing) = native {
+        south = south.min(existing.south_deg());
+        north = north.max(existing.north_deg());
+        east = east.max(existing.east_deg());
+        west = west.min(existing.west_deg());
+    }
+    GeographicBounds::new(south, north, west, east).map(Some)
+}
+
+fn native_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, CameraError> {
     if projected.map_source.is_some()
         && let Some(field) = projected
             .map_prediction(Measure::Pga)
@@ -161,7 +190,9 @@ pub(crate) fn map_bounds(projected: &Projected) -> Result<Option<GeographicBound
             first.longitude_deg(),
             first.longitude_deg(),
         )
-    } else if let Some((_, origin)) = projected.catalogue_map_origin() {
+    } else if projected.jma_bulletin().is_none()
+        && let Some((_, origin)) = projected.catalogue_map_origin()
+    {
         // This is geographic orientation for one isolated catalogue point.
         // No scientific cell, support radius or inferred source is created.
         let lat = origin.latitude_deg();

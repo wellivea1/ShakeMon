@@ -36,6 +36,12 @@ or reinterpret older inputs.
 | 5 | Explicit compensated development station processing |
 | 6 | Per-file metadata source URLs, system-source and station-motion development options |
 
+### Reviewed JMA station intensities
+
+A schema-6 session can include one SHA-256-pinned file of kind `reviewed_jma_intensities` alongside its `external_reference`. The JSON file uses `eew.reference.jma-station-intensities/1`. Its `catalog_event_id` must match the reviewed event. It carries the original bulletin and station-epoch SHA-256 values and up to 8,192 unique station reports. Each report supplies a seven-digit station code, name, latitude, longitude and original JMA intensity class. [Bulletin fields and supported classes](../crates/eew-products/src/jma_bulletin.rs)
+
+In **Map**, choose **View final JMA bulletin** to move to the end of the historical replay. The map fits the reporting stations and the reviewed epicentre. The colour key uses the JMA scale. Click a station or enter its code in the inspector to read its class and coordinates. Rewinding before the end removes the retrospective layer. This presentation has no assumed live availability times for the station reports.
+
 ### External phase references
 
 Historical-session schema 3 additionally accepts SHA-256-pinned

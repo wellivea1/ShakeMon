@@ -153,6 +153,7 @@ impl<T> SiteProduct<T> {
 /// of U0: the drawing code did not need to change to stop being a producer.
 #[derive(Clone, Debug, Default)]
 pub struct Projected {
+    bulletin: Option<crate::jma_map::Observations>,
     /// Explicit user choice for the scalar map, keyed to the earthquake across revisions.
     pub(super) map_source: Option<String>,
     backend_mode: Option<eew_protocol::BackendMode>,
@@ -387,6 +388,19 @@ impl Projected {
         &self.site_policy
     }
 
+    pub(crate) fn jma_bulletin(&self) -> Option<&crate::jma_map::Observations> {
+        if self.backend_mode != Some(eew_protocol::BackendMode::ArchiveReplay) {
+            return None;
+        }
+        let bulletin = self.bulletin.as_ref()?;
+        let session = self.session()?;
+        (session["jma_bulletin"]["event_id"].as_str() == Some(&bulletin.data.catalog_event_id)
+            && session["external_reference"]["event_id"].as_str()
+                == Some(&bulletin.data.catalog_event_id)
+            && session["jma_bulletin"]["stations"].as_u64()
+                == Some(bulletin.data.stations.len() as u64))
+        .then_some(bulletin)
+    }
     pub(crate) fn is_live_shadow(&self) -> bool {
         self.backend_mode == Some(eew_protocol::BackendMode::LiveShadow)
             || self.development_station_health.is_some()
@@ -421,7 +435,14 @@ impl Projected {
             // absence with no reason is indistinguishable from a product that
             // was never sent.
             let undecodable_before = projected.undecodable.len();
-            let drawn = envelope.lifecycle.is_current() && projected.draw(envelope);
+            let drawn = if envelope.payload_schema_version == eew_products::jma_bulletin::SCHEMA
+                && !crate::jma_map::matches_session(envelope, envelopes)
+            {
+                projected.undecodable.push(envelope.product_kind);
+                false
+            } else {
+                envelope.lifecycle.is_current() && projected.draw(envelope)
+            };
             let decode_failed = projected.undecodable.len() > undecodable_before;
             projected
                 .ledger
@@ -453,6 +474,20 @@ impl Projected {
         }
 
         match envelope.product_kind {
+            EnvelopeKind::StationGroundMotion
+                if envelope.payload_schema_version == eew_products::jma_bulletin::SCHEMA =>
+            {
+                let data = decode!(eew_products::jma_bulletin::Bulletin);
+                if data.validate().is_err()
+                    || envelope.product_id.as_str() != eew_products::jma_bulletin::PRODUCT_ID
+                    || envelope.lifecycle != eew_protocol::Lifecycle::Final
+                    || envelope.revision.get() != 1
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.bulletin = Some(crate::jma_map::Observations::new(data));
+            }
             EnvelopeKind::ExperimentalDecision
                 if envelope.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA =>
             {
@@ -2201,6 +2236,48 @@ pub(crate) fn bundled_with_external_reference_for_tests() -> Projected {
 #[cfg(test)]
 mod tests {
     use super::Projected;
+
+    #[test]
+    fn archive_bulletin_fits_remote_stations_without_creating_a_grid_or_a_live_observation() {
+        use eew_products::jma_bulletin::{Bulletin, Class, SCHEMA, Station};
+        let data = Bulletin {
+            schema_version: SCHEMA.into(),
+            catalog_event_id: "event.map".into(),
+            bulletin_sha256: "a".repeat(64),
+            station_epochs_sha256: "b".repeat(64),
+            stations: vec![
+                Station {
+                    code: "0000001".into(),
+                    name: "South".into(),
+                    latitude_deg: 24.5,
+                    longitude_deg: 123.0,
+                    class: Class::One,
+                },
+                Station {
+                    code: "0000002".into(),
+                    name: "North".into(),
+                    latitude_deg: 45.0,
+                    longitude_deg: 144.0,
+                    class: Class::FiveUpper,
+                },
+            ],
+        };
+        let mut view = Projected {
+            backend_mode: Some(eew_protocol::BackendMode::ArchiveReplay),
+            session: Some(
+                serde_json::json!({"jma_bulletin":{"event_id":"event.map","stations":2},"external_reference":{"event_id":"event.map"}}),
+            ),
+            bulletin: Some(crate::jma_map::Observations::new(data)),
+            ..Projected::default()
+        };
+        let bounds = crate::scene::map_bounds(&view).unwrap().unwrap();
+        assert!(bounds.south_deg() < 24.5 && bounds.north_deg() > 45.0);
+        assert!(bounds.west_deg() < 123.0 && bounds.east_deg() > 144.0);
+        assert!(view.inspection_grid(eew_viz::ramp::Measure::Pga).is_none());
+        view.backend_mode = Some(eew_protocol::BackendMode::LiveShadow);
+        assert!(view.jma_bulletin().is_none());
+        assert!(crate::scene::map_bounds(&view).unwrap().is_none());
+    }
 
     #[test]
     fn a_catalogue_only_replay_has_camera_context_without_a_shaking_field() {

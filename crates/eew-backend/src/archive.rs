@@ -171,7 +171,10 @@ pub(crate) fn read_session_cancellable(
         crate::preparation::checkpoint(cancelled)?;
         // The metadata pass above already took its own files' bytes, and a
         // file's verified bytes can be taken exactly once.
-        if file.reference.kind == ReferenceKind::StationMetadata {
+        if matches!(
+            file.reference.kind,
+            ReferenceKind::StationMetadata | ReferenceKind::ReviewedJmaIntensities
+        ) {
             continue;
         }
         if let Some(phases) = file.external_phases() {

@@ -607,6 +607,17 @@ impl BackendService {
             modes: vec![BackendMode::OfflineDemo, BackendMode::ArchiveReplay],
             limits: self.limits,
         };
+        if self.session.as_ref().is_some_and(|s| {
+            s.verified
+                .descriptor()
+                .files
+                .iter()
+                .any(|f| f.kind == crate::historical::ReferenceKind::ReviewedJmaIntensities)
+        }) {
+            capabilities
+                .product_schema_versions
+                .push(eew_products::jma_bulletin::SCHEMA.to_owned());
+        }
         if self.mode == BackendMode::LiveShadow {
             capabilities.modes = vec![BackendMode::LiveShadow];
             capabilities

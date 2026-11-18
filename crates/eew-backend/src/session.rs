@@ -625,6 +625,7 @@ pub fn client_hello(
         build,
         supported_protocol_versions: vec![PROTOCOL_VERSION.to_owned()],
         supported_product_schema_versions: vec![
+            eew_products::jma_bulletin::SCHEMA.to_owned(),
             "eew.product.service-health/1".to_owned(),
             "eew.product.station-observation/1".to_owned(),
             "eew.product.source-revision/1".to_owned(),

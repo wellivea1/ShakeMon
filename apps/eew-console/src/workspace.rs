@@ -149,6 +149,9 @@ impl Console {
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.heading("Regional map");
+                    if let Some(review) = self.projected.jma_bulletin() {
+                        ui.label(format!("{} JMA stations", review.data.stations.len()));
+                    }
                     if self.layers.is_on(eew_viz::layers::Layer::Field)
                         && let Some((_, grid, _, _)) = self.projected.map_field_info(self.measure)
                     {
@@ -159,12 +162,38 @@ impl Console {
                         .on_hover_text("Published grid rows × columns");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.projected.jma_bulletin().is_none()
+                            && self
+                                .projected
+                                .session()
+                                .is_some_and(|s| s["jma_bulletin"].is_object())
+                        {
+                            if ui.button("View final JMA bulletin").clicked() {
+                                self.client.request(client::Request::SeekTo(crate::nanos(
+                                    self.replay_duration_s(),
+                                )));
+                            }
+                            if self.projected.dominant().is_none() {
+                                return;
+                            }
+                        }
+
+                        if self.projected.jma_bulletin().is_some()
+                            && self.projected.dominant().is_none()
+                        {
+                            return;
+                        }
                         ui.selectable_value(&mut self.measure, eew_viz::ramp::Measure::Pgv, "PGV")
                             .on_hover_text("Display peak ground velocity");
                         ui.selectable_value(&mut self.measure, eew_viz::ramp::Measure::Pga, "PGA")
                             .on_hover_text("Display peak ground acceleration");
                     });
                 });
+                if self.layers.is_on(eew_viz::layers::Layer::Stations)
+                    && let Some(review) = self.projected.jma_bulletin()
+                {
+                    review.legend(ui);
+                }
             });
         if self.projected.observation_count() > 0 && ui.available_height() >= 420.0 {
             egui::TopBottomPanel::bottom("map_stations")
@@ -263,6 +292,13 @@ impl Console {
     }
 
     fn inspect_workspace(&mut self, ui: &mut Ui) {
+        if let Some(review) = self.projected.jma_bulletin() {
+            review.inspector(ui, &mut self.selected_jma_station);
+            if self.projected.dominant().is_none() {
+                crate::panels::external_reference(ui, &self.projected);
+                return;
+            }
+        }
         if let Some(id) = self.selected_station_observation.as_deref() {
             if ui.button("Clear observation").clicked() {
                 self.selected_station_observation = None;
