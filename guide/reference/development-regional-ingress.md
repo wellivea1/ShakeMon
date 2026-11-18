@@ -367,6 +367,38 @@ none are raised by pooling. Station/capture/journal drains have a five-second
 observation limit. Timed-out workers have an unknown outcome, not a fabricated
 completion or zero loss.
 
+## Consecutive capture grants on loopback
+
+In working-state mode, a connection can list successor profile groups with
+independent hashes. The daemon validates the full plan before it reserves a
+run directory or contacts a peer.
+
+```json
+{
+  "id": "archive",
+  "profiles": [{"path": "ABSOLUTE_FIRST_PROFILE", "sha256": "FIRST_SHA256"}],
+  "verified_capture_successors": [
+    {"profiles": [{"path": "ABSOLUTE_NEXT_PROFILE", "sha256": "NEXT_SHA256"}]}
+  ]
+}
+```
+
+This development mode uses literal loopback addresses for every connection in
+the descriptor. Each successor requires a fresh run directory and retains the
+same provider, session configuration, and terms record. Each run applies its
+own capture limits. A successor starts after an eligible bounded stop,
+successful raw read-back, and acknowledgement from each subscribed station's
+queue. Shutdown, safety stops, and unconfirmed drains withhold pending
+successors. The regional result records whether the plan completed.
+
+The daemon records the cut before the successor can deliver. The selected
+route preserves closed progress and sequence admission state while resetting
+signal continuity with an unknown sample loss. Independent routes can
+continue. Every grant's `start.json` and `connection-result.json` records its
+ordinal and root. The first run directory owns the regional result and
+journal. Checkpoint, predecessor, and provisional DSP modes use single-grant
+descriptors.
+
 ## Retained output and scope
 
 Every connection writes immutable `start.json`, `regional-config.json`, original

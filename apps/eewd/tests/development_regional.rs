@@ -2987,6 +2987,317 @@ async fn raw_epoch_rotation_preserves_one_capture_budget_and_closed_station_stat
     check_independent_provider_retirement(true, true).await
 }
 
+fn attach_capture_successor(path: &Path, port: Option<u16>) -> Result<(), Box<dyn Error>> {
+    let mut config: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let first = config["connections"][0]["profiles"][0]["path"]
+        .as_str()
+        .ok_or("profile path")?;
+    let mut original = fs::read_to_string(first)?
+        .replace("/runs/a\"", "/runs/a-successor\"")
+        .replace("max_records = 6", "max_records = 4");
+    if let Some(port) = port {
+        let configured_port = original
+            .lines()
+            .find(|line| line.starts_with("port = "))
+            .ok_or("port")?;
+        original = original.replace(configured_port, &format!("port = {port}"));
+    }
+    let successor = path.with_file_name("a-successor.toml");
+    fs::write(&successor, &original)?;
+    config["connections"][0]["verified_capture_successors"] = json!([{
+        "profiles":[{"path":successor,"sha256":format!("{:x}",Sha256::digest(original.as_bytes()))}]
+    }]);
+    fs::write(path, serde_json::to_vec(&config)?)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_successor_keeps_station_owner_and_scopes_the_grant_cut()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+    let root = TempDir::new()?;
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let station_a = STATIONS[0];
+    let station_b = STATIONS[1];
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        &[station_a, station_b],
+        &metadata("2000", "Authored finite capture grants"),
+    )?;
+    replace_profile_limits(&path, "max_records = 18", "max_records = 6")?;
+    replace_profile_limits(
+        &path,
+        "max_duration_millis = 5000",
+        "max_duration_millis = 20000",
+    )?;
+    replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 12000")?;
+    attach_capture_successor(&path, None)?;
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let b_journal = journal.clone();
+    let a_journal = journal.clone();
+    let a_frames = frames(&[station_a], 2)?;
+    let b_frames = frames(&[station_b], 2)?;
+    let new_frames = CHANNELS
+        .iter()
+        .enumerate()
+        .map(|(index, channel)| frame(station_a, channel, 4, 7 + index as u64, 0))
+        .collect::<Result<Vec<_>, _>>()?;
+    let a_peer = tokio::spawn(async move {
+        let (mut first, _) = a.accept().await?;
+        negotiate(&mut first).await?;
+        for frame in &a_frames {
+            first.write_all(frame).await?;
+        }
+        assert_eq!(first.read(&mut [0]).await?, 0);
+        let (mut second, _) = a.accept().await?;
+        negotiate(&mut second).await?;
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !fs::read_to_string(&a_journal).is_ok_and(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .any(|row| {
+                        row["record_type"] == "station_delivery"
+                            && row["connection"] == "b"
+                            && row["normalization"]["transport_sequence"] == 6
+                    })
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        second.write_all(&a_frames[5]).await?;
+        for frame in &new_frames {
+            second.write_all(frame).await?;
+        }
+        assert_eq!(second.read(&mut [0]).await?, 0);
+        Ok::<_, PeerError>(())
+    });
+    let b_peer = tokio::spawn(async move {
+        let (mut stream, _) = b.accept().await?;
+        negotiate(&mut stream).await?;
+        for frame in &b_frames[..3] {
+            stream.write_all(frame).await?;
+        }
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while !fs::read_to_string(&b_journal)
+                .is_ok_and(|text| text.contains("\"record_type\":\"capture_grant_boundary\""))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        for frame in &b_frames[3..] {
+            stream.write_all(frame).await?;
+        }
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let result = eewd::development_regional::run_selected(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        true,
+    )
+    .await?;
+    a_peer.await?.map_err(|error| error.to_string())?;
+    b_peer.await?.map_err(|error| error.to_string())?;
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(result["capture_successors_complete"], true);
+    let connections = result["connections"].as_array().ok_or("connections")?;
+    assert_eq!(connections.len(), 3);
+    let a: Vec<_> = connections
+        .iter()
+        .filter(|row| row["connection"] == "a")
+        .collect();
+    for (ordinal, (row, records, directory)) in [(a[0], 6, "a"), (a[1], 4, "a-successor")]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(row["capture_grant"]["ordinal"], ordinal);
+        assert_eq!(row["read_back_verified_records"], records);
+        assert_eq!(
+            row["acquisition"]["registered_run_policy"]["max_records"],
+            records
+        );
+        let storage = FilesystemCaptureStorage::open_existing(
+            root.path().join("runs").join(directory).join("raw"),
+        )?;
+        assert_eq!(verify_capture_directory(&storage)?.len(), records);
+    }
+    let rows = fs::read_to_string(&journal)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let cut = rows
+        .iter()
+        .position(|row| row["record_type"] == "capture_grant_boundary")
+        .ok_or("grant boundary")?;
+    assert_eq!(rows[cut]["sample_loss"], "unknown");
+    assert_eq!(rows[cut]["station_queue_drained"], true);
+    assert_eq!(
+        rows[..cut]
+            .iter()
+            .filter(|row| row["record_type"] == "station_delivery"
+                && row["connection"] == "a"
+                && row["generation"] == 0)
+            .count(),
+        6
+    );
+    assert!(
+        rows[cut + 1..]
+            .iter()
+            .any(|row| row["reason"] == "transport_overlap" && row["connection"] == "a")
+    );
+    let stations = result["stations"].as_array().ok_or("stations")?;
+    let primary = stations
+        .iter()
+        .find(|row| row["station"] == station_a)
+        .ok_or("station a")?;
+    let healthy = stations
+        .iter()
+        .find(|row| row["station"] == station_b)
+        .ok_or("station b")?;
+    assert_eq!(primary["counters"]["processed_records"], 9);
+    assert_eq!(primary["counters"]["generation_resets"], 1);
+    assert_eq!(healthy["counters"]["processed_records"], 6);
+    assert_eq!(healthy["counters"]["generation_resets"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_successor_with_changed_endpoint_is_refused_before_reservation()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        &STATIONS[..2],
+        &metadata("2000", "Refused successor"),
+    )?;
+    attach_capture_successor(&path, Some(b.local_addr()?.port()))?;
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let failure = eewd::development_regional::run_selected(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        true,
+    )
+    .await
+    .expect_err("changed successor endpoint");
+    assert!(failure.to_string().contains("retain the original provider"));
+    assert_eq!(fs::read_dir(root.path().join("runs"))?.count(), 0);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), a.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_successor_stays_unstarted_after_a_scoped_storage_stop()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        &STATIONS[..2],
+        &metadata("2000", "Authored capture grant safety stop"),
+    )?;
+    replace_profile_limits(&path, "max_records = 18", "max_records = 6")?;
+    attach_capture_successor(&path, None)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let first = &mut config["connections"][0]["profiles"][0];
+    let profile_path = first["path"].as_str().ok_or("profile path")?;
+    let original =
+        fs::read_to_string(profile_path)?.replace("max_file_count = 64", "max_file_count = 2");
+    fs::write(profile_path, &original)?;
+    first["sha256"] = json!(format!("{:x}", Sha256::digest(original.as_bytes())));
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    let a_frames = frames(&STATIONS[..1], 1)?;
+    let b_frames = frames(&STATIONS[1..2], 2)?;
+    let a_peer = tokio::spawn(async move {
+        let (mut stream, _) = a.accept().await?;
+        negotiate(&mut stream).await?;
+        for frame in &a_frames[..2] {
+            stream.write_all(frame).await?;
+        }
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), a.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, PeerError>(())
+    });
+    let b_peer = tokio::spawn(async move {
+        let (mut stream, _) = b.accept().await?;
+        negotiate(&mut stream).await?;
+        for frame in &b_frames {
+            stream.write_all(frame).await?;
+        }
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let result = eewd::development_regional::run_selected(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        true,
+    )
+    .await?;
+    a_peer.await?.map_err(|error| error.to_string())?;
+    b_peer.await?.map_err(|error| error.to_string())?;
+    assert_eq!(result["status"], "stopped");
+    assert_eq!(result["capture_successors_complete"], false);
+    let connections = result["connections"].as_array().ok_or("connections")?;
+    assert_eq!(connections.len(), 2);
+    let a = connections
+        .iter()
+        .find(|row| row["connection"] == "a")
+        .ok_or("connection a")?;
+    assert_eq!(a["acquisition"]["termination"], "run_safety");
+    assert_eq!(a["read_back_verified_records"], 1);
+    let healthy = result["stations"]
+        .as_array()
+        .ok_or("stations")?
+        .iter()
+        .find(|row| row["station"] == STATIONS[1])
+        .ok_or("healthy station")?;
+    assert_eq!(healthy["counters"]["processed_records"], 6);
+    assert_eq!(healthy["counters"]["generation_resets"], 0);
+    assert!(!root.path().join("runs/a-successor").exists());
+    let journal = fs::read_to_string(root.path().join("runs/a/regional.jsonl"))?;
+    assert!(
+        journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| row["record_type"] == "capture_successors_withheld"
+                && row["unstarted_grants"] == 1)
+    );
+    Ok(())
+}
+
 async fn check_independent_provider_retirement(
     buffered: bool,
     raw_epochs: bool,

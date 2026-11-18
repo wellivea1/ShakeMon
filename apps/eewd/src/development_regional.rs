@@ -4,6 +4,7 @@
 //! Default runs remain finite. Explicit cold recovery accepts only a pinned,
 //! finalized predecessor; crash-tail and continuous qualification remain open.
 
+mod capture_grants;
 mod checkpoint;
 mod derived;
 mod journal_segments;
@@ -33,15 +34,14 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use eew_capture::{
-    CaptureReceipt, CaptureStorage, FilesystemCaptureStorage,
-    verify_capture_directory_count_bounded, verify_manifest_file,
+    CaptureReceipt, CaptureStorage, verify_capture_directory_count_bounded, verify_manifest_file,
 };
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
     GroundworkPipeline, MAX_CONFIGURATION_BYTES, SeedLinkCaptureEvent, SeedLinkIngressConnection,
-    ValidatedConfig, ValidatedSeedLinkProvider, find_repository_root,
-    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    ValidatedConfig, ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_ingest::{
@@ -122,6 +122,8 @@ impl RegionalConfig {
 pub struct Connection {
     pub id: String,
     pub profiles: Vec<Profile>,
+    #[serde(default)]
+    verified_capture_successors: Vec<capture_grants::Successor>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +141,8 @@ struct PreparedConnection {
     original_profiles: usize,
     diagnostics: Arc<checkpoint::OwnedStorage>,
     storage: Arc<checkpoint::OwnedStorage>,
+    grant: Option<capture_grants::Identity>,
+    continuation: Option<capture_grants::Continuation>,
 }
 
 struct Authority {
@@ -443,7 +447,7 @@ fn start_journal(
 
 #[derive(Clone)]
 struct StationRoute {
-    sender: mpsc::Sender<Delivery>,
+    sender: mpsc::Sender<StationMessage>,
     generation: Arc<AtomicU64>,
     queue_drops: Arc<AtomicU64>,
     selected_connection: String,
@@ -1111,9 +1115,14 @@ enum StationWork {
     Advance(bool),
 }
 
+enum StationMessage {
+    Delivery(Box<Delivery>),
+    GrantDrained(oneshot::Sender<()>),
+}
+
 async fn run_station(
     mut worker: StationWorker,
-    mut receiver: mpsc::Receiver<Delivery>,
+    mut receiver: mpsc::Receiver<StationMessage>,
     slots: Arc<Semaphore>,
 ) -> Result<Value> {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -1122,7 +1131,11 @@ async fn run_station(
         worker.activity.enter(StationStage::WaitingForInput);
         let work = tokio::select! {
             delivery = receiver.recv() => match delivery {
-                Some(delivery) => StationWork::Delivery(Box::new(delivery)),
+                Some(StationMessage::Delivery(delivery)) => StationWork::Delivery(delivery),
+                Some(StationMessage::GrantDrained(ack)) => {
+                    ack.send(()).unwrap_or(());
+                    continue;
+                }
                 None => StationWork::Advance(true),
             },
             _ = tick.tick() => StationWork::Advance(false),
@@ -1221,7 +1234,10 @@ fn dispatch(
             generation,
             standby_generation,
         };
-        if let Err(error) = route.sender.try_send(delivery) {
+        if let Err(error) = route
+            .sender
+            .try_send(StationMessage::Delivery(Box::new(delivery)))
+        {
             route.queue_drops.fetch_add(1, Ordering::AcqRel);
             route.break_continuity(id, false, &journal.authority);
             let reason = match error {
@@ -1301,6 +1317,11 @@ fn prepare(
     let mut run_roots = BTreeSet::new();
     let mut groups = Vec::new();
     let mut total_profiles = 0;
+    let loopback_plan = capture_grants::configured(&config.connections);
+    let storage_selection = capture_grants::StorageSelection {
+        buffered: config.verified_buffered_capture,
+        raw_epochs: config.verified_raw_capture_epochs,
+    };
     for connection in &config.connections {
         ensure!(
             !connection.id.is_empty()
@@ -1315,72 +1336,39 @@ fn prepare(
             ids.insert(connection.id.clone()),
             "duplicate regional connection id"
         );
+        let first = capture_grants::Validated::load(
+            config.format,
+            storage_selection,
+            context,
+            &connection.profiles,
+            &mut run_roots,
+            &mut total_profiles,
+            loopback_plan,
+        )?;
         ensure!(
-            !connection.profiles.is_empty(),
-            "regional connection has no original profiles"
-        );
-        total_profiles += connection.profiles.len();
-        ensure!(
-            total_profiles <= MAX_PROFILES,
-            "regional original profile capacity"
-        );
-        let mut configs = Vec::new();
-        let mut originals = Vec::new();
-        for profile in &connection.profiles {
-            ensure!(
-                profile.path.is_absolute(),
-                "original profile path must be absolute"
-            );
-            let bytes = read_bounded(&profile.path, MAX_CONFIGURATION_BYTES)?;
-            ensure!(
-                hash(&bytes) == profile.sha256,
-                "original profile SHA-256 mismatch"
-            );
-            let station = ValidatedConfig::from_regional_station_profile(&bytes, context)?;
-            ensure!(
-                !station.live_stationxml().is_enabled(),
-                "regional pinned-metadata mode does not execute per-station metadata refresh"
-            );
-            configs.push(station);
-            originals.push(bytes);
-        }
-        let profile = ValidatedSeedLinkProvider::multiplexed_development(&configs, config.format)?;
-        if let Some(layout) = config.verified_raw_capture_epochs {
-            layout.validate(
-                configs[0]
-                    .capture_run_policy()
-                    .context("regional capture policy")?
-                    .max_records(),
-            )?;
-        }
-        ensure!(
-            !config.verified_buffered_capture || configs[0].channel_capacity() >= 2,
-            "verified capture read-ahead requires at least two configured capture slots per connection"
-        );
-        ensure!(
-            providers.insert(profile.provider_id().as_str().to_owned()),
+            providers.insert(first.profile.provider_id().as_str().to_owned()),
             "this development consumer permits one pooled connection per provider"
         );
         ensure!(
-            endpoints.insert(profile.endpoint_id().as_str().to_owned()),
+            endpoints.insert(first.profile.endpoint_id().as_str().to_owned()),
             "duplicate regional endpoint"
         );
-        let run = configs[0]
-            .development_capture()
-            .context("regional development profile")?
-            .run_directory();
-        let parent = fs::canonicalize(run.parent().context("regional run parent")?)?;
-        ensure!(
-            parent.is_dir() && find_repository_root(&parent).is_none(),
-            "regional run parent must already exist outside Git"
-        );
-        let resolved = parent.join(run.file_name().context("regional run name")?);
-        ensure!(
-            run_roots.insert(resolved),
-            "regional connections share a run directory"
-        );
+        let mut successors = Vec::new();
+        for successor in &connection.verified_capture_successors {
+            let next = capture_grants::Validated::load(
+                config.format,
+                storage_selection,
+                context,
+                &successor.profiles,
+                &mut run_roots,
+                &mut total_profiles,
+                loopback_plan,
+            )?;
+            first.verify_successor(&next)?;
+            successors.push(next);
+        }
         // All configuration and assignment checks precede reservation or contact.
-        groups.push((connection.id.clone(), configs, profile, originals));
+        groups.push((connection.id.clone(), first, successors));
     }
     let mut triplets = config.triplets()?;
     let mut assignments = BTreeSet::new();
@@ -1392,9 +1380,10 @@ fn prepare(
         );
         let subscription = groups
             .iter()
-            .find(|(id, _, _, _)| id == &station.selected_connection)
-            .and_then(|(_, _, profile, _)| {
-                profile
+            .find(|(id, _, _)| id == &station.selected_connection)
+            .and_then(|(_, first, _)| {
+                first
+                    .profile
                     .session()
                     .subscriptions()
                     .iter()
@@ -1428,8 +1417,8 @@ fn prepare(
         let session = |id: &str| {
             groups
                 .iter()
-                .find(|(name, _, _, _)| name == id)
-                .map(|(_, _, profile, _)| profile.session())
+                .find(|(name, _, _)| name == id)
+                .map(|(_, first, _)| first.profile.session())
         };
         failover::validate_replacement_subscriptions(
             &key,
@@ -1439,9 +1428,10 @@ fn prepare(
         )
         .map_err(anyhow::Error::msg)?;
     }
-    for (_, _, profile, _) in &groups {
+    for (_, first, _) in &groups {
         ensure!(
-            profile
+            first
+                .profile
                 .session()
                 .subscriptions()
                 .iter()
@@ -1454,33 +1444,14 @@ fn prepare(
             options.journal_segment_bytes,
             groups
                 .iter()
-                .map(|(id, configs, _, _)| (id.as_str(), configs[0].channel_capacity())),
+                .map(|(id, first, _)| (id.as_str(), first.configs[0].channel_capacity())),
         )
     });
     let mut prepared = Vec::new();
-    for (id, configs, profile, originals) in groups {
-        let run = configs[0]
-            .development_capture()
-            .context("regional development profile")?
-            .run_directory();
-        fs::create_dir(run)?;
-        if options.checkpoint && prepared.is_empty() {
-            let lease = checkpoint::acquire_owner(run, true)?;
-            authority
-                .leases
-                .lock()
-                .map_err(|_| anyhow::anyhow!("regional ownership poisoned"))?
-                .push(lease);
-        }
-        let diagnostics = Arc::new(checkpoint::OwnedStorage::new(
-            FilesystemCaptureStorage::open_existing(run)?,
-            authority.clone(),
-        ));
-        diagnostics.write_immutable("regional-config.json", descriptor)?;
-        for (index, bytes) in originals.iter().enumerate() {
-            diagnostics.write_immutable(&format!("station-profile-{index}.toml"), bytes)?;
-        }
-        let mut start = json!({"schema_version":"eew.development-regional.start/1", "execution_mode":"development_regional_provider", "connection":id, "started_at":started_at, "descriptor_sha256":hash(descriptor), "original_profile_sha256":originals.iter().map(|b|hash(b)).collect::<Vec<_>>(), "provider_id":profile.provider_id(), "endpoint_id":profile.endpoint_id(), "subscriptions":profile.session().subscriptions().iter().map(|s|json!({"station":wire_station(s.key()),"selectors":s.selectors()})).collect::<Vec<_>>(), "capture_root_owner":"first original profile in this connection; other original run paths are not created", "receipt_clock_quality":"unqualified_host_utc", "raw_record_evidence_class":"component_only", "complete_exposure":false, "warning_capability":false, "restart_policy":"new run directories required; durable resume within this run only"});
+    let retained_descriptor: Arc<[u8]> = Arc::from(descriptor);
+    for (id, first, successors) in groups {
+        let profile = &first.profile;
+        let mut start = json!({"schema_version":"eew.development-regional.start/1", "execution_mode":"development_regional_provider", "connection":id, "started_at":started_at, "descriptor_sha256":hash(descriptor), "provider_id":profile.provider_id(), "endpoint_id":profile.endpoint_id(), "subscriptions":profile.session().subscriptions().iter().map(|s|json!({"station":wire_station(s.key()),"selectors":s.selectors()})).collect::<Vec<_>>(), "capture_root_owner":"first original profile in this connection; other original run paths are not created", "receipt_clock_quality":"unqualified_host_utc", "raw_record_evidence_class":"component_only", "complete_exposure":false, "warning_capability":false, "restart_policy":"new run directories required; durable resume within this run only"});
         if working_retirement {
             start["schema_version"] = json!("eew.development-regional.start/2");
             start["working_state_policy"] = json!("retire_superseded_metadata_v1");
@@ -1516,27 +1487,24 @@ fn prepare(
         if let Some(layout) = config.verified_raw_capture_epochs {
             start["verified_raw_capture_epochs"] = serde_json::to_value(layout)?;
         }
-        persist(diagnostics.as_ref(), "start.json", &start)?;
-        let raw_root = configs[0].capture_directory();
-        let storage = Arc::new(match config.verified_raw_capture_epochs {
-            Some(layout) => checkpoint::OwnedStorage::new(
-                raw_epochs::RawEpochStorage::create(raw_root, layout)?,
-                authority.clone(),
-            ),
-            None => checkpoint::OwnedStorage::new(
-                FilesystemCaptureStorage::new(raw_root)?,
-                authority.clone(),
-            ),
-        });
-        prepared.push(PreparedConnection {
-            id,
-            configs,
-            verified_buffered_capture: config.verified_buffered_capture,
-            profile,
-            original_profiles: originals.len(),
-            diagnostics,
-            storage,
-        });
+        let ordinal = (!successors.is_empty()).then_some(0);
+        let mut group = first.reserve(
+            descriptor,
+            storage_selection,
+            authority,
+            start.clone(),
+            ordinal,
+            options.checkpoint && prepared.is_empty(),
+        )?;
+        if !successors.is_empty() {
+            group.continuation = Some(capture_grants::Continuation {
+                successors,
+                selection: storage_selection,
+                descriptor: retained_descriptor.clone(),
+                start,
+            });
+        }
+        prepared.push(group);
     }
     Ok((prepared, shadow_selection))
 }
@@ -1685,7 +1653,10 @@ async fn run_connection(
     if unresolved != 0 {
         failure = Some("unresolved complete frames".to_owned());
     }
-    let summary = json!({"connection":group.id, "failure":failure, "original_profiles":group.original_profiles, "observations":observations, "acquisition":acquisition.ok(), "pipeline":pipeline, "read_back_verified_records":verified_count, "unresolved_complete_frames":unresolved});
+    let mut summary = json!({"connection":group.id, "failure":failure, "original_profiles":group.original_profiles, "observations":observations, "acquisition":acquisition.ok(), "pipeline":pipeline, "read_back_verified_records":verified_count, "unresolved_complete_frames":unresolved});
+    if let Some(grant) = &group.grant {
+        summary["capture_grant"] = json!(grant);
+    }
     let diagnostics = group.diagnostics;
     let persisted = summary.clone();
     tokio::task::spawn_blocking(move || {
@@ -1782,6 +1753,15 @@ pub async fn run_with_options(
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
     validate_shape(&config)?;
+    let capture_successors = capture_grants::configured(&config.connections);
+    ensure!(
+        !capture_successors
+            || (working_retirement
+                && !options.checkpoint
+                && predecessor.is_none()
+                && !options.shadow_dsp),
+        "regional capture successors require working-state verified capture without checkpoint or predecessor recovery"
+    );
     ensure!(
         !options.station_motion || working_retirement,
         "verified regional station motion requires native working-state mode"
@@ -1997,7 +1977,15 @@ pub async fn run_with_options(
     }
     let minimum_free = groups
         .iter()
-        .filter_map(|g| g.configs[0].capture_run_policy())
+        .flat_map(|group| {
+            std::iter::once(&group.configs[0]).chain(
+                group
+                    .continuation
+                    .iter()
+                    .flat_map(|plan| plan.successors.iter().map(|item| &item.configs[0])),
+            )
+        })
+        .filter_map(ValidatedConfig::capture_run_policy)
         .map(|p| p.stop_free_bytes())
         .max()
         .context("regional storage floor")?;
@@ -2325,7 +2313,7 @@ pub async fn run_with_options(
         let routes = routes_by_connection
             .remove(&group.id)
             .context("prepared connection has no subscribed station routes")?;
-        connections.spawn(run_connection(
+        connections.spawn(capture_grants::run(
             group,
             config.format,
             routes,
@@ -2336,9 +2324,13 @@ pub async fn run_with_options(
         ));
     }
     let mut connection_results = Vec::new();
+    let mut capture_successors_complete = true;
     while let Some(result) = connections.join_next().await {
         match result {
-            Ok(Ok(result)) => connection_results.push(result),
+            Ok(Ok((results, complete))) => {
+                connection_results.extend(results);
+                capture_successors_complete &= complete;
+            }
             Ok(Err(error)) => {
                 authority.fail(format!("regional connection task: {error}"));
             }
@@ -2423,6 +2415,10 @@ pub async fn run_with_options(
         "stopped"
     };
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    if capture_successors {
+        result["capture_successors_complete"] =
+            json!(capture_successors_complete && status == "stopped");
+    }
     if config.verified_buffered_capture {
         result["verified_buffered_capture"] = json!(true);
     }
@@ -2516,7 +2512,11 @@ pub async fn run_with_options(
             })
         });
     }
-    if options.checkpoint || predecessor_provenance.is_some() || options.station_motion {
+    if options.checkpoint
+        || predecessor_provenance.is_some()
+        || options.station_motion
+        || capture_successors
+    {
         ensure!(
             serde_json::to_vec(&result)?.len() <= MAX_RESULT_BYTES,
             "regional result exceeds its byte bound"
@@ -2568,6 +2568,7 @@ fn persist(storage: &dyn CaptureStorage, name: &str, value: &Value) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eew_capture::FilesystemCaptureStorage;
     use eew_core::SystemClock;
     use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 
@@ -2839,13 +2840,19 @@ mod tests {
         assert_eq!(a.generation.load(Ordering::Acquire), 2);
         assert_eq!(b.generation.load(Ordering::Acquire), 0);
         dispatch("b", &capture("XF_B"), &storage_b, &routes, &clock, &journal);
-        let first = receivers[0].try_recv()?;
-        let other = receivers[1].try_recv()?;
+        let StationMessage::Delivery(first) = receivers[0].try_recv()? else {
+            anyhow::bail!("missing station delivery");
+        };
+        let StationMessage::Delivery(other) = receivers[1].try_recv()? else {
+            anyhow::bail!("missing other station delivery");
+        };
         assert!(Arc::ptr_eq(&first.capture_storage, &storage_a));
         assert!(Arc::ptr_eq(&other.capture_storage, &storage_b));
         assert_eq!(other.generation, 0);
         dispatch("a", &capture("XF_A"), &storage_b, &routes, &clock, &journal);
-        let successor = receivers[0].try_recv()?;
+        let StationMessage::Delivery(successor) = receivers[0].try_recv()? else {
+            anyhow::bail!("missing successor delivery");
+        };
         assert!(Arc::ptr_eq(&successor.capture_storage, &storage_b));
         assert_eq!(successor.generation, 2);
         assert!(authority.failure().is_none());
