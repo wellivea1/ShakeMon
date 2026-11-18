@@ -23,7 +23,10 @@ enum PhysicalTriplet {
     Sources([String; 3]),
     Profiled {
         sources: [String; 3],
+        #[serde(default)]
         response_profile: eew_backend::live_station::RecordedTripletResponse,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maximum_wait_nanos: Option<u64>,
     },
 }
 
@@ -41,22 +44,39 @@ impl PhysicalAssembly {
             !self.triplets.is_empty() && self.triplets.len() <= MAX_REGIONAL_STATIONS,
             "physical assembly requires a bounded nonempty triplet selection"
         );
+        ensure!(
+            self.maximum_wait_nanos <= eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            "shared physical assembly wait exceeds the five-second ceiling"
+        );
         let mut stations = BTreeMap::new();
         for selected in &self.triplets {
-            let (sources, response) = match selected {
-                PhysicalTriplet::Sources(sources) => (sources, RecordedTripletResponse::default()),
+            let (sources, response, wait) = match selected {
+                PhysicalTriplet::Sources(sources) => (
+                    sources,
+                    RecordedTripletResponse::default(),
+                    self.maximum_wait_nanos,
+                ),
                 PhysicalTriplet::Profiled {
                     sources,
                     response_profile,
-                } => (sources, *response_profile),
+                    maximum_wait_nanos,
+                } => (
+                    sources,
+                    *response_profile,
+                    maximum_wait_nanos.unwrap_or(self.maximum_wait_nanos),
+                ),
             };
+            ensure!(
+                wait <= self.release.maximum_wait_nanos(),
+                "declared physical triplet wait exceeds the selected release policy ceiling"
+            );
             let triplet = DeclaredComponentTriplet::new(sources.clone())?;
             let first = WaveformSourceIdentity::from_fdsn_source_id(&triplet.sources()[0])?;
             let station = SeedLinkStationKey::new(first.network(), first.station())?;
             let selection = StationTriplet {
                 triplet,
                 release: self.release,
-                maximum_wait_nanos: self.maximum_wait_nanos,
+                maximum_wait_nanos: wait,
                 response,
             };
             ensure!(

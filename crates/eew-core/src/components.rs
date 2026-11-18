@@ -807,6 +807,17 @@ pub enum TripletRelease {
     CompleteTripletOrDeadline,
 }
 
+impl TripletRelease {
+    /// Upper bound for the wait selected by a declared physical triplet.
+    #[must_use]
+    pub const fn maximum_wait_nanos(self) -> u64 {
+        match self {
+            Self::Deadline => MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            Self::CompleteTripletOrDeadline => 8_000_000_000,
+        }
+    }
+}
+
 impl ComponentReleasePolicy {
     fn coverage_reason(&self, window: &PendingWindow) -> Option<ComponentEmissionReason> {
         match self {
@@ -1586,15 +1597,38 @@ impl ComponentAssembler {
         canonical_source: String,
         deadline_wait_nanos: u64,
     ) -> Result<Self, ComponentAssemblyError> {
-        if deadline_wait_nanos > Self::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS {
-            return Err(ComponentAssemblyError::InvalidConfig {
-                reason: "single-channel coverage wait exceeds the seven-second ceiling",
-            });
-        }
-        let mut assembler = Self::with_release_policy(
+        Self::with_coverage_wait(
             config,
             ComponentReleasePolicy::CompleteChannelOrDeadline { canonical_source },
-        );
+            deadline_wait_nanos,
+        )
+    }
+
+    pub(crate) fn with_coverage_wait(
+        config: ComponentAssemblyConfig,
+        policy: ComponentReleasePolicy,
+        deadline_wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        let max_wait = match &policy {
+            ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
+                Self::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS
+            }
+            ComponentReleasePolicy::DeclaredTriplet {
+                release: release @ TripletRelease::CompleteTripletOrDeadline,
+                ..
+            } => release.maximum_wait_nanos(),
+            _ => {
+                return Err(ComponentAssemblyError::InvalidConfig {
+                    reason: "extended wait requires explicit coverage release",
+                });
+            }
+        };
+        if deadline_wait_nanos > max_wait {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "coverage wait exceeds the selected policy ceiling",
+            });
+        }
+        let mut assembler = Self::with_release_policy(config, policy);
         assembler.deadline_wait_nanos = deadline_wait_nanos;
         Ok(assembler)
     }
@@ -4237,6 +4271,72 @@ mod tests {
         assert!(matches!(
             assembler
                 .ingest(&next[2], t(256))?
+                .observation()
+                .disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn long_declared_triplet_releases_on_coverage_and_expires_at_its_bound()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("LONG", "long-triplet", &zne_specs())?;
+        let records = group_records_in_second(&metadata, "LONG", 3, 0, 1, "a")?;
+        let triplet = DeclaredComponentTriplet::new(std::array::from_fn(|index| {
+            canonical_source(&records[index]).to_owned()
+        }))?;
+        let release = TripletRelease::CompleteTripletOrDeadline;
+        let policy = ComponentReleasePolicy::DeclaredTriplet {
+            triplet: triplet.clone(),
+            release,
+        };
+        let base = standard_config(16)?;
+        let wait = release.maximum_wait_nanos();
+        assert!(ComponentAssembler::with_coverage_wait(base, policy.clone(), wait + 1).is_err());
+        assert!(
+            ComponentAssembler::with_coverage_wait(
+                base,
+                ComponentReleasePolicy::DeclaredTriplet {
+                    triplet,
+                    release: TripletRelease::Deadline,
+                },
+                wait
+            )
+            .is_err()
+        );
+        let mut assembler = ComponentAssembler::with_coverage_wait(base, policy, wait)?;
+        let t = MonotonicTimestamp::from_nanos;
+        assembler.ingest(&records[0], t(0))?;
+        assembler.ingest(&records[1], t(10))?;
+        assert!(assembler.advance_to(t(7_000_000_000))?.is_empty());
+        let complete = assembler
+            .ingest(&records[2], t(7_430_000_000))?
+            .into_emitted();
+        assert_eq!(complete.len(), 1);
+        assert_eq!(
+            complete[0].summary().emission_reason,
+            ComponentEmissionReason::CompleteTripletCoverage
+        );
+        assert_eq!(complete[0].summary().deadline, Some(t(wait)));
+        assert!(
+            complete[0]
+                .channels()
+                .iter()
+                .all(|channel| channel.covered_samples() == 100)
+        );
+        let next = group_records_in_second(&metadata, "LONG", 4, 0, 4, "a")?;
+        assembler.ingest(&next[0], t(wait))?;
+        assert!(assembler.advance_to(t(2 * wait - 1))?.is_empty());
+        let expired = assembler.advance_to(t(2 * wait))?;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(
+            expired[0].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        assert!(matches!(
+            assembler
+                .ingest(&next[1], t(2 * wait))?
                 .observation()
                 .disposition,
             ComponentInputDisposition::Late { .. }

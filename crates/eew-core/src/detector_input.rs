@@ -551,11 +551,32 @@ impl DetectorInputPipeline {
         config: DetectorInputPipelineConfig,
         release_policy: ComponentReleasePolicy,
     ) -> Self {
+        let assembler =
+            ComponentAssembler::with_release_policy(config.component_assembly(), release_policy);
+        Self::with_assembler(config, assembler)
+    }
+
+    /// Uses the ordinary detector input stages with a separately bounded
+    /// wait on explicitly declared three-component coverage.
+    pub fn with_declared_triplet_coverage_wait(
+        config: DetectorInputPipelineConfig,
+        triplet: crate::DeclaredComponentTriplet,
+        wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        let assembler = ComponentAssembler::with_coverage_wait(
+            config.component_assembly(),
+            ComponentReleasePolicy::DeclaredTriplet {
+                triplet,
+                release: crate::TripletRelease::CompleteTripletOrDeadline,
+            },
+            wait_nanos,
+        )?;
+        Ok(Self::with_assembler(config, assembler))
+    }
+
+    fn with_assembler(config: DetectorInputPipelineConfig, assembler: ComponentAssembler) -> Self {
         Self {
-            assembler: ComponentAssembler::with_release_policy(
-                config.component_assembly(),
-                release_policy,
-            ),
+            assembler,
             health: WaveformHealthAnalyzer::new(config.waveform_health()),
             correction: CausalResponseCorrectionAnalyzer::with_profile(
                 config.response_correction(),

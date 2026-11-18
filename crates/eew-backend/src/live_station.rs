@@ -234,23 +234,41 @@ impl DevelopmentStationProcessor {
         let declared_triplet = selection.is_some();
         let mut config = development_input_config()?;
         let mut policy = eew_core::ComponentReleasePolicy::Deadline;
+        let mut pipeline = None;
         let bytes = if let Some((triplet, release, wait, response)) = selection {
-            let assembly = config
-                .component_assembly()
-                .with_reorder_window_nanos(wait)
-                .map_err(|e| failed(e.to_string()))?;
-            config = config
-                .with_component_assembly(assembly)
-                .with_response_correction_profile(response.profile());
+            config = config.with_response_correction_profile(response.profile());
+            let extended = wait > eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS
+                && release == eew_core::TripletRelease::CompleteTripletOrDeadline;
+            if extended {
+                pipeline = Some(
+                    DetectorInputPipeline::with_declared_triplet_coverage_wait(
+                        config,
+                        triplet.clone(),
+                        wait,
+                    )
+                    .map_err(|error| failed(error.to_string()))?,
+                );
+            } else {
+                let assembly = config
+                    .component_assembly()
+                    .with_reorder_window_nanos(wait)
+                    .map_err(|error| failed(error.to_string()))?;
+                config = config.with_component_assembly(assembly);
+            }
             policy = eew_core::ComponentReleasePolicy::DeclaredTriplet { triplet, release };
-            serde_json::to_vec(&(
+            let basis = (
                 "eew-backend/development-station-declared-triplet/1",
                 config,
                 &policy,
                 "retire_superseded_metadata_and_preserve_closed_progress_v1",
                 StationProcessorConfig::unselected(),
                 eew_detect::recursive_sta_lta::Config::unselected(),
-            ))
+            );
+            if extended {
+                serde_json::to_vec(&("declared-triplet-coverage-wait/1", basis, wait))
+            } else {
+                serde_json::to_vec(&basis)
+            }
         } else if working_retirement {
             serde_json::to_vec(&(
                 "eew-backend/development-station-working-state/1",
@@ -274,7 +292,8 @@ impl DevelopmentStationProcessor {
         producer.configuration_sha256 =
             Sha256Hex::parse(&digest).map_err(|error| failed(error.to_string()))?;
         Ok(Self {
-            pipeline: DetectorInputPipeline::with_release_policy(config, policy),
+            pipeline: pipeline
+                .unwrap_or_else(|| DetectorInputPipeline::with_release_policy(config, policy)),
             processor: station_processor()?,
             producer,
             motion: None,
