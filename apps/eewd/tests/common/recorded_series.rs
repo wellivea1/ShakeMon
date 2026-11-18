@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use super::regional_fixture::{frame_at, source_config};
 use super::{
     CHANNELS, FilesystemCaptureStorage, RECORDED_REGIONAL_SCHEMA, STATIONS, TempDir, capture,
-    clock, connection_json, metadata, producer, snapshot,
+    capture_at, clock, connection_json, metadata, producer, snapshot,
 };
 
 fn fixture(root: &Path, seconds: u32) -> Result<Value, Box<dyn Error>> {
@@ -145,6 +145,16 @@ fn select_motion(base: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
 #[test]
 fn closed_capture_epochs_reset_only_the_connection_that_changed_sessions()
 -> Result<(), Box<dyn Error>> {
+    closed_capture_epoch_case(false)
+}
+
+#[test]
+fn closed_capture_reconnect_resets_the_route_at_its_first_successor_receipt()
+-> Result<(), Box<dyn Error>> {
+    closed_capture_epoch_case(true)
+}
+
+fn closed_capture_epoch_case(reconnect_within_root: bool) -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
     let xml = metadata("2000", "Authored closed capture epochs");
     let xml_path = temp.path().join("original.xml");
@@ -159,10 +169,17 @@ fn closed_capture_epochs_reset_only_the_connection_that_changed_sessions()
             (
                 "a",
                 STATIONS[0],
-                if epoch == 0 { "a-first" } else { "a-second" },
+                if epoch == 0 {
+                    "a-first"
+                } else if reconnect_within_root {
+                    "a-middle"
+                } else {
+                    "a-second"
+                },
             ),
             ("b", STATIONS[1], "b-unchanged"),
         ] {
+            let reconnect = reconnect_within_root && id == "a" && epoch == 0;
             let root = temp.path().join(format!("{id}-{epoch}"));
             fs::create_dir(&root)?;
             let storage = Arc::new(FilesystemCaptureStorage::new(root.join("raw"))?);
@@ -177,13 +194,18 @@ fn closed_capture_epochs_reset_only_the_connection_that_changed_sessions()
             for second in epoch * 3..(epoch + 1) * 3 {
                 for (channel_index, channel) in CHANNELS.iter().enumerate() {
                     let sequence = u64::from(second) * 3 + u64::try_from(channel_index)? + 1;
-                    let packet = capture(
+                    let packet = capture_at(
                         &storage,
                         id,
                         station,
                         sequence,
                         frame_at(station, channel, second, sequence, 0)?,
-                        session,
+                        if reconnect && second >= 2 {
+                            "a-middle"
+                        } else {
+                            session
+                        },
+                        sequence,
                     )?;
                     deliveries.push(json!({
                         "connection":id, "manifest_file":packet.receipt().manifest_file,
@@ -206,8 +228,11 @@ fn closed_capture_epochs_reset_only_the_connection_that_changed_sessions()
             }))?;
             let closed = serde_json::to_vec(&json!({
                 "connection":id, "failure":null, "unresolved_complete_frames":0, "original_profiles":1,
-                "read_back_verified_records":9, "observations":{"captured_frames":9},
-                "acquisition":{"captured_frames":9,"warning_capability":false},
+                "read_back_verified_records":9,
+                "observations":{"captured_frames":9,"connection_attempts":1 + u64::from(reconnect),
+                    "transport_failures":u64::from(reconnect)},
+                "acquisition":{"captured_frames":9,"warning_capability":false,
+                    "reconnects_scheduled":u64::from(reconnect)},
             }))?;
             fs::write(root.join("start.json"), &started)?;
             fs::write(root.join("connection-result.json"), &closed)?;
@@ -236,6 +261,66 @@ fn closed_capture_epochs_reset_only_the_connection_that_changed_sessions()
     let result = run_series(&recorded, &output, producer()?)?;
     assert_eq!(result["deliveries"], 36);
     assert_eq!(result["refused"], 0);
+    if reconnect_within_root {
+        let first: Vec<Value> = rows(
+            &output.join("segment-00000000.jsonl"),
+            &["capture_epoch", "connection_loss", "delivery"],
+        )?
+        .iter()
+        .map(|line| serde_json::from_str(line))
+        .collect::<Result<_, _>>()?;
+        assert_eq!(first[0]["original_session"], "a-first");
+        assert_eq!(first[0]["last_original_session"], "a-middle");
+        assert_eq!(first[0]["original_session_count"], 2);
+        let [loss] = first
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row["record_type"] == "connection_loss")
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| "expected one loss")?;
+        let (at, loss) = loss;
+        assert_eq!(at, 14);
+        assert_eq!(loss["connection"], "a");
+        assert_eq!(loss["sample_loss"], "unknown");
+        assert_eq!(loss["processing_clock"]["monotonic"], 2_000_000_010_u64);
+        assert_eq!(
+            loss["boundary_basis"],
+            "first_verified_receipt_in_new_session"
+        );
+        assert_eq!(
+            loss["original_receipt_boundary"],
+            json!({
+                "prior_session":"a-first","original_session":"a-middle",
+                "prior_receipt_monotonic":6,"next_receipt_monotonic":7,
+            })
+        );
+        assert_eq!(
+            loss["affected_stations"],
+            json!([{"network":"XF","station":STATIONS[0]}])
+        );
+        assert_eq!(first[at - 1]["connection"], "b");
+        assert_eq!(first[at + 1]["connection"], "a");
+        assert_eq!(first[at + 1]["normalization"]["transport_sequence"], 7);
+        assert!(rows(&output.join("segment-00000001.jsonl"), &["connection_loss"])?.is_empty());
+
+        let summary_path = temp.path().join("a-0/connection-result.json");
+        let mut summary: Value = serde_json::from_slice(&fs::read(&summary_path)?)?;
+        summary["acquisition"]["reconnects_scheduled"] = json!(0);
+        let summary = serde_json::to_vec(&summary)?;
+        fs::write(summary_path, &summary)?;
+        segments[0]["closed_capture_epochs"]["a"]["result_sha256"] =
+            json!(format!("{:x}", Sha256::digest(&summary)));
+        index(&recorded, &segments, 2, 64 * 1024 * 1024)?;
+        let refused = temp.path().join("unaccounted");
+        assert!(
+            run_series(&recorded, &refused, producer()?)
+                .is_err_and(|error| error.to_string().contains("pinned reconnect accounting"))
+        );
+        assert!(!refused.join("segment-00000000.jsonl").exists());
+        assert!(!refused.join("finalization.jsonl").exists());
+        return Ok(());
+    }
     let observed: Vec<Value> = rows(
         &output.join("segment-00000001.jsonl"),
         &["capture_epoch", "connection_loss"],

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use eew_capture::{CaptureStorage, verify_manifest_file};
 use eew_domain::{MonotonicTimestamp, TransportSessionId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{MAX_DESCRIPTOR_BYTES, RecordedRegionalConfig, hash, read_bounded};
@@ -24,12 +24,27 @@ pub(super) struct Epoch {
     result_sha256: String,
 }
 
+#[derive(Default)]
+pub(super) struct VerifiedEpochs {
+    pub(super) rows: Vec<Value>,
+    pub(super) changed: BTreeSet<String>,
+    pub(super) session_boundaries: BTreeMap<usize, SessionBoundary>,
+}
+
+#[derive(Serialize)]
+pub(super) struct SessionBoundary {
+    prior_session: TransportSessionId,
+    original_session: TransportSessionId,
+    prior_receipt_monotonic: MonotonicTimestamp,
+    next_receipt_monotonic: MonotonicTimestamp,
+}
+
 pub(super) fn verify(
     config: &RecordedRegionalConfig,
     storages: &BTreeMap<String, Box<dyn CaptureStorage>>,
     pins: &BTreeMap<String, Pin>,
     previous: &mut BTreeMap<String, Epoch>,
-) -> Result<(Vec<Value>, BTreeSet<String>)> {
+) -> Result<VerifiedEpochs> {
     let delivered: BTreeSet<_> = config
         .deliveries
         .iter()
@@ -39,8 +54,7 @@ pub(super) fn verify(
         delivered.iter().copied().eq(pins.keys()),
         "closed capture epoch pins must match the delivered connections"
     );
-    let mut rows = Vec::with_capacity(pins.len());
-    let mut changed = BTreeSet::new();
+    let mut verified_epochs = VerifiedEpochs::default();
     for connection in config
         .connections
         .iter()
@@ -68,7 +82,8 @@ pub(super) fn verify(
         let deliveries: Vec<_> = config
             .deliveries
             .iter()
-            .filter(|row| row.connection == connection.id)
+            .enumerate()
+            .filter(|(_, row)| row.connection == connection.id)
             .collect();
         let subscriptions: Vec<_> = connection
             .subscriptions
@@ -115,10 +130,10 @@ pub(super) fn verify(
             .context("missing original capture endpoint")?;
         let storage = &storages[&connection.id];
         let mut objects = BTreeSet::new();
-        let mut session = None;
+        let mut sessions = BTreeSet::new();
         let mut first = None;
-        let mut last = None;
-        for delivery in &deliveries {
+        let mut last: Option<(TransportSessionId, MonotonicTimestamp)> = None;
+        for &(index, delivery) in &deliveries {
             let verified = verify_manifest_file(storage.as_ref(), &delivery.manifest_file)?;
             let receipt = verified.receipt();
             let raw = verified.record().metadata();
@@ -131,16 +146,33 @@ pub(super) fn verify(
                 "closed capture epoch receipt or transport identity differs"
             );
             objects.insert(receipt.chunk_file.clone());
-            ensure!(
-                session
-                    .as_ref()
-                    .is_none_or(|known| known == identity.session())
-                    && last.is_none_or(|arrival| arrival <= raw.arrival_monotonic()),
-                "closed capture epoch requires one original transport session in arrival order"
-            );
-            session.get_or_insert_with(|| identity.session().clone());
-            first.get_or_insert(raw.arrival_monotonic());
-            last = Some(raw.arrival_monotonic());
+            let session = identity.session();
+            let arrival = raw.arrival_monotonic();
+            if let Some((prior, previous_arrival)) = &last {
+                ensure!(
+                    *previous_arrival <= arrival,
+                    "closed capture receipts regress in original arrival order"
+                );
+                if prior != session {
+                    ensure!(
+                        *previous_arrival < arrival && sessions.insert(session.clone()),
+                        "closed capture transport session repeats or has an ambiguous boundary"
+                    );
+                    verified_epochs.session_boundaries.insert(
+                        index,
+                        SessionBoundary {
+                            prior_session: prior.clone(),
+                            original_session: session.clone(),
+                            prior_receipt_monotonic: *previous_arrival,
+                            next_receipt_monotonic: arrival,
+                        },
+                    );
+                }
+            } else {
+                sessions.insert(session.clone());
+                first = Some((session.clone(), arrival));
+            }
+            last = Some((session.clone(), arrival));
         }
         ensure!(
             storage
@@ -150,36 +182,56 @@ pub(super) fn verify(
                 == objects,
             "closed capture epoch has omitted or unexpected raw objects"
         );
-        let session = session.context("missing closed transport session")?;
-        let last_arrival = last.context("missing closed arrival clock")?;
+        let (session, first_arrival) = first.context("missing closed transport session")?;
+        let (last_session, last_arrival) = last.context("missing closed arrival clock")?;
+        if sessions.len() > 1 {
+            let session_count = u64::try_from(sessions.len())?;
+            ensure!(
+                result["observations"]["connection_attempts"]
+                    .as_u64()
+                    .is_some_and(|count| count >= session_count)
+                    && result["observations"]["transport_failures"]
+                        .as_u64()
+                        .is_some_and(|count| count >= session_count - 1)
+                    && result["acquisition"]["reconnects_scheduled"]
+                        .as_u64()
+                        .is_some_and(|count| count >= session_count - 1),
+                "closed capture transport sessions exceed the pinned reconnect accounting"
+            );
+        }
         let prior = previous.get(&connection.id);
         let session_changed = prior.is_some_and(|old| old.session != session);
         if session_changed {
-            changed.insert(connection.id.clone());
+            verified_epochs.changed.insert(connection.id.clone());
         } else if let Some(old) = prior {
             ensure!(
                 (old.start_sha256 != pin.start_sha256 || old.result_sha256 != pin.result_sha256)
-                    && first.is_some_and(|arrival| arrival >= old.last_arrival),
+                    && first_arrival >= old.last_arrival,
                 "closed capture epoch repeats or regresses within the original transport session"
             );
         }
-        rows.push(json!({
+        let mut row = json!({
             "record_type":"capture_epoch", "connection":connection.id, "provider_id":connection.provider_id,
             "endpoint_id":endpoint, "original_session":session, "start_sha256":pin.start_sha256,
             "result_sha256":pin.result_sha256, "records_verified":deliveries.len(),
             "prior_session":prior.map(|old| &old.session), "prior_start_sha256":prior.map(|old| &old.start_sha256),
             "prior_result_sha256":prior.map(|old| &old.result_sha256),
             "session_changed":session_changed, "warning_capability":false,
-        }));
+        });
+        if sessions.len() > 1 {
+            row["last_original_session"] = json!(last_session);
+            row["original_session_count"] = json!(sessions.len());
+        }
+        verified_epochs.rows.push(row);
         previous.insert(
             connection.id.clone(),
             Epoch {
-                session,
+                session: last_session,
                 last_arrival,
                 start_sha256: pin.start_sha256.clone(),
                 result_sha256: pin.result_sha256.clone(),
             },
         );
     }
-    Ok((rows, changed))
+    Ok(verified_epochs)
 }

@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use eew_capture::ImmutableObjectWriter;
 use eew_core::{ClockReading, ManualClock};
+use eew_ingest::SeedLinkStationKey;
 use eew_protocol::ProducerIdentity;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -299,7 +300,11 @@ pub fn run_series_from_reader(
                     *closed_epoch_mode.get_or_insert(sealed) == sealed,
                     "closed capture epoch pins must cover the entire recorded series"
                 );
-                let (epoch_rows, changed_sessions) = if sealed {
+                let capture_epoch::VerifiedEpochs {
+                    rows: epoch_rows,
+                    changed: changed_sessions,
+                    session_boundaries,
+                } = if sealed {
                     capture_epoch::verify(
                         &cfg,
                         &storages,
@@ -307,7 +312,7 @@ pub fn run_series_from_reader(
                         &mut previous_epochs,
                     )?
                 } else {
-                    (Vec::new(), BTreeSet::new())
+                    capture_epoch::VerifiedEpochs::default()
                 };
                 for connection in &changed_sessions {
                     if !lost_connections.contains(connection) {
@@ -362,46 +367,19 @@ pub fn run_series_from_reader(
                 }
                 let mut source_loss_stations = Vec::new();
                 for connection in &lost_connections {
-                    let stations: Vec<_> = host
-                        .runtime
-                        .selected_stations(connection)
-                        .cloned()
-                        .collect();
-                    let affected: Vec<_> = stations
-                        .iter()
-                        .map(|station| json!({"network":station.network(),"station":station.station()}))
-                        .collect();
-                    source_loss_stations.extend(stations);
-                    let mut loss = json!({
-                        "record_type": "connection_loss", "connection": connection, "processing_clock": start,
-                        "affected_stations": affected, "closed_progress_preserved": true,
-                        "sample_loss": "unknown", "evidence_class": "authored",
-                    });
-                    if changed_sessions.contains(connection) {
-                        loss["cause"] = json!("original_transport_session_changed");
-                        loss["evidence_class"] = json!("component_only");
-                    }
-                    let terminal = if native_station_motion.is_some() {
-                        let clock = ManualClock::new(start.utc, start.monotonic);
-                        let products = host.runtime.withdraw_recorded_motion(connection, &clock)?;
-                        loss["terminal_motion_products"] = json!(products);
-                        products
+                    let cause = if changed_sessions.contains(connection) {
+                        LossCause::BetweenClosedCaptures
                     } else {
-                        Vec::new()
+                        LossCause::Declared
                     };
-                    file.record(&loss)?;
-                    if let Some(track) = &mut host.vertical_counts {
-                        track.loss(
-                            connection,
-                            start,
-                            host.deliveries,
-                            "declared_connection_loss",
-                            None,
-                            &mut file,
-                        )?;
-                    }
-
-                    host.observe_direct_motion(&terminal, start, &mut file)?;
+                    source_loss_stations.extend(record_connection_loss(
+                        host,
+                        connection,
+                        start,
+                        native_station_motion.is_some(),
+                        cause,
+                        &mut file,
+                    )?);
                 }
                 if !source_loss_stations.is_empty()
                     && let Some(source) = &mut host.source
@@ -439,33 +417,49 @@ pub fn run_series_from_reader(
                     }
                 }
                 for connection in lost_connections {
-                    host.runtime.invalidate_connection(&connection)?;
-                    if let Some(failover) = &mut host.failover {
-                        failover.clear_loss(&host.runtime, &connection);
+                    invalidate_connection(host, &connection)?;
+                }
+                let mut advances = clock_advances.into_iter().peekable();
+                for (index, delivery) in cfg.deliveries.iter().enumerate() {
+                    if let Some(boundary) = session_boundaries.get(&index) {
+                        let reading = delivery.processing_clock;
+                        host.advance_clock(reading.monotonic)?;
+                        let affected = record_connection_loss(
+                            host,
+                            &delivery.connection,
+                            reading,
+                            native_station_motion.is_some(),
+                            LossCause::WithinClosedCapture(boundary),
+                            &mut file,
+                        )?;
+                        if !affected.is_empty()
+                            && let Some(source) = &mut host.source
+                        {
+                            source.withdraw_stations(
+                                &affected,
+                                reading,
+                                host.deliveries,
+                                "selected_connection_loss",
+                                &mut file,
+                            )?;
+                        }
+                        invalidate_connection(host, &delivery.connection)?;
+                    }
+                    host.deliver_one(delivery, &storages, &snapshots, &mut file)?;
+                    while let Some(advance) =
+                        advances.next_if(|advance| advance.after_delivery_count <= index + 1)
+                    {
+                        ensure!(
+                            advance.after_delivery_count == index + 1,
+                            "recorded segment clock advance uses an invalid delivery count"
+                        );
+                        advance_stations(host, advance.processing_clock, &mut file)?;
                     }
                 }
-                let mut delivered = 0;
-                for advance in clock_advances {
-                    let next = advance.after_delivery_count;
-                    ensure!(
-                        next > 0 && next >= delivered && next <= cfg.deliveries.len(),
-                        "recorded segment clock advance uses an invalid delivery count"
-                    );
-                    host.deliver(
-                        &cfg.deliveries[delivered..next],
-                        &storages,
-                        &snapshots,
-                        &mut file,
-                    )?;
-                    advance_stations(host, advance.processing_clock, &mut file)?;
-                    delivered = next;
-                }
-                host.deliver(
-                    &cfg.deliveries[delivered..],
-                    &storages,
-                    &snapshots,
-                    &mut file,
-                )?;
+                ensure!(
+                    advances.peek().is_none(),
+                    "recorded segment clock advance uses an invalid delivery count"
+                );
                 file.record(&json!({
                     "record_type": "segment_consumed", "deliveries": cfg.deliveries.len(),
                     "next_delivery_index": host.deliveries,
@@ -502,6 +496,76 @@ pub fn run_series_from_reader(
             }
         }
     }
+}
+
+enum LossCause<'a> {
+    Declared,
+    BetweenClosedCaptures,
+    WithinClosedCapture(&'a capture_epoch::SessionBoundary),
+}
+
+fn record_connection_loss(
+    host: &mut RecordedHost,
+    connection: &str,
+    reading: ClockReading,
+    station_motion: bool,
+    cause: LossCause<'_>,
+    file: &mut impl RecordOutput,
+) -> Result<Vec<SeedLinkStationKey>> {
+    let stations: Vec<_> = host
+        .runtime
+        .selected_stations(connection)
+        .cloned()
+        .collect();
+    let affected: Vec<_> = stations
+        .iter()
+        .map(|station| json!({"network":station.network(),"station":station.station()}))
+        .collect();
+    let mut loss = json!({
+        "record_type": "connection_loss", "connection": connection, "processing_clock": reading,
+        "affected_stations": affected, "closed_progress_preserved": true,
+        "sample_loss": "unknown", "evidence_class": "authored",
+    });
+    if !matches!(cause, LossCause::Declared) {
+        loss["cause"] = json!("original_transport_session_changed");
+        loss["evidence_class"] = json!("component_only");
+    }
+    let count_cause = if let LossCause::WithinClosedCapture(boundary) = cause {
+        loss["boundary_basis"] = json!("first_verified_receipt_in_new_session");
+        loss["original_receipt_boundary"] = serde_json::to_value(boundary)?;
+        "original_transport_session_changed"
+    } else {
+        "declared_connection_loss"
+    };
+    let terminal = if station_motion {
+        let clock = ManualClock::new(reading.utc, reading.monotonic);
+        let products = host.runtime.withdraw_recorded_motion(connection, &clock)?;
+        loss["terminal_motion_products"] = json!(products);
+        products
+    } else {
+        Vec::new()
+    };
+    file.record(&loss)?;
+    if let Some(track) = &mut host.vertical_counts {
+        track.loss(
+            connection,
+            reading,
+            host.deliveries,
+            count_cause,
+            None,
+            file,
+        )?;
+    }
+    host.observe_direct_motion(&terminal, reading, file)?;
+    Ok(stations)
+}
+
+fn invalidate_connection(host: &mut RecordedHost, connection: &str) -> Result<()> {
+    host.runtime.invalidate_connection(connection)?;
+    if let Some(failover) = &mut host.failover {
+        failover.clear_loss(&host.runtime, connection);
+    }
+    Ok(())
 }
 
 fn advance_stations(

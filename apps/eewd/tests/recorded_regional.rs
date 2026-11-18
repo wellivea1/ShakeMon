@@ -67,6 +67,18 @@ fn capture(
     bytes: Vec<u8>,
     session: &str,
 ) -> Result<VerifiedCapture, Box<dyn Error>> {
+    capture_at(storage, id, station, sequence, bytes, session, 1)
+}
+
+fn capture_at(
+    storage: &Arc<FilesystemCaptureStorage>,
+    id: &str,
+    station: &str,
+    sequence: u64,
+    bytes: Vec<u8>,
+    session: &str,
+    receipt_nanos: u64,
+) -> Result<VerifiedCapture, Box<dyn Error>> {
     let source = format!("SEEDLINK:XF_{station}:00_H_H_Z.3D,00_H_H_N.3D,00_H_H_E.3D");
     let raw = RawTransportRecord::new(
         RawRecordMetadata::new(
@@ -77,8 +89,8 @@ fn capture(
                 SourceIdentity::new(&source, &source)?,
                 RecordSequence::new(sequence)?,
             ),
-            clock(1)?.utc,
-            clock(1)?.monotonic,
+            clock(receipt_nanos)?.utc,
+            clock(receipt_nanos)?.monotonic,
             EvidenceClass::SyntheticFaultInjection,
         ),
         bytes,

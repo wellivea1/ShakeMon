@@ -172,10 +172,14 @@ Point the descriptor at the connection's original `raw` directory. Provide
 every captured manifest once, in original receipt order for that connection.
 This mode checks the original descriptor and profile bytes, the stopped
 connection counts, and all manifested raw objects before processing a segment.
-It accepts one original transport session per connection in each epoch.
 An unchanged session can carry station state into the next pinned root.
 A changed session records an unknown-loss boundary and resets the stations
 selected from that connection. Other stations retain their current state.
+When one stopped capture contains a reconnect, the pinned result must account
+for the additional sessions. Replay places the reset immediately before the
+first verified record in each successor session, at that delivery's authored
+processing time. It reports the original receipt clocks on either side and
+leaves the time and amount of sample loss unknown.
 The original receipt clocks and the authored series processing clock have
 separate roles. The command only reads the stopped captures.
 
