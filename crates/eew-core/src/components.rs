@@ -1528,6 +1528,7 @@ fn payload_digest(
 pub struct ComponentAssembler {
     config: ComponentAssemblyConfig,
     release_policy: ComponentReleasePolicy,
+    deadline_wait_nanos: u64,
     last_processing_time: Option<MonotonicTimestamp>,
     pending: BTreeMap<WindowKey, PendingWindow>,
     /// Number of pending windows that still retain each unique capture record.
@@ -1544,6 +1545,9 @@ pub struct ComponentAssembler {
 }
 
 impl ComponentAssembler {
+    /// Longest supported wait under explicit single-channel coverage release.
+    pub const MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS: u64 = 7_000_000_000;
+
     #[must_use]
     pub fn new(config: ComponentAssemblyConfig) -> Self {
         Self::with_release_policy(config, ComponentReleasePolicy::Deadline)
@@ -1559,6 +1563,7 @@ impl ComponentAssembler {
         Self {
             config,
             release_policy,
+            deadline_wait_nanos: config.reorder_window_nanos(),
             last_processing_time: None,
             pending: BTreeMap::new(),
             pending_record_window_refs: BTreeMap::new(),
@@ -1572,6 +1577,26 @@ impl ComponentAssembler {
             recent_record_order: VecDeque::new(),
             counters: Counters::default(),
         }
+    }
+
+    /// Allows a longer bounded wait for a split window on one pinned channel.
+    /// Complete coverage still releases in order as soon as it is admitted.
+    pub fn with_single_channel_coverage_wait(
+        config: ComponentAssemblyConfig,
+        canonical_source: String,
+        deadline_wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        if deadline_wait_nanos > Self::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "single-channel coverage wait exceeds the seven-second ceiling",
+            });
+        }
+        let mut assembler = Self::with_release_policy(
+            config,
+            ComponentReleasePolicy::CompleteChannelOrDeadline { canonical_source },
+        );
+        assembler.deadline_wait_nanos = deadline_wait_nanos;
+        Ok(assembler)
     }
 
     #[must_use]
@@ -1805,7 +1830,7 @@ impl ComponentAssembler {
                 Some(MonotonicTimestamp::from_nanos(
                     observed_at
                         .nanos()
-                        .checked_add(self.config.reorder_window_nanos)
+                        .checked_add(self.deadline_wait_nanos)
                         .ok_or(ComponentAssemblyError::DeadlineOverflow {
                             observed_nanos: observed_at.nanos(),
                         })?,
@@ -1900,7 +1925,7 @@ impl ComponentAssembler {
 
         if self.release_policy.releases_on_coverage()
             || (self.release_policy != ComponentReleasePolicy::CoverageWatermark
-                && self.config.reorder_window_nanos == 0)
+                && self.deadline_wait_nanos == 0)
         {
             emitted.append(&mut self.flush_ready(observed_at)?);
         }
@@ -4216,6 +4241,70 @@ mod tests {
                 .disposition,
             ComponentInputDisposition::Late { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn extended_single_channel_wait_keeps_split_packet_samples_until_coverage_or_deadline()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("LONG", "long-channel", &zne_specs())?;
+        let record = |second, nanos, samples, sequence| {
+            normalized_record_in_second(
+                &metadata,
+                "LONG",
+                "HHZ",
+                second,
+                nanos,
+                100.0,
+                vec![1; samples],
+                sequence,
+                "a",
+            )
+        };
+        let first = record(3, 0, 50, 1)?;
+        let source = canonical_source(&first).to_owned();
+        let base = standard_config(16)?;
+        let wait = ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS;
+        assert!(base.with_reorder_window_nanos(wait).is_err());
+        assert!(
+            ComponentAssembler::with_single_channel_coverage_wait(base, source.clone(), wait + 1)
+                .is_err()
+        );
+        let mut assembler =
+            ComponentAssembler::with_single_channel_coverage_wait(base, source, wait)?;
+        let t = MonotonicTimestamp::from_nanos;
+        assert!(assembler.ingest(&first, t(0))?.into_emitted().is_empty());
+        assert!(assembler.advance_to(t(5_000_000_000))?.is_empty());
+        let last_arrival = 6_160_000_000;
+        let joined = assembler.ingest(&record(3, 500_000_000, 150, 2)?, t(last_arrival))?;
+        assert!(joined.observation().closed_prefix.is_none());
+        let complete = joined.into_emitted();
+        assert_eq!(complete.len(), 2);
+        for (window, first_observation) in complete.iter().zip([0, last_arrival]) {
+            assert_eq!(window.channels()[0].covered_samples(), 100);
+            assert_eq!(
+                window.summary().emission_reason,
+                ComponentEmissionReason::CompleteChannelCoverage
+            );
+            assert_eq!(window.summary().deadline, Some(t(first_observation + wait)));
+        }
+
+        let pending_at = last_arrival + 1;
+        assembler.ingest(&record(5, 0, 50, 3)?, t(pending_at))?;
+        assert!(assembler.advance_to(t(pending_at + wait - 1))?.is_empty());
+        let expired = assembler.advance_to(t(pending_at + wait))?;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].channels()[0].covered_samples(), 50);
+        assert_eq!(
+            expired[0].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        let late = assembler.ingest(&record(5, 500_000_000, 50, 4)?, t(pending_at + wait))?;
+        assert!(matches!(
+            late.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert!(late.into_emitted().is_empty());
         Ok(())
     }
 

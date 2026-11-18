@@ -31,8 +31,7 @@ impl Selection {
             (1..=SOURCES.len()).contains(&self.sources.len()),
             "regional vertical count selection requires a bounded nonempty source list"
         );
-        eew_core::ComponentAssemblyConfig::default()
-            .with_reorder_window_nanos(self.assembly.maximum_wait_nanos)?;
+        self.assembly.validate_verified_regional()?;
         let mut stations = BTreeMap::new();
         for source in &self.sources {
             let registered = SOURCES

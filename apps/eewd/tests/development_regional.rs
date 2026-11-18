@@ -2889,14 +2889,42 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
     metadata["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
     let source = "FDSN:CI_PASC_00_H_H_Z";
     config["verified_vertical_counts"] = json!({"sources":[source],
-        "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":250_000_000}});
+        "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":7_000_000_000_u64}});
     config["verified_station_assembly"] = json!({"maximum_wait_nanos":5_000_000_000_u64,
         "release":"complete_triplet_or_deadline",
         "triplets":[["FDSN:CI_PASC_00_H_H_E","FDSN:CI_PASC_00_H_H_N",source]]});
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    for (release, maximum_wait_nanos) in [
+        ("complete_channel_or_deadline", 7_000_000_001_u64),
+        ("deadline", 7_000_000_000_u64),
+    ] {
+        let mut invalid = config.clone();
+        invalid["verified_vertical_counts"]["assembly"] =
+            json!({"release":release,"maximum_wait_nanos":maximum_wait_nanos});
+        fs::write(&path, serde_json::to_vec(&invalid)?)?;
+        let (_stop, shutdown) = watch::channel(false);
+        let error = eewd::development_regional::run_with_options(
+            &path,
+            &context,
+            producer()?,
+            Arc::new(SystemClock::new()),
+            shutdown,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("vertical count wait exceeds"),
+            "{error}"
+        );
+        assert!(!root.path().join("runs/a").exists());
+    }
     fs::write(&path, serde_json::to_vec(&config)?)?;
     let continued = continued_descriptor(root.path(), &path, None, "continued-counts")?;
     let primary = root.path().join("runs/a/result.json");
-    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
     for (descriptor, directory, seconds) in [
         (&path, "a", (0..23).collect::<Vec<u8>>()),
         (&continued, "continued-counts-a", vec![16, 23, 24]),

@@ -61,6 +61,23 @@ impl Default for CountAssembly {
     }
 }
 
+impl CountAssembly {
+    pub fn validate_verified_regional(self) -> Result<(), crate::BackendError> {
+        let ceiling = match self.release {
+            CountRelease::Deadline => eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            CountRelease::CompleteChannelOrDeadline => {
+                ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS
+            }
+        };
+        if self.maximum_wait_nanos > ceiling {
+            return Err(fail(format!(
+                "regional vertical count wait exceeds the configured ceiling of {ceiling} ns"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 pub struct WindowRelease {
     pub window_index: i64,
@@ -123,6 +140,7 @@ impl Station {
         producer: ProducerIdentity,
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
+        selection.validate_verified_regional()?;
         Self::build(vertical, producer, Some(selection), true)
     }
 
@@ -145,10 +163,17 @@ impl Station {
             .map_err(fail)?
             .with_initialization(QualifiedCountInitialization::FirstSampleAnchor)
             .with_development_profile97();
-        let assembly = base
-            .component_assembly()
-            .with_reorder_window_nanos(configured.maximum_wait_nanos)
-            .map_err(fail)?;
+        let extended_wait = (regional
+            && configured.release == CountRelease::CompleteChannelOrDeadline
+            && configured.maximum_wait_nanos > eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS)
+            .then_some(configured.maximum_wait_nanos);
+        let assembly = if extended_wait.is_some() {
+            base.component_assembly()
+        } else {
+            base.component_assembly()
+                .with_reorder_window_nanos(configured.maximum_wait_nanos)
+                .map_err(fail)?
+        };
         let release = match configured.release {
             CountRelease::Deadline => ComponentReleasePolicy::Deadline,
             CountRelease::CompleteChannelOrDeadline => {
@@ -168,7 +193,7 @@ impl Station {
                 "eew-backend/recorded-qualified-vertical/1",
             )
         };
-        let bytes = serde_json::to_vec(&(
+        let basis = (
             identity,
             SOURCES,
             assembly,
@@ -177,8 +202,21 @@ impl Station {
             cfg,
             station,
             Config::unselected(),
-        ))
+        );
+        let bytes = match extended_wait {
+            Some(wait) => serde_json::to_vec(&("regional-extended-count-window/1", basis, wait)),
+            None => serde_json::to_vec(&basis),
+        }
         .map_err(fail)?;
+        let assembler = match extended_wait {
+            Some(wait) => ComponentAssembler::with_single_channel_coverage_wait(
+                assembly,
+                vertical.to_owned(),
+                wait,
+            )
+            .map_err(fail)?,
+            None => ComponentAssembler::with_release_policy(assembly, release),
+        };
         producer.component = component.to_owned();
         producer.configuration_sha256 =
             Sha256Hex::parse(&format!("{:x}", Sha256::digest(bytes))).map_err(fail)?;
@@ -187,7 +225,7 @@ impl Station {
             producer,
             selection,
             regional,
-            assembler: ComponentAssembler::with_release_policy(assembly, release),
+            assembler,
             health: WaveformHealthAnalyzer::new(base.waveform_health()),
             input: QualifiedCountDetectorInputAnalyzer::new(cfg),
             detector: QualifiedCountStationProcessor::new(station, detector),

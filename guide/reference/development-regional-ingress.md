@@ -64,8 +64,10 @@ records and its own one-channel assembly and recursive STA/LTA state.
 ```
 
 `complete_channel_or_deadline` can release a complete channel window as soon as
-its original slices cover the input grid. `deadline` uses the same timer
-without coverage release. The `qualified_vertical_count_update` journal rows
+its original slices cover the input grid. This registered regional selection
+accepts a maximum wait of seven seconds for coverage release. The
+`deadline` selection releases pending windows on its timer and accepts a maximum
+wait of five seconds. The `qualified_vertical_count_update` journal rows
 carry raw lineage, window release, valid sample counts, threshold tests, and
 experimental count-domain candidates. Each station result records the selected
 configuration, counters and fault state. The count lane resets on a selected
