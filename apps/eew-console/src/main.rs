@@ -110,7 +110,7 @@ fn main() -> eframe::Result<()> {
             let app: Box<dyn eframe::App> = if context_glyph_review {
                 Box::new(ContextGlyphReview::new(&cc.egui_ctx))
             } else {
-                Box::new(Console::new(&cc.egui_ctx, backend_endpoint()?))
+                Box::new(Console::new(&cc.egui_ctx, backend_endpoint()?, size[0]))
             };
             Ok(app)
         }),
@@ -658,7 +658,7 @@ impl Console {
     /// The context rather than nothing: the connection worker uses it to ask
     /// for a frame when the backend says something, which is what lets a paused
     /// console draw nothing at all until there is something to draw.
-    fn new(context: &egui::Context, endpoint: String) -> Self {
+    fn new(context: &egui::Context, endpoint: String, initial_width: f32) -> Self {
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -689,7 +689,7 @@ impl Console {
             },
             tab: SideTab::Inspect,
             // Reserve room for a regional map beside the navigation and inspector.
-            inspector_visible: context.content_rect().width() >= 1120.0,
+            inspector_visible: initial_width >= 1120.0,
             shortcuts_visible: false,
             layers: {
                 let mut layers = LayerSet::default();
