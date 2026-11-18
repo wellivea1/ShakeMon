@@ -2888,8 +2888,10 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
     fs::write(xml_path, &xml)?;
     metadata["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
     let source = "FDSN:CI_PASC_00_H_H_Z";
-    config["verified_vertical_counts"] = json!({"sources":[source],
-        "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":7_000_000_000_u64}});
+    config["verified_vertical_counts"] = json!({
+        "sources":[{"source":source,
+            "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":7_000_000_000_u64}}],
+        "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":5_000_000_000_u64}});
     config["verified_station_assembly"] = json!({"maximum_wait_nanos":5_000_000_000_u64,
         "release":"complete_triplet_or_deadline",
         "triplets":[["FDSN:CI_PASC_00_H_H_E","FDSN:CI_PASC_00_H_H_N",source]]});
@@ -2899,7 +2901,7 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
         ("deadline", 7_000_000_000_u64),
     ] {
         let mut invalid = config.clone();
-        invalid["verified_vertical_counts"]["assembly"] =
+        invalid["verified_vertical_counts"]["sources"][0]["assembly"] =
             json!({"release":release,"maximum_wait_nanos":maximum_wait_nanos});
         fs::write(&path, serde_json::to_vec(&invalid)?)?;
         let (_stop, shutdown) = watch::channel(false);
@@ -3010,6 +3012,14 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
             assert_eq!(
                 updates[0]["update"]["frames"][0]["window_release"]["emission_reason"],
                 "complete_channel_coverage"
+            );
+            let window = &updates[0]["update"]["frames"][0]["window_release"];
+            assert_eq!(
+                window["deadline"].as_u64().ok_or("count deadline")?
+                    - window["first_observed_at"]
+                        .as_u64()
+                        .ok_or("count observation")?,
+                7_000_000_000
             );
             let position = rows
                 .iter()

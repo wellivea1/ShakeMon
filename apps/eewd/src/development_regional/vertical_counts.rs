@@ -14,15 +14,25 @@ use serde_json::{Value, json};
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Selection {
-    sources: Vec<String>,
-    pub assembly: CountAssembly,
+    sources: Vec<SourceSelection>,
+    assembly: CountAssembly,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum SourceSelection {
+    Default(String),
+    Configured {
+        source: String,
+        assembly: CountAssembly,
+    },
 }
 
 impl Selection {
     pub fn resolve(
         &self,
         format: DevelopmentSeedLinkFormat,
-    ) -> Result<BTreeMap<SeedLinkStationKey, &'static str>> {
+    ) -> Result<BTreeMap<SeedLinkStationKey, (&'static str, CountAssembly)>> {
         ensure!(
             format == DevelopmentSeedLinkFormat::MiniSeed2,
             "regional registered vertical counts require MiniSEED 2"
@@ -33,7 +43,12 @@ impl Selection {
         );
         self.assembly.validate_verified_regional()?;
         let mut stations = BTreeMap::new();
-        for source in &self.sources {
+        for selected in &self.sources {
+            let (source, assembly) = match selected {
+                SourceSelection::Default(source) => (source, self.assembly),
+                SourceSelection::Configured { source, assembly } => (source, *assembly),
+            };
+            assembly.validate_verified_regional()?;
             let registered = SOURCES
                 .into_iter()
                 .find(|name| *name == source)
@@ -41,7 +56,7 @@ impl Selection {
             let identity = WaveformSourceIdentity::from_fdsn_source_id(registered)?;
             let key = SeedLinkStationKey::new(identity.network(), identity.station())?;
             ensure!(
-                stations.insert(key, registered).is_none(),
+                stations.insert(key, (registered, assembly)).is_none(),
                 "duplicate regional vertical count station"
             );
         }

@@ -34,6 +34,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use eew_backend::live_station::vertical_counts::CountAssembly;
 use eew_capture::{
     CaptureError, CaptureReceipt, CaptureStorage,
     verify_capture_directory_count_bounded_with_progress, verify_manifest_file,
@@ -118,7 +119,9 @@ pub struct RegionalConfig {
 }
 
 impl RegionalConfig {
-    fn vertical_count_sources(&self) -> Result<BTreeMap<SeedLinkStationKey, &'static str>> {
+    fn vertical_count_sources(
+        &self,
+    ) -> Result<BTreeMap<SeedLinkStationKey, (&'static str, CountAssembly)>> {
         self.verified_vertical_counts
             .as_ref()
             .map(|selection| selection.resolve(self.format))
@@ -1576,7 +1579,7 @@ fn prepare(
         if let Some(triplet) = triplets.remove(&key) {
             triplet.check_subscription(&key, subscription.selectors(), config.format)?;
         }
-        if let Some(source) = vertical_sources.remove(&key) {
+        if let Some((source, _)) = vertical_sources.remove(&key) {
             vertical_counts::check_subscription(source, subscription.selectors())?;
         }
     }
@@ -2542,11 +2545,9 @@ pub async fn run_with_options(
                 .insert(wire.clone(), route.clone());
         }
         let activity = Arc::new(StationActivity::new());
-        let count_lane = config
-            .verified_vertical_counts
-            .as_ref()
-            .zip(vertical_sources.get(&key))
-            .map(|(selection, source)| {
+        let count_lane = vertical_sources
+            .get(&key)
+            .map(|&(source, assembly)| {
                 let closed = restored
                     .as_ref()
                     .and_then(|progress| progress.stations.get(&key))
@@ -2563,8 +2564,7 @@ pub async fn run_with_options(
                         )?)
                     })
                     .transpose()?;
-                vertical_counts::Lane::new(source, producer.clone(), selection.assembly, closed)
-                    .map(Box::new)
+                vertical_counts::Lane::new(source, producer.clone(), assembly, closed).map(Box::new)
             })
             .transpose()?;
         let worker = StationWorker {

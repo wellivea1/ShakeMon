@@ -67,7 +67,11 @@ records and its own one-channel assembly and recursive STA/LTA state.
 its original slices cover the input grid. This registered regional selection
 accepts a maximum wait of seven seconds for coverage release. The
 `deadline` selection releases pending windows on its timer and accepts a maximum
-wait of five seconds. The `qualified_vertical_count_update` journal rows
+wait of five seconds. A source entry can override the shared assembly settings
+using an object with `source` and `assembly` fields. This lets a longer-packet
+channel use a longer bound while the other channel uses the shared settings.
+
+The `qualified_vertical_count_update` journal rows
 carry raw lineage, window release, valid sample counts, threshold tests, and
 experimental count-domain candidates. Each station result records the selected
 configuration, counters and fault state. The count lane resets on a selected
