@@ -403,9 +403,10 @@ continue. Every grant's `start.json` and `connection-result.json` records its
 ordinal and root. The first run directory owns the regional result and
 journal. A later run can use a complete stopped plan as its cold predecessor.
 The daemon verifies every original grant's journal receipts, profile pins,
-clock bounds, and raw files before restoring closed station time.
-Checkpoint writers, recovery runs, and provisional DSP runs use single-grant
-descriptors.
+clock bounds, and raw files before restoring closed station time. The restarted
+daemon can then enter a fresh loopback plan and retain frontier witnesses from
+its own successor grants. Checkpoint writers and provisional DSP runs use
+single-grant descriptors.
 
 ## Retained output and scope
 

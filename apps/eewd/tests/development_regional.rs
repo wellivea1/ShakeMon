@@ -3184,10 +3184,18 @@ async fn verify_closed_grant_restart(
     use eewd::development_regional::{PredecessorInput, run_with_predecessor};
     let next = continued_descriptor(root, descriptor, None, "cold-grant")?;
     let mut next_config: Value = serde_json::from_slice(&fs::read(&next)?)?;
-    next_config["connections"][0]
-        .as_object_mut()
-        .ok_or("connection")?
-        .remove("verified_capture_successors");
+    let cold_profile = next_config["connections"][0]["profiles"][0]["path"]
+        .as_str()
+        .ok_or("recovered profile path")?;
+    let cold_successor_source = fs::read_to_string(cold_profile)?
+        .replace("/runs/cold-grant-a\"", "/runs/cold-grant-a-successor\"")
+        .replace("max_records = 6", "max_records = 3");
+    let cold_successor_profile = root.join("cold-grant-a-successor.toml");
+    fs::write(&cold_successor_profile, &cold_successor_source)?;
+    next_config["connections"][0]["verified_capture_successors"] = json!([{
+        "profiles": [{"path":cold_successor_profile,
+                       "sha256":format!("{:x}", Sha256::digest(cold_successor_source.as_bytes()))}]
+    }]);
     fs::write(&next, serde_json::to_vec(&next_config)?)?;
     let old_config: Value = serde_json::from_slice(&fs::read(descriptor)?)?;
     for registration in [
@@ -3268,7 +3276,9 @@ async fn verify_closed_grant_restart(
     }
 
     let mut tasks = Vec::new();
-    for (listener, station, old_time) in [(a, STATIONS[0], 4), (b, STATIONS[1], 1)] {
+    for (listener, station, old_time, rotate) in
+        [(a, STATIONS[0], 4, true), (b, STATIONS[1], 1, false)]
+    {
         let mut inputs = Vec::new();
         for (window, second) in [old_time, 7].into_iter().enumerate() {
             for (channel_index, channel) in CHANNELS.iter().enumerate() {
@@ -3281,6 +3291,15 @@ async fn verify_closed_grant_restart(
                 )?);
             }
         }
+        let successor = if rotate {
+            CHANNELS
+                .iter()
+                .enumerate()
+                .map(|(index, channel)| frame(station, channel, 8, index as u64 + 7, 0))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         tasks.push(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await?;
             negotiate(&mut stream).await?;
@@ -3288,6 +3307,14 @@ async fn verify_closed_grant_restart(
                 stream.write_all(&frame).await?;
             }
             assert_eq!(stream.read(&mut [0]).await?, 0);
+            if rotate {
+                let (mut stream, _) = listener.accept().await?;
+                negotiate(&mut stream).await?;
+                for frame in successor {
+                    stream.write_all(&frame).await?;
+                }
+                assert_eq!(stream.read(&mut [0]).await?, 0);
+            }
             Ok::<_, PeerError>(())
         }));
     }
@@ -3306,6 +3333,7 @@ async fn verify_closed_grant_restart(
     let resumed: Value =
         serde_json::from_slice(&fs::read(root.join("runs/cold-grant-a/result.json"))?)?;
     assert_eq!(resumed["status"], "stopped");
+    assert_eq!(resumed["capture_successors_complete"], true);
     assert_eq!(resumed["predecessor"]["verified_raw_records"], 16);
     assert_eq!(resumed["predecessor"]["restored_frontiers"], 2);
     assert_eq!(
@@ -3318,8 +3346,30 @@ async fn verify_closed_grant_restart(
             station["runtime"]["working_state"]["late_or_duplicate_inputs_withheld"],
             3
         );
+        let rotating = station["selected_connection"] == "a";
+        assert_eq!(
+            station["counters"]["processed_records"],
+            if rotating { 9 } else { 6 }
+        );
         assert_eq!(station["runtime"]["processing"]["frames_consumed"], 1);
     }
+    let final_raw = root
+        .join("runs/cold-grant-a-successor/raw")
+        .canonicalize()?;
+    let witnesses = resumed["closed_progress_witnesses"]
+        .as_array()
+        .ok_or("recovered witnesses")?;
+    assert_eq!(witnesses.len(), 2);
+    let witness = witnesses
+        .iter()
+        .find(|entry| entry["frontier"]["group"]["station"] == STATIONS[0])
+        .ok_or("rotating station witness")?;
+    let recorded = Path::new(
+        witness["raw_directory"]
+            .as_str()
+            .ok_or("witness capture root")?,
+    );
+    assert_eq!(recorded.canonicalize()?, final_raw);
     Ok(())
 }
 

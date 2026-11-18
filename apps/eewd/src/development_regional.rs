@@ -146,6 +146,16 @@ struct PreparedConnection {
     continuation: Option<capture_grants::Continuation>,
 }
 
+impl PreparedConnection {
+    fn capture_registrations(&self) -> impl Iterator<Item = &ValidatedConfig> {
+        std::iter::once(&self.configs[0]).chain(
+            self.continuation
+                .iter()
+                .flat_map(|plan| plan.successors.iter().map(|item| &item.configs[0])),
+        )
+    }
+}
+
 struct Authority {
     failure: Mutex<Option<String>>,
     stop: watch::Sender<bool>,
@@ -1825,12 +1835,8 @@ pub async fn run_with_options(
     validate_shape(&config)?;
     let capture_successors = capture_grants::configured(&config.connections);
     ensure!(
-        !capture_successors
-            || (working_retirement
-                && !options.checkpoint
-                && predecessor.is_none()
-                && !options.shadow_dsp),
-        "regional capture successors require working-state verified capture without checkpoint or predecessor recovery"
+        !capture_successors || (working_retirement && !options.checkpoint && !options.shadow_dsp),
+        "regional capture successors require working-state verified capture without checkpoint or shadow DSP"
     );
     ensure!(
         !options.station_motion || working_retirement,
@@ -2011,16 +2017,18 @@ pub async fn run_with_options(
         .collect::<Result<BTreeMap<_, _>>>()?;
     let capture_sources = groups
         .iter()
-        .map(|group| {
-            Ok(predecessor::CaptureSource {
-                connection: group.id.clone(),
-                raw_directory: group.configs[0].capture_directory().to_path_buf(),
-                maximum: usize::try_from(
-                    group.configs[0]
-                        .capture_run_policy()
-                        .context("regional capture policy")?
-                        .max_records(),
-                )?,
+        .flat_map(|group| {
+            group.capture_registrations().map(|registration| {
+                Ok(predecessor::CaptureSource {
+                    connection: group.id.clone(),
+                    raw_directory: registration.capture_directory().to_path_buf(),
+                    maximum: usize::try_from(
+                        registration
+                            .capture_run_policy()
+                            .context("regional capture policy")?
+                            .max_records(),
+                    )?,
+                })
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2047,14 +2055,7 @@ pub async fn run_with_options(
     }
     let minimum_free = groups
         .iter()
-        .flat_map(|group| {
-            std::iter::once(&group.configs[0]).chain(
-                group
-                    .continuation
-                    .iter()
-                    .flat_map(|plan| plan.successors.iter().map(|item| &item.configs[0])),
-            )
-        })
+        .flat_map(PreparedConnection::capture_registrations)
         .filter_map(ValidatedConfig::capture_run_policy)
         .map(|p| p.stop_free_bytes())
         .max()
@@ -2437,6 +2438,7 @@ pub async fn run_with_options(
     });
     if (restored.is_some() || options.checkpoint)
         && authority.failure().is_none()
+        && capture_successors_complete
         && connection_results
             .iter()
             .all(|connection| connection["failure"].is_null())

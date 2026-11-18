@@ -134,8 +134,8 @@ an entirely quiet provider can be insufficient evidence in v3.
 A complete stopped [loopback capture plan](development-regional-ingress.md#consecutive-capture-grants-on-loopback)
 is also a cold predecessor. Recovery verifies the sealed journal and each
 grant's retained profile, result, raw inventory and receipt clocks. A raw
-record copied to a different grant cannot cover a frontier there. The next
-single-grant run restores only the closed station frontiers.
+record copied to a different grant cannot cover a frontier there. The restarted
+daemon restores only closed station frontiers and can use a fresh loopback plan.
 
 A v4 successor carries an unchanged frontier's original witness across quiet
 runs. Advancing a frontier replaces its witness with a covering current raw
