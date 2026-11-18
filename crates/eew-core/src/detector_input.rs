@@ -581,6 +581,13 @@ impl DetectorInputPipeline {
         self.poisoned
     }
 
+    pub fn prepare_response(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+    ) -> Result<crate::ResponseDesignPreparation, CausalResponseCorrectionError> {
+        self.correction.prepare_epoch(epoch)
+    }
+
     /// Admits one normalized record using an injected coherent UTC/monotonic
     /// clock. The first reading drives bounded component deadlines. The second
     /// reading records when any emitted detector frame became observable.

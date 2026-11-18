@@ -911,38 +911,13 @@ fn physical_samples(
     admitted: &AdmittedMiniSeedRecord,
     epoch: &AdmittedChannelEpoch,
 ) -> PhysicalSampleState {
-    if let CalibrationSupport::Unsupported(issues) = epoch.calibration_support() {
-        return unavailable(NonPhysicalReason::UnsupportedCalibration {
-            issues: issues.clone(),
-        });
-    }
-    if epoch.output_units() != Some("COUNTS") {
-        return unavailable(NonPhysicalReason::OutputUnitIsNotCounts {
-            observed: epoch.output_units().map(str::to_owned),
-        });
-    }
-    let unit = match epoch.input_units() {
-        Some("M/S**2") => PhysicalUnit::MetresPerSecondSquared,
-        Some("M/S") => PhysicalUnit::MetresPerSecond,
-        Some("M") => PhysicalUnit::Metres,
-        observed => {
-            return unavailable(NonPhysicalReason::UnsupportedInputUnit {
-                observed: observed.map(str::to_owned),
-            });
-        }
-    };
-    let Some(sensitivity) = epoch.sensitivity_value() else {
-        return unavailable(NonPhysicalReason::MissingSensitivity);
-    };
-    if !sensitivity.is_finite() || sensitivity <= 0.0 {
-        return unavailable(NonPhysicalReason::InvalidSensitivity);
-    }
-    let Some(frequency) = epoch.sensitivity_frequency_hz() else {
-        return unavailable(NonPhysicalReason::MissingSensitivityFrequency);
+    let (unit, basis) = match physical_sensitivity_basis(epoch) {
+        Ok(basis) => basis,
+        Err(reason) => return unavailable(reason),
     };
     let mut values = Vec::with_capacity(admitted.samples().len());
     for (sample_index, digital) in digital_values(admitted.samples()).enumerate() {
-        let value = digital / sensitivity;
+        let value = digital / basis.sensitivity_counts_per_unit();
         if !value.is_finite() {
             return unavailable(NonPhysicalReason::NonFiniteConvertedSample { sample_index });
         }
@@ -951,14 +926,52 @@ fn physical_samples(
     PhysicalSampleState::Available(PhysicalSamples {
         unit,
         values,
-        basis: InstrumentSensitivityBasis {
+        basis,
+    })
+}
+
+pub(crate) fn physical_sensitivity_basis(
+    epoch: &AdmittedChannelEpoch,
+) -> Result<(PhysicalUnit, InstrumentSensitivityBasis), NonPhysicalReason> {
+    if let CalibrationSupport::Unsupported(issues) = epoch.calibration_support() {
+        return Err(NonPhysicalReason::UnsupportedCalibration {
+            issues: issues.clone(),
+        });
+    }
+    if epoch.output_units() != Some("COUNTS") {
+        return Err(NonPhysicalReason::OutputUnitIsNotCounts {
+            observed: epoch.output_units().map(str::to_owned),
+        });
+    }
+    let unit = match epoch.input_units() {
+        Some("M/S**2") => PhysicalUnit::MetresPerSecondSquared,
+        Some("M/S") => PhysicalUnit::MetresPerSecond,
+        Some("M") => PhysicalUnit::Metres,
+        observed => {
+            return Err(NonPhysicalReason::UnsupportedInputUnit {
+                observed: observed.map(str::to_owned),
+            });
+        }
+    };
+    let Some(sensitivity) = epoch.sensitivity_value() else {
+        return Err(NonPhysicalReason::MissingSensitivity);
+    };
+    if !sensitivity.is_finite() || sensitivity <= 0.0 {
+        return Err(NonPhysicalReason::InvalidSensitivity);
+    }
+    let Some(frequency) = epoch.sensitivity_frequency_hz() else {
+        return Err(NonPhysicalReason::MissingSensitivityFrequency);
+    };
+    Ok((
+        unit,
+        InstrumentSensitivityBasis {
             method_identity: NORMALIZER_IDENTITY,
             sensitivity_counts_per_unit: sensitivity,
             sensitivity_frequency_hz: frequency,
             calibration_support: epoch.calibration_support().clone(),
             response_removed: false,
         },
-    })
+    ))
 }
 
 fn unavailable(reason: NonPhysicalReason) -> PhysicalSampleState {

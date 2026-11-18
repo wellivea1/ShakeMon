@@ -2648,6 +2648,8 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
     config["stations"].as_array_mut().unwrap().truncate(1);
     let triplet = CHANNELS.map(|channel| format!("FDSN:XF_REG01_00_H_H_{}", &channel[2..]));
     config["verified_station_assembly"] = json!({"maximum_wait_nanos":500_000_000u64, "release":"complete_triplet_or_deadline", "triplets":[triplet]});
+    let sample_epoch = 1_484_006_400_000_000_000_i64;
+    config["verified_station_response_preparation_utc_nanos"] = json!(sample_epoch);
     config["verified_station_diagnostics"] = json!(true);
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
     let (stop, shutdown) = watch::channel(false);
@@ -2720,6 +2722,19 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
+    let preparation = &result["station_response_preparation"];
+    assert_eq!(preparation, &rows[0]["station_response_preparation"]);
+    assert_eq!(preparation["sample_utc_nanos"], sample_epoch);
+    let channels = preparation["channels"].as_array().unwrap();
+    assert_eq!(channels.len(), 3);
+    let mut expected_sources = triplet.clone();
+    expected_sources.sort();
+    for (entry, source) in channels.iter().zip(&expected_sources) {
+        assert_eq!(entry["source"], source.as_str());
+        assert_eq!(entry["status"], "ready");
+        assert_eq!(entry["snapshot_sha256"], config["metadata"][0]["sha256"]);
+        assert_eq!(entry["sample_rate_hz"], 100.0);
+    }
     let windows: Vec<_> = rows
         .iter()
         .flat_map(|row| {
@@ -2733,6 +2748,12 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
     assert_eq!(windows.len(), 2);
     let ((delivery, full), (idle, missing)) = (windows[0], windows[1]);
     assert_eq!(delivery["record_type"], "station_delivery");
+    assert!(
+        preparation["completed_at"]["monotonic"].as_u64().unwrap()
+            <= delivery["assembly_started_at"]["monotonic"]
+                .as_u64()
+                .unwrap()
+    );
     assert_eq!(full["emission_reason"], "complete_triplet_coverage");
     assert_eq!(full["component_count"], 3);
     assert_eq!(

@@ -365,6 +365,15 @@ impl DevelopmentStationProcessor {
         self.pipeline.config().response_correction_profile()
     }
 
+    pub fn prepare_response(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+    ) -> Result<eew_core::ResponseDesignPreparation, crate::BackendError> {
+        self.pipeline
+            .prepare_response(epoch)
+            .map_err(|error| failed(error.to_string()))
+    }
+
     pub fn enable_source(
         &mut self,
         bytes: &[u8],

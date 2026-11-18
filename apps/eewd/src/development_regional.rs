@@ -45,6 +45,7 @@ use eew_core::{
     run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
+use eew_domain::UtcTimestamp;
 use eew_ingest::{
     AdmittedStationXmlSnapshot, SeedLinkSessionConfig, SeedLinkStationKey, SequenceDisposition,
 };
@@ -75,6 +76,7 @@ const JOURNAL_QUEUE_CAPACITY: usize = 128;
 pub(crate) const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_JOURNAL_LINE_BYTES: usize = 8 * 1024 * 1024;
 const SCIENTIFIC_WORKERS: usize = 2;
+const RESPONSE_PREPARATION_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +98,8 @@ pub struct RegionalConfig {
     verified_observed_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
     verified_station_assembly: Option<PhysicalAssembly>,
+    #[serde(default)]
+    verified_station_response_preparation_utc_nanos: Option<UtcTimestamp>,
     #[serde(default)]
     verified_station_diagnostics: bool,
     #[serde(default)]
@@ -1917,6 +1921,14 @@ pub async fn run_with_options(
         "verified physical triplets require native working-state mode"
     );
     let triplets = config.triplets()?;
+    let has_verified_triplets = !triplets.is_empty();
+    ensure!(
+        config
+            .verified_station_response_preparation_utc_nanos
+            .is_none()
+            || has_verified_triplets,
+        "regional response preparation requires declared physical triplets"
+    );
     let projection_interval = config.verified_direct_motion_interval_millis;
     ensure!(
         projection_interval.is_none_or(|millis| {
@@ -2066,6 +2078,42 @@ pub async fn run_with_options(
             "duplicate physical regional station"
         );
     }
+    let response_preparation =
+        if let Some(sample_utc) = config.verified_station_response_preparation_utc_nanos {
+            let pinned_snapshots = snapshots.clone();
+            let preparation_started_at = clock.now()?;
+            let (prepared, channels) = observe_owned_io(
+                "regional station response preparation",
+                RESPONSE_PREPARATION_TIMEOUT,
+                move || {
+                    let mut channels = Vec::new();
+                    for (key, selection) in &triplets {
+                        channels.extend(
+                            runtimes
+                                .get_mut(key)
+                                .context("declared physical triplet station is unassigned")?
+                                .prepare_triplet_responses(
+                                    key,
+                                    selection,
+                                    &pinned_snapshots,
+                                    sample_utc,
+                                )?,
+                        );
+                    }
+                    Ok((runtimes, channels))
+                },
+            )
+            .await?;
+            runtimes = prepared;
+            Some(json!({
+                "sample_utc_nanos": sample_utc,
+                "started_at": preparation_started_at,
+                "completed_at": clock.now()?,
+                "channels": channels,
+            }))
+        } else {
+            None
+        };
     let (groups, shadow_selection) = prepare(
         &descriptor,
         &config,
@@ -2194,6 +2242,9 @@ pub async fn run_with_options(
         checkpoint,
     )?;
     let mut header = json!({"record_type":"header", "schema_version":DEVELOPMENT_REGIONAL_SCHEMA, "descriptor_sha256":hash(&descriptor), "started_at":started_at, "scientific_workers":SCIENTIFIC_WORKERS, "station_queue_capacity":config.station_queue_capacity, "clock_boundary":"real host receipt and processing monotonic boundaries; UTC unqualified", "evidence_class":"component_only", "continuous_runtime":false, "warning_capability":false});
+    if let Some(preparation) = &response_preparation {
+        header["station_response_preparation"] = preparation.clone();
+    }
     if working_retirement {
         header["schema_version"] = json!("eew.development-regional/2");
         header["working_state_policy"] = json!("retire_superseded_metadata_v1");
@@ -2280,7 +2331,7 @@ pub async fn run_with_options(
                 .flat_map(RegionalStationRuntime::summaries)
                 .collect::<Vec<_>>();
             let configurations =
-                crate::regional_station::motion_configurations(&summaries, !triplets.is_empty())?;
+                crate::regional_station::motion_configurations(&summaries, has_verified_triplets)?;
             nowcast::start(
                 run_directory,
                 minimum_free,
@@ -2311,7 +2362,7 @@ pub async fn run_with_options(
                 bytes,
                 started_at,
                 bindings,
-                !triplets.is_empty(),
+                has_verified_triplets,
                 clock.clone(),
             )
         })
@@ -2585,6 +2636,9 @@ pub async fn run_with_options(
     }
     if let Some(selection) = &config.verified_station_assembly {
         result["verified_station_assembly"] = json!(selection);
+    }
+    if let Some(preparation) = response_preparation {
+        result["station_response_preparation"] = preparation;
     }
     if config.verified_station_diagnostics {
         result["verified_station_diagnostics"] = json!(true);

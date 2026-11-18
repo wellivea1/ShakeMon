@@ -2,9 +2,11 @@ use super::{MAX_REGIONAL_STATIONS, RegionalStationRuntime};
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::{DevelopmentStationProcessor, RecordedTripletResponse};
 use eew_core::{DeclaredComponentTriplet, DevelopmentSeedLinkFormat, TripletRelease};
-use eew_ingest::{SeedLinkStationKey, WaveformSourceIdentity};
+use eew_domain::UtcTimestamp;
+use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkStationKey, WaveformSourceIdentity};
 use eew_protocol::ProducerIdentity;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Deserialize, serde::Serialize)]
@@ -107,6 +109,42 @@ impl StationTriplet {
 }
 
 impl RegionalStationRuntime {
+    pub(crate) fn prepare_triplet_responses(
+        &mut self,
+        key: &SeedLinkStationKey,
+        selection: &StationTriplet,
+        snapshots: &[AdmittedStationXmlSnapshot],
+        sample_utc: UtcTimestamp,
+    ) -> Result<Vec<Value>> {
+        let processor = &mut self
+            .stations
+            .get_mut(key)
+            .context("declared physical triplet station is unassigned")?
+            .processor;
+        selection
+            .triplet
+            .sources()
+            .iter()
+            .map(|source| {
+                let mut matches = snapshots
+                    .iter()
+                    .filter_map(|snapshot| snapshot.catalog().resolve(source, sample_utc));
+                let Some(epoch) = matches.next() else {
+                    return Ok(json!({"source":source, "status":"missing_epoch"}));
+                };
+                if matches.next().is_some() {
+                    return Ok(json!({"source":source, "status":"ambiguous_epoch"}));
+                }
+                let mut outcome = serde_json::to_value(processor.prepare_response(epoch)?)?;
+                outcome["source"] = json!(source);
+                outcome["snapshot_sha256"] = json!(epoch.snapshot_sha256().to_hex());
+                outcome["epoch_sha256"] = json!(epoch.epoch_sha256().to_hex());
+                outcome["sample_rate_hz"] = json!(epoch.sample_rate_hz());
+                Ok(outcome)
+            })
+            .collect()
+    }
+
     pub(crate) fn configure_triplet(
         &mut self,
         key: &SeedLinkStationKey,
