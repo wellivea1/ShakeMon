@@ -53,7 +53,7 @@ fn admitted(mode: BackendMode, class: EvidenceClass) -> bool {
         ) | (
             BackendMode::ArchiveReplay,
             EvidenceClass::HistoricalScientificReplay
-        )
+        ) | (BackendMode::LiveShadow, EvidenceClass::ComponentOnly)
     )
 }
 impl DecisionView {

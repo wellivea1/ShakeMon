@@ -1,4 +1,4 @@
-//! Headless, authenticated observer of recorded experimental decision states.
+//! Headless, authenticated observer of experimental decision state and policy replay.
 
 use std::{
     fs::{File, OpenOptions},
@@ -11,13 +11,14 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use eew_backend::{
     client_hello,
+    decision::{DECISION_VIEW_SCHEMA, DecisionView},
     frame::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame},
     site::policy::{EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview},
 };
 use eew_core::{Clock, SystemClock};
 use eew_protocol::{
-    BuildIdentity, ClientReducer, Lifecycle, Limits, LogicalMessage, OpaqueId, PROTOCOL_VERSION,
-    ProductKind, ProtocolTimestamp,
+    BackendMode, BuildIdentity, ClientReducer, Lifecycle, Limits, LogicalMessage, OpaqueId,
+    PROTOCOL_VERSION, ProductKind, ProtocolTimestamp,
     signed::{
         ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
         VerifiedMessage, signed_frame_limit,
@@ -172,6 +173,40 @@ fn decision_cut(reducer: &ClientReducer) -> Result<Vec<Value>> {
     Ok(cuts)
 }
 
+fn acknowledged_decision_cut(reducer: &ClientReducer, mode: BackendMode) -> Result<Option<Value>> {
+    let id = OpaqueId::new("decision authority", "decision.owner")?;
+    let Some(envelope) = reducer.get(&id) else {
+        return Ok(None);
+    };
+    ensure!(
+        envelope.product_kind == ProductKind::DiagnosticEvent
+            && envelope.payload_schema_version == DECISION_VIEW_SCHEMA
+            && envelope.lifecycle == Lifecycle::Active
+            && envelope.expiry_utc.is_none(),
+        "invalid signed decision owner envelope"
+    );
+    let view: DecisionView = serde_json::from_value(envelope.payload.clone())?;
+    ensure!(
+        view.mode == mode,
+        "signed decision mode differs from authenticated hello"
+    );
+    let owner = view.recorded_owner()?;
+    Ok(Some(json!({
+        "product_id": envelope.product_id,
+        "revision": envelope.revision,
+        "scope": view.scope,
+        "authority_sha256": view.authority_sha256,
+        "registration_sha256": view.registration_sha256,
+        "acknowledged_head": view.acknowledged_head,
+        "checkpoint_sha256": view.checkpoint_sha256,
+        "storage_faulted": view.storage_faulted,
+        "lease_clock_faulted": view.lease_clock_faulted,
+        "recorded_records": owner.as_ref().map(|owner| owner.records().collect::<Vec<_>>()),
+        "current_leases_evaluated": view.current_leases_evaluated,
+        "warning_capability": false,
+    })))
+}
+
 struct LastCut {
     service: OpaqueId,
     epoch: OpaqueId,
@@ -182,11 +217,10 @@ struct LastCut {
 impl LastCut {
     fn read(reducer: &ClientReducer) -> Result<Self> {
         let mut digest = Sha256::new();
-        for envelope in reducer
-            .products()
-            .into_iter()
-            .filter(|p| p.product_kind == ProductKind::ExperimentalDecision)
-        {
+        for envelope in reducer.products().into_iter().filter(|p| {
+            p.product_kind == ProductKind::ExperimentalDecision
+                || p.payload_schema_version == DECISION_VIEW_SCHEMA
+        }) {
             serde_json::to_writer(&mut digest, envelope)?;
             digest.update([0]);
         }
@@ -255,9 +289,11 @@ impl Observer<'_> {
             at.utc,
             u64::from(DEFAULT_MAX_FRAME_BYTES),
         )?;
-        hello
-            .supported_product_schema_versions
-            .extend([PREVIEW_SCHEMA.to_owned(), EVALUATIONS_SCHEMA.to_owned()]);
+        hello.supported_product_schema_versions.extend([
+            PREVIEW_SCHEMA.to_owned(),
+            EVALUATIONS_SCHEMA.to_owned(),
+            DECISION_VIEW_SCHEMA.to_owned(),
+        ]);
         let request = SignedSessionRequest::new(hello)?;
         let mut verifier = SignedReceiver::new(
             vec![self.pin.clone()],
@@ -310,13 +346,16 @@ impl Observer<'_> {
                     identity = Some((
                         hello.service_instance_id.clone(),
                         hello.stream_epoch.clone(),
+                        hello.mode,
                     ));
                 }
                 LogicalMessage::Snapshot(snapshot) => {
                     ensure!(
-                        identity.as_ref().is_some_and(|(instance, epoch)| instance
-                            == &snapshot.service_instance_id
-                            && epoch == &snapshot.stream_epoch),
+                        identity
+                            .as_ref()
+                            .is_some_and(|(instance, epoch, _)| instance
+                                == &snapshot.service_instance_id
+                                && epoch == &snapshot.stream_epoch),
                         "snapshot differs from authenticated hello"
                     );
                     ensure!(
@@ -348,6 +387,14 @@ impl Observer<'_> {
             } else {
                 Vec::new()
             };
+            let owner = if adopted {
+                let (_, _, mode) = identity
+                    .as_ref()
+                    .context("missing authenticated server mode")?;
+                acknowledged_decision_cut(&reducer, *mode)?
+            } else {
+                None
+            };
             let completed = receive_clock(&self.clock)?;
             completed.validate_window(signed.issued_utc, signed.expires_utc, Some(receipt))?;
             let remaining = u64::try_from(
@@ -357,10 +404,14 @@ impl Observer<'_> {
             expires = self
                 .deadline
                 .min(Instant::now() + Duration::from_nanos(remaining));
-            self.transcript.record(&json!({"record_type":"authenticated_message","session":self.sessions,
+            let mut row = json!({"record_type":"authenticated_message","session":self.sessions,
                 "receipt_utc":receipt.utc, "receipt_monotonic":receipt.monotonic,"admission_utc":completed.utc,
                 "admission_monotonic":completed.monotonic,"wire":signed,"adopted":adopted,"logical_sequence":reducer.applied_sequence(),
-                "continuity":relation,"recorded_policy":decisions}),false)?;
+                "continuity":relation,"recorded_policy":decisions});
+            if let Some(owner) = owner {
+                row["acknowledged_decision"] = owner;
+            }
+            self.transcript.record(&row, false)?;
             if let Some(cut) = next_cut {
                 self.updates += 1;
                 self.last_cut = Some(cut);

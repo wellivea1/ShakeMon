@@ -202,6 +202,111 @@ async fn independent_signed_receiver_reconstructs_on_reconnect_and_process_resta
 }
 
 #[tokio::test]
+async fn independent_receiver_adopts_only_acknowledged_decision_revisions() -> Result<(), TestError>
+{
+    use eew_backend::decision::{BackendDecision, BackendDecisionSettings};
+    use eew_core::{
+        DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer,
+        DecisionPolicyClass, DecisionTargetRef, ManualClock,
+    };
+    use eew_domain::{ContentHash, DurationNanos, EvidenceClass};
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir()?;
+    let mut listener = Listener::bind(temp.path())?;
+    let initial = SystemClock::new().now()?;
+    let clock = Arc::new(ManualClock::new(initial.utc, initial.monotonic));
+    let hash = |byte| ContentHash::from_bytes([byte; 32]);
+    let mut decision = BackendDecision::open_or_create(
+        temp.path().join("decisions"),
+        BackendDecisionSettings {
+            evidence_class: EvidenceClass::SyntheticFaultInjection,
+            producer: DecisionLifecycleProducer {
+                software_sha256: hash(1),
+                configuration_sha256: hash(2),
+            },
+            max_decisions: 4,
+            max_targets: 4,
+            max_evidence_refs: 4,
+            max_event_refs: 4,
+            max_commits: 8,
+            max_storage_bytes: 1024 * 1024,
+        },
+        hash(3),
+        hash(4),
+        clock.clone(),
+    )?;
+    decision.submit(DecisionLifecycleCommand::Issue(DecisionDraft {
+        basis: DecisionBasis {
+            policy_sha256: hash(5),
+            evaluation_sha256: hash(6),
+            policy_class: DecisionPolicyClass::Human,
+            targets: vec![DecisionTargetRef {
+                identity_sha256: hash(7),
+                snapshot_sha256: hash(8),
+            }],
+            evidence_refs: vec![hash(9)],
+            event_refs: Vec::new(),
+        },
+        level: 1,
+        lease: DurationNanos::from_nanos(1_000_000_000),
+    }))?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while decision.poll()?.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, TestError>(())
+    })
+    .await??;
+    let expected_issue = serde_json::to_value(decision.records().collect::<Vec<_>>())?;
+
+    let mut backend = service()?;
+    backend.attach_decisions(decision)?;
+    let key =
+        Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "generate test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let path = temp.path().join("acknowledged.jsonl");
+    let child = receiver(&listener.endpoint, &signer.public_key_hex(), &path, 2, 1)?;
+    let stream = tokio::time::timeout(Duration::from_secs(7), listener.accept()).await??;
+    let mut session =
+        ClientSession::handshake_with_signer(stream, &mut backend, Some(signer.clone())).await?;
+    clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
+    let delta = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(delta) = backend.drive_lifecycle()? {
+                break Ok::<_, TestError>(delta);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let owner = backend.decisions().ok_or("decision authority")?;
+    let expected_expiry = serde_json::to_value(owner.records().collect::<Vec<_>>())?;
+    let expected_head = serde_json::to_value(owner.head())?;
+    session.send_delta(&mut backend, &delta).await?;
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let transcript = rows(&path)?;
+    let cuts: Vec<_> = transcript.iter().filter(|r| r["adopted"] == true).collect();
+    assert_eq!(cuts.len(), 2);
+    assert_eq!(
+        cuts[0]["acknowledged_decision"]["recorded_records"],
+        expected_issue
+    );
+    let final_cut = &cuts[1]["acknowledged_decision"];
+    assert_eq!(final_cut["recorded_records"], expected_expiry);
+    assert_eq!(final_cut["recorded_records"][0]["action"], "expire");
+    assert_eq!(final_cut["acknowledged_head"], expected_head);
+    assert_eq!(final_cut["current_leases_evaluated"], false);
+    assert_eq!(final_cut["warning_capability"], false);
+    Ok(())
+}
+
+#[tokio::test]
 async fn untrusted_signed_session_never_supplies_a_shadow_cut() -> Result<(), TestError> {
     let temp = tempfile::tempdir()?;
     let mut listener = Listener::bind(temp.path())?;
