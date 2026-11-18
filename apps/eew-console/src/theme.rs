@@ -46,7 +46,7 @@ pub const SMALL_PT: f32 = 11.0;
 /// One step below small. A caption competing with its own value for weight is
 /// a caption a reader keeps re-reading; this is deliberately quiet enough to
 /// fall away once its position is learned.
-pub const CAPTION_PT: f32 = 9.5;
+pub const CAPTION_PT: f32 = 10.5;
 /// Monospace size for values in columns.
 pub const MONO_PT: f32 = 12.0;
 /// Width reserved for a value column, section 2.6.
@@ -63,9 +63,10 @@ pub fn section(ui: &mut Ui, text: &str) {
     ui.add_space(rhythm::SECTION_GAP - rhythm::CONTROL_GAP);
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(text.to_uppercase())
-                .size(SMALL_PT)
-                .color(paint(neutral::TEXT_TERTIARY)),
+            RichText::new(text)
+                .size(14.0)
+                .strong()
+                .color(paint(neutral::TEXT_PRIMARY)),
         );
         let available = ui.available_width();
         if available > rhythm::CONTROL_GAP {

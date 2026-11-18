@@ -130,7 +130,7 @@ pub mod chrome {
     ///
     /// A compact two-line identity and standing-metric row. Thirty-four points
     /// keep both lines intact while leaving the scientific surface dominant.
-    pub const APP_BAR_H: f32 = 34.0;
+    pub const APP_BAR_H: f32 = 48.0;
     /// Timeline and transport bar height.
     pub const TIMELINE_H: f32 = 96.0;
     /// Preferred status rail width.

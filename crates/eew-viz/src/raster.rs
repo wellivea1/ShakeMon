@@ -60,6 +60,26 @@ pub enum Command {
         /// Opacity in `[0, 1]`.
         alpha: f32,
     },
+    /// A published continuous physical quantity on its native grid. Row and
+    /// column identify neighbours without inferring topology from screen pixels.
+    FieldCell {
+        /// Original grid row, north to south.
+        row: u32,
+        /// Original grid column, west to east.
+        column: u32,
+        /// Screen left edge.
+        x: f32,
+        /// Screen top edge.
+        y: f32,
+        /// Projected cell width.
+        width: f32,
+        /// Projected cell height.
+        height: f32,
+        /// Mapped display colour.
+        colour: Rgb,
+        /// Fill opacity.
+        alpha: f32,
+    },
     /// Diagonal hatching confined to a rectangle, for extrapolation and
     /// staleness. The angle is fixed to one of two values so combined states
     /// stay distinguishable.
@@ -288,7 +308,16 @@ pub fn rasterize(scene: &Scene) -> Frame {
 
     for command in &scene.commands {
         match command {
-            Command::FilledRect {
+            Command::FieldCell {
+                x,
+                y,
+                width: w,
+                height: h,
+                colour,
+                alpha,
+                ..
+            }
+            | Command::FilledRect {
                 x,
                 y,
                 width: w,

@@ -1584,6 +1584,89 @@ impl Projected {
         self.motions.first()
     }
 
+    pub(crate) fn map_grids(&self) -> impl Iterator<Item = &Grid> {
+        self.grid
+            .iter()
+            .chain(self.arrival_fields.iter().map(|f| &f.grid))
+            .chain(self.motions.iter().map(|f| &f.grid))
+            .chain(self.direct_nowcasts.iter().map(|p| &p.payload.config.grid))
+            .chain(
+                self.source_predictions
+                    .iter()
+                    .map(|p| &p.payload.config.grid),
+            )
+            .chain(
+                self.source_intensities
+                    .iter()
+                    .map(|p| &p.payload.input_prediction.config.grid),
+            )
+    }
+
+    pub fn legacy_motion_for(&self, measure: eew_viz::ramp::Measure) -> Option<&GroundMotionGrid> {
+        self.motions
+            .iter()
+            .find(|f| measure.legacy_unit_scale(&f.measure, &f.units).is_some())
+    }
+
+    /// The preferred published field for this measure, in the same order as the renderer.
+    pub fn map_field_info(
+        &self,
+        measure: eew_viz::ramp::Measure,
+    ) -> Option<(ProductKind, &Grid, &str, &str)> {
+        if !self.direct_nowcasts.is_empty() {
+            self.direct_nowcast(measure).map(|f| {
+                (
+                    ProductKind::DirectObservedNowcast,
+                    &f.config.grid,
+                    f.product_id.as_str(),
+                    f.qualification.as_str(),
+                )
+            })
+        } else if let Some(f) = self.source_prediction(measure) {
+            Some((
+                ProductKind::SourcePrediction,
+                &f.config.grid,
+                f.product_id.as_str(),
+                f.qualification.as_str(),
+            ))
+        } else {
+            self.legacy_motion_for(measure).map(|f| {
+                (
+                    f.product_kind,
+                    &f.grid,
+                    f.product_id.as_str(),
+                    f.qualification.as_str(),
+                )
+            })
+        }
+    }
+
+    /// Use the active field's geometry for picking and pinning. Arrival-only
+    /// views still admit the grid supplied by their original product.
+    pub fn inspection_grid(&self, measure: eew_viz::ramp::Measure) -> Option<&Grid> {
+        self.map_field_info(measure)
+            .map(|(_, grid, _, _)| grid)
+            .or_else(|| self.grid())
+    }
+
+    /// Number of published numeric cells in the selected field.
+    pub fn numeric_cells(&self, measure: eew_viz::ramp::Measure) -> usize {
+        if !self.direct_nowcasts.is_empty() {
+            self.direct_nowcast(measure).map_or(0, |f| {
+                f.cells.iter().filter(|c| c.value_si.is_some()).count()
+            })
+        } else if let Some(f) = self.source_prediction(measure) {
+            f.cells.iter().filter(|c| c.prediction.is_some()).count()
+        } else {
+            self.legacy_motion_for(measure).map_or(0, |f| {
+                f.quality
+                    .iter()
+                    .filter(|q| **q == eew_products::ground_motion::CellQuality::Ok)
+                    .count()
+            })
+        }
+    }
+
     /// The kind the map is painting, when there is one.
     #[must_use]
     pub fn dominant(&self) -> Option<ProductKind> {
@@ -2845,7 +2928,7 @@ mod tests {
             preview
                 .commands()
                 .iter()
-                .filter(|c| matches!(c, Command::FilledRect { .. }))
+                .filter(|c| matches!(c, Command::FieldCell { .. }))
                 .count(),
             4
         );
@@ -3767,6 +3850,7 @@ mod tests {
             .unwrap();
         let layers = eew_viz::layers::LayerSet::default();
         let options = crate::scene::SceneOptions {
+            cell_edges: true,
             measure: Measure::Pga,
             layers: &layers,
             pinned: None,
@@ -3778,7 +3862,7 @@ mod tests {
             scene
                 .commands()
                 .iter()
-                .filter(|c| matches!(c, Command::FilledRect { .. }))
+                .filter(|c| matches!(c, Command::FieldCell { .. }))
                 .count(),
             1
         );
@@ -3787,7 +3871,7 @@ mod tests {
             !expired
                 .commands()
                 .iter()
-                .any(|c| matches!(c, Command::FilledRect { .. }))
+                .any(|c| matches!(c, Command::FieldCell { .. }))
         );
         // A product occupies its native extent even under another grid's transform.
         let outer =
@@ -3806,7 +3890,7 @@ mod tests {
         let rectangle = native_scene
             .commands()
             .iter()
-            .find(|c| matches!(c, Command::FilledRect { .. }))
+            .find(|c| matches!(c, Command::FieldCell { .. }))
             .unwrap();
         let northwest = outer_transform.project(
             frame.config.grid.max_latitude_deg(),
@@ -3940,7 +4024,7 @@ mod tests {
             live_scene
                 .commands()
                 .iter()
-                .any(|c| matches!(c, Command::FilledRect { .. })),
+                .any(|c| matches!(c, Command::FieldCell { .. })),
             "a live field does not use the replay presentation clock"
         );
         for elapsed in [10, 11] {
@@ -4547,6 +4631,7 @@ mod tests {
             viewport,
             None,
             crate::scene::SceneOptions {
+                cell_edges: true,
                 measure: Measure::Pga,
                 layers: &layers,
                 pinned: None,

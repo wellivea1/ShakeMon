@@ -56,9 +56,15 @@ block scroll so the original inputs remain reachable. Tab to the values block,
 then use Up/Down or Page Up/Page Down to scroll its qualifications. At enlarged
 text scales with very little vertical space, the whole observation scrolls.
 The disclosure includes the full observation identity, original component peaks,
-UTC windows and explicit waveform choices. The map's **Layers +** and **Legend +**
-tabs expand supporting
-controls while keeping the motion selection.
+UTC windows and explicit waveform choices. The **Inspector** button opens or closes the right panel. **Inspect**, **Layers**, **Legend** and **Sites** share that space. Switching tabs preserves the selected observation.
+
+## Work with the map
+
+Choose **PGA** or **PGV** above the map to display a published field in its own measure. The key identifies the displayed track, units and scale. A field with an unknown unit or a different measure is withheld. Hold a cell or select a station marker to inspect it. The station strip below the map provides the same selection by keyboard, including native observations without a geographic position.
+
+Every filled block has one colour from the published value for its native cell. **Layers → Show native cell edges** makes the product resolution visible. **Geographic coordinate lines** adds a separate latitude/longitude reference. When the backend has published stations and no field yet, the map fits the original station locations and draws points. For direct motion, an empty cell can mean no eligible station within the configured radius. Extrapolation and age have separate hatches. The inspector reports the native grid dimensions and how many cells have published values. PGA and PGV use physical units. MMI is an ordinal intensity scale.
+
+**System status** in the app bar opens the connection details, input health, processing history and local alert preferences from any view. The map uses an offline Natural Earth basemap and adds shaded relief, major roads and place names across the western US from 31–43°N and 125–112°W. These layers provide geographic context for the native product grids. [Cartographic sources and coverage](../assets/map-context/western-us/README.md)
 
 ## Use replay controls
 

@@ -761,6 +761,23 @@ impl DisplayTransform {
         self.content
     }
 
+    /// Geographic extent of the viewport for cartographic context. Scientific
+    /// selection continues to use its own original transform and cell bounds.
+    #[must_use]
+    pub fn context_extent(self) -> Self {
+        let rect = self.viewport();
+        let (north, west) = self.unproject(Point::new(rect.x, rect.y));
+        let (south, east) = self.unproject(Point::new(rect.right(), rect.bottom()));
+        GeographicBounds::new(
+            south.max(-REGIONAL_LATITUDE_LIMIT_DEG),
+            north.min(REGIONAL_LATITUDE_LIMIT_DEG),
+            west.max(-180.0),
+            east.min(180.0),
+        )
+        .and_then(|bounds| self.camera.display_transform_for_bounds(bounds))
+        .unwrap_or(self)
+    }
+
     /// The complete logical viewport offered by the client.
     #[must_use]
     pub const fn viewport(self) -> Rect {
@@ -927,6 +944,24 @@ mod tests {
 
     fn transform() -> DisplayTransform {
         DisplayTransform::fit_grid(&grid(), viewport(), 1.0).expect("supported camera")
+    }
+
+    #[test]
+    fn geographic_context_covers_the_viewport_without_extending_scientific_cells() {
+        let grid = Grid::new("narrow", 34.0, 35.0, -118.1, -118.0, 2, 2).expect("valid extent");
+        let view = Rect::new(72.0, 100.0, 1000.0, 600.0);
+        let scientific = DisplayTransform::fit_grid(&grid, view, 1.0).expect("camera");
+        let map = scientific.context_extent();
+        assert!((map.content().x - view.x).abs() < 0.01);
+        assert!((map.content().right() - view.right()).abs() < 0.01);
+        let centre = grid.cell_center(1, 0).expect("native cell");
+        let a = scientific.project_point(&centre);
+        let b = map.project_point(&centre);
+        assert!((a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01);
+        assert_eq!(
+            scientific.cell_at(&grid, Point::new(view.x + 5.0, view.y + 5.0)),
+            None
+        );
     }
 
     #[test]

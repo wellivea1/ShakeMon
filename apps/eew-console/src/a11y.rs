@@ -676,7 +676,12 @@ mod tests {
             .expect("the bundled replay has a dominant product");
         let update = tree_of(|ui| {
             let _action = panels::map_controls(ui, Some(1.25));
-            panels::map_product_key(ui, motion, &legend);
+            panels::map_field_key(
+                ui,
+                motion.product_kind.label(),
+                &motion.qualification,
+                &legend,
+            );
         });
         let text = readable(&update);
         let names = labels(&update);

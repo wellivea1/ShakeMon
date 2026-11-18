@@ -31,6 +31,11 @@ not included or linked into platform components; libmseed retains its
 Apache-2.0 license. The tracked oracle source and synthetic corpus are
 project-authored material under the project license.
 
+The western US display overlay uses a geographic crop of Natural Earth Shaded
+Relief Basic and selected Natural Earth major roads and populated places.
+Source identities, public-domain terms and the offline build recipe are in
+`assets/map-context/western-us/README.md`. Made with Natural Earth.
+
 Natural Earth Vector release v5.1.2 is the pinned source for the bundled
 low-detail cartographic context package. Natural Earth states that the
 raster and vector map data distributed from its website are in the public

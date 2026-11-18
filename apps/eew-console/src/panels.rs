@@ -13,7 +13,7 @@ use crate::{
     theme::{self, Tone, chip, field, field_coloured, note, paint, rule, section, swatch},
 };
 use eew_backend::{ClockQuality, LatencyBasis, LinkState, SourceKind};
-use eew_products::ground_motion::{CellQuality, GroundMotionGrid, ProductKind};
+use eew_products::ground_motion::{CellQuality, ProductKind};
 use eew_viz::{
     camera::DisplayTransform,
     chrome::{SCALE_TICK_PX, ScaleBar, bounds_graticule_lines},
@@ -275,7 +275,7 @@ pub fn app_bar_identity(ui: &mut Ui, name: &str, mode: &str) {
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.label(
             RichText::new(name)
-                .size(theme::BODY_PT)
+                .size(21.0)
                 .strong()
                 .color(paint(neutral::TEXT_PRIMARY)),
         );
@@ -287,27 +287,16 @@ pub fn app_bar_identity(ui: &mut Ui, name: &str, mode: &str) {
     });
 }
 
-/// Collapses or restores the complete Layers/Legend/Inspector column.
-///
-/// The collapsed state keeps a labelled edge tab visible. Its accessible name
-/// and tooltip are complete, and the same local visibility state is also
-/// available from the keyboard binding; neither path changes a product or
-/// backend state.
+/// Header control for the optional map or station inspector.
 pub fn side_column_toggle(ui: &mut Ui, expanded: bool) -> bool {
-    let (caption, name, width) = if expanded {
-        ("Hide >", "Collapse layers and inspector", 56.0)
+    let name = if expanded {
+        "Collapse layers and inspector"
     } else {
-        ("< Layers", "Show layers and inspector", 64.0)
+        "Show layers and inspector"
     };
-    let response = ui.add_sized(
-        egui::vec2(width, 24.0),
-        egui::Button::new(
-            RichText::new(caption)
-                .size(theme::SMALL_PT)
-                .color(paint(neutral::TEXT_SECONDARY)),
-        ),
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+    let response = ui.selectable_label(expanded, "Inspector");
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, expanded, name));
     response.on_hover_text(name).clicked()
 }
 
@@ -2033,26 +2022,7 @@ fn north_up_mark(ui: &mut Ui) {
 /// generated from that same legend, so it cannot drift from the field or imply
 /// frame-relative scaling. Identity and scale share one frame to reduce map
 /// occlusion and keep the qualification adjacent to what it qualifies.
-pub fn map_product_key(ui: &mut Ui, motion: &GroundMotionGrid, legend: &Legend) {
-    map_field_key(
-        ui,
-        motion.product_kind.label(),
-        &motion.qualification,
-        legend,
-    );
-}
-
-/// Identity and fixed scale for the actual source-independent envelope.
-pub fn direct_motion_map_key(ui: &mut Ui, legend: &Legend) {
-    map_field_key(
-        ui,
-        "Direct observed nowcast",
-        "experimental · uncertainty unknown",
-        legend,
-    );
-}
-
-fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) {
+pub fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) {
     let Some(section) = legend
         .sections
         .iter()
@@ -2221,52 +2191,63 @@ pub fn graticule_labels(
     painter: &egui::Painter,
     projection: &DisplayTransform,
     viewport: egui::Rect,
-    reserved_right: f32,
+    excluded: &[egui::Rect],
 ) {
     let bounds = projection.geographic_bounds();
     let (parallels, meridians) = bounds_graticule_lines(bounds);
     let font = FontId::new(10.0, FontFamily::Monospace);
+    let mut occupied = excluded.to_vec();
 
     for latitude in parallels {
         let point = projection.project(latitude, bounds.west_deg());
         if point.y < viewport.top() + 8.0 || point.y > viewport.bottom() - 8.0 {
             continue;
         }
-        edge_label(
+        if let Some(rect) = edge_label(
             painter,
+            viewport,
+            &occupied,
             egui::pos2(viewport.left() + 4.0, point.y),
             egui::Align2::LEFT_CENTER,
             &format::graticule_label(latitude, format::Axis::Latitude),
             font.clone(),
-        );
+        ) {
+            occupied.push(rect);
+        }
     }
     for longitude in meridians {
         let point = projection.project(bounds.south_deg(), longitude);
-        // Skipped rather than drawn behind the chip: a label half-covered by an
-        // opaque panel reads as clutter, and the graticule line itself still
-        // shows where the meridian runs.
-        if point.x < viewport.left() + 24.0 || point.x > viewport.right() - reserved_right {
-            continue;
-        }
-        edge_label(
+        if let Some(rect) = edge_label(
             painter,
+            viewport,
+            &occupied,
             egui::pos2(point.x, viewport.top() + 4.0),
             egui::Align2::CENTER_TOP,
             &format::graticule_label(longitude, format::Axis::Longitude),
             font.clone(),
-        );
+        ) {
+            occupied.push(rect);
+        }
     }
 }
 
 fn edge_label(
     painter: &egui::Painter,
+    viewport: egui::Rect,
+    excluded: &[egui::Rect],
     position: egui::Pos2,
     align: egui::Align2,
     text: &str,
     font: FontId,
-) {
+) -> Option<egui::Rect> {
     let galley = painter.layout_no_wrap(text.to_owned(), font, paint(neutral::TEXT_SECONDARY));
     let rect = align.anchor_size(position, galley.size() + egui::vec2(5.0, 1.0));
+    if !viewport.contains_rect(rect)
+        || !painter.clip_rect().contains_rect(rect)
+        || excluded.iter().any(|blocked| blocked.intersects(rect))
+    {
+        return None;
+    }
     painter.rect_filled(
         rect,
         egui::CornerRadius::same(2),
@@ -2280,6 +2261,7 @@ fn edge_label(
         galley,
         paint(neutral::TEXT_SECONDARY),
     );
+    Some(rect)
 }
 
 /// A one-line summary of what the map is currently claiming.
@@ -2288,7 +2270,9 @@ pub fn map_footnote(ui: &mut Ui, layers: &LayerSet) {
         .into_iter()
         // Context has its own persistent on/off/unavailable strip, so repeating
         // it here would consume map space without adding state.
-        .filter(|layer| *layer != Layer::Context && !layers.is_on(*layer))
+        .filter(|layer| {
+            !matches!(layer, Layer::Context | Layer::Graticule) && !layers.is_on(*layer)
+        })
         .map(Layer::label)
         .collect();
     if hidden.is_empty() {
@@ -2368,7 +2352,12 @@ mod tests {
                                     egui::UiBuilder::new().max_rect(chrome),
                                     |ui| {
                                         ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                            direct_motion_map_key(ui, &legend);
+                                            map_field_key(
+                                                ui,
+                                                "Direct observed nowcast",
+                                                "experimental · uncertainty unknown",
+                                                &legend,
+                                            );
                                         });
                                     },
                                 );
@@ -2678,7 +2667,12 @@ mod tests {
                             .frame(egui::Frame::NONE)
                             .show(ctx, |ui| {
                                 ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                    direct_motion_map_key(ui, &legend);
+                                    map_field_key(
+                                        ui,
+                                        "Direct observed nowcast",
+                                        "experimental · uncertainty unknown",
+                                        &legend,
+                                    );
                                 });
                             });
                     },
