@@ -194,7 +194,58 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
     acknowledged(&mut decision).await?;
     let next_path = path.join("cut-00000002.json");
     let exact_cut = cut(&decision, 2, Some(digest(&first)))?;
+    // The legacy chain still requires the original cut shape. Independently
+    // verify /2 service clocks against this actual admitted expiry revision.
+    let mut timed = exact_cut.clone();
+    timed["schema_version"] = json!("eew.development-regional.observed-policy-cut/2");
+    let checked = clock.now()?;
+    timed["decision_check_clock"] = json!(checked);
+    timed["acknowledgement_observed_clock"] = json!(checked);
+    assert_eq!(
+        serde_json::from_value::<Cut>(timed.clone())?.last_service_clock()?,
+        checked
+    );
+    for field in ["decision_check_clock", "acknowledgement_observed_clock"] {
+        let mut missing = timed.clone();
+        missing[field] = Value::Null;
+        assert!(
+            serde_json::from_value::<Cut>(missing)?
+                .last_service_clock()
+                .is_err()
+        );
+    }
+    let mut reversed = timed.clone();
+    reversed["acknowledgement_observed_clock"]["monotonic"] = json!(checked.monotonic.nanos() - 1);
+    assert!(
+        serde_json::from_value::<Cut>(reversed)?
+            .last_service_clock()
+            .is_err()
+    );
+    let mut wrong_submission = timed.clone();
+    wrong_submission["decision_check_clock"]["utc"] = json!(checked.utc.utc().unix_nanos() + 1);
+    assert!(
+        serde_json::from_value::<Cut>(wrong_submission)?
+            .last_service_clock()
+            .is_err()
+    );
+    let mut unchanged = timed.clone();
+    unchanged["decision_revisions"] = json!([]);
+    assert!(
+        serde_json::from_value::<Cut>(unchanged.clone())?
+            .last_service_clock()
+            .is_err()
+    );
+    unchanged["acknowledgement_observed_clock"] = Value::Null;
+    assert_eq!(
+        serde_json::from_value::<Cut>(unchanged)?.last_service_clock()?,
+        checked
+    );
+    // Changing cut schema in the middle would permit dropping required clocks.
+    fs::write(&next_path, serde_json::to_vec(&timed)?)?;
+    assert!(chain.next(&producer).await.is_err());
     for malformed in [
+        ("decision_check_clock", json!(checked)),
+        ("acknowledgement_observed_clock", Value::Null),
         ("previous_cut_sha256", json!(config.to_hex())),
         ("reference_payload_sha256", json!(reference)),
         ("decision_revisions", json!([])),

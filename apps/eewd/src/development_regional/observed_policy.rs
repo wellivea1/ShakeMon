@@ -184,14 +184,20 @@ impl Worker {
         if trigger == "grid" && self.upstream_lost() {
             return Ok(false);
         }
-        let submitted = self
-            .decisions
-            .submit_measured(|at| command(at, &evaluation, live.as_ref(), basis, level, changed))?;
+        let mut decision_check_clock = None;
+        let submitted = self.decisions.submit_measured(|at| {
+            decision_check_clock = Some(at);
+            command(at, &evaluation, live.as_ref(), basis, level, changed)
+        })?;
+        let decision_check_clock =
+            decision_check_clock.context("policy decision clock unavailable")?;
+        let mut acknowledgement_observed_clock = None;
         let mut revisions = Vec::new();
         if submitted {
             let deadline = Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
             loop {
                 if let Some(receipt) = self.decisions.poll()? {
+                    acknowledgement_observed_clock = Some(self.clock.now()?);
                     revisions = receipt.revisions;
                     break;
                 }
@@ -217,9 +223,10 @@ impl Worker {
         );
         let ordinal = self.ordinal + 1;
         let bytes = serde_json::to_vec(&json!({
-            "schema_version":"eew.development-regional.observed-policy-cut/1","authority":self.authority,
+            "schema_version":"eew.development-regional.observed-policy-cut/2","authority":self.authority,
             "ordinal":ordinal,"previous_cut_sha256":self.previous,"trigger":trigger,
             "grid_admission_clock":admitted,"evaluation_clock":reading,"policy_sha256":self.policy.policy_sha256().to_hex(),
+            "decision_check_clock":decision_check_clock,"acknowledgement_observed_clock":acknowledgement_observed_clock,
             "evaluation_sha256":evaluation_hash.to_hex(),"reference_payload_sha256":reference_hash.to_hex(),
             "decision_view":view,"decision_revisions":revisions,"warning_capability":false
         }))?;

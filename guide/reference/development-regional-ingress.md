@@ -92,6 +92,14 @@ describes the configuration fields.
 After the ordered grid journal accepts a change, the policy worker evaluates
 the current grids at the site using the run's host clock. The admission stamp,
 evaluation stamp and acknowledged decision revision retain their own timing.
+In cut /2, `decision_check_clock` records the actual producer reading used to
+check the lease after storing the evidence. Every submitted revision carries
+that same UTC and monotonic reading. `acknowledgement_observed_clock` records
+when the producer observed the durable acknowledgement. A cut with no new
+command has an empty revision list and a null acknowledgement reading. If a
+submitted operation has an unknown outcome, publication stops at the preceding
+confirmed cut. The reader also accepts complete /1 histories, whose no-submit
+check and acknowledgement observation times are unavailable.
 An issued or revised lease ends within the remaining grid lease, configured
 data-age limit and profile lease. Idle expiry uses the actual servicing time.
 The same scientific revision cannot renew an expired episode.

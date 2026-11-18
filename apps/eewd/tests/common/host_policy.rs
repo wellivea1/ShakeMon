@@ -54,8 +54,23 @@ pub(super) fn policy_selection(root: &Path) -> Result<Value, Box<dyn Error>> {
 #[tokio::test]
 async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Result<(), Box<dyn Error>>
 {
+    run_authored(false).await
+}
+
+#[tokio::test]
+async fn unacknowledged_policy_commit_never_publishes_a_timed_revision()
+-> Result<(), Box<dyn Error>> {
+    run_authored(true).await
+}
+
+async fn run_authored(ack_fault: bool) -> Result<(), Box<dyn Error>> {
     let temporary = TempDir::new()?;
-    let retained = std::env::var_os("EEW_HOST_POLICY_TEST_DIRECTORY").map(std::path::PathBuf::from);
+    let destination = if ack_fault {
+        "EEW_HOST_POLICY_ACK_FAULT_TEST_DIRECTORY"
+    } else {
+        "EEW_HOST_POLICY_TEST_DIRECTORY"
+    };
+    let retained = std::env::var_os(destination).map(std::path::PathBuf::from);
     if let Some(directory) = &retained {
         fs::create_dir(directory)?;
     }
@@ -135,6 +150,10 @@ async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Resul
     let peer = async move {
         let (mut stream, _) = server.accept().await?;
         negotiate(&mut stream).await?;
+        if ack_fault {
+            // Reserve a future ack name after startup, in this fresh private run.
+            fs::create_dir(peer_publication.join("decisions/ack-0002.json"))?;
+        }
         let mut progress = StationDeliveryProgress::default();
         for (s, batch) in frames.chunks(3).enumerate() {
             for frame in batch {
@@ -143,7 +162,7 @@ async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Resul
             if s + 1 < usize::from(SECONDS) {
                 progress.wait(&journal, (s + 1) * 3).await?;
             }
-            if s + 2 == usize::from(SECONDS) {
+            if !ack_fault && s + 2 == usize::from(SECONDS) {
                 wait_for_expiry(&peer_publication).await?;
             }
         }
@@ -171,12 +190,15 @@ async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Resul
     .await?
     .map_err(|e| e.to_string())?;
     let result: Value = serde_json::from_slice(&fs::read(run.join("result.json"))?)?;
+    assert_eq!(result["connections"][0]["read_back_verified_records"], 66);
+    if ack_fault {
+        return check_unacknowledged(&publication, &result);
+    }
     assert_eq!(
         result["verified_observed_policy"]["terminal"], "upstream_closed",
         "{}",
         result["verified_observed_policy"]
     );
-    assert_eq!(result["connections"][0]["read_back_verified_records"], 66);
     let declaration: Value =
         serde_json::from_slice(&fs::read(publication.join("declaration.json"))?)?;
     let config_bytes = fs::read(root.join("policy.json"))?;
@@ -192,6 +214,7 @@ async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Resul
     let mut previous = None;
     let mut actions = Vec::new();
     let mut final_view = None;
+    let mut last_serviced = None;
     let cuts = result["verified_observed_policy"]["cuts"]
         .as_u64()
         .ok_or("cut count")?;
@@ -218,7 +241,23 @@ async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Resul
         }
         let revisions: Vec<DecisionLifecycleRecord> =
             serde_json::from_value(row["decision_revisions"].clone())?;
+        assert_eq!(
+            row["schema_version"],
+            "eew.development-regional.observed-policy-cut/2"
+        );
+        let checked: ClockReading = serde_json::from_value(row["decision_check_clock"].clone())?;
+        let ack: Option<ClockReading> =
+            serde_json::from_value(row["acknowledgement_observed_clock"].clone())?;
+        assert!(last_serviced.is_none_or(|prior| evaluated.monotonic >= prior));
+        assert!(checked.monotonic >= evaluated.monotonic);
+        assert_eq!(ack.is_some(), !revisions.is_empty());
+        if let Some(ack) = ack {
+            assert!(ack.monotonic >= checked.monotonic);
+        }
+        last_serviced = Some(ack.unwrap_or(checked).monotonic);
         for revision in revisions {
+            assert_eq!(revision.generated_at_monotonic, checked.monotonic);
+            assert_eq!(revision.generated_at_utc, checked.utc);
             actions.push(revision.action);
             assert!(revision.generated_at_monotonic >= evaluated.monotonic);
             if !revision.state.is_terminal() {
@@ -271,5 +310,64 @@ async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Resul
         result["verified_observed_policy"]["last_cut_sha256"],
         json!(previous)
     );
+    Ok(())
+}
+
+fn check_unacknowledged(publication: &Path, result: &Value) -> Result<(), Box<dyn Error>> {
+    let summary = &result["verified_observed_policy"];
+    assert_eq!(summary["terminal"], "unconfirmed");
+    assert!(summary["failure"].is_string());
+    assert_eq!(summary["decision_revisions"], 0);
+    assert_eq!(
+        result["verified_station_motion"]["journal_terminal_state"],
+        "closed"
+    );
+    let cuts = summary["cuts"].as_u64().ok_or("confirmed prefix")?;
+    assert!(cuts > 0 && cuts < 512);
+    let mut head = None;
+    for ordinal in 1..=cuts {
+        let bytes = fs::read(publication.join(format!("cut-{ordinal:08}.json")))?;
+        let cut: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(cut["decision_revisions"], json!([]));
+        assert!(
+            cut["decision_check_clock"].is_object()
+                && cut["acknowledgement_observed_clock"].is_null()
+        );
+        assert!(!matches!(
+            cut["trigger"].as_str(),
+            Some("upstream_closed" | "upstream_lost")
+        ));
+        let view: DecisionView = serde_json::from_value(cut["decision_view"].clone())?;
+        assert!(
+            view.recorded_owner()?
+                .ok_or("owner")?
+                .records()
+                .next()
+                .is_none()
+        );
+        assert_eq!(
+            *head.get_or_insert(view.acknowledged_head),
+            view.acknowledged_head
+        );
+        if ordinal == cuts {
+            assert_eq!(
+                summary["last_cut_sha256"],
+                format!("{:x}", Sha256::digest(&bytes))
+            );
+        }
+    }
+    assert!(
+        !publication
+            .join(format!("cut-{:08}.json", cuts + 1))
+            .exists()
+    );
+    let next = head.ok_or("initial head")?.sequence + 1;
+    let stored: Value = serde_json::from_slice(&fs::read(
+        publication
+            .join("decisions/ledger")
+            .join(format!("commit-{next:020}.json")),
+    )?)?;
+    assert_eq!(stored["revisions"][0]["action"], "issue");
+    assert!(publication.join("decisions/ack-0002.json").is_dir());
     Ok(())
 }

@@ -48,6 +48,22 @@ struct Declaration {
     warning_capability: bool,
 }
 
+/// An absent /1 field and an explicit /2 no-submit observation have different meanings.
+#[derive(Clone, Copy, Default)]
+enum CutClock {
+    #[default]
+    Missing,
+    NoReading,
+    At(ClockReading),
+}
+impl<'de> Deserialize<'de> for CutClock {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(Option::<ClockReading>::deserialize(deserializer)?.map_or(Self::NoReading, Self::At))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cut {
@@ -58,6 +74,10 @@ struct Cut {
     trigger: String,
     grid_admission_clock: Option<ClockReading>,
     evaluation_clock: ClockReading,
+    #[serde(default)]
+    decision_check_clock: CutClock,
+    #[serde(default)]
+    acknowledgement_observed_clock: CutClock,
     policy_sha256: Sha256Hex,
     evaluation_sha256: Sha256Hex,
     reference_payload_sha256: Option<Sha256Hex>,
@@ -66,13 +86,60 @@ struct Cut {
     warning_capability: bool,
 }
 
+impl Cut {
+    fn last_service_clock(&self) -> Result<ClockReading> {
+        if self.schema_version == "eew.development-regional.observed-policy-cut/1" {
+            ensure!(
+                matches!(
+                    (
+                        self.decision_check_clock,
+                        self.acknowledgement_observed_clock
+                    ),
+                    (CutClock::Missing, CutClock::Missing)
+                ),
+                "legacy regional decision cut carries unknown service clocks"
+            );
+            return Ok(self.evaluation_clock);
+        }
+        ensure!(
+            self.schema_version == "eew.development-regional.observed-policy-cut/2",
+            "regional decision cut schema differs"
+        );
+        let CutClock::At(checked) = self.decision_check_clock else {
+            anyhow::bail!("regional decision check clock missing");
+        };
+        ensure!(
+            checked.monotonic >= self.evaluation_clock.monotonic,
+            "regional decision check precedes evaluation"
+        );
+        match self.acknowledgement_observed_clock {
+            CutClock::At(ack) => {
+                ensure!(
+                    !self.decision_revisions.is_empty()
+                        && ack.monotonic >= checked.monotonic
+                        && self
+                            .decision_revisions
+                            .iter()
+                            .all(|r| r.generated_at_monotonic == checked.monotonic
+                                && r.generated_at_utc == checked.utc),
+                    "regional decision acknowledgement or original submission stamp differs"
+                );
+                Ok(ack)
+            }
+            CutClock::NoReading if self.decision_revisions.is_empty() => Ok(checked),
+            _ => anyhow::bail!("regional decision acknowledgement clock missing"),
+        }
+    }
+}
+
 pub(super) struct Publication {
     pub sequence: Sequence,
     pub envelope: ProductEnvelope,
 }
 
 struct Acknowledged {
-    clock: ClockReading,
+    last_service_clock: ClockReading,
+    cut_schema: String,
     file_sha256: ContentHash,
     head: DecisionLifecycleLedgerHead,
     checkpoint: ContentHash,
@@ -203,9 +270,10 @@ impl Chain {
             previous.is_none_or(|previous| !previous.finalized),
             "regional decision cut follows confirmed upstream termination"
         );
-        let clock_floor = previous.map_or(self.declaration.started_at, |previous| previous.clock);
+        let last_service_clock = cut.last_service_clock()?;
+        let clock_floor = previous.map_or(self.declaration.started_at, |p| p.last_service_clock);
         ensure!(
-            cut.schema_version == "eew.development-regional.observed-policy-cut/1"
+            previous.is_none_or(|p| p.cut_schema == cut.schema_version)
                 && cut.ordinal == self.next_ordinal
                 && cut.authority == self.declaration.authority
                 && cut.previous_cut_sha256.map(Sha256Hex::content_hash)
@@ -238,6 +306,23 @@ impl Chain {
                 }),
             "regional decision acknowledgement differs or is faulted"
         );
+        if matches!(cut.decision_check_clock, CutClock::At(_)) {
+            let consistent = match (previous, cut.acknowledgement_observed_clock) {
+                (None, CutClock::NoReading) => cut.trigger == "started",
+                (Some(prior), CutClock::NoReading) => {
+                    view.acknowledged_head == prior.head
+                        && view.checkpoint_sha256 == prior.checkpoint
+                }
+                (Some(prior), CutClock::At(_)) => {
+                    prior.head.sequence.checked_add(1) == Some(view.acknowledged_head.sequence)
+                }
+                _ => false,
+            };
+            ensure!(
+                consistent,
+                "regional decision service clocks differ from ledger head progression"
+            );
+        }
         let owner = view
             .recorded_owner()?
             .context("regional decision checkpoint unavailable")?;
@@ -355,7 +440,8 @@ impl Chain {
         };
         envelope.validate()?;
         self.previous = Some(Acknowledged {
-            clock: cut.evaluation_clock,
+            last_service_clock,
+            cut_schema: cut.schema_version,
             file_sha256,
             head: view.acknowledged_head,
             checkpoint: view.checkpoint_sha256,
