@@ -61,11 +61,17 @@ impl DecisionView {
     /// current clock or warning capability is established by this reader.
     pub fn recorded_owner(&self) -> Result<Option<DecisionLifecycleOwner>, BackendDecisionError> {
         let config = self.current_writer.config(self.authority_sha256)?;
-        let expected = if admitted(self.mode, self.current_writer.evidence_class) {
-            DecisionViewScope::Admitted
-        } else {
-            DecisionViewScope::ModeMismatch
-        };
+        // A v1 reader could previously record this combination as a refusal.
+        // Its lack of a checkpoint must remain readable after adding support.
+        let legacy_live_refusal = self.mode == BackendMode::LiveShadow
+            && self.current_writer.evidence_class == EvidenceClass::ComponentOnly
+            && self.scope == DecisionViewScope::ModeMismatch;
+        let expected =
+            if admitted(self.mode, self.current_writer.evidence_class) && !legacy_live_refusal {
+                DecisionViewScope::Admitted
+            } else {
+                DecisionViewScope::ModeMismatch
+            };
         if self.schema_version != DECISION_VIEW_SCHEMA
             || (self.scope != expected
                 && !(expected == DecisionViewScope::Admitted

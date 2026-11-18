@@ -4,7 +4,9 @@ use std::{
 };
 
 use eew_backend::{
-    DEFAULT_MAX_FRAME_BYTES, client_hello, decision::BackendDecision, read_frame, write_frame,
+    DEFAULT_MAX_FRAME_BYTES, client_hello,
+    decision::{BackendDecision, DecisionViewScope},
+    read_frame, write_frame,
 };
 use eew_core::{
     Clock, DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer,
@@ -115,6 +117,10 @@ async fn regional_policy_chain_requires_exact_acknowledged_revisions_and_evidenc
         lease: DurationNanos::from_nanos(100),
     }))?;
     acknowledged(&mut decision).await?;
+    let mut legacy = decision.view(BackendMode::LiveShadow)?;
+    legacy.scope = DecisionViewScope::ModeMismatch;
+    legacy.data = None;
+    assert!(legacy.recorded_owner()?.is_none());
     let cut =
         |owner: &BackendDecision, ordinal: u64, previous: Option<ContentHash>| -> Result<Value> {
             Ok(json!({
