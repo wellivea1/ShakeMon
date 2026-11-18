@@ -181,6 +181,7 @@ fn decode(envelope: &ProductEnvelope) -> Option<Input> {
         source_prediction::FIELD_SCHEMA => {
             let f: SourcePredictionField = serde_json::from_value(envelope.payload.clone()).ok()?;
             (f.validate().is_ok()
+                && f.source.live_timing.is_none()
                 && f.product_id == envelope.product_id.as_str()
                 && u64::from(f.revision) == envelope.revision.get())
             .then(|| Input::Source(Box::new(f)))

@@ -305,6 +305,17 @@ there are no other current sources. Sites outside the declared grid receive
 an explicit unavailable result. These references give conditional arrival
 times and carry no decision or warning authority.
 
+An optional `"verified_source_prediction": {"path": "ABSOLUTE_REQUEST_PATH",
+"sha256": "ORIGINAL_REQUEST_SHA256"}` selects the existing bounded source
+prediction request from [source models](source-models.md). The daemon retains
+the original request in the private primary run directory and writes
+`regional-source-prediction.journal` from the source revisions admitted by
+the regional journal. Each field binds the original source envelope, model
+coefficients and request. It inherits the original monotonic source lease.
+Tentative geometry, a missing compatible Mw and an out-of-scope cell produce
+explicit unavailable results. An expired or withdrawn source closes its
+dependent fields. This experimental forecast track carries no warning authority.
+
 ## Verified cold standby
 
 With `--regional-working-state`, a fresh verified capture can declare one

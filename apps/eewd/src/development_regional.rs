@@ -11,6 +11,7 @@ mod journal_segments;
 mod nowcast;
 mod observed_policy;
 mod site_arrivals;
+mod source_prediction;
 pub use observed_policy::replay_observed_policy;
 mod predecessor;
 pub(crate) mod raw_epochs;
@@ -117,6 +118,8 @@ pub struct RegionalConfig {
     verified_source: Option<SourceSelection>,
     #[serde(default)]
     verified_source_sites: Option<site_arrivals::Selection>,
+    #[serde(default)]
+    verified_source_prediction: Option<source_prediction::Selection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
 }
@@ -2043,6 +2046,15 @@ pub async fn run_with_options(
         .map(site_arrivals::Selection::read)
         .transpose()?;
     ensure!(
+        config.verified_source_prediction.is_none() || source_config.is_some(),
+        "verified source prediction requires a verified regional source"
+    );
+    let source_prediction = config
+        .verified_source_prediction
+        .as_ref()
+        .map(source_prediction::Selection::read)
+        .transpose()?;
+    ensure!(
         predecessor.is_none() || working_retirement,
         "regional predecessor requires native working-state mode"
     );
@@ -2461,6 +2473,7 @@ pub async fn run_with_options(
             has_verified_triplets,
             clock.clone(),
             source_sites,
+            source_prediction,
         )?)
     } else {
         None

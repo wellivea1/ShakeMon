@@ -1,11 +1,16 @@
 //! Source-child publication; no magnitude conversion, observation update or lease renewal.
 use super::error;
 use crate::{BackendError, scenario::ScheduledProduct};
+use eew_core::{Clock, ClockReading};
+use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use eew_products::{
+    grid::Grid,
     source_prediction::{COEFFICIENT_BITS_SHA256, FIELD_SCHEMA, FieldRequest, MODEL_ID},
-    source_v2::SourceRevisionV2,
+    source_v2::{LiveSourceTiming, SourceRevisionV2},
 };
-use eew_protocol::{LineageKind, ProductKind, Sha256Hex};
+use eew_protocol::{
+    Lifecycle, LineageKind, Operation, ProductEnvelope, ProductKind, ProtocolTimestamp, Sha256Hex,
+};
 use sha2::{Digest, Sha256};
 
 pub(super) fn children(
@@ -23,6 +28,16 @@ pub(super) fn children(
             "prediction parent does not match the original source payload",
         ));
     }
+    project(parent, request, source, source_search, intensity_config)
+}
+
+fn project(
+    parent: &ScheduledProduct,
+    request: &FieldRequest,
+    source: &SourceRevisionV2,
+    source_search: &Grid,
+    intensity_config: Option<&eew_products::source_intensity::FieldConfig>,
+) -> Result<Vec<ScheduledProduct>, BackendError> {
     let config = eew_source::ground_motion::resolve_field_config(request, source, source_search)
         .map_err(error)?;
     let source_hash = format!(
@@ -92,6 +107,173 @@ pub(super) fn children(
         output.extend(intensity_child);
     }
     Ok(output)
+}
+
+/// Bounded conditional forecasts over original journal-admitted live source revisions.
+pub struct RegionalPrediction {
+    request: FieldRequest,
+    source_grid: Grid,
+    source_configuration_sha256: String,
+    original_request_sha256: Sha256Hex,
+}
+
+pub struct RegionalPredictionRequest {
+    request: FieldRequest,
+    original_sha256: Sha256Hex,
+}
+
+impl RegionalPredictionRequest {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, BackendError> {
+        let request: FieldRequest = serde_json::from_slice(bytes).map_err(error)?;
+        request.validate_parameters().map_err(error)?;
+        if let Some(grid) = &request.grid {
+            request.on_grid(grid.clone()).validate().map_err(error)?;
+        }
+        Ok(Self {
+            request,
+            original_sha256: Sha256Hex::parse(&format!("{:x}", Sha256::digest(bytes)))
+                .map_err(error)?,
+        })
+    }
+
+    pub fn bind(self, source: &super::live::Summary) -> RegionalPrediction {
+        RegionalPrediction {
+            request: self.request,
+            source_grid: source.config.source.fitting.grid.clone(),
+            source_configuration_sha256: source.configuration_sha256.clone(),
+            original_request_sha256: self.original_sha256,
+        }
+    }
+}
+
+impl RegionalPrediction {
+    pub fn products(
+        &self,
+        envelope: &ProductEnvelope,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>, BackendError> {
+        envelope.validate().map_err(error)?;
+        let source: SourceRevisionV2 =
+            serde_json::from_value(envelope.payload.clone()).map_err(error)?;
+        source.validate().map_err(error)?;
+        let timing = source
+            .live_timing
+            .as_ref()
+            .ok_or_else(|| error("regional forecast source clock absent"))?;
+        if envelope.product_kind != ProductKind::SourceRevision
+            || envelope.payload_schema_version != SourceRevisionV2::LIVE_SCHEMA
+            || envelope.product_id.as_str() != source.product_id
+            || envelope.revision.get() != u64::from(source.revision)
+            || envelope.producer.configuration_sha256.to_hex() != self.source_configuration_sha256
+            || envelope.created_utc.utc() != timing.published_utc
+            || envelope.lifecycle.is_current() != source.lifecycle.may_drive_display()
+            || !source.model_hashes.iter().any(|(name, hash)| {
+                name == "development-consumed-config/1" && hash == &self.source_configuration_sha256
+            })
+        {
+            return Err(error(
+                "regional forecast source identity or configuration differs",
+            ));
+        }
+        let before = clock.now()?;
+        if before.monotonic < timing.published_monotonic {
+            return Err(error(
+                "regional forecast source publication is in the future",
+            ));
+        }
+        if envelope.lifecycle.is_current() && before.monotonic >= timing.expiry_monotonic {
+            return Ok(Vec::new());
+        }
+        let parent = ScheduledProduct {
+            at_ns: 0,
+            operation: Operation::Upsert,
+            envelope: envelope.clone(),
+        };
+        let products = project(&parent, &self.request, &source, &self.source_grid, None)?;
+        let after = clock.now()?;
+        if after.monotonic < before.monotonic {
+            return Err(error("regional forecast clock regressed"));
+        }
+        if envelope.lifecycle.is_current() && after.monotonic >= timing.expiry_monotonic {
+            return Ok(Vec::new());
+        }
+        let remaining = if envelope.lifecycle.is_current() {
+            timing.expiry_monotonic.nanos() - after.monotonic.nanos()
+        } else {
+            0
+        };
+        let expiry = after
+            .utc
+            .utc()
+            .unix_nanos()
+            .checked_add(i64::try_from(remaining).map_err(error)?)
+            .ok_or_else(|| error("regional forecast expiry UTC overflow"))?;
+        let expiry =
+            ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(expiry).map_err(error)?);
+        let mut original =
+            crate::scenario::lineage(LineageKind::Product, envelope.product_id.as_str())?;
+        original.sha256 = Some(
+            Sha256Hex::parse(&format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(envelope).map_err(error)?)
+            ))
+            .map_err(error)?,
+        );
+        let mut request = crate::scenario::lineage(
+            LineageKind::Configuration,
+            "regional-source-prediction-config",
+        )?;
+        request.sha256 = Some(self.original_request_sha256);
+        products
+            .into_iter()
+            .map(|scheduled| {
+                let mut field = scheduled.envelope;
+                field.created_utc = ProtocolTimestamp::from_utc(after.utc.utc());
+                field.effective_utc = field.created_utc;
+                field.expiry_utc = Some(expiry);
+                field.lineage.extend([original.clone(), request.clone()]);
+                field.validate().map_err(error)?;
+                Ok(field)
+            })
+            .collect()
+    }
+}
+
+pub fn regional_expiry(product: &ProductEnvelope) -> Result<MonotonicTimestamp, BackendError> {
+    if product.product_kind != ProductKind::GroundMotionGrid
+        || product.payload_schema_version != FIELD_SCHEMA
+    {
+        return Err(error("regional forecast lease requires a prediction field"));
+    }
+    let timing: LiveSourceTiming =
+        serde_json::from_value(product.payload["source"]["live_timing"].clone()).map_err(error)?;
+    timing.validate().map_err(error)?;
+    Ok(timing.expiry_monotonic)
+}
+
+/// Withdraw confirmed child heads while retaining their exact prior forecast bodies.
+pub fn regional_withdrawals(
+    heads: &[ProductEnvelope],
+    reading: ClockReading,
+    reason: &str,
+) -> Result<Vec<ProductEnvelope>, BackendError> {
+    heads
+        .iter()
+        .map(|head| {
+            let mut withdrawn = head.clone();
+            withdrawn.revision = head
+                .revision
+                .next()
+                .ok_or_else(|| error("regional forecast revision exhausted"))?;
+            withdrawn.lifecycle = Lifecycle::Expired;
+            withdrawn.created_utc = ProtocolTimestamp::from_utc(reading.utc.utc());
+            withdrawn.effective_utc = withdrawn.created_utc;
+            withdrawn.expiry_utc = Some(withdrawn.created_utc);
+            withdrawn.status_reason = Some(reason.to_owned());
+            withdrawn.validate().map_err(error)?;
+            Ok(withdrawn)
+        })
+        .collect()
 }
 
 fn intensity_child(

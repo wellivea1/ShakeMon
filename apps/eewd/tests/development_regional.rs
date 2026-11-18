@@ -3298,12 +3298,32 @@ async fn authored_regional_source_run(
         source_config["source"]["maximum_updates"] = json!(1);
     }
     let source_bytes = serde_json::to_vec(&source_config)?;
-    let source_config = root.path().join("authored-source.json");
-    fs::write(&source_config, &source_bytes)?;
+    let source_path = root.path().join("authored-source.json");
+    fs::write(&source_path, &source_bytes)?;
     descriptor["verified_source"] = json!({
-        "path":source_config,"sha256":format!("{:x}",Sha256::digest(source_bytes)),
+        "path":source_path,"sha256":format!("{:x}",Sha256::digest(source_bytes)),
         "authority":"authored.regional.source.loopback",
     });
+    let forecast_request = if !work_recovery {
+        let mut grid = source_config["source"]["fitting"]["grid"].clone();
+        grid["rows"] = json!(5);
+        grid["columns"] = json!(4);
+        let request = serde_json::to_vec(&json!({
+            "model_id": "boore-atkinson-2008-original-usgs-reference/1", "grid": grid,
+            "region": "western_north_america_active_shallow_crust", "fault_style": "unspecified",
+            "distance_basis": "point_surface_projection_scenario",
+            "reference_site": {"vs30_mps":760.0,"label":"authored uniform rock"},
+            "selected_sa_periods_s": [],
+        }))?;
+        let file = root.path().join("prediction-request.json");
+        fs::write(&file, &request)?;
+        descriptor["verified_source_prediction"] = json!({
+            "path": file, "sha256": format!("{:x}", Sha256::digest(&request)),
+        });
+        Some(request)
+    } else {
+        None
+    };
     let site_config =
         if !work_recovery {
             let site_time =
@@ -3620,6 +3640,18 @@ async fn authored_regional_source_run(
             verify_site_arrival_trajectory(root.path(), source, &rows, config, disjoint_clusters)
         })
         .transpose()?;
+    let forecast_evidence = forecast_request
+        .as_ref()
+        .map(|request| {
+            verify_source_prediction_trajectory(
+                root.path(),
+                source,
+                &rows,
+                request,
+                disjoint_clusters,
+            )
+        })
+        .transpose()?;
     println!(
         "{}",
         json!({
@@ -3631,12 +3663,135 @@ async fn authored_regional_source_run(
             "simultaneous_disjoint_clusters":simultaneous_clusters,
             "other_cluster_survived_provider_loss":other_cluster_survived_loss,
             "site_arrival_evidence":site_evidence,
+            "source_prediction_evidence":forecast_evidence,
             "clock_boundary":"authored receipt UTC and monotonic schedule; actual localhost transport",
             "scripted_loss_monotonic_nanos":scripted_loss_nanos,
             "provider_contacted":false,"warning_capability":false,
         })
     );
     Ok(())
+}
+
+fn verify_source_prediction_trajectory(
+    root: &Path,
+    source: &Value,
+    source_rows: &[Value],
+    request: &[u8],
+    disjoint_clusters: bool,
+) -> Result<Value, Box<dyn Error>> {
+    use eew_protocol::{ProductEnvelope, ProductKind};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let forecasts = &source["predictions"];
+    assert_eq!(forecasts["journal_terminal_state"], "closed");
+    assert!(forecasts["failure"].is_null(), "{forecasts:#}");
+    assert_eq!(forecasts["processing"]["late_active_revisions"], 0);
+    assert_eq!(forecasts["processing"]["late_active_fields"], 0);
+    let run = root.join("runs/a");
+    assert_eq!(
+        fs::read(run.join("regional-source-prediction-config.json"))?,
+        request
+    );
+    let rows = journal_rows(
+        &run.join("regional-source-prediction.jsonl"),
+        &forecasts["journal"],
+        Some(8 * 1024 * 1024),
+    )?;
+    let request_sha = format!("{:x}", Sha256::digest(request));
+    assert_eq!(rows[0]["selection"]["original_request_sha256"], request_sha);
+    let mut originals = BTreeMap::new();
+    let mut lost_sources = BTreeSet::new();
+    for row in source_rows {
+        for raw in row["products"].as_array().into_iter().flatten() {
+            let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
+            if product.product_kind == ProductKind::SourceRevision {
+                if row["withdrawal_trigger"] == "selected_station_generation_changed"
+                    && !product.lifecycle.is_current()
+                {
+                    lost_sources.insert(product.product_id.clone());
+                }
+                originals.insert(
+                    (
+                        product.product_id.as_str().to_owned(),
+                        product.revision.get(),
+                    ),
+                    product,
+                );
+            }
+        }
+    }
+    let mut active = BTreeMap::new();
+    let mut forecast_count = 0;
+    let mut magnitude_refusals = 0;
+    let mut terminal_count = 0;
+    let mut healthy_fields_survived_loss = false;
+    for row in &rows {
+        if row["record_type"] == "native_source_prediction_update" {
+            assert!(row.get("source_dispatch_clock").is_some());
+        }
+        for raw in row["products"].as_array().into_iter().flatten() {
+            let forecast: ProductEnvelope = serde_json::from_value(raw.clone())?;
+            forecast.validate()?;
+            assert_eq!(forecast.product_kind, ProductKind::GroundMotionGrid);
+            let body = &forecast.payload;
+            let parent_body = &body["source"];
+            let key = (
+                parent_body["product_id"]
+                    .as_str()
+                    .ok_or("original source id")?
+                    .to_owned(),
+                parent_body["revision"]
+                    .as_u64()
+                    .ok_or("original source revision")?,
+            );
+            let parent = originals.get(&key).ok_or("original source envelope")?;
+            assert_eq!(parent_body, &parent.payload);
+            let parent_sha = format!("{:x}", Sha256::digest(serde_json::to_vec(parent)?));
+            assert!(forecast.lineage.iter().any(|pin| {
+                pin.id == parent.product_id
+                    && pin.sha256.is_some_and(|sha| sha.to_hex() == parent_sha)
+            }));
+            assert!(forecast.lineage.iter().any(|pin| {
+                pin.id.as_str() == "regional-source-prediction-config"
+                    && pin.sha256.is_some_and(|sha| sha.to_hex() == request_sha)
+            }));
+            assert_eq!(body["warning_capability"], false);
+            let cells = body["cells"].as_array().ok_or("forecast cells")?;
+            assert!(cells.iter().all(|cell| cell["prediction"].is_null()));
+            if forecast.lifecycle.is_current() {
+                assert!(parent.lifecycle.is_current());
+                assert_eq!(forecast.expiry_utc, parent.expiry_utc);
+                forecast_count += 1;
+                magnitude_refusals += cells
+                    .iter()
+                    .filter(|cell| cell["unavailable_reason"] == "incompatible_magnitude")
+                    .count();
+                active.insert(
+                    forecast.product_id,
+                    (forecast.revision, parent.product_id.clone()),
+                );
+            } else {
+                let prior = active
+                    .remove(&forecast.product_id)
+                    .ok_or("prior forecast head")?;
+                assert!(forecast.revision > prior.0);
+                if lost_sources.contains(&parent.product_id) {
+                    healthy_fields_survived_loss |= active
+                        .values()
+                        .any(|(_, source)| source != &parent.product_id);
+                }
+                terminal_count += 1;
+            }
+        }
+    }
+    assert!(forecast_count >= 2 && magnitude_refusals > 0 && terminal_count >= 2);
+    assert!(!disjoint_clusters || healthy_fields_survived_loss);
+    assert!(active.is_empty());
+    Ok(
+        json!({"active_reference_fields":forecast_count,"incompatible_magnitude_cells":magnitude_refusals,
+        "terminal_fields":terminal_count,"predicted_values":0,
+        "healthy_fields_survived_loss":healthy_fields_survived_loss}),
+    )
 }
 
 fn verify_site_arrival_trajectory(

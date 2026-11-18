@@ -9,7 +9,7 @@ use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
 
-use super::{AuthorityClock, SourceSelection, derived, hash, site_arrivals};
+use super::{AuthorityClock, SourceSelection, derived, hash, site_arrivals, source_prediction};
 use std::collections::BTreeMap;
 
 const JOURNAL_NAME: &str = "regional-source.journal";
@@ -30,6 +30,7 @@ pub(super) type Dispatch = derived::Dispatch<Work>;
 pub(super) struct Run {
     source: derived::Run<Source>,
     sites: Option<site_arrivals::Run>,
+    prediction: Option<source_prediction::Run>,
 }
 
 impl Run {
@@ -39,14 +40,25 @@ impl Run {
 
     pub(super) async fn finish(self) -> Value {
         let mut source = self.source.finish().await;
+        let upstream_closed =
+            source["journal_terminal_state"] == "closed" && source["failure"].is_null();
         if let Some(sites) = self.sites {
-            if source["journal_terminal_state"] != "closed" || !source["failure"].is_null() {
+            if !upstream_closed {
                 sites
                     .dispatch
                     .status
                     .fail("regional source upstream unconfirmed or failed");
             }
             source["site_references"] = sites.finish().await;
+        }
+        if let Some(prediction) = self.prediction {
+            if !upstream_closed {
+                prediction
+                    .dispatch
+                    .status
+                    .fail("regional source upstream unconfirmed or failed");
+            }
+            source["predictions"] = prediction.finish().await;
         }
         source
     }
@@ -111,6 +123,7 @@ pub(super) fn start(
     station_scoped: bool,
     clock: Arc<AuthorityClock>,
     sites: Option<site_arrivals::Configuration>,
+    prediction: Option<source_prediction::Configuration>,
 ) -> Result<Run> {
     let mut header = json!({"selection":declaration(selection, bytes)});
     let publisher = if station_scoped {
@@ -133,6 +146,18 @@ pub(super) fn start(
         Publisher::new_regional(&producer, bytes, &selection.authority, started.utc.utc())?
     };
     header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
+    let prediction = prediction
+        .map(|configuration| {
+            source_prediction::start(
+                root,
+                minimum_free_bytes,
+                configuration,
+                &publisher.summary,
+                started,
+                clock.clone(),
+            )
+        })
+        .transpose()?;
     let sites = sites
         .map(|sites| {
             site_arrivals::start(
@@ -152,18 +177,24 @@ pub(super) fn start(
         Source {
             publisher,
             sites: sites.as_ref().map(|run| run.dispatch.clone()),
+            prediction: prediction.as_ref().map(|run| run.dispatch.clone()),
         },
         started,
         clock,
         header,
         None,
     )?;
-    Ok(Run { source, sites })
+    Ok(Run {
+        source,
+        sites,
+        prediction,
+    })
 }
 
 pub(super) struct Source {
     publisher: Publisher,
     sites: Option<site_arrivals::Dispatch>,
+    prediction: Option<source_prediction::Dispatch>,
 }
 
 impl derived::Input for Work {
@@ -232,6 +263,9 @@ impl derived::Track for Source {
         if let Some(sites) = self.sites.take() {
             site_arrivals::offer(&sites, &BTreeMap::new());
         }
+        if let Some(prediction) = self.prediction.take() {
+            source_prediction::upstream_closed(&prediction);
+        }
         Ok(motion::withdrawals(confirmed, reading, reason)?)
     }
 
@@ -248,6 +282,12 @@ impl derived::Track for Source {
     fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
         if let Some(sites) = &self.sites {
             site_arrivals::offer(sites, heads);
+        }
+    }
+
+    fn admitted_batch(&self, products: &[ProductEnvelope]) {
+        if let Some(prediction) = &self.prediction {
+            source_prediction::offer(prediction, products);
         }
     }
 

@@ -107,6 +107,7 @@ pub(super) trait Track: Send + 'static {
         )?))
     }
     fn admitted(&self, _heads: &BTreeMap<OpaqueId, ProductEnvelope>) {}
+    fn admitted_batch(&self, _products: &[ProductEnvelope]) {}
     fn summary(&self) -> Value;
 }
 
@@ -577,6 +578,8 @@ impl<Engine: Track> Worker<Engine> {
             Engine::NAME,
         );
         self.admitted_products += u64::try_from(products.len())?;
+        drop(admission);
+        self.engine.admitted_batch(&products);
         for product in products {
             if product.lifecycle.is_current() {
                 self.heads.insert(product.product_id.clone(), product);
@@ -584,7 +587,6 @@ impl<Engine: Track> Worker<Engine> {
                 self.heads.remove(&product.product_id);
             }
         }
-        drop(admission);
         if has_products {
             self.engine.admitted(&self.heads);
         }

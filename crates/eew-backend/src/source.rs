@@ -3,7 +3,7 @@
 //! header grouping/geometry never enters the fit; neither path qualifies warnings.
 pub mod live;
 mod magnitude;
-mod prediction;
+pub mod prediction;
 mod system;
 use crate::{
     BackendError,
@@ -1735,6 +1735,84 @@ mod tests {
             Some(&intensity_config),
         )?;
         assert_eq!(children.len(), 4);
+        {
+            use eew_products::{
+                source_prediction::SourcePredictionField, source_v2::LiveSourceTiming,
+            };
+
+            let start = UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos)?;
+            let regional = live::Publisher::new_regional(
+                &producer,
+                &serde_json::to_vec(&SystemSourceConfig {
+                    source: config.clone(),
+                    indeterminate_phase: IndeterminatePhasePolicy::Exclude,
+                })?,
+                "authored.mw.projection",
+                start,
+            )?;
+            let request = prediction::RegionalPredictionRequest::from_bytes(&serde_json::to_vec(
+                &prediction_config,
+            )?)?;
+            let projector = request.bind(&regional.summary);
+            let mut source = authored_source.clone();
+            source.schema_version = SourceRevisionV2::LIVE_SCHEMA.to_owned();
+            let (_, recorded_config) = source
+                .model_hashes
+                .iter_mut()
+                .find(|(name, _)| name == "development-consumed-config/1")
+                .ok_or("original source configuration")?;
+            recorded_config.clone_from(&regional.summary.configuration_sha256);
+            let mut live = authored.envelope.clone();
+            let published = live.created_utc.utc();
+            let expiry = live.expiry_utc.ok_or("original cumulative lease")?.utc();
+            let mono = MonotonicTimestamp::from_nanos(authored.at_ns);
+            let end = MonotonicTimestamp::from_nanos(
+                mono.nanos() + u64::try_from(expiry.unix_nanos() - published.unix_nanos())?,
+            );
+            source.live_timing = Some(LiveSourceTiming {
+                fitting_performed: true,
+                session_start_utc: start,
+                fitting_started_utc: published,
+                fitting_started_monotonic: mono,
+                fitting_completed_utc: published,
+                fitting_completed_monotonic: mono,
+                published_utc: published,
+                published_monotonic: mono,
+                expiry_monotonic: end,
+                clock_basis: eew_products::source_v2::LIVE_CLOCK_BASIS.to_owned(),
+                data_age_qualified: false,
+            });
+            live.payload_schema_version = source.schema_version.clone();
+            live.payload = serde_json::to_value(&source)?;
+            let unbound = live.clone();
+            live.producer.configuration_sha256 =
+                eew_protocol::Sha256Hex::parse(&regional.summary.configuration_sha256)?;
+            let at = UtcTimestamp::from_unix_nanos(published.unix_nanos() + 10_000_000)?;
+            let clock = ManualClock::new(
+                ServerReceiptTimestamp::new(at),
+                MonotonicTimestamp::from_nanos(mono.nanos() + 10_000_000),
+            );
+            let projected = projector.products(&live, &clock)?;
+            assert!(projector.products(&unbound, &clock).is_err());
+            assert_eq!(projected.len(), 2);
+            for output in projected {
+                let field: SourcePredictionField = serde_json::from_value(output.payload.clone())?;
+                let matching = children
+                    .iter()
+                    .find(|item| item.envelope.product_id == output.product_id)
+                    .ok_or("existing historical model field")?;
+                let historical: SourcePredictionField =
+                    serde_json::from_value(matching.envelope.payload.clone())?;
+                assert_eq!(field.cells, historical.cells);
+                assert!(field.cells.iter().all(|cell| cell.prediction.is_some()));
+                assert_eq!(field.source, source);
+                assert_eq!(prediction::regional_expiry(&output)?, end);
+                assert_eq!(output.created_utc.utc(), at);
+                assert_eq!(output.expiry_utc, live.expiry_utc);
+            }
+            let at_deadline = ManualClock::new(ServerReceiptTimestamp::new(expiry), end);
+            assert!(projector.products(&live, &at_deadline)?.is_empty());
+        }
         for child in children.iter().filter(|p| {
             p.envelope.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
         }) {
