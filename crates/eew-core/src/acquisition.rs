@@ -167,6 +167,14 @@ pub enum SeedLinkCaptureEvent {
         pending_payload_bytes: u64,
         oldest_pending_nanos: u64,
     },
+    /// Read-ahead pressure with no provisional scientific consumer.
+    VerifiedIntakeWaiting {
+        session_id: String,
+        reason: &'static str,
+        pending_inputs: usize,
+        pending_payload_bytes: u64,
+        oldest_pending_nanos: u64,
+    },
     /// One preflight, periodic, pre-write, or post-write capacity observation.
     StorageHealth {
         phase: &'static str,
@@ -316,6 +324,9 @@ pub struct SeedLinkCaptureSummary {
     /// Local monotonic duration from admission to observed persistence outcome.
     #[serde(skip_serializing_if = "zero_u64")]
     pub maximum_shadow_ack_wait_nanos: u64,
+    /// Selected verified intake. The bound includes the active persistence operation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_intake: Option<VerifiedIntakeSummary>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub durable_resume_sequences: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "zero_u64")]
@@ -344,6 +355,14 @@ pub struct DevelopmentCaptureContext {
     pub maximum_received_frames: u64,
     pub maximum_received_bytes: u64,
     pub received_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct VerifiedIntakeSummary {
+    pub pending_limit: usize,
+    pub maximum_pending: usize,
+    /// Time from read-ahead admission to the observed persistence outcome.
+    pub maximum_ack_wait_nanos: u64,
 }
 
 impl SeedLinkCaptureSummary {
@@ -385,6 +404,7 @@ impl SeedLinkCaptureSummary {
             shadow_pending_limit: None,
             maximum_shadow_pending: 0,
             maximum_shadow_ack_wait_nanos: 0,
+            verified_intake: None,
             durable_resume_sequences: BTreeMap::new(),
             unrouted_captured_frames: 0,
             retained_unproved_overlap_frames: 0,
@@ -418,6 +438,8 @@ pub enum AcquisitionError {
     PersistenceDeadline,
     #[error("provider execution requires an enabled schema-4 development profile")]
     DevelopmentConfigurationRequired,
+    #[error("verified regional capture read-ahead requires at least two configured capture slots")]
+    VerifiedIntakeCapacity,
     #[error(transparent)]
     RegionalConfiguration(#[from] crate::ConfigError),
     #[error("bounded capture frame limit must be between 1 and {maximum}, not {actual}")]
@@ -497,9 +519,15 @@ type NoShadow = fn(
     &crate::InputPersistence,
 );
 
-struct ShadowWindow<H> {
+enum RegionalIntake<H> {
+    Serial,
+    Verified,
+    Shadow(H),
+}
+
+struct CaptureWindow<H> {
     limit: usize,
-    observer: H,
+    provisional: Option<H>,
 }
 
 struct RegionalShadowSink<'a, H> {
@@ -738,7 +766,7 @@ where
     run_seedlink_capture_inner(
         profile,
         pipeline,
-        None::<ShadowWindow<NoShadow>>,
+        None::<CaptureWindow<NoShadow>>,
         clock,
         safety,
         limit,
@@ -775,7 +803,7 @@ where
     run_seedlink_capture_inner(
         profile,
         pipeline,
-        None::<ShadowWindow<NoShadow>>,
+        None::<CaptureWindow<NoShadow>>,
         clock,
         SeedLinkCaptureRunSafety::new(policy, storage_monitor),
         SeedLinkCaptureLimit::continuous(),
@@ -806,7 +834,34 @@ where
         configs,
         format,
         pipeline,
-        None::<NoShadow>,
+        RegionalIntake::<NoShadow>::Serial,
+        clock,
+        storage_monitor,
+        shutdown,
+        observe,
+    )
+    .await
+}
+
+/// Bound finite regional read-ahead by the configured capture slots and policy
+/// reservations. Publish station inputs and advance resume only on a verified
+/// receipt. This executes the existing development provider checks and does
+/// not call a provisional scientific observer.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_development_regional_seedlink_capture_buffered(
+    configs: &[crate::ValidatedConfig],
+    format: crate::DevelopmentSeedLinkFormat,
+    pipeline: &PipelineClient,
+    clock: &dyn Clock,
+    storage_monitor: Arc<dyn CaptureStorageMonitor>,
+    shutdown: watch::Receiver<bool>,
+    observe: impl FnMut(&SeedLinkCaptureEvent),
+) -> Result<SeedLinkCaptureSummary, AcquisitionError> {
+    run_regional_capture(
+        configs,
+        format,
+        pipeline,
+        RegionalIntake::<NoShadow>::Verified,
         clock,
         storage_monitor,
         shutdown,
@@ -846,7 +901,7 @@ where
         configs,
         format,
         pipeline,
-        Some(shadow),
+        RegionalIntake::Shadow(shadow),
         clock,
         storage_monitor,
         shutdown,
@@ -860,7 +915,7 @@ async fn run_regional_capture<H>(
     configs: &[crate::ValidatedConfig],
     format: crate::DevelopmentSeedLinkFormat,
     pipeline: &PipelineClient,
-    shadow: Option<H>,
+    intake: RegionalIntake<H>,
     clock: &dyn Clock,
     storage_monitor: Arc<dyn CaptureStorageMonitor>,
     shutdown: watch::Receiver<bool>,
@@ -878,13 +933,27 @@ where
     let policy = *configs[0]
         .capture_run_policy()
         .ok_or(AcquisitionError::DevelopmentConfigurationRequired)?;
+    let slots = configs[0].channel_capacity();
+    let window = match intake {
+        RegionalIntake::Serial => None,
+        RegionalIntake::Verified => {
+            if slots < 2 {
+                return Err(AcquisitionError::VerifiedIntakeCapacity);
+            }
+            Some(CaptureWindow {
+                limit: slots,
+                provisional: None,
+            })
+        }
+        RegionalIntake::Shadow(observer) => Some(CaptureWindow {
+            limit: slots,
+            provisional: Some(observer),
+        }),
+    };
     run_seedlink_capture_inner(
         &profile,
         pipeline,
-        shadow.map(|observer| ShadowWindow {
-            limit: configs[0].channel_capacity(),
-            observer,
-        }),
+        window,
         clock,
         SeedLinkCaptureRunSafety::new(policy, storage_monitor),
         SeedLinkCaptureLimit::continuous(),
@@ -899,7 +968,7 @@ where
 async fn run_seedlink_capture_inner<F, H>(
     profile: &ValidatedSeedLinkProvider,
     pipeline: &PipelineClient,
-    mut shadow: Option<ShadowWindow<H>>,
+    mut window: Option<CaptureWindow<H>>,
     clock: &dyn Clock,
     safety: SeedLinkCaptureRunSafety,
     limit: SeedLinkCaptureLimit,
@@ -952,6 +1021,16 @@ where
             maximum_received_frames: policy.max_records().saturating_mul(4),
             maximum_received_bytes: policy.max_original_payload_bytes(),
             received_bytes: 0,
+        });
+    }
+    if let Some(window) = &window
+        && window.provisional.is_none()
+    {
+        summary.schema_version = "eew.seedlink.capture.summary/6";
+        summary.verified_intake = Some(VerifiedIntakeSummary {
+            pending_limit: window.limit,
+            maximum_pending: 0,
+            maximum_ack_wait_nanos: 0,
         });
     }
     observe(&SeedLinkCaptureEvent::StorageHealth {
@@ -1080,16 +1159,18 @@ where
             guard: &mut guard,
             observe: &mut observe,
         };
-        let end = match &mut shadow {
+        let end = match &mut window {
             Some(window) if window.limit > 1 => buffered::run(args, pipeline, window).await?,
-            Some(window) => {
-                args.serial(&mut RegionalShadowSink {
-                    capture: pipeline,
-                    observe: &mut window.observer,
-                })
-                .await?
-            }
-            None => args.serial(&mut pipeline.clone()).await?,
+            one => match one.as_mut().and_then(|window| window.provisional.as_mut()) {
+                Some(observe) => {
+                    args.serial(&mut RegionalShadowSink {
+                        capture: pipeline,
+                        observe,
+                    })
+                    .await?
+                }
+                None => args.serial(&mut pipeline.clone()).await?,
+            },
         };
         match end {
             SessionEnd::FrameLimit => {

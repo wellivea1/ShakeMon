@@ -2789,6 +2789,16 @@ async fn wait_for_station_motion(journal: &Path, stations: &[&str]) -> Result<()
 
 #[tokio::test]
 async fn a_station_finishes_before_an_unrelated_provider_stops() -> Result<(), Box<dyn Error>> {
+    check_independent_provider_retirement(false).await
+}
+
+#[tokio::test]
+async fn verified_capture_read_ahead_preserves_regional_checkpoint_and_station_closure()
+-> Result<(), Box<dyn Error>> {
+    check_independent_provider_retirement(true).await
+}
+
+async fn check_independent_provider_retirement(buffered: bool) -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
 
     let root = TempDir::new()?;
@@ -2810,6 +2820,11 @@ async fn a_station_finishes_before_an_unrelated_provider_stops() -> Result<(), B
         "max_duration_millis = 20000",
     )?;
     replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 12000")?;
+    if buffered {
+        let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        config["verified_buffered_capture"] = json!(true);
+        fs::write(&path, serde_json::to_vec(&config)?)?;
+    }
     let journal = root.path().join("runs/a/regional.jsonl");
     let a_journal = journal.clone();
     let a_frames = frames(&[station_a], 2)?;
@@ -2875,6 +2890,7 @@ async fn a_station_finishes_before_an_unrelated_provider_stops() -> Result<(), B
         shutdown,
         eewd::development_regional::RegionalRunOptions {
             working_retirement: true,
+            checkpoint: buffered,
             station_motion: true,
             ..Default::default()
         },
@@ -2893,11 +2909,37 @@ async fn a_station_finishes_before_an_unrelated_provider_stops() -> Result<(), B
             "registered_record_limit"
         );
         assert_eq!(connection["read_back_verified_records"], 6);
+        if buffered {
+            let intake = &connection["acquisition"]["verified_intake"];
+            assert_eq!(intake["pending_limit"], 4);
+            assert!((1..=4).contains(&intake["maximum_pending"].as_u64().ok_or("peak intake")?));
+            assert_eq!(
+                connection["acquisition"]["schema_version"],
+                "eew.seedlink.capture.summary/6"
+            );
+            assert!(
+                connection["acquisition"]
+                    .get("shadow_pending_limit")
+                    .is_none()
+            );
+        }
     }
     for station in result["stations"].as_array().ok_or("stations")? {
         assert_eq!(station["counters"]["processed_records"], 6);
         assert_eq!(station["counters"]["generation_resets"], 0);
         assert_eq!(station["journal_admitted_motion_heads"], 0);
+    }
+    if buffered {
+        assert_eq!(result["verified_buffered_capture"], true);
+        assert_eq!(
+            result["schema_version"],
+            "eew.development-regional.result/5"
+        );
+        assert_eq!(
+            result["closed_progress_witnesses"].as_array().map(Vec::len),
+            Some(2),
+        );
+        assert!(result.get("shadow_dsp").is_none());
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Bounded read-ahead for the explicitly selected finite regional shadow lane.
+//! Bounded read-ahead for explicitly selected finite regional capture modes.
 //! The controller owns one actual writer operation, its FIFO and station cursors.
 //! Network receipt continues within the registered exposure and queue budgets.
 
@@ -21,9 +21,9 @@ use tokio::{
 };
 
 use super::{
-    AcquisitionError, FrameOrder, GuardedAwait, SeedLinkCaptureEvent, SeedLinkCaptureLimit,
-    SeedLinkCaptureSummary, SessionArgs, SessionEnd, ShadowWindow, await_guarded, is_overlap,
-    record_excluded_frame, record_probe_failure, record_skipped, record_storage_check,
+    AcquisitionError, CaptureWindow, FrameOrder, GuardedAwait, SeedLinkCaptureEvent,
+    SeedLinkCaptureLimit, SeedLinkCaptureSummary, SessionArgs, SessionEnd, await_guarded,
+    is_overlap, record_excluded_frame, record_probe_failure, record_skipped, record_storage_check,
     shutdown_requested,
 };
 use crate::{
@@ -45,7 +45,7 @@ struct Intake<'a, S, F, H> {
     shutdown: &'a mut watch::Receiver<bool>,
     summary: &'a mut SeedLinkCaptureSummary,
     observe: &'a mut F,
-    shadow: &'a mut H,
+    provisional: Option<&'a mut H>,
     deadline: Instant,
     policy: ValidatedCaptureRunPolicy,
     frame_limit: SeedLinkCaptureLimit,
@@ -71,7 +71,7 @@ struct Intake<'a, S, F, H> {
 pub(super) async fn run<S, F, H>(
     args: SessionArgs<'_, S, F>,
     pipeline: &PipelineClient,
-    window: &mut ShadowWindow<H>,
+    window: &mut CaptureWindow<H>,
 ) -> Result<SessionEnd, AcquisitionError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -107,7 +107,7 @@ where
         shutdown,
         summary,
         observe,
-        shadow: &mut window.observer,
+        provisional: window.provisional.as_mut(),
         deadline: timers.deadline,
         policy: guard.policy(),
         frame_limit: limit,
@@ -129,8 +129,10 @@ where
         head_admitted: None,
         waiting: None,
     };
-    intake.summary.schema_version = "eew.seedlink.capture.summary/5";
-    intake.summary.shadow_pending_limit = Some(window.limit);
+    if intake.provisional.is_some() {
+        intake.summary.schema_version = "eew.seedlink.capture.summary/5";
+        intake.summary.shadow_pending_limit = Some(window.limit);
+    }
     loop {
         if let Some(error) = intake.failure.take() {
             intake.discard_queue(CaptureRunStopReason::CaptureIntakeStopped)?;
@@ -289,13 +291,26 @@ where
                     let oldest = self
                         .head_admitted
                         .or_else(|| self.queued.front().map(|p| p.admitted));
-                    (self.observe)(&SeedLinkCaptureEvent::ShadowIntakeWaiting {
-                        session_id: self.session_id.as_str().to_owned(),
-                        reason,
-                        pending_inputs: self.outstanding,
-                        pending_payload_bytes: self.payload_bytes,
-                        oldest_pending_nanos: oldest.map_or(0, elapsed_nanos),
-                    });
+                    let session_id = self.session_id.as_str().to_owned();
+                    let oldest_pending_nanos = oldest.map_or(0, elapsed_nanos);
+                    let event = if self.provisional.is_some() {
+                        SeedLinkCaptureEvent::ShadowIntakeWaiting {
+                            session_id,
+                            reason,
+                            pending_inputs: self.outstanding,
+                            pending_payload_bytes: self.payload_bytes,
+                            oldest_pending_nanos,
+                        }
+                    } else {
+                        SeedLinkCaptureEvent::VerifiedIntakeWaiting {
+                            session_id,
+                            reason,
+                            pending_inputs: self.outstanding,
+                            pending_payload_bytes: self.payload_bytes,
+                            oldest_pending_nanos,
+                        }
+                    };
+                    (self.observe)(&event);
                     self.waiting = Some(reason);
                 }
                 return operation.await;
@@ -393,29 +408,38 @@ where
         };
         let slot = self.queued.len();
         self.queued.push_back(packet);
-        let admitted = &self.queued[slot];
-        (self.shadow)(
-            admitted.order.station_key.as_ref(),
-            admitted.order.disposition.as_ref(),
-            &admitted.input,
-            &InputPersistence::Pending,
-        );
-        self.summary.maximum_shadow_pending =
-            self.summary.maximum_shadow_pending.max(self.outstanding);
+        if let Some(observer) = self.provisional.as_mut() {
+            let admitted = &self.queued[slot];
+            observer(
+                admitted.order.station_key.as_ref(),
+                admitted.order.disposition.as_ref(),
+                &admitted.input,
+                &InputPersistence::Pending,
+            );
+            self.summary.maximum_shadow_pending =
+                self.summary.maximum_shadow_pending.max(self.outstanding);
+        }
+        if let Some(intake) = &mut self.summary.verified_intake {
+            intake.maximum_pending = intake.maximum_pending.max(self.outstanding);
+        }
         Ok(())
     }
 
     fn notice(&mut self, packet: &Packet, status: &InputPersistence) {
-        self.summary.maximum_shadow_ack_wait_nanos = self
-            .summary
-            .maximum_shadow_ack_wait_nanos
-            .max(elapsed_nanos(packet.admitted));
-        (self.shadow)(
-            packet.order.station_key.as_ref(),
-            packet.order.disposition.as_ref(),
-            &packet.input,
-            status,
-        );
+        let age = elapsed_nanos(packet.admitted);
+        if let Some(observer) = self.provisional.as_mut() {
+            self.summary.maximum_shadow_ack_wait_nanos =
+                self.summary.maximum_shadow_ack_wait_nanos.max(age);
+            observer(
+                packet.order.station_key.as_ref(),
+                packet.order.disposition.as_ref(),
+                &packet.input,
+                status,
+            );
+        }
+        if let Some(intake) = &mut self.summary.verified_intake {
+            intake.maximum_ack_wait_nanos = intake.maximum_ack_wait_nanos.max(age);
+        }
     }
 
     fn refuse(

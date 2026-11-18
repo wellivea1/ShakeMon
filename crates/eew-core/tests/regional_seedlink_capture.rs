@@ -7,7 +7,7 @@ use eew_capture::{FilesystemCaptureStorage, verify_capture_directory};
 use eew_core::{
     ConfigValidationContext, DevelopmentSeedLinkFormat, GroundworkPipeline, ManualClock,
     SeedLinkCaptureEvent, ValidatedConfig, ValidatedSeedLinkProvider, WaveformObservation,
-    run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
 };
 use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
@@ -540,8 +540,7 @@ async fn check_identity_collision(buffered: bool) -> Result<(), Box<dyn Error>> 
 }
 
 /// The peer withholds subsequent frames until the raw writer is actually in
-/// its first write. The writer can finish only after three inputs reached the
-/// shadow consumer, or a bounded fault timeout makes the test fail.
+/// its first write. The test controls when the writer can confirm that head.
 #[derive(Clone, Copy)]
 enum HeldScenario {
     Drain,
@@ -551,12 +550,16 @@ enum HeldScenario {
     RepeatThenFailure,
     LateWrite,
     ClockFailure,
+    VerifiedCapacityStop,
 }
 
-async fn held_shadow_write(scenario: HeldScenario) -> Result<(), Box<dyn Error>> {
+async fn held_capture_write(scenario: HeldScenario) -> Result<(), Box<dyn Error>> {
     let clock_fault = matches!(scenario, HeldScenario::ClockFailure);
     let late = matches!(scenario, HeldScenario::LateWrite);
-    let stop_after_first = matches!(scenario, HeldScenario::CapacityStop);
+    let stop_after_first = matches!(
+        scenario,
+        HeldScenario::CapacityStop | HeldScenario::VerifiedCapacityStop
+    );
     let fail_write = matches!(
         scenario,
         HeldScenario::WriterFailure | HeldScenario::RepeatThenFailure
@@ -701,6 +704,74 @@ async fn held_shadow_write(scenario: HeldScenario) -> Result<(), Box<dyn Error>>
         failed: std::sync::atomic::AtomicBool::new(false),
     };
     let (_stop, shutdown) = watch::channel(false);
+    let monitor = Arc::new(RawMonitor {
+        raw: raw.clone(),
+        stop_after_first,
+    });
+    if matches!(scenario, HeldScenario::VerifiedCapacityStop) {
+        let mut release = Some(release);
+        let mut captured = Vec::new();
+        let mut excluded = Vec::new();
+        let mut provisional_events = 0;
+        let summary = run_development_regional_seedlink_capture_buffered(
+            &profiles,
+            DevelopmentSeedLinkFormat::MiniSeed3,
+            &lane.client(),
+            &clock,
+            monitor,
+            shutdown,
+            |event| match event {
+                SeedLinkCaptureEvent::VerifiedIntakeWaiting {
+                    reason: "pending_input_limit",
+                    pending_inputs: 4,
+                    ..
+                } if release.is_some() => {
+                    assert!(captured.is_empty());
+                    assert!(raw.list_file_names().is_ok_and(|names| names.is_empty()));
+                    assert!(release.take().is_some_and(|gate| gate.send(()).is_ok()));
+                }
+                SeedLinkCaptureEvent::Captured { wire_sequence, .. } => {
+                    captured.push(*wire_sequence);
+                }
+                SeedLinkCaptureEvent::ExposureExcluded { wire_sequence, .. } => {
+                    excluded.push(*wire_sequence);
+                }
+                SeedLinkCaptureEvent::ShadowIntakeWaiting { .. } => {
+                    provisional_events += 1;
+                }
+                _ => {}
+            },
+        )
+        .await?;
+        peer.await?.map_err(|e| e.to_string())?;
+        lane.shutdown().await?;
+        assert!(release.is_none());
+        assert_eq!(provisional_events, 0);
+        assert_eq!(summary.schema_version, "eew.seedlink.capture.summary/6");
+        assert_eq!(summary.shadow_pending_limit, None);
+        let intake = summary
+            .verified_intake
+            .ok_or("missing verified intake metrics")?;
+        assert_eq!(intake.pending_limit, 4);
+        assert_eq!(intake.maximum_pending, 4);
+        assert!(intake.maximum_ack_wait_nanos > 0);
+        assert_eq!(
+            summary.stop_reason,
+            Some(eew_core::CaptureRunStopReason::CapacityThreshold)
+        );
+        assert_eq!(captured, [1]);
+        // The confirmed head can release one slot before the post-write
+        // capacity check completes.
+        assert!((4..=5).contains(&summary.received_frames));
+        assert_eq!(excluded, (2..=summary.received_frames).collect::<Vec<_>>());
+        assert_eq!(
+            summary.received_frames,
+            summary.captured_frames + summary.excluded_frames
+        );
+        assert_eq!(summary.durable_resume_sequences.get("XF_REG01"), Some(&1));
+        assert_eq!(verify_capture_directory(raw.as_ref())?.len(), 1);
+        return Ok(());
+    }
     let mut pending = Vec::new();
     let mut committed = Vec::new();
     let release = std::cell::RefCell::new(Some(release));
@@ -708,10 +779,6 @@ async fn held_shadow_write(scenario: HeldScenario) -> Result<(), Box<dyn Error>>
     let mut unknown = Vec::new();
     let mut unexpected = None;
     let mut events = Vec::new();
-    let monitor = Arc::new(RawMonitor {
-        raw: raw.clone(),
-        stop_after_first,
-    });
     let result = run_development_regional_seedlink_capture_with_shadow(
         &profiles,
         DevelopmentSeedLinkFormat::MiniSeed3,
@@ -911,41 +978,47 @@ async fn held_shadow_write(scenario: HeldScenario) -> Result<(), Box<dyn Error>>
 #[tokio::test]
 async fn regional_shadow_admits_later_packets_while_the_first_write_is_blocked()
 -> Result<(), Box<dyn Error>> {
-    held_shadow_write(HeldScenario::Drain).await
+    held_capture_write(HeldScenario::Drain).await
+}
+
+#[tokio::test]
+async fn verified_read_ahead_holds_station_admission_until_the_ordered_receipt()
+-> Result<(), Box<dyn Error>> {
+    held_capture_write(HeldScenario::VerifiedCapacityStop).await
 }
 
 #[tokio::test]
 async fn storage_stop_with_pending_input_commits_only_the_confirmed_prefix()
 -> Result<(), Box<dyn Error>> {
-    held_shadow_write(HeldScenario::CapacityStop).await
+    held_capture_write(HeldScenario::CapacityStop).await
 }
 
 #[tokio::test]
 async fn a_failed_writer_withholds_the_staged_suffix_and_preserves_unknown_head()
 -> Result<(), Box<dyn Error>> {
-    held_shadow_write(HeldScenario::WriterFailure).await
+    held_capture_write(HeldScenario::WriterFailure).await
 }
 
 #[tokio::test]
 async fn staged_repetition_waits_for_a_real_receipt_before_skipping() -> Result<(), Box<dyn Error>>
 {
-    held_shadow_write(HeldScenario::Repeat).await
+    held_capture_write(HeldScenario::Repeat).await
 }
 
 #[tokio::test]
 async fn an_unknown_head_never_converts_a_held_repetition_into_a_durable_duplicate()
 -> Result<(), Box<dyn Error>> {
-    held_shadow_write(HeldScenario::RepeatThenFailure).await
+    held_capture_write(HeldScenario::RepeatThenFailure).await
 }
 
 #[tokio::test]
 async fn pending_head_deadline_survives_late_durability_and_excludes_unwritten_suffix()
 -> Result<(), Box<dyn Error>> {
-    held_shadow_write(HeldScenario::LateWrite).await
+    held_capture_write(HeldScenario::LateWrite).await
 }
 
 #[tokio::test]
 async fn a_clock_fault_stops_new_writes_and_survives_head_settlement() -> Result<(), Box<dyn Error>>
 {
-    held_shadow_write(HeldScenario::ClockFailure).await
+    held_capture_write(HeldScenario::ClockFailure).await
 }

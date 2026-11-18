@@ -228,6 +228,21 @@ duplicate success. An unsubscribed wire station is retained with an explicit
 unrouted hash identity, without a physical station, cursor or scientific admission.
 Numerical sequence discontinuity alone does not establish sample loss.
 
+Set `"verified_buffered_capture": true` in the descriptor to read ahead within
+each connection's configured capture capacity. Each original profile must
+provide at least two capture slots. The cap includes one in-flight write and
+the ordered queue behind it. The connection reserves the existing byte and
+record budgets, stamps each complete frame once, and dispatches to stations
+only after durable capture and read-back. A refused staged frame has a
+separate exclusion. An unconfirmed write remains unresolved. This option
+supports confirmed checkpoints and excludes provisional DSP.
+
+The acquisition summary uses `eew.seedlink.capture.summary/6` and records
+`verified_intake` with the configured limit, peak pending inputs and maximum
+monotonic wait for an observed persistence outcome. The capture journal records
+`verified_intake_waiting` with the current count, bytes and oldest pending age
+when the reader pauses at a reservation or slot limit.
+
 Station reference queues have the configured capacity, 1–64, plus at most one
 in-flight record per station. Two science slots run blocking work outside the
 async executor. Each physical station owns its processor, selected input cache,

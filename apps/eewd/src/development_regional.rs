@@ -38,7 +38,7 @@ use eew_core::{
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
     GroundworkPipeline, MAX_CONFIGURATION_BYTES, SeedLinkCaptureEvent, SeedLinkIngressConnection,
     ValidatedConfig, ValidatedSeedLinkProvider, find_repository_root,
-    run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_ingest::{
@@ -83,6 +83,8 @@ pub struct RegionalConfig {
     pub metadata_rights_reference: String,
     pub station_queue_capacity: usize,
     #[serde(default)]
+    verified_buffered_capture: bool,
+    #[serde(default)]
     verified_direct_motion: Option<DirectMotionSelection>,
     #[serde(default)]
     verified_station_assembly: Option<PhysicalAssembly>,
@@ -121,6 +123,7 @@ pub struct Profile {
 struct PreparedConnection {
     id: String,
     configs: Vec<ValidatedConfig>,
+    verified_buffered_capture: bool,
     profile: ValidatedSeedLinkProvider,
     original_profiles: usize,
     diagnostics: Arc<checkpoint::OwnedStorage>,
@@ -1251,6 +1254,10 @@ fn prepare(
     let working_retirement = options.working_retirement;
     validate_shape(config)?;
     ensure!(
+        !config.verified_buffered_capture || !options.shadow_dsp,
+        "verified capture read-ahead excludes provisional regional DSP"
+    );
+    ensure!(
         config.verified_standbys.is_empty()
             || (working_retirement
                 && !options.shadow_dsp
@@ -1307,6 +1314,10 @@ fn prepare(
             originals.push(bytes);
         }
         let profile = ValidatedSeedLinkProvider::multiplexed_development(&configs, config.format)?;
+        ensure!(
+            !config.verified_buffered_capture || configs[0].channel_capacity() >= 2,
+            "verified capture read-ahead requires at least two configured capture slots per connection"
+        );
         ensure!(
             providers.insert(profile.provider_id().as_str().to_owned()),
             "this development consumer permits one pooled connection per provider"
@@ -1443,6 +1454,9 @@ fn prepare(
             start["schema_version"] = json!("eew.development-regional.start/5");
             start["checkpoint_policy"] = json!("cold_confirmed_prefix_unknown_tail_withheld_v1");
         }
+        if config.verified_buffered_capture {
+            start["verified_buffered_capture"] = json!(true);
+        }
         if let Some(selection) = &config.verified_station_assembly {
             start["verified_station_assembly"] = json!(selection);
         }
@@ -1467,6 +1481,7 @@ fn prepare(
         prepared.push(PreparedConnection {
             id,
             configs,
+            verified_buffered_capture: config.verified_buffered_capture,
             profile,
             original_profiles: originals.len(),
             diagnostics,
@@ -1538,6 +1553,17 @@ async fn run_connection(
             |station, sequence, input, persistence| {
                 shadow.observe(&group.id, station, sequence, input, persistence);
             },
+        )
+        .await
+    } else if group.verified_buffered_capture {
+        run_development_regional_seedlink_capture_buffered(
+            &group.configs,
+            format,
+            &pipeline.client(),
+            clock.as_ref(),
+            group.storage.clone(),
+            authority.stop.subscribe(),
+            observe,
         )
         .await
     } else {
@@ -1965,6 +1991,9 @@ pub async fn run_with_options(
         header["segmented_journal"] =
             journal_segments::selection("regional.journal", segment_bytes);
     }
+    if config.verified_buffered_capture {
+        header["verified_buffered_capture"] = json!(true);
+    }
     if let Some(selection) = &config.verified_station_assembly {
         header["verified_station_assembly"] = json!(selection);
     }
@@ -2282,6 +2311,9 @@ pub async fn run_with_options(
         "stopped"
     };
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    if config.verified_buffered_capture {
+        result["verified_buffered_capture"] = json!(true);
+    }
     if let Some(selection) = &config.verified_station_assembly {
         result["verified_station_assembly"] = json!(selection);
     }
