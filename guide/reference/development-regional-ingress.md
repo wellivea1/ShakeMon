@@ -105,6 +105,10 @@ Picks whose original windows have closed are withheld. The worker applies
 within the same rolling monotonic observation window. Each fit also respects
 `fitting.maximum_evaluations` and the existing computation deadline. A budget
 refusal closes this finite source track. Summary counts cover the full run.
+When input fails an availability check, the source summary separates
+pre-reset products, elapsed monotonic processing windows and onset times
+that fall ahead of host UTC or outside the configured onset-age window.
+The onset comparisons use unqualified host UTC and the original onset times.
 The worker drops receiver context when the native station closes the exact
 superseded metadata group. Already admitted source observations retain their
 original metadata pins, and other stations keep their receiver context.

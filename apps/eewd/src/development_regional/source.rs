@@ -187,6 +187,10 @@ impl derived::Track for Source {
     }
 
     fn summary(&self) -> Value {
-        json!(&self.0.summary)
+        let mut summary = json!(&self.0.summary);
+        if let Some(refusals) = self.0.availability_refusals() {
+            summary["input_availability_refusals"] = json!(refusals);
+        }
+        summary
     }
 }

@@ -52,6 +52,21 @@ pub struct Summary {
     pub withdrawn_products: u64,
 }
 
+#[derive(Default, PartialEq, Serialize)]
+pub struct AvailabilityRefusals {
+    before_station_reset: u64,
+    processing_window_elapsed: u64,
+    onset_ahead_of_host_utc: u64,
+    onset_age_at_least_window: u64,
+}
+
+enum AvailabilityRefusal {
+    BeforeStationReset,
+    ProcessingWindowElapsed,
+    OnsetAheadOfHostUtc,
+    OnsetAgeAtLeastWindow,
+}
+
 struct Epoch {
     admitted: AdmittedChannelEpoch,
     registered: ClockReading,
@@ -150,6 +165,7 @@ pub struct Publisher {
     withdrawal_already_published: bool,
     disabled: bool,
     published_heads: BTreeMap<eew_protocol::OpaqueId, ProductEnvelope>,
+    availability_refusals: AvailabilityRefusals,
     pub summary: Summary,
 }
 
@@ -406,6 +422,7 @@ impl Publisher {
             withdrawal_already_published: false,
             disabled: false,
             published_heads: BTreeMap::new(),
+            availability_refusals: AvailabilityRefusals::default(),
             summary,
         })
     }
@@ -476,6 +493,31 @@ impl Publisher {
         self.summary.registered_epochs = self.epochs.len();
     }
 
+    /// Regional diagnostics describe refusals at the configured clock boundary.
+    pub fn availability_refusals(&self) -> Option<&AvailabilityRefusals> {
+        (self.availability_refusals != AvailabilityRefusals::default())
+            .then_some(&self.availability_refusals)
+    }
+
+    fn refuse_availability(&mut self, reason: AvailabilityRefusal) {
+        self.state.output.summary.availability_outside_session += 1;
+        let count = match reason {
+            AvailabilityRefusal::BeforeStationReset => {
+                &mut self.availability_refusals.before_station_reset
+            }
+            AvailabilityRefusal::ProcessingWindowElapsed => {
+                &mut self.availability_refusals.processing_window_elapsed
+            }
+            AvailabilityRefusal::OnsetAheadOfHostUtc => {
+                &mut self.availability_refusals.onset_ahead_of_host_utc
+            }
+            AvailabilityRefusal::OnsetAgeAtLeastWindow => {
+                &mut self.availability_refusals.onset_age_at_least_window
+            }
+        };
+        *count += 1;
+    }
+
     fn admit_pick(
         &mut self,
         product: &ProductEnvelope,
@@ -513,7 +555,7 @@ impl Publisher {
                 .reset_at
                 .is_some_and(|reset| timing.station_processing.adapter_compute.completed_at < reset)
             {
-                self.state.output.summary.availability_outside_session += 1;
+                self.refuse_availability(AvailabilityRefusal::BeforeStationReset);
                 return Ok(None);
             }
             if self
@@ -556,7 +598,7 @@ impl Publisher {
                 self.summary.config.source.observation_window_nanos,
             )?;
             if now.monotonic >= deadline {
-                self.state.output.summary.availability_outside_session += 1;
+                self.refuse_availability(AvailabilityRefusal::ProcessingWindowElapsed);
                 return Ok(None);
             }
             if self.picks.len() >= MAX_PICKS {
@@ -619,11 +661,14 @@ impl Publisher {
             .unix_nanos()
             .checked_sub(pick.onset_utc.unix_nanos())
             .ok_or_else(|| error("source conditional input age overflow"))?;
-        if conditional_age < 0
-            || u64::try_from(conditional_age).map_err(error)?
-                >= self.summary.config.source.observation_window_nanos
+        if conditional_age < 0 {
+            self.refuse_availability(AvailabilityRefusal::OnsetAheadOfHostUtc);
+            return Ok(None);
+        }
+        if u64::try_from(conditional_age).map_err(error)?
+            >= self.summary.config.source.observation_window_nanos
         {
-            self.state.output.summary.availability_outside_session += 1;
+            self.refuse_availability(AvailabilityRefusal::OnsetAgeAtLeastWindow);
             return Ok(None);
         }
         let (phase, assumed) = match pick.family {
@@ -699,7 +744,7 @@ impl Publisher {
             self.summary.config.source.observation_window_nanos,
         )?;
         if now.monotonic >= deadline {
-            self.state.output.summary.availability_outside_session += 1;
+            self.refuse_availability(AvailabilityRefusal::ProcessingWindowElapsed);
             return Ok(None);
         }
         let id = hash.to_hex();
@@ -869,7 +914,7 @@ impl Publisher {
                             .reset_at
                             .is_some_and(|reset| candidate.created_at_monotonic < reset)
                     }) {
-                        self.state.output.summary.availability_outside_session += 1;
+                        self.refuse_availability(AvailabilityRefusal::BeforeStationReset);
                         continue;
                     }
                     if let Some(old) = self.candidates.get(&candidate.candidate_id) {
@@ -1751,6 +1796,30 @@ mod tests {
         assert_eq!(publisher.summary.onsets.p_assessments, 2);
         assert_eq!(publisher.summary.onsets.missing_candidate, 0);
         assert_eq!(publisher.summary.source.metadata_unavailable, 2);
+        assert!(regional.availability_refusals().is_none());
+
+        // A retained waveform can be old in UTC even when the original pick
+        // was just produced on a healthy regional monotonic clock.
+        let window = i64::try_from(regional.summary.config.source.observation_window_nanos)?;
+        let host_now = UtcTimestamp::from_unix_nanos(origin.unix_nanos() + 2 * window)?;
+        let retained_at_host_clock = ManualClock::new(
+            ServerReceiptTimestamp::new(host_now),
+            clock.now()?.monotonic,
+        );
+        let retained = parents(&healthy, &other_configuration, 4)?;
+        assert!(
+            regional
+                .update_station(&healthy, &retained, &retained_at_host_clock)?
+                .is_empty()
+        );
+        let reasons = regional
+            .availability_refusals()
+            .ok_or("onset age refusal")?;
+        assert_eq!(reasons.onset_age_at_least_window, 1);
+        assert_eq!(reasons.processing_window_elapsed, 0);
+        assert_eq!(reasons.before_station_reset, 0);
+        assert_eq!(regional.summary.source.availability_outside_session, 1);
+        assert_eq!(regional.summary.onsets.p_assessments, 2);
 
         let foreign = parents(&affected, &other_configuration, 2)?;
         foreign[1].validate()?;
@@ -1809,6 +1878,11 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(publisher.summary.source.availability_outside_session, 2);
+        let reasons = publisher
+            .availability_refusals()
+            .ok_or("pre-reset refusals")?;
+        assert_eq!(reasons.before_station_reset, 2);
+        assert_eq!(reasons.onset_age_at_least_window, 0);
         assert!(publisher.candidates.contains_key("authority.OTHER.1"));
         assert!(publisher.picks.contains_key(other[1].product_id.as_str()));
         assert!(!publisher.picks.contains_key(late[1].product_id.as_str()));
@@ -1926,6 +2000,11 @@ mod tests {
         );
         assert!(regional.picks.is_empty());
         assert_eq!(regional.summary.source.availability_outside_session, 1);
+        let reasons = regional
+            .availability_refusals()
+            .ok_or("elapsed processing window")?;
+        assert_eq!(reasons.processing_window_elapsed, 1);
+        assert_eq!(reasons.onset_age_at_least_window, 0);
         assert_eq!(regional.summary.source.admitted_observations, 0);
         Ok(())
     }
