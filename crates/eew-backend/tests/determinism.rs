@@ -14,6 +14,7 @@
 
 use std::{error::Error, fs::OpenOptions, io, path::Path};
 
+use eew_backend::scenario::DemoExtent;
 use eew_backend::{BackendService, DURATION_NS};
 use eew_protocol::{
     BuildIdentity, Limits, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
@@ -101,8 +102,8 @@ const fn limits() -> Limits {
     }
 }
 
-fn service() -> Result<BackendService, Box<dyn Error>> {
-    Ok(BackendService::new(
+fn service(extent: DemoExtent) -> Result<BackendService, Box<dyn Error>> {
+    Ok(BackendService::new_with_demo_extent(
         "service.demo.1",
         "epoch.demo.1",
         ProducerIdentity {
@@ -118,6 +119,7 @@ fn service() -> Result<BackendService, Box<dyn Error>> {
         },
         ProtocolTimestamp::parse("2026-08-20T00:00:00Z")?,
         limits(),
+        extent,
     )?)
 }
 
@@ -126,8 +128,8 @@ fn service() -> Result<BackendService, Box<dyn Error>> {
 /// Hashing the deltas rather than the store is deliberate: the deltas are what
 /// a client is told, and two runs that reached the same final state by
 /// different routes would be a difference worth catching.
-fn play_through() -> Result<Playback, Box<dyn Error>> {
-    let mut service = service()?;
+fn play_through(extent: DemoExtent) -> Result<Playback, Box<dyn Error>> {
+    let mut service = service(extent)?;
     let mut journal = Sha256::new();
     journal.update(b"eew.bundled-scenario.journal/3\0");
     let mut journal_entries = Vec::new();
@@ -223,8 +225,8 @@ fn compare_playback(reference: &Playback, actual: &Playback) -> Result<(), Box<d
 
 #[test]
 fn two_runs_of_the_bundled_scenario_agree() -> Result<(), Box<dyn Error>> {
-    let first = play_through()?;
-    let second = play_through()?;
+    let first = play_through(DemoExtent::RegionalV2)?;
+    let second = play_through(DemoExtent::RegionalV2)?;
     assert_eq!(
         first.fingerprints, second.fingerprints,
         "the bundled scenario is not deterministic between runs"
@@ -234,7 +236,7 @@ fn two_runs_of_the_bundled_scenario_agree() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn the_bundled_scenario_matches_its_pinned_reference() -> Result<(), Box<dyn Error>> {
-    let playback = play_through()?;
+    let playback = play_through(DemoExtent::ReferenceV1)?;
     if let Some(path) = std::env::var_os("EEW_BUNDLED_DEMO_TRACE_PATH") {
         // Export before any assertion so every fingerprint and product survives
         // a mismatch. This path is test-only and contains the authored demo.
@@ -287,7 +289,7 @@ fn assert_pinned_fingerprints(fingerprints: &Fingerprints) {
 fn trace_export_preserves_hashed_bytes_and_refuses_overwrite() -> Result<(), Box<dyn Error>> {
     let temporary = tempfile::TempDir::new()?;
     let path = temporary.path().join("diagnostics/playback.json");
-    let playback = play_through()?;
+    let playback = play_through(DemoExtent::RegionalV2)?;
     write_trace(&path, &playback)?;
     let original = std::fs::read(&path)?;
     let trace: serde_json::Value = serde_json::from_slice(&original)?;
@@ -343,7 +345,7 @@ fn trace_export_preserves_hashed_bytes_and_refuses_overwrite() -> Result<(), Box
 #[test]
 fn the_revision_sequence_is_stable_and_every_product_is_first_revision()
 -> Result<(), Box<dyn Error>> {
-    let mut service = service()?;
+    let mut service = service(DemoExtent::RegionalV2)?;
     service.advance_to(DURATION_NS)?;
     for product in service.store().products() {
         // The bundled demo publishes each product once. When it grows a
