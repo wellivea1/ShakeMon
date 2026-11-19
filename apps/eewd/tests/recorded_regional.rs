@@ -473,6 +473,15 @@ fn metadata_retirement_exceeds_the_original_cap_without_resetting_an_independent
 #[test]
 #[ignore = "explicit authored source receiver retirement beyond the original epoch limit"]
 fn source_receiver_epochs_follow_closed_native_metadata_groups() -> Result<(), Box<dyn Error>> {
+    source_receiver_epoch_turnover(false)
+}
+
+#[test]
+fn source_receiver_epochs_remain_bounded_across_station_resets() -> Result<(), Box<dyn Error>> {
+    source_receiver_epoch_turnover(true)
+}
+
+fn source_receiver_epoch_turnover(reset_between_documents: bool) -> Result<(), Box<dyn Error>> {
     use eew_backend::source::live::Publisher;
 
     const DOCUMENTS: u8 = 87;
@@ -497,7 +506,20 @@ fn source_receiver_epochs_follow_closed_native_metadata_groups() -> Result<(), B
     let mut original_witnesses = Vec::new();
     let mut previous_modes_refused = false;
     let mut retired = 0;
+    let resetting_station = SeedLinkStationKey::new("XF", STATIONS[0])?;
+    let mut maximum_retained = 0;
     for second in 0..DOCUMENTS {
+        if reset_between_documents && second > 0 {
+            let cut = clock(u64::from(second) * 1_000_000_000 - 250_000_000)?;
+            let reading = ManualClock::new(cut.utc, cut.monotonic);
+            native.invalidate_connection("a")?;
+            assert!(
+                source
+                    .reset_stations(std::slice::from_ref(&resetting_station), &reading)?
+                    .is_empty()
+            );
+            assert_eq!(source.summary.registered_epochs, 3);
+        }
         let current = snapshot(&metadata("2000", &format!("authored-doc-{second}")))?;
         let cut = clock(u64::from(second) * 1_000_000_000)?;
         let reading = ManualClock::new(cut.utc, cut.monotonic);
@@ -553,11 +575,17 @@ fn source_receiver_epochs_follow_closed_native_metadata_groups() -> Result<(), B
                 retired += 1;
             }
         }
-        assert_eq!(source.summary.registered_epochs, 6);
+        maximum_retained = maximum_retained.max(source.summary.registered_epochs);
     }
+    assert_eq!(maximum_retained, 6);
     assert!(previous_modes_refused);
     assert_eq!(legacy.summary.registered_epochs, 256);
-    assert_eq!(retired, usize::from(DOCUMENTS) - 1);
+    let expected_retirements = if reset_between_documents {
+        0
+    } else {
+        usize::from(DOCUMENTS) - 1
+    };
+    assert_eq!(retired, expected_retirements);
     let end = clock(u64::from(DOCUMENTS) * 1_000_000_000)?;
     let end = ManualClock::new(end.utc, end.monotonic);
     for original in original_witnesses {
