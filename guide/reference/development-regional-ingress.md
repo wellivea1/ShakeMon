@@ -964,8 +964,15 @@ and record the complete file's SHA-256. Start a new observer with
 `--resume-from PRIOR_TRANSCRIPT.jsonl --resume-sha256 PRIOR_TRANSCRIPT_SHA256`
 and a new output path. It restores the last adopted cut for the same signer
 and regional declaration, then authenticates a fresh session. It refuses a
-lower cut or conflicting content at the restored ordinal. If a process stops
-before writing its footer, use the latest closed, pinned transcript you have.
+lower cut or conflicting content at the restored ordinal.
+
+For an interrupted regional observer, retain the exact SHA-256 of the complete
+file bytes and add `--recover-interrupted` to those resume options. The receiver
+rechecks complete signed frames under the pinned public key and the original
+session challenges and receipt clocks. It withholds a final partial row and
+reports its byte count. Resume uses the last authenticated regional cut and
+the same declaration. The earlier transcript stays intact, closure remains
+unconfirmed, and the original decisions keep their recorded lease clocks.
 
 The relay serves up to four local signed receivers. A receiver's disconnect
 releases its slot even while the producer is quiet.

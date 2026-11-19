@@ -32,8 +32,12 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+mod recovery;
+
 const MAX_TRANSCRIPT_BYTES: u64 = 268_435_456;
 const FOOTER_BYTES: usize = 4096;
+const MAX_SESSIONS: u32 = 32;
+const MAX_CONSECUTIVE_RETRIES: u32 = 16;
 
 #[derive(Debug, Args)]
 pub(crate) struct Options {
@@ -52,10 +56,13 @@ pub(crate) struct Options {
     /// Independently retained SHA-256 of the complete previous transcript.
     #[arg(long, requires = "resume_from")]
     resume_sha256: Option<String>,
+    /// Reverify the signed prefix of an interrupted regional transcript before resuming.
+    #[arg(long, requires_all = ["resume_from", "resume_sha256"])]
+    recover_interrupted: bool,
     /// Finish after this many coherent signed snapshots or advancing deltas.
     #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..=4096))]
     maximum_updates: u32,
-    #[arg(long, default_value_t=3, value_parser=clap::value_parser!(u32).range(1..=32))]
+    #[arg(long, default_value_t=3, value_parser=clap::value_parser!(u32).range(1..=i64::from(MAX_SESSIONS)))]
     maximum_sessions: u32,
     #[arg(long,default_value_t=30_000,value_parser=clap::value_parser!(u64).range(100..=600_000))]
     deadline_millis: u64,
@@ -367,6 +374,86 @@ impl LastCut {
         })
     }
 }
+struct SessionReducer {
+    reducer: ClientReducer,
+    identity: Option<(OpaqueId, OpaqueId, BackendMode)>,
+}
+
+impl SessionReducer {
+    fn new() -> Self {
+        Self {
+            reducer: ClientReducer::new(LIMITS),
+            identity: None,
+        }
+    }
+
+    fn mode(&self) -> Result<BackendMode> {
+        self.identity
+            .as_ref()
+            .map(|(_, _, mode)| *mode)
+            .context("missing authenticated server mode")
+    }
+
+    fn apply(
+        &mut self,
+        request: &SignedSessionRequest,
+        message: &LogicalMessage,
+        required_declaration: Option<Sha256Hex>,
+    ) -> Result<Option<LastCut>> {
+        let mut adopted = false;
+        match message {
+            LogicalMessage::ServerHello(hello) if self.identity.is_none() => {
+                hello.validate()?;
+                ensure!(
+                    request.hello.selects(hello)
+                        && hello.selected_protocol_version == PROTOCOL_VERSION,
+                    "unsupported signed server version"
+                );
+                if let Some(expected) = required_declaration {
+                    ensure!(
+                        regional_decision_declaration(hello.mode, &hello.stream_epoch)
+                            .map_err(anyhow::Error::msg)?
+                            == Some(expected),
+                        "signed server differs from the resumed regional declaration"
+                    );
+                }
+                self.identity = Some((
+                    hello.service_instance_id.clone(),
+                    hello.stream_epoch.clone(),
+                    hello.mode,
+                ));
+            }
+            LogicalMessage::Snapshot(snapshot) => {
+                ensure!(
+                    self.identity
+                        .as_ref()
+                        .is_some_and(|(instance, epoch, mode)| instance
+                            == &snapshot.service_instance_id
+                            && epoch == &snapshot.stream_epoch
+                            && *mode == snapshot.mode),
+                    "snapshot differs from authenticated hello"
+                );
+                ensure!(
+                    snapshot.sequence >= self.reducer.applied_sequence(),
+                    "snapshot moved backwards"
+                );
+                self.reducer.apply_snapshot(snapshot)?;
+                adopted = true;
+            }
+            LogicalMessage::Delta(delta) => {
+                let prior = self.reducer.applied_sequence();
+                self.reducer.apply_delta(delta)?;
+                adopted = self.reducer.applied_sequence() != prior;
+            }
+            _ => bail!("unexpected message in read-only signed shadow session"),
+        }
+        let mode = self.mode()?;
+        adopted
+            .then(|| LastCut::read(&self.reducer, mode))
+            .transpose()
+    }
+}
+
 struct Observer<'a> {
     options: &'a Options,
     transcript: Transcript,
@@ -414,8 +501,7 @@ impl Observer<'_> {
             write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES),
         )
         .await??;
-        let mut identity = None;
-        let mut reducer = ClientReducer::new(LIMITS);
+        let mut state = SessionReducer::new();
         let mut expires = self.deadline.min(Instant::now() + Duration::from_secs(5));
         let mut duplicates = 0_u32;
         while self.updates < self.options.maximum_updates {
@@ -433,65 +519,18 @@ impl Observer<'_> {
                 }
                 VerifiedMessage::Duplicate => {
                     duplicates += 1;
-                    ensure!(duplicates <= 16, "consecutive signed retry limit");
+                    ensure!(
+                        duplicates <= MAX_CONSECUTIVE_RETRIES,
+                        "consecutive signed retry limit"
+                    );
                     self.transcript.record(&json!({"record_type":"duplicate","session":self.sessions,"signed_sequence":signed.sequence,
                         "receipt_utc":receipt.utc,"receipt_monotonic":receipt.monotonic}),false)?;
                     continue;
                 }
             };
-            let mut adopted = false;
-            match &message {
-                LogicalMessage::ServerHello(hello) if identity.is_none() => {
-                    hello.validate()?;
-                    ensure!(
-                        request.hello.selects(hello)
-                            && hello.selected_protocol_version == PROTOCOL_VERSION,
-                        "unsupported signed server version"
-                    );
-                    if let Some(expected) = self.resume_declaration {
-                        ensure!(
-                            regional_decision_declaration(hello.mode, &hello.stream_epoch)
-                                .map_err(anyhow::Error::msg)?
-                                == Some(expected),
-                            "signed server differs from the resumed regional declaration"
-                        );
-                    }
-                    identity = Some((
-                        hello.service_instance_id.clone(),
-                        hello.stream_epoch.clone(),
-                        hello.mode,
-                    ));
-                }
-                LogicalMessage::Snapshot(snapshot) => {
-                    ensure!(
-                        identity
-                            .as_ref()
-                            .is_some_and(|(instance, epoch, mode)| instance
-                                == &snapshot.service_instance_id
-                                && epoch == &snapshot.stream_epoch
-                                && *mode == snapshot.mode),
-                        "snapshot differs from authenticated hello"
-                    );
-                    ensure!(
-                        snapshot.sequence >= reducer.applied_sequence(),
-                        "snapshot moved backwards"
-                    );
-                    reducer.apply_snapshot(snapshot)?;
-                    adopted = true;
-                }
-                LogicalMessage::Delta(delta) => {
-                    let prior = reducer.applied_sequence();
-                    reducer.apply_delta(delta)?;
-                    adopted = reducer.applied_sequence() != prior;
-                }
-                _ => bail!("unexpected message in read-only signed shadow session"),
-            }
-            let (_, _, mode) = identity
-                .as_ref()
-                .context("missing authenticated server mode")?;
-            let next_cut = adopted
-                .then(|| LastCut::read(&reducer, *mode))
-                .transpose()?;
+            let next_cut = state.apply(&request, &message, self.resume_declaration)?;
+            let adopted = next_cut.is_some();
+            let mode = state.mode()?;
             let relation = next_cut
                 .as_ref()
                 .map(|cut| {
@@ -502,12 +541,12 @@ impl Observer<'_> {
                 })
                 .transpose()?;
             let decisions = if adopted {
-                decision_cut(&reducer)?
+                decision_cut(&state.reducer)?
             } else {
                 Vec::new()
             };
             let owner = if adopted {
-                acknowledged_decision_cut(&reducer, *mode)?
+                acknowledged_decision_cut(&state.reducer, mode)?
             } else {
                 None
             };
@@ -522,7 +561,7 @@ impl Observer<'_> {
                 .min(Instant::now() + Duration::from_nanos(remaining));
             let mut row = json!({"record_type":"authenticated_message","session":self.sessions,
                 "receipt_utc":receipt.utc, "receipt_monotonic":receipt.monotonic,"admission_utc":completed.utc,
-                "admission_monotonic":completed.monotonic,"wire":signed,"adopted":adopted,"logical_sequence":reducer.applied_sequence(),
+                "admission_monotonic":completed.monotonic,"wire":signed,"adopted":adopted,"logical_sequence":state.reducer.applied_sequence(),
                 "continuity":relation,"recorded_policy":decisions});
             if let Some(owner) = owner {
                 row["acknowledged_decision"] = owner;
@@ -545,12 +584,14 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
         .map(Sha256Hex::parse)
         .transpose()
         .map_err(anyhow::Error::msg)?;
-    let last_cut = options
-        .resume_from
-        .as_deref()
-        .zip(resume_sha256)
-        .map(|(path, expected)| resume_cut(path, expected, pin.identity()))
-        .transpose()?;
+    let (last_cut, recovered_prefix) = match options.resume_from.as_deref().zip(resume_sha256) {
+        Some((path, expected)) if options.recover_interrupted => {
+            let (cut, summary) = recovery::read_prefix(path, expected, &pin)?;
+            (Some(cut), Some(summary))
+        }
+        Some((path, expected)) => (Some(resume_cut(path, expected, pin.identity())?), None),
+        None => (None, None),
+    };
     let resume_declaration = last_cut.as_ref().and_then(|cut| cut.regional_declaration);
     let endpoint = match &options.endpoint {
         Some(endpoint) => endpoint.clone(),
@@ -588,6 +629,9 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
         "warning_capability":false,"protective_action_capability":false});
     if let Some(expected) = resume_sha256 {
         started["resumed_transcript_sha256"] = json!(expected);
+    }
+    if let Some(summary) = recovered_prefix {
+        started["recovered_interrupted_prefix"] = serde_json::to_value(summary)?;
     }
     observer.transcript.record(&started, false)?;
     let mut last_error = None;
