@@ -180,6 +180,58 @@ async fn publication_verifies_both_durable_objects_without_taking_writer_lock()
 }
 
 #[tokio::test]
+async fn terminal_prune_publication_binds_exact_stamped_command_and_preserves_allocator()
+-> Result<(), Box<dyn Error>> {
+    use eew_protocol::BackendMode;
+
+    let temp = TempDir::new()?;
+    let root = temp.path().join("decisions");
+    let time = clock(10)?;
+    let mut manager =
+        BackendDecision::open_or_create(&root, settings(), digest(1), digest(2), time.clone())?;
+    manager.submit(issue())?;
+    let original = completed(&mut manager).await?.revisions[0].identity;
+    time.advance(DurationNanos::from_nanos(100))?;
+    manager.submit(DecisionLifecycleCommand::ExpireDue)?;
+    let terminal = completed(&mut manager).await?.revisions[0].identity;
+    let preceding = manager.head();
+    let old = retained(&root)?;
+    let at = time.now()?;
+    manager.submit(DecisionLifecycleCommand::PruneTerminal { expected: terminal })?;
+    assert!(completed(&mut manager).await?.revisions.is_empty());
+    let pruned = manager.view(BackendMode::OfflineDemo)?;
+
+    BackendDecision::verify_fresh_terminal_prune(&root, &pruned, preceding, terminal, at)?;
+    assert!(
+        BackendDecision::verify_fresh_terminal_prune(&root, &pruned, preceding, original, at)
+            .is_err()
+    );
+    time.advance(DurationNanos::from_nanos(1))?;
+    assert!(
+        BackendDecision::verify_fresh_terminal_prune(
+            &root,
+            &pruned,
+            preceding,
+            terminal,
+            time.now()?
+        )
+        .is_err()
+    );
+    let owner = pruned.recorded_owner()?.ok_or("pruned checkpoint")?;
+    assert!(owner.record(original.decision_id).is_none());
+    assert_eq!(
+        owner.next_decision_sequence(),
+        original.decision_id.sequence + 1
+    );
+    manager.submit(issue())?;
+    let next = completed(&mut manager).await?.revisions[0].identity;
+    assert_eq!(next.decision_id.sequence, owner.next_decision_sequence());
+    assert_retained(&old)?;
+    manager.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn acknowledgement_failure_holds_cache_then_verified_reopen_adopts_tail()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;

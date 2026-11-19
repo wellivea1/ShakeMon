@@ -4,10 +4,11 @@
 use eew_capture::ImmutableObjectWriter;
 pub use eew_core::DecisionLifecycleRecord;
 use eew_core::{
-    Clock, DecisionLifecycleCommand, DecisionLifecycleCommitReceipt, DecisionLifecycleLedger,
-    DecisionLifecycleLedgerConfig, DecisionLifecycleLedgerError, DecisionLifecycleLedgerHead,
-    DecisionLifecycleLedgerLimits, DecisionLifecycleLedgerSnapshot, DecisionLifecycleLedgerWorker,
-    DecisionLifecycleLimits, DecisionLifecycleOwner, DecisionLifecycleProducer,
+    Clock, ClockReading, DecisionLifecycleCommand, DecisionLifecycleCommitReceipt,
+    DecisionLifecycleLedger, DecisionLifecycleLedgerConfig, DecisionLifecycleLedgerError,
+    DecisionLifecycleLedgerHead, DecisionLifecycleLedgerLimits, DecisionLifecycleLedgerSnapshot,
+    DecisionLifecycleLedgerWorker, DecisionLifecycleLimits, DecisionLifecycleOwner,
+    DecisionLifecycleProducer, DecisionLifecycleRef,
 };
 use eew_domain::{ContentHash, EvidenceClass};
 use serde::{Deserialize, Serialize};
@@ -431,6 +432,43 @@ impl BackendDecision {
         previous: Option<DecisionLifecycleLedgerHead>,
         revisions: &[DecisionLifecycleRecord],
     ) -> Result<(), BackendDecisionError> {
+        let (root, previous_head) = Self::verify_publication_acknowledgement(root, view, previous)?;
+        DecisionLifecycleLedger::verify_publication_commit(
+            &root.join("ledger"),
+            previous_head,
+            view.acknowledged_head,
+            view.checkpoint_sha256,
+            revisions,
+        )?;
+        Ok(())
+    }
+
+    /// Verify a durable terminal-prune acknowledgement and its exact stamped command.
+    pub fn verify_fresh_terminal_prune(
+        root: &Path,
+        view: &DecisionView,
+        previous: DecisionLifecycleLedgerHead,
+        expected: DecisionLifecycleRef,
+        checked_at: ClockReading,
+    ) -> Result<(), BackendDecisionError> {
+        let (root, previous_head) =
+            Self::verify_publication_acknowledgement(root, view, Some(previous))?;
+        DecisionLifecycleLedger::verify_publication_terminal_prune(
+            &root.join("ledger"),
+            previous_head,
+            view.acknowledged_head,
+            view.checkpoint_sha256,
+            expected,
+            checked_at,
+        )?;
+        Ok(())
+    }
+
+    fn verify_publication_acknowledgement(
+        root: &Path,
+        view: &DecisionView,
+        previous: Option<DecisionLifecycleLedgerHead>,
+    ) -> Result<(PathBuf, DecisionLifecycleLedgerHead), BackendDecisionError> {
         let root = resolve_root(root)?;
         let registration = read_registration(&root)?;
         let registration_bytes =
@@ -463,14 +501,7 @@ impl BackendDecision {
         if bytes != serde_json::to_vec(&expected).map_err(DecisionLifecycleLedgerError::from)? {
             return Err(BackendDecisionError::InvalidControl);
         }
-        DecisionLifecycleLedger::verify_publication_commit(
-            &root.join("ledger"),
-            previous_head,
-            head,
-            view.checkpoint_sha256,
-            revisions,
-        )?;
-        Ok(())
+        Ok((root, previous_head))
     }
 
     pub fn read_snapshot(

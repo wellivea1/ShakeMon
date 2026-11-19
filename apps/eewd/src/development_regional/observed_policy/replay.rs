@@ -1,7 +1,8 @@
 //! Replay only a completed, admitted grid-to-policy history. The original
 //! producer identity is an input to canonical serialization in temporary storage.
 use super::{
-    AuthorityClock, DIRECTORY, MAX_CUTS, MAX_OBJECT, MAX_PUBLICATION, PolicyOrigin, Worker, digest,
+    AuthorityClock, CutControl, DIRECTORY, MAX_CUTS, MAX_OBJECT, MAX_PUBLICATION, PolicyOrigin,
+    Worker, digest,
 };
 use crate::development_regional::{
     Authority, JournalSummary, MAX_RESULT_BYTES, derived, journal_segments, nowcast,
@@ -10,12 +11,12 @@ use crate::{
     recorded_regional::read_bounded,
     regional_policy_publication::{
         EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
-        PublicationEpochs, validate_publication_epochs,
+        PublicationEpochs, TERMINAL_PRUNE_TRIGGER, validate_publication_epochs,
     },
 };
 use anyhow::{Context, Result, ensure};
 use eew_backend::{decision::BackendDecision, site::policy::HostObservedPolicy};
-use eew_core::{Clock, ClockError, ClockReading};
+use eew_core::{Clock, ClockError, ClockReading, DecisionLifecycleRef};
 use eew_domain::ContentHash;
 use eew_protocol::{OpaqueId, ProductEnvelope, ProductKind, Sha256Hex};
 use serde::Deserialize;
@@ -36,6 +37,8 @@ struct CompletedPolicy {
     discarded_accepted_batches: usize,
     #[serde(default)]
     omitted_grid_batches: usize,
+    #[serde(default)]
+    terminal_prunes: usize,
     unprocessed_accepted_batches: usize,
     cuts: usize,
     decision_revisions: usize,
@@ -62,6 +65,7 @@ struct OriginalCut {
     trigger: String,
     grid_admission_clock: Option<ClockReading>,
     grid_input_gap: Option<GridInputGap>,
+    terminal_prune: Option<DecisionLifecycleRef>,
     evaluation_clock: ClockReading,
     decision_check_clock: ClockReading,
     acknowledgement_observed_clock: Option<ClockReading>,
@@ -107,10 +111,20 @@ impl Schedule {
         ensure!(
             cut.trigger == trigger
                 && (trigger == "grid") == cut.grid_admission_clock.is_some()
-                && (trigger == GRID_INPUT_GAP_TRIGGER) == cut.grid_input_gap.is_some(),
+                && (trigger == GRID_INPUT_GAP_TRIGGER) == cut.grid_input_gap.is_some()
+                && (trigger == TERMINAL_PRUNE_TRIGGER) == cut.terminal_prune.is_some(),
             "unexpected policy trigger or admission clock at cut {}",
             cut.ordinal
         );
+        let control = if let Some(pruned) = cut.terminal_prune {
+            ensure!(
+                self.worker.terminal_at_capacity()? == Some(pruned),
+                "recorded terminal prune does not match the oldest terminal decision at capacity"
+            );
+            Some(CutControl::TerminalPrune(pruned))
+        } else {
+            cut.grid_input_gap.map(CutControl::GridGap)
+        };
         self.times.supply(
             [cut.evaluation_clock, cut.decision_check_clock]
                 .into_iter()
@@ -118,12 +132,7 @@ impl Schedule {
         )?;
         let retry = self
             .worker
-            .cut(
-                trigger,
-                parents,
-                cut.grid_admission_clock,
-                cut.grid_input_gap,
-            )
+            .cut(trigger, parents, cut.grid_admission_clock, control)
             .with_context(|| format!("reproduce policy cut {}", cut.ordinal))?;
         self.times.supply([])?;
         ensure!(
@@ -185,6 +194,15 @@ impl Schedule {
             );
             self.omitted_grids += 1;
             return Ok(false);
+        }
+        if let Some((cut, _)) = self.pending.front()
+            && cut.trigger == TERMINAL_PRUNE_TRIGGER
+        {
+            ensure!(
+                grid_publication.monotonic <= cut.evaluation_clock.monotonic,
+                "terminal prune predates its queued grid"
+            );
+            self.run_cut(TERMINAL_PRUNE_TRIGGER, &[])?;
         }
         let admission = self
             .pending
@@ -511,6 +529,9 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     if completed.omitted_grid_batches > 0 {
         report["omitted_grid_batches"] = json!(completed.omitted_grid_batches);
     }
+    if completed.terminal_prunes > 0 {
+        report["terminal_prunes"] = json!(completed.terminal_prunes);
+    }
     Ok(report)
 }
 
@@ -539,7 +560,8 @@ fn compare_replay(
             && schedule
                 .gap_end
                 .is_none_or(|(end, _)| schedule.grid_ordinal == end - 1)
-            && schedule.worker.revisions == completed.decision_revisions,
+            && schedule.worker.revisions == completed.decision_revisions
+            && schedule.worker.terminal_prunes == completed.terminal_prunes,
         "stopped policy accounting differs"
     );
 

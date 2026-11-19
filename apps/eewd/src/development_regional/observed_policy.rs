@@ -11,7 +11,7 @@ use crate::{
     recorded_regional::read_bounded,
     regional_policy_publication::{
         EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
-        MAX_CUTS_PER_EPOCH, PublicationEpochs, recovery,
+        MAX_CUTS_PER_EPOCH, PublicationEpochs, TERMINAL_PRUNE_TRIGGER, recovery,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -23,6 +23,7 @@ use eew_capture::ImmutableObjectWriter;
 use eew_core::{
     Clock, ClockReading, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DecisionAction, DecisionBasis,
     DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer, DecisionLifecycleRecord,
+    DecisionLifecycleRef,
 };
 use eew_domain::{ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp};
 use eew_protocol::{BackendMode, ProductEnvelope};
@@ -165,9 +166,16 @@ struct Worker {
     revisions: usize,
     processed_batches: u64,
     omitted_grid_batches: u64,
+    terminal_prunes: usize,
     terminal: Arc<AtomicU8>,
     status: Arc<derived::Status>,
 }
+#[derive(Clone, Copy)]
+enum CutControl {
+    GridGap(GridInputGap),
+    TerminalPrune(DecisionLifecycleRef),
+}
+
 struct PolicyOrigin<'a> {
     authority: &'a str,
     original: &'a [u8],
@@ -271,6 +279,7 @@ impl Worker {
             revisions: 0,
             processed_batches: 0,
             omitted_grid_batches: 0,
+            terminal_prunes: 0,
             terminal: Arc::new(AtomicU8::new(UPSTREAM_PENDING)),
             status,
         };
@@ -298,12 +307,23 @@ impl Worker {
         self.live()
             .is_some_and(|record| record.expires_at_monotonic <= at.monotonic)
     }
+    fn terminal_at_capacity(&self) -> Result<Option<DecisionLifecycleRef>> {
+        let mut records = self.decisions.records();
+        if records.len() < self.decisions.settings().max_decisions {
+            return Ok(None);
+        }
+        let terminal = records
+            .find(|record| record.state.is_terminal())
+            .context("no terminal observed decision at the working capacity")?;
+        Ok(Some(terminal.identity))
+    }
+
     fn cut(
         &mut self,
         trigger: &str,
         parents: &[ProductEnvelope],
         admitted: Option<ClockReading>,
-        gap: Option<GridInputGap>,
+        control: Option<CutControl>,
     ) -> Result<bool> {
         let ordinal = self.ordinal + 1;
         let maximum = self
@@ -362,16 +382,22 @@ impl Worker {
         if trigger == "grid" && self.upstream_lost() {
             return Ok(false);
         }
-        let (decision_check_clock, acknowledgement_observed_clock, revisions) =
-            acknowledged(&mut self.decisions, self.clock.as_ref(), |at| {
-                command(at, &evaluation, live.as_ref(), basis, level, changed)
-            })?;
+        let (decision_check_clock, acknowledgement_observed_clock, revisions) = acknowledged(
+            &mut self.decisions,
+            self.clock.as_ref(),
+            |at| match control {
+                Some(CutControl::TerminalPrune(expected)) => {
+                    Some(DecisionLifecycleCommand::PruneTerminal { expected })
+                }
+                _ => command(at, &evaluation, live.as_ref(), basis, level, changed),
+            },
+        )?;
         // A previous episode can expire while this grid's evidence is on disk.
         // Publish that acknowledgement first, then reassess the still-unconsumed grid.
         let retry_grid = trigger == "grid"
             && changed
             && revisions.iter().any(|r| r.action == DecisionAction::Expire);
-        if trigger != "lease_expiry" && !retry_grid {
+        if trigger != "lease_expiry" && trigger != TERMINAL_PRUNE_TRIGGER && !retry_grid {
             self.last_parent = evaluation.parent_payload_sha256;
         }
         let view = self.decisions.view(BackendMode::LiveShadow)?;
@@ -387,8 +413,18 @@ impl Worker {
             "evaluation_sha256":evaluation_hash.to_hex(),"reference_payload_sha256":reference_hash.to_hex(),
             "decision_view":view,"decision_revisions":revisions,"warning_capability":false
         });
-        if let Some(gap) = gap {
-            cut["grid_input_gap"] = serde_json::to_value(gap)?;
+        match control {
+            Some(CutControl::GridGap(gap)) => {
+                cut["grid_input_gap"] = serde_json::to_value(gap)?;
+            }
+            Some(CutControl::TerminalPrune(expected)) => {
+                ensure!(
+                    revisions.is_empty(),
+                    "terminal prune produced a decision revision"
+                );
+                cut["terminal_prune"] = serde_json::to_value(expected)?;
+            }
+            None => {}
         }
         let bytes = serde_json::to_vec(&cut)?;
         self.cut_store()
@@ -396,6 +432,7 @@ impl Worker {
         self.previous = Some(digest(&bytes).to_hex());
         self.ordinal = ordinal;
         self.revisions += revisions.len();
+        self.terminal_prunes += usize::from(trigger == TERMINAL_PRUNE_TRIGGER);
         Ok(retry_grid)
     }
     fn process(&mut self, inputs: &Inbox) -> Result<&'static str> {
@@ -412,6 +449,14 @@ impl Worker {
             // finishes. Drain accepted work before publishing a normal closure.
             match inputs.receive(&self.terminal)? {
                 inbox::Work::Grid(batch) => {
+                    if let Some(terminal) = self.terminal_at_capacity()? {
+                        self.cut(
+                            TERMINAL_PRUNE_TRIGGER,
+                            &[],
+                            None,
+                            Some(CutControl::TerminalPrune(terminal)),
+                        )?;
+                    }
                     if self.cut("grid", &batch.parents, Some(batch.offered_at), None)?
                         && !self.upstream_lost()
                     {
@@ -421,7 +466,12 @@ impl Worker {
                 }
                 inbox::Work::Gap(gap) => {
                     gap.end()?;
-                    self.cut(GRID_INPUT_GAP_TRIGGER, &[], None, Some(gap))?;
+                    self.cut(
+                        GRID_INPUT_GAP_TRIGGER,
+                        &[],
+                        None,
+                        Some(CutControl::GridGap(gap)),
+                    )?;
                     self.omitted_grid_batches += gap.omitted_grids;
                 }
                 inbox::Work::Idle => {}
@@ -621,6 +671,9 @@ impl Run {
                 });
                 if worker.omitted_grid_batches > 0 {
                     summary["omitted_grid_batches"] = json!(worker.omitted_grid_batches);
+                }
+                if worker.terminal_prunes > 0 {
+                    summary["terminal_prunes"] = json!(worker.terminal_prunes);
                 }
                 if let Some(hash) = recovery_hash {
                     summary["clock_recovery_sha256"] = json!(hash.to_hex());
