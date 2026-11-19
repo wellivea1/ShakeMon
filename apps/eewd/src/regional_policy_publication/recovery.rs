@@ -229,25 +229,6 @@ impl Predecessor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_live_publication_blocks_clock_retirement_across_ledger_segments() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        assert!(stopped_predecessor_guard(root.path())?.is_none());
-        let writer = reserve_live_writer(root.path())?;
-        assert!(stopped_predecessor_guard(root.path()).is_err());
-        drop(writer);
-        let stopped = stopped_predecessor_guard(root.path())?.context("missing writer lock")?;
-        assert!(stopped_predecessor_guard(root.path()).is_err());
-        drop(stopped);
-        assert!(stopped_predecessor_guard(root.path())?.is_some());
-        Ok(())
-    }
-}
-
 impl Retirement {
     /// Published /1 retirement artifacts keep their original signed envelope.
     #[must_use]
@@ -288,6 +269,25 @@ impl Retirement {
             &self.decision_view,
             &decision_ledger_predecessors(&publication.join(STAGED_ANCESTORS), generation),
         )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_publication_blocks_clock_retirement_across_ledger_segments() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(stopped_predecessor_guard(root.path())?.is_none());
+        let writer = reserve_live_writer(root.path())?;
+        assert!(stopped_predecessor_guard(root.path()).is_err());
+        drop(writer);
+        let stopped = stopped_predecessor_guard(root.path())?.context("missing writer lock")?;
+        assert!(stopped_predecessor_guard(root.path()).is_err());
+        drop(stopped);
+        assert!(stopped_predecessor_guard(root.path())?.is_some());
         Ok(())
     }
 }
