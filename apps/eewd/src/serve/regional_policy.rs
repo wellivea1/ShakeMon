@@ -30,7 +30,7 @@ use tokio::{
     time::timeout,
 };
 
-use self::custody::{Chain, Publication};
+use self::custody::{Chain, Publication, retired_cut};
 use super::recorded_policy_relay::{send, wait_for_observer_close};
 
 const READ_INTERVAL: Duration = Duration::from_millis(50);
@@ -63,8 +63,9 @@ impl Stream {
         Ok(())
     }
 
-    async fn tail(&self, mut chain: Chain) -> Result<()> {
+    async fn tail(&self, mut chain: Chain, declaration: ContentHash) -> Result<()> {
         loop {
+            chain.require_unretired(declaration)?;
             if let Some(cut) = chain.next(&self.producer).await? {
                 self.publish(cut)?;
             } else {
@@ -262,8 +263,34 @@ fn clock_state(now: ProtocolTimestamp) -> ClockState {
     }
 }
 
+pub(crate) async fn policy_predecessor(
+    input: &[String],
+    producer: &ProducerIdentity,
+) -> Result<Option<eewd::regional_policy_publication::recovery::Predecessor>> {
+    use eewd::regional_policy_publication::recovery::Pin;
+    match input {
+        [] => Ok(None),
+        [root, declaration, cut, sha256] => {
+            let declaration_sha256 = ContentHash::from_hex(declaration)?;
+            let pin = Pin {
+                declaration_sha256,
+                cut: cut.parse()?,
+                cut_sha256: ContentHash::from_hex(sha256)?,
+            };
+            let mut chain = Chain::open(Path::new(root), declaration_sha256).await?;
+            chain.require_unretired(declaration_sha256)?;
+            let (predecessor, _) = chain.predecessor(pin, producer).await?;
+            Ok(Some(predecessor))
+        }
+        _ => {
+            anyhow::bail!("expected regional policy directory, declaration hash, cut and cut hash")
+        }
+    }
+}
+
 pub(crate) async fn run(
     input: &[String],
+    retirement: &[String],
     endpoint: &str,
     key: &Path,
     instance_id: Option<&str>,
@@ -295,11 +322,29 @@ pub(crate) async fn run(
     });
     let mut bound = super::Endpoint::bind(endpoint)?;
     let tail = async {
+        match retirement {
+            [] => chain.require_unretired(expected)?,
+            [root, recovery_hash] => {
+                let retired = retired_cut(
+                    &mut chain,
+                    Path::new(root),
+                    expected,
+                    ContentHash::from_hex(recovery_hash)?,
+                    &stream.producer,
+                )
+                .await?;
+                stream.publish(retired)?;
+                mark_recovered.send_replace(true);
+                return std::future::pending::<Result<()>>().await;
+            }
+            _ => anyhow::bail!("expected successor policy directory and recovery hash"),
+        }
         while let Some(publication) = chain.next(&stream.producer).await? {
             stream.publish(publication)?;
         }
+        chain.require_unretired(expected)?;
         mark_recovered.send_replace(true);
-        stream.tail(chain).await
+        stream.tail(chain, expected).await
     };
     tokio::pin!(tail);
     let client_slots = Arc::new(Semaphore::new(CLIENTS));

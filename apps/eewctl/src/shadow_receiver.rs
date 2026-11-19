@@ -11,7 +11,10 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use eew_backend::{
     client_hello,
-    decision::{DECISION_VIEW_SCHEMA, DecisionView, regional_decision_declaration},
+    decision::{
+        DECISION_VIEW_SCHEMA, DecisionView, is_regional_clock_recovery,
+        regional_decision_declaration,
+    },
     frame::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame},
     site::policy::{EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview},
 };
@@ -197,10 +200,10 @@ fn acknowledged_decision_cut(reducer: &ClientReducer, mode: BackendMode) -> Resu
     };
     let regional_final = mode == BackendMode::LiveShadow
         && envelope.lifecycle == Lifecycle::Final
-        && matches!(
+        && (matches!(
             envelope.status_reason.as_deref(),
             Some("upstream_closed" | "upstream_lost")
-        );
+        ) || is_regional_clock_recovery(envelope));
     ensure!(
         envelope.product_kind == ProductKind::DiagnosticEvent
             && envelope.payload_schema_version == DECISION_VIEW_SCHEMA

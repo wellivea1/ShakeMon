@@ -7,6 +7,7 @@ use crate::{
     recorded_regional::read_bounded,
     regional_policy_publication::{
         EPOCHED_OBSERVED_POLICY, LEGACY_OBSERVED_POLICY, MAX_CUTS_PER_EPOCH, PublicationEpochs,
+        recovery,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -541,6 +542,7 @@ impl Run {
         configuration: Configuration,
         started: ClockReading,
         clock: Arc<AuthorityClock>,
+        predecessor: Option<recovery::Predecessor>,
     ) -> Result<Self> {
         let (dispatch, inputs) = derived::Dispatch::channel("observed-policy", clock.clone());
         let origin = PolicyOrigin {
@@ -550,6 +552,7 @@ impl Run {
             software: crate::current_binary_hash()?,
             epochs: configuration.epochs,
         };
+        let software = origin.software;
         let (mut worker, declaration) = Worker::open(
             root,
             minimum_free,
@@ -563,7 +566,28 @@ impl Run {
             .epochs
             .map(|_| serde_json::to_vec(&declaration).map(|bytes| digest(&bytes)))
             .transpose()?;
+        let recovery_hash = if let Some(predecessor) = &predecessor {
+            ensure!(
+                worker.decisions.owner().authority_sha256() != predecessor.view.authority_sha256,
+                "new policy run requires a distinct decision authority"
+            );
+            let retirement = predecessor.retire(
+                &worker.publication.root,
+                digest(&serde_json::to_vec(&declaration)?),
+                minimum_free,
+                software,
+                worker.clock.clone(),
+            )?;
+            let bytes = serde_json::to_vec(&retirement)?;
+            worker.publication.write(recovery::FILE, &bytes, false)?;
+            Some(digest(&bytes))
+        } else {
+            None
+        };
         worker.cut("started", &[], None)?;
+        if let (Some(predecessor), Some(hash)) = (predecessor, recovery_hash) {
+            predecessor.register_retirement(hash)?;
+        }
         let (send, done) = oneshot::channel();
         thread::Builder::new()
             .name("eew-regional-observed-policy".into())
@@ -582,6 +606,9 @@ impl Run {
                     "last_cut_sha256": worker.previous, "publication_bytes": bytes,
                     "warning_capability": false
                 });
+                if let Some(hash) = recovery_hash {
+                    summary["clock_recovery_sha256"] = json!(hash.to_hex());
+                }
                 if let Some(hash) = declaration_hash {
                     summary["declaration_sha256"] = json!(hash.to_hex());
                 }

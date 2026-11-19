@@ -440,6 +440,12 @@ pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
                     "Final regional decision cut. The producer recorded upstream loss.",
                 );
             }
+            Some(RegionalDecisionEnd::ClockRecovered) => {
+                note(
+                    ui,
+                    "Final regional decision cut. The restarted producer retired the earlier clock epoch.",
+                );
+            }
             None => {}
         }
         ui.label(format!(

@@ -1,12 +1,13 @@
 //! Typed recorded decisions; the client does not evaluate policy or clocks.
 
-use eew_backend::decision::{DecisionLifecycleRecord, DecisionView};
+use eew_backend::decision::{DecisionLifecycleRecord, DecisionView, is_regional_clock_recovery};
 use eew_protocol::{BackendMode, Lifecycle, ProductEnvelope};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegionalDecisionEnd {
     UpstreamClosed,
     UpstreamLost,
+    ClockRecovered,
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +33,9 @@ pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, 
         (BackendMode::LiveShadow, Lifecycle::Final, Some("upstream_lost")) => {
             Some(RegionalDecisionEnd::UpstreamLost)
         }
+        (BackendMode::LiveShadow, Lifecycle::Final, _) if is_regional_clock_recovery(envelope) => {
+            Some(RegionalDecisionEnd::ClockRecovered)
+        }
         (BackendMode::LiveShadow, Lifecycle::Final, _) => return Err(()),
         _ => None,
     };
@@ -49,7 +53,10 @@ pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, 
 
 #[cfg(test)]
 pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
-    use eew_backend::decision::{BackendDecision, BackendDecisionSettings};
+    use eew_backend::decision::{
+        BackendDecision, BackendDecisionSettings, REGIONAL_CLOCK_RECOVERY_LINEAGE,
+        REGIONAL_CLOCK_RECOVERY_REASON,
+    };
     use eew_core::{
         DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer,
         DecisionPolicyClass, DecisionTargetRef, ManualClock,
@@ -154,7 +161,15 @@ pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnve
                 effective_utc: now,
                 expiry_utc: None,
                 producer,
-                lineage: Vec::new(),
+                lineage: (reason == REGIONAL_CLOCK_RECOVERY_REASON)
+                    .then(|| eew_protocol::LineageReference {
+                        kind: eew_protocol::LineageKind::Diagnostic,
+                        id: OpaqueId::new("recovery", REGIONAL_CLOCK_RECOVERY_LINEAGE)
+                            .expect("lineage ID"),
+                        sha256: Some(Sha256Hex::from_content_hash(digest(41))),
+                    })
+                    .into_iter()
+                    .collect(),
                 status_reason: Some(reason.to_owned()),
                 canonical_content: None,
                 payload: serde_json::to_value(view).expect("decision view"),

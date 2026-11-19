@@ -2268,8 +2268,20 @@ pub async fn run_with_options(
     context: &ConfigValidationContext,
     producer: ProducerIdentity,
     clock: Arc<dyn Clock>,
+    shutdown: watch::Receiver<bool>,
+    options: RegionalRunOptions,
+) -> Result<Value> {
+    run_with_policy_predecessor(path, context, producer, clock, shutdown, options, None).await
+}
+
+pub async fn run_with_policy_predecessor(
+    path: &Path,
+    context: &ConfigValidationContext,
+    producer: ProducerIdentity,
+    clock: Arc<dyn Clock>,
     mut shutdown: watch::Receiver<bool>,
     options: RegionalRunOptions,
+    observed_policy_predecessor: Option<crate::regional_policy_publication::recovery::Predecessor>,
 ) -> Result<Value> {
     let working_retirement = options.working_retirement;
     let predecessor = &options.predecessor;
@@ -2315,6 +2327,13 @@ pub async fn run_with_options(
                     .verified_station_response_preparation_utc_nanos
                     .is_some()),
         "verified displacement requires declared triplets and pinned response preparation"
+    );
+    ensure!(
+        observed_policy_predecessor.is_none()
+            || (working_retirement
+                && config.verified_observed_policy.is_some()
+                && config.verified_observed_policy_publication_epochs.is_some()),
+        "regional policy recovery requires a new scoped working-state observed-policy run"
     );
     let projection_interval = config.verified_direct_motion_interval_millis;
     let direct_journal_epochs = config.verified_direct_motion_journal_maximum_epochs;
@@ -2782,6 +2801,7 @@ pub async fn run_with_options(
                     configuration,
                     started_at,
                     policy_clock,
+                    observed_policy_predecessor,
                 )
             })
             .await??,

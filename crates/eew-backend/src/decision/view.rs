@@ -6,10 +6,24 @@ use super::{
 };
 use eew_core::{DecisionLifecycleOwner, MAX_DECISION_LIFECYCLE_CHECKPOINT_BYTES};
 use eew_domain::{ContentHash, EvidenceClass};
-use eew_protocol::{BackendMode, OpaqueId, Sha256Hex};
+use eew_protocol::{BackendMode, Lifecycle, LineageKind, OpaqueId, ProductEnvelope, Sha256Hex};
 use serde::{Deserialize, Serialize};
 
 pub const DECISION_VIEW_SCHEMA: &str = "eew.backend-decision.view/1";
+pub const REGIONAL_CLOCK_RECOVERY_REASON: &str = "clock_epoch_changed";
+pub const REGIONAL_CLOCK_RECOVERY_LINEAGE: &str = "verified-clock-recovery";
+
+/// Identifies the regional relay's terminal clock-recovery artifact.
+#[must_use]
+pub fn is_regional_clock_recovery(envelope: &ProductEnvelope) -> bool {
+    envelope.lifecycle == Lifecycle::Final
+        && envelope.status_reason.as_deref() == Some(REGIONAL_CLOCK_RECOVERY_REASON)
+        && envelope.lineage.iter().any(|input| {
+            input.kind == LineageKind::Diagnostic
+                && input.id.as_str() == REGIONAL_CLOCK_RECOVERY_LINEAGE
+                && input.sha256.is_some()
+        })
+}
 /// A regional relay epoch is this prefix followed by the declaration SHA-256.
 pub const REGIONAL_DECISION_EPOCH_PREFIX: &str = "regional-policy.";
 

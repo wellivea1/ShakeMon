@@ -21,10 +21,12 @@ use std::{
 use tokio::sync::oneshot;
 
 mod continuation;
+mod publication_recovery;
 mod view;
 pub use view::{
     DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope,
-    REGIONAL_DECISION_EPOCH_PREFIX, regional_decision_declaration,
+    REGIONAL_CLOCK_RECOVERY_LINEAGE, REGIONAL_CLOCK_RECOVERY_REASON,
+    REGIONAL_DECISION_EPOCH_PREFIX, is_regional_clock_recovery, regional_decision_declaration,
 };
 
 pub const CONDITIONAL_SOURCE_DECLARATION_SCHEMA: &str =
@@ -731,6 +733,14 @@ impl BackendDecision {
             self.submit(DecisionLifecycleCommand::ExpireDue)?;
         }
         Ok(())
+    }
+    /// Drain accepted work and release the ledger lock on a blocking worker.
+    pub fn close_blocking(self) -> Result<(), BackendDecisionError> {
+        drop(self.worker.client);
+        self.worker
+            .completion
+            .blocking_recv()
+            .map_err(|_| BackendDecisionError::Closed)
     }
     /// Dropping clients drains accepted work; this await acknowledges lock release.
     pub async fn close(self) -> Result<(), BackendDecisionError> {

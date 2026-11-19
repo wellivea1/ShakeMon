@@ -306,10 +306,14 @@ mod tests {
     }
 
     #[test]
-    fn the_final_regional_cut_reports_upstream_closure_or_loss_accessibly() {
+    fn the_final_regional_cut_reports_its_disposition_accessibly() {
         for (reason, expected) in [
             ("upstream_closed", "confirmed upstream closure"),
             ("upstream_lost", "recorded upstream loss"),
+            (
+                eew_backend::decision::REGIONAL_CLOCK_RECOVERY_REASON,
+                "retired the earlier clock epoch",
+            ),
         ] {
             let projected = crate::projection::Projected::from_envelopes(
                 &crate::projection::decision_envelopes_for_tests(Some(reason)),
