@@ -61,16 +61,28 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     })
 }
 
-fn report(mut arguments: impl Iterator<Item = String>) -> Result<Outcome, Box<dyn Error>> {
+fn report(arguments: impl Iterator<Item = String>) -> Result<Outcome, Box<dyn Error>> {
+    let mut arguments = arguments.peekable();
     let path = arguments.next().ok_or_else(usage)?;
     let canonical_source = arguments.next().ok_or_else(usage)?;
     let observation_unix_nanos = parse_required::<i64>(arguments.next(), "observation")?;
     let sample_rate_hz = parse_required::<f64>(arguments.next(), "sample-rate")?;
     let high_pass_hz = parse_required::<f64>(arguments.next(), "high-pass")?;
     let low_pass_hz = parse_required::<f64>(arguments.next(), "low-pass")?;
-    let profile = match arguments.next().as_deref() {
-        None => ResponseCorrectionProfile::LegacyV3,
-        Some("--nyquist-regularized-v6") => ResponseCorrectionProfile::NyquistRegularizedV6,
+    let profile = match arguments.peek().map(String::as_str) {
+        Some("--compensated-anchor-v5") => {
+            arguments.next();
+            ResponseCorrectionProfile::CompensatedAnchorV5
+        }
+        Some("--nyquist-regularized-v6") => {
+            arguments.next();
+            ResponseCorrectionProfile::NyquistRegularizedV6
+        }
+        _ => ResponseCorrectionProfile::LegacyV3,
+    };
+    let warmup_nanos = match arguments.next().as_deref() {
+        None => 100_000_000,
+        Some("--warmup-nanos") => parse_required::<u64>(arguments.next(), "warmup-nanos")?,
         Some(_) => return Err(usage().into()),
     };
     if arguments.next().is_some() {
@@ -106,7 +118,7 @@ fn report(mut arguments: impl Iterator<Item = String>) -> Result<Outcome, Box<dy
         ) {
             (Some(response), Some(response_sha256), Some(anchor_frequency_hz)) => {
                 let config =
-                    CausalPassbandConfig::new(high_pass_hz, low_pass_hz, 100_000_000, 8, 4_096)?;
+                    CausalPassbandConfig::new(high_pass_hz, low_pass_hz, warmup_nanos, 8, 4_096)?;
                 match CausalResponseCorrectionDesign::for_response_with_profile(
                     config,
                     sample_rate_hz,
@@ -167,7 +179,7 @@ where
 const fn usage() -> &'static str {
     "usage: bounded_response_design_report <stationxml-path> <canonical-source> \
      <observation-unix-nanos> <sample-rate-hz> <high-pass-hz> <low-pass-hz> \
-     [--nyquist-regularized-v6]"
+     [--compensated-anchor-v5 | --nyquist-regularized-v6] [--warmup-nanos <nanos>]"
 }
 
 #[cfg(test)]
@@ -200,7 +212,17 @@ mod tests {
             ),
         ] {
             fs::write(&path, document)?;
-            for regularized in [false, true] {
+            for selection in [
+                None,
+                Some((
+                    "--compensated-anchor-v5",
+                    ResponseCorrectionProfile::CompensatedAnchorV5,
+                )),
+                Some((
+                    "--nyquist-regularized-v6",
+                    ResponseCorrectionProfile::NyquistRegularizedV6,
+                )),
+            ] {
                 let mut arguments = vec![
                     path.to_str().ok_or("fixture path")?.to_owned(),
                     source.to_owned(),
@@ -209,21 +231,18 @@ mod tests {
                     "0.5".to_owned(),
                     "20".to_owned(),
                 ];
-                if regularized {
-                    arguments.push("--nyquist-regularized-v6".to_owned());
+                if let Some((flag, _)) = selection {
+                    arguments.push(flag.to_owned());
                 }
                 let value = serde_json::to_value(report(arguments.into_iter())?)?;
                 assert_eq!(value["outcome"], "rejected");
                 assert_eq!(value["reason"]["reason"], expected_reason);
-                if regularized {
+                if let Some((_, profile)) = selection {
                     assert_eq!(
                         value["schema_version"],
                         "eew.bounded-response-design-report/2"
                     );
-                    assert_eq!(
-                        value["correction_profile_identity"],
-                        ResponseCorrectionProfile::NyquistRegularizedV6.identity()
-                    );
+                    assert_eq!(value["correction_profile_identity"], profile.identity());
                 } else {
                     assert_eq!(
                         value["schema_version"],

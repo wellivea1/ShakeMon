@@ -593,11 +593,18 @@ fn design_bounded_full_response_scoped(
     else {
         return Err(BoundedResponseCorrectionRejection::NoRegisteredCandidate);
     };
-    let startup_samples =
+    let minimum_startup_samples =
         seconds_to_samples(FULL_RESPONSE_MINIMUM_STARTUP_SECONDS, sample_rate_hz)?
             .max(residual_fir_taps.len().saturating_sub(1));
-    let (tail_fraction, guard_fraction) =
-        validate_transient(&base_sections, &residual_fir_taps, startup_samples)?;
+    let requested_startup_samples =
+        crate::causal_filter::duration_samples(config.warmup_duration_nanos(), sample_rate_hz)
+            .map_err(|_| BoundedResponseCorrectionRejection::ArithmeticOverflow)?;
+    let (startup_samples, tail_fraction, guard_fraction) = validate_transient(
+        &base_sections,
+        &residual_fir_taps,
+        minimum_startup_samples,
+        requested_startup_samples,
+    )?;
     let sos_sha256 = section_hash(&base_sections);
     let residual_fir_sha256 = tap_hash(&residual_fir_taps);
     let coefficient_sha256 = combined_hash(sos_sha256, residual_fir_sha256);
@@ -1623,14 +1630,15 @@ impl SectionState {
 fn validate_transient(
     sections: &[SecondOrderSectionCoefficients],
     taps: &[f64],
-    startup_samples: usize,
-) -> Result<(f64, f64), BoundedResponseCorrectionRejection> {
-    if startup_samples >= FULL_RESPONSE_TRANSIENT_SAMPLES
+    minimum_startup_samples: usize,
+    requested_startup_samples: usize,
+) -> Result<(usize, f64, f64), BoundedResponseCorrectionRejection> {
+    if minimum_startup_samples >= FULL_RESPONSE_TRANSIENT_SAMPLES
         || FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES >= FULL_RESPONSE_TRANSIENT_SAMPLES
     {
         return Err(
             BoundedResponseCorrectionRejection::TransientHorizonTooShort {
-                startup_samples,
+                startup_samples: minimum_startup_samples,
                 horizon_samples: FULL_RESPONSE_TRANSIENT_SAMPLES,
             },
         );
@@ -1660,12 +1668,23 @@ fn validate_transient(
     if !total.is_finite() || total <= f64::MIN_POSITIVE {
         return Err(BoundedResponseCorrectionRejection::NonFiniteDerivedResponse);
     }
-    let tail_fraction = absolute[startup_samples..].iter().sum::<f64>() / total;
     let guard_fraction = absolute
         [FULL_RESPONSE_TRANSIENT_SAMPLES - FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES..]
         .iter()
         .sum::<f64>()
         / total;
+    let mut startup_samples = minimum_startup_samples;
+    let mut tail_fraction = absolute[startup_samples..].iter().sum::<f64>() / total;
+    // Keep the registered minimum and its observed tail for designs that
+    // already pass. A caller can declare more history for slow designs only
+    // within the same measured horizon and with the same tail bound.
+    if tail_fraction > FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION
+        && requested_startup_samples > minimum_startup_samples
+        && requested_startup_samples < FULL_RESPONSE_TRANSIENT_SAMPLES
+    {
+        startup_samples = requested_startup_samples;
+        tail_fraction = absolute[startup_samples..].iter().sum::<f64>() / total;
+    }
     if tail_fraction > FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION
         || guard_fraction > FULL_RESPONSE_MAX_TRANSIENT_GUARD_FRACTION
     {
@@ -1678,7 +1697,7 @@ fn validate_transient(
             },
         );
     }
-    Ok((tail_fraction, guard_fraction))
+    Ok((startup_samples, tail_fraction, guard_fraction))
 }
 
 fn seconds_to_samples(
@@ -1829,9 +1848,10 @@ mod tests {
     }
 
     #[test]
-    fn registered_transient_horizon_and_tail_fail_closed() {
+    fn registered_transient_horizon_and_tail_fail_closed()
+    -> Result<(), BoundedResponseCorrectionRejection> {
         assert!(matches!(
-            validate_transient(&[], &[1.0], FULL_RESPONSE_TRANSIENT_SAMPLES),
+            validate_transient(&[], &[1.0], FULL_RESPONSE_TRANSIENT_SAMPLES, 3_000),
             Err(BoundedResponseCorrectionRejection::TransientHorizonTooShort { .. })
         ));
         let slow_section = SecondOrderSectionCoefficients {
@@ -1843,8 +1863,24 @@ mod tests {
             a2: 0.998_001,
         };
         assert!(matches!(
-            validate_transient(&[slow_section], &[1.0], 3_000),
+            validate_transient(&[slow_section], &[1.0], 3_000, 0),
             Err(BoundedResponseCorrectionRejection::TransientValidationFailed { .. })
         ));
+        assert!(matches!(
+            validate_transient(
+                &[slow_section],
+                &[1.0],
+                3_000,
+                FULL_RESPONSE_TRANSIENT_SAMPLES
+            ),
+            Err(BoundedResponseCorrectionRejection::TransientValidationFailed { .. })
+        ));
+        let (startup, tail, guard) = validate_transient(&[slow_section], &[1.0], 3_000, 30_000)?;
+        assert_eq!(startup, 30_000);
+        assert!(tail <= FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION);
+        assert!(guard <= FULL_RESPONSE_MAX_TRANSIENT_GUARD_FRACTION);
+        let (legacy_startup, _, _) = validate_transient(&[], &[1.0], 3_000, 30_000)?;
+        assert_eq!(legacy_startup, 3_000);
+        Ok(())
     }
 }
