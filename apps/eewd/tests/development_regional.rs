@@ -3772,9 +3772,10 @@ async fn authored_regional_source_run(
     let source = &result["verified_source"];
     assert!(source["failure"].is_null(), "{source:#}");
     assert_eq!(source["journal_terminal_state"], "closed");
+    let current_connections = if work_recovery { 2 } else { 1 };
     assert_eq!(
         source["processing"]["registered_epochs"],
-        records_per_second * 2
+        records_per_second * current_connections
     );
     for connection in result["connections"].as_array().ok_or("connections")? {
         assert_eq!(
