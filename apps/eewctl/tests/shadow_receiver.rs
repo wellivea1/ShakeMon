@@ -243,6 +243,16 @@ async fn regional_snapshot(
     signer: &DevelopmentSigner,
     ordinal: u64,
 ) -> Result<(), TestError> {
+    regional_snapshot_with_owner(listener, signer, Some(ordinal), &"a".repeat(64), None).await
+}
+
+async fn regional_snapshot_with_owner(
+    listener: &mut Listener,
+    signer: &DevelopmentSigner,
+    ordinal: Option<u64>,
+    declaration: &str,
+    owner: Option<eew_protocol::ProductEnvelope>,
+) -> Result<(), TestError> {
     use eew_backend::{
         DEFAULT_MAX_FRAME_BYTES, decision::REGIONAL_DECISION_EPOCH_PREFIX, read_frame, write_frame,
     };
@@ -254,7 +264,7 @@ async fn regional_snapshot(
 
     let epoch = OpaqueId::new(
         "stream epoch",
-        format!("{REGIONAL_DECISION_EPOCH_PREFIX}{}", "a".repeat(64)),
+        format!("{REGIONAL_DECISION_EPOCH_PREFIX}{declaration}"),
     )?;
     let maximum = signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?;
 
@@ -263,13 +273,21 @@ async fn regional_snapshot(
     let mut session = signer.session(request.session_nonce);
     let mut backend = service()?;
     let mut snapshot = backend.snapshot();
-    snapshot.service_instance_id = OpaqueId::new("service", format!("relay.{ordinal}"))?;
+    snapshot.service_instance_id =
+        OpaqueId::new("service", format!("relay.{}", ordinal.unwrap_or_default()))?;
     snapshot.stream_epoch = epoch.clone();
     snapshot.mode = BackendMode::LiveShadow;
     snapshot.capabilities.modes = vec![snapshot.mode];
-    snapshot.sequence = Sequence::new(ordinal);
+    snapshot.sequence = Sequence::new(ordinal.unwrap_or_default());
     snapshot.earliest_journal_sequence_available = snapshot.sequence;
     snapshot.products.clear();
+    if let Some(owner) = owner {
+        snapshot
+            .capabilities
+            .product_schema_versions
+            .push(owner.payload_schema_version.clone());
+        snapshot.products.push(owner);
+    }
     let at = snapshot.generated_utc;
     snapshot.backend_publication = Some(BackendPublication::host_unqualified(
         at,
@@ -290,12 +308,13 @@ async fn regional_snapshot(
         capabilities: snapshot.capabilities.clone(),
         resnapshot_required: true,
     };
-    for message in [
-        LogicalMessage::ServerHello(Box::new(hello)),
-        LogicalMessage::Snapshot(Box::new(snapshot)),
-    ] {
-        let frame = session.sign(&message, at, DEFAULT_MAX_FRAME_BYTES)?;
-        write_frame(&mut wire, &frame, maximum).await?;
+    let hello = LogicalMessage::ServerHello(Box::new(hello));
+    let signed = session.sign(&hello, at, DEFAULT_MAX_FRAME_BYTES)?;
+    write_frame(&mut wire, &signed, maximum).await?;
+    if ordinal.is_some() {
+        let snapshot = LogicalMessage::Snapshot(Box::new(snapshot));
+        let signed = session.sign(&snapshot, at, DEFAULT_MAX_FRAME_BYTES)?;
+        write_frame(&mut wire, &signed, maximum).await?;
     }
     Ok(())
 }
@@ -480,6 +499,208 @@ async fn interrupted_observer_reverifies_its_pinned_signed_prefix() -> Result<()
             .any(|row| row["adopted"] == true && row["logical_sequence"] == 5)
     );
     assert_eq!(std::fs::read(&interrupted)?, interrupted_bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn receiver_follows_only_the_authenticated_successor_and_recovers_both_scopes()
+-> Result<(), TestError> {
+    use eew_backend::decision::{
+        BackendDecision, BackendDecisionSettings, DECISION_VIEW_SCHEMA,
+        REGIONAL_CLOCK_RECOVERY_LINEAGE, REGIONAL_CLOCK_RECOVERY_REASON,
+        REGIONAL_SUCCESSOR_LINEAGE,
+    };
+    use eew_core::DecisionLifecycleProducer;
+    use eew_domain::{ContentHash, EvidenceClass};
+    use eew_protocol::{
+        BackendMode, Lifecycle, LineageKind, LineageReference, PRODUCT_ENVELOPE_SCHEMA,
+        ProductEnvelope, ProductKind, Revision,
+    };
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir()?;
+    let before_socket = temp.path().join("previous-socket");
+    let after_socket = temp.path().join("successor-socket");
+    std::fs::create_dir(&before_socket)?;
+    std::fs::create_dir(&after_socket)?;
+    let mut before = Listener::bind(&before_socket)?;
+    let mut after = Listener::bind(&after_socket)?;
+
+    let old = "a".repeat(64);
+    let new = "b".repeat(64);
+    let unrelated = "c".repeat(64);
+    let hash = |byte| ContentHash::from_bytes([byte; 32]);
+    let at = ProtocolTimestamp::from_utc(SystemClock::new().now()?.utc.utc());
+    let ledger = |name: &str, authority| {
+        BackendDecision::open_or_create(
+            temp.path().join(name),
+            BackendDecisionSettings {
+                evidence_class: EvidenceClass::ComponentOnly,
+                producer: DecisionLifecycleProducer {
+                    software_sha256: hash(1),
+                    configuration_sha256: hash(2),
+                },
+                max_decisions: 4,
+                max_targets: 4,
+                max_evidence_refs: 4,
+                max_event_refs: 4,
+                max_commits: 8,
+                max_storage_bytes: 1024 * 1024,
+            },
+            hash(authority),
+            hash(4),
+            std::sync::Arc::new(SystemClock::new()),
+        )
+    };
+    let previous = ledger("previous-ledger", 3)?;
+    let current = ledger("current-ledger", 9)?;
+    let envelope = |decision: &BackendDecision, declaration: &str, revision, retiring| {
+        let mut producer = service()?.producer().clone();
+        producer.configuration_sha256 = Sha256Hex::parse(declaration)?;
+        let (lifecycle, status_reason, lineage) = if retiring {
+            (
+                Lifecycle::Final,
+                Some(REGIONAL_CLOCK_RECOVERY_REASON.to_owned()),
+                vec![
+                    LineageReference {
+                        kind: LineageKind::Diagnostic,
+                        id: OpaqueId::new("lineage", REGIONAL_CLOCK_RECOVERY_LINEAGE)?,
+                        sha256: Some(Sha256Hex::from_content_hash(hash(16))),
+                    },
+                    LineageReference {
+                        kind: LineageKind::Configuration,
+                        id: OpaqueId::new("lineage", REGIONAL_SUCCESSOR_LINEAGE)?,
+                        sha256: Some(Sha256Hex::parse(&new)?),
+                    },
+                ],
+            )
+        } else {
+            (Lifecycle::Active, None, Vec::new())
+        };
+        Ok::<_, TestError>(ProductEnvelope {
+            schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+            product_id: OpaqueId::new("decision", "decision.owner")?,
+            product_kind: ProductKind::DiagnosticEvent,
+            payload_schema_version: DECISION_VIEW_SCHEMA.to_owned(),
+            revision: Revision::new(revision)?,
+            lifecycle,
+            created_utc: at,
+            effective_utc: at,
+            expiry_utc: None,
+            producer,
+            lineage,
+            status_reason,
+            canonical_content: None,
+            payload: serde_json::to_value(decision.view(BackendMode::LiveShadow)?)?,
+        })
+    };
+    let original = envelope(&previous, &old, 7, true)?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let public = signer.public_key_hex();
+
+    let rejected = temp.path().join("rejected.jsonl");
+    let child = receiver_command(&before.endpoint, &public, &rejected, 2, 3)
+        .args(["--follow-regional-successor", &after.endpoint])
+        .spawn()?;
+    regional_snapshot_with_owner(&mut before, &signer, Some(7), &old, Some(original.clone()))
+        .await?;
+    regional_snapshot_with_owner(&mut after, &signer, None, &unrelated, None).await?;
+    regional_snapshot_with_owner(
+        &mut after,
+        &signer,
+        Some(2),
+        &new,
+        Some(envelope(&previous, &new, 2, false)?),
+    )
+    .await?;
+    assert!(
+        !tokio::task::spawn_blocking(move || child.wait_with_output())
+            .await??
+            .status
+            .success()
+    );
+    let refused = rows(&rejected)?;
+    assert_eq!(
+        refused.iter().filter(|row| row["adopted"] == true).count(),
+        1
+    );
+    assert_eq!(
+        refused.last().ok_or("footer")?["regional_successor_status"],
+        "awaiting_linked_snapshot"
+    );
+
+    let complete = temp.path().join("linked.jsonl");
+    let child = receiver_command(&before.endpoint, &public, &complete, 2, 2)
+        .args(["--follow-regional-successor", &after.endpoint])
+        .spawn()?;
+    regional_snapshot_with_owner(&mut before, &signer, Some(7), &old, Some(original)).await?;
+    regional_snapshot_with_owner(
+        &mut after,
+        &signer,
+        Some(2),
+        &new,
+        Some(envelope(&current, &new, 2, false)?),
+    )
+    .await?;
+    let outcome = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(
+        outcome.status.success(),
+        "{}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    let transcript = rows(&complete)?;
+    let cut = transcript
+        .iter()
+        .find(|row| row["continuity"] == "linked_regional_successor")
+        .ok_or("successor cut")?;
+    assert_eq!(cut["logical_sequence"], 2);
+    assert_eq!(
+        transcript.last().ok_or("footer")?["regional_successor_status"],
+        "adopted"
+    );
+
+    let interrupted = temp.path().join("interrupted.jsonl");
+    let whole = std::fs::read(&complete)?;
+    let bytes = whole.strip_suffix(b"\n").ok_or("closed transcript")?;
+    let end = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .ok_or("footer boundary")?;
+    std::fs::write(&interrupted, &bytes[..=end])?;
+    let digest = format!("{:x}", Sha256::digest(&bytes[..=end]));
+    let resumed = temp.path().join("resumed-successor.jsonl");
+    let child = receiver_command(&after.endpoint, &public, &resumed, 1, 1)
+        .arg("--resume-from")
+        .arg(&interrupted)
+        .args(["--resume-sha256", &digest, "--recover-interrupted"])
+        .spawn()?;
+    regional_snapshot_with_owner(
+        &mut after,
+        &signer,
+        Some(3),
+        &new,
+        Some(envelope(&current, &new, 3, false)?),
+    )
+    .await?;
+    let outcome = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(
+        outcome.status.success(),
+        "{}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    let recovered = rows(&resumed)?;
+    assert_eq!(
+        recovered[0]["recovered_interrupted_prefix"]["authenticated_cut"],
+        2
+    );
+    assert_eq!(
+        recovered.last().ok_or("resume footer")?["regional_resume"]["cut"]["regional_declaration"],
+        new
+    );
+    assert_eq!(std::fs::read(interrupted)?, &bytes[..=end]);
+    previous.close().await?;
+    current.close().await?;
     Ok(())
 }
 

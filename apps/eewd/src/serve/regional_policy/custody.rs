@@ -14,7 +14,7 @@ use eew_backend::{
         BackendDecision, BackendDecisionSettings, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
         CONDITIONAL_SOURCE_CUT_SCHEMA as CUT, CONDITIONAL_SOURCE_DECLARATION_SCHEMA as DECLARATION,
         DECISION_VIEW_SCHEMA, DecisionView, REGIONAL_CLOCK_RECOVERY_LINEAGE,
-        REGIONAL_CLOCK_RECOVERY_REASON,
+        REGIONAL_CLOCK_RECOVERY_REASON, REGIONAL_SUCCESSOR_LINEAGE,
     },
     site::policy::{HostObservedPolicy, HostSourceAssessment, HostSourcePolicy},
 };
@@ -935,6 +935,13 @@ pub(super) async fn retired_cut(
         REGIONAL_CLOCK_RECOVERY_LINEAGE,
         Sha256Hex::from_content_hash(expected_recovery),
     )?);
+    if let Some(successor) = retirement.signed_successor_declaration() {
+        envelope.lineage.push(pin(
+            LineageKind::Configuration,
+            REGIONAL_SUCCESSOR_LINEAGE,
+            Sha256Hex::from_content_hash(successor),
+        )?);
+    }
     envelope.payload = serde_json::to_value(retirement.decision_view)?;
     envelope.validate()?;
     Ok(Publication { sequence, envelope })

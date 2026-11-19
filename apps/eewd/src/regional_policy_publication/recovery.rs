@@ -17,7 +17,8 @@ use std::{
 
 pub const FILE: &str = "clock-recovery.json";
 pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
-const SCHEMA: &str = "eew.development-regional.observed-policy-clock-recovery/1";
+const LEGACY_SCHEMA: &str = "eew.development-regional.observed-policy-clock-recovery/1";
+const SCHEMA: &str = "eew.development-regional.observed-policy-clock-recovery/2";
 const STAGED: &str = "published-predecessor-decisions";
 const RETIRED: &str = "retired-predecessor-decisions";
 
@@ -169,10 +170,18 @@ impl Predecessor {
 }
 
 impl Retirement {
+    /// Published /1 retirement artifacts keep their original signed envelope.
+    #[must_use]
+    pub fn signed_successor_declaration(&self) -> Option<ContentHash> {
+        (self.schema_version == SCHEMA).then_some(self.new_declaration_sha256)
+    }
+
     /// Verify the terminal branch from the same published predecessor.
     pub fn verify(&self, publication: &Path, pin: Pin, prior: &DecisionView) -> Result<()> {
         ensure!(
-            self.schema_version == SCHEMA && self.predecessor == pin && !self.warning_capability,
+            matches!(self.schema_version.as_str(), SCHEMA | LEGACY_SCHEMA)
+                && self.predecessor == pin
+                && !self.warning_capability,
             "regional policy recovery declaration differs"
         );
         let owner = self

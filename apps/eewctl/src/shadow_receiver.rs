@@ -13,7 +13,7 @@ use eew_backend::{
     client_hello,
     decision::{
         DECISION_VIEW_SCHEMA, DecisionView, is_regional_clock_recovery,
-        regional_decision_declaration,
+        regional_decision_declaration, regional_successor_declaration,
     },
     frame::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame},
     site::policy::{EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview},
@@ -41,6 +41,7 @@ const MAX_TRANSCRIPT_BYTES: u64 = 268_435_456;
 const FOOTER_BYTES: usize = 4096;
 const MAX_SESSIONS: u32 = 32;
 const MAX_CONSECUTIVE_RETRIES: u32 = 16;
+const LINKED_SUCCESSOR: &str = "linked_regional_successor";
 
 #[derive(Debug, Args)]
 pub(crate) struct Options {
@@ -62,6 +63,9 @@ pub(crate) struct Options {
     /// Reverify the signed prefix of an interrupted regional transcript before resuming.
     #[arg(long, requires_all = ["resume_from", "resume_sha256"])]
     recover_interrupted: bool,
+    /// Follow one authenticated regional successor at this operator-selected local endpoint.
+    #[arg(long)]
+    follow_regional_successor: Option<String>,
     /// Finish after this many coherent signed snapshots or advancing deltas.
     #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..=4096))]
     maximum_updates: u32,
@@ -248,6 +252,10 @@ struct LastCut {
     service: OpaqueId,
     epoch: OpaqueId,
     regional_declaration: Option<Sha256Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    successor_declaration: Option<Sha256Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_authority: Option<eew_domain::ContentHash>,
     sequence: eew_protocol::Sequence,
     policy_digest: [u8; 32],
 }
@@ -320,6 +328,8 @@ impl LastCut {
         let regional_declaration =
             regional_decision_declaration(mode, epoch).map_err(anyhow::Error::msg)?;
         let mut digest = Sha256::new();
+        let mut successor_declaration = None;
+        let mut decision_authority = None;
         for envelope in reducer.products().into_iter().filter(|p| {
             p.product_kind == ProductKind::ExperimentalDecision
                 || p.payload_schema_version == DECISION_VIEW_SCHEMA
@@ -330,6 +340,23 @@ impl LastCut {
                         .is_none_or(|pin| envelope.producer.configuration_sha256 == pin),
                     "signed regional decision owner differs from the declaration-bound epoch"
                 );
+                if regional_declaration.is_some()
+                    && envelope.product_id.as_str() == "decision.owner"
+                {
+                    decision_authority = Some(serde_json::from_value(
+                        envelope.payload["authority_sha256"].clone(),
+                    )?);
+                }
+                if let Some(link) =
+                    regional_successor_declaration(envelope).map_err(anyhow::Error::msg)?
+                {
+                    ensure!(
+                        regional_declaration.is_some()
+                            && regional_declaration != Some(link)
+                            && successor_declaration.replace(link).is_none(),
+                        "invalid successor for the signed regional declaration"
+                    );
+                }
             }
             serde_json::to_writer(&mut digest, envelope)?;
             digest.update([0]);
@@ -341,14 +368,37 @@ impl LastCut {
                 .clone(),
             epoch: epoch.clone(),
             regional_declaration,
+            successor_declaration,
+            decision_authority,
             sequence: reducer.applied_sequence(),
             policy_digest: digest.finalize().into(),
         })
     }
-    fn relation(&self, prior: Option<&Self>, snapshot: bool) -> Result<&'static str> {
+    fn relation(
+        &self,
+        prior: Option<&Self>,
+        snapshot: bool,
+        successor: Option<Sha256Hex>,
+    ) -> Result<&'static str> {
         let Some(prior) = prior else {
             return Ok("initial_snapshot");
         };
+        if let Some(successor) = successor
+            && prior.regional_declaration != Some(successor)
+        {
+            ensure!(
+                snapshot
+                    && prior.successor_declaration == Some(successor)
+                    && self.regional_declaration == Some(successor)
+                    && self.sequence != eew_protocol::Sequence::ORIGIN
+                    && prior
+                        .decision_authority
+                        .zip(self.decision_authority)
+                        .is_some_and(|(old, new)| old != new),
+                "signed regional successor does not extend its authenticated retirement"
+            );
+            return Ok(LINKED_SUCCESSOR);
+        }
         if self.service != prior.service || self.epoch != prior.epoch {
             ensure!(snapshot, "new authority requires a snapshot");
             // The regional journal's declaration identifies its immutable
@@ -467,6 +517,7 @@ struct Observer<'a> {
     updates: u32,
     last_cut: Option<LastCut>,
     resume_declaration: Option<Sha256Hex>,
+    successor_declaration: Option<Sha256Hex>,
 }
 impl Observer<'_> {
     async fn session<S: AsyncRead + AsyncWrite + Unpin>(&mut self, mut stream: S) -> Result<()> {
@@ -531,7 +582,8 @@ impl Observer<'_> {
                     continue;
                 }
             };
-            let next_cut = state.apply(&request, &message, self.resume_declaration)?;
+            let expected = self.successor_declaration.or(self.resume_declaration);
+            let next_cut = state.apply(&request, &message, expected)?;
             let adopted = next_cut.is_some();
             let mode = state.mode()?;
             let relation = next_cut
@@ -540,6 +592,7 @@ impl Observer<'_> {
                     cut.relation(
                         self.last_cut.as_ref(),
                         matches!(message, LogicalMessage::Snapshot(_)),
+                        self.successor_declaration,
                     )
                 })
                 .transpose()?;
@@ -572,7 +625,15 @@ impl Observer<'_> {
             self.transcript.record(&row, false)?;
             if let Some(cut) = next_cut {
                 self.updates += 1;
+                let linked = cut.successor_declaration;
                 self.last_cut = Some(cut);
+                if self.options.follow_regional_successor.is_some()
+                    && self.successor_declaration.is_none()
+                    && let Some(linked) = linked
+                {
+                    self.successor_declaration = Some(linked);
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -580,6 +641,11 @@ impl Observer<'_> {
 }
 
 pub(crate) async fn run(options: &Options) -> Result<Value> {
+    ensure!(
+        options.follow_regional_successor.is_none()
+            || (options.maximum_updates >= 2 && options.maximum_sessions >= 2),
+        "following a regional successor requires at least two updates and two sessions"
+    );
     let pin = TrustedBackendKey::from_hex(&options.trusted_key)?;
     let resume_sha256 = options
         .resume_sha256
@@ -626,6 +692,7 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
         updates: 0,
         last_cut,
         resume_declaration,
+        successor_declaration: None,
     };
     let mut started = json!({"record_type":"receiver_started","trusted_public_key":options.trusted_key,
         "clock_boundary":"signed transport freshness on receiver host clocks; decision states retain their original audit clocks",
@@ -636,6 +703,9 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
     if let Some(summary) = recovered_prefix {
         started["recovered_interrupted_prefix"] = serde_json::to_value(summary)?;
     }
+    if options.follow_regional_successor.is_some() {
+        started["follow_regional_successor"] = json!(true);
+    }
     observer.transcript.record(&started, false)?;
     let mut last_error = None;
     while observer.sessions < options.maximum_sessions
@@ -643,7 +713,14 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
         && observer.updates < options.maximum_updates
     {
         observer.sessions += 1;
-        let result = match timeout_at(observer.deadline, connect(&endpoint)).await {
+        let selected = match (
+            observer.successor_declaration,
+            &options.follow_regional_successor,
+        ) {
+            (Some(_), Some(successor)) => successor,
+            _ => &endpoint,
+        };
+        let result = match timeout_at(observer.deadline, connect(selected)).await {
             Ok(Ok(stream)) => observer.session(stream).await,
             Ok(Err(error)) => Err(error),
             Err(error) => Err(error.into()),
@@ -671,7 +748,25 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
             }
         }
     }
-    let complete = observer.updates == options.maximum_updates;
+    let successor_status =
+        options
+            .follow_regional_successor
+            .as_ref()
+            .map(|_| match observer.successor_declaration {
+                Some(expected)
+                    if observer
+                        .last_cut
+                        .as_ref()
+                        .and_then(|cut| cut.regional_declaration)
+                        == Some(expected) =>
+                {
+                    "adopted"
+                }
+                Some(_) => "awaiting_linked_snapshot",
+                None => "awaiting_signed_retirement",
+            });
+    let complete = observer.updates == options.maximum_updates
+        && successor_status.is_none_or(|status| status == "adopted");
     let mut summary = json!({"record_type":"receiver_stopped","sessions":observer.sessions,"state_updates":observer.updates,
         "requested_updates":options.maximum_updates,"complete":complete,"last_session_failure":last_error,
         "warning_capability":false,"protective_action_capability":false});
@@ -683,6 +778,9 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
             trusted_key_sha256: observer.pin.identity(),
             cut,
         });
+    }
+    if let Some(status) = successor_status {
+        summary["regional_successor_status"] = json!(status);
     }
     observer.transcript.record(&summary, true)?;
     observer.transcript.file.sync_all()?;

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub const DECISION_VIEW_SCHEMA: &str = "eew.backend-decision.view/1";
 pub const REGIONAL_CLOCK_RECOVERY_REASON: &str = "clock_epoch_changed";
 pub const REGIONAL_CLOCK_RECOVERY_LINEAGE: &str = "verified-clock-recovery";
+pub const REGIONAL_SUCCESSOR_LINEAGE: &str = "regional-policy-successor";
 
 /// Identifies the regional relay's terminal clock-recovery artifact.
 #[must_use]
@@ -24,6 +25,28 @@ pub fn is_regional_clock_recovery(envelope: &ProductEnvelope) -> bool {
                 && input.sha256.is_some()
         })
 }
+/// Read the new scoped declaration linked by a signed terminal recovery envelope.
+pub fn regional_successor_declaration(
+    envelope: &ProductEnvelope,
+) -> Result<Option<Sha256Hex>, &'static str> {
+    let mut links = envelope
+        .lineage
+        .iter()
+        .filter(|reference| reference.id.as_str() == REGIONAL_SUCCESSOR_LINEAGE);
+    let Some(link) = links.next() else {
+        return Ok(None);
+    };
+    if !is_regional_clock_recovery(envelope)
+        || link.kind != LineageKind::Configuration
+        || links.next().is_some()
+    {
+        return Err("invalid regional decision successor link");
+    }
+    link.sha256
+        .map(Some)
+        .ok_or("regional decision successor declaration digest missing")
+}
+
 /// A regional relay epoch is this prefix followed by the declaration SHA-256.
 pub const REGIONAL_DECISION_EPOCH_PREFIX: &str = "regional-policy.";
 
