@@ -64,6 +64,8 @@ pub struct AvailabilityRefusals {
     processing_window_elapsed: u64,
     onset_ahead_of_host_utc: u64,
     onset_age_at_least_window: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before_source_recovery: Option<u64>,
 }
 
 enum AvailabilityRefusal {
@@ -71,6 +73,7 @@ enum AvailabilityRefusal {
     ProcessingWindowElapsed,
     OnsetAheadOfHostUtc,
     OnsetAgeAtLeastWindow,
+    BeforeSourceRecovery,
 }
 
 struct Epoch {
@@ -129,6 +132,8 @@ pub enum FitWorkLimit {
     Updates,
     Evaluations,
     Observations,
+    CandidateWitnesses,
+    PickWitnesses,
 }
 
 impl FitWorkLimit {
@@ -137,6 +142,8 @@ impl FitWorkLimit {
             Self::Updates => "regional source observation-window update capacity",
             Self::Evaluations => "regional source observation-window evaluation capacity",
             Self::Observations => "regional source observation capacity",
+            Self::CandidateWitnesses => "regional source candidate witness capacity",
+            Self::PickWitnesses => "regional source original pick witness capacity",
         }
     }
 }
@@ -228,6 +235,7 @@ pub struct Publisher {
     regional_work: Option<FittingWorkWindow>,
     fit_retry: Option<FitRetry>,
     omitted_observation_deadline: Option<MonotonicTimestamp>,
+    witness_recovery: Option<FitRetry>,
     fit_work_transition: Option<FitWorkTransition>,
     epochs: BTreeMap<(String, ContentHash), Epoch>,
     last_monotonic: Option<MonotonicTimestamp>,
@@ -514,6 +522,7 @@ impl Publisher {
                 .then(FittingWorkWindow::default),
             fit_retry: None,
             omitted_observation_deadline: None,
+            witness_recovery: None,
             fit_work_transition: None,
             epochs: BTreeMap::new(),
             last_monotonic: None,
@@ -660,6 +669,10 @@ impl Publisher {
             AvailabilityRefusal::OnsetAgeAtLeastWindow => {
                 &mut self.availability_refusals.onset_age_at_least_window
             }
+            AvailabilityRefusal::BeforeSourceRecovery => self
+                .availability_refusals
+                .before_source_recovery
+                .get_or_insert(0),
         };
         *count += 1;
     }
@@ -688,6 +701,49 @@ impl Publisher {
         Ok(())
     }
 
+    fn regional_witness_room(
+        &mut self,
+        limit: FitWorkLimit,
+        full: bool,
+        produced: MonotonicTimestamp,
+        now: MonotonicTimestamp,
+    ) -> Result<bool, crate::BackendError> {
+        let recovering = self
+            .witness_recovery
+            .is_some_and(|cut| now < cut.retry_at_monotonic);
+        if !recovering {
+            if self
+                .witness_recovery
+                .is_some_and(|cut| produced < cut.retry_at_monotonic)
+            {
+                self.refuse_availability(AvailabilityRefusal::BeforeSourceRecovery);
+                return Ok(false);
+            }
+            if !full {
+                return Ok(true);
+            }
+            // Keep known witnesses through their original leases and restart
+            // admission at a fixed cut even while fresh input keeps arriving.
+            self.witness_recovery = Some(FitRetry {
+                limit,
+                retry_at_monotonic: observation_deadline(
+                    now,
+                    self.summary.config.source.observation_window_nanos,
+                )?,
+            });
+        }
+        let count = self
+            .state
+            .output
+            .summary
+            .witness_capacity_refusals
+            .get_or_insert(0);
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| error("source witness capacity refusal count overflow"))?;
+        Ok(false)
+    }
+
     fn defer_fit(&mut self, retry: FitRetry, at: u64) -> Result<(), crate::BackendError> {
         if self.fit_retry == Some(retry) {
             return Ok(());
@@ -710,10 +766,10 @@ impl Publisher {
         scope: Option<(&SeedLinkStationKey, &StationDetectorAuthority)>,
     ) -> Result<Option<Observation>, crate::BackendError> {
         self.summary.onsets.picks_observed += 1;
-        let pipeline = scope.map_or(&self.pipeline, |(_, authority)| {
-            &authority.configuration.configuration_sha256
+        let pipeline = scope.map_or(self.pipeline, |(_, authority)| {
+            authority.configuration.configuration_sha256
         });
-        if scope.is_some() && &product.producer.configuration_sha256 != pipeline {
+        if scope.is_some() && product.producer.configuration_sha256 != pipeline {
             return Err(error(
                 "recorded pick belongs to a different station detector configuration",
             ));
@@ -766,7 +822,7 @@ impl Publisher {
             if product.payload_schema_version != eew_products::phase_pick::PHASE_PICK_SCHEMA
                 || product.product_id.as_str() != eew_station::envelope::pick_product_id(&pick)
                 || product.revision != eew_protocol::Revision::FIRST
-                || &product.producer.configuration_sha256 != pipeline
+                || product.producer.configuration_sha256 != pipeline
                 || !matches_publication_clock(
                     product,
                     completed,
@@ -786,8 +842,13 @@ impl Publisher {
                 self.refuse_availability(AvailabilityRefusal::ProcessingWindowElapsed);
                 return Ok(None);
             }
-            if self.picks.len() >= MAX_PICKS {
-                return Err(capacity("live source original pick capacity"));
+            if !self.regional_witness_room(
+                FitWorkLimit::PickWitnesses,
+                self.picks.len() >= MAX_PICKS,
+                completed,
+                now.monotonic,
+            )? {
+                return Ok(None);
             }
             Some(deadline)
         } else {
@@ -816,7 +877,7 @@ impl Publisher {
             || product.product_id.as_str() != eew_station::envelope::pick_product_id(&pick)
             || product.lifecycle != Lifecycle::Active
             || product.revision != eew_protocol::Revision::FIRST
-            || &product.producer.configuration_sha256 != pipeline
+            || product.producer.configuration_sha256 != pipeline
             || pick.picker.threshold_basis
                 != Some(eew_products::detection::ThresholdBasis::Unselected)
             || pick.picker.refiner.as_ref().is_none_or(|r| {
@@ -1048,7 +1109,10 @@ impl Publisher {
             self.state.observations.clear();
             self.state.inputs.clear();
             self.candidates.clear();
-            self.fit_retry = None;
+            // The source intake cut also gates late parents after invalidation.
+            self.fit_retry = self
+                .fit_retry
+                .filter(|retry| Some(*retry) == self.witness_recovery);
             self.omitted_observation_deadline = None;
             self.invalidated = false;
             if self.withdrawal_already_published {
@@ -1124,7 +1188,8 @@ impl Publisher {
                         }
                         continue;
                     }
-                    if self.candidates.len() >= MAX_CANDIDATES {
+                    let full = self.candidates.len() >= MAX_CANDIDATES;
+                    if self.regional_work.is_none() && full {
                         return Err(capacity("live candidate capacity"));
                     }
                     let deadline = MonotonicTimestamp::from_nanos(
@@ -1135,6 +1200,16 @@ impl Publisher {
                             .ok_or_else(|| error("candidate lease overflow"))?,
                     );
                     if started.monotonic < deadline {
+                        if self.regional_work.is_some()
+                            && !self.regional_witness_room(
+                                FitWorkLimit::CandidateWitnesses,
+                                full,
+                                candidate.created_at_monotonic,
+                                started.monotonic,
+                            )?
+                        {
+                            continue;
+                        }
                         self.candidates.insert(
                             candidate.candidate_id.clone(),
                             Candidate {
@@ -1170,7 +1245,12 @@ impl Publisher {
             .omitted_observation_deadline
             .filter(|deadline| started.monotonic < *deadline);
         let mut fitted = false;
-        if let Some(retry_at_monotonic) = self.omitted_observation_deadline {
+        if let Some(retry) = self
+            .witness_recovery
+            .filter(|cut| started.monotonic < cut.retry_at_monotonic)
+        {
+            self.defer_fit(retry, at)?;
+        } else if let Some(retry_at_monotonic) = self.omitted_observation_deadline {
             self.defer_fit(
                 FitRetry {
                     limit: FitWorkLimit::Observations,
@@ -2598,6 +2678,241 @@ mod tests {
         assert_eq!(reasons.processing_window_elapsed, 1);
         assert_eq!(reasons.onset_age_at_least_window, 0);
         assert_eq!(regional.summary.source.admitted_observations, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn regional_witness_overflow_preserves_conflicts_and_reopens_at_a_fixed_cut()
+    -> Result<(), Box<dyn Error>> {
+        use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+        use eew_products::timing::{
+            PickProcessingTiming, StationMonotonicBoundaries, StationProcessingTiming,
+            StationUtcBoundaries,
+        };
+
+        let config = fixture_config()?;
+        let window = config.source.observation_window_nanos;
+        let start = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let producer = crate::test_support::producer();
+        let scenario =
+            crate::scenario::BundledScenario::build(&producer, ProtocolTimestamp::from_utc(start))?;
+        let templates = scenario.due_through(u64::MAX);
+        let parent_template = |kind| {
+            templates
+                .iter()
+                .find(|p| p.envelope.product_kind == kind)
+                .ok_or("missing authored witness template")
+        };
+        let candidate: DetectionCandidate = serde_json::from_value(
+            parent_template(ProductKind::DetectionObservation)?
+                .envelope
+                .payload
+                .clone(),
+        )?;
+        let pick: PhasePick = serde_json::from_value(
+            parent_template(ProductKind::PhasePick)?
+                .envelope
+                .payload
+                .clone(),
+        )?;
+        let parent =
+            |kind, name: &str, reading: ClockReading| -> Result<ProductEnvelope, Box<dyn Error>> {
+                let at = reading.utc.utc();
+                let mono = reading.monotonic;
+                let timing = StationProcessingTiming::from_boundaries(
+                    StationUtcBoundaries {
+                        preprocessing_started_at: at,
+                        preprocessing_completed_at: at,
+                        product_created_at: at,
+                    },
+                    StationMonotonicBoundaries {
+                        first_observed_at: mono,
+                        preprocessing_started_at: mono,
+                        preprocessing_completed_at: mono,
+                        adapter_started_at: mono,
+                        product_created_at: mono,
+                    },
+                )?;
+                let created = ProtocolTimestamp::from_utc(at);
+                if kind == ProductKind::DetectionObservation {
+                    let mut candidate = candidate.clone();
+                    candidate.candidate_id = name.to_owned();
+                    candidate.created_at_utc = at;
+                    candidate.created_at_monotonic = mono;
+                    candidate.first_sample_utc = at;
+                    candidate.first_crossing_utc = at;
+                    candidate.latest_sample_utc = at;
+                    candidate.timing = Some(timing);
+                    candidate.latency = eew_products::detection::CandidateLatency {
+                        observation_wait_nanos: Some(0),
+                        preprocessing_nanos: Some(0),
+                        queue_nanos: Some(0),
+                        compute_nanos: Some(0),
+                    };
+                    candidate.lineage.pipeline_identity =
+                        ResponseCorrectionProfile::CompensatedAnchorV5
+                            .identity()
+                            .to_owned();
+                    candidate.lineage.response_corrected = true;
+                    Ok(eew_station::envelope::candidate_envelope(
+                        &producer,
+                        created,
+                        Revision::FIRST,
+                        &candidate,
+                    )?)
+                } else {
+                    let mut pick = pick.clone();
+                    pick.pick_id = name.to_owned();
+                    pick.state = PickState::Preliminary;
+                    pick.onset_utc = at;
+                    pick.refinement_wait_nanos = Some(0);
+                    pick.timing = Some(PickProcessingTiming::new(
+                        timing,
+                        DurationNanos::from_nanos(0),
+                    ));
+                    Ok(eew_station::envelope::pick_envelope(
+                        &producer,
+                        created,
+                        Revision::FIRST,
+                        &pick,
+                    )?)
+                }
+            };
+        for (kind, cause, limit, rewrite_error) in [
+            (
+                ProductKind::DetectionObservation,
+                FitWorkLimit::CandidateWitnesses,
+                MAX_CANDIDATES,
+                "live candidate rewrite",
+            ),
+            (
+                ProductKind::PhasePick,
+                FitWorkLimit::PickWitnesses,
+                MAX_PICKS,
+                "live source original pick rewrite",
+            ),
+        ] {
+            let clock = ManualClock::new(
+                ServerReceiptTimestamp::new(start),
+                MonotonicTimestamp::from_nanos(0),
+            );
+            let advance = |to| -> Result<ClockReading, Box<dyn Error>> {
+                let now = clock.now()?.monotonic.nanos();
+                clock.advance(DurationNanos::from_nanos(to - now))?;
+                Ok(clock.now()?)
+            };
+            let mut publisher = Publisher::new_regional(
+                &producer,
+                &serde_json::to_vec(&config)?,
+                "regional.witness-recovery",
+                start,
+            )?;
+            let stale = parent(kind, "loaded.stale", clock.now()?)?;
+            let ready_at = 40_000_000_000;
+            let ready = advance(ready_at)?;
+            add_fixture_p_support(&mut publisher, 1, ready.utc.utc(), ready_at + window)?;
+            publisher.state.actual_clock = Some(ready);
+            let FitAttempt::Complete(initial) =
+                publisher.fit_observations(ready.monotonic, Instant::now() + COMPUTE_BUDGET)?
+            else {
+                return Err("initial fit deferred".into());
+            };
+            publisher.state.revise(initial.hypotheses, ready_at)?;
+            let heads = publisher.update(&[], &clock)?;
+            assert_eq!(heads.len(), 4);
+
+            let first = parent(kind, "loaded.first", ready)?;
+            assert!(
+                publisher
+                    .update(std::slice::from_ref(&first), &clock)?
+                    .is_empty()
+            );
+            for index in 1..limit {
+                let reading = advance(ready_at + u64::try_from(index)? * 1_000_000)?;
+                let product = parent(kind, &format!("loaded.{index}"), reading)?;
+                assert!(publisher.update(&[product], &clock)?.is_empty());
+            }
+            let failure_at = 41_000_000_000;
+            let reading = advance(failure_at)?;
+            assert!(publisher.update(&[stale], &clock)?.is_empty());
+            assert_eq!(publisher.fit_retry(), None);
+            assert_eq!(publisher.published_heads.len(), heads.len());
+
+            let excess = parent(kind, "loaded.excess", reading)?;
+            let cancelled = publisher.update(&[excess], &clock)?;
+            assert_eq!(cancelled.len(), heads.len());
+            assert!(heads.iter().all(|head| cancelled.iter().any(|closed| {
+                head.product_id == closed.product_id
+                    && head.revision.next() == Some(closed.revision)
+                    && closed.lifecycle == Lifecycle::Cancelled
+            })));
+            let cutoff = failure_at + window;
+            let retry = FitRetry {
+                limit: cause,
+                retry_at_monotonic: MonotonicTimestamp::from_nanos(cutoff),
+            };
+            assert_eq!(
+                publisher.take_fit_work_transition(),
+                Some(FitWorkTransition::Deferred(retry))
+            );
+            assert!(
+                publisher
+                    .update(std::slice::from_ref(&first), &clock)?
+                    .is_empty()
+            );
+            let mut rewrite = first;
+            if kind == ProductKind::DetectionObservation {
+                rewrite.payload["lineage"]["source_reference"] =
+                    serde_json::json!("loaded.changed");
+            } else {
+                rewrite.payload["confidence"]["score"] = serde_json::json!(0.5);
+            }
+            assert!(
+                publisher
+                    .update(&[rewrite], &clock)
+                    .expect_err("known identity rewrite")
+                    .to_string()
+                    .contains(rewrite_error)
+            );
+            assert_eq!(publisher.candidates.len() + publisher.picks.len(), limit);
+
+            // By this point the stored witnesses have expired. Both input kinds
+            // still wait for the fixed cut, even if more arrivals are queued.
+            let nearly = advance(cutoff - 1)?;
+            let held = [
+                parent(ProductKind::DetectionObservation, "held.candidate", nearly)?,
+                parent(ProductKind::PhasePick, "held.pick", nearly)?,
+            ];
+            assert!(publisher.update(&held, &clock)?.is_empty());
+            assert_eq!(publisher.candidates.len() + publisher.picks.len(), 0);
+            assert_eq!(publisher.fit_retry(), Some(retry));
+            assert_eq!(publisher.take_fit_work_transition(), None);
+            assert_eq!(publisher.summary.source.witness_capacity_refusals, Some(3));
+            if cause == FitWorkLimit::PickWitnesses {
+                publisher.invalidate();
+            }
+            let reopened = advance(cutoff)?;
+            let fresh = [
+                parent(ProductKind::DetectionObservation, "new.candidate", reopened)?,
+                parent(ProductKind::PhasePick, "new.pick", reopened)?,
+            ];
+            let batch = [held.as_slice(), fresh.as_slice()].concat();
+            assert!(publisher.update(&batch, &clock)?.is_empty());
+            assert_eq!(publisher.candidates.len(), 1);
+            assert_eq!(publisher.picks.len(), 1);
+            assert!(publisher.candidates.contains_key("new.candidate"));
+            assert!(publisher.picks.contains_key(fresh[1].product_id.as_str()));
+            assert_eq!(
+                publisher.take_fit_work_transition(),
+                Some(FitWorkTransition::Resumed)
+            );
+            assert_eq!(publisher.fit_retry(), None);
+            assert!(publisher.summary.onsets.scientific_path_available);
+            let refused = publisher
+                .availability_refusals()
+                .ok_or("missing pre-recovery refusals")?;
+            assert_eq!(refused.before_source_recovery, Some(2));
+        }
         Ok(())
     }
 

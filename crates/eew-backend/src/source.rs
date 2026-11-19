@@ -124,6 +124,9 @@ pub struct SourceRunSummary {
     /// Valid regional observations omitted when the working set was full.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_capacity_refusals: Option<u64>,
+    /// Original regional parents withheld during witness capacity recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_capacity_refusals: Option<u64>,
     pub out_of_scope_observations: usize,
     pub updates: usize,
     pub evaluations: u64,
