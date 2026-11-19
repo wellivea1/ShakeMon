@@ -932,7 +932,9 @@ admitting them to the signed local stream. For observed policy declaration /2,
 retain the `decisions` directory with the publication. The relay verifies the
 registration, durable acknowledgement and exact ledger commit at startup and
 whenever a cut advances the acknowledged head. A missing or different object
-prevents the relay from publishing that cut.
+prevents the relay from publishing that cut. During startup, the endpoint
+accepts local connections while the relay verifies the existing prefix. The
+first signed snapshot follows verification and carries the latest verified cut.
 
 After an interrupted producer, the relay can recover the last complete cut.
 Use `eewctl decision inspect` on the stopped `decisions` directory with the

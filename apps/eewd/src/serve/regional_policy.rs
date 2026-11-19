@@ -25,7 +25,7 @@ use eew_protocol::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Semaphore, broadcast},
+    sync::{Semaphore, broadcast, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -43,6 +43,7 @@ const QUALIFICATION: &str = "experimental local observation of acknowledged regi
 struct Stream {
     latest: Mutex<Option<Arc<Publication>>>,
     updates: broadcast::Sender<Arc<Publication>>,
+    recovered: watch::Receiver<bool>,
     instance: OpaqueId,
     epoch: OpaqueId,
     producer: ProducerIdentity,
@@ -116,6 +117,13 @@ impl Stream {
                 maximum_monitored_sites: 1,
             },
         };
+        let mut recovered = self.recovered.clone();
+        tokio::select! {
+            ready = recovered.wait_for(|ready| *ready) => {
+                ready.context("regional decision prefix recovery stopped")?;
+            }
+            ended = wait_for_observer_close(&mut wire) => return ended,
+        }
         let mut sender = signer.session(request.session_nonce);
         let now = ProtocolTimestamp::from_utc(self.clock.now()?.utc.utc());
         let hello = ServerHello {
@@ -269,9 +277,11 @@ pub(crate) async fn run(
     let mut producer = super::development_producer()?;
     producer.component = "eewd/regional-policy-relay".to_owned();
     producer.configuration_sha256 = Sha256Hex::from_content_hash(expected);
+    let (mark_recovered, recovered) = watch::channel(false);
     let stream = Arc::new(Stream {
         latest: Mutex::new(None),
         updates: broadcast::channel(usize::from(HISTORY)).0,
+        recovered,
         instance: OpaqueId::new(
             "service_instance_id",
             instance_id.map_or_else(|| super::runtime_identity("regional-policy"), str::to_owned),
@@ -283,11 +293,14 @@ pub(crate) async fn run(
         producer,
         clock: SystemClock::new(),
     });
-    while let Some(publication) = chain.next(&stream.producer).await? {
-        stream.publish(publication)?;
-    }
     let mut bound = super::Endpoint::bind(endpoint)?;
-    let tail = stream.tail(chain);
+    let tail = async {
+        while let Some(publication) = chain.next(&stream.producer).await? {
+            stream.publish(publication)?;
+        }
+        mark_recovered.send_replace(true);
+        stream.tail(chain).await
+    };
     tokio::pin!(tail);
     let client_slots = Arc::new(Semaphore::new(CLIENTS));
     let mut clients = JoinSet::new();

@@ -24,7 +24,11 @@ use eew_protocol::{
 };
 use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
 use serde_json::{Value, json};
-use tokio::{io::DuplexStream, sync::broadcast, task::JoinHandle};
+use tokio::{
+    io::DuplexStream,
+    sync::{broadcast, watch},
+    task::JoinHandle,
+};
 
 use super::super::Stream;
 use super::*;
@@ -408,15 +412,24 @@ async fn signed_recovery(
     let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
         .map_err(|_| anyhow::anyhow!("generate authored test key"))?;
     let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let (mark_recovered, recovered) = watch::channel(false);
     let stream = Arc::new(Stream {
         latest: Mutex::new(None),
         updates: broadcast::channel(16).0,
+        recovered,
         instance: OpaqueId::new("instance", "authored.regional-policy")?,
         epoch: OpaqueId::new("epoch", "authored.regional-policy")?,
         producer,
         clock: SystemClock::new(),
     });
-    let (mut wire, mut verifier, worker) = attach(&stream, &signer, &clock).await?;
+    let mut pending = Box::pin(attach(&stream, &signer, &clock));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut pending)
+            .await
+            .is_err()
+    );
+    mark_recovered.send_replace(true);
+    let (mut wire, mut verifier, worker) = pending.await?;
     let LogicalMessage::Snapshot(initial) = read_signed(&mut wire, &mut verifier, &clock).await?
     else {
         anyhow::bail!("missing initial regional snapshot");
