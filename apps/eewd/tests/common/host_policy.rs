@@ -6,7 +6,7 @@ mod grids;
 use super::*;
 use eew_backend::decision::{BackendDecision, DecisionView};
 use eew_core::{ClockReading, DecisionAction, DecisionLifecycleRecord};
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 use time::OffsetDateTime;
 
 fn selection(root: &Path, name: &str, document: &Value) -> Result<Value, Box<dyn Error>> {
@@ -18,10 +18,19 @@ fn selection(root: &Path, name: &str, document: &Value) -> Result<Value, Box<dyn
     )
 }
 
-async fn wait_for_expiry(directory: &Path) -> Result<(), PeerError> {
+fn cut_directory(directory: &Path, ordinal: u64, cuts_per_epoch: Option<u64>) -> PathBuf {
+    cuts_per_epoch.map_or_else(
+        || directory.to_path_buf(),
+        |count| directory.join(format!("epoch-{:04}", (ordinal - 1) / count)),
+    )
+}
+
+async fn wait_for_expiry(directory: &Path, cuts_per_epoch: Option<u64>) -> Result<(), PeerError> {
     tokio::time::timeout(Duration::from_secs(6), async {
-        for ordinal in 1..=512 {
-            let path = directory.join(format!("cut-{ordinal:08}.json"));
+        let maximum = cuts_per_epoch.map_or(512, |count| count * 16);
+        for ordinal in 1..=maximum {
+            let path = cut_directory(directory, ordinal, cuts_per_epoch)
+                .join(format!("cut-{ordinal:08}.json"));
             while !path.exists() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -58,35 +67,44 @@ pub(super) fn policy_selection(root: &Path) -> Result<Value, Box<dyn Error>> {
 #[tokio::test]
 async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Result<(), Box<dyn Error>>
 {
-    run_authored(false, None, None).await
+    run_authored(false, None, None, None).await
 }
 
 #[tokio::test]
 async fn unacknowledged_policy_commit_never_publishes_a_timed_revision()
 -> Result<(), Box<dyn Error>> {
-    run_authored(true, None, None).await
+    run_authored(true, None, None, None).await
 }
 
 #[tokio::test]
 async fn bounded_projection_replays_original_batches_and_preserves_issue_and_expiry()
 -> Result<(), Box<dyn Error>> {
-    run_authored(false, Some(500), None).await
+    run_authored(false, Some(500), None, None).await
 }
 
 #[tokio::test]
 async fn scoped_direct_motion_journal_replays_the_signed_policy_source()
 -> Result<(), Box<dyn Error>> {
-    run_authored(false, None, Some(2)).await
+    run_authored(false, None, Some(2), None).await
+}
+
+#[tokio::test]
+async fn scoped_policy_publication_preserves_original_revisions_across_epochs()
+-> Result<(), Box<dyn Error>> {
+    run_authored(false, Some(500), Some(2), Some(1)).await
 }
 
 async fn run_authored(
     ack_fault: bool,
     interval_millis: Option<u64>,
     journal_epochs: Option<u8>,
+    policy_epoch_cuts: Option<u64>,
 ) -> Result<(), Box<dyn Error>> {
     let temporary = TempDir::new()?;
     let destination = if ack_fault {
         "EEW_HOST_POLICY_ACK_FAULT_TEST_DIRECTORY"
+    } else if policy_epoch_cuts.is_some() {
+        "EEW_HOST_POLICY_SCOPED_PUBLICATION_TEST_DIRECTORY"
     } else if journal_epochs.is_some() {
         "EEW_HOST_POLICY_SCOPED_MOTION_TEST_DIRECTORY"
     } else if interval_millis.is_some() {
@@ -137,6 +155,10 @@ async fn run_authored(
         config["verified_direct_motion_interval_millis"] = json!(interval_millis);
     }
     config["verified_observed_policy"] = policy_selection(root)?;
+    if let Some(cuts) = policy_epoch_cuts {
+        config["verified_observed_policy_publication_epochs"] =
+            json!({"maximum_epochs":16,"cuts_per_epoch":cuts});
+    }
     fs::write(&path, serde_json::to_vec(&config)?)?;
     const SECONDS: u8 = 22;
     replace_profile_limits(&path, "max_records = 18", "max_records = 66")?;
@@ -193,7 +215,7 @@ async fn run_authored(
                 progress.wait(&journal, (s + 1) * 3).await?;
             }
             if !ack_fault && s + 2 == usize::from(SECONDS) {
-                wait_for_expiry(&peer_publication).await?;
+                wait_for_expiry(&peer_publication, policy_epoch_cuts).await?;
             }
         }
         let mut eof = [0];
@@ -210,7 +232,13 @@ async fn run_authored(
         })
         .await??;
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).to_string().into());
+            return Err(format!(
+                "daemon exited with {}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
         }
         Ok::<_, PeerError>(())
     };
@@ -236,8 +264,8 @@ async fn run_authored(
         "{}",
         result["verified_observed_policy"]
     );
-    let declaration: Value =
-        serde_json::from_slice(&fs::read(publication.join("declaration.json"))?)?;
+    let declaration_bytes = fs::read(publication.join("declaration.json"))?;
+    let declaration: Value = serde_json::from_slice(&declaration_bytes)?;
     let config_bytes = fs::read(root.join("policy.json"))?;
     assert_eq!(
         config_bytes,
@@ -255,9 +283,28 @@ async fn run_authored(
     let cuts = result["verified_observed_policy"]["cuts"]
         .as_u64()
         .ok_or("cut count")?;
+    if let Some(cuts_per_epoch) = policy_epoch_cuts {
+        assert!(cuts > cuts_per_epoch);
+        assert_eq!(declaration["maximum_cuts"], 16 * cuts_per_epoch);
+        assert_eq!(
+            declaration["schema_version"],
+            "eew.development-regional.observed-policy/2"
+        );
+        assert_eq!(
+            declaration["publication_epochs"]["cuts_per_epoch"],
+            cuts_per_epoch
+        );
+        assert_eq!(
+            result["verified_observed_policy"]["declaration_sha256"],
+            format!("{:x}", Sha256::digest(&declaration_bytes))
+        );
+        assert!(!publication.join("cut-00000001.json").exists());
+    }
     assert!((2..=512).contains(&cuts));
+    let mut earlier_basis_objects = 0;
     for ordinal in 1..=cuts {
-        let bytes = fs::read(publication.join(format!("cut-{ordinal:08}.json")))?;
+        let directory = cut_directory(&publication, ordinal, policy_epoch_cuts);
+        let bytes = fs::read(directory.join(format!("cut-{ordinal:08}.json")))?;
         let row: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(row["ordinal"], ordinal);
         assert_eq!(row["previous_cut_sha256"], json!(previous));
@@ -266,7 +313,7 @@ async fn run_authored(
         assert!(view.recorded_owner()?.is_some());
         assert!(!view.warning_capability && !view.host_utc_qualified);
         let eval = row["evaluation_sha256"].as_str().ok_or("evaluation hash")?;
-        let body = fs::read(publication.join("content").join(format!("{eval}.bin")))?;
+        let body = fs::read(directory.join("content").join(format!("{eval}.bin")))?;
         assert_eq!(eval, format!("{:x}", Sha256::digest(&body)));
         let scored: Value = serde_json::from_slice(&body)?;
         let evaluated: ClockReading = serde_json::from_value(row["evaluation_clock"].clone())?;
@@ -320,7 +367,25 @@ async fn run_authored(
                 &revision.basis.evaluation_sha256,
                 &revision.basis.targets[0].snapshot_sha256,
             ]) {
-                let bytes = fs::read(publication.join("content").join(format!("{id}.bin")))?;
+                let object = format!("content/{id}.bin");
+                let stable = publication.join(&object);
+                let current = directory.join(&object);
+                let path = if stable.is_file() {
+                    stable
+                } else if current.is_file() {
+                    current
+                } else {
+                    assert_eq!(revision.action, DecisionAction::Expire);
+                    earlier_basis_objects += 1;
+                    (1..ordinal)
+                        .rev()
+                        .map(|earlier| {
+                            cut_directory(&publication, earlier, policy_epoch_cuts).join(&object)
+                        })
+                        .find(|path| path.is_file())
+                        .ok_or("missing prefix evidence for expiry")?
+                };
+                let bytes = fs::read(path)?;
                 assert_eq!(format!("{:x}", Sha256::digest(bytes)), id.to_hex());
             }
         }
@@ -330,6 +395,9 @@ async fn run_authored(
         actions.contains(&DecisionAction::Issue) && actions.contains(&DecisionAction::Expire),
         "{actions:?}"
     );
+    if policy_epoch_cuts.is_some() {
+        assert!(earlier_basis_objects > 0);
+    }
     let view = final_view.ok_or("missing final cut")?;
     let snapshot = BackendDecision::read_snapshot(
         publication.join("decisions"),
@@ -349,11 +417,7 @@ async fn run_authored(
         json!(previous)
     );
     if let Some(interval_millis) = interval_millis {
-        let rows = journal_rows(
-            &run.join("regional-direct-motion.jsonl"),
-            &result["verified_direct_motion"]["journal"],
-            Some(8 * 1024 * 1024),
-        )?;
+        let rows = grids::grid_rows(&run, &result["verified_direct_motion"])?;
         assert_eq!(
             rows[0]["selection"]["projection_interval_millis"],
             interval_millis
@@ -409,6 +473,19 @@ async fn run_authored(
             eewd::development_regional::replay_observed_policy(&changed_path, pin)
                 .await
                 .is_err_and(|error| error.to_string().contains("journal layout"))
+        );
+    }
+    if policy_epoch_cuts.is_some() {
+        let mut changed = result.clone();
+        changed["verified_observed_policy"]["declaration_sha256"] = json!("0".repeat(64));
+        let bytes = serde_json::to_vec(&changed)?;
+        let changed_path = run.join("changed-policy-declaration.json");
+        fs::write(&changed_path, &bytes)?;
+        let pin = eew_domain::ContentHash::from_bytes(Sha256::digest(&bytes).into());
+        assert!(
+            eewd::development_regional::replay_observed_policy(&changed_path, pin)
+                .await
+                .is_err_and(|error| error.to_string().contains("policy declaration"))
         );
     }
     let wrong = eew_domain::ContentHash::from_bytes([0; 32]);

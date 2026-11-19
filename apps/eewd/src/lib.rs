@@ -9,6 +9,7 @@ pub mod development_regional;
 pub mod development_station;
 pub mod live_stationxml;
 pub mod recorded_regional;
+pub mod regional_policy_publication;
 pub mod regional_station;
 pub mod rt0_logging;
 

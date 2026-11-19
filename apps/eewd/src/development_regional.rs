@@ -108,6 +108,9 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_observed_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
+    verified_observed_policy_publication_epochs:
+        Option<crate::regional_policy_publication::PublicationEpochs>,
+    #[serde(default)]
     verified_station_assembly: Option<PhysicalAssembly>,
     #[serde(default)]
     verified_station_response_preparation_utc_nanos: Option<UtcTimestamp>,
@@ -2448,6 +2451,14 @@ pub async fn run_with_options(
             Ok(conditional_policy::Configuration { original, policy, authority: selection.authority.clone() })
         })
         .transpose()?;
+    let policy_epochs = config.verified_observed_policy_publication_epochs;
+    if let Some(layout) = policy_epochs {
+        ensure!(
+            config.verified_observed_policy.is_some(),
+            "publication epochs require verified observed policy"
+        );
+        layout.validate()?;
+    }
     let observed_config = config
         .verified_observed_policy
         .as_ref()
@@ -2462,7 +2473,12 @@ pub async fn run_with_options(
             );
             let bytes = selection.read()?;
             let policy = eew_backend::site::policy::HostObservedPolicy::new(&bytes, started_at)?;
-            Ok((selection, bytes, policy))
+            Ok(observed_policy::Configuration {
+                authority: selection.authority.clone(),
+                original: bytes,
+                policy,
+                epochs: policy_epochs,
+            })
         })
         .transpose()?;
     let motion_authority = options
@@ -2755,18 +2771,15 @@ pub async fn run_with_options(
         header["verified_standbys"] = json!(config.verified_standbys);
         header["handover_policy"] = json!("verified_cold_standby_v2");
     }
-    let regional_policy = if let Some((selection, bytes, policy)) = observed_config {
+    let regional_policy = if let Some(configuration) = observed_config {
         let root = run_directory.to_owned();
         let policy_clock = clock.clone();
-        let authority = selection.authority.clone();
         Some(
             tokio::task::spawn_blocking(move || {
                 observed_policy::Run::start(
                     &root,
                     minimum_free,
-                    &authority,
-                    &bytes,
-                    policy,
+                    configuration,
                     started_at,
                     policy_clock,
                 )

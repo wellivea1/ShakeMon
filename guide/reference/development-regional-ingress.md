@@ -244,10 +244,26 @@ the decision owner has adopted any acknowledged revision. An empty revision
 list preserves the existing decision head. The directory contains exact site
 coordinates. Each fresh run has its own decision authority.
 
-The declaration limits the run to 512 cuts, 4 MiB per published object, 4,096
-content objects and 64 MiB of publication. The decision ledger has its own
-quota. Inspect `verified_observed_policy` in `result.json` for queue losses,
-closure and storage failures. An unconfirmed outcome leaves the last published
+The default declaration limits the run to 512 cuts, 4 MiB per published
+object, 4,096 content objects and 64 MiB of publication. With observed policy
+selected, the following optional descriptor setting declares four publication
+epochs with 512 numbered cuts each.
+
+```json
+{"verified_observed_policy_publication_epochs":{"maximum_epochs":4,"cuts_per_epoch":512}}
+```
+
+Publication /2 accepts two to sixteen epochs and one to 512 cuts per epoch.
+Each epoch has its own object, byte and content count limits. Cut numbers,
+hash links, service clocks and the acknowledged decision owner continue across
+sequential `epoch-0000` directories. The original configuration and the
+decision ledger stay in the publication root. An expiry can refer to an issue
+whose content was verified in an earlier epoch. The relay preserves one cut
+chain and refuses to pass a missing predecessor. The stopped result pins the
+exact declaration as `declaration_sha256`.
+
+The decision ledger has its own quota. Inspect `verified_observed_policy` in
+`result.json` for queue losses, closure and storage failures. An unconfirmed outcome leaves the last published
 cut and its original lease available for inspection. Host UTC is unqualified.
 All outputs are experimental diagnostics with warning capability disabled.
 

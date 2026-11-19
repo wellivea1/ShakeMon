@@ -134,8 +134,10 @@ pub(super) async fn repeat(run: &Path, result: &Value) -> Result<(), Box<dyn Err
     let count = result["verified_observed_policy"]["cuts"]
         .as_u64()
         .ok_or("cuts")?;
+    let cuts_per_epoch = declaration["publication_epochs"]["cuts_per_epoch"].as_u64();
     for ordinal in 1..=count {
-        let cut = read(root.join(format!("cut-{ordinal:08}.json")))?;
+        let directory = super::cut_directory(&root, ordinal, cuts_per_epoch);
+        let cut = read(directory.join(format!("cut-{ordinal:08}.json")))?;
         let mut parents = Vec::<ProductEnvelope>::new();
         let admitted: Option<ClockReading> =
             serde_json::from_value(cut["grid_admission_clock"].clone())?;
