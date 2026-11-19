@@ -987,3 +987,103 @@ async fn retained_chain_is_bounded_and_wrong_order_or_missing_seal_is_refused()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn published_recovery_expires_only_the_pinned_revision_and_withholds_the_tail()
+-> Result<(), Box<dyn Error>> {
+    use eew_protocol::BackendMode;
+
+    let temp = TempDir::new()?;
+    let root = temp.path().join("original");
+    let mut settings = settings();
+    settings.evidence_class = EvidenceClass::ComponentOnly;
+    let mut original =
+        BackendDecision::open_or_create(&root, settings.clone(), digest(1), digest(2), clock(10)?)?;
+    let empty = original.view(BackendMode::LiveShadow)?;
+    original.submit(issue())?;
+    let issued = completed(&mut original).await?.revisions[0].clone();
+    let published = original.view(BackendMode::LiveShadow)?;
+    let DecisionLifecycleCommand::Issue(mut draft) = issue() else {
+        return Err("expected issue command".into());
+    };
+    draft.basis.evaluation_sha256 = digest(83);
+    original.submit(DecisionLifecycleCommand::Revise {
+        expected: issued.identity,
+        action: DecisionAction::Update,
+        draft,
+    })?;
+    assert_eq!(
+        completed(&mut original).await?.revisions[0]
+            .identity
+            .revision,
+        2
+    );
+    original.submit(issue())?;
+    assert_eq!(
+        completed(&mut original).await?.revisions[0]
+            .identity
+            .decision_id
+            .sequence,
+        2
+    );
+    let live_copy = temp.path().join("live-copy");
+    fs::create_dir(&live_copy)?;
+    assert!(matches!(
+        BackendDecision::stage_published_prefix(&root, &live_copy, &published),
+        Err(BackendDecisionError::Ledger(
+            DecisionLifecycleLedgerError::Locked
+        ))
+    ));
+    original.close().await?;
+    let before = retained(&root)?;
+    settings.producer.software_sha256 = digest(90);
+
+    for (name, prior) in [("published", published), ("empty", empty)] {
+        let staged = temp.path().join(format!("{name}-stage"));
+        let successor = temp.path().join(format!("{name}-retirement"));
+        fs::create_dir(&staged)?;
+        BackendDecision::stage_published_prefix(&root, &staged, &prior)?;
+        drop(BackendDecision::continue_registered(
+            &staged,
+            prior.registration_sha256,
+            prior.acknowledged_head,
+            &[],
+            &successor,
+            settings.producer,
+        )?);
+        let recovered = BackendDecision::open_or_create_with_predecessors(
+            &successor,
+            settings.clone(),
+            digest(1),
+            digest(91),
+            clock(1)?,
+            std::slice::from_ref(&staged),
+        )?;
+        let view = recovered.view(BackendMode::LiveShadow)?;
+        recovered.close().await?;
+        BackendDecision::verify_published_recovery(&staged, &prior, &successor, &view)?;
+        let records = view.recorded_owner()?.ok_or("recovered owner")?;
+        if name == "published" {
+            assert_eq!(records.records().len(), 1);
+            let expired = records
+                .records()
+                .next()
+                .ok_or("recovered published issue")?;
+            assert_eq!(expired.identity.decision_id, issued.identity.decision_id);
+            assert_eq!(expired.identity.revision, 2);
+            assert_eq!(expired.basis, issued.basis);
+            assert_eq!(expired.state, DecisionLifecycleState::Expired);
+            assert_eq!(expired.cause, DecisionRevisionCause::ClockEpochChanged);
+        } else {
+            assert_eq!(records.records().len(), 0);
+        }
+        let mut changed = view;
+        changed.acknowledged_head.commit_sha256 = digest(254);
+        assert!(
+            BackendDecision::verify_published_recovery(&staged, &prior, &successor, &changed)
+                .is_err()
+        );
+    }
+    assert_eq!(retained(&root)?, before);
+    Ok(())
+}

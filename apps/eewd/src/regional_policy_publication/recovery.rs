@@ -1,0 +1,196 @@
+//! Clock retirement of the exact published state from a stopped regional producer.
+
+use anyhow::{Context, Result, ensure};
+use eew_backend::decision::{BackendDecision, DecisionView};
+use eew_capture::ImmutableObjectWriter;
+use eew_core::{Clock, ClockReading, DecisionLifecycleProducer};
+use eew_domain::ContentHash;
+use eew_protocol::BackendMode;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub const FILE: &str = "clock-recovery.json";
+pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
+const SCHEMA: &str = "eew.development-regional.observed-policy-clock-recovery/1";
+const STAGED: &str = "published-predecessor-decisions";
+const RETIRED: &str = "retired-predecessor-decisions";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pin {
+    pub declaration_sha256: ContentHash,
+    pub cut: u64,
+    pub cut_sha256: ContentHash,
+}
+
+/// The CLI supplies this only after replaying the pinned publication.
+pub struct Predecessor {
+    pub root: PathBuf,
+    pub pin: Pin,
+    pub view: DecisionView,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retirement {
+    schema_version: String,
+    pub predecessor: Pin,
+    pub new_declaration_sha256: ContentHash,
+    pub acknowledged_at: ClockReading,
+    pub decision_view: DecisionView,
+    warning_capability: bool,
+}
+
+fn registration_path(root: &Path, declaration: ContentHash) -> Result<PathBuf> {
+    let parent = root
+        .parent()
+        .context("regional policy predecessor needs a run directory")?;
+    Ok(parent.join(format!(
+        "regional-policy-retirement-{}.sha256",
+        declaration.to_hex()
+    )))
+}
+
+pub fn verify_registration(root: &Path, pin: Pin, hash: ContentHash) -> Result<()> {
+    let path = registration_path(root, pin.declaration_sha256)?;
+    ensure!(
+        fs::symlink_metadata(&path)?.file_type().is_file()
+            && crate::recorded_regional::read_bounded(&path, 64)? == hash.to_hex().as_bytes(),
+        "regional policy retirement differs from its registered recovery"
+    );
+    Ok(())
+}
+
+pub fn require_unretired(root: &Path, declaration: ContentHash) -> Result<()> {
+    match fs::symlink_metadata(registration_path(root, declaration)?) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => anyhow::bail!("regional policy predecessor already has a registered retirement"),
+    }
+}
+
+impl Predecessor {
+    pub(crate) fn register_retirement(&self, hash: ContentHash) -> Result<()> {
+        let path = registration_path(&self.root, self.pin.declaration_sha256)?;
+        let mut writer = ImmutableObjectWriter::create(
+            path.parent()
+                .context("regional policy retirement needs a run directory")?,
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .context("regional policy retirement filename")?,
+        )?;
+        writer.write(hash.to_hex().as_bytes())?;
+        if let Err(error) = writer.promote() {
+            verify_registration(&self.root, self.pin, hash)
+                .context(error)
+                .context("register regional policy retirement")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire(
+        &self,
+        publication: &Path,
+        new_declaration_sha256: ContentHash,
+        minimum_free: u64,
+        software_sha256: ContentHash,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Retirement> {
+        let staged = publication.join(STAGED);
+        let successor = publication.join(RETIRED);
+        let mut settings = self.view.current_writer.clone();
+        let control_bytes = u64::try_from(settings.max_commits)?
+            .checked_add(4)
+            .and_then(|count| count.checked_mul(16_384))
+            .context("regional policy recovery control capacity overflow")?;
+        let reserve = settings
+            .max_storage_bytes
+            .checked_mul(2)
+            .and_then(|bytes| bytes.checked_add(control_bytes))
+            .and_then(|bytes| bytes.checked_add(MAX_BYTES))
+            .and_then(|bytes| bytes.checked_add(minimum_free))
+            .context("regional policy recovery capacity overflow")?;
+        ensure!(
+            fs4::available_space(publication)? >= reserve,
+            "regional policy recovery free space"
+        );
+        fs::create_dir(&staged)?;
+        BackendDecision::stage_published_prefix(&self.root.join("decisions"), &staged, &self.view)?;
+        settings.producer = DecisionLifecycleProducer {
+            software_sha256,
+            configuration_sha256: settings.producer.configuration_sha256,
+        };
+        let before = clock.now()?;
+        let clock_epoch = ContentHash::from_bytes(
+            Sha256::digest(serde_json::to_vec(&(
+                SCHEMA,
+                self.pin,
+                new_declaration_sha256,
+                before,
+            ))?)
+            .into(),
+        );
+        drop(BackendDecision::continue_registered(
+            &staged,
+            self.view.registration_sha256,
+            self.view.acknowledged_head,
+            &[],
+            &successor,
+            settings.producer,
+        )?);
+        let decision = BackendDecision::open_or_create_with_predecessors(
+            &successor,
+            settings,
+            self.view.authority_sha256,
+            clock_epoch,
+            clock.clone(),
+            &[staged],
+        )?;
+        let acknowledged_at = clock.now()?;
+        let decision_view = decision.view(BackendMode::LiveShadow)?;
+        decision.close_blocking()?;
+        let retirement = Retirement {
+            schema_version: SCHEMA.to_owned(),
+            predecessor: self.pin,
+            new_declaration_sha256,
+            acknowledged_at,
+            decision_view,
+            warning_capability: false,
+        };
+        retirement.verify(publication, self.pin, &self.view)?;
+        Ok(retirement)
+    }
+}
+
+impl Retirement {
+    /// Verify the terminal branch from the same published predecessor.
+    pub fn verify(&self, publication: &Path, pin: Pin, prior: &DecisionView) -> Result<()> {
+        ensure!(
+            self.schema_version == SCHEMA && self.predecessor == pin && !self.warning_capability,
+            "regional policy recovery declaration differs"
+        );
+        let owner = self
+            .decision_view
+            .recorded_owner()?
+            .context("regional policy recovery checkpoint missing")?;
+        ensure!(
+            owner
+                .last_processed_monotonic()
+                .is_some_and(|last| last <= self.acknowledged_at.monotonic),
+            "regional policy recovery acknowledgement clock differs"
+        );
+        BackendDecision::verify_published_recovery(
+            &publication.join(STAGED),
+            prior,
+            &publication.join(RETIRED),
+            &self.decision_view,
+        )?;
+        Ok(())
+    }
+}

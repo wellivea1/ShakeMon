@@ -30,7 +30,7 @@ mod recorded_policy_relay;
 mod regional_policy;
 pub use decision::DecisionOptions;
 pub(crate) use recorded_policy_relay::run as run_recorded_policy;
-pub(crate) use regional_policy::run as run_regional_policy;
+pub(crate) use regional_policy::{policy_predecessor, run as run_regional_policy};
 
 /// Bounds this backend will not exceed, stated to every client that connects.
 const LIMITS: Limits = Limits {

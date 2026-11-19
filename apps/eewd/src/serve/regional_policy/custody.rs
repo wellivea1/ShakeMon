@@ -13,7 +13,8 @@ use eew_backend::{
     decision::{
         BackendDecision, BackendDecisionSettings, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
         CONDITIONAL_SOURCE_CUT_SCHEMA as CUT, CONDITIONAL_SOURCE_DECLARATION_SCHEMA as DECLARATION,
-        DECISION_VIEW_SCHEMA, DecisionView,
+        DECISION_VIEW_SCHEMA, DecisionView, REGIONAL_CLOCK_RECOVERY_LINEAGE,
+        REGIONAL_CLOCK_RECOVERY_REASON,
     },
     site::policy::{HostObservedPolicy, HostSourceAssessment, HostSourcePolicy},
 };
@@ -28,6 +29,7 @@ use eew_protocol::{
 };
 use eewd::regional_policy_publication::{
     EPOCHED_OBSERVED_POLICY, LEGACY_OBSERVED_POLICY, MAX_CUTS_PER_EPOCH, PublicationEpochs,
+    recovery::{Pin, Predecessor, Retirement},
     validate_publication_epochs,
 };
 use serde::Deserialize;
@@ -273,6 +275,53 @@ impl Chain {
             chain.verify_content(config).await?;
         }
         Ok(chain)
+    }
+
+    pub(super) fn require_unretired(&self, declaration: ContentHash) -> Result<()> {
+        if self.declaration.schema_version == EPOCHED_OBSERVED_POLICY {
+            eewd::regional_policy_publication::recovery::require_unretired(
+                &self.root,
+                declaration,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn predecessor(
+        &mut self,
+        pin: Pin,
+        producer: &ProducerIdentity,
+    ) -> Result<(Predecessor, Publication)> {
+        ensure!(
+            self.declaration.schema_version == EPOCHED_OBSERVED_POLICY
+                && (1..=self.declaration.maximum_cuts).contains(&pin.cut),
+            "policy predecessor requires scoped observed-policy cuts"
+        );
+        let mut last = None;
+        while let Some(publication) = self.next(producer).await? {
+            ensure!(
+                publication.sequence.get() <= pin.cut,
+                "policy predecessor is behind a later published cut"
+            );
+            last = Some(publication);
+        }
+        let last = last.context("policy predecessor has no published cut")?;
+        let previous = self
+            .previous
+            .as_ref()
+            .context("policy predecessor state missing")?;
+        ensure!(
+            last.sequence.get() == pin.cut
+                && previous.file_sha256 == pin.cut_sha256
+                && !previous.finalized,
+            "policy predecessor is not the pinned unclosed published cut"
+        );
+        let predecessor = Predecessor {
+            root: self.root.clone(),
+            pin,
+            view: serde_json::from_value(last.envelope.payload.clone())?,
+        };
+        Ok((predecessor, last))
     }
 
     async fn verify_content(&mut self, hash: ContentHash) -> Result<()> {
@@ -820,6 +869,75 @@ impl Chain {
         }
         Ok(())
     }
+}
+
+pub(super) async fn retired_cut(
+    old: &mut Chain,
+    root: &Path,
+    expected_declaration: ContentHash,
+    expected_recovery: ContentHash,
+    producer: &ProducerIdentity,
+) -> Result<Publication> {
+    use eewd::regional_policy_publication::recovery::{FILE, MAX_BYTES, verify_registration};
+
+    ensure!(
+        root.is_absolute(),
+        "policy retirement directory must be absolute"
+    );
+    let root = root.to_owned();
+    let bytes = read(&root.join(FILE), MAX_BYTES)
+        .await?
+        .context("missing regional policy recovery")?;
+    ensure!(
+        digest(&bytes) == expected_recovery,
+        "regional policy recovery hash differs"
+    );
+    let retirement: Retirement = serde_json::from_slice(&bytes)?;
+    ensure!(
+        retirement.predecessor.declaration_sha256 == expected_declaration,
+        "regional policy recovery belongs to a different predecessor declaration"
+    );
+    let (predecessor, last) = old.predecessor(retirement.predecessor, producer).await?;
+    let mut new = Chain::open(&root, retirement.new_declaration_sha256).await?;
+    ensure!(
+        new.declaration.schema_version == EPOCHED_OBSERVED_POLICY,
+        "regional policy retirement requires a scoped successor publication"
+    );
+    let startup = new
+        .next(producer)
+        .await?
+        .context("new policy publication has no startup cut")?;
+    let startup_view: DecisionView = serde_json::from_value(startup.envelope.payload)?;
+    ensure!(
+        startup_view.authority_sha256 != predecessor.view.authority_sha256,
+        "regional policy retirement requires a distinct new decision authority"
+    );
+    let (retirement, acknowledged_at) = tokio::task::spawn_blocking(move || -> Result<_> {
+        verify_registration(&predecessor.root, predecessor.pin, expected_recovery)?;
+        retirement.verify(&root, predecessor.pin, &predecessor.view)?;
+        let acknowledged_at = retirement.acknowledged_at;
+        Ok((retirement, acknowledged_at))
+    })
+    .await??;
+    let sequence = last
+        .sequence
+        .next()
+        .context("regional policy retirement sequence overflow")?;
+    let mut envelope = last.envelope;
+    let at = ProtocolTimestamp::from_utc(acknowledged_at.utc.utc());
+    envelope.revision = Revision::new(sequence.get())?;
+    envelope.lifecycle = Lifecycle::Final;
+    envelope.created_utc = envelope.created_utc.min(at);
+    envelope.effective_utc = at;
+    envelope.status_reason = Some(REGIONAL_CLOCK_RECOVERY_REASON.to_owned());
+    envelope.lineage.push(pin(
+        LineageKind::Diagnostic,
+        REGIONAL_CLOCK_RECOVERY_LINEAGE,
+        Sha256Hex::from_content_hash(expected_recovery),
+    )?);
+    envelope.payload = serde_json::to_value(retirement.decision_view)?;
+    envelope.validate()?;
+    Ok(Publication { sequence, envelope })
 }
 
 fn verify_source_control(

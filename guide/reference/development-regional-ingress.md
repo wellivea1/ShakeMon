@@ -945,6 +945,30 @@ acknowledged revision may still lack a complete cut. Only complete verified
 cuts enter the signed stream. The original lease clocks stay attached to
 their recorded revisions.
 
+To retire the published state of a stopped producer, start a new scoped
+observed-policy run with its own storage and add
+`--regional-policy-predecessor DIRECTORY DECLARATION_SHA256 CUT CUT_SHA256`.
+Pin the last complete cut in the predecessor's /2 publication. A cut that has
+already confirmed closure or loss is ineligible. The startup verifies the
+original cut prefix, copies the acknowledged ledger through the pinned cut, and
+recovers that state using the new host clock. Published active decisions receive
+a terminal clock-epoch expiry with their original identity and evidence. The
+original files retain any later unpublished state. The new run owns a distinct
+decision authority. The original run directory records one immutable
+retirement digest beside its policy directory after the successor starts. Keep
+that digest with the original run. Repeat or concurrent startup can only
+register the first retirement for that predecessor. Once it is registered,
+the original relay requires the retirement option to serve that declaration.
+
+Use the original relay declaration and signing key, and add
+`--regional-policy-retirement SUCCESSOR_DIRECTORY RECOVERY_SHA256` to that relay
+to expose the terminal predecessor cut. The successor directory is the new
+run's private `regional-observed-policy` directory. Pin its
+`clock-recovery.json`, which the relay verifies against both declarations and
+the recovered ledger and the registered retirement digest before signing.
+A resumed observer can authenticate the next cut under its original declaration. To observe the new authority, use
+the new declaration with the ordinary relay command.
+
 Use `eewctl decision receive-shadow --endpoint LOCAL_ENDPOINT --trusted-key
 PUBLIC_KEY_HEX --output NEW_TRANSCRIPT.jsonl` from an independent process.
 Set `--maximum-updates` to observe advancing cuts after the initial snapshot.

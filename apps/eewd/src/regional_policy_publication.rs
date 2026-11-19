@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub mod recovery;
+
 pub const LEGACY_OBSERVED_POLICY: &str = "eew.development-regional.observed-policy/1";
 pub const EPOCHED_OBSERVED_POLICY: &str = "eew.development-regional.observed-policy/2";
 pub const MAX_CUTS_PER_EPOCH: u16 = 512;

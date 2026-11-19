@@ -525,6 +525,63 @@ impl DecisionLifecycleLedger {
         Ok(())
     }
 
+    /// Stage only the immutable commits through an independently retained cut.
+    /// The source writer must be stopped. Unconfirmed suffix files stay in
+    /// the source, and a full registered replay must verify the staged copy.
+    pub fn stage_published_prefix(
+        root: &Path,
+        destination: &Path,
+        head: DecisionLifecycleLedgerHead,
+        limits: DecisionLifecycleLedgerLimits,
+    ) -> Result<(), DecisionLifecycleLedgerError> {
+        let root = resolve_directory(root)?;
+        let destination = resolve_directory(destination)?;
+        if destination.starts_with(&root)
+            || root.starts_with(&destination)
+            || !(1..=limits.max_commits as u64).contains(&head.sequence)
+            || fs::read_dir(&destination)
+                .map_err(|source| io("read staged ledger directory", source))?
+                .next()
+                .is_some()
+        {
+            return Err(DecisionLifecycleLedgerError::Integrity);
+        }
+        let source_lock = root.join(LOCK_NAME);
+        check_regular_file(&source_lock)?;
+        let source_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(source_lock)
+            .map_err(|source| io("open original ledger lock", source))?;
+        source_lock
+            .try_lock()
+            .map_err(|_| DecisionLifecycleLedgerError::Locked)?;
+        let mut stored = 0_u64;
+        for sequence in 1..=head.sequence {
+            let name = name(sequence);
+            let bytes = read_commit(&root.join(&name))?;
+            stored = stored
+                .checked_add(bytes.len() as u64)
+                .filter(|total| *total <= limits.max_bytes)
+                .ok_or(DecisionLifecycleLedgerError::Capacity)?;
+            if sequence == head.sequence && hash(&bytes) != head.commit_sha256 {
+                return Err(DecisionLifecycleLedgerError::Integrity);
+            }
+            let mut writer = ImmutableObjectWriter::create(&destination, &name)?;
+            writer.write(&bytes)?;
+            writer.promote()?;
+        }
+        let mut lock = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination.join(LOCK_NAME))
+            .map_err(|source| io("create staged ledger lock", source))?;
+        lock.flush()
+            .and_then(|()| lock.sync_all())
+            .map_err(|source| io("sync staged ledger lock", source))?;
+        Ok(())
+    }
+
     pub fn read_snapshot(
         root: impl Into<PathBuf>,
         config: DecisionLifecycleLedgerConfig,

@@ -91,6 +91,11 @@ struct Cli {
     #[arg(long, requires = "regional_predecessor", conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
     regional_predecessor_sha256: Option<String>,
 
+    /// Retire the last independently published observed-policy cut in a new run.
+    #[arg(long, num_args=4, value_names=["DIRECTORY","DECLARATION_SHA256","CUT","CUT_SHA256"],
+        requires_all=["development_regional","regional_working_state"])]
+    regional_policy_predecessor: Vec<String>,
+
     /// Execute one explicitly configured finite development provider capture.
     #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
     development_capture: bool,
@@ -167,6 +172,10 @@ struct Cli {
     #[arg(long="regional-policy", visible_alias="regional-observed-policy", num_args=2, value_names=["DIRECTORY","DECLARATION_SHA256"],
         requires_all=["serve","development_signing_key"],conflicts_with_all=["dry_run","development_live_shadow","development_capture","development_regional","recorded_regional","site_registry","lifecycle_root","decision_root","development_replay_checkpoint","lifecycle_demo","recorded_policy_file"])]
     regional_observed_policy: Vec<String>,
+    /// Serve the recovered terminal cut for the pinned predecessor policy.
+    #[arg(long, num_args=2, value_names=["SUCCESSOR_DIRECTORY","RECOVERY_SHA256"],
+        requires="regional_observed_policy")]
+    regional_policy_retirement: Vec<String>,
     /// Private development replay checkpoint; requires explicit persistent sites.
     #[arg(long, requires_all = ["serve", "site_registry"], conflicts_with_all = ["lifecycle_root", "decision_root"])]
     development_replay_checkpoint: Option<PathBuf>,
@@ -253,10 +262,13 @@ async fn run(cli: Cli) -> Result<()> {
                 stop.send_replace(true);
             }
         });
-        let result = eewd::development_regional::run_with_options(
+        let producer = serve::development_producer()?;
+        let observed_policy_predecessor =
+            serve::policy_predecessor(&cli.regional_policy_predecessor, &producer).await?;
+        let result = eewd::development_regional::run_with_policy_predecessor(
             path,
             &context,
-            serve::development_producer()?,
+            producer,
             Arc::new(eew_core::SystemClock::new()),
             shutdown,
             eewd::development_regional::RegionalRunOptions {
@@ -279,6 +291,7 @@ async fn run(cli: Cli) -> Result<()> {
                     })
                     .transpose()?,
             },
+            observed_policy_predecessor,
         )
         .await;
         interrupt.abort();
@@ -332,6 +345,7 @@ async fn run(cli: Cli) -> Result<()> {
             if !cli.regional_observed_policy.is_empty() {
                 return serve::run_regional_policy(
                     &cli.regional_observed_policy,
+                    &cli.regional_policy_retirement,
                     &endpoint,
                     key,
                     cli.service_instance_id.as_deref(),
