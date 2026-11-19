@@ -30,6 +30,8 @@ use tokio::{
 #[path = "common/host_policy.rs"]
 mod host_policy;
 
+#[path = "common/receiver_decisions.rs"]
+mod receiver_decisions;
 #[path = "common/regional.rs"]
 mod regional_fixture;
 use regional_fixture::{CHANNELS, STATIONS, frame, metadata};
@@ -4858,6 +4860,17 @@ fn verify_site_arrival_trajectory(
 }
 
 async fn wait_for_source_work(journal: &Path, state: &str) -> Result<Value, PeerError> {
+    wait_for_derived_row(journal, &format!("source work state {state}"), |row| {
+        row["source_fit_work"]["state"] == state
+    })
+    .await
+}
+
+async fn wait_for_derived_row(
+    journal: &Path,
+    description: &str,
+    matches: impl Fn(&Value) -> bool,
+) -> Result<Value, PeerError> {
     Ok(
         tokio::time::timeout(std::time::Duration::from_secs(8), async {
             loop {
@@ -4872,7 +4885,7 @@ async fn wait_for_source_work(journal: &Path, state: &str) -> Result<Value, Peer
                         if let Some(row) = data
                             .split(|byte| *byte == b'\n')
                             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-                            .find(|row| row["source_fit_work"]["state"] == state)
+                            .find(&matches)
                         {
                             return row;
                         }
@@ -4882,7 +4895,7 @@ async fn wait_for_source_work(journal: &Path, state: &str) -> Result<Value, Peer
             }
         })
         .await
-        .map_err(|_| format!("regional source did not become {state}"))?,
+        .map_err(|_| format!("missing {description} in {}", journal.display()))?,
     )
 }
 

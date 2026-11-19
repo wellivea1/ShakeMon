@@ -34,16 +34,27 @@ pub fn frame(
     frame_at(station, channel, u32::from(second), sequence, change)
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "the authored bounded waveform is intentionally quantized to digital i32 counts"
-)]
 pub fn frame_at(
     station: &str,
     channel: &str,
     second_of_day: u32,
     sequence: u64,
     change: i32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    frame_with_onset(station, channel, second_of_day, sequence, change, 16)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the authored bounded waveform is intentionally quantized to digital i32 counts"
+)]
+pub fn frame_with_onset(
+    station: &str,
+    channel: &str,
+    second_of_day: u32,
+    sequence: u64,
+    change: i32,
+    onset_second: u32,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     if second_of_day >= 86_400 {
         return Err("authored regional waveform test exceeds one UTC day".into());
@@ -58,10 +69,11 @@ pub fn frame_at(
                 3 => -2,
                 _ => 0,
             };
-            if age < 1600 {
+            let onset = onset_second * 100;
+            if age < onset {
                 noise + change
             } else {
-                let elapsed = f64::from(age - 1600);
+                let elapsed = f64::from(age - onset);
                 (400.0 * (-elapsed / 60.0).exp() * (elapsed * 0.7).sin()) as i32 + noise + change
             }
         })
