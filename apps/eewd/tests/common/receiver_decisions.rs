@@ -263,8 +263,10 @@ async fn receiver_saturation_withdraws_native_source_and_preserves_independent_m
     let peer_clock = clock.clone();
     let first_left = packets(&LEFT[..3], 0, FIRST_PACKETS, 16)?;
     let first_right = packets(&RIGHT[..3], 0, FIRST_PACKETS, 16)?;
-    let pressure_left = packets(&LEFT[3..], 0, CHANGING_EPOCHS, 16)?;
-    let pressure_right = packets(&RIGHT[3..], 0, CHANGING_EPOCHS, 16)?;
+    let pressure_left = packets(&LEFT[3..], 0, CHANGING_EPOCHS - 1, 16)?;
+    let pressure_right = packets(&RIGHT[3..], 0, CHANGING_EPOCHS - 1, 16)?;
+    let extra_left = packets(&LEFT[3..], CHANGING_EPOCHS - 1, CHANGING_EPOCHS, 16)?;
+    let extra_right = packets(&RIGHT[3..], CHANGING_EPOCHS - 1, CHANGING_EPOCHS, 16)?;
     let first_after = FIRST_PACKETS + PAUSE_PACKETS;
     let pause_left = packets(&LEFT[..3], FIRST_PACKETS, first_after, SECOND_ONSET)?;
     let pause_right = packets(&RIGHT[..3], FIRST_PACKETS, first_after, SECOND_ONSET)?;
@@ -285,6 +287,8 @@ async fn receiver_saturation_withdraws_native_source_and_preserves_independent_m
         peers.send(first_left, first_right).await?;
         let initial = wait_for_derived_row(&source, "initial native source", source_head).await?;
         peers.send(pressure_left, pressure_right).await?;
+        // The first 20 pressure epochs put 240 entries alongside the 18
+        // stable entries. Observe their deferral before advancing the clock.
         let deferred = wait_for_source_work(&source, "deferred").await?;
         assert_eq!(deferred["source_fit_work"]["limit"], "receiver_epochs");
         let deferred_at = deferred["processing_clock"]["monotonic"]
@@ -294,6 +298,7 @@ async fn receiver_saturation_withdraws_native_source_and_preserves_independent_m
             .as_u64()
             .ok_or("receiver retry")?;
         assert_eq!(retry - deferred_at, 30_000_000_000);
+        peers.send(extra_left, extra_right).await?;
         peers.send(pause_left, pause_right).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
         let before = peers.clock.now()?.monotonic.nanos();
