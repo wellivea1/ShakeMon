@@ -196,10 +196,11 @@ fn horizontal_direction_without_horizontal_growth_is_indeterminate() {
         Ok(refined()),
         growth(10.0, 10.0),
     );
-    assert!(
-        matches!(outcome, SOutcome::Indeterminate(_)),
-        "one agreeing statement was enough to declare an S: {outcome:?}"
-    );
+    let SOutcome::Indeterminate(support) = outcome else {
+        unreachable!("one agreeing statement was enough to declare an S: {outcome:?}");
+    };
+    assert!(support.phase_criteria.horizontality.passed);
+    assert!(!support.phase_criteria.horizontal_growth_ratio.passed);
 }
 
 #[test]
@@ -213,10 +214,11 @@ fn horizontal_growth_without_horizontal_direction_is_indeterminate() {
         Ok(refined()),
         growth(30.0, 3.0),
     );
-    assert!(
-        matches!(outcome, SOutcome::Indeterminate(_)),
-        "one agreeing statement was enough to declare an S: {outcome:?}"
-    );
+    let SOutcome::Indeterminate(support) = outcome else {
+        unreachable!("one agreeing statement was enough to declare an S: {outcome:?}");
+    };
+    assert!(!support.phase_criteria.horizontality.passed);
+    assert!(support.phase_criteria.horizontal_growth_ratio.passed);
 }
 
 #[test]

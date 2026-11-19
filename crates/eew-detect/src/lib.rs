@@ -25,6 +25,7 @@ pub mod baer_kradolfer;
 pub mod candidate;
 pub mod detector;
 pub mod p_pick;
+pub mod phase_criteria;
 pub mod pick;
 pub mod polarization;
 pub mod recursive_sta_lta;

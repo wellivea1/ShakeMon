@@ -1353,6 +1353,7 @@ where
                             polarization,
                             amplitude_evolution: evolution,
                             p_path_first_motion: first_motion,
+                            phase_criteria: determination.phase_criteria,
                             polarization_bits_le: polarization.as_ref().ok().map(|p| {
                                 [
                                     p.rectilinearity,
@@ -1414,6 +1415,7 @@ struct Determination {
     quality: OnsetQuality,
     polarity: Polarity,
     evidence: ComponentEvidence,
+    phase_criteria: eew_detect::phase_criteria::PhaseCriteria,
     threshold_basis: eew_detect::ThresholdBasis,
     threshold_version: String,
 }
@@ -1465,6 +1467,7 @@ fn determine(
                 quality: support.quality,
                 polarity: support.polarity,
                 evidence: support.evidence,
+                phase_criteria: support.phase_criteria,
                 threshold_basis: config.p_thresholds.basis,
                 threshold_version: config.p_thresholds.version.clone(),
             })
@@ -1502,6 +1505,7 @@ fn determine(
                 // reporting `Undetermined`, which would mean it looked.
                 polarity: Polarity::NotSupported,
                 evidence: support.evidence,
+                phase_criteria: support.phase_criteria,
                 threshold_basis: config.s_thresholds.basis,
                 threshold_version: config.s_thresholds.version.clone(),
             })

@@ -3,6 +3,7 @@ use eew_detect::{
     Phase,
     candidate::Eligibility,
     p_pick,
+    phase_criteria::PhaseCriteria,
     pick::PhaseFamily,
     polarization::{Polarization, Unavailable},
     refine, s_pick,
@@ -184,8 +185,8 @@ pub struct RefinementAssessment {
 /// Actual phase-assessment arguments, not a phase correctness label.
 /// Indices share the processor's sample counter since the last reset. The
 /// refinement assessment records the covariance cutoff. Energy is split at the
-/// candidate crossing over the recorded bounds. The caller's configuration carries
-/// thresholds. The P path ignores first motion for a
+/// candidate crossing over the recorded bounds. The phase criteria carry the
+/// thresholds used to name its family. The P path ignores first motion for a
 /// subsequent arrival; recording that argument does not make it S evidence.
 /// The little-endian f64 arrays are authoritative even if a nonfinite ordinary
 /// JSON measurement projects to null. Their order follows the named fields of
@@ -203,6 +204,7 @@ pub struct PickAssessment {
     pub polarization: Result<Polarization, Unavailable>,
     pub amplitude_evolution: s_pick::AmplitudeEvolution,
     pub p_path_first_motion: Option<p_pick::FirstMotion>,
+    pub phase_criteria: PhaseCriteria,
     /// Rectilinearity, horizontality, horizontal energy fraction.
     pub polarization_bits_le: Option<[[u8; 8]; 3]>,
     /// Horizontal growth, vertical growth.
