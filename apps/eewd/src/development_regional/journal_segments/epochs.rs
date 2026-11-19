@@ -13,6 +13,7 @@ use std::{
 pub(in crate::development_regional) const LAYOUT_SCHEMA: &str =
     "eew.development-regional.journal-epochs/1";
 pub(super) const COMPACT_LAYOUT_SCHEMA: &str = "eew.development-regional.journal-epochs/2";
+pub(super) const SCOPED_LAYOUT_SCHEMA: &str = "eew.development-regional.journal-epochs/3";
 const MANIFEST_SCHEMA: &str = "eew.development-regional.journal-epoch-manifest/1";
 pub(super) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MANIFEST: &str = "manifest.json";
@@ -50,6 +51,8 @@ struct Manifest {
 pub(super) struct Epochs {
     pub maximum: u8,
     pub sealed: Vec<ManifestRef>,
+    pub sealed_segments: usize,
+    pub active_start_bytes: usize,
 }
 impl Epochs {
     pub fn new(root: &Path, maximum: u8) -> Result<Self> {
@@ -58,6 +61,8 @@ impl Epochs {
         Ok(Self {
             maximum,
             sealed: Vec::new(),
+            sealed_segments: 0,
+            active_start_bytes: 0,
         })
     }
     pub fn current(&self, root: &Path) -> PathBuf {
@@ -66,9 +71,9 @@ impl Epochs {
     pub fn bytes(&self) -> usize {
         manifest_bytes(&self.sealed)
     }
-    pub fn manifest(&self, segments: &[Receipt]) -> Result<Vec<u8>> {
+    pub fn manifest(&self, segments: &[Receipt], encoding: Encoding) -> Result<Vec<u8>> {
         ensure!(
-            segments.len() == MAX_DATA_SEGMENTS,
+            valid_sealed_count(segments.len(), encoding),
             "regional journal incomplete epoch rollover"
         );
         let bytes = serde_json::to_vec(
@@ -81,7 +86,7 @@ impl Epochs {
         );
         Ok(bytes)
     }
-    pub fn seal(&mut self, root: &Path, bytes: &[u8]) -> Result<()> {
+    pub fn seal(&mut self, root: &Path, bytes: &[u8], segment_count: usize) -> Result<()> {
         let mut object = ImmutableObjectWriter::create(self.current(root), MANIFEST)?;
         object.write(bytes)?;
         object.promote()?;
@@ -89,7 +94,16 @@ impl Epochs {
             bytes: bytes.len(),
             sha256: hash(bytes),
         });
+        self.sealed_segments += segment_count;
         Ok(())
+    }
+}
+
+fn valid_sealed_count(count: usize, encoding: Encoding) -> bool {
+    if encoding.has_epoch_budget() {
+        (1..=MAX_DATA_SEGMENTS).contains(&count)
+    } else {
+        count == MAX_DATA_SEGMENTS
     }
 }
 
@@ -152,7 +166,8 @@ pub(super) fn verify_progress(
             metadata.is_file()
                 && (1..=MAX_MANIFEST_BYTES).contains(&reference.bytes)
                 && metadata.len() == u64::try_from(reference.bytes)?
-                && reference.bytes <= MAX_DATA_BYTES - progress.bytes,
+                && (encoding.has_epoch_budget()
+                    || reference.bytes <= MAX_DATA_BYTES - progress.bytes),
             "checkpoint journal epoch manifest bound"
         );
         let bytes = crate::recorded_regional::read_bounded(&path, reference.bytes)?;
@@ -165,10 +180,14 @@ pub(super) fn verify_progress(
             manifest.schema_version == MANIFEST_SCHEMA
                 && manifest.ordinal == ordinal
                 && manifest.previous_manifest_sha256.as_ref() == previous
-                && manifest.segments.len() == MAX_DATA_SEGMENTS,
+                && valid_sealed_count(manifest.segments.len(), encoding),
             "checkpoint journal epoch chain differs"
         );
-        progress.bytes += bytes.len();
+        if encoding.has_epoch_budget() {
+            progress.begin_epoch();
+        } else {
+            progress.bytes += bytes.len();
+        }
         progress.verify(
             &manifest.segments,
             &folder,
@@ -176,6 +195,9 @@ pub(super) fn verify_progress(
             encoding,
             observe,
         )?;
+        if encoding.has_epoch_budget() {
+            progress.bytes += bytes.len();
+        }
         previous = Some(&reference.sha256);
     }
     let active = epoch(root, completed_epochs.len());
@@ -183,6 +205,9 @@ pub(super) fn verify_progress(
         fs::symlink_metadata(&active)?.is_dir(),
         "checkpoint active journal epoch directory"
     );
+    if encoding.has_epoch_budget() {
+        progress.begin_epoch();
+    }
     progress.verify(segments, &active, segment_bytes, encoding, observe)?;
     Ok(progress)
 }
@@ -363,6 +388,54 @@ mod tests {
                     .unwrap_err()
             )
             .contains("restored event identity")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_budgets_seal_short_epochs_and_keep_a_single_ordered_prefix() -> Result<()> {
+        use super::super::{MAX_DECODED_EVENT_BYTES, MAX_RESTORED_EVENT_BYTES};
+
+        let root = tempfile::tempdir()?;
+        let mut writer = writer(root.path(), 3)?;
+        writer.encoding = Encoding::GzipCompactEpoch;
+        let first = super::super::compact::tests::motion_event(-0.0);
+        let second = json!({"sequence": 1});
+        let third = json!({"sequence": 2});
+
+        writer.append(&first)?;
+        writer.decoded_bytes = MAX_DECODED_EVENT_BYTES;
+        writer.append(&second)?;
+        assert_eq!(writer.decoded_bytes, super::super::line(&second)?.len());
+        writer.restored_bytes = MAX_RESTORED_EVENT_BYTES;
+        writer.append(&third)?;
+        assert_eq!(writer.restored_bytes, super::super::line(&third)?.len());
+        writer.decoded_bytes = MAX_DECODED_EVENT_BYTES;
+        let exhausted = writer
+            .append(&json!({"sequence": 3}))
+            .expect_err("an additional epoch requires a remaining slot");
+        assert!(exhausted.to_string().contains("epoch capacity"));
+
+        let recorded = prefix(&writer)?;
+        assert_eq!(recorded.completed_epochs.len(), 2);
+        assert_eq!(recorded.segments.len(), 1);
+        assert_eq!(recorded.segments[0].ordinal, 2);
+        let mut observed = Vec::new();
+        recorded.verify(root.path(), Encoding::GzipCompactEpoch, |row| {
+            observed.push(super::super::line(&row)?);
+            Ok(())
+        })?;
+        assert_eq!(
+            observed,
+            [first, second, third]
+                .iter()
+                .map(super::super::line)
+                .collect::<Result<Vec<_>>>()?
+        );
+        assert!(
+            recorded
+                .verify(root.path(), Encoding::GzipCompact, |_| Ok(()))
+                .is_err()
         );
         Ok(())
     }

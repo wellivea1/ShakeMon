@@ -2386,7 +2386,7 @@ pub async fn run_with_options(
         );
     }
     ensure!(
-        config.verified_journal_encoding != journal_segments::Encoding::GzipCompact
+        !config.verified_journal_encoding.is_compact()
             || config.verified_journal_maximum_epochs.is_some(),
         "compact gzip verified journals require explicit journal epochs"
     );

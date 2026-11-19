@@ -151,7 +151,7 @@ pub(super) fn read_closed(
         .context("missing derived journal receipts")?;
     ensure!(
         journal.failure.is_none()
-            && journal.bytes_written <= MAX_JOURNAL_BYTES
+            && journal.bytes_written <= encoding.total_byte_limit(maximum_epochs)
             && summary.terminal_confirmed
             && !summary.suffix_outcome_unknown
             && summary.discarded_queued_events == 0,
@@ -222,9 +222,16 @@ struct Progress {
     bytes: usize,
     decoded: usize,
     restored: usize,
+    epoch_start_bytes: usize,
 }
 
 impl Progress {
+    fn begin_epoch(&mut self) {
+        self.epoch_start_bytes = self.bytes;
+        self.decoded = 0;
+        self.restored = 0;
+    }
+
     fn verify(
         &mut self,
         segments: &[Receipt],
@@ -264,7 +271,7 @@ impl Progress {
                 }
                 _ => anyhow::bail!("checkpoint segment encoding or decoded identity differs"),
             }
-            match (encoding == Encoding::GzipCompact, &segment.restored_events) {
+            match (encoding.is_compact(), &segment.restored_events) {
                 (false, None) => {}
                 (true, Some(restored)) => {
                     ensure!(
@@ -277,7 +284,7 @@ impl Progress {
                 _ => anyhow::bail!("checkpoint segment encoding or restored identity differs"),
             }
             ensure!(
-                segment.file_bytes <= MAX_DATA_BYTES - self.bytes,
+                segment.file_bytes <= encoding.data_limit() - (self.bytes - self.epoch_start_bytes),
                 "checkpoint segment aggregate byte bound"
             );
             self.bytes += segment.file_bytes;
@@ -431,7 +438,7 @@ pub(super) fn start(
         );
     }
     ensure!(
-        encoding != Encoding::GzipCompact || maximum_epochs.is_some(),
+        !encoding.is_compact() || maximum_epochs.is_some(),
         "regional compact gzip requires checkpoint epochs"
     );
     fs::create_dir(directory).context("reserve a fresh regional journal directory")?;
@@ -601,8 +608,8 @@ impl Writer {
         let schema = if let Some(epochs) = &self.epochs {
             prefix["maximum_epochs"] = json!(epochs.maximum);
             prefix["completed_epochs"] = json!(epochs.sealed);
-            if self.encoding == Encoding::GzipCompact {
-                checkpoint::COMPACT_EPOCH_SCHEMA
+            if self.encoding.is_compact() {
+                self.encoding.checkpoint_schema()
             } else {
                 checkpoint::EPOCH_SCHEMA
             }
@@ -619,17 +626,20 @@ impl Writer {
 
     fn append(&mut self, value: &Value) -> Result<()> {
         let original = line(value)?;
-        let compact = if self.encoding == Encoding::GzipCompact {
-            ensure!(
-                original.len() <= MAX_RESTORED_EVENT_BYTES - self.restored_bytes,
-                "regional journal restored event byte capacity"
-            );
+        let scoped = self.encoding.has_epoch_budget();
+        let compact = if self.encoding.is_compact() {
+            if !scoped {
+                ensure!(
+                    original.len() <= MAX_RESTORED_EVENT_BYTES - self.restored_bytes,
+                    "regional journal restored event byte capacity"
+                );
+            }
             compact::project(value)?.filter(|encoded| encoded.len() < original.len())
         } else {
             None
         };
         let event = compact.as_deref().unwrap_or(&original);
-        if self.encoding.is_gzip() {
+        if self.encoding.is_gzip() && !scoped {
             ensure!(
                 event.len() <= MAX_DECODED_EVENT_BYTES - self.decoded_bytes,
                 "regional journal decoded event byte capacity"
@@ -645,15 +655,26 @@ impl Writer {
         }) {
             self.close_segment()?;
         }
+        let required = line.len() + MAX_FOOTER_BYTES;
+        let active_bytes = self.active.as_ref().map_or(0, |active| active.event_bytes);
+        if scoped
+            && (event.len() > MAX_DECODED_EVENT_BYTES - self.decoded_bytes
+                || original.len() > MAX_RESTORED_EVENT_BYTES - self.restored_bytes
+                || required + active_bytes
+                    > self.encoding.data_limit() - self.confirmed_bytes_in_scope())
+        {
+            self.close_segment()?;
+            self.roll_epoch(required)?;
+        }
         let active_bytes = self.active.as_ref().map_or(0, |active| active.event_bytes);
         ensure!(
-            self.confirmed_bytes + active_bytes + line.len() + MAX_FOOTER_BYTES <= MAX_DATA_BYTES,
+            required + active_bytes <= self.encoding.data_limit() - self.confirmed_bytes_in_scope(),
             "regional segmented journal aggregate data byte capacity"
         );
-        self.check_space(line.len() + MAX_FOOTER_BYTES + TERMINAL_RESERVE_BYTES)?;
+        self.check_space(required + TERMINAL_RESERVE_BYTES)?;
         if self.active.is_none() {
             if self.segments.len() == MAX_DATA_SEGMENTS {
-                self.roll_epoch(line.len() + MAX_FOOTER_BYTES)?;
+                self.roll_epoch(required)?;
             }
             let ordinal = self.next_ordinal();
             let directory = self
@@ -663,7 +684,7 @@ impl Writer {
             let file = ImmutableObjectWriter::create(directory, &self.encoding.data_name(ordinal))?;
             self.active = Some(Segment {
                 logical: self.encoding.is_gzip().then(EventDigest::default),
-                restored: (self.encoding == Encoding::GzipCompact).then(EventDigest::default),
+                restored: self.encoding.is_compact().then(EventDigest::default),
                 file,
                 event_count: 0,
                 event_bytes: 0,
@@ -756,7 +777,10 @@ impl Writer {
         }
         let bytes = line(event)?;
         ensure!(
-            self.confirmed_bytes + bytes.len() <= MAX_JOURNAL_BYTES,
+            self.confirmed_bytes + bytes.len()
+                <= self
+                    .encoding
+                    .total_byte_limit(self.epochs.as_ref().map(|epochs| epochs.maximum)),
             "regional journal terminal exceeds aggregate byte capacity"
         );
         self.check_space(bytes.len())?;
@@ -768,10 +792,11 @@ impl Writer {
     }
 
     fn next_ordinal(&self) -> usize {
-        self.epochs
-            .as_ref()
-            .map_or(0, |e| e.sealed.len() * MAX_DATA_SEGMENTS)
-            + self.segments.len()
+        self.epochs.as_ref().map_or(0, |e| e.sealed_segments) + self.segments.len()
+    }
+
+    fn confirmed_bytes_in_scope(&self) -> usize {
+        self.confirmed_bytes - self.epochs.as_ref().map_or(0, |e| e.active_start_bytes)
     }
 
     fn roll_epoch(&mut self, next_event_bytes: usize) -> Result<()> {
@@ -783,9 +808,18 @@ impl Writer {
             epochs.sealed.len() + 1 < usize::from(epochs.maximum),
             "regional journal epoch capacity"
         );
-        let manifest = epochs.manifest(&self.segments)?;
+        let manifest = epochs.manifest(&self.segments, self.encoding)?;
+        let scope_bytes = if self.encoding.has_epoch_budget() {
+            ensure!(
+                next_event_bytes <= self.encoding.data_limit(),
+                "regional journal event exceeds epoch data capacity"
+            );
+            manifest.len()
+        } else {
+            manifest.len() + next_event_bytes
+        };
         ensure!(
-            manifest.len() + next_event_bytes <= MAX_DATA_BYTES - self.confirmed_bytes,
+            scope_bytes <= MAX_DATA_BYTES - self.confirmed_bytes_in_scope(),
             "regional journal epoch aggregate byte capacity"
         );
         self.check_space(manifest.len() + next_event_bytes + TERMINAL_RESERVE_BYTES)?;
@@ -793,9 +827,14 @@ impl Writer {
             .epochs
             .as_mut()
             .context("regional journal epochs absent")?;
-        epochs.seal(&self.directory, &manifest)?;
+        epochs.seal(&self.directory, &manifest, self.segments.len())?;
         self.confirmed_bytes += manifest.len();
         self.segments.clear();
+        if self.encoding.has_epoch_budget() {
+            epochs.active_start_bytes = self.confirmed_bytes;
+            self.decoded_bytes = 0;
+            self.restored_bytes = 0;
+        }
         fs::create_dir(epochs.current(&self.directory))
             .context("reserve next regional journal epoch")?;
         Ok(())
