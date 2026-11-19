@@ -196,6 +196,11 @@ pub struct ScoredWindow {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, thiserror::Error)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum Refused {
+    /// This window configuration cannot hold a complete scored interval.
+    #[error(
+        "the refinement configuration can score at most {maximum} samples but needs {required}"
+    )]
+    InsufficientWindowCapacity { maximum: usize, required: usize },
     /// Not enough signal on one side of the crossing yet.
     #[error("the refinement window holds {have} of the {need} samples it needs")]
     WindowIncomplete { have: usize, need: usize },
@@ -382,6 +387,16 @@ impl Window {
         first_crossing_index: u64,
         assess: impl FnOnce(ScoredWindow),
     ) -> Result<Refinement, Refused> {
+        let margin = config.minimum_segment_samples;
+        let required = margin.saturating_mul(2).saturating_add(1).max(3);
+        let maximum = match self.position {
+            WindowPosition::LatestRetained => self.capacity(),
+            WindowPosition::CrossingAligned => self.capacity_pre + self.capacity_post + 1,
+        };
+        if maximum < required {
+            return Err(Refused::InsufficientWindowCapacity { maximum, required });
+        }
+
         // Enough signal after the crossing to have something to compare
         // against. This is the observation wait: until it has elapsed there is
         // no pick, and saying so is more useful than guessing early.
@@ -421,18 +436,10 @@ impl Window {
                 )
             }
         };
-        if ordered.len() < 3 {
+        if ordered.len() < required {
             return Err(Refused::WindowIncomplete {
                 have: ordered.len(),
-                need: 3,
-            });
-        }
-
-        let margin = config.minimum_segment_samples;
-        if ordered.len() < margin.saturating_mul(2).saturating_add(1) {
-            return Err(Refused::WindowIncomplete {
-                have: ordered.len(),
-                need: margin * 2 + 1,
+                need: required,
             });
         }
         let minimum = minimum_aic(ordered, margin).ok_or(Refused::DegenerateVariance)?;
