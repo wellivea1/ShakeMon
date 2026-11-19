@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eew_backend::{
     decision::{
-        BackendDecisionSettings, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
+        BackendDecision, BackendDecisionSettings, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
         CONDITIONAL_SOURCE_CUT_SCHEMA as CUT, CONDITIONAL_SOURCE_DECLARATION_SCHEMA as DECLARATION,
         DECISION_VIEW_SCHEMA, DecisionView,
     },
@@ -400,6 +400,8 @@ impl Chain {
         let conditional = self.source_policy.is_some();
         ensure!(
             conditional == (cut.schema_version == CUT)
+                && (layout.is_none()
+                    || cut.schema_version == "eew.development-regional.observed-policy-cut/2")
                 && if conditional {
                     cut.grid_admission_clock.is_none()
                         && matches!(cut.trigger.as_str(), "assessment" | "assessment_removed")
@@ -470,6 +472,22 @@ impl Chain {
                 consistent,
                 "regional decision service clocks differ from ledger head progression"
             );
+        }
+        let previous_head = previous.map(|prior| prior.head);
+        if self.epochs.is_some() && previous_head != Some(view.acknowledged_head) {
+            let decisions = self.root.join("decisions");
+            let view = view.clone();
+            let revisions = cut.decision_revisions.clone();
+            tokio::task::spawn_blocking(move || {
+                BackendDecision::verify_fresh_publication(
+                    &decisions,
+                    &view,
+                    previous_head,
+                    &revisions,
+                )
+            })
+            .await?
+            .context("verify durable decision acknowledgement and commit")?;
         }
         let owner = view
             .recorded_owner()?

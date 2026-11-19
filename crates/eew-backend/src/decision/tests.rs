@@ -138,6 +138,48 @@ async fn cache_adopts_exact_acknowledged_batches_and_recovery_keeps_identity()
 }
 
 #[tokio::test]
+async fn publication_verifies_both_durable_objects_without_taking_writer_lock()
+-> Result<(), Box<dyn Error>> {
+    use eew_protocol::BackendMode;
+
+    let temp = TempDir::new()?;
+    let root = temp.path().join("decisions");
+    let mut manager =
+        BackendDecision::open_or_create(&root, settings(), digest(1), digest(2), clock(10)?)?;
+    let startup = manager.view(BackendMode::LiveShadow)?;
+    BackendDecision::verify_fresh_publication(&root, &startup, None, &[])?;
+    manager.submit(issue())?;
+    let receipt = completed(&mut manager).await?;
+    let published = manager.view(BackendMode::LiveShadow)?;
+    let preceding = Some(startup.acknowledged_head);
+    BackendDecision::verify_fresh_publication(&root, &published, preceding, &receipt.revisions)?;
+    assert!(BackendDecision::verify_fresh_publication(&root, &published, preceding, &[]).is_err());
+    let mut changed = published.clone();
+    changed.checkpoint_sha256 = digest(81);
+    assert!(
+        BackendDecision::verify_fresh_publication(&root, &changed, preceding, &receipt.revisions)
+            .is_err()
+    );
+    manager.close().await?;
+
+    let ack = root.join("ack-0002.json");
+    let bytes = fs::read(&ack)?;
+    fs::remove_file(&ack)?;
+    assert!(
+        BackendDecision::verify_fresh_publication(&root, &published, preceding, &receipt.revisions)
+            .is_err()
+    );
+    fs::write(&ack, bytes)?;
+    let commit = root.join("ledger/commit-00000000000000000003.json");
+    fs::remove_file(commit)?;
+    assert!(
+        BackendDecision::verify_fresh_publication(&root, &published, preceding, &receipt.revisions)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn acknowledgement_failure_holds_cache_then_verified_reopen_adopts_tail()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;

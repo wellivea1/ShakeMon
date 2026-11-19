@@ -928,7 +928,20 @@ A separate `eewd --serve --regional-observed-policy DIRECTORY DECLARATION_SHA256
 cuts from a private regional observed-policy directory. Pin the SHA-256 of
 `declaration.json` after the producing daemon creates it. The relay validates
 the contiguous original cuts and their referenced immutable content before
-admitting them to the signed local stream.
+admitting them to the signed local stream. For observed policy declaration /2,
+retain the `decisions` directory with the publication. The relay verifies the
+registration, durable acknowledgement and exact ledger commit at startup and
+whenever a cut advances the acknowledged head. A missing or different object
+prevents the relay from publishing that cut.
+
+After an interrupted producer, the relay can recover the last complete cut.
+Use `eewctl decision inspect` on the stopped `decisions` directory with the
+registration digest, sequence and commit digest pinned by that signed cut.
+The inspection reports the latest durable acknowledgement and the independently
+verified ledger head. A later ledger commit may lack an acknowledgement. A later
+acknowledged revision may still lack a complete cut. Only complete verified
+cuts enter the signed stream. The original lease clocks stay attached to
+their recorded revisions.
 
 Use `eewctl decision receive-shadow --endpoint LOCAL_ENDPOINT --trusted-key
 PUBLIC_KEY_HEX --output NEW_TRANSCRIPT.jsonl` from an independent process.

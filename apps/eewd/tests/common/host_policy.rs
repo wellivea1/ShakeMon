@@ -67,41 +67,77 @@ pub(super) fn policy_selection(root: &Path) -> Result<Value, Box<dyn Error>> {
 #[tokio::test]
 async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Result<(), Box<dyn Error>>
 {
-    run_authored(false, None, None, None).await
+    run_authored(AuthoredStop::Complete, None, None, None).await
 }
 
 #[tokio::test]
 async fn unacknowledged_policy_commit_never_publishes_a_timed_revision()
 -> Result<(), Box<dyn Error>> {
-    run_authored(true, None, None, None).await
+    run_authored(AuthoredStop::FailAcknowledgement, None, None, None).await
 }
 
 #[tokio::test]
 async fn bounded_projection_replays_original_batches_and_preserves_issue_and_expiry()
 -> Result<(), Box<dyn Error>> {
-    run_authored(false, Some(500), None, None).await
+    run_authored(AuthoredStop::Complete, Some(500), None, None).await
 }
 
 #[tokio::test]
 async fn scoped_direct_motion_journal_replays_the_signed_policy_source()
 -> Result<(), Box<dyn Error>> {
-    run_authored(false, None, Some(2), None).await
+    run_authored(AuthoredStop::Complete, None, Some(2), None).await
 }
 
 #[tokio::test]
 async fn scoped_policy_publication_preserves_original_revisions_across_epochs()
 -> Result<(), Box<dyn Error>> {
-    run_authored(false, Some(500), Some(2), Some(1)).await
+    run_authored(AuthoredStop::Complete, Some(500), Some(2), Some(1)).await
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AuthoredStop {
+    Complete,
+    FailAcknowledgement,
+    KillBeforeAcknowledgement,
+    KillBeforeCut,
+}
+
+impl AuthoredStop {
+    fn interrupted(self) -> bool {
+        matches!(self, Self::KillBeforeAcknowledgement | Self::KillBeforeCut)
+    }
+}
+
+#[tokio::test]
+async fn killed_policy_producer_retains_commit_before_acknowledgement() -> Result<(), Box<dyn Error>>
+{
+    run_authored(
+        AuthoredStop::KillBeforeAcknowledgement,
+        Some(500),
+        Some(2),
+        Some(8),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn killed_policy_producer_retains_acknowledgement_before_cut() -> Result<(), Box<dyn Error>> {
+    run_authored(AuthoredStop::KillBeforeCut, Some(500), Some(2), Some(8)).await
 }
 
 async fn run_authored(
-    ack_fault: bool,
+    stop: AuthoredStop,
     interval_millis: Option<u64>,
     journal_epochs: Option<u8>,
     policy_epoch_cuts: Option<u64>,
 ) -> Result<(), Box<dyn Error>> {
     let temporary = TempDir::new()?;
-    let destination = if ack_fault {
+    let ack_fault = stop == AuthoredStop::FailAcknowledgement;
+    let destination = if stop == AuthoredStop::KillBeforeAcknowledgement {
+        "EEW_HOST_POLICY_KILL_BEFORE_ACK_DIRECTORY"
+    } else if stop == AuthoredStop::KillBeforeCut {
+        "EEW_HOST_POLICY_KILL_BEFORE_CUT_DIRECTORY"
+    } else if ack_fault {
         "EEW_HOST_POLICY_ACK_FAULT_TEST_DIRECTORY"
     } else if policy_epoch_cuts.is_some() {
         "EEW_HOST_POLICY_SCOPED_PUBLICATION_TEST_DIRECTORY"
@@ -198,13 +234,24 @@ async fn run_authored(
         }
     }
     let journal = run.join("regional.jsonl");
+    let (crash, mut crash_ready) = tokio::sync::oneshot::channel();
     let peer_publication = publication.clone();
+    let blocker = match stop {
+        AuthoredStop::Complete => None,
+        AuthoredStop::FailAcknowledgement | AuthoredStop::KillBeforeAcknowledgement => {
+            Some(publication.join("decisions/ack-0002.json"))
+        }
+        AuthoredStop::KillBeforeCut => {
+            Some(cut_directory(&publication, 2, policy_epoch_cuts).join("cut-00000002.json"))
+        }
+    };
+    let peer_blocker = blocker.clone();
     let peer = async move {
         let (mut stream, _) = server.accept().await?;
         negotiate(&mut stream).await?;
-        if ack_fault {
-            // Reserve a future ack name after startup, in this fresh private run.
-            fs::create_dir(peer_publication.join("decisions/ack-0002.json"))?;
+        if let Some(path) = peer_blocker {
+            // Reserve the next promotion path in this fresh test directory.
+            fs::create_dir(path)?;
         }
         let mut progress = StationDeliveryProgress::default();
         for (s, batch) in frames.chunks(3).enumerate() {
@@ -214,8 +261,37 @@ async fn run_authored(
             if s + 1 < usize::from(SECONDS) {
                 progress.wait(&journal, (s + 1) * 3).await?;
             }
-            if !ack_fault && s + 2 == usize::from(SECONDS) {
-                wait_for_expiry(&peer_publication, policy_epoch_cuts).await?;
+            if s + 2 == usize::from(SECONDS) {
+                if stop.interrupted() {
+                    let path = match stop {
+                        AuthoredStop::KillBeforeAcknowledgement => peer_publication
+                            .join("decisions/ledger/commit-00000000000000000003.json"),
+                        _ => peer_publication.join("decisions/ack-0002.json"),
+                    };
+                    tokio::time::timeout(Duration::from_secs(6), async {
+                        while !path.is_file() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                    crash
+                        .send(())
+                        .map_err(|()| "crash monitor is unavailable")?;
+                    let mut eof = [0];
+                    match stream.read(&mut eof).await {
+                        Ok(0) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                        other => {
+                            return Err(
+                                format!("unexpected interrupted stream result: {other:?}").into()
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                if !ack_fault {
+                    wait_for_expiry(&peer_publication, policy_epoch_cuts).await?;
+                }
             }
         }
         let mut eof = [0];
@@ -223,14 +299,35 @@ async fn run_authored(
         Ok::<_, PeerError>(())
     };
     let command = async move {
-        let output = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
-                .arg("--development-regional")
-                .arg(path)
-                .args(["--regional-working-state", "--regional-station-motion"])
-                .output()
-        })
-        .await??;
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_eewd"));
+        command
+            .arg("--development-regional")
+            .arg(path)
+            .args(["--regional-working-state", "--regional-station-motion"]);
+        if stop.interrupted() {
+            let mut daemon = InterruptedDaemon(
+                command
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()?,
+            );
+            loop {
+                tokio::select! {
+                    ready = &mut crash_ready => {
+                        ready.map_err(|_| "authored peer did not reach the crash boundary")?;
+                        daemon.0.kill()?;
+                        assert!(!daemon.0.wait()?.success());
+                        return Ok(());
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if let Some(status) = daemon.0.try_wait()? {
+                            return Err(format!("daemon exited early: {status}").into());
+                        }
+                    }
+                }
+            }
+        }
+        let output = tokio::task::spawn_blocking(move || command.output()).await??;
         if !output.status.success() {
             return Err(format!(
                 "daemon exited with {}\n{}\n{}",
@@ -247,6 +344,11 @@ async fn run_authored(
     })
     .await?
     .map_err(|e| e.to_string())?;
+    if stop.interrupted() {
+        assert!(!run.join("result.json").exists());
+        fs::remove_dir(blocker.ok_or("missing test promotion blocker")?)?;
+        return check_interrupted(&publication, stop, policy_epoch_cuts);
+    }
     let result: Value = serde_json::from_slice(&fs::read(run.join("result.json"))?)?;
     assert_eq!(result["connections"][0]["read_back_verified_records"], 66);
     if ack_fault {
@@ -395,8 +497,9 @@ async fn run_authored(
         actions.contains(&DecisionAction::Issue) && actions.contains(&DecisionAction::Expire),
         "{actions:?}"
     );
-    if policy_epoch_cuts.is_some() {
+    if let Some(span) = policy_epoch_cuts {
         assert!(earlier_basis_objects > 0);
+        relay_refuses_missing_acknowledgement(&publication, span, cuts)?;
     }
     let view = final_view.ok_or("missing final cut")?;
     let snapshot = BackendDecision::read_snapshot(
@@ -533,6 +636,122 @@ fn check_ordinary_assembly_clocks(run: &Path) -> Result<(), Box<dyn Error>> {
     }
     assert_eq!(deliveries, 66);
     assert!(finished);
+    Ok(())
+}
+
+fn copy_content(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
+    let target = target.join("content");
+    fs::create_dir(&target)?;
+    for entry in fs::read_dir(source.join("content"))? {
+        let entry = entry?;
+        fs::copy(entry.path(), target.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+fn relay_refuses_missing_acknowledgement(
+    original: &Path,
+    cuts_per_epoch: u64,
+    cut_count: u64,
+) -> Result<(), Box<dyn Error>> {
+    let temporary = TempDir::new()?;
+    let copy = temporary.path();
+    let declaration = fs::read(original.join("declaration.json"))?;
+    fs::write(copy.join("declaration.json"), &declaration)?;
+    copy_content(original, copy)?;
+    let mut copied_advanced_head = false;
+    for ordinal in 1..=cut_count {
+        let source = cut_directory(original, ordinal, Some(cuts_per_epoch));
+        let target = cut_directory(copy, ordinal, Some(cuts_per_epoch));
+        if !target.exists() {
+            fs::create_dir(&target)?;
+            copy_content(&source, &target)?;
+        }
+        let name = format!("cut-{ordinal:08}.json");
+        let bytes = fs::read(source.join(&name))?;
+        let row: Value = serde_json::from_slice(&bytes)?;
+        fs::write(target.join(name), bytes)?;
+        if row["decision_view"]["acknowledged_head"]["sequence"] == 3 {
+            copied_advanced_head = true;
+            break;
+        }
+    }
+    assert!(copied_advanced_head);
+    fs::create_dir_all(copy.join("decisions/ledger"))?;
+    for name in ["decisions/registration.json", "decisions/ack-0001.json"] {
+        fs::copy(original.join(name), copy.join(name))?;
+    }
+    for sequence in 1..=3 {
+        let name = format!("decisions/ledger/commit-{sequence:020}.json");
+        fs::copy(original.join(&name), copy.join(name))?;
+    }
+    let key = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .map_err(|_| "generate relay test key")?;
+    let key_file = copy.join("private-key.pkcs8");
+    fs::write(&key_file, key.as_ref())?;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+        .args(["--serve", "--regional-observed-policy"])
+        .arg(copy)
+        .arg(format!("{:x}", Sha256::digest(declaration)))
+        .arg("--development-signing-key")
+        .arg(&key_file)
+        // An existing regular file prevents binding if custody regresses.
+        .arg("--endpoint")
+        .arg(&key_file)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success()
+            && (stdout.contains("durable decision acknowledgement")
+                || stderr.contains("durable decision acknowledgement")),
+        "{stdout}\n{stderr}"
+    );
+    Ok(())
+}
+
+fn check_interrupted(
+    publication: &Path,
+    stop: AuthoredStop,
+    policy_epoch_cuts: Option<u64>,
+) -> Result<(), Box<dyn Error>> {
+    let first = cut_directory(publication, 1, policy_epoch_cuts);
+    let started: Value = serde_json::from_slice(&fs::read(first.join("cut-00000001.json"))?)?;
+    assert_eq!(started["trigger"], "started");
+    assert!(
+        !cut_directory(publication, 2, policy_epoch_cuts)
+            .join("cut-00000002.json")
+            .exists()
+    );
+    let view: DecisionView = serde_json::from_value(started["decision_view"].clone())?;
+    assert_eq!(view.acknowledged_head.sequence, 2);
+    assert_eq!(
+        view.recorded_owner()?
+            .ok_or("startup owner")?
+            .records()
+            .len(),
+        0
+    );
+    BackendDecision::verify_fresh_publication(&publication.join("decisions"), &view, None, &[])?;
+    let snapshot = BackendDecision::read_snapshot(
+        publication.join("decisions"),
+        view.registration_sha256,
+        view.acknowledged_head,
+    )?;
+    let before_ack = stop == AuthoredStop::KillBeforeAcknowledgement;
+    assert_eq!(snapshot.has_unacknowledged_tail(), before_ack);
+    assert_eq!(
+        snapshot.acknowledged_head().sequence,
+        if before_ack { 2 } else { 3 }
+    );
+    assert_eq!(snapshot.ledger().head().sequence, 3);
+    let tail = snapshot
+        .ledger()
+        .owner()
+        .records()
+        .next()
+        .ok_or("verified tail issue")?;
+    assert_eq!(tail.action, DecisionAction::Issue);
     Ok(())
 }
 

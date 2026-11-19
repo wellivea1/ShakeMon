@@ -497,6 +497,34 @@ impl DecisionLifecycleLedger {
         Ok(ledger)
     }
 
+    /// Verify one immutable commit against its publication anchors while the
+    /// writer may still be running. Full replay requires a stopped snapshot.
+    pub fn verify_publication_commit(
+        root: &Path,
+        previous: DecisionLifecycleLedgerHead,
+        head: DecisionLifecycleLedgerHead,
+        checkpoint_sha256: ContentHash,
+        revisions: &[DecisionLifecycleRecord],
+    ) -> Result<(), DecisionLifecycleLedgerError> {
+        check_regular_directory(root)?;
+        let bytes = read_commit(&root.join(name(head.sequence)))?;
+        if hash(&bytes) != head.commit_sha256 {
+            return Err(DecisionLifecycleLedgerError::Integrity);
+        }
+        let commit: Commit = serde_json::from_slice(&bytes)?;
+        if commit.schema_version != DECISION_LIFECYCLE_LEDGER_SCHEMA
+            || serde_json::to_vec(&commit)? != bytes
+            || previous.sequence.checked_add(1) != Some(head.sequence)
+            || commit.sequence != head.sequence
+            || commit.previous_commit_sha256 != Some(previous.commit_sha256)
+            || hash(commit.checkpoint.as_bytes()) != checkpoint_sha256
+            || commit.revisions != revisions
+        {
+            return Err(DecisionLifecycleLedgerError::Integrity);
+        }
+        Ok(())
+    }
+
     pub fn read_snapshot(
         root: impl Into<PathBuf>,
         config: DecisionLifecycleLedgerConfig,
