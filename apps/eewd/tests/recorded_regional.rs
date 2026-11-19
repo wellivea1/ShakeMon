@@ -1456,8 +1456,33 @@ fn source_receiver_epochs_remain_bounded_inside_one_metadata_document() -> Resul
             ));
             assert!(update.retired_groups.is_empty());
             if let Err(error) = source.register(&record, &reading) {
+                let summary = native
+                    .summaries()
+                    .into_iter()
+                    .next()
+                    .ok_or("station summary")?;
+                let working = summary.working_state.ok_or("station working state")?;
+                let progress = working["closed_progress"]
+                    .as_array()
+                    .ok_or("closed progress")?;
+                assert_eq!(progress.len(), 1);
+                let finalized = progress[0]["finalized_through_start_utc"]
+                    .as_i64()
+                    .ok_or("finalized sample UTC")?;
+                let oldest_onset = i128::from(cut.utc.utc().unix_nanos())
+                    - i128::from(source.summary.config.source.observation_window_nanos);
+                let eligible_to_retire = document
+                    .catalog()
+                    .epochs()
+                    .iter()
+                    .filter(|epoch| {
+                        epoch.end_utc().is_some_and(|end| {
+                            end.unix_nanos() <= oldest_onset.min(i128::from(finalized))
+                        })
+                    })
+                    .count();
                 return Err(format!(
-                    "{error}; receiver entries {}; sample second {second}; channel {channel}; sequence {sequence}",
+                    "{error}; receiver entries {}; sample second {second}; channel {channel}; sequence {sequence}; last finalized sample window UTC {finalized}; receiver epochs preceding both cutoffs {eligible_to_retire}",
                     source.summary.registered_epochs
                 ).into());
             }
