@@ -623,6 +623,30 @@ impl DevelopmentStationProcessor {
         Ok(())
     }
 
+    /// Enables displacement diagnostics without designing responses in station intake.
+    pub fn enable_prepared_displacement_observations(
+        &mut self,
+        startup: DisplacementStartup,
+    ) -> Result<(), crate::BackendError> {
+        self.enable_displacement_observations_with_startup(startup)?;
+        if let Some(displacement) = &mut self.displacement {
+            displacement.require_prepared_responses();
+        }
+        Ok(())
+    }
+
+    /// Prepares the optional displacement diagnostic for an exact admitted epoch.
+    pub fn prepare_displacement_response(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+    ) -> Result<Option<eew_core::ResponseDesignPreparation>, crate::BackendError> {
+        self.displacement
+            .as_mut()
+            .map(|displacement| displacement.prepare_response(epoch))
+            .transpose()
+            .map_err(|error| failed(error.to_string()))
+    }
+
     /// Takes observations from the most recent completed frame batch.
     pub fn take_frame_observations(&mut self) -> Vec<StationFrameObservation> {
         self.frame_observations

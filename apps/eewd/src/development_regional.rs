@@ -109,6 +109,8 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_station_diagnostics: bool,
     #[serde(default)]
+    verified_station_displacement: Option<eew_core::DisplacementStartup>,
+    #[serde(default)]
     verified_vertical_counts: Option<vertical_counts::Selection>,
     #[serde(default)]
     verified_journal_encoding: journal_segments::Encoding,
@@ -126,6 +128,15 @@ pub struct RegionalConfig {
     verified_conditional_source_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
+}
+
+fn displacement_declaration(startup: eew_core::DisplacementStartup) -> Value {
+    json!({
+        "method": startup.identity(),
+        "startup": startup,
+        "response_epoch_preparation": "pinned_before_intake",
+        "warning_capability": false,
+    })
 }
 
 impl RegionalConfig {
@@ -1744,6 +1755,9 @@ fn prepare(
         if config.verified_station_diagnostics {
             start["verified_station_diagnostics"] = json!(true);
         }
+        if let Some(startup) = config.verified_station_displacement {
+            start["verified_station_displacement"] = displacement_declaration(startup);
+        }
         if options.station_motion {
             start["verified_station_motion"] = json!(true);
         }
@@ -2087,6 +2101,15 @@ pub async fn run_with_options(
             || has_verified_triplets,
         "regional response preparation requires declared physical triplets"
     );
+    ensure!(
+        config.verified_station_displacement.is_none()
+            || (has_verified_triplets
+                && config.verified_station_diagnostics
+                && config
+                    .verified_station_response_preparation_utc_nanos
+                    .is_some()),
+        "verified displacement requires declared triplets, station diagnostics and pinned response preparation"
+    );
     let projection_interval = config.verified_direct_motion_interval_millis;
     ensure!(
         projection_interval.is_none_or(|millis| {
@@ -2271,6 +2294,11 @@ pub async fn run_with_options(
         }
         if config.verified_station_diagnostics {
             runtime.enable_frame_observations();
+        }
+        if let Some(startup) = config.verified_station_displacement
+            && triplets.contains_key(&key)
+        {
+            runtime.enable_prepared_displacement_observations(startup)?;
         }
         if let Some(authority) = &motion_authority {
             runtime.enable_journal_motion(authority, started_at.utc.utc())?;
@@ -2488,6 +2516,9 @@ pub async fn run_with_options(
     }
     if config.verified_station_diagnostics {
         header["verified_station_diagnostics"] = json!(true);
+    }
+    if let Some(startup) = config.verified_station_displacement {
+        header["verified_station_displacement"] = displacement_declaration(startup);
     }
     if let Some(authority) = &motion_authority {
         header["verified_station_motion"] = json!({"authority":authority,"input":"verified original capture","publication":"station generation and ordered journal acceptance","clock":"finite host UTC and monotonic processing, source accuracy unknown"});
@@ -2879,6 +2910,9 @@ pub async fn run_with_options(
     }
     if config.verified_station_diagnostics {
         result["verified_station_diagnostics"] = json!(true);
+    }
+    if let Some(startup) = config.verified_station_displacement {
+        result["verified_station_displacement"] = displacement_declaration(startup);
     }
     if let Some(mut shadow_result) = shadow_result {
         shadow_result["selection"] = json!(shadow_selection);

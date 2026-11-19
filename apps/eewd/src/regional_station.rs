@@ -310,6 +310,18 @@ impl RegionalStationRuntime {
         Ok(())
     }
 
+    pub(crate) fn enable_prepared_displacement_observations(
+        &mut self,
+        startup: eew_core::DisplacementStartup,
+    ) -> Result<()> {
+        for station in self.stations.values_mut() {
+            station
+                .processor
+                .enable_prepared_displacement_observations(startup)?;
+        }
+        Ok(())
+    }
+
     /// Select independently observed motion once for a fresh recorded series.
     pub fn enable_recorded_motion(
         &mut self,

@@ -2653,6 +2653,7 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
     let sample_epoch = 1_484_006_400_000_000_000_i64;
     config["verified_station_response_preparation_utc_nanos"] = json!(sample_epoch);
     config["verified_station_diagnostics"] = json!(true);
+    config["verified_station_displacement"] = json!("response_qualified");
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
     let (stop, shutdown) = watch::channel(false);
     let opts = || eewd::development_regional::RegionalRunOptions {
@@ -2661,6 +2662,25 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
         checkpoint: true,
         ..Default::default()
     };
+
+    let mut unprepared = config.clone();
+    unprepared
+        .as_object_mut()
+        .unwrap()
+        .remove("verified_station_response_preparation_utc_nanos");
+    fs::write(&path, serde_json::to_vec(&unprepared)?)?;
+    let refusal = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown.clone(),
+        opts(),
+    )
+    .await
+    .unwrap_err();
+    assert!(refusal.to_string().contains("pinned response preparation"));
+    assert!(!root.path().join("runs/a").exists());
 
     let mut wrong = config.clone();
     wrong["verified_station_assembly"]["triplets"][0][0] = json!("FDSN:XF_REG01_00_H_H_1");
@@ -2724,6 +2744,13 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
+    let displacement = &result["verified_station_displacement"];
+    assert_eq!(displacement, &rows[0]["verified_station_displacement"]);
+    assert_eq!(displacement["startup"], "response_qualified");
+    assert_eq!(
+        displacement["response_epoch_preparation"],
+        "pinned_before_intake"
+    );
     let preparation = &result["station_response_preparation"];
     assert_eq!(preparation, &rows[0]["station_response_preparation"]);
     assert_eq!(preparation["sample_utc_nanos"], sample_epoch);
@@ -2734,6 +2761,7 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
     for (entry, source) in channels.iter().zip(&expected_sources) {
         assert_eq!(entry["source"], source.as_str());
         assert_eq!(entry["status"], "ready");
+        assert_eq!(entry["displacement"]["status"], "unavailable", "{entry}");
         assert_eq!(entry["snapshot_sha256"], config["metadata"][0]["sha256"]);
         assert_eq!(entry["sample_rate_hz"], 100.0);
     }
@@ -2750,6 +2778,24 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
     assert_eq!(windows.len(), 2);
     let ((delivery, full), (idle, missing)) = (windows[0], windows[1]);
     assert_eq!(delivery["record_type"], "station_delivery");
+    let measured = &delivery["frame_observations"][0]["displacement"];
+    assert_eq!(measured["state"], "measured");
+    let measured_channels = measured["channels"].as_array().unwrap();
+    assert_eq!(measured_channels.len(), 3);
+    for (channel, prepared) in measured_channels.iter().zip(channels) {
+        assert_eq!(channel["source"], prepared["source"]);
+        assert_eq!(
+            channel["availability"],
+            json!({"state":"unavailable", "reason":prepared["displacement"]["detail"]}),
+        );
+        assert!(channel["peak_valid_absolute_metres"].is_null());
+        assert!(channel["validity"].is_null());
+    }
+    assert_eq!(
+        idle["frame_observations"][0]["displacement"],
+        json!({"state":"unavailable","reason":"incomplete_component_coverage"})
+    );
+
     assert!(
         preparation["completed_at"]["monotonic"].as_u64().unwrap()
             <= delivery["assembly_started_at"]["monotonic"]

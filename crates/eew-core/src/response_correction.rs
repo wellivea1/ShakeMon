@@ -244,6 +244,7 @@ pub enum InstrumentResponseGridError {
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ResponseCorrectionUnavailableReason {
     DisplacementAmplitudeExcluded,
+    DisplacementResponseNotPrepared,
     UnsupportedDisplacementBasis {
         unit: PhysicalUnit,
         sample_rate_hz: f64,
@@ -1311,6 +1312,7 @@ pub struct CausalResponseCorrectionAnalyzer {
     config: CausalPassbandConfig,
     profile: ResponseCorrectionProfile,
     displacement: Option<DisplacementStartup>,
+    displacement_prepared_only: bool,
     streams: BTreeMap<StreamKey, StreamCorrectionState>,
     design_results: BTreeMap<String, Arc<RetainedDesignResult>>,
     counters: Counters,
@@ -1328,6 +1330,7 @@ impl CausalResponseCorrectionAnalyzer {
             config,
             profile,
             displacement: None,
+            displacement_prepared_only: false,
             streams: BTreeMap::new(),
             design_results: BTreeMap::new(),
             counters: Counters::default(),
@@ -1363,6 +1366,11 @@ impl CausalResponseCorrectionAnalyzer {
         let mut analyzer = Self::with_profile(config, profile);
         analyzer.displacement = Some(startup);
         Ok(analyzer)
+    }
+
+    /// Restricts displacement intake to immutable designs from the preparation path.
+    pub fn require_prepared_displacement_responses(&mut self) {
+        self.displacement_prepared_only = self.displacement.is_some();
     }
 
     const fn identity(&self) -> &'static str {
@@ -1820,6 +1828,8 @@ impl CausalResponseCorrectionAnalyzer {
             // full. Cache pressure never changes scientific admission.
             bump(&mut self.counters.design_reuses)?;
             Ok(design)
+        } else if self.displacement_prepared_only {
+            Err(ResponseCorrectionUnavailableReason::DisplacementResponseNotPrepared)
         } else {
             self.derive_design(source, epoch, sample_rate_hz, frequency, physical.unit())?
         };
@@ -4645,6 +4655,56 @@ mod tests {
         assert_eq!(other_epoch.process_window(&window, &assessed)?, expected);
         assert_eq!(other_epoch.statistics().design_derivations, 2);
         assert_eq!(other_epoch.statistics().design_reuses, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_displacement_refuses_unpinned_epochs_and_reuses_design_after_reset()
+    -> Result<(), Box<dyn Error>> {
+        let (_, document, _, _) = bounded_root_family_stationxmls()
+            .into_iter()
+            .find(|(family, _, _, _)| *family == "2/4")
+            .ok_or("fixture response")?;
+        let pinned = admitted_response(&document)?;
+        let different = admitted_response(&format!("{document}\n<!-- separate snapshot -->"))?;
+        let samples = (0..100)
+            .map(|index| 500.0 + f64::from(index % 7))
+            .collect::<Vec<_>>();
+        let first = normalized_record_at(&pinned, 3, 0, samples.clone(), 1)?;
+        let second = normalized_record_at(&different, 4, 0, samples, 2)?;
+        assert_ne!(
+            first.metadata().epoch().snapshot_sha256(),
+            second.metadata().epoch().snapshot_sha256()
+        );
+        let mut assembler = assembler()?;
+        let first_window = emit_one(&mut assembler, &first, 1)?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let first_health = health.assess_window(&first_window)?;
+        let mut analyzer = CausalResponseCorrectionAnalyzer::development_displacement_with_startup(
+            test_config()?,
+            ResponseCorrectionProfile::CompensatedAnchorV5,
+            DisplacementStartup::ResponseQualified,
+        )?;
+        analyzer.require_prepared_displacement_responses();
+        let unprepared = CausalResponseCorrectionAvailability::Unavailable {
+            reason: ResponseCorrectionUnavailableReason::DisplacementResponseNotPrepared,
+        };
+        let refused = analyzer.process_window(&first_window, &first_health)?;
+        assert_eq!(refused.channels()[0].summary().availability, unprepared);
+        assert_eq!(analyzer.statistics().design_derivations, 0);
+        assert_eq!(
+            analyzer.prepare_epoch(first.metadata().epoch())?,
+            ResponseDesignPreparation::Ready
+        );
+        analyzer.reset()?;
+        let processed = analyzer.process_window(&first_window, &first_health)?;
+        assert!(processed.channels()[0].corrected().is_some());
+        let second_window = emit_one(&mut assembler, &second, 2)?;
+        let second_health = health.assess_window(&second_window)?;
+        let refused = analyzer.process_window(&second_window, &second_health)?;
+        assert_eq!(refused.channels()[0].summary().availability, unprepared);
+        assert_eq!(analyzer.statistics().design_derivations, 1);
+        assert_eq!(analyzer.statistics().design_reuses, 1);
         Ok(())
     }
 

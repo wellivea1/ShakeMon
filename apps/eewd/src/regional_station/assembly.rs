@@ -190,6 +190,9 @@ impl RegionalStationRuntime {
                 outcome["snapshot_sha256"] = json!(epoch.snapshot_sha256().to_hex());
                 outcome["epoch_sha256"] = json!(epoch.epoch_sha256().to_hex());
                 outcome["sample_rate_hz"] = json!(epoch.sample_rate_hz());
+                if let Some(displacement) = processor.prepare_displacement_response(epoch)? {
+                    outcome["displacement"] = serde_json::to_value(displacement)?;
+                }
                 Ok(outcome)
             })
             .collect()

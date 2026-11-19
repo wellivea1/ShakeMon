@@ -63,6 +63,17 @@ impl Observer {
         })
     }
 
+    pub(super) fn require_prepared_responses(&mut self) {
+        self.analyzer.require_prepared_displacement_responses();
+    }
+
+    pub(super) fn prepare_response(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+    ) -> Result<eew_core::ResponseDesignPreparation, eew_core::CausalResponseCorrectionError> {
+        self.analyzer.prepare_epoch(epoch)
+    }
+
     pub(super) fn reset(&mut self) {
         self.failure = self.analyzer.reset().err().map(|error| error.to_string());
     }

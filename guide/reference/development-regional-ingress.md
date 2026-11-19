@@ -81,6 +81,15 @@ record the cutoff index alongside the scored bounds.
 
 Set `verified_station_diagnostics` to `true` to include frame observations and their completion clocks in the ordered station journal. Each observed native input carries the exact assembly admission clock. Observations identify the original component inputs, release reason, calibration stages, valid samples and available canonical-vector digest. A delivery withheld across a worker generation change retains its capture receipt and the stage where processing stopped. These rows count toward the existing journal bounds. The station's source and observed-motion consumers bind the configured producers for that station. Cold restart requires matching triplets, release rules, waits and response generations. It restores verified closed progress with fresh filter history.
 
+Set `verified_station_displacement` to `"response_qualified"` or `"fixed"` to
+observe native-rate displacement on the declared physical triplets. Select
+station diagnostics and provide `verified_station_response_preparation_utc_nanos`
+for the original sample epoch to prepare. Displacement reports the exact epoch
+and method with the existing station journal. If intake reaches a different
+epoch without a prepared response, the affected channel reports
+`displacement_response_not_prepared`. Response design happens during the bounded
+preparation stage. The measurement remains experimental.
+
 In working-state mode, a processed station input records `assembly_started_at`
 from the original component assembler call. Published advances and the successful
 finish row retain the reading used for that operation. These UTC and monotonic
