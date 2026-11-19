@@ -236,6 +236,23 @@ An issued or revised lease ends within the remaining grid lease, configured
 data-age limit and profile lease. Idle expiry uses the actual servicing time.
 The same scientific revision cannot renew an expired episode.
 
+The policy input queue holds up to 16 waiting grids and one in flight, with
+a shared 16 MiB payload budget. If either limit refuses an input, the worker
+records a `grid_input_gap` cut before evaluating the next admitted grid.
+The gap covers the rejected input and the pending inputs discarded with it.
+An in-flight evaluation keeps its own outcome. The gap withdraws the current
+decision if its lease is still active. A subsequent grid can issue a new
+decision under its own lease. Source processing and the original
+direct-motion journal continue independently.
+
+The gap records the first omitted grid ordinal and the number of omissions.
+Ordinals count nonempty direct-motion updates in journal order, starting at
+one. Signed observations mark the corresponding cut with the
+`grid_input_gap` status reason. A stopped replay verifies the omitted range
+against the sealed grid journal and reconstructs the remaining policy cuts
+and ledger acknowledgements. Clock, storage and upstream failures still
+close or stop the affected lane according to their recorded outcome.
+
 The primary run's `regional-observed-policy` directory holds the declaration,
 numbered cuts, private content objects and the decision ledger. Each cut pins
 the previous cut's exact bytes, the current evaluation and any decision

@@ -28,7 +28,8 @@ use eew_protocol::{
     Sha256Hex,
 };
 use eewd::regional_policy_publication::{
-    EPOCHED_OBSERVED_POLICY, LEGACY_OBSERVED_POLICY, MAX_CUTS_PER_EPOCH, PublicationEpochs,
+    EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
+    MAX_CUTS_PER_EPOCH, PublicationEpochs,
     recovery::{Pin, Predecessor, Retirement},
     validate_publication_epochs,
 };
@@ -88,6 +89,7 @@ struct Cut {
     previous_cut_sha256: Option<Sha256Hex>,
     trigger: String,
     grid_admission_clock: Option<ClockReading>,
+    grid_input_gap: Option<GridInputGap>,
     #[serde(default)]
     assessment_admission_clock: Option<ClockReading>,
     evaluation_clock: ClockReading,
@@ -159,6 +161,7 @@ pub(super) struct Publication {
 
 struct Acknowledged {
     last_service_clock: ClockReading,
+    grid_gap_end: Option<u64>,
     cut_schema: String,
     file_sha256: ContentHash,
     head: DecisionLifecycleLedgerHead,
@@ -461,6 +464,19 @@ impl Chain {
             "regional decision declaration and cut scopes differ"
         );
         let previous = self.previous.as_ref();
+        let prior_gap_end = previous.and_then(|prior| prior.grid_gap_end);
+        let gap_end = cut.grid_input_gap.map(GridInputGap::end).transpose()?;
+        ensure!(
+            (cut.trigger == GRID_INPUT_GAP_TRIGGER) == gap_end.is_some()
+                && cut.grid_input_gap.is_none_or(|gap| {
+                    !conditional
+                        && cut.schema_version == "eew.development-regional.observed-policy-cut/2"
+                        && cut.grid_admission_clock.is_none()
+                        && previous.is_some()
+                        && prior_gap_end.is_none_or(|prior| prior <= gap.first_grid)
+                }),
+            "regional observed-policy grid gap differs from cut scope"
+        );
         ensure!(
             previous.is_none_or(|previous| !previous.finalized),
             "regional decision cut follows confirmed upstream termination"
@@ -549,6 +565,18 @@ impl Chain {
             final_reason.is_none() || owner.records().all(|record| record.state.is_terminal()),
             "regional decision terminal cut retains a recorded active decision"
         );
+        if gap_end.is_some() {
+            ensure!(
+                owner.records().all(|record| record.state.is_terminal())
+                    && cut.decision_revisions.iter().all(|record| {
+                        matches!(
+                            record.action,
+                            eew_core::DecisionAction::Cancel | eew_core::DecisionAction::Expire
+                        )
+                    }),
+                "regional observed-policy grid gap retains an active decision"
+            );
+        }
         let mut revised = BTreeSet::new();
         for revision in &cut.decision_revisions {
             let id = revision.identity.decision_id;
@@ -608,6 +636,32 @@ impl Chain {
             .await?;
         self.verify_content(cut.evaluation_sha256.content_hash())
             .await?;
+        if gap_end.is_some() {
+            let hash = cut.evaluation_sha256.content_hash();
+            let evidence = if let Some(reader) = &self.epochs {
+                let epoch = reader.active.as_ref().context("missing grid gap epoch")?;
+                read_epoch_object(
+                    &epoch.directory,
+                    Path::new("content"),
+                    &format!("{hash}.bin"),
+                    self.declaration.maximum_object_bytes,
+                )
+                .await?
+                .context("missing grid gap evaluation")?
+            } else {
+                self.read_content(hash).await?
+            };
+            let assessment: Value = serde_json::from_slice(&evidence)?;
+            ensure!(
+                digest(&evidence) == hash
+                    && assessment["schema_version"] == "eew.regional-observed-policy-evaluation/1"
+                    && assessment["evaluated_at"] == serde_json::to_value(cut.evaluation_clock)?
+                    && assessment["warning_capability"] == false
+                    && assessment["score"].get("value") == Some(&Value::Null)
+                    && assessment.get("parent_payload_sha256") == Some(&Value::Null),
+                "regional observed-policy grid gap carries a scored grid"
+            );
+        }
         if let Some(reference) = cut.reference_payload_sha256 {
             self.verify_content(reference.content_hash()).await?;
         }
@@ -684,13 +738,16 @@ impl Chain {
             expiry_utc: None,
             producer: producer.clone(),
             lineage,
-            status_reason: final_reason.map(str::to_owned),
+            status_reason: final_reason
+                .or(gap_end.map(|_| GRID_INPUT_GAP_TRIGGER))
+                .map(str::to_owned),
             canonical_content: None,
             payload: serde_json::to_value(view)?,
         };
         envelope.validate()?;
         self.previous = Some(Acknowledged {
             last_service_clock,
+            grid_gap_end: gap_end.or(prior_gap_end),
             cut_schema: cut.schema_version,
             file_sha256,
             head: view.acknowledged_head,

@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     AuthorityClock, DirectMotionSelection, JournalStoragePolicy, derived, hash, journal_segments,
+    observed_policy,
 };
 
 pub(super) const JOURNAL_NAME: &str = "regional-direct-motion.journal";
@@ -90,7 +91,7 @@ pub(super) fn start(
     motion_config: eew_backend::live_station::nowcast::MotionConfigurations,
     clock: Arc<AuthorityClock>,
     projection_interval: Option<u64>,
-    policy: Option<Dispatch>,
+    policy: Option<Arc<observed_policy::Inbox>>,
 ) -> Result<Run> {
     let run_id = ContentHash::from_bytes(
         Sha256::digest(serde_json::to_vec(&(
@@ -136,7 +137,7 @@ pub(super) fn start(
 
 pub(super) struct Motion {
     publisher: Publisher,
-    policy: Option<Dispatch>,
+    policy: Option<Arc<observed_policy::Inbox>>,
     input_cut: Option<derived::GridInputCut>,
 }
 

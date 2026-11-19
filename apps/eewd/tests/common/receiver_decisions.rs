@@ -3,7 +3,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use eew_core::{Clock, ManualClock};
-use eew_domain::{DurationNanos, MonotonicTimestamp};
+use eew_domain::{ContentHash, DurationNanos, MonotonicTimestamp};
 
 use super::*;
 
@@ -26,7 +26,11 @@ fn selection(root: &Path, label: &str, value: &Value) -> Result<Value, Box<dyn E
     Ok(json!({"path":path,"sha256":format!("{:x}", Sha256::digest(bytes))}))
 }
 
-fn project_source_and_motion(descriptor: &mut Value, root: &Path) -> Result<(), Box<dyn Error>> {
+fn project_source_and_motion(
+    descriptor: &mut Value,
+    root: &Path,
+    projection_interval: Option<u64>,
+) -> Result<(), Box<dyn Error>> {
     let source = regional_fixture::source_config();
     let mut grid = source["source"]["fitting"]["grid"].clone();
     grid["rows"] = json!(5);
@@ -82,15 +86,29 @@ fn project_source_and_motion(descriptor: &mut Value, root: &Path) -> Result<(), 
     )?;
     descriptor["verified_direct_motion"]["authority"] = json!("authored.regional.receiver-motion");
     descriptor["verified_direct_motion"]["maximum_cell_comparisons"] = json!(100_000);
-    descriptor["verified_direct_motion_interval_millis"] = json!(250);
-    descriptor["verified_observed_policy"] = host_policy::policy_selection(root)?;
+    if let Some(interval) = projection_interval {
+        descriptor["verified_direct_motion_interval_millis"] = json!(interval);
+    }
+    let lease = if projection_interval.is_some() {
+        250_000_000
+    } else {
+        // Exercise queue recovery without reaching the separate lifetime
+        // decision-identity quota through a short lease on every grid.
+        1_500_000_000
+    };
+    descriptor["verified_observed_policy"] = host_policy::policy_selection_with_lease(root, lease)?;
     descriptor["verified_observed_policy_publication_epochs"] = json!({
         "maximum_epochs": 8, "cuts_per_epoch": POLICY_CUTS_PER_EPOCH,
     });
     Ok(())
 }
 
-fn descriptor(root: &Path, left: u16, right: u16) -> Result<PathBuf, Box<dyn Error>> {
+fn descriptor(
+    root: &Path,
+    left: u16,
+    right: u16,
+    projection_interval: Option<u64>,
+) -> Result<PathBuf, Box<dyn Error>> {
     let stable_xml = regional_fixture::metadata_for_stations(
         "2000",
         "Stable authored receiver control",
@@ -111,7 +129,7 @@ fn descriptor(root: &Path, left: u16, right: u16) -> Result<PathBuf, Box<dyn Err
         entry["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
         metadata.push(entry);
     }
-    project_source_and_motion(&mut config, root)?;
+    project_source_and_motion(&mut config, root, projection_interval)?;
     fs::write(&path, serde_json::to_vec(&config)?)?;
     for (old, new) in [
         ("max_records = 18", "max_records = 740"),
@@ -241,16 +259,32 @@ fn check_projections(
 
 #[tokio::test]
 #[ignore = "sustained authored TCP source saturation, recovery and independent decision evidence"]
+async fn receiver_saturation_withdraws_native_source_and_preserves_independent_motion()
+-> Result<(), Box<dyn Error>> {
+    run_receiver_saturation(Some(250)).await
+}
+
+#[tokio::test]
+#[ignore = "sustained unpaced authored TCP source and observed-policy recovery"]
+async fn unpaced_observed_policy_closes_and_replays_accounted_grid_omissions()
+-> Result<(), Box<dyn Error>> {
+    run_receiver_saturation(None).await
+}
+
 #[expect(
     clippy::print_stdout,
     reason = "the opt-in exercise reports journal evidence"
 )]
-async fn receiver_saturation_withdraws_native_source_and_preserves_independent_motion()
--> Result<(), Box<dyn Error>> {
+async fn run_receiver_saturation(projection_interval: Option<u64>) -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
-    let path = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
+    let path = descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        projection_interval,
+    )?;
     let primary = root.path().join("runs/a");
     let source = primary.join("regional-source.journal");
     let station = primary.join("regional.jsonl");
@@ -403,7 +437,19 @@ async fn receiver_saturation_withdraws_native_source_and_preserves_independent_m
     let observed = &result["verified_observed_policy"];
     let conditional = &source["conditional_policy"]["signed_decisions"];
     assert!(observed["failure"].is_null(), "{observed:#}");
-    assert_eq!(observed["refused_batches"], 0);
+    assert_eq!(observed["unprocessed_accepted_batches"], 0);
+    if projection_interval.is_some() {
+        assert_eq!(observed["refused_batches"], 0);
+    } else {
+        let path = primary.join("result.json");
+        let pin = ContentHash::from_bytes(Sha256::digest(fs::read(&path)?).into());
+        let replay = eewd::development_regional::replay_observed_policy(&path, pin).await?;
+        assert_eq!(replay["terminal_cut_sha256"], observed["last_cut_sha256"]);
+        assert_eq!(
+            replay["omitted_grid_batches"],
+            observed["omitted_grid_batches"]
+        );
+    }
     assert_eq!(observed["terminal"], "upstream_closed");
     assert!(observed["declaration_sha256"].is_string());
     assert!(

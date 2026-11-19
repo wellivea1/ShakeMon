@@ -9,6 +9,27 @@ pub mod recovery;
 pub const LEGACY_OBSERVED_POLICY: &str = "eew.development-regional.observed-policy/1";
 pub const EPOCHED_OBSERVED_POLICY: &str = "eew.development-regional.observed-policy/2";
 pub const MAX_CUTS_PER_EPOCH: u16 = 512;
+pub const GRID_INPUT_GAP_TRIGGER: &str = "grid_input_gap";
+
+/// Position of unavailable policy inputs in the original direct-motion journal.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridInputGap {
+    pub first_grid: u64,
+    pub omitted_grids: u64,
+}
+
+impl GridInputGap {
+    pub fn end(self) -> Result<u64> {
+        ensure!(
+            self.first_grid > 0 && self.omitted_grids > 0,
+            "empty observed-policy grid gap"
+        );
+        self.first_grid
+            .checked_add(self.omitted_grids)
+            .ok_or_else(|| anyhow::anyhow!("observed-policy grid gap overflow"))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

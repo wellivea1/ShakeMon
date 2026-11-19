@@ -9,8 +9,8 @@ use crate::development_regional::{
 use crate::{
     recorded_regional::read_bounded,
     regional_policy_publication::{
-        EPOCHED_OBSERVED_POLICY, LEGACY_OBSERVED_POLICY, PublicationEpochs,
-        validate_publication_epochs,
+        EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
+        PublicationEpochs, validate_publication_epochs,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -32,6 +32,10 @@ struct CompletedPolicy {
     accepted_batches: usize,
     processed_batches: usize,
     refused_batches: usize,
+    #[serde(default)]
+    discarded_accepted_batches: usize,
+    #[serde(default)]
+    omitted_grid_batches: usize,
     unprocessed_accepted_batches: usize,
     cuts: usize,
     decision_revisions: usize,
@@ -57,6 +61,7 @@ struct OriginalCut {
     ordinal: usize,
     trigger: String,
     grid_admission_clock: Option<ClockReading>,
+    grid_input_gap: Option<GridInputGap>,
     evaluation_clock: ClockReading,
     decision_check_clock: ClockReading,
     acknowledgement_observed_clock: Option<ClockReading>,
@@ -66,6 +71,9 @@ struct Schedule {
     pending: VecDeque<(OriginalCut, ContentHash)>,
     times: Arc<ObservedClocks>,
     worker: Worker,
+    grid_ordinal: u64,
+    omitted_grids: usize,
+    gap_end: Option<(u64, ClockReading)>,
 }
 
 #[derive(Default)]
@@ -97,7 +105,9 @@ impl Schedule {
             .pop_front()
             .context("missing recorded policy cut")?;
         ensure!(
-            cut.trigger == trigger && (trigger == "grid") == cut.grid_admission_clock.is_some(),
+            cut.trigger == trigger
+                && (trigger == "grid") == cut.grid_admission_clock.is_some()
+                && (trigger == GRID_INPUT_GAP_TRIGGER) == cut.grid_input_gap.is_some(),
             "unexpected policy trigger or admission clock at cut {}",
             cut.ordinal
         );
@@ -108,7 +118,12 @@ impl Schedule {
         )?;
         let retry = self
             .worker
-            .cut(trigger, parents, cut.grid_admission_clock)
+            .cut(
+                trigger,
+                parents,
+                cut.grid_admission_clock,
+                cut.grid_input_gap,
+            )
             .with_context(|| format!("reproduce policy cut {}", cut.ordinal))?;
         self.times.supply([])?;
         ensure!(
@@ -136,8 +151,41 @@ impl Schedule {
         &mut self,
         parents: &[ProductEnvelope],
         grid_publication: ClockReading,
-    ) -> Result<()> {
-        self.run_expiries()?;
+    ) -> Result<bool> {
+        self.grid_ordinal = self
+            .grid_ordinal
+            .checked_add(1)
+            .context("grid ordinal overflow")?;
+        if self
+            .gap_end
+            .is_some_and(|(end, _)| self.grid_ordinal >= end)
+        {
+            self.gap_end = None;
+        }
+        if self.gap_end.is_none() {
+            self.run_expiries()?;
+            if let Some((cut, _)) = self.pending.front()
+                && cut.trigger == GRID_INPUT_GAP_TRIGGER
+            {
+                let gap = cut
+                    .grid_input_gap
+                    .context("missing recorded observed-policy grid gap")?;
+                ensure!(
+                    gap.first_grid == self.grid_ordinal,
+                    "observed-policy grid gap starts at the wrong input"
+                );
+                self.gap_end = Some((gap.end()?, cut.evaluation_clock));
+                self.run_cut(GRID_INPUT_GAP_TRIGGER, &[])?;
+            }
+        }
+        if let Some((_, evaluated)) = self.gap_end {
+            ensure!(
+                grid_publication.monotonic <= evaluated.monotonic,
+                "omitted grid published after its policy gap"
+            );
+            self.omitted_grids += 1;
+            return Ok(false);
+        }
         let admission = self
             .pending
             .front()
@@ -157,7 +205,7 @@ impl Schedule {
             );
             self.run_cut("grid", parents)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -264,8 +312,9 @@ fn replay_grids(
             }
             ensure!(heads.len() <= 2, "regional policy grid head count exceeded");
             let publication: ClockReading = serde_json::from_value(row["processing_clock"].take())?;
-            schedule.run_batch(&heads.values().cloned().collect::<Vec<_>>(), publication)?;
-            batches += 1;
+            if schedule.run_batch(&heads.values().cloned().collect::<Vec<_>>(), publication)? {
+                batches += 1;
+            }
             Ok(())
         },
     )?;
@@ -341,11 +390,17 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
         completed.terminal == "upstream_closed"
             && completed.failure.is_none()
             && !completed.warning_capability
-            && completed.refused_batches == 0
             && completed.unprocessed_accepted_batches == 0
-            && completed.accepted_batches == completed.processed_batches
+            && completed
+                .processed_batches
+                .checked_add(completed.discarded_accepted_batches)
+                == Some(completed.accepted_batches)
+            && completed
+                .refused_batches
+                .checked_add(completed.discarded_accepted_batches)
+                == Some(completed.omitted_grid_batches)
             && result["verified_direct_motion"]["journal_terminal_state"] == "closed",
-        "policy replay requires a closed, fully admitted grid history"
+        "policy replay requires a closed, accounted grid history"
     );
     let journal: JournalSummary =
         serde_json::from_value(result["verified_direct_motion"]["journal"].clone())?;
@@ -428,6 +483,9 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
         pending,
         times,
         worker,
+        grid_ordinal: 0,
+        omitted_grids: 0,
+        gap_end: None,
     };
     let comparison = compare_replay(
         &mut schedule,
@@ -442,14 +500,18 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     let closed = schedule.worker.decisions.close().await;
     let (batches, content_objects) = comparison?;
     closed?;
-    Ok(json!({
+    let mut report = json!({
         "result_sha256":expected.to_hex(), "original_producer_software_sha256":software.to_hex(),
         "grid_batches":batches, "policy_cuts":completed.cuts, "decision_revisions":completed.decision_revisions,
         "terminal_cut_sha256":completed.last_cut_sha256, "ledger_commits":commits,
         "checkpoint_sha256":checkpoint.to_hex(), "content_objects":content_objects,
         "qualification":"finite component replay from original journaled direct-motion grids and recorded host service clocks",
         "warning_capability":false
-    }))
+    });
+    if completed.omitted_grid_batches > 0 {
+        report["omitted_grid_batches"] = json!(completed.omitted_grid_batches);
+    }
+    Ok(report)
 }
 
 fn compare_replay(
@@ -473,6 +535,10 @@ fn compare_replay(
     ensure!(
         schedule.pending.is_empty()
             && batches == completed.processed_batches
+            && schedule.omitted_grids == completed.omitted_grid_batches
+            && schedule
+                .gap_end
+                .is_none_or(|(end, _)| schedule.grid_ordinal == end - 1)
             && schedule.worker.revisions == completed.decision_revisions,
         "stopped policy accounting differs"
     );

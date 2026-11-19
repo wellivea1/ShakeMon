@@ -48,6 +48,13 @@ async fn wait_for_expiry(directory: &Path, cuts_per_epoch: Option<u64>) -> Resul
 }
 
 pub(super) fn policy_selection(root: &Path) -> Result<Value, Box<dyn Error>> {
+    policy_selection_with_lease(root, 250_000_000)
+}
+
+pub(super) fn policy_selection_with_lease(
+    root: &Path,
+    maximum_lease_nanos: u64,
+) -> Result<Value, Box<dyn Error>> {
     let time = "2017-01-01T00:00:00Z";
     selection(
         root,
@@ -58,7 +65,7 @@ pub(super) fn policy_selection(root: &Path) -> Result<Value, Box<dyn Error>> {
                 "horizontal_uncertainty_metres":0.0,"location_source":"manual","acquired_utc":time,"persistence":"session_only",
                 "privacy":"private_local_exact","active":true,"created_utc":time,"updated_utc":time,"local_decision_profile_id":"test.peak"},
             "policy":{"profiles":[{"policy_id":"test.peak","policy_class":"human","measure":"pga","rule":{"kind":"observed_finite_window"},
-                "levels":[{"ordinal":1,"issue_score":0.000001,"retain_score":0.0000008}],"maximum_lease_nanos":250_000_000}]},
+                "levels":[{"ordinal":1,"issue_score":0.000001,"retain_score":0.0000008}],"maximum_lease_nanos":maximum_lease_nanos}]},
             "evidence_class":"component_only"
         }),
     )
