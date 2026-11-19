@@ -33,7 +33,9 @@ impl VerifiedCaptureHandoff {
             && self.previous_capture_manifest_sha256 == receipt.manifest_sha256
     }
 
-    pub(crate) fn between(
+    /// Checks the two immutable captures without attaching the proof to either
+    /// record. A station owner can check its whole selected set before admitting it.
+    pub fn between(
         previous: &NormalizedWaveformRecord,
         current: &NormalizedWaveformRecord,
     ) -> Result<Self, CaptureHandoffRefusal> {

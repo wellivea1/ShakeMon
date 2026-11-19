@@ -9,6 +9,7 @@ mod checkpoint;
 mod conditional_decisions;
 mod conditional_policy;
 mod derived;
+mod grant_handoff;
 mod journal_segments;
 mod nowcast;
 mod observed_policy;
@@ -96,6 +97,8 @@ pub struct RegionalConfig {
     pub station_queue_capacity: usize,
     #[serde(default)]
     verified_buffered_capture: bool,
+    #[serde(default)]
+    verified_capture_handoff_wait_millis: Option<u64>,
     #[serde(default)]
     verified_direct_motion: Option<DirectMotionSelection>,
     #[serde(default)]
@@ -611,6 +614,7 @@ fn start_journal(
 
 #[derive(Clone)]
 struct StationRoute {
+    grant_handoff: bool,
     sender: mpsc::Sender<StationMessage>,
     queue_drops: Arc<AtomicU64>,
     continuity: StationContinuity,
@@ -642,6 +646,7 @@ impl StationContinuity {
 
 struct Delivery {
     connection: String,
+    grant: Option<usize>,
     receipt: CaptureReceipt,
     /// Relative manifest and chunk names stay bound to their original owner.
     capture_storage: Arc<checkpoint::OwnedStorage>,
@@ -708,6 +713,7 @@ struct StationWorker {
     checkpoint_progress: Option<Value>,
     unknown_tail: Vec<predecessor::UnknownTailFloor>,
     standby: Option<StationStandby>,
+    grant_handoff: Option<grant_handoff::StationHandoff>,
     activity: Arc<StationActivity>,
 }
 
@@ -989,7 +995,11 @@ impl StationWorker {
 
     fn reset_if_needed(&mut self) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
+        if self.protect_pending_generation(generation)? {
+            return Ok(());
+        }
         if generation != self.observed_generation {
+            self.clear_grant_tails();
             self.activity.enter(StationStage::Resetting);
             if self.station_motion {
                 let withdrawals = self.runtime.withdraw_connection_motion(
@@ -1050,7 +1060,8 @@ impl StationWorker {
     fn deliver(&mut self, delivery: Delivery) -> Result<()> {
         self.counters.deliveries_dequeued += 1;
         self.reset_if_needed()?;
-        if delivery.generation != self.observed_generation {
+        self.expire_grant_handoff(false)?;
+        if delivery.generation != self.fenced_generation() {
             self.withhold_stale_delivery(&delivery, "before_verification");
             return Ok(());
         }
@@ -1139,8 +1150,63 @@ impl StationWorker {
                 "reason":"transport_overlap","sequence":admission.sequence}));
             return Ok(());
         }
-        let normalization = admission.record.summary();
-        let record = Arc::new(admission.record);
+        self.admit_grant_delivery(grant_handoff::PreparedDelivery {
+            delivery,
+            record: Arc::new(admission.record),
+            sequence: admission.sequence,
+            started,
+            queue_age,
+            receipt_to_processing,
+        })
+    }
+
+    fn process_delivery(
+        &mut self,
+        prepared: grant_handoff::PreparedDelivery,
+        held_for_handoff: bool,
+    ) -> Result<()> {
+        if self.authority.failure().is_some() {
+            return Ok(());
+        }
+        let grant_handoff::PreparedDelivery {
+            delivery,
+            record,
+            sequence,
+            mut started,
+            mut queue_age,
+            mut receipt_to_processing,
+        } = prepared;
+        let generation = self.fenced_generation();
+        if delivery.generation != generation
+            || self.generation.load(Ordering::Acquire) != generation
+        {
+            self.withhold_stale_delivery(&delivery, "before_station_processing");
+            return self.reset_if_needed();
+        }
+        let mut handoff_hold_nanos = None;
+        if held_for_handoff {
+            let ready = self.clock.now()?;
+            let waited = ready
+                .monotonic
+                .nanos()
+                .checked_sub(started.monotonic.nanos())
+                .context("regional handoff clock regression")?;
+            started = ready;
+            queue_age = queue_age
+                .checked_add(waited)
+                .context("regional handoff queue age overflow")?;
+            receipt_to_processing = receipt_to_processing
+                .checked_add(waited)
+                .context("regional handoff receipt age overflow")?;
+            self.counters.maximum_queue_residence_nanos =
+                self.counters.maximum_queue_residence_nanos.max(queue_age);
+            self.counters.maximum_receipt_to_processing_nanos = self
+                .counters
+                .maximum_receipt_to_processing_nanos
+                .max(receipt_to_processing);
+            handoff_hold_nanos = Some(waited);
+        }
+        let normalization = record.summary();
         if let Some(standby) = &mut self.standby
             && delivery.connection == standby.route.connection
             && delivery.connection == self.selected
@@ -1222,11 +1288,11 @@ impl StationWorker {
         }
         self.activity.enter(StationStage::ProcessingInput);
         if delivery.connection == self.selected
-            && self.generation.load(Ordering::Acquire) == self.observed_generation
+            && self.generation.load(Ordering::Acquire) == generation
             && let Some(lane) = &mut self.vertical_counts
             && let Some(update) = lane.ingest(&record, self.clock.as_ref())
         {
-            if self.generation.load(Ordering::Acquire) != self.observed_generation {
+            if self.generation.load(Ordering::Acquire) != generation {
                 self.withhold_stale_delivery(&delivery, "after_vertical_count_processing");
                 self.reset_if_needed()?;
                 return Ok(());
@@ -1247,13 +1313,16 @@ impl StationWorker {
         let update =
             self.runtime
                 .ingest(&delivery.connection, record.clone(), self.clock.as_ref())?;
-        if self.generation.load(Ordering::Acquire) != self.observed_generation {
+        if self.generation.load(Ordering::Acquire) != generation {
             self.withhold_stale_delivery(&delivery, "after_station_processing");
             self.reset_if_needed()?;
             return Ok(());
         }
         if self.authority.failure().is_some() {
             return Ok(());
+        }
+        if delivery.connection == self.selected && update.failure.is_some() {
+            self.clear_grant_tails();
         }
         match update.disposition {
             RegionalDeliveryDisposition::Processed => self.counters.processed_records += 1,
@@ -1265,7 +1334,13 @@ impl StationWorker {
         for (retirement, discarded) in &update.retired_groups {
             self.journal.emit(json!({"record_type":"metadata_group_retired","network":self.key.network(),"station":self.key.station(),"closed_progress":retirement,"pending_refinements_discarded":discarded}));
         }
-        let mut event = json!({"record_type":"station_delivery", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "normalization":normalization, "generation":self.observed_generation, "processing_started_at":started, "queue_residence_nanos":queue_age, "receipt_to_processing_nanos":receipt_to_processing, "sequence":admission.sequence, "disposition":update.disposition, "failure":update.failure, "products":update.products});
+        let mut event = json!({"record_type":"station_delivery", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "normalization":normalization, "generation":self.observed_generation, "processing_started_at":started, "queue_residence_nanos":queue_age, "receipt_to_processing_nanos":receipt_to_processing, "sequence":sequence, "disposition":update.disposition, "failure":update.failure, "products":update.products});
+        if self.grant_handoff.is_some() {
+            event["capture_grant_ordinal"] = json!(delivery.grant);
+        }
+        if let Some(waited) = handoff_hold_nanos {
+            event["handoff_hold_nanos"] = json!(waited);
+        }
         self.add_frame_observations(&mut event, &update.frame_observations)?;
         if let Some(reading) = update.assembly_started_at {
             event["assembly_started_at"] = json!(reading);
@@ -1274,9 +1349,7 @@ impl StationWorker {
             event["input_observation"] = json!(update.input_observation);
         }
         let magnitude = self.stage_magnitude(&update, &mut event)?;
-        if self.source_local_magnitude
-            && self.generation.load(Ordering::Acquire) != self.observed_generation
-        {
+        if self.source_local_magnitude && self.generation.load(Ordering::Acquire) != generation {
             self.withhold_stale_delivery(&delivery, "before_magnitude_admission");
             self.reset_if_needed()?;
             return Ok(());
@@ -1289,6 +1362,19 @@ impl StationWorker {
             event["motion_failure"] = json!(reason);
         }
         if self.publish(event, &update.products)? {
+            if delivery.connection == self.selected
+                && update.failure.is_none()
+                && let Some(handoff) = &mut self.grant_handoff
+            {
+                handoff.observe(
+                    &delivery,
+                    &record,
+                    update
+                        .input_observation
+                        .as_ref()
+                        .map(|input| &input.disposition),
+                );
+            }
             if let Some(standby) = &mut self.standby
                 && delivery.connection == standby.route.connection
                 && delivery.standby_generation == Some(standby.route.state()?.standby_generation)
@@ -1308,10 +1394,12 @@ impl StationWorker {
 
     fn advance(&mut self, finish: bool) -> Result<()> {
         self.reset_if_needed()?;
+        self.expire_grant_handoff(finish)?;
         if self.authority.failure().is_some() {
             return Ok(());
         }
         let generation = self.observed_generation;
+        let fenced = self.fenced_generation();
         self.activity.enter(if finish {
             StationStage::Finishing
         } else {
@@ -1320,7 +1408,7 @@ impl StationWorker {
         if let Some(lane) = &mut self.vertical_counts
             && let Some(update) = lane.advance(self.clock.as_ref(), finish)
         {
-            if self.generation.load(Ordering::Acquire) != generation {
+            if self.generation.load(Ordering::Acquire) != fenced {
                 self.reset_if_needed()?;
                 return Ok(());
             }
@@ -1337,11 +1425,13 @@ impl StationWorker {
             }
         }
         let updates = self.runtime.advance(self.clock.as_ref(), finish)?;
-        if self.generation.load(Ordering::Acquire) != generation {
+        if self.generation.load(Ordering::Acquire) != fenced {
             self.counters.stale_generation_withheld += 1;
             self.reset_if_needed()?;
             return Ok(());
         }
+        let native_failure = self.grant_handoff.is_some()
+            && updates.iter().any(|(_, update)| update.failure.is_some());
         if self.authority.failure().is_none() {
             for (_, update) in updates {
                 for (retirement, discarded) in &update.retired_groups {
@@ -1349,8 +1439,7 @@ impl StationWorker {
                 }
                 let mut magnitude_fields = Value::Null;
                 let magnitude = self.stage_magnitude(&update, &mut magnitude_fields)?;
-                if self.source_local_magnitude
-                    && self.generation.load(Ordering::Acquire) != generation
+                if self.source_local_magnitude && self.generation.load(Ordering::Acquire) != fenced
                 {
                     self.counters.stale_generation_withheld += 1;
                     self.reset_if_needed()?;
@@ -1389,6 +1478,9 @@ impl StationWorker {
                     }
                 }
             }
+        }
+        if native_failure && self.authority.failure().is_none() {
+            self.refuse_failed_native_handoff()?;
         }
         Ok(())
     }
@@ -1429,12 +1521,14 @@ impl StationWorker {
 
 enum StationWork {
     Delivery(Box<Delivery>),
+    GrantHandoff(grant_handoff::Cut, oneshot::Sender<()>),
     Advance(bool),
 }
 
 enum StationMessage {
     Delivery(Box<Delivery>),
     GrantDrained(oneshot::Sender<()>),
+    GrantHandoff(grant_handoff::Cut, oneshot::Sender<()>),
 }
 
 async fn run_station(
@@ -1449,6 +1543,7 @@ async fn run_station(
         let work = tokio::select! {
             delivery = receiver.recv() => match delivery {
                 Some(StationMessage::Delivery(delivery)) => StationWork::Delivery(delivery),
+                Some(StationMessage::GrantHandoff(cut, ack)) => StationWork::GrantHandoff(cut, ack),
                 Some(StationMessage::GrantDrained(ack)) => {
                     ack.send(()).unwrap_or(());
                     continue;
@@ -1467,6 +1562,11 @@ async fn run_station(
             } else {
                 match work {
                     StationWork::Delivery(delivery) => worker.deliver(*delivery),
+                    StationWork::GrantHandoff(cut, ack) => {
+                        worker.begin_grant_handoff(cut).map(|()| {
+                            ack.send(()).unwrap_or(());
+                        })
+                    }
                     StationWork::Advance(finish) => worker.advance(finish),
                 }
             };
@@ -1499,6 +1599,7 @@ fn disrupts_continuity(event: &SeedLinkCaptureEvent) -> bool {
 
 fn dispatch(
     id: &str,
+    grant: Option<usize>,
     event: &SeedLinkCaptureEvent,
     capture_storage: &Arc<checkpoint::OwnedStorage>,
     routes: &BTreeMap<String, StationRoute>,
@@ -1547,6 +1648,7 @@ fn dispatch(
         };
         let delivery = Delivery {
             connection: id.to_owned(),
+            grant,
             receipt: capture.as_ref().clone(),
             capture_storage: capture_storage.clone(),
             enqueued_at,
@@ -1571,6 +1673,44 @@ fn dispatch(
             journal.emit(json!({"record_type":"station_dispatch_withheld", "connection":id, "wire_station":station, "capture":capture, "reason":reason}));
         }
     }
+}
+
+fn configure_grant_handoffs(
+    config: &RegionalConfig,
+    triplets: &BTreeMap<SeedLinkStationKey, StationTriplet>,
+) -> Result<BTreeMap<SeedLinkStationKey, grant_handoff::StationHandoff>> {
+    let mut stations = BTreeMap::new();
+    let Some(wait) = config.verified_capture_handoff_wait_millis else {
+        return Ok(stations);
+    };
+    ensure!(
+        (1..=grant_handoff::MAX_WAIT_MILLIS).contains(&wait),
+        "verified station handoff wait is outside its bound"
+    );
+    for station in &config.stations {
+        let key = SeedLinkStationKey::new(&station.network, &station.station)?;
+        let Some(triplet) = triplets.get(&key) else {
+            continue;
+        };
+        let successors = config.connections.iter().any(|route| {
+            route.id == station.selected_connection && !route.verified_capture_successors.is_empty()
+        });
+        let standby = config
+            .verified_standbys
+            .iter()
+            .any(|route| route.network == station.network && route.station == station.station);
+        if successors && !standby {
+            stations.insert(
+                key,
+                grant_handoff::StationHandoff::new(triplet.sources().clone(), wait),
+            );
+        }
+    }
+    ensure!(
+        !stations.is_empty(),
+        "verified station handoffs require a declared physical triplet on a selected route with successors"
+    );
+    Ok(stations)
 }
 
 fn validate_shape(config: &RegionalConfig) -> Result<()> {
@@ -1884,7 +2024,15 @@ async fn run_connection(
     let mut observations = DevelopmentCaptureObservations::default();
     let observe = |event: &SeedLinkCaptureEvent| {
         observations.observe(event);
-        dispatch(&group.id, event, &group.storage, &routes, &clock, &journal);
+        dispatch(
+            &group.id,
+            group.grant.as_ref().map(|grant| grant.ordinal),
+            event,
+            &group.storage,
+            &routes,
+            &clock,
+            &journal,
+        );
         if let Some(shadow) = &shadow {
             shadow.transport_event(&group.id, event);
         }
@@ -2139,6 +2287,7 @@ pub async fn run_with_options(
     let vertical_sources = config.vertical_count_sources()?;
     let triplets = config.triplets()?;
     let has_verified_triplets = !triplets.is_empty();
+    let mut handoff_channels = configure_grant_handoffs(&config, &triplets)?;
     ensure!(
         config
             .verified_station_response_preparation_utc_nanos
@@ -2609,6 +2758,14 @@ pub async fn run_with_options(
     } else {
         None
     };
+    if let Some(wait) = config.verified_capture_handoff_wait_millis {
+        header["verified_capture_handoff"] = json!({
+            "wait_millis": wait,
+            "held_packets_per_station": grant_handoff::MAX_HELD_PACKETS,
+            "basis": "all_declared_triplet_channels",
+            "stations": handoff_channels.keys().map(wire_station).collect::<Vec<_>>(),
+        });
+    }
     if let Some(run) = &regional_policy {
         header["verified_observed_policy"] = run.declaration.clone();
     }
@@ -2741,7 +2898,9 @@ pub async fn run_with_options(
                 .emit(json!({"record_type":"station_initialized","checkpoint_station":snapshot}));
         }
         let wire = wire_station(&key);
+        let grant_handoff = handoff_channels.remove(&key);
         let route = StationRoute {
+            grant_handoff: grant_handoff.is_some(),
             sender,
             queue_drops: queue_drops.clone(),
             continuity: StationContinuity {
@@ -2816,6 +2975,7 @@ pub async fn run_with_options(
                     .collect()
             }),
             standby: station_standby,
+            grant_handoff,
             activity: activity.clone(),
         };
         workers.push((
@@ -3460,6 +3620,7 @@ mod tests {
             routes.insert(
                 station.to_owned(),
                 StationRoute {
+                    grant_handoff: false,
                     sender,
                     queue_drops: Arc::new(AtomicU64::new(0)),
                     continuity: StationContinuity {
@@ -3470,8 +3631,24 @@ mod tests {
                 },
             );
         }
-        dispatch("a", &capture("XF_A"), &storage_a, &routes, &clock, &journal);
-        dispatch("a", &capture("XF_A"), &storage_a, &routes, &clock, &journal);
+        dispatch(
+            "a",
+            None,
+            &capture("XF_A"),
+            &storage_a,
+            &routes,
+            &clock,
+            &journal,
+        );
+        dispatch(
+            "a",
+            None,
+            &capture("XF_A"),
+            &storage_a,
+            &routes,
+            &clock,
+            &journal,
+        );
         let a = routes.get("XF_A").context("a")?;
         let b = routes.get("XF_B").context("b")?;
         assert_eq!(a.continuity.generation.load(Ordering::Acquire), 1);
@@ -3483,10 +3660,18 @@ mod tests {
             category: "authored_disconnect",
             message: "authored disconnect".to_owned(),
         };
-        dispatch("a", &loss, &storage_a, &routes, &clock, &journal);
+        dispatch("a", None, &loss, &storage_a, &routes, &clock, &journal);
         assert_eq!(a.continuity.generation.load(Ordering::Acquire), 2);
         assert_eq!(b.continuity.generation.load(Ordering::Acquire), 0);
-        dispatch("b", &capture("XF_B"), &storage_b, &routes, &clock, &journal);
+        dispatch(
+            "b",
+            None,
+            &capture("XF_B"),
+            &storage_b,
+            &routes,
+            &clock,
+            &journal,
+        );
         let StationMessage::Delivery(first) = receivers[0].try_recv()? else {
             anyhow::bail!("missing station delivery");
         };
@@ -3496,7 +3681,15 @@ mod tests {
         assert!(Arc::ptr_eq(&first.capture_storage, &storage_a));
         assert!(Arc::ptr_eq(&other.capture_storage, &storage_b));
         assert_eq!(other.generation, 0);
-        dispatch("a", &capture("XF_A"), &storage_b, &routes, &clock, &journal);
+        dispatch(
+            "a",
+            None,
+            &capture("XF_A"),
+            &storage_b,
+            &routes,
+            &clock,
+            &journal,
+        );
         let StationMessage::Delivery(successor) = receivers[0].try_recv()? else {
             anyhow::bail!("missing successor delivery");
         };

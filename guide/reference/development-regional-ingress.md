@@ -594,8 +594,8 @@ stops, and unconfirmed drain outcomes also withhold pending successors. A late
 reservation may leave files in its reserved directory without opening a
 transport session. The regional result records whether the plan completed.
 
-The daemon records the cut before the successor can deliver. The selected
-route preserves closed progress and sequence admission state while resetting
+The daemon records the cut before the successor can deliver. By default the
+selected route preserves closed progress and sequence admission state and resets
 signal continuity with an unknown sample loss. Independent routes can
 continue. Every grant's `start.json` and `connection-result.json` records its
 ordinal and root. The first run directory owns the regional result and
@@ -607,6 +607,22 @@ its own successor grants. The optional [checkpoint mode](native-working-state.md
 also supports interrupted plans. It withholds unknown captured input from
 grants beyond the selected checkpoint. Provisional DSP uses single-grant
 descriptors.
+
+The regional descriptor can opt into verified station handoff with
+`"verified_capture_handoff_wait_millis": 4300`. The range is 1 to 5,000 ms from
+the recorded grant cut. Stations with a declared physical triplet on a selected
+route with successors can use this option. A station with a configured standby
+follows the scoped reset. The journal header lists the eligible stations.
+
+The station owner holds up to 12 verified successor packets until it can pair
+every selected channel with its latest admitted packet from the preceding grant.
+The original manifests, transport sessions, and sample and receipt clocks stay
+bound to their captures. Complete evidence allows the native chain to carry its
+history across the cut. Missing, late, mismatched or discontinuous evidence
+triggers a scoped reset; independently fenced packets are withheld. `station_grant_handoff`
+records the result and the original proof bindings. Native assembly deadlines
+and product expiry keep using the ordinary processing clock throughout. This
+option verifies recorded sample adjacency in the loopback development mode.
 
 An operator can publish already pinned profile bytes while the daemon runs.
 The successor entry includes a `deferred` registration for its wait and storage limits.
