@@ -33,6 +33,7 @@ use serde::Serialize;
 
 use crate::{
     detector::ThresholdBasis,
+    phase_criteria::{Comparison, Criterion, PhaseCriteria},
     pick::{ComponentEvidence, OnsetQuality, PhaseFamily},
     polarization::{Polarization, Unavailable},
     refine::{self, Refinement},
@@ -200,6 +201,7 @@ pub struct Support {
     pub quality: OnsetQuality,
     /// The four-way evidence record that travels onto the pick.
     pub evidence: ComponentEvidence,
+    pub phase_criteria: PhaseCriteria,
 }
 
 /// Assesses one arrival on one station's three components.
@@ -262,24 +264,33 @@ pub fn assess(
         polarization_used: true,
         amplitude_evolution_used: true,
     };
+    // Two independent statements have to agree before this is an S: the motion
+    // points horizontally, *and* the horizontals grew preferentially. Either
+    // one alone has an innocent explanation -- a horizontally polarized noise
+    // source, or a P arrival at a site that amplifies horizontals -- and
+    // requiring both is what the four-evidence rule amounts to here.
+    let phase_criteria = PhaseCriteria {
+        horizontality: Criterion::evaluate(
+            polarization.horizontality,
+            thresholds.minimum_horizontality,
+            Comparison::AtLeast,
+        ),
+        horizontal_growth_ratio: Criterion::evaluate(
+            evolution.horizontal_growth_ratio(),
+            thresholds.minimum_horizontal_growth_ratio,
+            Comparison::AtLeast,
+        ),
+    };
     let support = Support {
         refinement,
         polarization,
         evolution,
         quality: refinement.quality,
         evidence,
+        phase_criteria,
     };
 
-    // Two independent statements have to agree before this is an S: the motion
-    // points horizontally, *and* the horizontals grew preferentially. Either
-    // one alone has an innocent explanation -- a horizontally polarized noise
-    // source, or a P arrival at a site that amplifies horizontals -- and
-    // requiring both is what the four-evidence rule amounts to here.
-    let points_horizontally = polarization.horizontality >= thresholds.minimum_horizontality;
-    let grew_horizontally =
-        evolution.horizontal_growth_ratio() >= thresholds.minimum_horizontal_growth_ratio;
-
-    if points_horizontally && grew_horizontally {
+    if phase_criteria.passed() {
         Outcome::S(support)
     } else {
         // An arrival this evidence does not name. Said as such rather than

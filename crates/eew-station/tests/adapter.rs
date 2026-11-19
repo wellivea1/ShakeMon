@@ -457,9 +457,19 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
     make: fn(f64) -> Result<D, StationError>,
     config: StationProcessorConfig,
 ) -> Result<(), Box<dyn Error>> {
+    use eew_detect::phase_criteria::Comparison;
+
     let aligned_energy =
         config.phase_energy_window == Some(eew_detect::refine::WindowPosition::CrossingAligned);
     let aligned_polarization = config.phase_polarization_at_refinement_end;
+    let p_limits = (
+        config.p_thresholds.maximum_horizontality,
+        config.p_thresholds.maximum_horizontal_growth_ratio,
+    );
+    let s_limits = (
+        config.s_thresholds.minimum_horizontality,
+        config.s_thresholds.minimum_horizontal_growth_ratio,
+    );
     let mut normal = StationProcessor::new(config.clone(), make)?;
     let mut observed = StationProcessor::new(config, make)?;
     let mut direct = make(50.0)?;
@@ -603,6 +613,38 @@ fn check_actual_diagnostics<D: CandidateDetector + Clone>(
             let measured = scored.polarization.map_err(|reason| {
                 format!("accepted fixture pick has unavailable covariance: {reason:?}")
             })?;
+            let criteria = assessment.phase_criteria;
+            let ((direction_limit, growth_ratio_limit), comparison) =
+                if assessment.previous_onset_index.is_none() {
+                    (p_limits, Comparison::AtMost)
+                } else {
+                    (s_limits, Comparison::AtLeast)
+                };
+            assert_eq!(criteria.horizontality.comparison, comparison);
+            assert_eq!(criteria.horizontal_growth_ratio.comparison, comparison);
+            assert_eq!(
+                criteria.horizontality.threshold.to_bits(),
+                direction_limit.to_bits()
+            );
+            assert_eq!(
+                criteria.horizontal_growth_ratio.threshold.to_bits(),
+                growth_ratio_limit.to_bits()
+            );
+            assert_eq!(
+                criteria.horizontality.measured.to_bits(),
+                measured.horizontality.to_bits()
+            );
+            assert_eq!(
+                criteria.horizontal_growth_ratio.measured.to_bits(),
+                assessment
+                    .amplitude_evolution
+                    .horizontal_growth_ratio()
+                    .to_bits()
+            );
+            assert_eq!(
+                criteria.horizontality.passed && criteria.horizontal_growth_ratio.passed,
+                pick.family != eew_detect::PhaseFamily::Indeterminate
+            );
             assert_eq!(
                 assessment.polarization_bits_le,
                 Some(

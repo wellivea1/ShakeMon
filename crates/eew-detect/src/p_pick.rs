@@ -47,6 +47,7 @@ use serde::Serialize;
 
 use crate::{
     detector::ThresholdBasis,
+    phase_criteria::{Comparison, Criterion, PhaseCriteria},
     pick::{ComponentEvidence, OnsetQuality, PhaseFamily, Polarity},
     polarization::{Polarization, Unavailable},
     refine::{self, Refinement},
@@ -241,6 +242,7 @@ pub struct Support {
     pub polarity: Polarity,
     /// The four-way evidence record that travels onto the pick.
     pub evidence: ComponentEvidence,
+    pub phase_criteria: PhaseCriteria,
 }
 
 /// Whether this stream has already produced an arrival since its last reset.
@@ -328,6 +330,23 @@ pub fn assess(
         polarization_used: true,
         amplitude_evolution_used: true,
     };
+    // Two independent statements have to agree, exactly as the S path requires
+    // two: the motion points steeply, *and* the horizontals did not outgrow the
+    // vertical. Either alone has an innocent explanation — a vertically
+    // polarized noise source, or a site that suppresses horizontals — and
+    // requiring both is what the evidence rule amounts to here.
+    let phase_criteria = PhaseCriteria {
+        horizontality: Criterion::evaluate(
+            polarization.horizontality,
+            thresholds.maximum_horizontality,
+            Comparison::AtMost,
+        ),
+        horizontal_growth_ratio: Criterion::evaluate(
+            evolution.horizontal_growth_ratio(),
+            thresholds.maximum_horizontal_growth_ratio,
+            Comparison::AtMost,
+        ),
+    };
     let support = Support {
         refinement,
         polarization,
@@ -335,18 +354,10 @@ pub fn assess(
         quality: refinement.quality,
         polarity,
         evidence,
+        phase_criteria,
     };
 
-    // Two independent statements have to agree, exactly as the S path requires
-    // two: the motion points steeply, *and* the horizontals did not outgrow the
-    // vertical. Either alone has an innocent explanation — a vertically
-    // polarized noise source, or a site that suppresses horizontals — and
-    // requiring both is what the evidence rule amounts to here.
-    let points_steeply = polarization.horizontality <= thresholds.maximum_horizontality;
-    let grew_on_every_component =
-        evolution.horizontal_growth_ratio() <= thresholds.maximum_horizontal_growth_ratio;
-
-    if points_steeply && grew_on_every_component {
+    if phase_criteria.passed() {
         Outcome::P(support)
     } else {
         Outcome::Indeterminate(support)

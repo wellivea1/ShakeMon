@@ -151,19 +151,21 @@ fn steep_direction_without_vertical_growth_is_indeterminate() {
     // The motion points steeply, but the horizontals outgrew the vertical. One
     // agreeing statement is not enough, exactly as on the S path.
     let outcome = assess_first(p_like_motion(), growth(30.0, 4.0), Some(motion(5.0, 1.0)));
-    assert!(
-        matches!(outcome, POutcome::Indeterminate(_)),
-        "one agreeing statement was enough to declare a P: {outcome:?}"
-    );
+    let POutcome::Indeterminate(support) = outcome else {
+        unreachable!("one agreeing statement was enough to declare a P: {outcome:?}");
+    };
+    assert!(support.phase_criteria.horizontality.passed);
+    assert!(!support.phase_criteria.horizontal_growth_ratio.passed);
 }
 
 #[test]
 fn vertical_growth_without_a_steep_direction_is_indeterminate() {
     let outcome = assess_first(s_like_motion(), growth(4.0, 20.0), Some(motion(5.0, 1.0)));
-    assert!(
-        matches!(outcome, POutcome::Indeterminate(_)),
-        "one agreeing statement was enough to declare a P: {outcome:?}"
-    );
+    let POutcome::Indeterminate(support) = outcome else {
+        unreachable!("one agreeing statement was enough to declare a P: {outcome:?}");
+    };
+    assert!(!support.phase_criteria.horizontality.passed);
+    assert!(support.phase_criteria.horizontal_growth_ratio.passed);
 }
 
 #[test]
