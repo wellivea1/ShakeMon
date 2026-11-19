@@ -29,6 +29,7 @@ use super::{
 use crate::{
     CaptureRunStopReason, Clock, InputPersistence, PipelineClient, PipelineError, PreparedRawInput,
     ValidatedCaptureRunPolicy, ValidatedSeedLinkProvider, capture_run::CaptureRunGuard,
+    pipeline::StorageObservationError,
 };
 
 struct Packet {
@@ -142,12 +143,9 @@ where
             let result = intake.persist(&packet, pipeline, guard).await;
             match result {
                 Ok(None) => continue,
-                Ok(Some(reason)) => {
-                    intake.discard_queue(reason)?;
-                    return intake
-                        .failure
-                        .take()
-                        .map_or(Ok(SessionEnd::RunSafety(reason)), Err);
+                Ok(Some(end)) => {
+                    intake.discard_queue(end.unwritten_frame_reason())?;
+                    return intake.failure.take().map_or(Ok(end), Err);
                 }
                 Err(error) => {
                     intake.discard_queue(CaptureRunStopReason::CaptureIntakeStopped)?;
@@ -483,26 +481,42 @@ where
         Ok(())
     }
 
+    fn refuse_elapsed(
+        &mut self,
+        packet: &Packet,
+        deadline: Instant,
+        detail: &str,
+    ) -> Result<Option<SessionEnd>, AcquisitionError> {
+        self.refuse(
+            packet,
+            CaptureRunStopReason::CaptureIntakeStopped,
+            detail.to_owned(),
+        )?;
+        if deadline == self.deadline {
+            return Ok(Some(SessionEnd::DurationLimit));
+        }
+        Err(PipelineError::StagedInputNotWritten {
+            reason: detail.to_owned(),
+        }
+        .into())
+    }
+
     async fn persist(
         &mut self,
         packet: &Packet,
         pipeline: &PipelineClient,
         guard: &mut CaptureRunGuard,
-    ) -> Result<Option<CaptureRunStopReason>, AcquisitionError> {
+    ) -> Result<Option<SessionEnd>, AcquisitionError> {
         let deadline = self
             .deadline
             .min(packet.admitted + crate::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
         self.head_admitted = Some(packet.admitted);
         if Instant::now() >= deadline {
-            self.refuse(
+            return self.refuse_elapsed(
                 packet,
-                CaptureRunStopReason::CaptureIntakeStopped,
-                "raw intake deadline elapsed before storage check".to_owned(),
-            )?;
-            return Err(PipelineError::StagedInputNotWritten {
-                reason: "raw intake deadline elapsed before storage check".to_owned(),
-            }
-            .into());
+                deadline,
+                "raw intake deadline elapsed before storage check",
+            );
         }
         let before = guard.project_record(
             self.summary.captured_frames,
@@ -513,17 +527,26 @@ where
         let stopped = match self.during_io(before).await {
             Ok(check) => {
                 record_storage_check(self.summary, guard, check, "before_record", self.observe)
+                    .map(SessionEnd::RunSafety)
             }
-            Err(error) => Some(record_probe_failure(
+            Err(StorageObservationError::Deadline) if deadline == self.deadline => {
+                return self.refuse_elapsed(
+                    packet,
+                    deadline,
+                    "run duration elapsed during storage check",
+                );
+            }
+            Err(error) => Some(SessionEnd::RunSafety(record_probe_failure(
                 self.summary,
-                &error,
+                &error.into_capture_error(),
                 "before_record",
                 self.observe,
-            )),
+            ))),
         };
-        if let Some(reason) = stopped {
+        if let Some(end) = stopped {
+            let reason = end.unwritten_frame_reason();
             self.refuse(packet, reason, format!("storage check: {reason:?}"))?;
-            return Ok(Some(reason));
+            return Ok(Some(end));
         }
         if let Some(error) = self.failure.take() {
             self.refuse(
@@ -534,15 +557,11 @@ where
             return Err(error);
         }
         if Instant::now() >= deadline {
-            self.refuse(
+            return self.refuse_elapsed(
                 packet,
-                CaptureRunStopReason::CaptureIntakeStopped,
-                "deadline elapsed before write".to_owned(),
-            )?;
-            return Err(PipelineError::StagedInputNotWritten {
-                reason: "raw intake deadline elapsed before write".to_owned(),
-            }
-            .into());
+                deadline,
+                "raw intake deadline elapsed before write",
+            );
         }
         let mut attempt = pipeline.offer_prepared(&packet.input);
         let outcome = self
@@ -598,12 +617,11 @@ where
         let stopped = match self.during_io(after).await {
             Ok(check) => {
                 record_storage_check(self.summary, guard, check, "after_capture", self.observe)
+                    .map(SessionEnd::RunSafety)
             }
-            Err(error) => Some(record_probe_failure(
-                self.summary,
-                &error,
-                "after_capture",
-                self.observe,
+            Err(StorageObservationError::Deadline) => Some(SessionEnd::DurationLimit),
+            Err(StorageObservationError::Capture(error)) => Some(SessionEnd::RunSafety(
+                record_probe_failure(self.summary, &error, "after_capture", self.observe),
             )),
         };
         self.finalized_reservation -= packet

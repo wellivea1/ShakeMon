@@ -173,6 +173,30 @@ impl PipelineError {
     }
 }
 
+#[derive(Debug, Error)]
+pub(crate) enum StorageObservationError {
+    #[error("storage observation deadline expired")]
+    Deadline,
+    #[error(transparent)]
+    Capture(#[from] CaptureError),
+}
+
+impl StorageObservationError {
+    pub(crate) fn into_capture_error(self) -> CaptureError {
+        match self {
+            deadline @ Self::Deadline => storage_observation_failure(deadline.to_string()),
+            Self::Capture(error) => error,
+        }
+    }
+}
+
+fn storage_observation_failure(message: String) -> CaptureError {
+    CaptureError::StorageFailure {
+        operation: "capture_storage_observation",
+        message,
+    }
+}
+
 enum StorageWork {
     Capture(CaptureWork),
     Observe {
@@ -336,22 +360,20 @@ impl PipelineClient {
         &self,
         monitor: Arc<dyn CaptureStorageMonitor>,
         deadline: tokio::time::Instant,
-    ) -> Result<CaptureStorageSnapshot, CaptureError> {
-        let failure = |message: String| CaptureError::StorageFailure {
-            operation: "capture_storage_observation",
-            message,
-        };
+    ) -> Result<CaptureStorageSnapshot, StorageObservationError> {
         if tokio::time::Instant::now() >= deadline {
-            return Err(failure("storage observation deadline expired".to_owned()));
+            return Err(StorageObservationError::Deadline);
         }
         let (response, result) = oneshot::channel();
         self.try_send(StorageWork::Observe { monitor, response })
-            .map_err(|error| failure(error.to_string()))?;
-        let result = tokio::time::timeout_at(deadline, result).await;
-        match result {
-            Ok(Ok(snapshot)) if tokio::time::Instant::now() < deadline => snapshot,
-            Ok(Err(_)) => Err(failure("storage observer closed".to_owned())),
-            _ => Err(failure("storage observation deadline expired".to_owned())),
+            .map_err(|error| storage_observation_failure(error.to_string()))?;
+        match tokio::time::timeout_at(deadline, result).await {
+            Ok(Ok(Ok(snapshot))) if tokio::time::Instant::now() < deadline => Ok(snapshot),
+            Ok(Ok(Err(error))) => Err(error.into()),
+            Ok(Err(_)) => {
+                Err(storage_observation_failure("storage observer closed".to_owned()).into())
+            }
+            _ => Err(StorageObservationError::Deadline),
         }
     }
 

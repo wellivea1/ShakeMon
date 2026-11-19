@@ -27,6 +27,7 @@ use crate::{
     SingleUnresolvedCaptureTeeIngress, SingleUnresolvedCaptureTeeIngressError,
     ValidatedCaptureRunPolicy, ValidatedSeedLinkProvider,
     capture_run::{CaptureRunGuard, CaptureStorageCheck},
+    pipeline::StorageObservationError,
 };
 
 const MAX_CAPTURE_COMMAND_FRAMES: u64 = 4_096;
@@ -582,6 +583,15 @@ enum SessionEnd {
     Transport(SeedLinkTransportError),
 }
 
+impl SessionEnd {
+    fn unwritten_frame_reason(&self) -> CaptureRunStopReason {
+        match self {
+            Self::RunSafety(reason) => *reason,
+            _ => CaptureRunStopReason::CaptureIntakeStopped,
+        }
+    }
+}
+
 struct CaptureRunTimers {
     started: Instant,
     deadline: Instant,
@@ -649,7 +659,8 @@ where
                             return GuardedAwait::RunSafety(reason);
                         }
                     }
-                    Err(error) => {
+                    Err(StorageObservationError::Deadline) => return GuardedAwait::DurationLimit,
+                    Err(StorageObservationError::Capture(error)) => {
                         let reason = record_probe_failure(summary, &error, "periodic", observe);
                         return GuardedAwait::RunSafety(reason);
                     }
@@ -1420,7 +1431,7 @@ where
                 field: "original_payload_bytes",
             }
         })?;
-        let check = match guard
+        let stop = match guard
             .project_record(
                 summary.captured_frames,
                 summary.captured_original_payload_bytes,
@@ -1429,31 +1440,25 @@ where
             )
             .await
         {
-            Ok(check) => check,
-            Err(error) => {
-                let reason = record_probe_failure(summary, &error, "before_record", observe);
-                record_excluded_frame(
-                    summary,
-                    session_id,
-                    frame.sequence(),
-                    original_payload_bytes,
-                    reason,
-                    observe,
-                )?;
-                return Ok(SessionEnd::RunSafety(reason));
-            }
+            Ok(check) => record_storage_check(summary, guard, check, "before_record", observe)
+                .map(SessionEnd::RunSafety),
+            Err(StorageObservationError::Deadline) => Some(SessionEnd::DurationLimit),
+            Err(StorageObservationError::Capture(error)) => Some(SessionEnd::RunSafety(
+                record_probe_failure(summary, &error, "before_record", observe),
+            )),
         };
-        if let Some(reason) = record_storage_check(summary, guard, check, "before_record", observe)
+        if let Some(end) = stop
+            .or_else(|| (Instant::now() >= timers.deadline).then_some(SessionEnd::DurationLimit))
         {
             record_excluded_frame(
                 summary,
                 session_id,
                 frame.sequence(),
                 original_payload_bytes,
-                reason,
+                end.unwritten_frame_reason(),
                 observe,
             )?;
-            return Ok(SessionEnd::RunSafety(reason));
+            return Ok(end);
         }
 
         let record = order.stamp(profile, session_id, reading, &frame)?;
@@ -1492,7 +1497,8 @@ where
                     return Ok(SessionEnd::RunSafety(reason));
                 }
             }
-            Err(error) => {
+            Err(StorageObservationError::Deadline) => return Ok(SessionEnd::DurationLimit),
+            Err(StorageObservationError::Capture(error)) => {
                 let reason = record_probe_failure(summary, &error, "after_capture", observe);
                 return Ok(SessionEnd::RunSafety(reason));
             }
@@ -2944,6 +2950,181 @@ mod tests {
         assert_eq!(summary.received_frames, 1);
         assert_eq!(summary.captured_frames, 0);
         assert_eq!(resume.cursor(profile.station_key()), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_duration_during_storage_observation_preserves_only_confirmed_frames()
+    -> Result<(), Box<dyn Error>> {
+        for buffered in [false, true] {
+            for confirmed in [0, 1] {
+                capture_at_held_storage_observation(buffered, confirmed).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn capture_at_held_storage_observation(
+        buffered: bool,
+        confirmed: u64,
+    ) -> Result<(), Box<dyn Error>> {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        use tokio::sync::oneshot;
+
+        struct HeldObservation {
+            storage: Arc<FilesystemCaptureStorage>,
+            calls: AtomicUsize,
+            hold_at: usize,
+            entered: Mutex<Option<oneshot::Sender<()>>>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl CaptureStorageMonitor for HeldObservation {
+            fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == self.hold_at {
+                    if let Some(entered) = self.entered.lock().expect("probe entry").take() {
+                        entered.send(()).unwrap_or(());
+                    }
+                    self.release
+                        .lock()
+                        .expect("probe release")
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(|error| CaptureError::StorageFailure {
+                            operation: "authored_probe_gate",
+                            message: error.to_string(),
+                        })?;
+                }
+                self.storage.snapshot()
+            }
+        }
+
+        let directory = TempDir::new()?;
+        let config = validated_config(directory.path())?;
+        let profile = config.provider().seedlink().ok_or("provider disabled")?;
+        let policy = *config.capture_run_policy().ok_or("capture policy")?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let pipeline = GroundworkPipeline::start(storage.clone(), 4, 8192)?;
+        let client = pipeline.client();
+        let (entered, mut probe_entered) = oneshot::channel();
+        let (release, gate) = mpsc::channel();
+        // Call zero is preflight, one is before the first write, and
+        // two is the independent inventory after its receipt is confirmed.
+        let monitor = Arc::new(HeldObservation {
+            storage: storage.clone(),
+            calls: AtomicUsize::new(0),
+            hold_at: usize::try_from(confirmed)? + 1,
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(gate),
+        });
+        let (mut guard, preflight) =
+            CaptureRunGuard::start_queued(policy, monitor, &client, Duration::from_secs(5)).await?;
+        let mut summary =
+            SeedLinkCaptureSummary::new(policy, profile.reconnect().maximum_attempts(), preflight);
+        let mut resume = ResumeState::new(profile.session());
+        let mut sequences = SequenceTracker::new(SeedLinkProtocol::V4, 1)?;
+        let mut latest_payload = BTreeMap::new();
+        let payload = valid_miniseed_v3()?;
+        let mut session = session(
+            profile,
+            &resume,
+            "DATA",
+            vec![v4_frame(1, &payload)?, v4_frame(2, &payload)?],
+        )
+        .await?;
+        let (_shutdown_sender, mut shutdown) = watch::channel(false);
+        let (second_frame, mut second_received) = oneshot::channel();
+        let mut second_frame = Some(second_frame);
+        let mut events = Vec::new();
+        let mut observe = |event: &SeedLinkCaptureEvent| {
+            if matches!(
+                event,
+                SeedLinkCaptureEvent::FrameReceived {
+                    wire_sequence: 2,
+                    ..
+                }
+            ) && let Some(sender) = second_frame.take()
+            {
+                sender.send(()).unwrap_or(());
+            }
+            events.push(event.clone());
+        };
+        let session_id = TransportSessionId::new("fixture-storage-duration")?;
+        let clock = clock()?;
+        let mut timers = CaptureRunTimers::new(policy);
+        timers.deadline = timers.started + Duration::from_secs(3);
+        let deadline = timers.deadline;
+        let end = {
+            let args = SessionArgs {
+                profile,
+                clock: &clock,
+                limit: SeedLinkCaptureLimit::continuous(),
+                session_id: &session_id,
+                session: &mut session,
+                resume: &mut resume,
+                sequences: &mut sequences,
+                latest_payload: &mut latest_payload,
+                summary: &mut summary,
+                shutdown: &mut shutdown,
+                timers: &mut timers,
+                guard: &mut guard,
+                observe: &mut observe,
+            };
+            let capture = async {
+                if buffered {
+                    let mut window = CaptureWindow::<NoShadow> {
+                        limit: 2,
+                        provisional: None,
+                    };
+                    buffered::run(args, &client, &mut window).await
+                } else {
+                    args.serial(&mut client.clone()).await
+                }
+            };
+            tokio::pin!(capture);
+            tokio::select! {
+                result = &mut probe_entered => result?,
+                _ = &mut capture => return Err("capture ended before the held probe".into()),
+            }
+            if buffered {
+                tokio::select! {
+                    result = &mut second_received => result?,
+                    _ = &mut capture => return Err("capture ended before staging the second frame".into()),
+                }
+            }
+            tokio::time::pause();
+            tokio::time::advance(deadline.saturating_duration_since(Instant::now())).await;
+            let result = capture.await;
+            tokio::time::resume();
+            result?
+        };
+        release.send(())?;
+        let summary = finish_from_session_end(summary, end, &timers, &guard)?;
+        assert_eq!(
+            summary.termination,
+            SeedLinkCaptureTermination::DurationLimit
+        );
+        assert_eq!(summary.stop_reason, None);
+        assert_eq!(summary.capacity_probe_failures, 0);
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e, SeedLinkCaptureEvent::StorageProbeFailure { .. }))
+        );
+        assert_eq!(summary.received_frames, if buffered { 2 } else { 1 });
+        assert_eq!(summary.captured_frames, confirmed);
+        assert_eq!(summary.excluded_frames, summary.received_frames - confirmed);
+        let cursor = (confirmed > 0).then_some(confirmed);
+        assert_eq!(summary.durable_resume_sequence, cursor);
+        assert_eq!(resume.cursor(profile.station_key()), cursor);
+        let health = pipeline.shutdown().await?;
+        assert_eq!(health.accepted_records, confirmed);
+        assert_eq!(
+            verify_capture_directory(storage.as_ref())?.len(),
+            usize::try_from(confirmed)?
+        );
         Ok(())
     }
 
