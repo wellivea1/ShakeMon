@@ -2,13 +2,16 @@
 
 use super::{
     BackendDecision, BackendDecisionError, BackendDecisionSnapshot, DecisionLifecycleLedger,
-    DecisionView, control_hash, read_control, read_registration, resolve_root, storage_io,
-    write_control,
+    DecisionLifecycleLedgerHead, DecisionView, Registration, control_hash, read_control,
+    read_registration, resolve_root, storage_io, write_control,
 };
 use eew_core::DecisionLifecycleOwner;
-use eew_domain::EvidenceClass;
+use eew_domain::{ContentHash, EvidenceClass};
 use eew_protocol::BackendMode;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn matches(
     view: &DecisionView,
@@ -51,11 +54,27 @@ impl BackendDecision {
         destination: &Path,
         view: &DecisionView,
     ) -> Result<(), BackendDecisionError> {
+        Self::stage_published_prefix_with_predecessors(root, destination, view, &[], &[])
+    }
+
+    pub fn stage_published_prefix_with_predecessors(
+        root: &Path,
+        destination: &Path,
+        view: &DecisionView,
+        predecessors: &[PathBuf],
+        staged_predecessors: &[PathBuf],
+    ) -> Result<(), BackendDecisionError> {
         let root = resolve_root(root)?;
         let registration = read_registration(&root)?;
-        if registration.continuation.is_some()
+        let generation = registration
+            .continuation
+            .as_ref()
+            .map_or(0, |prior| prior.generation);
+        let minimum_head = if generation == 0 { 2 } else { 1 };
+        if usize::from(generation) != predecessors.len()
+            || predecessors.len() != staged_predecessors.len()
             || view.current_writer != registration.settings
-            || !(2..=registration.settings.max_commits as u64)
+            || !(minimum_head..=registration.settings.max_commits as u64)
                 .contains(&view.acknowledged_head.sequence)
         {
             return Err(BackendDecisionError::InvalidControl);
@@ -64,40 +83,43 @@ impl BackendDecision {
         if control_hash(&bytes) != view.registration_sha256 {
             return Err(BackendDecisionError::InvalidControl);
         }
-        let destination = resolve_root(destination)?;
-        if destination.starts_with(&root)
-            || root.starts_with(&destination)
-            || fs::read_dir(&destination)
-                .map_err(|source| storage_io("read staged decision directory", source))?
-                .next()
-                .is_some()
-        {
-            return Err(BackendDecisionError::InvalidControl);
+        let mut successor = registration.clone();
+        let mut successor_sha256 = view.registration_sha256;
+        for (origin, staged) in predecessors.iter().zip(staged_predecessors).rev() {
+            let origin = resolve_root(origin)?;
+            let previous = successor
+                .continuation
+                .as_ref()
+                .ok_or(BackendDecisionError::InvalidControl)?;
+            let recorded = read_registration(&origin)?;
+            let recorded_bytes = read_control(&origin.join("registration.json"))?;
+            if control_hash(&recorded_bytes) != previous.registration_sha256 {
+                return Err(BackendDecisionError::InvalidControl);
+            }
+            stage_segment(
+                &origin,
+                staged,
+                &recorded,
+                &recorded_bytes,
+                previous.head,
+                Some(successor_sha256),
+            )?;
+            successor_sha256 = previous.registration_sha256;
+            successor = recorded;
         }
-        let ledger = destination.join("ledger");
-        fs::create_dir(&ledger)
-            .map_err(|source| storage_io("create staged decision ledger", source))?;
-        let limits = registration
-            .settings
-            .config(registration.authority_sha256)?
-            .storage_limits;
-        DecisionLifecycleLedger::stage_published_prefix(
-            &root.join("ledger"),
-            &ledger,
+        stage_segment(
+            &root,
+            destination,
+            &registration,
+            &bytes,
             view.acknowledged_head,
-            limits,
+            None,
         )?;
-        write_control(&destination, "registration.json", &bytes)?;
-        // An original observed-policy writer produces one acknowledgement
-        // for each advancing commit after the genesis anchor.
-        for ordinal in 1..view.acknowledged_head.sequence {
-            let name = format!("ack-{ordinal:04}.json");
-            write_control(&destination, &name, &read_control(&root.join(&name))?)?;
-        }
-        let staged = Self::read_snapshot(
-            &destination,
+        let staged = Self::read_snapshot_with_predecessors(
+            destination,
             view.registration_sha256,
             view.acknowledged_head,
+            staged_predecessors,
         )?;
         matches(view, &staged)
     }
@@ -111,7 +133,18 @@ impl BackendDecision {
         successor: &Path,
         recovered: &DecisionView,
     ) -> Result<(), BackendDecisionError> {
-        let ancestor_paths = [staged.to_owned()];
+        Self::verify_published_recovery_with_predecessors(staged, prior, successor, recovered, &[])
+    }
+
+    pub fn verify_published_recovery_with_predecessors(
+        staged: &Path,
+        prior: &DecisionView,
+        successor: &Path,
+        recovered: &DecisionView,
+        predecessors: &[PathBuf],
+    ) -> Result<(), BackendDecisionError> {
+        let mut ancestor_paths = predecessors.to_vec();
+        ancestor_paths.push(staged.to_owned());
         let current = Self::read_snapshot_with_predecessors(
             successor,
             recovered.registration_sha256,
@@ -120,13 +153,13 @@ impl BackendDecision {
         )?;
         let old = current
             .predecessors
-            .first()
+            .last()
             .ok_or(BackendDecisionError::InvalidControl)?;
         matches(prior, old)?;
         matches(recovered, &current)?;
         let owner = current.ledger().owner();
         let previous = old.ledger().owner();
-        if current.ledger().generation() != 1
+        if usize::from(current.ledger().generation()) != ancestor_paths.len()
             || recovered.acknowledged_head.sequence != 2
             || owner.recorded_clock_epoch_sha256() == previous.recorded_clock_epoch_sha256()
             || owner.records().any(|record| !record.state.is_terminal())
@@ -135,4 +168,53 @@ impl BackendDecision {
         }
         Ok(())
     }
+}
+
+fn stage_segment(
+    root: &Path,
+    destination: &Path,
+    registration: &Registration,
+    bytes: &[u8],
+    head: DecisionLifecycleLedgerHead,
+    successor: Option<ContentHash>,
+) -> Result<(), BackendDecisionError> {
+    let destination = resolve_root(destination)?;
+    if destination.starts_with(root)
+        || root.starts_with(&destination)
+        || fs::read_dir(&destination)
+            .map_err(|source| storage_io("read staged decision directory", source))?
+            .next()
+            .is_some()
+    {
+        return Err(BackendDecisionError::InvalidControl);
+    }
+    let ledger = destination.join("ledger");
+    fs::create_dir(&ledger)
+        .map_err(|source| storage_io("create staged decision ledger", source))?;
+    let limits = registration
+        .settings
+        .config(registration.authority_sha256)?
+        .storage_limits;
+    if let Some(successor) = successor {
+        DecisionLifecycleLedger::stage_sealed_publication(
+            &root.join("ledger"),
+            &ledger,
+            head,
+            limits,
+            successor,
+        )?;
+    } else {
+        DecisionLifecycleLedger::stage_published_prefix(
+            &root.join("ledger"),
+            &ledger,
+            head,
+            limits,
+        )?;
+    }
+    write_control(&destination, "registration.json", bytes)?;
+    for ordinal in 1..head.sequence {
+        let name = format!("ack-{ordinal:04}.json");
+        write_control(&destination, &name, &read_control(&root.join(&name))?)?;
+    }
+    Ok(())
 }

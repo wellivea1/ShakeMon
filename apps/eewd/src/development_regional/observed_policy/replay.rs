@@ -10,8 +10,9 @@ use crate::development_regional::{
 use crate::{
     recorded_regional::read_bounded,
     regional_policy_publication::{
-        EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
-        PublicationEpochs, TERMINAL_PRUNE_TRIGGER, validate_publication_epochs,
+        EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEDGER_CONTINUATION_TRIGGER,
+        LEGACY_OBSERVED_POLICY, PublicationEpochs, TERMINAL_PRUNE_TRIGGER,
+        decision_ledger_predecessors, decision_ledger_root, validate_publication_epochs,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -39,6 +40,8 @@ struct CompletedPolicy {
     omitted_grid_batches: usize,
     #[serde(default)]
     terminal_prunes: usize,
+    #[serde(default)]
+    ledger_continuations: usize,
     unprocessed_accepted_batches: usize,
     cuts: usize,
     decision_revisions: usize,
@@ -66,6 +69,7 @@ struct OriginalCut {
     grid_admission_clock: Option<ClockReading>,
     grid_input_gap: Option<GridInputGap>,
     terminal_prune: Option<DecisionLifecycleRef>,
+    ledger_continuation: Option<u8>,
     evaluation_clock: ClockReading,
     decision_check_clock: ClockReading,
     acknowledgement_observed_clock: Option<ClockReading>,
@@ -112,11 +116,18 @@ impl Schedule {
             cut.trigger == trigger
                 && (trigger == "grid") == cut.grid_admission_clock.is_some()
                 && (trigger == GRID_INPUT_GAP_TRIGGER) == cut.grid_input_gap.is_some()
-                && (trigger == TERMINAL_PRUNE_TRIGGER) == cut.terminal_prune.is_some(),
+                && (trigger == TERMINAL_PRUNE_TRIGGER) == cut.terminal_prune.is_some()
+                && (trigger == LEDGER_CONTINUATION_TRIGGER) == cut.ledger_continuation.is_some(),
             "unexpected policy trigger or admission clock at cut {}",
             cut.ordinal
         );
-        let control = if let Some(pruned) = cut.terminal_prune {
+        let control = if let Some(generation) = cut.ledger_continuation {
+            ensure!(
+                cut.terminal_prune.is_none() && cut.grid_input_gap.is_none(),
+                "recorded decision ledger continuation carries another control"
+            );
+            Some(CutControl::LedgerContinuation(generation))
+        } else if let Some(pruned) = cut.terminal_prune {
             ensure!(
                 self.worker.terminal_at_capacity()? == Some(pruned),
                 "recorded terminal prune does not match the oldest terminal decision at capacity"
@@ -140,6 +151,14 @@ impl Schedule {
             "regenerated policy cut {} differs from original",
             cut.ordinal
         );
+        if !matches!(trigger, LEDGER_CONTINUATION_TRIGGER | "upstream_closed")
+            && self
+                .pending
+                .front()
+                .is_some_and(|(cut, _)| cut.trigger == LEDGER_CONTINUATION_TRIGGER)
+        {
+            self.run_cut(LEDGER_CONTINUATION_TRIGGER, &[])?;
+        }
         Ok(retry)
     }
 
@@ -456,7 +475,7 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     );
     let policy = HostObservedPolicy::new(&config, declared.started_at)?;
 
-    let decisions = original.join("decisions");
+    let decisions = decision_ledger_root(&original, 0);
     let registration: Value = serde_json::from_slice(&read_bounded(
         &decisions.join("registration.json"),
         MAX_OBJECT,
@@ -497,7 +516,7 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
         epochs,
     };
     let (worker, _) = Worker::open(fresh.path(), 0, policy, origin, clock, Arc::default())?;
-    let mut schedule = Schedule {
+    let schedule = Schedule {
         pending,
         times,
         worker,
@@ -505,19 +524,35 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
         omitted_grids: 0,
         gap_end: None,
     };
-    let comparison = compare_replay(
-        &mut schedule,
-        root,
-        &original,
-        &journal,
-        motion_epochs,
-        &completed,
-    );
-    let commits = schedule.worker.decisions.head().sequence;
-    let checkpoint = schedule.worker.decisions.checkpoint_sha256();
-    let closed = schedule.worker.decisions.close().await;
+    let root = root.to_path_buf();
+    let (mut schedule, completed, comparison) = tokio::task::spawn_blocking(move || {
+        let mut schedule = schedule;
+        let comparison = compare_replay(
+            &mut schedule,
+            &root,
+            &original,
+            &journal,
+            motion_epochs,
+            &completed,
+        );
+        (schedule, completed, comparison)
+    })
+    .await?;
     let (batches, content_objects) = comparison?;
-    closed?;
+    let active = schedule
+        .worker
+        .decisions
+        .take()
+        .context("active decision ledger missing")?;
+    let commits = active.head().sequence
+        + schedule
+            .worker
+            .sealed_ledger_heads
+            .iter()
+            .map(|head| head.sequence)
+            .sum::<u64>();
+    let checkpoint = active.checkpoint_sha256();
+    active.close().await?;
     let mut report = json!({
         "result_sha256":expected.to_hex(), "original_producer_software_sha256":software.to_hex(),
         "grid_batches":batches, "policy_cuts":completed.cuts, "decision_revisions":completed.decision_revisions,
@@ -531,6 +566,9 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     }
     if completed.terminal_prunes > 0 {
         report["terminal_prunes"] = json!(completed.terminal_prunes);
+    }
+    if completed.ledger_continuations > 0 {
+        report["ledger_continuations"] = json!(completed.ledger_continuations);
     }
     Ok(report)
 }
@@ -561,38 +599,54 @@ fn compare_replay(
                 .gap_end
                 .is_none_or(|(end, _)| schedule.grid_ordinal == end - 1)
             && schedule.worker.revisions == completed.decision_revisions
-            && schedule.worker.terminal_prunes == completed.terminal_prunes,
+            && schedule.worker.terminal_prunes == completed.terminal_prunes
+            && schedule.worker.sealed_ledger_heads.len() == completed.ledger_continuations,
         "stopped policy accounting differs"
     );
 
     let worker = &schedule.worker;
-    let commits = worker.decisions.head().sequence;
-    let ledger = worker.publication.root.join("decisions");
-    let decisions = original.join("decisions");
-    let recorded = BackendDecision::read_snapshot(
-        &decisions,
-        worker.decisions.registration_sha256(),
-        worker.decisions.head(),
+    let active = worker.active_decisions()?;
+    let generation = u8::try_from(worker.sealed_ledger_heads.len())?;
+    let recorded = BackendDecision::read_snapshot_with_predecessors(
+        decision_ledger_root(original, generation),
+        active.registration_sha256(),
+        active.head(),
+        &decision_ledger_predecessors(original, generation),
     )?;
     ensure!(
-        !recorded.has_unacknowledged_tail(),
+        !recorded.has_retained_unacknowledged_tail()
+            && !decision_ledger_root(original, generation + 1).exists(),
         "original decision ledger has an unacknowledged tail"
     );
-    compare_file(&ledger, &decisions, "registration.json", MAX_OBJECT)?;
-    for seq in 1..=commits {
-        compare_file(
-            &ledger,
-            &decisions,
-            &format!("ledger/commit-{seq:020}.json"),
-            MAX_OBJECT,
-        )?;
-        if seq > 1 {
+    for (index, head) in worker
+        .sealed_ledger_heads
+        .iter()
+        .copied()
+        .chain(std::iter::once(active.head()))
+        .enumerate()
+    {
+        let index = u8::try_from(index)?;
+        let fresh = decision_ledger_root(&worker.publication.root, index);
+        let old = decision_ledger_root(original, index);
+        compare_file(&fresh, &old, "registration.json", MAX_OBJECT)?;
+        if index < generation {
+            compare_file(&fresh, &old, "ledger/continuation/seal.json", MAX_OBJECT)?;
+        }
+        for seq in 1..=head.sequence {
             compare_file(
-                &ledger,
-                &decisions,
-                &format!("ack-{:04}.json", seq - 1),
+                &fresh,
+                &old,
+                &format!("ledger/commit-{seq:020}.json"),
                 MAX_OBJECT,
             )?;
+            if seq > 1 {
+                compare_file(
+                    &fresh,
+                    &old,
+                    &format!("ack-{:04}.json", seq - 1),
+                    MAX_OBJECT,
+                )?;
+            }
         }
     }
     let fresh = &worker.publication.root;

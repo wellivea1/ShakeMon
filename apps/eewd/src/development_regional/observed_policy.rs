@@ -10,8 +10,9 @@ use super::{AuthorityClock, derived};
 use crate::{
     recorded_regional::read_bounded,
     regional_policy_publication::{
-        EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
-        MAX_CUTS_PER_EPOCH, PublicationEpochs, TERMINAL_PRUNE_TRIGGER, recovery,
+        EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEDGER_CONTINUATION_TRIGGER,
+        LEGACY_OBSERVED_POLICY, MAX_CUTS_PER_EPOCH, MAX_LIVE_LEDGER_GENERATION, PublicationEpochs,
+        TERMINAL_PRUNE_TRIGGER, decision_ledger_predecessors, decision_ledger_root, recovery,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -22,8 +23,8 @@ use eew_backend::{
 use eew_capture::ImmutableObjectWriter;
 use eew_core::{
     Clock, ClockReading, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DecisionAction, DecisionBasis,
-    DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer, DecisionLifecycleRecord,
-    DecisionLifecycleRef,
+    DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleLedgerHead,
+    DecisionLifecycleProducer, DecisionLifecycleRecord, DecisionLifecycleRef,
 };
 use eew_domain::{ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp};
 use eew_protocol::{BackendMode, ProductEnvelope};
@@ -155,9 +156,11 @@ impl EpochWriter {
 
 struct Worker {
     publication: Publication,
+    _live_writer: std::fs::File,
     epochs: Option<EpochWriter>,
     policy: HostObservedPolicy,
-    decisions: BackendDecision,
+    decisions: Option<BackendDecision>,
+    sealed_ledger_heads: Vec<DecisionLifecycleLedgerHead>,
     clock: Arc<AuthorityClock>,
     authority: String,
     ordinal: usize,
@@ -174,7 +177,13 @@ struct Worker {
 enum CutControl {
     GridGap(GridInputGap),
     TerminalPrune(DecisionLifecycleRef),
+    LedgerContinuation(u8),
 }
+
+// The one-site observer holds at most 64 fixed-size records with one target
+// and two evidence hashes apiece. Leave space for the ledger's two-copy check,
+// the continuation seal and a final policy command.
+const LEDGER_ROLLOVER_RESERVE: u64 = 1024 * 1024;
 
 struct PolicyOrigin<'a> {
     authority: &'a str,
@@ -208,6 +217,7 @@ impl Worker {
             epochs,
         } = origin;
         let mut publication = Publication::new(root, DIRECTORY, minimum_free)?;
+        let live_writer = recovery::reserve_live_writer(&publication.root)?;
         let config = publication.retain(original)?;
         ensure!(
             publication.retain(&serde_json::to_vec(policy.profile())?)? == policy.policy_sha256()
@@ -222,7 +232,7 @@ impl Worker {
             started,
         ))?);
         let decisions = BackendDecision::open_or_create(
-            publication.root.join("decisions"),
+            decision_ledger_root(&publication.root, 0),
             BackendDecisionSettings {
                 evidence_class: EvidenceClass::ComponentOnly,
                 producer: DecisionLifecycleProducer {
@@ -265,12 +275,14 @@ impl Worker {
         let worker = Worker {
             policy,
             publication,
+            _live_writer: live_writer,
             epochs: epochs.map(|layout| EpochWriter {
                 layout,
                 active: None,
                 completed_bytes: 0,
             }),
-            decisions,
+            decisions: Some(decisions),
+            sealed_ledger_heads: Vec::new(),
             clock,
             authority: authority.to_owned(),
             ordinal: 0,
@@ -295,6 +307,7 @@ impl Worker {
 
     fn live(&self) -> Option<&DecisionLifecycleRecord> {
         self.decisions
+            .as_ref()?
             .records()
             .find(|record| !record.state.is_terminal())
     }
@@ -308,14 +321,55 @@ impl Worker {
             .is_some_and(|record| record.expires_at_monotonic <= at.monotonic)
     }
     fn terminal_at_capacity(&self) -> Result<Option<DecisionLifecycleRef>> {
-        let mut records = self.decisions.records();
-        if records.len() < self.decisions.settings().max_decisions {
+        let decisions = self.active_decisions()?;
+        let mut records = decisions.records();
+        if records.len() < decisions.settings().max_decisions {
             return Ok(None);
         }
         let terminal = records
             .find(|record| record.state.is_terminal())
             .context("no terminal observed decision at the working capacity")?;
         Ok(Some(terminal.identity))
+    }
+
+    fn active_decisions(&self) -> Result<&BackendDecision> {
+        self.decisions
+            .as_ref()
+            .context("active decision ledger missing")
+    }
+
+    fn pending_ledger_continuation(&self) -> Result<Option<u8>> {
+        if self.epochs.is_none() {
+            return Ok(None);
+        }
+        let active = self.active_decisions()?;
+        let settings = active.settings();
+        let generation = u8::try_from(self.sealed_ledger_heads.len())?;
+        if generation < MAX_LIVE_LEDGER_GENERATION
+            && (active.head().sequence + 1 >= settings.max_commits as u64
+                || active.ledger_stored_bytes() + LEDGER_ROLLOVER_RESERVE
+                    >= settings.max_storage_bytes)
+        {
+            return Ok(Some(generation + 1));
+        }
+        Ok(None)
+    }
+
+    fn continue_ledger(&mut self, generation: u8) -> Result<()> {
+        ensure!(
+            self.pending_ledger_continuation()? == Some(generation),
+            "decision ledger continuation differs from the next reserved segment"
+        );
+        let active = self
+            .decisions
+            .take()
+            .context("active decision ledger missing")?;
+        let head = active.head();
+        let predecessors = decision_ledger_predecessors(&self.publication.root, generation - 1);
+        let next = decision_ledger_root(&self.publication.root, generation);
+        self.decisions = Some(active.continue_live(next, &predecessors)?);
+        self.sealed_ledger_heads.push(head);
+        Ok(())
     }
 
     fn cut(
@@ -382,25 +436,38 @@ impl Worker {
         if trigger == "grid" && self.upstream_lost() {
             return Ok(false);
         }
-        let (decision_check_clock, acknowledgement_observed_clock, revisions) = acknowledged(
-            &mut self.decisions,
-            self.clock.as_ref(),
-            |at| match control {
-                Some(CutControl::TerminalPrune(expected)) => {
-                    Some(DecisionLifecycleCommand::PruneTerminal { expected })
-                }
-                _ => command(at, &evaluation, live.as_ref(), basis, level, changed),
-            },
-        )?;
+        let (decision_check_clock, acknowledgement_observed_clock, revisions) =
+            if let Some(CutControl::LedgerContinuation(generation)) = control {
+                let at = self.clock.now()?;
+                self.continue_ledger(generation)?;
+                (at, Some(self.clock.now()?), Vec::new())
+            } else {
+                acknowledged(
+                    self.decisions
+                        .as_mut()
+                        .context("active decision ledger missing")?,
+                    self.clock.as_ref(),
+                    |at| match control {
+                        Some(CutControl::TerminalPrune(expected)) => {
+                            Some(DecisionLifecycleCommand::PruneTerminal { expected })
+                        }
+                        _ => command(at, &evaluation, live.as_ref(), basis, level, changed),
+                    },
+                )?
+            };
         // A previous episode can expire while this grid's evidence is on disk.
         // Publish that acknowledgement first, then reassess the still-unconsumed grid.
         let retry_grid = trigger == "grid"
             && changed
             && revisions.iter().any(|r| r.action == DecisionAction::Expire);
-        if trigger != "lease_expiry" && trigger != TERMINAL_PRUNE_TRIGGER && !retry_grid {
+        if !matches!(
+            trigger,
+            "lease_expiry" | TERMINAL_PRUNE_TRIGGER | LEDGER_CONTINUATION_TRIGGER
+        ) && !retry_grid
+        {
             self.last_parent = evaluation.parent_payload_sha256;
         }
-        let view = self.decisions.view(BackendMode::LiveShadow)?;
+        let view = self.active_decisions()?.view(BackendMode::LiveShadow)?;
         ensure!(
             view.data.is_some(),
             "policy checkpoint exceeds publication bound"
@@ -424,6 +491,9 @@ impl Worker {
                 );
                 cut["terminal_prune"] = serde_json::to_value(expected)?;
             }
+            Some(CutControl::LedgerContinuation(generation)) => {
+                cut["ledger_continuation"] = json!(generation);
+            }
             None => {}
         }
         let bytes = serde_json::to_vec(&cut)?;
@@ -435,11 +505,35 @@ impl Worker {
         self.terminal_prunes += usize::from(trigger == TERMINAL_PRUNE_TRIGGER);
         Ok(retry_grid)
     }
+
+    fn cut_and_continue(
+        &mut self,
+        trigger: &str,
+        parents: &[ProductEnvelope],
+        admitted: Option<ClockReading>,
+        control: Option<CutControl>,
+    ) -> Result<bool> {
+        let ordinal = self.ordinal;
+        let retry = self.cut(trigger, parents, admitted, control)?;
+        if self.ordinal > ordinal
+            && !matches!(trigger, "upstream_closed" | "upstream_lost")
+            && let Some(generation) = self.pending_ledger_continuation()?
+        {
+            self.cut(
+                LEDGER_CONTINUATION_TRIGGER,
+                &[],
+                None,
+                Some(CutControl::LedgerContinuation(generation)),
+            )?;
+        }
+        Ok(retry)
+    }
+
     fn process(&mut self, inputs: &Inbox) -> Result<&'static str> {
         loop {
             let at = self.clock.now()?;
             if self.due(at) {
-                self.cut("lease_expiry", &[], None, None)?;
+                self.cut_and_continue("lease_expiry", &[], None, None)?;
             }
             if self.upstream_lost() {
                 self.cut("upstream_lost", &[], None, None)?;
@@ -450,23 +544,32 @@ impl Worker {
             match inputs.receive(&self.terminal)? {
                 inbox::Work::Grid(batch) => {
                     if let Some(terminal) = self.terminal_at_capacity()? {
-                        self.cut(
+                        self.cut_and_continue(
                             TERMINAL_PRUNE_TRIGGER,
                             &[],
                             None,
                             Some(CutControl::TerminalPrune(terminal)),
                         )?;
                     }
-                    if self.cut("grid", &batch.parents, Some(batch.offered_at), None)?
-                        && !self.upstream_lost()
+                    if self.cut_and_continue(
+                        "grid",
+                        &batch.parents,
+                        Some(batch.offered_at),
+                        None,
+                    )? && !self.upstream_lost()
                     {
-                        self.cut("grid", &batch.parents, Some(batch.offered_at), None)?;
+                        self.cut_and_continue(
+                            "grid",
+                            &batch.parents,
+                            Some(batch.offered_at),
+                            None,
+                        )?;
                     }
                     self.processed_batches += 1;
                 }
                 inbox::Work::Gap(gap) => {
                     gap.end()?;
-                    self.cut(
+                    self.cut_and_continue(
                         GRID_INPUT_GAP_TRIGGER,
                         &[],
                         None,
@@ -630,7 +733,8 @@ impl Run {
             .transpose()?;
         let recovery_hash = if let Some(predecessor) = &predecessor {
             ensure!(
-                worker.decisions.owner().authority_sha256() != predecessor.view.authority_sha256,
+                worker.active_decisions()?.owner().authority_sha256()
+                    != predecessor.view.authority_sha256,
                 "new policy run requires a distinct decision authority"
             );
             let retirement = predecessor.retire(
@@ -674,6 +778,9 @@ impl Run {
                 }
                 if worker.terminal_prunes > 0 {
                     summary["terminal_prunes"] = json!(worker.terminal_prunes);
+                }
+                if !worker.sealed_ledger_heads.is_empty() {
+                    summary["ledger_continuations"] = json!(worker.sealed_ledger_heads.len());
                 }
                 if let Some(hash) = recovery_hash {
                     summary["clock_recovery_sha256"] = json!(hash.to_hex());

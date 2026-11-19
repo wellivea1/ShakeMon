@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eew_backend::{
     decision::{
-        BackendDecision, BackendDecisionSettings, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
+        BackendDecision, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
         CONDITIONAL_SOURCE_CUT_SCHEMA as CUT, CONDITIONAL_SOURCE_DECLARATION_SCHEMA as DECLARATION,
         DECISION_VIEW_SCHEMA, DecisionView, REGIONAL_CLOCK_RECOVERY_LINEAGE,
         REGIONAL_CLOCK_RECOVERY_REASON, REGIONAL_SUCCESSOR_LINEAGE,
@@ -19,8 +19,8 @@ use eew_backend::{
     site::policy::{HostObservedPolicy, HostSourceAssessment, HostSourcePolicy},
 };
 use eew_core::{
-    ClockReading, DecisionLifecycleCommand, DecisionLifecycleLedgerHead, DecisionLifecycleOwner,
-    DecisionLifecycleRecord, DecisionLifecycleRef,
+    ClockReading, DecisionLifecycleCommand, DecisionLifecycleOwner, DecisionLifecycleRecord,
+    DecisionLifecycleRef,
 };
 use eew_domain::{ContentHash, EvidenceClass};
 use eew_protocol::{
@@ -29,8 +29,9 @@ use eew_protocol::{
     Sha256Hex,
 };
 use eewd::regional_policy_publication::{
-    EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
-    MAX_CUTS_PER_EPOCH, PublicationEpochs, TERMINAL_PRUNE_TRIGGER,
+    EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEDGER_CONTINUATION_TRIGGER,
+    LEGACY_OBSERVED_POLICY, MAX_CUTS_PER_EPOCH, MAX_LIVE_LEDGER_GENERATION, PublicationEpochs,
+    TERMINAL_PRUNE_TRIGGER, decision_ledger_root,
     recovery::{Pin, Predecessor, Retirement},
     validate_publication_epochs,
 };
@@ -92,6 +93,7 @@ struct Cut {
     grid_admission_clock: Option<ClockReading>,
     grid_input_gap: Option<GridInputGap>,
     terminal_prune: Option<DecisionLifecycleRef>,
+    ledger_continuation: Option<u8>,
     #[serde(default)]
     assessment_admission_clock: Option<ClockReading>,
     evaluation_clock: ClockReading,
@@ -139,7 +141,9 @@ impl Cut {
         match self.acknowledgement_observed_clock {
             CutClock::At(ack) => {
                 ensure!(
-                    (!self.decision_revisions.is_empty() || self.terminal_prune.is_some())
+                    (!self.decision_revisions.is_empty()
+                        || self.terminal_prune.is_some()
+                        || self.ledger_continuation.is_some())
                         && ack.monotonic >= checked.monotonic
                         && self
                             .decision_revisions
@@ -151,7 +155,9 @@ impl Cut {
                 Ok(ack)
             }
             CutClock::NoReading
-                if self.decision_revisions.is_empty() && self.terminal_prune.is_none() =>
+                if self.decision_revisions.is_empty()
+                    && self.terminal_prune.is_none()
+                    && self.ledger_continuation.is_none() =>
             {
                 Ok(checked)
             }
@@ -170,10 +176,8 @@ struct Acknowledged {
     grid_gap_end: Option<u64>,
     cut_schema: String,
     file_sha256: ContentHash,
-    head: DecisionLifecycleLedgerHead,
-    checkpoint: ContentHash,
-    authority: ContentHash,
-    writer: BackendDecisionSettings,
+    ledger_generation: u8,
+    view: DecisionView,
     owner: DecisionLifecycleOwner,
     created_utc: ProtocolTimestamp,
     finalized: bool,
@@ -328,7 +332,8 @@ impl Chain {
         let predecessor = Predecessor {
             root: self.root.clone(),
             pin,
-            view: serde_json::from_value(last.envelope.payload.clone())?,
+            view: previous.view.clone(),
+            ledger_generation: previous.ledger_generation,
         };
         Ok((predecessor, last))
     }
@@ -470,6 +475,23 @@ impl Chain {
             "regional decision declaration and cut scopes differ"
         );
         let previous = self.previous.as_ref();
+        let previous_generation = previous.map_or(0, |prior| prior.ledger_generation);
+        let continued = cut.ledger_continuation.is_some();
+        let generation = cut.ledger_continuation.unwrap_or(previous_generation);
+        ensure!(
+            (cut.trigger == LEDGER_CONTINUATION_TRIGGER) == continued
+                && (!continued
+                    || (layout.is_some()
+                        && !conditional
+                        && previous.is_some()
+                        && generation == previous_generation + 1
+                        && generation <= MAX_LIVE_LEDGER_GENERATION
+                        && cut.grid_admission_clock.is_none()
+                        && cut.grid_input_gap.is_none()
+                        && cut.terminal_prune.is_none()
+                        && cut.decision_revisions.is_empty())),
+            "regional decision ledger continuation scope differs"
+        );
         let prior_gap_end = previous.and_then(|prior| prior.grid_gap_end);
         let gap_end = cut.grid_input_gap.map(GridInputGap::end).transpose()?;
         ensure!(
@@ -498,7 +520,7 @@ impl Chain {
                     && cut.grid_admission_clock.is_none()
                     && cut.grid_input_gap.is_none()
                     && cut.decision_revisions.is_empty()
-                    && prior.owner.records().len() == prior.writer.max_decisions
+                    && prior.owner.records().len() == prior.view.current_writer.max_decisions
                     && prior
                         .owner
                         .records()
@@ -507,7 +529,7 @@ impl Chain {
                         == Some(expected),
                 "regional terminal prune differs from the oldest terminal decision at capacity"
             );
-            Some((expected, checked, prior.head))
+            Some((expected, checked, prior.view.acknowledged_head))
         } else {
             None
         };
@@ -538,19 +560,25 @@ impl Chain {
             "regional decision cut chain or evaluation clock differs"
         );
         let view = &cut.decision_view;
+        let ordinary_registration = previous.map_or(
+            self.declaration.registration_sha256.content_hash(),
+            |prior| prior.view.registration_sha256,
+        );
         ensure!(
             view.mode == BackendMode::LiveShadow
-                && view.registration_sha256 == self.declaration.registration_sha256.content_hash()
+                && (continued || view.registration_sha256 == ordinary_registration)
                 && view.current_writer.producer.configuration_sha256
                     == self.declaration.original_config_sha256.content_hash()
                 && !view.storage_faulted
                 && !view.lease_clock_faulted
                 && previous.is_none_or(|previous| {
-                    view.authority_sha256 == previous.authority
-                        && view.current_writer == previous.writer
-                        && (view.acknowledged_head.sequence > previous.head.sequence
-                            || (view.acknowledged_head == previous.head
-                                && view.checkpoint_sha256 == previous.checkpoint
+                    let prior = &previous.view;
+                    view.authority_sha256 == prior.authority_sha256
+                        && view.current_writer == prior.current_writer
+                        && (continued
+                            || view.acknowledged_head.sequence > prior.acknowledged_head.sequence
+                            || (view.acknowledged_head == prior.acknowledged_head
+                                && view.checkpoint_sha256 == prior.checkpoint_sha256
                                 && cut.decision_revisions.is_empty()))
                 }),
             "regional decision acknowledgement differs or is faulted"
@@ -559,11 +587,16 @@ impl Chain {
             let consistent = match (previous, cut.acknowledgement_observed_clock) {
                 (None, CutClock::NoReading) => cut.trigger == "started",
                 (Some(prior), CutClock::NoReading) => {
-                    view.acknowledged_head == prior.head
-                        && view.checkpoint_sha256 == prior.checkpoint
+                    view.acknowledged_head == prior.view.acknowledged_head
+                        && view.checkpoint_sha256 == prior.view.checkpoint_sha256
+                }
+                (Some(prior), CutClock::At(_)) if continued => {
+                    view.acknowledged_head.sequence == 1
+                        && view.checkpoint_sha256 == prior.view.checkpoint_sha256
                 }
                 (Some(prior), CutClock::At(_)) => {
-                    prior.head.sequence.checked_add(1) == Some(view.acknowledged_head.sequence)
+                    prior.view.acknowledged_head.sequence.checked_add(1)
+                        == Some(view.acknowledged_head.sequence)
                 }
                 _ => false,
             };
@@ -572,9 +605,23 @@ impl Chain {
                 "regional decision service clocks differ from ledger head progression"
             );
         }
-        let previous_head = previous.map(|prior| prior.head);
-        if let Some((expected, checked, previous_head)) = retirement {
-            let decisions = self.root.join("decisions");
+        let previous_head = previous.map(|prior| prior.view.acknowledged_head);
+        let decisions = decision_ledger_root(&self.root, generation);
+        if continued {
+            let old = decision_ledger_root(&self.root, previous_generation);
+            let previous = previous
+                .context("missing decision ledger predecessor")?
+                .view
+                .clone();
+            let view = view.clone();
+            tokio::task::spawn_blocking(move || {
+                BackendDecision::verify_live_publication_continuation(
+                    &old, &previous, &decisions, &view,
+                )
+            })
+            .await?
+            .context("verify signed decision ledger continuation")?;
+        } else if let Some((expected, checked, previous_head)) = retirement {
             let view = view.clone();
             tokio::task::spawn_blocking(move || {
                 BackendDecision::verify_fresh_terminal_prune(
@@ -588,7 +635,6 @@ impl Chain {
             .await?
             .context("verify durable terminal-prune acknowledgement and command")?;
         } else if self.epochs.is_some() && previous_head != Some(view.acknowledged_head) {
-            let decisions = self.root.join("decisions");
             let view = view.clone();
             let revisions = cut.decision_revisions.clone();
             tokio::task::spawn_blocking(move || {
@@ -715,7 +761,7 @@ impl Chain {
             .await?;
         self.verify_content(cut.evaluation_sha256.content_hash())
             .await?;
-        if gap_end.is_some() || retirement.is_some() {
+        if gap_end.is_some() || retirement.is_some() || continued {
             let hash = cut.evaluation_sha256.content_hash();
             let evidence = if let Some(reader) = &self.epochs {
                 let epoch = reader.active.as_ref().context("missing grid gap epoch")?;
@@ -820,6 +866,7 @@ impl Chain {
             status_reason: final_reason
                 .or(gap_end.map(|_| GRID_INPUT_GAP_TRIGGER))
                 .or(retirement.map(|_| TERMINAL_PRUNE_TRIGGER))
+                .or(cut.ledger_continuation.map(|_| LEDGER_CONTINUATION_TRIGGER))
                 .map(str::to_owned),
             canonical_content: None,
             payload: serde_json::to_value(view)?,
@@ -830,10 +877,8 @@ impl Chain {
             grid_gap_end: gap_end.or(prior_gap_end),
             cut_schema: cut.schema_version,
             file_sha256,
-            head: view.acknowledged_head,
-            checkpoint: view.checkpoint_sha256,
-            authority: view.authority_sha256,
-            writer: view.current_writer.clone(),
+            ledger_generation: generation,
+            view: view.clone(),
             owner,
             created_utc,
             finalized: final_reason.is_some(),
@@ -1051,7 +1096,12 @@ pub(super) async fn retired_cut(
     );
     let (retirement, acknowledged_at) = tokio::task::spawn_blocking(move || -> Result<_> {
         verify_registration(&predecessor.root, predecessor.pin, expected_recovery)?;
-        retirement.verify(&root, predecessor.pin, &predecessor.view)?;
+        retirement.verify(
+            &root,
+            predecessor.pin,
+            &predecessor.view,
+            predecessor.ledger_generation,
+        )?;
         let acknowledged_at = retirement.acknowledged_at;
         Ok((retirement, acknowledged_at))
     })

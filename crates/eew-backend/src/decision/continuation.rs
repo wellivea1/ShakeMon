@@ -4,8 +4,8 @@ use super::{
     AnchorStore, BACKEND_DECISION_CONTINUATION_SCHEMA, BackendDecision, BackendDecisionError,
     BackendDecisionSnapshot, ContentHash, DecisionLifecycleLedger, DecisionLifecycleLedgerError,
     DecisionLifecycleLedgerHead, DecisionLifecycleLedgerSnapshot, DecisionLifecycleProducer,
-    Deserialize, Registration, Serialize, check_acknowledgements, control_hash, read_anchors,
-    read_control, read_registration, resolve_root, storage_io, write_control,
+    DecisionView, Deserialize, Registration, Serialize, check_acknowledgements, control_hash,
+    read_anchors, read_control, read_registration, resolve_root, storage_io, write_control,
 };
 use std::{
     fs,
@@ -16,8 +16,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub(super) struct Predecessor {
     pub generation: u8,
-    registration_sha256: ContentHash,
-    head: DecisionLifecycleLedgerHead,
+    pub(super) registration_sha256: ContentHash,
+    pub(super) head: DecisionLifecycleLedgerHead,
     checkpoint_sha256: ContentHash,
 }
 
@@ -227,6 +227,101 @@ pub(super) fn load_for_startup(
 }
 
 impl BackendDecision {
+    /// Bind the same-clock continuation to the already verified predecessor view.
+    pub fn verify_live_publication_continuation(
+        predecessor_root: &Path,
+        predecessor: &DecisionView,
+        successor_root: &Path,
+        successor: &DecisionView,
+    ) -> Result<(), BackendDecisionError> {
+        let old = resolve_root(predecessor_root)?;
+        let new = resolve_root(successor_root)?;
+        let previous = read_registration(&old)?;
+        let registration = read_registration(&new)?;
+        let generation = previous
+            .continuation
+            .as_ref()
+            .map_or(1, |old| old.generation + 1);
+        let owner = predecessor
+            .recorded_owner()?
+            .ok_or(BackendDecisionError::InvalidControl)?;
+        let link = Predecessor {
+            generation,
+            registration_sha256: predecessor.registration_sha256,
+            head: predecessor.acknowledged_head,
+            checkpoint_sha256: predecessor.checkpoint_sha256,
+        };
+        if identity(&previous)? != predecessor.registration_sha256
+            || identity(&registration)? != successor.registration_sha256
+            || registration.continuation.as_ref() != Some(&link)
+            || registration.genesis != successor.acknowledged_head
+            || registration.genesis_epoch_sha256 != owner.recorded_clock_epoch_sha256()
+            || predecessor.authority_sha256 != successor.authority_sha256
+            || registration.authority_sha256 != predecessor.authority_sha256
+            || previous.settings != predecessor.current_writer
+            || registration.settings != predecessor.current_writer
+            || registration.settings != successor.current_writer
+            || successor.checkpoint_sha256 != predecessor.checkpoint_sha256
+        {
+            return Err(BackendDecisionError::InvalidControl);
+        }
+        DecisionLifecycleLedger::verify_live_publication_continuation(
+            &old.join("ledger"),
+            predecessor.acknowledged_head,
+            &owner,
+            &new.join("ledger"),
+            successor.acknowledged_head,
+            successor.registration_sha256,
+            registration
+                .settings
+                .config(registration.authority_sha256)?,
+        )?;
+        Ok(())
+    }
+
+    /// Seal the active, fully acknowledged ledger and transfer the same live
+    /// checkpoint and clock to a registered successor on a blocking worker.
+    pub fn continue_live(
+        self,
+        destination: impl Into<PathBuf>,
+        predecessors: &[PathBuf],
+    ) -> Result<Self, BackendDecisionError> {
+        if self.pending.is_some() {
+            return Err(BackendDecisionError::Busy);
+        }
+        if self.faulted || self.lease_clock_faulted {
+            return Err(BackendDecisionError::NeedsRecovery);
+        }
+        let root = self.root.clone();
+        let clock = self.clock.clone();
+        let settings = self.settings.clone();
+        let registration_sha256 = self.registration_sha256;
+        let head = self.head;
+        let owner = self.owner.clone();
+        self.close_blocking()?;
+
+        let parent =
+            Self::read_snapshot_with_predecessors(root, registration_sha256, head, predecessors)?;
+        if parent.ledger.head() != head
+            || parent.acknowledged_head != head
+            || parent.ledger.owner() != &owner
+        {
+            return Err(BackendDecisionError::InvalidControl);
+        }
+        let successor =
+            Self::continue_snapshot(parent, predecessors, destination.into(), settings.producer)?;
+        if successor.acknowledged_head != successor.registration.genesis
+            || successor.ledger.head() != successor.registration.genesis
+        {
+            return Err(BackendDecisionError::InvalidControl);
+        }
+        let (store, _) = read_anchors(&successor.root, &successor.registration, None)?;
+        let bytes = successor.ledger.stored_bytes();
+        let ledger = successor.ledger.into_live_continuation_writer()?;
+        drop(successor.predecessors);
+        Self::start_writer(successor.root, settings, clock, store, ledger, bytes)
+    }
+
     /// Oldest-to-newest predecessor locations are runtime inputs, never written
     /// into immutable identities. Every retained root and seal is replay-verified.
     pub fn read_snapshot_with_predecessors(
@@ -259,12 +354,21 @@ impl BackendDecision {
         destination: impl Into<PathBuf>,
         producer: DecisionLifecycleProducer,
     ) -> Result<BackendDecisionSnapshot, BackendDecisionError> {
-        let mut parent = Self::read_snapshot_with_predecessors(
+        let parent = Self::read_snapshot_with_predecessors(
             root,
             registration_sha256,
             acknowledged_head,
             predecessors,
         )?;
+        Self::continue_snapshot(parent, predecessors, destination.into(), producer)
+    }
+
+    fn continue_snapshot(
+        mut parent: BackendDecisionSnapshot,
+        predecessors: &[PathBuf],
+        destination: PathBuf,
+        producer: DecisionLifecycleProducer,
+    ) -> Result<BackendDecisionSnapshot, BackendDecisionError> {
         let plan = parent.ledger.plan_continuation(producer)?;
         let mut settings = parent.registration.settings.clone();
         settings.producer = producer;
@@ -288,7 +392,6 @@ impl BackendDecision {
             }),
         };
         let binding = identity(&registration)?;
-        let destination = destination.into();
         let container = destination
             .parent()
             .filter(|path| !path.as_os_str().is_empty())

@@ -3,9 +3,11 @@
 use super::{
     Commit, ContentHash, DECISION_LIFECYCLE_CONTINUATION_SCHEMA, DecisionLifecycleLedger,
     DecisionLifecycleLedgerConfig, DecisionLifecycleLedgerError, DecisionLifecycleLedgerHead,
-    DecisionLifecycleLedgerSnapshot, DecisionLifecycleProducer, Deserialize, FileCommitWriter,
-    ImmutableObjectWriter, LOCK_NAME, MAX_DECISION_LIFECYCLE_JOURNALS, MAX_UNCOMMITTED_TEMPORARIES,
-    Operation, Serialize, check_regular_file, hash, inventory, io, read_commit, resolve_directory,
+    DecisionLifecycleLedgerLimits, DecisionLifecycleLedgerSnapshot, DecisionLifecycleOwner,
+    DecisionLifecycleProducer, Deserialize, FileCommitWriter, ImmutableObjectWriter, LOCK_NAME,
+    MAX_DECISION_LIFECYCLE_JOURNALS, MAX_UNCOMMITTED_TEMPORARIES, Operation, Serialize,
+    check_regular_directory, check_regular_file, hash, inventory, io, name, read_commit,
+    resolve_directory,
 };
 use std::{
     fs::{self, OpenOptions},
@@ -188,23 +190,7 @@ impl DecisionLifecycleLedgerSnapshot {
         }
         let mut config = self.config;
         config.producer = producer;
-        let checkpoint = self.owner.checkpoint_bytes()?;
-        let commit = Commit {
-            schema_version: DECISION_LIFECYCLE_CONTINUATION_SCHEMA.to_owned(),
-            sequence: 1,
-            previous_commit_sha256: None,
-            authority_sha256: config.authority_sha256,
-            evidence_class: config.evidence_class,
-            lifecycle_limits_sha256: hash(&serde_json::to_vec(&config.lifecycle_limits)?),
-            producer,
-            operation: Operation::Continuation {
-                predecessor_head: self.head,
-                predecessor_checkpoint_sha256: hash(&checkpoint),
-            },
-            revisions: Vec::new(),
-            checkpoint: String::from_utf8(checkpoint)
-                .map_err(|_| DecisionLifecycleLedgerError::InvalidData("checkpoint UTF-8"))?,
-        };
+        let commit = continuation_commit(config, self.head, &self.owner)?;
         let head = DecisionLifecycleLedgerHead {
             sequence: 1,
             commit_sha256: hash(&serde_json::to_vec(&commit)?),
@@ -269,6 +255,88 @@ impl DecisionLifecycleLedgerSnapshot {
         self.refresh_continuation()?;
         self.continuation
             .validate(self.head, seal.predecessor_checkpoint_sha256)?;
+        Ok(())
+    }
+}
+
+fn continuation_commit(
+    config: DecisionLifecycleLedgerConfig,
+    predecessor_head: DecisionLifecycleLedgerHead,
+    owner: &DecisionLifecycleOwner,
+) -> Result<Commit, DecisionLifecycleLedgerError> {
+    let checkpoint = owner.checkpoint_bytes()?;
+    Ok(Commit {
+        schema_version: DECISION_LIFECYCLE_CONTINUATION_SCHEMA.to_owned(),
+        sequence: 1,
+        previous_commit_sha256: None,
+        authority_sha256: config.authority_sha256,
+        evidence_class: config.evidence_class,
+        lifecycle_limits_sha256: hash(&serde_json::to_vec(&config.lifecycle_limits)?),
+        producer: config.producer,
+        operation: Operation::Continuation {
+            predecessor_head,
+            predecessor_checkpoint_sha256: hash(&checkpoint),
+        },
+        revisions: Vec::new(),
+        checkpoint: String::from_utf8(checkpoint)
+            .map_err(|_| DecisionLifecycleLedgerError::InvalidData("checkpoint UTF-8"))?,
+    })
+}
+
+impl DecisionLifecycleLedger {
+    /// Stage an already sealed segment and its exact binding to the next registration.
+    pub fn stage_sealed_publication(
+        root: &Path,
+        destination: &Path,
+        head: DecisionLifecycleLedgerHead,
+        limits: DecisionLifecycleLedgerLimits,
+        successor_registration: ContentHash,
+    ) -> Result<(), DecisionLifecycleLedgerError> {
+        let root = resolve_directory(root)?;
+        let destination = resolve_directory(destination)?;
+        let seal = read_seal(&root)?
+            .seal
+            .ok_or(DecisionLifecycleLedgerError::Integrity)?;
+        if seal.predecessor_head != head
+            || seal.successor_registration_sha256 != successor_registration
+        {
+            return Err(DecisionLifecycleLedgerError::Integrity);
+        }
+        Self::stage_published_prefix(&root, &destination, head, limits)?;
+        let controls = destination.join(DIRECTORY);
+        fs::create_dir(&controls)
+            .map_err(|source| io("create staged continuation controls", source))?;
+        let mut writer = ImmutableObjectWriter::create(controls, SEAL_NAME)?;
+        writer.write(&serde_json::to_vec(&seal)?)?;
+        writer.promote()?;
+        Ok(())
+    }
+
+    /// Verify an exact published continuation without acquiring the active writer lock.
+    pub fn verify_live_publication_continuation(
+        predecessor_root: &Path,
+        predecessor_head: DecisionLifecycleLedgerHead,
+        predecessor_owner: &DecisionLifecycleOwner,
+        successor_root: &Path,
+        successor_head: DecisionLifecycleLedgerHead,
+        successor_registration_sha256: ContentHash,
+        config: DecisionLifecycleLedgerConfig,
+    ) -> Result<(), DecisionLifecycleLedgerError> {
+        check_regular_directory(predecessor_root)?;
+        check_regular_directory(successor_root)?;
+        let seal = read_seal(predecessor_root)?;
+        let checkpoint_sha256 = hash(&predecessor_owner.checkpoint_bytes()?);
+        seal.validate(predecessor_head, checkpoint_sha256)?;
+        let seal = seal.seal.ok_or(DecisionLifecycleLedgerError::Integrity)?;
+        let next = read_commit(&successor_root.join(name(1)))?;
+        let expected = continuation_commit(config, predecessor_head, predecessor_owner)?;
+        if seal.successor_head != successor_head
+            || seal.successor_registration_sha256 != successor_registration_sha256
+            || successor_head.commit_sha256 != hash(&next)
+            || next != serde_json::to_vec(&expected)?
+        {
+            return Err(DecisionLifecycleLedgerError::Integrity);
+        }
         Ok(())
     }
 }
