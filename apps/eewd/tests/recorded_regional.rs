@@ -1380,3 +1380,88 @@ fn regional_routing_preserves_existing_natural_station_results() -> Result<(), B
     progress("complete")?;
     Ok(())
 }
+
+#[test]
+#[ignore = "authored receiver capacity audit for channel epochs in one StationXML snapshot"]
+fn source_receiver_epochs_remain_bounded_inside_one_metadata_document() -> Result<(), Box<dyn Error>>
+{
+    use eew_backend::source::live::Publisher;
+
+    const SECONDS: u8 = 87;
+    let root = TempDir::new()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.path())?);
+    let mut ingress = connection("a", storage.root())?.ingress()?;
+    let station = STATIONS[0];
+    let template = regional_fixture::metadata_for_stations(
+        "2000",
+        "authored one-document receiver epochs",
+        [(station, (34.0, -118.0))],
+    );
+    let (prefix, channels) = template.split_once("<Channel ").ok_or("channel prefix")?;
+    let (channels, suffix) = channels.rsplit_once("</Channel>").ok_or("channel suffix")?;
+    let channels = channels.split("</Channel><Channel ").collect::<Vec<_>>();
+    assert_eq!(channels.len(), CHANNELS.len());
+    let date = |seconds: u8| format!("2017-01-10T00:{:02}:{:02}Z", seconds / 60, seconds % 60);
+    let mut xml = prefix.to_owned();
+    for second in 0..SECONDS {
+        let segment = format!(
+            "startDate=\"{}\" endDate=\"{}\"",
+            date(second),
+            date(second + 1)
+        );
+        for template in &channels {
+            xml.push_str("<Channel ");
+            xml.push_str(&template.replacen("startDate=\"2016-01-01T00:00:00Z\"", &segment, 1));
+            xml.push_str("</Channel>");
+        }
+    }
+    xml.push_str(suffix);
+    let document = snapshot(&xml)?;
+    assert_eq!(
+        document.catalog().epochs().len(),
+        usize::from(SECONDS) * CHANNELS.len()
+    );
+
+    let producer = producer()?;
+    let mut native = RegionalStationRuntime::new_with_working_retirement(
+        vec![(SeedLinkStationKey::new("XF", station)?, "a".to_owned())],
+        producer.clone(),
+    )?;
+    let config = serde_json::to_vec(&regional_fixture::source_config())?;
+    let mut source = Publisher::new_regional(
+        &producer,
+        &config,
+        "authored.regional.one_document",
+        clock(0)?.utc.utc(),
+    )?;
+    for second in 0..SECONDS {
+        let cut = clock(u64::from(second) * 1_000_000_000)?;
+        let reading = ManualClock::new(cut.utc, cut.monotonic);
+        for (index, channel) in CHANNELS.iter().enumerate() {
+            let sequence = u64::from(second) * 3 + u64::try_from(index)? + 1;
+            let input = capture(
+                &storage,
+                "a",
+                station,
+                sequence,
+                frame(station, channel, second, sequence, 0)?,
+                "authored-one-document-epochs",
+            )?;
+            let record = Arc::new(ingress.admit_verified(&input, &[&document])?.record);
+            let update = native.ingest("a", record.clone(), &reading)?;
+            assert!(update.failure.is_none(), "{:?}", update.failure);
+            assert!(matches!(
+                update.input_observation.as_ref().map(|o| &o.disposition),
+                Some(eew_core::ComponentInputDisposition::AcceptedPending)
+            ));
+            assert!(update.retired_groups.is_empty());
+            if let Err(error) = source.register(&record, &reading) {
+                return Err(format!(
+                    "{error}; receiver entries {}; sample second {second}; channel {channel}; sequence {sequence}",
+                    source.summary.registered_epochs
+                ).into());
+            }
+        }
+    }
+    Ok(())
+}
