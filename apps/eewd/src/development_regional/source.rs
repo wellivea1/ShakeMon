@@ -393,7 +393,7 @@ impl derived::Track for Source {
         Ok(motion::withdrawals(confirmed, reading, reason)?)
     }
 
-    fn fit_retry_at(&self) -> Option<eew_domain::MonotonicTimestamp> {
+    fn retry_at(&self) -> Option<eew_domain::MonotonicTimestamp> {
         self.publisher
             .fit_retry()
             .map(|retry| retry.retry_at_monotonic)

@@ -381,7 +381,11 @@ impl Publisher {
         let age_due = self
             .next_age
             .is_some_and(|(utc, mono)| now.utc.utc().unix_nanos() >= utc || now.monotonic >= mono);
-        if !changed && !age_due {
+        let unpublished = matches!(
+            self.comparison_budget,
+            ComparisonBudget::RegionalProjection(_)
+        ) && self.active.is_none();
+        if !changed && !age_due && !unpublished {
             return Ok(output);
         }
         let values: Vec<_> = self.inputs.values().map(|(i, _)| i.clone()).collect();
@@ -431,9 +435,20 @@ impl Publisher {
         if evaluation.monotonic < now.monotonic || completed.monotonic < evaluation.monotonic {
             return Err(bad("computation clock, budget or input lease refused"));
         }
-        if completed.monotonic.nanos() - evaluation.monotonic.nanos() > MAX_COMPUTE_NANOS
-            || completed.monotonic >= deadline
-        {
+        if completed.monotonic.nanos() - evaluation.monotonic.nanos() > MAX_COMPUTE_NANOS {
+            return Err(self.resource_refusal("computation clock, budget or input lease refused"));
+        }
+        if completed.monotonic >= deadline {
+            if matches!(
+                self.comparison_budget,
+                ComparisonBudget::RegionalProjection(_)
+            ) {
+                return Err(crate::BackendError::DevelopmentDirectMotionLeaseExpired {
+                    checked: now,
+                    completed,
+                    expiry: deadline,
+                });
+            }
             return Err(self.resource_refusal("computation clock, budget or input lease refused"));
         }
         let remaining =
@@ -531,6 +546,13 @@ impl Publisher {
     }
 
     pub fn retire_withdrawn(&mut self) -> Result<(), crate::BackendError> {
+        self.retire_projection()?;
+        self.inputs.clear();
+        self.invalidated = false;
+        Ok(())
+    }
+
+    fn retire_projection(&mut self) -> Result<(), crate::BackendError> {
         if self.active.is_some() {
             self.episode = self
                 .episode
@@ -538,10 +560,39 @@ impl Publisher {
                 .ok_or_else(|| bad("episode exhausted"))?;
         }
         self.active = None;
-        self.inputs.clear();
         self.next_age = None;
-        self.invalidated = false;
         Ok(())
+    }
+
+    /// Retire an unpublished regional grid and close only the previously admitted heads.
+    /// Still-leased station inputs remain available for a new projection.
+    pub fn recover_regional_publication_lease(
+        &mut self,
+        confirmed: &[ProductEnvelope],
+        now: ClockReading,
+        reason: &str,
+    ) -> Result<(Vec<ProductEnvelope>, bool), crate::BackendError> {
+        if !matches!(
+            self.comparison_budget,
+            ComparisonBudget::RegionalProjection(_)
+        ) {
+            return Err(bad(
+                "regional projection recovery requires a regional publisher",
+            ));
+        }
+        if self.last_monotonic.is_some_and(|last| now.monotonic < last) {
+            return Err(bad("recovery clock regressed"));
+        }
+        let withdrawals = super::motion::withdrawals(confirmed, now, reason)?;
+        self.retire_projection()?;
+        self.inputs
+            .retain(|_, (_, deadline)| now.monotonic < *deadline);
+        self.last_monotonic = Some(now.monotonic);
+        self.summary.expiry_products = self
+            .summary
+            .expiry_products
+            .saturating_add(withdrawals.len() as u64);
+        Ok((withdrawals, !self.inputs.is_empty()))
     }
 
     pub fn invalidate(&mut self) {
@@ -1016,6 +1067,93 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .ok_or(ClockError::Overflow)
+        }
+    }
+
+    #[test]
+    fn regional_lease_recovery_expires_only_admitted_grids_and_retains_fresh_inputs() {
+        for missed_during_computation in [false, true] {
+            let (template, parent) = fixture(60_000_000_000);
+            let mut publisher = Publisher::new_regional_working(
+                &parent.producer,
+                template.original_config(),
+                ContentHash::from_bytes([3; 32]),
+                UtcTimestamp::from_unix_nanos(0).unwrap(),
+                &"e".repeat(64),
+                16,
+            )
+            .unwrap();
+            let confirmed = publisher
+                .update(
+                    std::slice::from_ref(&parent),
+                    &clock(20_000_000, 20_000_000),
+                )
+                .unwrap();
+            let fresh_at = clock(10_000_000_000, 10_000_000_000).now().unwrap();
+            let mut fresh = parent;
+            fresh.product_id = OpaqueId::new("product_id", "motion.second").unwrap();
+            fresh.payload["observation_id"] = serde_json::json!("motion.second");
+            fresh.payload["station_id"] = serde_json::json!("XF.SECOND.00");
+            fresh.payload["available_at_utc"] = serde_json::to_value(fresh_at.utc.utc()).unwrap();
+            fresh.payload["motion_processing_completed"] = serde_json::to_value(fresh_at).unwrap();
+            fresh.created_utc = ProtocolTimestamp::from_utc(fresh_at.utc.utc());
+            fresh.effective_utc = fresh.created_utc;
+            fresh.expiry_utc = Some(ProtocolTimestamp::from_utc(
+                UtcTimestamp::from_unix_nanos(40_000_000_000).unwrap(),
+            ));
+            let before = clock(30_019_999_999, 30_019_999_999).now().unwrap();
+            let expiry = clock(30_020_000_000, 30_020_000_000).now().unwrap();
+            if missed_during_computation {
+                let stepped = ScriptedClock(Mutex::new([before, before, expiry].into()));
+                assert_eq!(
+                    publisher.update_measured(&[fresh], &stepped),
+                    Err(crate::BackendError::DevelopmentDirectMotionLeaseExpired {
+                        checked: before,
+                        completed: expiry,
+                        expiry: expiry.monotonic,
+                    })
+                );
+            } else {
+                let stepped = ScriptedClock(Mutex::new([before; 3].into()));
+                let tentative = publisher.update(&[fresh], &stepped).unwrap();
+                assert_eq!(tentative.len(), 2);
+                assert!(tentative.iter().all(|product| product.revision.get() == 2));
+            }
+
+            let (withdrawn, retry) = publisher
+                .recover_regional_publication_lease(&confirmed, expiry, "authored lease race")
+                .unwrap();
+            assert!(retry);
+            assert_eq!(withdrawn.len(), 2);
+            for product in &withdrawn {
+                let prior = confirmed
+                    .iter()
+                    .find(|prior| product.product_id == prior.product_id)
+                    .unwrap();
+                assert_eq!(product.lifecycle, Lifecycle::Expired);
+                assert_eq!(product.revision, prior.revision.next().unwrap());
+                assert_eq!(product.payload, prior.payload);
+            }
+            let resumed = publisher
+                .update(&[], &clock(30_020_000_000, 30_020_000_000))
+                .unwrap();
+            assert_eq!(resumed.len(), 2);
+            for product in resumed {
+                assert!(
+                    confirmed
+                        .iter()
+                        .all(|prior| prior.product_id != product.product_id)
+                );
+                assert_eq!(product.lifecycle, Lifecycle::Active);
+                assert_eq!(product.revision.get(), 1);
+                let grid: DirectMotionNowcast = serde_json::from_value(product.payload).unwrap();
+                assert_eq!(grid.inputs.len(), 1);
+                assert_eq!(grid.inputs[0].motion.observation_id, "motion.second");
+                assert_eq!(
+                    grid.live_timing.unwrap().expiry_monotonic,
+                    MonotonicTimestamp::from_nanos(40_000_000_000)
+                );
+            }
         }
     }
 

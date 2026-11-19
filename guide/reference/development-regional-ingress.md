@@ -196,6 +196,17 @@ order. An idle update has a null batch digest. Active fields retain their
 evaluation and completion readings in `live_timing`. Together these values
 support exact projection replay from the retained station batches.
 
+A grid whose input lease expires during calculation or at admission is
+withheld. Its journal row records `publication_lease_missed` with the boundary,
+the lease expiry, and the clock reading that observed it. The same row
+withdraws any previously admitted grids in the next revision. The worker
+prunes expired station inputs and can reproject using inputs still within
+their original leases, including during a quiet interval. Stopped policy
+replay verifies the recorded lease boundary and withdrawals. An empty
+withdrawal row records the miss without submitting an additional policy
+input. The result counts these rows in `recovered_publication_leases` when
+present.
+
 Set `verified_direct_motion_interval_millis` in a live regional descriptor to
 collect several station batches for one projection. Use a value from 1
 through 500. The interval starts when the collector dequeues the first batch.
