@@ -899,6 +899,9 @@ impl StationWorker {
             .failure
             .as_ref()
             .map(|_| source::Reset::StationProcessingFailed);
+        if reset.is_some() {
+            self.offered_receiver_epochs.clear();
+        }
         let record = record.filter(|record| {
             if source.failed()
                 || update.failure.is_some()
@@ -979,7 +982,6 @@ impl StationWorker {
         state.selected_transport_loss = None;
         if selected {
             self.selected.clone_from(next);
-            self.offered_receiver_epochs.clear();
             state.selected = true;
             self.observed_generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
             standby.proved_generation = Some(standby::ProofGeneration {
@@ -1005,6 +1007,7 @@ impl StationWorker {
         }
         if generation != self.observed_generation {
             self.clear_grant_tails();
+            self.offered_receiver_epochs.clear();
             self.activity.enter(StationStage::Resetting);
             if self.station_motion {
                 let withdrawals = self.runtime.withdraw_connection_motion(

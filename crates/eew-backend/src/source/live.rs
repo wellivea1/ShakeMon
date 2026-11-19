@@ -1040,7 +1040,8 @@ impl Publisher {
     }
 
     /// Closes hypotheses that used the specified stations and clears their
-    /// pending candidate contexts before they can contribute new admitted input.
+    /// pending candidate contexts. Regional receiver epochs require a new
+    /// verified admission after the station generation changes.
     pub fn reset_stations(
         &mut self,
         stations: &[SeedLinkStationKey],
@@ -1524,6 +1525,14 @@ impl Publisher {
                 stream.network == station.network() && stream.station == station.station()
             })
         });
+        self.epochs.retain(|_, epoch| {
+            epoch.regional_group.as_ref().is_none_or(|group| {
+                !stations.iter().any(|station| {
+                    group.network() == station.network() && group.station() == station.station()
+                })
+            })
+        });
+        self.summary.registered_epochs = self.epochs.len();
         Ok(())
     }
 

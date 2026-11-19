@@ -3313,7 +3313,7 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
 }
 
 #[tokio::test]
-async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wire()
+async fn regional_source_retires_receiver_groups_and_repins_after_reconnect()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -3344,6 +3344,11 @@ async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wir
 
     let packets = frames(&STATIONS[..1], 2)?;
     let late = frame(STATIONS[0], "HHZ", 0, 7, 0)?;
+    let after_reconnect = CHANNELS
+        .iter()
+        .enumerate()
+        .map(|(index, channel)| frame(STATIONS[0], channel, 2, 8 + u64::try_from(index)?, 0))
+        .collect::<Result<Vec<_>, _>>()?;
     let journal = root.path().join("runs/a/regional.jsonl");
     let observed = journal.clone();
     let (stop, shutdown) = watch::channel(false);
@@ -3357,11 +3362,27 @@ async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wir
         for packet in &packets[3..] {
             stream.write_all(packet).await?;
         }
-        stream.write_all(&late).await?;
-        StationDeliveryProgress::default()
-            .wait(&observed, 7)
-            .await?;
+        let mut progress = StationDeliveryProgress::default();
+        progress.wait(&observed, 6).await?;
+        stream.shutdown().await?;
+        let (mut resumed, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(4), listener.accept()).await??;
+        negotiate(&mut resumed).await?;
+        resumed.write_all(&late).await?;
+        for packet in after_reconnect {
+            resumed.write_all(&packet).await?;
+        }
+        progress.wait(&observed, 10).await?;
         stop.send_replace(true);
+        let mut unexpected = [0];
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            resumed.read(&mut unexpected),
+        )
+        .await??;
+        if closed != 0 {
+            return Err("reconnected source fixture emitted unexpected bytes".into());
+        }
         Ok::<_, PeerError>(())
     });
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
@@ -3381,7 +3402,8 @@ async fn regional_source_uses_closed_receiver_groups_and_withholds_exact_old_wir
     peer.await?.map_err(|e| e.to_string())?;
     let source = &result["verified_source"];
     assert_eq!(result["status"], "stopped", "{result:#}");
-    assert_eq!(result["connections"][0]["read_back_verified_records"], 7);
+    assert_eq!(result["connections"][0]["read_back_verified_records"], 10);
+    assert_eq!(result["stations"][0]["counters"]["generation_resets"], 1);
     assert_eq!(source["processing"]["registered_epochs"], 3);
     assert_eq!(source["journal_terminal_state"], "closed");
     assert_eq!(source["refused_batches"], 0);
@@ -6472,7 +6494,8 @@ async fn run_daemon_case(
         );
         assert_eq!(configured_source["refused_batches"], 0);
         assert_eq!(configured_source["unprocessed_accepted_batches"], 0);
-        assert_eq!(configured_source["processing"]["registered_epochs"], 18);
+        // Only the unaffected connection still has current receiver epochs.
+        assert_eq!(configured_source["processing"]["registered_epochs"], 9);
         assert_eq!(configured_source["processing"]["source"]["births"], 0);
         assert!(
             root.path()
