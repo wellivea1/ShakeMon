@@ -969,6 +969,18 @@ the recovered ledger and the registered retirement digest before signing.
 A resumed observer can authenticate the next cut under its original declaration. To observe the new authority, use
 the new declaration with the ordinary relay command.
 
+For newly produced /2 clock retirements, the terminal cut also signs the
+successor declaration. Start its ordinary relay at a local endpoint selected
+by the operator. Add `--follow-regional-successor SUCCESSOR_ENDPOINT` to
+`eewctl decision receive-shadow` on the predecessor endpoint. Use the same
+pinned signer for both relays and allow at least two sessions and two updates.
+The receiver first adopts the terminal retirement cut, then authenticates the
+signed successor declaration and a distinct decision authority in a fresh
+session. Earlier /1 retirements keep their original signed cut. Following
+consumes one handoff per invocation. The transcript records the two scopes
+and can be reverified after an interruption. Resume at the successor endpoint
+after the transcript has adopted the new declaration.
+
 Use `eewctl decision receive-shadow --endpoint LOCAL_ENDPOINT --trusted-key
 PUBLIC_KEY_HEX --output NEW_TRANSCRIPT.jsonl` from an independent process.
 Set `--maximum-updates` to observe advancing cuts after the initial snapshot.

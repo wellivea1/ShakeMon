@@ -1,8 +1,8 @@
 //! Clock-free recovery of the last cut from an externally pinned interrupted transcript.
 
 use super::{
-    DEFAULT_MAX_FRAME_BYTES, LastCut, MAX_CONSECUTIVE_RETRIES, MAX_SESSIONS, MAX_TRANSCRIPT_BYTES,
-    SessionReducer, acknowledged_decision_cut, decision_cut,
+    DEFAULT_MAX_FRAME_BYTES, LINKED_SUCCESSOR, LastCut, MAX_CONSECUTIVE_RETRIES, MAX_SESSIONS,
+    MAX_TRANSCRIPT_BYTES, SessionReducer, acknowledged_decision_cut, decision_cut,
 };
 use anyhow::{Context, Result, bail, ensure};
 use eew_domain::MonotonicTimestamp;
@@ -30,6 +30,8 @@ const MAX_ROW_BYTES: u64 = 4 * DEFAULT_MAX_FRAME_BYTES as u64 + 65_536;
 enum Entry {
     ReceiverStarted {
         trusted_public_key: String,
+        #[serde(default)]
+        follow_regional_successor: bool,
     },
     SessionRequest {
         session: u32,
@@ -88,6 +90,8 @@ struct Prefix {
     active: Option<Session>,
     last: Option<LastCut>,
     signed_messages: u64,
+    follow_successor: bool,
+    successor_followed: bool,
 }
 
 impl Prefix {
@@ -107,12 +111,16 @@ impl Prefix {
             "interrupted transcript has no receiver header"
         );
         match entry {
-            Entry::ReceiverStarted { trusted_public_key } => {
+            Entry::ReceiverStarted {
+                trusted_public_key,
+                follow_regional_successor,
+            } => {
                 ensure!(
                     !self.started && &TrustedBackendKey::from_hex(&trusted_public_key)? == key,
                     "prior receiver key pin mismatch or repeated receiver header"
                 );
                 self.started = true;
+                self.follow_successor = follow_regional_successor;
             }
             Entry::SessionRequest { session, request } => {
                 ensure!(
@@ -153,7 +161,15 @@ impl Prefix {
                 adopted,
                 logical_sequence,
             } => {
-                let declaration = self.last.as_ref().and_then(|cut| cut.regional_declaration);
+                let successor = self.last.as_ref().and_then(|cut| {
+                    if self.follow_successor && !self.successor_followed {
+                        cut.successor_declaration
+                    } else {
+                        None
+                    }
+                });
+                let declaration = successor
+                    .or_else(|| self.last.as_ref().and_then(|cut| cut.regional_declaration));
                 let active = self.session(session)?;
                 let receipt = ReceiveClock {
                     utc: receipt_utc,
@@ -190,10 +206,14 @@ impl Prefix {
                         cut.regional_declaration.is_some(),
                         "prior signed state has no regional declaration"
                     );
-                    cut.relation(
+                    let relation = cut.relation(
                         self.last.as_ref(),
                         matches!(*message, LogicalMessage::Snapshot(_)),
+                        successor,
                     )?;
+                    if relation == LINKED_SUCCESSOR {
+                        self.successor_followed = true;
+                    }
                     self.last = Some(cut);
                 }
                 self.signed_messages += 1;
