@@ -920,10 +920,17 @@ impl StationWorker {
                 .insert(epoch.source().canonical().to_owned(), witness)
                 != Some(witness)
         });
+        let receiver = record.map(|record| {
+            let prior_finalized = update
+                .input_observation
+                .as_ref()
+                .and_then(|input| input.prior_finalized_start_utc);
+            (record, prior_finalized)
+        });
         source::offer(
             source,
             &self.key,
-            record,
+            receiver,
             &update.products,
             &update.retired_groups,
             reset,

@@ -3431,6 +3431,135 @@ async fn regional_source_retires_receiver_groups_and_repins_after_reconnect()
 }
 
 #[tokio::test]
+async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socket()
+-> Result<(), Box<dyn Error>> {
+    const SECONDS: u8 = 87;
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let path = descriptor(root.path(), port, port)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    for key in ["connections", "stations"] {
+        config[key].as_array_mut().ok_or(key)?.truncate(1);
+    }
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .ok_or("connection profiles")?
+        .truncate(1);
+
+    let xml = regional_fixture::metadata_with_triplet_epochs(STATIONS[0], SECONDS)?;
+    fs::write(root.path().join("metadata.xml"), &xml)?;
+    config["metadata"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
+    let source_config = root.path().join("source.json");
+    let source_bytes = serde_json::to_vec(&regional_fixture::source_config())?;
+    fs::write(&source_config, &source_bytes)?;
+    config["verified_source"] = json!({
+        "path": source_config, "sha256": format!("{:x}", Sha256::digest(&source_bytes)),
+        "authority": "authored.regional.receiver-one-document",
+    });
+    let triplet = ["Z", "N", "E"].map(|axis| format!("FDSN:XF_{}_00_H_H_{axis}", STATIONS[0]));
+    config["verified_station_assembly"] = json!({
+        "maximum_wait_nanos": 500_000_000_u64,
+        "release": "precision_aligned_triplet_or_deadline",
+        "triplets": [triplet],
+    });
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    for (old, new) in [
+        ("max_records = 18", "max_records = 270"),
+        ("max_file_count = 64", "max_file_count = 1024"),
+        (
+            "max_original_payload_bytes = 32768",
+            "max_original_payload_bytes = 1048576",
+        ),
+        (
+            "max_finalized_bytes = 1048576",
+            "max_finalized_bytes = 4194304",
+        ),
+        ("max_duration_millis = 5000", "max_duration_millis = 60000"),
+    ] {
+        replace_profile_limits(&path, old, new)?;
+    }
+    let packets = frames(&STATIONS[..1], SECONDS)?;
+    let count = packets.len();
+    let old = frame(STATIONS[0], CHANNELS[0], 0, u64::try_from(count)? + 1, 0)?;
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let observed = journal.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream).await?;
+        let mut progress = StationDeliveryProgress::default();
+        for (second, triplet) in packets.chunks_exact(CHANNELS.len()).enumerate() {
+            for packet in triplet {
+                stream.write_all(packet).await?;
+            }
+            progress
+                .wait(&observed, (second + 1) * CHANNELS.len())
+                .await?;
+        }
+        stream.write_all(&old).await?;
+        progress.wait(&observed, count + 1).await?;
+        stop.send_replace(true);
+        let mut buffer = [0];
+        if tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buffer))
+            .await??
+            != 0
+        {
+            return Err("unexpected bytes during receiver capacity shutdown".into());
+        }
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        Arc::new(SystemClock::new()),
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    if let Err(error) = peer.await? {
+        return Err(format!(
+            "{error}; connections {}; stations {}; source {}; authority {}",
+            result["connections"],
+            result["stations"],
+            result["verified_source"],
+            result["authority_failure"]
+        )
+        .into());
+    }
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(
+        result["connections"][0]["read_back_verified_records"],
+        count + 1
+    );
+    let source = &result["verified_source"];
+    assert_eq!(source["journal_terminal_state"], "closed", "{source:#}");
+    assert!(source["failure"].is_null(), "{source:#}");
+    assert_eq!(source["refused_batches"], 0);
+    assert_eq!(source["unprocessed_accepted_batches"], 0);
+    assert_eq!(
+        source["processing"]["registered_epochs"],
+        32 * CHANNELS.len()
+    );
+    let rows = fs::read_to_string(journal)?;
+    let late = rows
+        .lines()
+        .filter_map(|row| serde_json::from_str::<Value>(row).ok())
+        .find(|row| row["normalization"]["transport_sequence"] == count + 1)
+        .ok_or("late waveform row")?;
+    assert_eq!(
+        late["input_observation"]["disposition"]["disposition"],
+        "late"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "explicit sustained authored six-station source fit through the regional transport"]
 async fn verified_regional_source_consumes_original_picks_and_closes_on_loss()
 -> Result<(), Box<dyn Error>> {

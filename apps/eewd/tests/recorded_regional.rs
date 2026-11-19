@@ -1380,3 +1380,117 @@ fn regional_routing_preserves_existing_natural_station_results() -> Result<(), B
     progress("complete")?;
     Ok(())
 }
+
+#[test]
+fn source_receiver_epochs_remain_bounded_inside_one_metadata_document() -> Result<(), Box<dyn Error>>
+{
+    use eew_backend::source::live::Publisher;
+
+    const SECONDS: u8 = 87;
+    let root = TempDir::new()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.path())?);
+    let mut ingress = connection("a", storage.root())?.ingress()?;
+    let station = STATIONS[0];
+    let xml = regional_fixture::metadata_with_triplet_epochs(station, SECONDS)?;
+    let document = snapshot(&xml)?;
+    assert_eq!(
+        document.catalog().epochs().len(),
+        usize::from(SECONDS) * CHANNELS.len()
+    );
+
+    let producer = producer()?;
+    let mut native = RegionalStationRuntime::new_with_working_retirement(
+        vec![(SeedLinkStationKey::new("XF", station)?, "a".to_owned())],
+        producer.clone(),
+    )?;
+    let config = serde_json::to_vec(&regional_fixture::source_config())?;
+    let mut source = Publisher::new_regional(
+        &producer,
+        &config,
+        "authored.regional.one_document",
+        clock(0)?.utc.utc(),
+    )?;
+    for second in 0..SECONDS {
+        let cut = clock(u64::from(second) * 1_000_000_000)?;
+        let reading = ManualClock::new(cut.utc, cut.monotonic);
+        let source_utc = match second {
+            10 => clock(130_000_000_000)?.utc,
+            32 => clock(17_000_000_000)?.utc,
+            _ => cut.utc,
+        };
+        let source_clock = ManualClock::new(source_utc, cut.monotonic);
+        for (index, channel) in CHANNELS.iter().enumerate() {
+            let sequence = u64::from(second) * 3 + u64::try_from(index)? + 1;
+            let input = capture(
+                &storage,
+                "a",
+                station,
+                sequence,
+                frame(station, channel, second, sequence, 0)?,
+                "authored-one-document-epochs",
+            )?;
+            let record = Arc::new(ingress.admit_verified(&input, &[&document])?.record);
+            let update = native.ingest("a", record.clone(), &reading)?;
+            assert!(update.failure.is_none(), "{:?}", update.failure);
+            assert!(matches!(
+                update.input_observation.as_ref().map(|o| &o.disposition),
+                Some(eew_core::ComponentInputDisposition::AcceptedPending)
+            ));
+            assert!(update.retired_groups.is_empty());
+            let observation = update
+                .input_observation
+                .ok_or("accepted sample observation")?;
+            let preceding = second
+                .checked_sub(1)
+                .map(|s| clock(u64::from(s) * 1_000_000_000));
+            assert_eq!(
+                observation.prior_finalized_start_utc,
+                preceding.transpose()?.map(|reading| reading.utc.utc())
+            );
+            source.register_with_finalized_progress(
+                &record,
+                observation.prior_finalized_start_utc,
+                &source_clock,
+            )?;
+        }
+        // The preceding waveform cut is one second behind the incoming epoch.
+        // A forward UTC jump alone keeps the sample horizon intact, and a
+        // backward UTC jump defers reclamation until both clocks agree.
+        let retained_seconds = if second == 32 {
+            33
+        } else {
+            (second + 1).min(32)
+        };
+        assert_eq!(
+            source.summary.registered_epochs,
+            usize::from(retained_seconds) * CHANNELS.len()
+        );
+    }
+
+    let sequence = u64::from(SECONDS) * 3 + 1;
+    let old = capture(
+        &storage,
+        "a",
+        station,
+        sequence,
+        frame(station, CHANNELS[0], 0, sequence, 0)?,
+        "authored-one-document-epochs",
+    )?;
+    let old = Arc::new(ingress.admit_verified(&old, &[&document])?.record);
+    let late_clock = ManualClock::new(
+        clock(0)?.utc,
+        clock(u64::from(SECONDS) * 1_000_000_000)?.monotonic,
+    );
+    let update = native.ingest("a", old, &late_clock)?;
+    assert!(update.failure.is_none());
+    assert!(update.products.is_empty());
+    assert!(matches!(
+        update
+            .input_observation
+            .as_ref()
+            .map(|observation| &observation.disposition),
+        Some(eew_core::ComponentInputDisposition::Late { .. })
+    ));
+    assert_eq!(source.summary.registered_epochs, 32 * CHANNELS.len());
+    Ok(())
+}

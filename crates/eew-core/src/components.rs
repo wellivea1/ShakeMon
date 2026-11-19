@@ -755,6 +755,9 @@ pub struct ComponentInputObservation {
     /// late or duplicate record already has its own disposition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_prefix: Option<ClosedComponentPrefix>,
+    /// Prior finalized sample start used in this accepted record's lateness check.
+    #[serde(skip)]
+    pub prior_finalized_start_utc: Option<UtcTimestamp>,
 }
 
 /// Why an assembled interval was emitted.
@@ -1831,6 +1834,7 @@ impl ComponentAssembler {
                     record_start_utc,
                     disposition: ComponentInputDisposition::OutsideDeclaredTriplet,
                     closed_prefix: None,
+                    prior_finalized_start_utc: None,
                 },
                 emitted,
             });
@@ -1848,6 +1852,7 @@ impl ComponentAssembler {
                     record_start_utc,
                     disposition: ComponentInputDisposition::Duplicate,
                     closed_prefix: None,
+                    prior_finalized_start_utc: None,
                 },
                 emitted,
             });
@@ -1908,6 +1913,7 @@ impl ComponentAssembler {
                     canonical_source,
                     record_start_utc,
                     closed_prefix: None,
+                    prior_finalized_start_utc: None,
                     disposition: ComponentInputDisposition::Late {
                         finalized_through_start_utc: finalized
                             .map(|window| window.selected_start_utc)
@@ -2049,6 +2055,7 @@ impl ComponentAssembler {
                 record_start_utc,
                 disposition: ComponentInputDisposition::AcceptedPending,
                 closed_prefix,
+                prior_finalized_start_utc: finalized.map(|window| window.selected_start_utc),
             },
             emitted,
         })
@@ -6282,7 +6289,16 @@ mod tests {
         let actual = restarted.ingest(&future, MonotonicTimestamp::from_nanos(1))?;
         let mut fresh = ComponentAssembler::new(config);
         let expected = fresh.ingest(&future, MonotonicTimestamp::from_nanos(1))?;
-        assert_eq!(actual, expected);
+        assert_eq!(actual.emitted(), expected.emitted());
+        assert_eq!(
+            serde_json::to_value(actual.observation())?,
+            serde_json::to_value(expected.observation())?
+        );
+        assert_eq!(
+            actual.observation().prior_finalized_start_utc,
+            Some(progress[0].finalized_through_start_utc)
+        );
+        assert_eq!(expected.observation().prior_finalized_start_utc, None);
         assert!(!actual.emitted().is_empty());
         assert_eq!(restarted.statistics().late_records, 1);
         Ok(())
