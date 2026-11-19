@@ -1,13 +1,17 @@
 //! Finite, one-site diagnostic policy over original journal-admitted host-clock grids.
+mod inbox;
 mod replay;
+#[cfg(test)]
+mod tests;
+pub(super) use inbox::Inbox;
 pub use replay::replay_observed_policy;
 
-use super::{AuthorityClock, derived, nowcast};
+use super::{AuthorityClock, derived};
 use crate::{
     recorded_regional::read_bounded,
     regional_policy_publication::{
-        EPOCHED_OBSERVED_POLICY, LEGACY_OBSERVED_POLICY, MAX_CUTS_PER_EPOCH, PublicationEpochs,
-        recovery,
+        EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
+        MAX_CUTS_PER_EPOCH, PublicationEpochs, recovery,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -31,7 +35,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
-        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -161,6 +164,7 @@ struct Worker {
     last_parent: Option<ContentHash>,
     revisions: usize,
     processed_batches: u64,
+    omitted_grid_batches: u64,
     terminal: Arc<AtomicU8>,
     status: Arc<derived::Status>,
 }
@@ -266,6 +270,7 @@ impl Worker {
             last_parent: None,
             revisions: 0,
             processed_batches: 0,
+            omitted_grid_batches: 0,
             terminal: Arc::new(AtomicU8::new(UPSTREAM_PENDING)),
             status,
         };
@@ -298,6 +303,7 @@ impl Worker {
         trigger: &str,
         parents: &[ProductEnvelope],
         admitted: Option<ClockReading>,
+        gap: Option<GridInputGap>,
     ) -> Result<bool> {
         let ordinal = self.ordinal + 1;
         let maximum = self
@@ -373,14 +379,18 @@ impl Worker {
             view.data.is_some(),
             "policy checkpoint exceeds publication bound"
         );
-        let bytes = serde_json::to_vec(&json!({
+        let mut cut = json!({
             "schema_version":"eew.development-regional.observed-policy-cut/2","authority":self.authority,
             "ordinal":ordinal,"previous_cut_sha256":self.previous,"trigger":trigger,
             "grid_admission_clock":admitted,"evaluation_clock":reading,"policy_sha256":self.policy.policy_sha256().to_hex(),
             "decision_check_clock":decision_check_clock,"acknowledgement_observed_clock":acknowledgement_observed_clock,
             "evaluation_sha256":evaluation_hash.to_hex(),"reference_payload_sha256":reference_hash.to_hex(),
             "decision_view":view,"decision_revisions":revisions,"warning_capability":false
-        }))?;
+        });
+        if let Some(gap) = gap {
+            cut["grid_input_gap"] = serde_json::to_value(gap)?;
+        }
+        let bytes = serde_json::to_vec(&cut)?;
         self.cut_store()
             .write(&format!("cut-{ordinal:08}.json"), &bytes, false)?;
         self.previous = Some(digest(&bytes).to_hex());
@@ -388,38 +398,40 @@ impl Worker {
         self.revisions += revisions.len();
         Ok(retry_grid)
     }
-    fn process(
-        &mut self,
-        inputs: &mpsc::Receiver<derived::Batch<Vec<ProductEnvelope>>>,
-    ) -> Result<&'static str> {
+    fn process(&mut self, inputs: &Inbox) -> Result<&'static str> {
         loop {
             let at = self.clock.now()?;
             if self.due(at) {
-                self.cut("lease_expiry", &[], None)?;
+                self.cut("lease_expiry", &[], None, None)?;
             }
             if self.upstream_lost() {
-                self.cut("upstream_lost", &[], None)?;
+                self.cut("upstream_lost", &[], None, None)?;
                 return Ok("upstream_lost");
             }
             // The coordinator sets the terminal reason after the upstream writer
-            // finishes. Drain accepted FIFO work before publishing a normal closure.
-            match inputs.recv_timeout(Duration::from_millis(10)) {
-                Ok(batch) => {
-                    if self.cut("grid", &batch.work, Some(batch.offered_at))?
+            // finishes. Drain accepted work before publishing a normal closure.
+            match inputs.receive(&self.terminal)? {
+                inbox::Work::Grid(batch) => {
+                    if self.cut("grid", &batch.parents, Some(batch.offered_at), None)?
                         && !self.upstream_lost()
                     {
-                        self.cut("grid", &batch.work, Some(batch.offered_at))?;
+                        self.cut("grid", &batch.parents, Some(batch.offered_at), None)?;
                     }
                     self.processed_batches += 1;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                inbox::Work::Gap(gap) => {
+                    gap.end()?;
+                    self.cut(GRID_INPUT_GAP_TRIGGER, &[], None, Some(gap))?;
+                    self.omitted_grid_batches += gap.omitted_grids;
+                }
+                inbox::Work::Idle => {}
+                inbox::Work::End => {
                     let trigger = if self.terminal.load(Ordering::Acquire) == UPSTREAM_CLOSED {
                         "upstream_closed"
                     } else {
                         "upstream_lost"
                     };
-                    self.cut(trigger, &[], None)?;
+                    self.cut(trigger, &[], None, None)?;
                     return Ok(trigger);
                 }
             }
@@ -530,7 +542,7 @@ pub(super) fn policy_command(
 }
 
 pub(super) struct Run {
-    pub dispatch: nowcast::Dispatch,
+    pub(super) dispatch: Arc<Inbox>,
     terminal: Arc<AtomicU8>,
     done: oneshot::Receiver<Value>,
     pub declaration: Value,
@@ -544,7 +556,7 @@ impl Run {
         clock: Arc<AuthorityClock>,
         predecessor: Option<recovery::Predecessor>,
     ) -> Result<Self> {
-        let (dispatch, inputs) = derived::Dispatch::channel("observed-policy", clock.clone());
+        let dispatch = Arc::new(Inbox::new(clock.clone()));
         let origin = PolicyOrigin {
             authority: &configuration.authority,
             original: &configuration.original,
@@ -584,11 +596,12 @@ impl Run {
         } else {
             None
         };
-        worker.cut("started", &[], None)?;
+        worker.cut("started", &[], None, None)?;
         if let (Some(predecessor), Some(hash)) = (predecessor, recovery_hash) {
             predecessor.register_retirement(hash)?;
         }
         let (send, done) = oneshot::channel();
+        let inputs = dispatch.clone();
         thread::Builder::new()
             .name("eew-regional-observed-policy".into())
             .spawn(move || {
@@ -606,6 +619,9 @@ impl Run {
                     "last_cut_sha256": worker.previous, "publication_bytes": bytes,
                     "warning_capability": false
                 });
+                if worker.omitted_grid_batches > 0 {
+                    summary["omitted_grid_batches"] = json!(worker.omitted_grid_batches);
+                }
                 if let Some(hash) = recovery_hash {
                     summary["clock_recovery_sha256"] = json!(hash.to_hex());
                 }
@@ -621,7 +637,7 @@ impl Run {
             declaration,
         })
     }
-    pub async fn finish(self, closed: bool) -> Value {
+    pub async fn finish(mut self, closed: bool) -> Value {
         self.terminal.store(
             if closed {
                 UPSTREAM_CLOSED
@@ -630,22 +646,43 @@ impl Run {
             },
             Ordering::Release,
         );
-        let (accepted, refused) = self.dispatch.counts();
-        drop(self.dispatch);
-        match tokio::time::timeout(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, self.done).await {
+        let counts = self.dispatch.counts();
+        self.dispatch.wake();
+        match tokio::time::timeout(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, &mut self.done).await {
             Ok(Ok(mut summary)) => {
-                summary["accepted_batches"] = json!(accepted);
-                summary["refused_batches"] = json!(refused);
-                summary["unprocessed_accepted_batches"] = json!(
-                    summary["processed_batches"]
-                        .as_u64()
-                        .map(|n| accepted.saturating_sub(n))
-                );
+                summary["accepted_batches"] = json!(counts.accepted);
+                summary["refused_batches"] = json!(counts.refused);
+                if counts.discarded_accepted > 0 {
+                    summary["discarded_accepted_batches"] = json!(counts.discarded_accepted);
+                }
+                summary["unprocessed_accepted_batches"] =
+                    json!(summary["processed_batches"].as_u64().map(|n| {
+                        counts
+                            .accepted
+                            .saturating_sub(n + counts.discarded_accepted)
+                    }));
                 summary
             }
             _ => {
                 json!({"terminal":"unconfirmed","failure":"policy completion outcome unknown","warning_capability":false})
             }
+        }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if self
+            .terminal
+            .compare_exchange(
+                UPSTREAM_PENDING,
+                UPSTREAM_LOST,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.dispatch.wake();
         }
     }
 }

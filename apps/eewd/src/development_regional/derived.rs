@@ -26,13 +26,13 @@ use super::{
     journal_segments, start_selected_journal,
 };
 
-const TASKS: usize = 16;
+pub(super) const TASKS: usize = 16;
 pub(super) const MAX_PROJECTION_BATCHES: usize = 64;
 // At the largest projection interval this bounds queued cuts to a nominal
 // 1.5 seconds of collection. The observed two-second input-age limit still
 // controls admission to the projector.
 pub(super) const PENDING_PROJECTIONS: usize = 3;
-const INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const INPUT_BYTES: usize = 16 * 1024 * 1024;
 const PRODUCTS_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_AGE_NANOS: u64 = 2_000_000_000;
