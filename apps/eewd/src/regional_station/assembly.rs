@@ -4,7 +4,9 @@ use eew_backend::live_station::{
     DevelopmentStationProcessor, RecordedTripletResponse, RefinementWindowPosition,
     StationProcessorConfig, TripletDetector,
 };
-use eew_core::{DeclaredComponentTriplet, DevelopmentSeedLinkFormat, TripletRelease};
+use eew_core::{
+    DeclaredComponentTriplet, DevelopmentSeedLinkFormat, ResponsePreparationCache, TripletRelease,
+};
 use eew_domain::UtcTimestamp;
 use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkStationKey, WaveformSourceIdentity};
 use eew_protocol::ProducerIdentity;
@@ -165,6 +167,7 @@ impl RegionalStationRuntime {
         selection: &StationTriplet,
         snapshots: &[AdmittedStationXmlSnapshot],
         sample_utc: UtcTimestamp,
+        cache: &mut ResponsePreparationCache,
     ) -> Result<Vec<Value>> {
         let processor = &mut self
             .stations
@@ -185,12 +188,15 @@ impl RegionalStationRuntime {
                 if matches.next().is_some() {
                     return Ok(json!({"source":source, "status":"ambiguous_epoch"}));
                 }
-                let mut outcome = serde_json::to_value(processor.prepare_response(epoch)?)?;
+                let mut outcome =
+                    serde_json::to_value(processor.prepare_response_with_cache(epoch, cache)?)?;
                 outcome["source"] = json!(source);
                 outcome["snapshot_sha256"] = json!(epoch.snapshot_sha256().to_hex());
                 outcome["epoch_sha256"] = json!(epoch.epoch_sha256().to_hex());
                 outcome["sample_rate_hz"] = json!(epoch.sample_rate_hz());
-                if let Some(displacement) = processor.prepare_displacement_response(epoch)? {
+                if let Some(displacement) =
+                    processor.prepare_displacement_response_with_cache(epoch, cache)?
+                {
                     outcome["displacement"] = serde_json::to_value(displacement)?;
                 }
                 Ok(outcome)

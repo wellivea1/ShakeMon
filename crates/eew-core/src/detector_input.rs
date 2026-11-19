@@ -621,6 +621,14 @@ impl DetectorInputPipeline {
         self.correction.prepare_epoch(epoch)
     }
 
+    pub fn prepare_response_with_cache(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+        cache: &mut crate::ResponsePreparationCache,
+    ) -> Result<crate::ResponseDesignPreparation, CausalResponseCorrectionError> {
+        self.correction.prepare_epoch_with_cache(epoch, cache)
+    }
+
     /// Admits one normalized record using an injected coherent UTC/monotonic
     /// clock. The first reading drives bounded component deadlines. The second
     /// reading records when any emitted detector frame became observable.

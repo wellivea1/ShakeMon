@@ -1185,7 +1185,52 @@ struct RetainedDesignResult {
     sample_rate_bits: u64,
     sensitivity_frequency_bits: u64,
     unit: PhysicalUnit,
-    result: Result<Arc<CausalResponseCorrectionDesign>, ResponseCorrectionUnavailableReason>,
+    result: ResponseDesignResult,
+}
+
+type ResponseDesignResult =
+    Result<Arc<CausalResponseCorrectionDesign>, ResponseCorrectionUnavailableReason>;
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ResponsePreparationKey {
+    response_sha256: ContentHash,
+    response_schema: &'static str,
+    response_parser: &'static str,
+    profile: &'static str,
+    displacement_startup: Option<&'static str>,
+    unit: &'static str,
+    sample_rate_bits: u64,
+    sensitivity_frequency_bits: u64,
+    high_pass_bits: u64,
+    low_pass_bits: u64,
+    warmup_nanos: u64,
+    max_tracked_streams: usize,
+    max_samples_per_record: usize,
+}
+
+/// Shares identical design calculations during a bounded preparation pass.
+/// Each analyzer still binds the result to its own original channel epoch.
+#[derive(Debug)]
+pub struct ResponsePreparationCache {
+    capacity: usize,
+    reused_designs: u64,
+    results: BTreeMap<ResponsePreparationKey, ResponseDesignResult>,
+}
+
+impl ResponsePreparationCache {
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            reused_designs: 0,
+            results: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn reused_designs(&self) -> u64 {
+        self.reused_designs
+    }
 }
 
 impl RetainedDesignResult {
@@ -1403,6 +1448,23 @@ impl CausalResponseCorrectionAnalyzer {
         &mut self,
         epoch: &AdmittedChannelEpoch,
     ) -> Result<ResponseDesignPreparation, CausalResponseCorrectionError> {
+        self.prepare(epoch, None)
+    }
+
+    /// Prepares the original epoch, reusing a design only when its inputs match.
+    pub fn prepare_epoch_with_cache(
+        &mut self,
+        epoch: &AdmittedChannelEpoch,
+        cache: &mut ResponsePreparationCache,
+    ) -> Result<ResponseDesignPreparation, CausalResponseCorrectionError> {
+        self.prepare(epoch, Some(cache))
+    }
+
+    fn prepare(
+        &mut self,
+        epoch: &AdmittedChannelEpoch,
+        cache: Option<&mut ResponsePreparationCache>,
+    ) -> Result<ResponseDesignPreparation, CausalResponseCorrectionError> {
         let (unit, basis) = match crate::normalization::physical_sensitivity_basis(epoch) {
             Ok(basis) => basis,
             Err(reason) => return Ok(ResponseDesignPreparation::NonPhysical(reason)),
@@ -1417,7 +1479,7 @@ impl CausalResponseCorrectionAnalyzer {
         {
             retained.result.clone()
         } else if self.can_retain_design(source) {
-            self.derive_design(source, epoch, rate, frequency, unit)?
+            self.derive_design(source, epoch, rate, frequency, unit, cache)?
         } else {
             return Ok(ResponseDesignPreparation::Capacity);
         };
@@ -1439,10 +1501,70 @@ impl CausalResponseCorrectionAnalyzer {
         sample_rate_hz: f64,
         frequency: f64,
         unit: PhysicalUnit,
-    ) -> Result<
-        Result<Arc<CausalResponseCorrectionDesign>, ResponseCorrectionUnavailableReason>,
-        CausalResponseCorrectionError,
-    > {
+        cache: Option<&mut ResponsePreparationCache>,
+    ) -> Result<ResponseDesignResult, CausalResponseCorrectionError> {
+        let request = cache.and_then(|cache| {
+            let response = epoch.instrument_response()?;
+            if epoch.calibration_support() != &CalibrationSupport::CompleteResponse {
+                return None;
+            }
+            // The decoded response identifies the full response independently of
+            // the snapshot. Its parser generation identifies how it was admitted.
+            let key = ResponsePreparationKey {
+                response_sha256: response.decoded_response_sha256(),
+                response_schema: response.schema_version(),
+                response_parser: response.parser_identity(),
+                profile: self.profile.identity(),
+                displacement_startup: self.displacement.map(DisplacementStartup::identity),
+                unit: unit.stationxml_symbol(),
+                sample_rate_bits: sample_rate_hz.to_bits(),
+                sensitivity_frequency_bits: frequency.to_bits(),
+                high_pass_bits: self.config.high_pass_hz().to_bits(),
+                low_pass_bits: self.config.low_pass_hz().to_bits(),
+                warmup_nanos: self.config.warmup_duration_nanos(),
+                max_tracked_streams: self.config.max_tracked_streams(),
+                max_samples_per_record: self.config.max_samples_per_record(),
+            };
+            Some((cache, key))
+        });
+        let result = if let Some((cache, key)) = request {
+            if let Some(result) = cache.results.get(&key) {
+                cache.reused_designs = cache.reused_designs.saturating_add(1);
+                result.clone()
+            } else {
+                let result = self.compute_design(epoch, sample_rate_hz, frequency, unit)?;
+                if cache.results.len() < cache.capacity {
+                    cache.results.insert(key, result.clone());
+                }
+                result
+            }
+        } else {
+            self.compute_design(epoch, sample_rate_hz, frequency, unit)?
+        };
+
+        // Design requests are separate from per-delivery-path filter history.
+        if self.can_retain_design(source) {
+            self.design_results.insert(
+                source.to_owned(),
+                Arc::new(RetainedDesignResult {
+                    epoch: Arc::new(epoch.clone()),
+                    sample_rate_bits: sample_rate_hz.to_bits(),
+                    sensitivity_frequency_bits: frequency.to_bits(),
+                    unit,
+                    result: result.clone(),
+                }),
+            );
+        }
+        Ok(result)
+    }
+
+    fn compute_design(
+        &mut self,
+        epoch: &AdmittedChannelEpoch,
+        sample_rate_hz: f64,
+        frequency: f64,
+        unit: PhysicalUnit,
+    ) -> Result<ResponseDesignResult, CausalResponseCorrectionError> {
         bump(&mut self.counters.design_derivations)?;
         let result = if epoch.calibration_support() != &CalibrationSupport::CompleteResponse {
             Err(
@@ -1473,19 +1595,6 @@ impl CausalResponseCorrectionAnalyzer {
             }
         })
         .map(Arc::new);
-        // Design requests are separate from per-delivery-path filter history.
-        if self.can_retain_design(source) {
-            self.design_results.insert(
-                source.to_owned(),
-                Arc::new(RetainedDesignResult {
-                    epoch: Arc::new(epoch.clone()),
-                    sample_rate_bits: sample_rate_hz.to_bits(),
-                    sensitivity_frequency_bits: frequency.to_bits(),
-                    unit,
-                    result: result.clone(),
-                }),
-            );
-        }
         Ok(result)
     }
 
@@ -1831,7 +1940,14 @@ impl CausalResponseCorrectionAnalyzer {
         } else if self.displacement_prepared_only {
             Err(ResponseCorrectionUnavailableReason::DisplacementResponseNotPrepared)
         } else {
-            self.derive_design(source, epoch, sample_rate_hz, frequency, physical.unit())?
+            self.derive_design(
+                source,
+                epoch,
+                sample_rate_hz,
+                frequency,
+                physical.unit(),
+                None,
+            )?
         };
         let design = match design_result {
             Ok(design) => design,
@@ -4655,6 +4771,139 @@ mod tests {
         assert_eq!(other_epoch.process_window(&window, &assessed)?, expected);
         assert_eq!(other_epoch.statistics().design_derivations, 2);
         assert_eq!(other_epoch.statistics().design_reuses, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_shares_designs_across_channels_with_original_epoch_bindings()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let document = supported_stationxml(&reference.configuration);
+        let first = admitted_response(&document)?;
+        let other = admitted_response(&document.replace(r#"code="HHZ""#, r#"code="HHN""#))?;
+        let first_epoch = &first.catalog().epochs()[0];
+        let other_epoch = &other.catalog().epochs()[0];
+        assert_ne!(first_epoch.source(), other_epoch.source());
+        assert_ne!(first_epoch.snapshot_sha256(), other_epoch.snapshot_sha256());
+        assert_eq!(first_epoch.response_sha256(), other_epoch.response_sha256());
+
+        let config = test_config()?;
+        let mut cache = ResponsePreparationCache::new(1);
+        let mut first_analyzer = CausalResponseCorrectionAnalyzer::new(config);
+        let mut other_analyzer = CausalResponseCorrectionAnalyzer::new(config);
+        assert_eq!(
+            first_analyzer.prepare_epoch_with_cache(first_epoch, &mut cache)?,
+            ResponseDesignPreparation::Ready
+        );
+        assert_eq!(
+            other_analyzer.prepare_epoch_with_cache(other_epoch, &mut cache)?,
+            ResponseDesignPreparation::Ready
+        );
+        assert_eq!(first_analyzer.statistics().design_derivations, 1);
+        assert_eq!(other_analyzer.statistics().design_derivations, 0);
+        assert_eq!(other_analyzer.statistics().tracked_streams, 0);
+        assert_eq!(cache.reused_designs(), 1);
+        let first_retained = &first_analyzer.design_results[first_epoch.source().canonical()];
+        let other_retained = &other_analyzer.design_results[other_epoch.source().canonical()];
+        assert_eq!(first_retained.epoch.as_ref(), first_epoch);
+        assert_eq!(other_retained.epoch.as_ref(), other_epoch);
+        assert!(Arc::ptr_eq(
+            first_retained.result.as_ref().map_err(|_| "first design")?,
+            other_retained.result.as_ref().map_err(|_| "other design")?,
+        ));
+
+        let record =
+            normalized_record_with_channel(&other, 3, 0, vec![2_000.0; 100], 1, "HHN", 100.0)?;
+        let mut assembler = assembler()?;
+        let window = emit_one(&mut assembler, &record, 1)?;
+        let mut health = WaveformHealthAnalyzer::new(crate::WaveformHealthConfig::default());
+        let assessed = health.assess_window(&window)?;
+        let mut cold = CausalResponseCorrectionAnalyzer::new(config);
+        let expected = cold.process_window(&window, &assessed)?;
+        assert!(expected.channels()[0].corrected().is_some());
+        assert_eq!(other_analyzer.process_window(&window, &assessed)?, expected);
+        assert_eq!(other_analyzer.statistics().design_reuses, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn preparation_distinguishes_response_rate_config_profile_and_startup()
+    -> Result<(), Box<dyn Error>> {
+        let reference: ReferenceCorpus = serde_json::from_str(SCIPY_REFERENCE)?;
+        let document = supported_stationxml(&reference.configuration);
+        let original = admitted_response(&document)?;
+        let altered =
+            admitted_response(&document.replace("<Value>2000</Value>", "<Value>2500</Value>"))?;
+        let other_rate = admitted_response(&document.replace(
+            "<SampleRate>100</SampleRate>",
+            "<SampleRate>80</SampleRate>",
+        ))?;
+        let epoch = &original.catalog().epochs()[0];
+        let changed_response = &altered.catalog().epochs()[0];
+        let changed_rate = &other_rate.catalog().epochs()[0];
+        assert_ne!(changed_response.response_sha256(), epoch.response_sha256());
+        assert_eq!(changed_rate.response_sha256(), epoch.response_sha256());
+        assert_ne!(changed_rate.sample_rate_hz(), epoch.sample_rate_hz());
+
+        let config = test_config()?;
+        let mut cache = ResponsePreparationCache::new(9);
+        let inputs = [
+            (CausalResponseCorrectionAnalyzer::new(config), epoch),
+            (
+                CausalResponseCorrectionAnalyzer::new(config),
+                changed_response,
+            ),
+            (CausalResponseCorrectionAnalyzer::new(config), changed_rate),
+            (
+                CausalResponseCorrectionAnalyzer::new(CausalPassbandConfig::new(
+                    0.6,
+                    20.0,
+                    100_000_000,
+                    8,
+                    512,
+                )?),
+                epoch,
+            ),
+            (
+                CausalResponseCorrectionAnalyzer::with_profile(
+                    config,
+                    ResponseCorrectionProfile::CompensatedAnchorV5,
+                ),
+                epoch,
+            ),
+            (
+                CausalResponseCorrectionAnalyzer::development_displacement_with_startup(
+                    config,
+                    ResponseCorrectionProfile::CompensatedAnchorV5,
+                    DisplacementStartup::Fixed,
+                )?,
+                epoch,
+            ),
+            (
+                CausalResponseCorrectionAnalyzer::development_displacement_with_startup(
+                    config,
+                    ResponseCorrectionProfile::CompensatedAnchorV5,
+                    DisplacementStartup::ResponseQualified,
+                )?,
+                epoch,
+            ),
+            (
+                CausalResponseCorrectionAnalyzer::new(CausalPassbandConfig::new(
+                    0.075,
+                    20.0,
+                    DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS,
+                    8,
+                    512,
+                )?),
+                epoch,
+            ),
+        ];
+        for (mut analyzer, epoch) in inputs {
+            analyzer.prepare_epoch_with_cache(epoch, &mut cache)?;
+            assert_eq!(analyzer.statistics().design_derivations, 1);
+        }
+        assert_eq!(cache.reused_designs(), 0);
+        assert_eq!(cache.results.len(), 8);
         Ok(())
     }
 

@@ -70,8 +70,12 @@ impl Observer {
     pub(super) fn prepare_response(
         &mut self,
         epoch: &eew_ingest::AdmittedChannelEpoch,
+        cache: Option<&mut eew_core::ResponsePreparationCache>,
     ) -> Result<eew_core::ResponseDesignPreparation, eew_core::CausalResponseCorrectionError> {
-        self.analyzer.prepare_epoch(epoch)
+        match cache {
+            Some(cache) => self.analyzer.prepare_epoch_with_cache(epoch, cache),
+            None => self.analyzer.prepare_epoch(epoch),
+        }
     }
 
     pub(super) fn reset(&mut self) {

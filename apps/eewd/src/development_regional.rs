@@ -46,9 +46,9 @@ use eew_capture::{
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
-    GroundworkPipeline, MAX_CONFIGURATION_BYTES, SeedLinkCaptureEvent, SeedLinkIngressConnection,
-    ValidatedConfig, ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
-    run_development_regional_seedlink_capture_buffered,
+    GroundworkPipeline, MAX_CONFIGURATION_BYTES, ResponsePreparationCache, SeedLinkCaptureEvent,
+    SeedLinkIngressConnection, ValidatedConfig, ValidatedSeedLinkProvider,
+    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_domain::UtcTimestamp;
@@ -2342,11 +2342,13 @@ pub async fn run_with_options(
         if let Some(sample_utc) = config.verified_station_response_preparation_utc_nanos {
             let pinned_snapshots = snapshots.clone();
             let preparation_started_at = clock.now()?;
-            let (prepared, channels) = observe_owned_io(
+            let (prepared, channels, reused_designs) = observe_owned_io(
                 "regional station response preparation",
                 RESPONSE_PREPARATION_TIMEOUT,
                 move || {
                     let mut channels = Vec::new();
+                    // Each declared triplet needs up to three designs per family.
+                    let mut cache = ResponsePreparationCache::new(6 * triplets.len());
                     for (key, selection) in &triplets {
                         channels.extend(
                             runtimes
@@ -2357,10 +2359,11 @@ pub async fn run_with_options(
                                     selection,
                                     &pinned_snapshots,
                                     sample_utc,
+                                    &mut cache,
                                 )?,
                         );
                     }
-                    Ok((runtimes, channels))
+                    Ok((runtimes, channels, cache.reused_designs()))
                 },
             )
             .await?;
@@ -2369,6 +2372,7 @@ pub async fn run_with_options(
                 "sample_utc_nanos": sample_utc,
                 "started_at": preparation_started_at,
                 "completed_at": clock.now()?,
+                "reused_designs": reused_designs,
                 "channels": channels,
             }))
         } else {
