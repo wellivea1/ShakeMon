@@ -128,6 +128,7 @@ struct FittingWorkWindow {
 pub enum FitWorkLimit {
     Updates,
     Evaluations,
+    Observations,
 }
 
 impl FitWorkLimit {
@@ -135,6 +136,7 @@ impl FitWorkLimit {
         match self {
             Self::Updates => "regional source observation-window update capacity",
             Self::Evaluations => "regional source observation-window evaluation capacity",
+            Self::Observations => "regional source observation capacity",
         }
     }
 }
@@ -225,6 +227,7 @@ pub struct Publisher {
     picks: BTreeMap<String, PickWitness>,
     regional_work: Option<FittingWorkWindow>,
     fit_retry: Option<FitRetry>,
+    omitted_observation_deadline: Option<MonotonicTimestamp>,
     fit_work_transition: Option<FitWorkTransition>,
     epochs: BTreeMap<(String, ContentHash), Epoch>,
     last_monotonic: Option<MonotonicTimestamp>,
@@ -510,6 +513,7 @@ impl Publisher {
             regional_work: matches!(profile, Profile::Regional | Profile::RegionalLocalMagnitude)
                 .then(FittingWorkWindow::default),
             fit_retry: None,
+            omitted_observation_deadline: None,
             fit_work_transition: None,
             epochs: BTreeMap::new(),
             last_monotonic: None,
@@ -632,7 +636,7 @@ impl Publisher {
             .then_some(&self.availability_refusals)
     }
 
-    /// Retry from the current observation set once charged regional work ages out.
+    /// Retry once the regional work or incomplete observation window clears.
     pub fn fit_retry(&self) -> Option<FitRetry> {
         self.fit_retry
     }
@@ -658,6 +662,45 @@ impl Publisher {
             }
         };
         *count += 1;
+    }
+
+    fn regional_observations_full(&self) -> bool {
+        self.regional_work.is_some()
+            && self.state.observations.len()
+                >= self.summary.config.source.fitting.maximum_observations
+    }
+
+    /// Keep one deadline for all omissions from the current regional window.
+    fn omit_observation(
+        &mut self,
+        deadline: MonotonicTimestamp,
+    ) -> Result<(), crate::BackendError> {
+        self.omitted_observation_deadline = self.omitted_observation_deadline.max(Some(deadline));
+        let count = self
+            .state
+            .output
+            .summary
+            .observation_capacity_refusals
+            .get_or_insert(0);
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| error("source observation capacity refusal count overflow"))?;
+        Ok(())
+    }
+
+    fn defer_fit(&mut self, retry: FitRetry, at: u64) -> Result<(), crate::BackendError> {
+        if self.fit_retry == Some(retry) {
+            return Ok(());
+        }
+        if self.fit_retry.is_none() {
+            self.state.revise(Vec::new(), at)?;
+        }
+        self.summary.onsets.scientific_path_available = false;
+        self.summary.onsets.scientific_path_unavailable_reason =
+            Some(retry.limit.unavailable_reason().to_owned());
+        self.fit_retry = Some(retry);
+        self.fit_work_transition = Some(FitWorkTransition::Deferred(retry));
+        Ok(())
     }
 
     fn admit_pick(
@@ -889,6 +932,10 @@ impl Publisher {
             self.refuse_availability(AvailabilityRefusal::ProcessingWindowElapsed);
             return Ok(None);
         }
+        if self.regional_observations_full() {
+            self.omit_observation(deadline)?;
+            return Ok(None);
+        }
         let id = hash.to_hex();
         self.state.inputs.insert(id.clone(),InputProvenance {original_id:pick.pick_id.clone(),lineage,
             expires_monotonic:Some(deadline),payload:serde_json::json!({"reference_id":id,
@@ -1002,6 +1049,7 @@ impl Publisher {
             self.state.inputs.clear();
             self.candidates.clear();
             self.fit_retry = None;
+            self.omitted_observation_deadline = None;
             self.invalidated = false;
             if self.withdrawal_already_published {
                 self.state.output.scheduled.clear();
@@ -1118,8 +1166,19 @@ impl Publisher {
         let try_fit = self.fit_retry.map_or(changed, |retry| {
             started.monotonic >= retry.retry_at_monotonic
         });
+        self.omitted_observation_deadline = self
+            .omitted_observation_deadline
+            .filter(|deadline| started.monotonic < *deadline);
         let mut fitted = false;
-        if try_fit {
+        if let Some(retry_at_monotonic) = self.omitted_observation_deadline {
+            self.defer_fit(
+                FitRetry {
+                    limit: FitWorkLimit::Observations,
+                    retry_at_monotonic,
+                },
+                at,
+            )?;
+        } else if try_fit {
             match self.fit_observations(
                 started.monotonic,
                 began
@@ -1146,14 +1205,7 @@ impl Publisher {
                     }
                 }
                 FitAttempt::Deferred(retry) => {
-                    if self.fit_retry.is_none() {
-                        self.state.revise(Vec::new(), at)?;
-                    }
-                    self.summary.onsets.scientific_path_available = false;
-                    self.summary.onsets.scientific_path_unavailable_reason =
-                        Some(retry.limit.unavailable_reason().to_owned());
-                    self.fit_retry = Some(retry);
-                    self.fit_work_transition = Some(FitWorkTransition::Deferred(retry));
+                    self.defer_fit(retry, at)?;
                 }
             }
         }
@@ -1488,6 +1540,7 @@ impl Publisher {
         self.state.output.scheduled.clear();
         self.disabled = true;
         self.fit_retry = None;
+        self.omitted_observation_deadline = None;
         self.fit_work_transition = None;
         self.summary.onsets.scientific_path_available = false;
         self.summary.onsets.scientific_path_unavailable_reason = Some(reason.to_owned());
@@ -1607,6 +1660,42 @@ mod tests {
             },
             indeterminate_phase: super::super::IndeterminatePhasePolicy::Exclude,
         })
+    }
+
+    fn add_fixture_p_support(
+        publisher: &mut Publisher,
+        first_id: usize,
+        onset_utc: UtcTimestamp,
+        expires_monotonic: u64,
+    ) -> Result<(), Box<dyn Error>> {
+        for (station, (lat, lon)) in [
+            (33.95, -118.05),
+            (33.95, -117.95),
+            (34.05, -118.05),
+            (34.05, -117.95),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("{:064x}", first_id + station);
+            publisher.state.inputs.insert(
+                id.clone(),
+                InputProvenance {
+                    original_id: id.clone(),
+                    lineage: Vec::new(),
+                    payload: serde_json::json!({"reference_id":id}),
+                    expires_monotonic: Some(MonotonicTimestamp::from_nanos(expires_monotonic)),
+                },
+            );
+            publisher.state.observations.push(Observation {
+                id,
+                station_id: format!("XF.R{station}"),
+                onset_utc,
+                phase: Phase::P,
+                receiver: GeoPoint::new(lat, lon, 0.0)?,
+            });
+        }
+        Ok(())
     }
 
     #[test]
@@ -1920,44 +2009,10 @@ mod tests {
             "regional.work-deferral",
             start,
         )?;
-        let add_observations = |publisher: &mut Publisher,
-                                first_id,
-                                onset_utc,
-                                expires_monotonic|
-         -> Result<(), Box<dyn Error>> {
-            for (station, (lat, lon)) in [
-                (33.95, -118.05),
-                (33.95, -117.95),
-                (34.05, -118.05),
-                (34.05, -117.95),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let id = format!("{:064x}", first_id + station);
-                publisher.state.inputs.insert(
-                    id.clone(),
-                    InputProvenance {
-                        original_id: id.clone(),
-                        lineage: Vec::new(),
-                        payload: serde_json::json!({"reference_id": id}),
-                        expires_monotonic: Some(MonotonicTimestamp::from_nanos(expires_monotonic)),
-                    },
-                );
-                publisher.state.observations.push(Observation {
-                    id,
-                    station_id: format!("XF.R{station}"),
-                    onset_utc,
-                    phase: Phase::P,
-                    receiver: GeoPoint::new(lat, lon, 0.0)?,
-                });
-            }
-            Ok(())
-        };
         let ready_at = 5_000_000_000;
         let retry_at = ready_at + window;
         clock.advance(DurationNanos::from_nanos(ready_at))?;
-        add_observations(&mut publisher, 1, clock.now()?.utc.utc(), retry_at)?;
+        add_fixture_p_support(&mut publisher, 1, clock.now()?.utc.utc(), retry_at)?;
         publisher.state.actual_clock = Some(clock.now()?);
         let FitAttempt::Complete(initial) =
             publisher.fit_observations(clock.now()?.monotonic, Instant::now() + COMPUTE_BUDGET)?
@@ -1999,7 +2054,7 @@ mod tests {
         assert!(publisher.published_heads.is_empty());
 
         clock.advance(DurationNanos::from_nanos(9_000_000_000))?;
-        add_observations(
+        add_fixture_p_support(
             &mut publisher,
             5,
             clock.now()?.utc.utc(),
@@ -2021,6 +2076,116 @@ mod tests {
         assert!(resumed.iter().all(|item| {
             item.lifecycle.is_current()
                 && initial.iter().all(|old| old.product_id != item.product_id)
+        }));
+        assert!(publisher.state.active.values().all(|track| {
+            track.fit.observation_ids == (5..9).map(|id| format!("{id:064x}")).collect::<Vec<_>>()
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn regional_observation_overflow_waits_for_last_omission_before_quiet_recovery()
+    -> Result<(), Box<dyn Error>> {
+        use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+
+        let mut config = fixture_config()?;
+        config.source.fitting.maximum_observations = 4;
+        let window = config.source.observation_window_nanos;
+        let start = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(start),
+            MonotonicTimestamp::from_nanos(0),
+        );
+        let mut publisher = Publisher::new_regional(
+            &crate::test_support::producer(),
+            &serde_json::to_vec(&config)?,
+            "regional.observation-overflow",
+            start,
+        )?;
+        let advance = |to| -> Result<ClockReading, Box<dyn Error>> {
+            let now = clock.now()?.monotonic.nanos();
+            clock.advance(DurationNanos::from_nanos(to - now))?;
+            Ok(clock.now()?)
+        };
+        let ready_at = 5_000_000_000;
+        let ready = advance(ready_at)?;
+        add_fixture_p_support(&mut publisher, 1, ready.utc.utc(), ready_at + window)?;
+        publisher.state.actual_clock = Some(ready);
+        let FitAttempt::Complete(initial) =
+            publisher.fit_observations(ready.monotonic, Instant::now() + COMPUTE_BUDGET)?
+        else {
+            return Err("initial source fit deferred".into());
+        };
+        publisher.state.revise(initial.hypotheses, ready_at)?;
+        let heads = publisher.update(&[], &clock)?;
+        assert_eq!(heads.len(), 4);
+        assert!(heads.iter().all(|head| head.lifecycle.is_current()));
+
+        let mut retry = None;
+        for (offset, delivery) in [6_000_000_000, 8_000_000_000].into_iter().enumerate() {
+            let reading = advance(delivery)?;
+            let deadline = observation_deadline(reading.monotonic, window)?;
+            assert!(publisher.regional_observations_full());
+            publisher.omit_observation(deadline)?;
+            assert_eq!(publisher.state.observations.len(), 4);
+            let products = publisher.update(&[], &clock)?;
+            if offset == 0 {
+                assert_eq!(products.len(), heads.len());
+                for head in &heads {
+                    assert!(products.iter().any(|closed| {
+                        closed.product_id == head.product_id
+                            && Some(closed.revision) == head.revision.next()
+                            && closed.lifecycle == Lifecycle::Cancelled
+                    }));
+                }
+            } else {
+                assert!(products.is_empty());
+            }
+            retry = Some(FitRetry {
+                limit: FitWorkLimit::Observations,
+                retry_at_monotonic: deadline,
+            });
+            assert_eq!(
+                publisher.take_fit_work_transition(),
+                retry.map(FitWorkTransition::Deferred)
+            );
+        }
+        let retry = retry.ok_or("missing observation retry")?;
+        assert_eq!(
+            publisher.summary.source.observation_capacity_refusals,
+            Some(2)
+        );
+        assert!(!publisher.summary.onsets.scientific_path_available);
+        assert!(publisher.published_heads.is_empty());
+        let accumulated_cost = publisher.summary.source.evaluations;
+        let previously_scheduled = 6_000_000_000 + window;
+        let fresh = advance(previously_scheduled)?;
+        assert!(publisher.update(&[], &clock)?.is_empty());
+        assert!(publisher.state.observations.is_empty());
+        assert_eq!(publisher.fit_retry(), Some(retry));
+        assert!(!publisher.regional_observations_full());
+        add_fixture_p_support(
+            &mut publisher,
+            5,
+            fresh.utc.utc(),
+            previously_scheduled + window,
+        )?;
+        advance(retry.retry_at_monotonic.nanos() - 1)?;
+        assert!(publisher.update(&[], &clock)?.is_empty());
+        assert_eq!(publisher.summary.source.evaluations, accumulated_cost);
+        assert_eq!(publisher.take_fit_work_transition(), None);
+
+        advance(retry.retry_at_monotonic.nanos())?;
+        let resumed = publisher.update(&[], &clock)?;
+        assert_eq!(
+            publisher.take_fit_work_transition(),
+            Some(FitWorkTransition::Resumed)
+        );
+        assert_eq!(publisher.fit_retry(), None);
+        assert!(publisher.summary.onsets.scientific_path_available);
+        assert_eq!(resumed.len(), heads.len());
+        assert!(resumed.iter().all(|head| {
+            head.lifecycle.is_current() && heads.iter().all(|old| old.product_id != head.product_id)
         }));
         assert!(publisher.state.active.values().all(|track| {
             track.fit.observation_ids == (5..9).map(|id| format!("{id:064x}")).collect::<Vec<_>>()
