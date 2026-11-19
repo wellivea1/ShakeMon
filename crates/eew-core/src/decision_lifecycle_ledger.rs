@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     Clock, ClockError, ClockReading, DecisionLifecycleCommand, DecisionLifecycleError,
-    DecisionLifecycleLimits, DecisionLifecycleOwner, DecisionLifecycleRecord,
+    DecisionLifecycleLimits, DecisionLifecycleOwner, DecisionLifecycleRecord, DecisionLifecycleRef,
 };
 
 mod content;
@@ -506,6 +506,38 @@ impl DecisionLifecycleLedger {
         checkpoint_sha256: ContentHash,
         revisions: &[DecisionLifecycleRecord],
     ) -> Result<(), DecisionLifecycleLedgerError> {
+        Self::read_publication_commit(root, previous, head, checkpoint_sha256, revisions)?;
+        Ok(())
+    }
+
+    /// Verify the exact acknowledged command of a retirement with no new decision revision.
+    pub fn verify_publication_terminal_prune(
+        root: &Path,
+        previous: DecisionLifecycleLedgerHead,
+        head: DecisionLifecycleLedgerHead,
+        checkpoint_sha256: ContentHash,
+        expected: DecisionLifecycleRef,
+        checked_at: ClockReading,
+    ) -> Result<(), DecisionLifecycleLedgerError> {
+        let commit = Self::read_publication_commit(root, previous, head, checkpoint_sha256, &[])?;
+        if !matches!(commit.operation,
+            Operation::Command {
+                command: DecisionLifecycleCommand::PruneTerminal { expected: found },
+                at,
+            } if found == expected && at == checked_at
+        ) {
+            return Err(DecisionLifecycleLedgerError::Integrity);
+        }
+        Ok(())
+    }
+
+    fn read_publication_commit(
+        root: &Path,
+        previous: DecisionLifecycleLedgerHead,
+        head: DecisionLifecycleLedgerHead,
+        checkpoint_sha256: ContentHash,
+        revisions: &[DecisionLifecycleRecord],
+    ) -> Result<Commit, DecisionLifecycleLedgerError> {
         check_regular_directory(root)?;
         let bytes = read_commit(&root.join(name(head.sequence)))?;
         if hash(&bytes) != head.commit_sha256 {
@@ -522,7 +554,7 @@ impl DecisionLifecycleLedger {
         {
             return Err(DecisionLifecycleLedgerError::Integrity);
         }
-        Ok(())
+        Ok(commit)
     }
 
     /// Stage only the immutable commits through an independently retained cut.

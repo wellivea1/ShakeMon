@@ -19,7 +19,8 @@ use eew_backend::{
     site::policy::{HostObservedPolicy, HostSourceAssessment, HostSourcePolicy},
 };
 use eew_core::{
-    ClockReading, DecisionLifecycleLedgerHead, DecisionLifecycleOwner, DecisionLifecycleRecord,
+    ClockReading, DecisionLifecycleCommand, DecisionLifecycleLedgerHead, DecisionLifecycleOwner,
+    DecisionLifecycleRecord, DecisionLifecycleRef,
 };
 use eew_domain::{ContentHash, EvidenceClass};
 use eew_protocol::{
@@ -29,7 +30,7 @@ use eew_protocol::{
 };
 use eewd::regional_policy_publication::{
     EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEGACY_OBSERVED_POLICY,
-    MAX_CUTS_PER_EPOCH, PublicationEpochs,
+    MAX_CUTS_PER_EPOCH, PublicationEpochs, TERMINAL_PRUNE_TRIGGER,
     recovery::{Pin, Predecessor, Retirement},
     validate_publication_epochs,
 };
@@ -90,6 +91,7 @@ struct Cut {
     trigger: String,
     grid_admission_clock: Option<ClockReading>,
     grid_input_gap: Option<GridInputGap>,
+    terminal_prune: Option<DecisionLifecycleRef>,
     #[serde(default)]
     assessment_admission_clock: Option<ClockReading>,
     evaluation_clock: ClockReading,
@@ -137,7 +139,7 @@ impl Cut {
         match self.acknowledgement_observed_clock {
             CutClock::At(ack) => {
                 ensure!(
-                    !self.decision_revisions.is_empty()
+                    (!self.decision_revisions.is_empty() || self.terminal_prune.is_some())
                         && ack.monotonic >= checked.monotonic
                         && self
                             .decision_revisions
@@ -148,7 +150,11 @@ impl Cut {
                 );
                 Ok(ack)
             }
-            CutClock::NoReading if self.decision_revisions.is_empty() => Ok(checked),
+            CutClock::NoReading
+                if self.decision_revisions.is_empty() && self.terminal_prune.is_none() =>
+            {
+                Ok(checked)
+            }
             _ => anyhow::bail!("regional decision acknowledgement clock missing"),
         }
     }
@@ -478,6 +484,34 @@ impl Chain {
             "regional observed-policy grid gap differs from cut scope"
         );
         ensure!(
+            (cut.trigger == TERMINAL_PRUNE_TRIGGER) == cut.terminal_prune.is_some(),
+            "regional terminal prune marker differs from cut trigger"
+        );
+        let retirement = if let Some(expected) = cut.terminal_prune {
+            let prior = previous.context("terminal prune cannot start a publication")?;
+            let CutClock::At(checked) = cut.decision_check_clock else {
+                anyhow::bail!("terminal prune requires its decision check clock");
+            };
+            ensure!(
+                !conditional
+                    && cut.schema_version == "eew.development-regional.observed-policy-cut/2"
+                    && cut.grid_admission_clock.is_none()
+                    && cut.grid_input_gap.is_none()
+                    && cut.decision_revisions.is_empty()
+                    && prior.owner.records().len() == prior.writer.max_decisions
+                    && prior
+                        .owner
+                        .records()
+                        .find(|record| record.state.is_terminal())
+                        .map(|record| record.identity)
+                        == Some(expected),
+                "regional terminal prune differs from the oldest terminal decision at capacity"
+            );
+            Some((expected, checked, prior.head))
+        } else {
+            None
+        };
+        ensure!(
             previous.is_none_or(|previous| !previous.finalized),
             "regional decision cut follows confirmed upstream termination"
         );
@@ -539,7 +573,21 @@ impl Chain {
             );
         }
         let previous_head = previous.map(|prior| prior.head);
-        if self.epochs.is_some() && previous_head != Some(view.acknowledged_head) {
+        if let Some((expected, checked, previous_head)) = retirement {
+            let decisions = self.root.join("decisions");
+            let view = view.clone();
+            tokio::task::spawn_blocking(move || {
+                BackendDecision::verify_fresh_terminal_prune(
+                    &decisions,
+                    &view,
+                    previous_head,
+                    expected,
+                    checked,
+                )
+            })
+            .await?
+            .context("verify durable terminal-prune acknowledgement and command")?;
+        } else if self.epochs.is_some() && previous_head != Some(view.acknowledged_head) {
             let decisions = self.root.join("decisions");
             let view = view.clone();
             let revisions = cut.decision_revisions.clone();
@@ -557,6 +605,23 @@ impl Chain {
         let owner = view
             .recorded_owner()?
             .context("regional decision checkpoint unavailable")?;
+        if let Some(prior) = previous {
+            ensure!(
+                owner.next_decision_sequence() >= prior.owner.next_decision_sequence(),
+                "regional decision allocation moved backwards"
+            );
+            if let Some((expected, checked, _)) = retirement {
+                let mut reconstructed = prior.owner.clone();
+                reconstructed.apply_at(
+                    DecisionLifecycleCommand::PruneTerminal { expected },
+                    checked,
+                )?;
+                ensure!(
+                    reconstructed.checkpoint_bytes()? == owner.checkpoint_bytes()?,
+                    "regional terminal prune changed other decision state"
+                );
+            }
+        }
         let final_reason = match cut.trigger.as_str() {
             reason @ ("upstream_closed" | "upstream_lost") => Some(reason),
             _ => None,
@@ -584,12 +649,21 @@ impl Chain {
             ensure!(
                 revised.insert(id)
                     && owner.record(id) == Some(revision)
-                    && old.map_or(revision.identity.revision == 1, |old| {
-                        !old.state.is_terminal()
-                            && revision.supersedes_revision == Some(old.identity.revision)
-                            && revision.clock_epoch_sha256 == old.clock_epoch_sha256
-                            && revision.generated_at_monotonic >= old.generated_at_monotonic
-                    }),
+                    && old.map_or_else(
+                        || {
+                            revision.identity.revision == 1
+                                && previous.is_none_or(|prior| {
+                                    revision.identity.decision_id.sequence
+                                        >= prior.owner.next_decision_sequence()
+                                })
+                        },
+                        |old| {
+                            !old.state.is_terminal()
+                                && revision.supersedes_revision == Some(old.identity.revision)
+                                && revision.clock_epoch_sha256 == old.clock_epoch_sha256
+                                && revision.generated_at_monotonic >= old.generated_at_monotonic
+                        }
+                    ),
                 "regional decision revision differs from acknowledged checkpoint"
             );
         }
@@ -604,9 +678,14 @@ impl Chain {
         if let Some(previous) = previous {
             ensure!(
                 previous.owner.records().all(|old| {
-                    old.state.is_terminal() || owner.record(old.identity.decision_id).is_some()
+                    owner.record(old.identity.decision_id).is_some()
+                        || (old.state.is_terminal()
+                            && (conditional
+                                || cut.schema_version
+                                    == "eew.development-regional.observed-policy-cut/1"
+                                || cut.terminal_prune == Some(old.identity)))
                 }),
-                "regional decision cut removed a nonterminal revision"
+                "regional decision cut removed a record without terminal-prune acknowledgement"
             );
         }
         let at = ProtocolTimestamp::from_utc(cut.evaluation_clock.utc.utc());
@@ -636,7 +715,7 @@ impl Chain {
             .await?;
         self.verify_content(cut.evaluation_sha256.content_hash())
             .await?;
-        if gap_end.is_some() {
+        if gap_end.is_some() || retirement.is_some() {
             let hash = cut.evaluation_sha256.content_hash();
             let evidence = if let Some(reader) = &self.epochs {
                 let epoch = reader.active.as_ref().context("missing grid gap epoch")?;
@@ -659,7 +738,7 @@ impl Chain {
                     && assessment["warning_capability"] == false
                     && assessment["score"].get("value") == Some(&Value::Null)
                     && assessment.get("parent_payload_sha256") == Some(&Value::Null),
-                "regional observed-policy grid gap carries a scored grid"
+                "regional observed-policy control carries a scored grid"
             );
         }
         if let Some(reference) = cut.reference_payload_sha256 {
@@ -740,6 +819,7 @@ impl Chain {
             lineage,
             status_reason: final_reason
                 .or(gap_end.map(|_| GRID_INPUT_GAP_TRIGGER))
+                .or(retirement.map(|_| TERMINAL_PRUNE_TRIGGER))
                 .map(str::to_owned),
             canonical_content: None,
             payload: serde_json::to_value(view)?,

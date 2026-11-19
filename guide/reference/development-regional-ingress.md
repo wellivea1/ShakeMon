@@ -257,9 +257,16 @@ The primary run's `regional-observed-policy` directory holds the declaration,
 numbered cuts, private content objects and the decision ledger. Each cut pins
 the previous cut's exact bytes, the current evaluation and any decision
 revisions. A cut becomes visible after its referenced content is durable and
-the decision owner has adopted any acknowledged revision. An empty revision
-list preserves the existing decision head. The directory contains exact site
-coordinates. Each fresh run has its own decision authority.
+the decision owner has adopted any associated ledger acknowledgement.
+Ordinary cuts without a revision keep the same ledger head. The directory
+contains exact site coordinates. Each fresh run has its own decision authority.
+
+At the 64-identity working limit, the next policy grid first retires the oldest
+terminal decision through the acknowledged ledger. A `terminal_prune` cut
+names that terminal revision and preserves the original history and allocator.
+The signed relay checks the exact prune command, its clock and the resulting
+checkpoint. Stopped replay reproduces the retirement from the working view.
+The publication and durable ledger retain their own finite storage bounds.
 
 The default declaration limits the run to 512 cuts, 4 MiB per published
 object, 4,096 content objects and 64 MiB of publication. With observed policy

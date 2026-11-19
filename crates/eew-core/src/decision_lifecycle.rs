@@ -299,6 +299,12 @@ impl DecisionLifecycleOwner {
     pub fn records(&self) -> impl ExactSizeIterator<Item = &DecisionLifecycleRecord> {
         self.records.values()
     }
+
+    /// Allocation frontier retained even when a terminal identity is pruned.
+    #[must_use]
+    pub const fn next_decision_sequence(&self) -> u64 {
+        self.next_sequence
+    }
     #[must_use]
     pub fn record(&self, id: LifecycleDecisionId) -> Option<&DecisionLifecycleRecord> {
         if id.authority_sha256 != self.authority_sha256 {
