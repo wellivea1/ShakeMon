@@ -788,6 +788,11 @@ async fn killed_gzip_daemon_verifies_sealed_members_and_recovers_unknown_tails()
 }
 
 #[tokio::test]
+async fn killed_compact_gzip_daemon_recovers_verified_checkpoint() -> Result<(), Box<dyn Error>> {
+    interrupted_checkpoint_case(2, false, true, RecoveryJournal::GzipCompact, false).await
+}
+
+#[tokio::test]
 async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
@@ -1120,6 +1125,7 @@ enum RecoveryJournal {
     Plain,
     Segmented,
     Gzip,
+    GzipCompact,
 }
 
 async fn interrupted_checkpoint_case(
@@ -1129,7 +1135,11 @@ async fn interrupted_checkpoint_case(
     journal: RecoveryJournal,
     raw_epochs: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let gzip = journal == RecoveryJournal::Gzip;
+    let compact = journal == RecoveryJournal::GzipCompact;
+    let gzip = matches!(
+        journal,
+        RecoveryJournal::Gzip | RecoveryJournal::GzipCompact
+    );
     let segment_bytes = (journal != RecoveryJournal::Plain).then_some(64 * 1024);
     let root = TempDir::new()?;
     let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
@@ -1137,7 +1147,10 @@ async fn interrupted_checkpoint_case(
     let original = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
     if gzip || raw_epochs {
         let mut cfg: Value = serde_json::from_slice(&fs::read(&original)?)?;
-        if gzip {
+        if compact {
+            cfg["verified_journal_encoding"] = json!("gzip_compact");
+            cfg["verified_journal_maximum_epochs"] = json!(4);
+        } else if gzip {
             cfg["verified_journal_encoding"] = json!("gzip");
         }
         if raw_epochs {
@@ -1304,7 +1317,9 @@ async fn interrupted_checkpoint_case(
         let snapshot: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
             snapshot["schema_version"],
-            if gzip {
+            if compact {
+                "eew.development-regional.checkpoint/5"
+            } else if gzip {
                 "eew.development-regional.checkpoint/3"
             } else {
                 "eew.development-regional.checkpoint/2"
@@ -1318,6 +1333,11 @@ async fn interrupted_checkpoint_case(
         let directory = original_run.join("regional.journal");
         assert!(!directory.join("finalization.jsonl").exists());
         assert!(!original_run.join("regional.jsonl").exists());
+        let directory = if compact {
+            directory.join("epoch-0000")
+        } else {
+            directory
+        };
         use std::io::Write as _;
         let suffix = if gzip { "jsonl.gz" } else { "jsonl" };
         fs::File::create_new(directory.join(format!("segment-{:08}.{suffix}", receipts.len())))?
@@ -1326,6 +1346,9 @@ async fn interrupted_checkpoint_case(
         faults.extend(["segment_file", "segment_order", "segment_path"]);
         if gzip {
             faults.extend(["decoded_digest", "decoded_bytes", "wrong_encoding"]);
+        }
+        if compact {
+            faults.extend(["restored_digest", "restored_bytes"]);
         }
     } else {
         // Only the selected synced prefix can certify progress.
@@ -1347,8 +1370,20 @@ async fn interrupted_checkpoint_case(
                 altered["confirmed_journal_segments"]["segments"][0]["decoded_events"]["bytes"] =
                     json!(1)
             }
+            "restored_digest" => {
+                altered["confirmed_journal_segments"]["segments"][0]["restored_events"]["sha256"] =
+                    json!("0".repeat(64))
+            }
+            "restored_bytes" => {
+                altered["confirmed_journal_segments"]["segments"][0]["restored_events"]["bytes"] =
+                    json!(1)
+            }
             "wrong_encoding" => {
-                altered["schema_version"] = json!("eew.development-regional.checkpoint/2")
+                altered["schema_version"] = if compact {
+                    json!("eew.development-regional.checkpoint/4")
+                } else {
+                    json!("eew.development-regional.checkpoint/2")
+                }
             }
             "prefix_hash" if segmented => {
                 altered["confirmed_journal_segments"]["segments"][0]["file_sha256"] =

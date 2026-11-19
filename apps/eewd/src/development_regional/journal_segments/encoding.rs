@@ -17,6 +17,7 @@ use std::{
 const JOURNAL_GZIP_LEVEL: u32 = 3;
 
 pub(super) const MAX_DECODED_EVENT_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_RESTORED_EVENT_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +25,7 @@ pub(in crate::development_regional) enum Encoding {
     #[default]
     Jsonl,
     Gzip,
+    GzipCompact,
 }
 
 impl Encoding {
@@ -31,18 +33,31 @@ impl Encoding {
         match self {
             Self::Jsonl => SCHEMA,
             Self::Gzip => "eew.development-regional.journal-segment/2",
+            Self::GzipCompact => "eew.development-regional.journal-segment/3",
         }
     }
     pub(super) const fn checkpoint_schema(self) -> &'static str {
         match self {
             Self::Jsonl => checkpoint::SEGMENTED_SCHEMA,
             Self::Gzip => checkpoint::GZIP_SEGMENTED_SCHEMA,
+            Self::GzipCompact => checkpoint::COMPACT_EPOCH_SCHEMA,
         }
     }
+    pub(in crate::development_regional) const fn is_gzip(self) -> bool {
+        matches!(self, Self::Gzip | Self::GzipCompact)
+    }
+
+    pub(super) const fn epoch_layout_schema(self) -> &'static str {
+        match self {
+            Self::GzipCompact => super::epochs::COMPACT_LAYOUT_SCHEMA,
+            _ => super::epochs::LAYOUT_SCHEMA,
+        }
+    }
+
     pub(super) fn data_name(self, ordinal: usize) -> String {
         match self {
             Self::Jsonl => format!("segment-{ordinal:08}.jsonl"),
-            Self::Gzip => format!("segment-{ordinal:08}.jsonl.gz"),
+            Self::Gzip | Self::GzipCompact => format!("segment-{ordinal:08}.jsonl.gz"),
         }
     }
     pub(in crate::development_regional) fn selection(
@@ -56,9 +71,13 @@ impl Encoding {
             "aggregate_byte_limit":MAX_JOURNAL_BYTES,"terminal_file":TERMINAL_FILE,
             "terminal_reserve_bytes":TERMINAL_RESERVE_BYTES,
         });
-        if self == Self::Gzip {
+        if self.is_gzip() {
             value["encoding"] = json!("gzip");
             value["maximum_decoded_event_bytes"] = json!(MAX_DECODED_EVENT_BYTES);
+        }
+        if self == Self::GzipCompact {
+            value["encoding"] = json!("gzip_compact");
+            value["maximum_restored_event_bytes"] = json!(MAX_RESTORED_EVENT_BYTES);
         }
         value
     }
@@ -69,7 +88,7 @@ impl Encoding {
     ) -> Value {
         let mut layout = self.selection("regional.journal", segment_bytes);
         if let Some(maximum) = maximum_epochs {
-            layout["schema_version"] = json!(super::epochs::LAYOUT_SCHEMA);
+            layout["schema_version"] = json!(self.epoch_layout_schema());
             layout["maximum_epochs"] = json!(maximum);
             layout["segment_schema_version"] = json!(self.schema());
             layout["maximum_epoch_manifest_bytes"] = json!(super::epochs::MAX_MANIFEST_BYTES);
@@ -79,7 +98,7 @@ impl Encoding {
     pub(super) fn encode(self, source: &[u8]) -> Result<Cow<'_, [u8]>> {
         match self {
             Self::Jsonl => Ok(Cow::Borrowed(source)),
-            Self::Gzip => {
+            Self::Gzip | Self::GzipCompact => {
                 let mut encoder = GzEncoder::new(Vec::new(), Compression::new(JOURNAL_GZIP_LEVEL));
                 encoder.write_all(source)?;
                 Ok(Cow::Owned(encoder.finish()?))
@@ -89,7 +108,7 @@ impl Encoding {
     pub(super) fn reader<'a>(self, stored: impl Read + 'a) -> Box<dyn BufRead + 'a> {
         match self {
             Self::Jsonl => Box::new(BufReader::new(stored)),
-            Self::Gzip => Box::new(BufReader::new(MultiGzDecoder::new(stored))),
+            Self::Gzip | Self::GzipCompact => Box::new(BufReader::new(MultiGzDecoder::new(stored))),
         }
     }
 }

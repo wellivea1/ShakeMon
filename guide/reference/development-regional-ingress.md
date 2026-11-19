@@ -811,6 +811,29 @@ See [Confirmed checkpoints and unknown input](native-working-state.md#confirmed-
 Segmentation leaves the authorized provider duration, capture limits, and
 storage stop floor in force.
 
+### Compact primary journal
+
+Set `"verified_journal_encoding": "gzip_compact"` with
+`--regional-checkpoint`, `--regional-journal-segment-bytes` and
+`verified_journal_maximum_epochs`. The compact segment /3 format retains
+station-motion orientation and waveform-health evidence once when its embedded
+and top-level values have identical JSON bytes. The daemon reconstructs the
+original event before passing it to checkpoint and finalized-journal readers.
+
+A gzip decoder exposes the stored rows. The zero-based
+`compact_station_motion_indices` array selects entries in `products`.
+Restore each selected product's `payload.orientation_summary` from
+`input_frame_summary.component_coherence.orientation_window` within its payload.
+Restore `payload.waveform_health` from that window's
+`resampling_window.correction_window.health_assessed_window`. Then remove the
+storage index from the row. Segment seals bind compressed bytes,
+`decoded_events` and `restored_events` separately. Both event digests include
+the trailing newlines. The daemon checks these identities during recovery.
+The 64 MiB stored quota and terminal reserve apply. Each event is bounded by
+8 MiB, with aggregate limits of 256 MiB of decoded stored data and 512 MiB of
+restored event data. Compact checkpoints use /5. Earlier gzip, plain segment
+and unsegmented checkpoints remain readable.
+
 ### Rollover of the primary gzip journal
 
 With gzip segmentation and `--regional-checkpoint`, the descriptor may set

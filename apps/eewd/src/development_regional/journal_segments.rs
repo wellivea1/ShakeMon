@@ -1,9 +1,12 @@
 //! Immutable diagnostic segments within the existing finite run byte ceiling.
 
+mod compact;
 mod encoding;
 mod epochs;
 pub(super) use encoding::Encoding;
-use encoding::{DecodedEvents, EventDigest, HashingReader, MAX_DECODED_EVENT_BYTES};
+use encoding::{
+    DecodedEvents, EventDigest, HashingReader, MAX_DECODED_EVENT_BYTES, MAX_RESTORED_EVENT_BYTES,
+};
 pub(super) use epochs::{EpochPrefix, validate_epochs};
 
 use std::{
@@ -85,6 +88,8 @@ struct Receipt {
     event_bytes_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decoded_events: Option<DecodedEvents>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored_events: Option<DecodedEvents>,
     file_bytes: usize,
     file_sha256: String,
 }
@@ -153,11 +158,12 @@ pub(super) fn read_closed(
         "regional journal lacks complete confirmed custody"
     );
     let (progress, manifest_bytes) = match (maximum_epochs, &summary.completed_epochs) {
-        (Some(maximum), Some(manifests)) if encoding == Encoding::Gzip => {
+        (Some(maximum), Some(manifests)) if encoding.is_gzip() => {
             let progress = epochs::verify_progress(
                 directory,
                 segment_bytes,
                 maximum,
+                encoding,
                 manifests,
                 &summary.completed_segments,
                 &mut observe,
@@ -184,7 +190,7 @@ pub(super) fn read_closed(
     let row: Value = serde_json::from_slice(&terminal)?;
     let seal = &row["segmented_journal"];
     let layout_matches = if let Some(manifests) = &summary.completed_epochs {
-        seal["schema_version"] == epochs::LAYOUT_SCHEMA
+        seal["schema_version"] == encoding.epoch_layout_schema()
             && seal["manifest_bytes"] == manifest_bytes
             && seal["completed_epochs"] == json!(manifests)
     } else {
@@ -215,6 +221,7 @@ struct Progress {
     events: u64,
     bytes: usize,
     decoded: usize,
+    restored: usize,
 }
 
 impl Progress {
@@ -245,9 +252,9 @@ impl Progress {
                     && segment.file_bytes - segment.event_bytes <= MAX_FOOTER_BYTES,
                 "checkpoint segment sequence or file bounds differ"
             );
-            match (encoding, &segment.decoded_events) {
-                (Encoding::Jsonl, None) => {}
-                (Encoding::Gzip, Some(logical)) => {
+            match (encoding.is_gzip(), &segment.decoded_events) {
+                (false, None) => {}
+                (true, Some(logical)) => {
                     ensure!(
                         logical.bytes > 0
                             && logical.bytes <= MAX_DECODED_EVENT_BYTES - self.decoded,
@@ -256,6 +263,18 @@ impl Progress {
                     self.decoded += logical.bytes;
                 }
                 _ => anyhow::bail!("checkpoint segment encoding or decoded identity differs"),
+            }
+            match (encoding == Encoding::GzipCompact, &segment.restored_events) {
+                (false, None) => {}
+                (true, Some(restored)) => {
+                    ensure!(
+                        restored.bytes > 0
+                            && restored.bytes <= MAX_RESTORED_EVENT_BYTES - self.restored,
+                        "checkpoint restored journal byte bound"
+                    );
+                    self.restored += restored.bytes;
+                }
+                _ => anyhow::bail!("checkpoint segment encoding or restored identity differs"),
             }
             ensure!(
                 segment.file_bytes <= MAX_DATA_BYTES - self.bytes,
@@ -314,16 +333,7 @@ impl Receipt {
             .take((MAX_FOOTER_BYTES + 1) as u64)
             .read_to_end(line)?;
         ensure!(
-            *line
-                == seal(
-                    encoding,
-                    self.ordinal,
-                    self.first_event_ordinal,
-                    self.event_count,
-                    self.event_bytes,
-                    &self.event_bytes_sha256,
-                    self.decoded_events.as_ref()
-                )?
+            *line == self.seal(encoding)?
                 && self.event_bytes + stored_seal.len() == self.file_bytes,
             "segment seal differs"
         );
@@ -342,6 +352,10 @@ impl Receipt {
     ) -> Result<()> {
         let mut count = 0_u64;
         let mut logical = self.decoded_events.as_ref().map(|_| EventDigest::default());
+        let mut restored = self
+            .restored_events
+            .as_ref()
+            .map(|_| EventDigest::default());
         while checkpoint::read_event_line(reader, line)? > 0 {
             ensure!(count < self.event_count, "segment event count differs");
             if let (Some(expected), Some(actual)) = (&self.decoded_events, &mut logical) {
@@ -351,14 +365,51 @@ impl Receipt {
                 );
                 actual.update(line);
             }
-            observe(serde_json::from_slice(line)?)?;
+            let mut event = serde_json::from_slice(line)?;
+            if let (Some(expected), Some(actual)) = (&self.restored_events, &mut restored) {
+                let remaining = expected.bytes - actual.bytes;
+                let reconstruction =
+                    compact::restore(&mut event, remaining.min(MAX_JOURNAL_LINE_BYTES))?;
+                let original = reconstruction.as_deref().unwrap_or(line);
+                ensure!(
+                    original.len() <= remaining,
+                    "segment restored content exceeds receipt"
+                );
+                actual.update(original);
+            }
+            observe(event)?;
             count += 1;
         }
         ensure!(
             count == self.event_count && logical.map(EventDigest::finish) == self.decoded_events,
             "segment count or decoded event identity differs"
         );
+        ensure!(
+            restored.map(EventDigest::finish) == self.restored_events,
+            "segment restored event identity differs"
+        );
         Ok(())
+    }
+
+    fn seal(&self, encoding: Encoding) -> Result<Vec<u8>> {
+        let mut value = json!({
+            "record_type": "segment_seal", "schema_version": encoding.schema(),
+            "ordinal": self.ordinal, "first_event_ordinal": self.first_event_ordinal,
+            "event_count": self.event_count, "event_bytes": self.event_bytes,
+            "event_bytes_sha256": self.event_bytes_sha256,
+        });
+        if let Some(decoded) = &self.decoded_events {
+            value["decoded_events"] = json!(decoded);
+        }
+        if let Some(restored) = &self.restored_events {
+            value["restored_events"] = json!(restored);
+        }
+        let bytes = line(&value)?;
+        ensure!(
+            bytes.len() <= MAX_FOOTER_BYTES,
+            "regional journal segment seal byte capacity"
+        );
+        Ok(bytes)
     }
 }
 
@@ -375,10 +426,14 @@ pub(super) fn start(
     if let Some(maximum) = maximum_epochs {
         validate_epochs(maximum)?;
         ensure!(
-            encoding == Encoding::Gzip && checkpoint.is_some(),
+            encoding.is_gzip() && checkpoint.is_some(),
             "journal epochs require gzip checkpoint storage"
         );
     }
+    ensure!(
+        encoding != Encoding::GzipCompact || maximum_epochs.is_some(),
+        "regional compact gzip requires checkpoint epochs"
+    );
     fs::create_dir(directory).context("reserve a fresh regional journal directory")?;
     let epochs = maximum_epochs
         .map(|maximum| epochs::Epochs::new(directory, maximum))
@@ -401,6 +456,7 @@ pub(super) fn start(
             encoding,
             epochs,
             decoded_bytes: 0,
+            restored_bytes: 0,
             segments: Vec::new(),
             active: None,
             confirmed_bytes: 0,
@@ -415,6 +471,7 @@ struct Writer {
     epochs: Option<epochs::Epochs>,
     encoding: Encoding,
     decoded_bytes: usize,
+    restored_bytes: usize,
     directory: PathBuf,
     minimum_free_bytes: u64,
     segment_bytes: usize,
@@ -426,6 +483,7 @@ struct Writer {
 
 struct Segment {
     logical: Option<EventDigest>,
+    restored: Option<EventDigest>,
     file: ImmutableObjectWriter,
     event_count: u64,
     event_bytes: usize,
@@ -543,7 +601,11 @@ impl Writer {
         let schema = if let Some(epochs) = &self.epochs {
             prefix["maximum_epochs"] = json!(epochs.maximum);
             prefix["completed_epochs"] = json!(epochs.sealed);
-            checkpoint::EPOCH_SCHEMA
+            if self.encoding == Encoding::GzipCompact {
+                checkpoint::COMPACT_EPOCH_SCHEMA
+            } else {
+                checkpoint::EPOCH_SCHEMA
+            }
         } else {
             self.encoding.checkpoint_schema()
         };
@@ -556,14 +618,24 @@ impl Writer {
     }
 
     fn append(&mut self, value: &Value) -> Result<()> {
-        let event = line(value)?;
-        if self.encoding == Encoding::Gzip {
+        let original = line(value)?;
+        let compact = if self.encoding == Encoding::GzipCompact {
+            ensure!(
+                original.len() <= MAX_RESTORED_EVENT_BYTES - self.restored_bytes,
+                "regional journal restored event byte capacity"
+            );
+            compact::project(value)?.filter(|encoded| encoded.len() < original.len())
+        } else {
+            None
+        };
+        let event = compact.as_deref().unwrap_or(&original);
+        if self.encoding.is_gzip() {
             ensure!(
                 event.len() <= MAX_DECODED_EVENT_BYTES - self.decoded_bytes,
                 "regional journal decoded event byte capacity"
             );
         }
-        let line = self.encoding.encode(&event)?;
+        let line = self.encoding.encode(event)?;
         ensure!(
             line.len() + MAX_FOOTER_BYTES <= self.segment_bytes,
             "regional journal event cannot fit in a segment"
@@ -590,7 +662,8 @@ impl Writer {
                 .map_or_else(|| self.directory.clone(), |e| e.current(&self.directory));
             let file = ImmutableObjectWriter::create(directory, &self.encoding.data_name(ordinal))?;
             self.active = Some(Segment {
-                logical: (self.encoding == Encoding::Gzip).then(EventDigest::default),
+                logical: self.encoding.is_gzip().then(EventDigest::default),
+                restored: (self.encoding == Encoding::GzipCompact).then(EventDigest::default),
                 file,
                 event_count: 0,
                 event_bytes: 0,
@@ -610,8 +683,12 @@ impl Writer {
         active.event_bytes += line.len();
         active.digest.update(&line);
         if let Some(logical) = &mut active.logical {
-            logical.update(&event);
+            logical.update(event);
             self.decoded_bytes += event.len();
+        }
+        if let Some(restored) = &mut active.restored {
+            restored.update(&original);
+            self.restored_bytes += original.len();
         }
         Ok(())
     }
@@ -621,17 +698,19 @@ impl Writer {
             return Ok(());
         };
         let ordinal = self.next_ordinal();
-        let event_bytes_sha256 = format!("{:x}", segment.digest.clone().finalize());
-        let decoded_events = segment.logical.map(EventDigest::finish);
-        let raw_seal = seal(
-            self.encoding,
+        let mut receipt = Receipt {
             ordinal,
-            self.confirmed_events,
-            segment.event_count,
-            segment.event_bytes,
-            &event_bytes_sha256,
-            decoded_events.as_ref(),
-        )?;
+            file: self.encoding.data_name(ordinal),
+            first_event_ordinal: self.confirmed_events,
+            event_count: segment.event_count,
+            event_bytes: segment.event_bytes,
+            event_bytes_sha256: format!("{:x}", segment.digest.clone().finalize()),
+            decoded_events: segment.logical.map(EventDigest::finish),
+            restored_events: segment.restored.map(EventDigest::finish),
+            file_bytes: 0,
+            file_sha256: String::new(),
+        };
+        let raw_seal = receipt.seal(self.encoding)?;
         let seal = self.encoding.encode(&raw_seal)?;
         ensure!(
             seal.len() <= MAX_FOOTER_BYTES,
@@ -641,20 +720,11 @@ impl Writer {
         segment.file.write(&seal)?;
         segment.digest.update(&seal);
         segment.file.promote()?;
-        let file_bytes = segment.event_bytes + seal.len();
-        self.segments.push(Receipt {
-            ordinal,
-            file: self.encoding.data_name(ordinal),
-            decoded_events,
-            first_event_ordinal: self.confirmed_events,
-            event_count: segment.event_count,
-            event_bytes: segment.event_bytes,
-            event_bytes_sha256,
-            file_bytes,
-            file_sha256: format!("{:x}", segment.digest.finalize()),
-        });
-        self.confirmed_events += segment.event_count;
-        self.confirmed_bytes += file_bytes;
+        receipt.file_bytes = segment.event_bytes + seal.len();
+        receipt.file_sha256 = format!("{:x}", segment.digest.finalize());
+        self.confirmed_events += receipt.event_count;
+        self.confirmed_bytes += receipt.file_bytes;
+        self.segments.push(receipt);
         Ok(())
     }
 
@@ -678,7 +748,7 @@ impl Writer {
         }));
         if let Some(epochs) = &self.epochs {
             let state = &mut event["segmented_journal"];
-            state["schema_version"] = json!(epochs::LAYOUT_SCHEMA);
+            state["schema_version"] = json!(self.encoding.epoch_layout_schema());
             state["completed_segments"] = json!(self.next_ordinal());
             state["completed_epochs"] = json!(epochs.sealed);
             state["manifest_bytes"] = json!(epochs.bytes());
@@ -741,31 +811,6 @@ impl Writer {
         );
         Ok(())
     }
-}
-
-fn seal(
-    encoding: Encoding,
-    ordinal: usize,
-    first_event_ordinal: u64,
-    event_count: u64,
-    event_bytes: usize,
-    event_bytes_sha256: &str,
-    decoded: Option<&DecodedEvents>,
-) -> Result<Vec<u8>> {
-    let mut value = json!({
-        "record_type": "segment_seal", "schema_version": encoding.schema(), "ordinal": ordinal,
-        "first_event_ordinal": first_event_ordinal, "event_count": event_count,
-        "event_bytes": event_bytes, "event_bytes_sha256": event_bytes_sha256,
-    });
-    if let Some(decoded) = decoded {
-        value["decoded_events"] = json!(decoded);
-    }
-    let bytes = line(&value)?;
-    ensure!(
-        bytes.len() <= MAX_FOOTER_BYTES,
-        "regional journal segment seal byte capacity"
-    );
-    Ok(bytes)
 }
 
 fn line(value: &Value) -> Result<Vec<u8>> {
@@ -925,6 +970,7 @@ mod tests {
             epochs: None,
             encoding: Encoding::Gzip,
             decoded_bytes: MAX_DECODED_EVENT_BYTES,
+            restored_bytes: 0,
             directory: root.path().to_path_buf(),
             minimum_free_bytes: 0,
             segment_bytes: MIN_SEGMENT_BYTES,
