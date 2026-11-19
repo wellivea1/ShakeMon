@@ -1,5 +1,6 @@
 //! Clock retirement of the exact published state from a stopped regional producer.
 
+use super::{MAX_LIVE_LEDGER_GENERATION, decision_ledger_predecessors, decision_ledger_root};
 use anyhow::{Context, Result, ensure};
 use eew_backend::decision::{BackendDecision, DecisionView};
 use eew_capture::ImmutableObjectWriter;
@@ -20,6 +21,7 @@ pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const LEGACY_SCHEMA: &str = "eew.development-regional.observed-policy-clock-recovery/1";
 const SCHEMA: &str = "eew.development-regional.observed-policy-clock-recovery/2";
 const STAGED: &str = "published-predecessor-decisions";
+const STAGED_ANCESTORS: &str = "published-predecessor-ancestors";
 const RETIRED: &str = "retired-predecessor-decisions";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -35,6 +37,7 @@ pub struct Predecessor {
     pub root: PathBuf,
     pub pin: Pin,
     pub view: DecisionView,
+    pub ledger_generation: u8,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -45,6 +48,8 @@ pub struct Retirement {
     pub new_declaration_sha256: ContentHash,
     pub acknowledged_at: ClockReading,
     pub decision_view: DecisionView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    predecessor_ledger_generation: Option<u8>,
     warning_capability: bool,
 }
 
@@ -105,14 +110,23 @@ impl Predecessor {
     ) -> Result<Retirement> {
         let staged = publication.join(STAGED);
         let successor = publication.join(RETIRED);
+        let generation = self.ledger_generation;
+        ensure!(
+            generation <= MAX_LIVE_LEDGER_GENERATION,
+            "regional policy ledger generation exceeds recovery bound"
+        );
+        let ancestor_root = publication.join(STAGED_ANCESTORS);
+        let staged_ancestors = decision_ledger_predecessors(&ancestor_root, generation);
         let mut settings = self.view.current_writer.clone();
+        let peak_ledgers = u64::from(generation) + 2;
         let control_bytes = u64::try_from(settings.max_commits)?
             .checked_add(4)
             .and_then(|count| count.checked_mul(16_384))
+            .and_then(|bytes| bytes.checked_mul(u64::from(generation) + 1))
             .context("regional policy recovery control capacity overflow")?;
         let reserve = settings
             .max_storage_bytes
-            .checked_mul(2)
+            .checked_mul(peak_ledgers)
             .and_then(|bytes| bytes.checked_add(control_bytes))
             .and_then(|bytes| bytes.checked_add(MAX_BYTES))
             .and_then(|bytes| bytes.checked_add(minimum_free))
@@ -122,7 +136,19 @@ impl Predecessor {
             "regional policy recovery free space"
         );
         fs::create_dir(&staged)?;
-        BackendDecision::stage_published_prefix(&self.root.join("decisions"), &staged, &self.view)?;
+        if !staged_ancestors.is_empty() {
+            fs::create_dir(&ancestor_root)?;
+            for path in &staged_ancestors {
+                fs::create_dir(path)?;
+            }
+        }
+        BackendDecision::stage_published_prefix_with_predecessors(
+            &decision_ledger_root(&self.root, generation),
+            &staged,
+            &self.view,
+            &decision_ledger_predecessors(&self.root, generation),
+            &staged_ancestors,
+        )?;
         settings.producer = DecisionLifecycleProducer {
             software_sha256,
             configuration_sha256: settings.producer.configuration_sha256,
@@ -141,17 +167,19 @@ impl Predecessor {
             &staged,
             self.view.registration_sha256,
             self.view.acknowledged_head,
-            &[],
+            &staged_ancestors,
             &successor,
             settings.producer,
         )?);
+        let mut predecessors = staged_ancestors;
+        predecessors.push(staged);
         let decision = BackendDecision::open_or_create_with_predecessors(
             &successor,
             settings,
             self.view.authority_sha256,
             clock_epoch,
             clock.clone(),
-            &[staged],
+            &predecessors,
         )?;
         let acknowledged_at = clock.now()?;
         let decision_view = decision.view(BackendMode::LiveShadow)?;
@@ -162,9 +190,10 @@ impl Predecessor {
             new_declaration_sha256,
             acknowledged_at,
             decision_view,
+            predecessor_ledger_generation: (generation > 0).then_some(generation),
             warning_capability: false,
         };
-        retirement.verify(publication, self.pin, &self.view)?;
+        retirement.verify(publication, self.pin, &self.view, generation)?;
         Ok(retirement)
     }
 }
@@ -177,10 +206,18 @@ impl Retirement {
     }
 
     /// Verify the terminal branch from the same published predecessor.
-    pub fn verify(&self, publication: &Path, pin: Pin, prior: &DecisionView) -> Result<()> {
+    pub fn verify(
+        &self,
+        publication: &Path,
+        pin: Pin,
+        prior: &DecisionView,
+        generation: u8,
+    ) -> Result<()> {
         ensure!(
             matches!(self.schema_version.as_str(), SCHEMA | LEGACY_SCHEMA)
                 && self.predecessor == pin
+                && generation <= MAX_LIVE_LEDGER_GENERATION
+                && self.predecessor_ledger_generation == (generation > 0).then_some(generation)
                 && !self.warning_capability,
             "regional policy recovery declaration differs"
         );
@@ -194,11 +231,12 @@ impl Retirement {
                 .is_some_and(|last| last <= self.acknowledged_at.monotonic),
             "regional policy recovery acknowledgement clock differs"
         );
-        BackendDecision::verify_published_recovery(
+        BackendDecision::verify_published_recovery_with_predecessors(
             &publication.join(STAGED),
             prior,
             &publication.join(RETIRED),
             &self.decision_view,
+            &decision_ledger_predecessors(&publication.join(STAGED_ANCESTORS), generation),
         )?;
         Ok(())
     }

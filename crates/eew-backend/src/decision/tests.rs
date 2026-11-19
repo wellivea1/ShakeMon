@@ -740,6 +740,102 @@ async fn expiry_uses_monotonic_time_and_keeps_clock_failure_visible() -> Result<
 }
 
 #[tokio::test]
+async fn live_continuation_preserves_the_lease_clock_and_exact_acknowledged_state()
+-> Result<(), Box<dyn Error>> {
+    use eew_protocol::BackendMode;
+
+    let temp = TempDir::new()?;
+    let root = temp.path().join("decisions");
+    let child = temp.path().join("decisions-01");
+    let time = clock(10)?;
+    let mut settings = settings();
+    settings.evidence_class = EvidenceClass::ComponentOnly;
+    let mut manager =
+        BackendDecision::open_or_create(&root, settings, digest(1), digest(2), time.clone())?;
+    let genesis_bytes = manager.ledger_stored_bytes();
+    manager.submit(issue())?;
+    let issue = completed(&mut manager).await?;
+    assert_eq!(manager.ledger_stored_bytes(), issue.stored_bytes());
+    assert!(issue.stored_bytes() > genesis_bytes);
+    let first = issue.revisions[0].identity;
+    let original = retained(&root)?;
+    let previous = manager.view(BackendMode::LiveShadow)?;
+    let child_path = child.clone();
+
+    time.advance(DurationNanos::from_nanos(100))?;
+    let mut manager =
+        tokio::task::spawn_blocking(move || manager.continue_live(child_path, &[])).await??;
+    assert_eq!(manager.head().sequence, 1);
+    assert_eq!(manager.owner(), issue.checkpoint());
+    assert_eq!(manager.checkpoint_sha256(), issue.checkpoint_sha256);
+    let linked = manager.view(BackendMode::LiveShadow)?;
+    BackendDecision::verify_live_publication_continuation(&root, &previous, &child, &linked)?;
+    let mut substituted = linked.clone();
+    substituted.checkpoint_sha256 = digest(9);
+    assert!(
+        BackendDecision::verify_live_publication_continuation(
+            &root,
+            &previous,
+            &child,
+            &substituted
+        )
+        .is_err()
+    );
+    assert_eq!(
+        manager.ledger_stored_bytes(),
+        fs::metadata(child.join("ledger/commit-00000000000000000001.json"))?.len()
+    );
+    assert_retained(&original)?;
+
+    manager.submit_expiry_if_due()?;
+    let expired = completed(&mut manager).await?;
+    assert_eq!(expired.head.sequence, 2);
+    assert_eq!(expired.revisions[0].identity.decision_id, first.decision_id);
+    assert_eq!(
+        expired.revisions[0].cause,
+        eew_core::DecisionRevisionCause::LeaseExpired
+    );
+    let registration = manager.registration_sha256();
+    let active = manager.view(BackendMode::LiveShadow)?;
+    BackendDecision::verify_fresh_publication(
+        &child,
+        &active,
+        Some(linked.acknowledged_head),
+        &expired.revisions,
+    )?;
+    manager.close().await?;
+    let recovered = BackendDecision::read_snapshot_with_predecessors(
+        &child,
+        registration,
+        expired.head,
+        std::slice::from_ref(&root),
+    )?;
+    assert_eq!(recovered.ledger().owner(), expired.checkpoint());
+    drop(recovered);
+
+    let staged_ancestor = temp.path().join("staged-ancestor");
+    let staged = temp.path().join("staged");
+    fs::create_dir(&staged_ancestor)?;
+    fs::create_dir(&staged)?;
+    BackendDecision::stage_published_prefix_with_predecessors(
+        &child,
+        &staged,
+        &active,
+        &[root],
+        std::slice::from_ref(&staged_ancestor),
+    )?;
+    let staged = BackendDecision::read_snapshot_with_predecessors(
+        staged,
+        registration,
+        expired.head,
+        &[staged_ancestor],
+    )?;
+    assert_eq!(staged.ledger().owner(), expired.checkpoint());
+    assert_retained(&original)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn full_continuation_preserves_recorded_state_then_acknowledges_new_clock_recovery()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;

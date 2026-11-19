@@ -32,6 +32,7 @@ use tokio::{
 
 use super::super::Stream;
 use super::*;
+use eew_backend::decision::BackendDecisionSettings;
 
 fn retain(root: &Path, bytes: &[u8]) -> Result<ContentHash> {
     let hash = digest(bytes);

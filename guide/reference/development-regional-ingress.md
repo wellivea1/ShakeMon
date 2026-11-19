@@ -289,6 +289,21 @@ exact declaration as `declaration_sha256`.
 The decision ledger has its own quota. Inspect `verified_observed_policy` in
 `result.json` for queue losses, closure and storage failures. An unconfirmed outcome leaves the last published
 cut and its original lease available for inspection. Host UTC is unqualified.
+
+With publication epochs enabled, the worker continues its active decision
+ledger when one MiB or one commit slot remains. It seals the acknowledged
+segment, opens the next `decisions-NN` directory and publishes a
+`ledger_continuation` cut. The cut keeps the same decision authority, lease
+clock, checkpoint and decision identities. Ledger commit numbers restart in
+the new segment, and the policy cuts keep their original order and hash links.
+The signed relay verifies the seal and continuation commit. Stopped replay
+recreates the original segments, acknowledgements and cuts.
+
+At most seven decision ledger segments can serve one publication. The final
+generation is reserved for explicit clock retirement after the producer stops.
+The retirement command verifies and stages the sealed ancestors along with
+the latest published ledger prefix. Station and source state continue on
+their own paths during a live decision ledger continuation.
 All outputs are experimental diagnostics with warning capability disabled.
 
 ### Replay a stopped policy

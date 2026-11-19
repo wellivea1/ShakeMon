@@ -140,7 +140,12 @@ async fn held_consumer_retracts_and_reissues_across_a_sealed_grid_gap() -> Resul
         "last_cut_sha256":worker.previous,"declaration_sha256":digest(&serde_json::to_vec(&declaration)?).to_hex(),
         "terminal":"upstream_closed","failure":null,"warning_capability":false,
     });
-    worker.decisions.close().await?;
+    worker
+        .decisions
+        .take()
+        .context("active decision ledger missing")?
+        .close()
+        .await?;
     let result = json!({
         "schema_version":"eew.development-regional.result/1","status":"stopped",
         "evidence_class":"component_only","warning_capability":false,"verified_observed_policy":observed,

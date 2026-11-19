@@ -11,6 +11,23 @@ pub const EPOCHED_OBSERVED_POLICY: &str = "eew.development-regional.observed-pol
 pub const MAX_CUTS_PER_EPOCH: u16 = 512;
 pub const GRID_INPUT_GAP_TRIGGER: &str = "grid_input_gap";
 pub const TERMINAL_PRUNE_TRIGGER: &str = "terminal_prune";
+pub const LEDGER_CONTINUATION_TRIGGER: &str = "ledger_continuation";
+// Leave one of the registered ledger generations for explicit clock retirement.
+pub const MAX_LIVE_LEDGER_GENERATION: u8 = eew_core::MAX_DECISION_LIFECYCLE_JOURNALS - 2;
+
+pub fn decision_ledger_root(publication: &Path, generation: u8) -> PathBuf {
+    if generation == 0 {
+        publication.join("decisions")
+    } else {
+        publication.join(format!("decisions-{generation:02}"))
+    }
+}
+
+pub fn decision_ledger_predecessors(publication: &Path, generation: u8) -> Vec<PathBuf> {
+    (0..generation)
+        .map(|index| decision_ledger_root(publication, index))
+        .collect()
+}
 
 /// Position of unavailable policy inputs in the original direct-motion journal.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

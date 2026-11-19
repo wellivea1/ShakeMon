@@ -100,9 +100,16 @@ pub struct DecisionLifecycleCommitReceipt {
     pub checkpoint_sha256: ContentHash,
     pub revisions: Vec<DecisionLifecycleRecord>,
     pub flush_boundary: DecisionLifecycleLedgerFlushBoundary,
+    stored_bytes: u64,
     checkpoint: DecisionLifecycleOwner,
 }
 impl DecisionLifecycleCommitReceipt {
+    /// Total bytes in the active ledger inventory after this commit.
+    #[must_use]
+    pub const fn stored_bytes(&self) -> u64 {
+        self.stored_bytes
+    }
+
     /// Exact committed state; worker consumers receive it only after their
     /// configured acknowledgement barrier succeeds.
     #[must_use]
@@ -317,6 +324,45 @@ impl DecisionLifecycleLedgerSnapshot {
         ),
         DecisionLifecycleLedgerError,
     > {
+        let mut ledger = self.into_registered_writer()?;
+        let at = clock.now().map_err(DecisionLifecycleError::from)?;
+        let before = ledger.owner.checkpoint_bytes()?;
+        let (recovered, revisions) = DecisionLifecycleOwner::restore_checkpoint(
+            &before,
+            ledger.config.lifecycle_limits,
+            clock_epoch_sha256,
+            &RecordedClock(at),
+        )?;
+        let receipt = if before == recovered.checkpoint_bytes()? {
+            None
+        } else {
+            Some(ledger.persist(
+                Operation::Recovery {
+                    clock_epoch_sha256,
+                    at,
+                },
+                recovered,
+                revisions,
+            )?)
+        };
+        Ok((ledger, receipt))
+    }
+
+    /// Adopt a verified continuation genesis during a live writer handoff.
+    /// The caller retains its original clock and evaluates leases at the next
+    /// ordinary policy cut. An existing writer restart uses `into_writer`.
+    pub fn into_live_continuation_writer(
+        self,
+    ) -> Result<DecisionLifecycleLedger, DecisionLifecycleLedgerError> {
+        if self.generation == 0 || self.head.sequence != 1 {
+            return Err(DecisionLifecycleLedgerError::Integrity);
+        }
+        self.into_registered_writer()
+    }
+
+    fn into_registered_writer(
+        self,
+    ) -> Result<DecisionLifecycleLedger, DecisionLifecycleLedgerError> {
         let actual = continuation::read_seal(&self.root)?;
         actual.validate(self.head, hash(&self.owner.checkpoint_bytes()?))?;
         if actual.closed {
@@ -332,15 +378,7 @@ impl DecisionLifecycleLedgerSnapshot {
             schema,
             ..
         } = self;
-        let at = clock.now().map_err(DecisionLifecycleError::from)?;
-        let before = owner.checkpoint_bytes()?;
-        let (recovered, revisions) = DecisionLifecycleOwner::restore_checkpoint(
-            &before,
-            config.lifecycle_limits,
-            clock_epoch_sha256,
-            &RecordedClock(at),
-        )?;
-        let mut ledger = DecisionLifecycleLedger {
+        Ok(DecisionLifecycleLedger {
             root,
             _lock: lock,
             config,
@@ -350,20 +388,7 @@ impl DecisionLifecycleLedgerSnapshot {
             uncommitted_temporaries,
             writer: Box::new(FileCommitWriter),
             schema,
-        };
-        let receipt = if before == recovered.checkpoint_bytes()? {
-            None
-        } else {
-            Some(ledger.persist(
-                Operation::Recovery {
-                    clock_epoch_sha256,
-                    at,
-                },
-                recovered,
-                revisions,
-            )?)
-        };
-        Ok((ledger, receipt))
+        })
     }
 }
 
@@ -505,8 +530,16 @@ impl DecisionLifecycleLedger {
         head: DecisionLifecycleLedgerHead,
         checkpoint_sha256: ContentHash,
         revisions: &[DecisionLifecycleRecord],
+        continued: bool,
     ) -> Result<(), DecisionLifecycleLedgerError> {
-        Self::read_publication_commit(root, previous, head, checkpoint_sha256, revisions)?;
+        Self::read_publication_commit(
+            root,
+            previous,
+            head,
+            checkpoint_sha256,
+            revisions,
+            continued,
+        )?;
         Ok(())
     }
 
@@ -518,8 +551,10 @@ impl DecisionLifecycleLedger {
         checkpoint_sha256: ContentHash,
         expected: DecisionLifecycleRef,
         checked_at: ClockReading,
+        continued: bool,
     ) -> Result<(), DecisionLifecycleLedgerError> {
-        let commit = Self::read_publication_commit(root, previous, head, checkpoint_sha256, &[])?;
+        let commit =
+            Self::read_publication_commit(root, previous, head, checkpoint_sha256, &[], continued)?;
         if !matches!(commit.operation,
             Operation::Command {
                 command: DecisionLifecycleCommand::PruneTerminal { expected: found },
@@ -537,6 +572,7 @@ impl DecisionLifecycleLedger {
         head: DecisionLifecycleLedgerHead,
         checkpoint_sha256: ContentHash,
         revisions: &[DecisionLifecycleRecord],
+        continued: bool,
     ) -> Result<Commit, DecisionLifecycleLedgerError> {
         check_regular_directory(root)?;
         let bytes = read_commit(&root.join(name(head.sequence)))?;
@@ -544,7 +580,12 @@ impl DecisionLifecycleLedger {
             return Err(DecisionLifecycleLedgerError::Integrity);
         }
         let commit: Commit = serde_json::from_slice(&bytes)?;
-        if commit.schema_version != DECISION_LIFECYCLE_LEDGER_SCHEMA
+        let schema = if continued {
+            DECISION_LIFECYCLE_CONTINUATION_SCHEMA
+        } else {
+            DECISION_LIFECYCLE_LEDGER_SCHEMA
+        };
+        if commit.schema_version != schema
             || serde_json::to_vec(&commit)? != bytes
             || previous.sequence.checked_add(1) != Some(head.sequence)
             || commit.sequence != head.sequence
@@ -897,9 +938,10 @@ impl DecisionLifecycleLedger {
         {
             return Err(DecisionLifecycleLedgerError::Integrity);
         }
-        let reserved = u64::try_from(bytes.len())
-            .ok()
-            .and_then(|size| size.checked_mul(2))
+        let commit_bytes =
+            u64::try_from(bytes.len()).map_err(|_| DecisionLifecycleLedgerError::Capacity)?;
+        let reserved = commit_bytes
+            .checked_mul(2)
             .and_then(|size| size.checked_add(inventory.total_bytes));
         if bytes.len() > MAX_DECISION_LIFECYCLE_COMMIT_BYTES
             || inventory.commits.len() >= self.config.storage_limits.max_commits
@@ -923,6 +965,7 @@ impl DecisionLifecycleLedger {
             checkpoint_sha256: hash(&checkpoint),
             revisions,
             flush_boundary: self.flush_boundary(),
+            stored_bytes: inventory.total_bytes + commit_bytes,
             checkpoint: self.owner.clone(),
         })
     }

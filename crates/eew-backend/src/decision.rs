@@ -409,6 +409,7 @@ fn check_acknowledgements(
 }
 
 pub struct BackendDecision {
+    root: PathBuf,
     clock: Arc<dyn Clock>,
     worker: DecisionLifecycleLedgerWorker,
     settings: BackendDecisionSettings,
@@ -416,6 +417,7 @@ pub struct BackendDecision {
     registration_sha256: ContentHash,
     checkpoint_sha256: ContentHash,
     head: DecisionLifecycleLedgerHead,
+    ledger_stored_bytes: u64,
     pending: Option<
         oneshot::Receiver<Result<DecisionLifecycleCommitReceipt, DecisionLifecycleLedgerError>>,
     >,
@@ -432,13 +434,15 @@ impl BackendDecision {
         previous: Option<DecisionLifecycleLedgerHead>,
         revisions: &[DecisionLifecycleRecord],
     ) -> Result<(), BackendDecisionError> {
-        let (root, previous_head) = Self::verify_publication_acknowledgement(root, view, previous)?;
+        let (root, previous_head, continued) =
+            Self::verify_publication_acknowledgement(root, view, previous)?;
         DecisionLifecycleLedger::verify_publication_commit(
             &root.join("ledger"),
             previous_head,
             view.acknowledged_head,
             view.checkpoint_sha256,
             revisions,
+            continued,
         )?;
         Ok(())
     }
@@ -451,7 +455,7 @@ impl BackendDecision {
         expected: DecisionLifecycleRef,
         checked_at: ClockReading,
     ) -> Result<(), BackendDecisionError> {
-        let (root, previous_head) =
+        let (root, previous_head, continued) =
             Self::verify_publication_acknowledgement(root, view, Some(previous))?;
         DecisionLifecycleLedger::verify_publication_terminal_prune(
             &root.join("ledger"),
@@ -460,6 +464,7 @@ impl BackendDecision {
             view.checkpoint_sha256,
             expected,
             checked_at,
+            continued,
         )?;
         Ok(())
     }
@@ -468,12 +473,13 @@ impl BackendDecision {
         root: &Path,
         view: &DecisionView,
         previous: Option<DecisionLifecycleLedgerHead>,
-    ) -> Result<(PathBuf, DecisionLifecycleLedgerHead), BackendDecisionError> {
+    ) -> Result<(PathBuf, DecisionLifecycleLedgerHead, bool), BackendDecisionError> {
         let root = resolve_root(root)?;
         let registration = read_registration(&root)?;
         let registration_bytes =
             serde_json::to_vec(&registration).map_err(DecisionLifecycleLedgerError::from)?;
-        if registration.continuation.is_some()
+        let continued = registration.continuation.is_some();
+        if (continued && previous.is_none())
             || control_hash(&registration_bytes) != view.registration_sha256
             || registration.authority_sha256 != view.authority_sha256
             || registration.settings != view.current_writer
@@ -501,7 +507,7 @@ impl BackendDecision {
         if bytes != serde_json::to_vec(&expected).map_err(DecisionLifecycleLedgerError::from)? {
             return Err(BackendDecisionError::InvalidControl);
         }
-        Ok((root, previous_head))
+        Ok((root, previous_head, continued))
     }
 
     pub fn read_snapshot(
@@ -576,13 +582,32 @@ impl BackendDecision {
             )?;
             registration
         };
-        let (mut store, _) = read_anchors(&root, &registration, None)?;
+        let (store, _) = read_anchors(&root, &registration, None)?;
         let (ancestors, snapshot) =
             continuation::load_for_startup(&root, &registration, predecessors)?;
-        let (ledger, _) = snapshot
+        let prior_bytes = snapshot.stored_bytes();
+        let (ledger, recovery) = snapshot
             .with_producer(settings.producer)
             .into_writer(clock_epoch, clock.as_ref())?;
         drop(ancestors);
+        Self::start_writer(
+            root,
+            settings,
+            clock,
+            store,
+            ledger,
+            recovery.map_or(prior_bytes, |receipt| receipt.stored_bytes()),
+        )
+    }
+
+    fn start_writer(
+        root: PathBuf,
+        settings: BackendDecisionSettings,
+        clock: Arc<dyn Clock>,
+        mut store: AnchorStore,
+        ledger: DecisionLifecycleLedger,
+        ledger_stored_bytes: u64,
+    ) -> Result<Self, BackendDecisionError> {
         let head = ledger.head().ok_or(BackendDecisionError::InvalidControl)?;
         store.acknowledge(head)?;
         let owner = ledger.owner().clone();
@@ -595,6 +620,7 @@ impl BackendDecision {
         let worker = ledger
             .into_worker_with_acknowledger(1, move |receipt| store.acknowledge(receipt.head))?;
         Ok(Self {
+            root,
             clock,
             worker,
             settings,
@@ -602,6 +628,7 @@ impl BackendDecision {
             registration_sha256,
             checkpoint_sha256,
             head,
+            ledger_stored_bytes,
             pending: None,
             faulted: false,
             lease_clock_faulted: false,
@@ -623,6 +650,10 @@ impl BackendDecision {
     #[must_use]
     pub const fn head(&self) -> DecisionLifecycleLedgerHead {
         self.head
+    }
+    #[must_use]
+    pub const fn ledger_stored_bytes(&self) -> u64 {
+        self.ledger_stored_bytes
     }
     #[must_use]
     pub fn owner(&self) -> &DecisionLifecycleOwner {
@@ -726,6 +757,7 @@ impl BackendDecision {
             return Err(BackendDecisionError::InvalidControl);
         }
         self.owner = owner.clone();
+        self.ledger_stored_bytes = receipt.stored_bytes();
         self.checkpoint_sha256 = receipt.checkpoint_sha256;
         self.head = receipt.head;
         self.lease_clock_faulted = false;
