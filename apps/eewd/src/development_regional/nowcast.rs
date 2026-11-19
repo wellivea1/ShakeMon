@@ -2,8 +2,8 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
-use anyhow::Result;
 use anyhow::ensure;
+use anyhow::{Context, Result};
 use eew_backend::live_station::nowcast::Publisher;
 use eew_core::{Clock, ClockReading};
 use eew_domain::ContentHash;
@@ -11,9 +11,11 @@ use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind, Sha
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{AuthorityClock, DirectMotionSelection, derived, hash};
+use super::{
+    AuthorityClock, DirectMotionSelection, JournalStoragePolicy, derived, hash, journal_segments,
+};
 
-const JOURNAL_NAME: &str = "regional-direct-motion.journal";
+pub(super) const JOURNAL_NAME: &str = "regional-direct-motion.journal";
 pub(super) const CONFIG_NAME: &str = "regional-direct-motion-config.json";
 pub(super) const PROJECTION_SCHEDULE: &str = "bounded_fifo_collection/1";
 
@@ -21,8 +23,12 @@ pub(super) fn declaration(
     selection: &DirectMotionSelection,
     bytes: &[u8],
     projection_interval: Option<u64>,
+    maximum_epochs: Option<u8>,
 ) -> Value {
     let mut value = derived::declaration(JOURNAL_NAME);
+    if let Some(maximum) = maximum_epochs {
+        value["journal"] = journal_layout(maximum);
+    }
     value["authority"] = json!(selection.authority);
     value["original_config_sha256"] = json!(hash(bytes));
     value["original_config"] = json!(CONFIG_NAME);
@@ -37,6 +43,28 @@ pub(super) fn declaration(
         value["in_flight_batches"] = json!(derived::MAX_PROJECTION_BATCHES);
     }
     value
+}
+
+pub(super) fn journal_layout(maximum_epochs: u8) -> Value {
+    journal_segments::Encoding::GzipCompactEpoch.segmented_selection(
+        JOURNAL_NAME,
+        derived::SEGMENT_BYTES,
+        Some(maximum_epochs),
+    )
+}
+
+pub(super) fn journal_epochs(layout: &Value) -> Result<u8> {
+    let maximum = u8::try_from(
+        layout["maximum_epochs"]
+            .as_u64()
+            .context("direct-motion journal epoch count")?,
+    )?;
+    journal_segments::validate_epochs(maximum)?;
+    ensure!(
+        *layout == journal_layout(maximum),
+        "invalid direct-motion journal layout"
+    );
+    Ok(maximum)
 }
 
 pub(super) type Dispatch = derived::Dispatch<Vec<ProductEnvelope>>;
@@ -54,7 +82,7 @@ pub(super) fn offer(dispatch: &Dispatch, products: &[ProductEnvelope]) {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     root: &Path,
-    minimum_free_bytes: u64,
+    storage: JournalStoragePolicy,
     producer: &ProducerIdentity,
     selection: &DirectMotionSelection,
     bytes: &[u8],
@@ -72,7 +100,7 @@ pub(super) fn start(
         ))?)
         .into(),
     );
-    let mut header = json!({"selection":declaration(selection, bytes, projection_interval)});
+    let mut header = json!({"selection":declaration(selection, bytes, projection_interval, storage.maximum_epochs)});
     let field = match &motion_config {
         eew_backend::live_station::nowcast::MotionConfigurations::Common(_) => {
             "station_motion_configuration_sha256"
@@ -93,7 +121,7 @@ pub(super) fn start(
     header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
     Run::start(
         root,
-        minimum_free_bytes,
+        storage,
         Motion {
             publisher,
             policy,

@@ -139,7 +139,7 @@ pub(super) fn start(
     };
     let run = Run::start(
         root,
-        minimum_free,
+        derived::journal_storage(minimum_free, None),
         engine,
         started,
         clock,

@@ -135,7 +135,7 @@ pub(super) fn start(
     selection["signed_decisions"] = decisions.declaration.clone();
     let assessments = derived::Run::start(
         root,
-        minimum_free,
+        derived::journal_storage(minimum_free, None),
         Assessments {
             policy: config.policy,
             producer,

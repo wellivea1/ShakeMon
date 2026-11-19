@@ -231,7 +231,7 @@ pub(super) fn start(
         .transpose()?;
     let source = derived::Run::start(
         root,
-        minimum_free_bytes,
+        derived::journal_storage(minimum_free_bytes, None),
         Source {
             publisher,
             sites: sites.as_ref().map(|run| run.dispatch.clone()),
