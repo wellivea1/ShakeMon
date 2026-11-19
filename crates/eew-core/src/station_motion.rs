@@ -348,14 +348,8 @@ pub(crate) enum PhysicalAdmission<'a> {
     },
 }
 
-/// Shared admission for the two actual finite-history physical consumers.
-pub(crate) fn admit_physical(
-    frame: &DetectorInputFrame,
-) -> Result<PhysicalAdmission<'_>, StationMotionError> {
-    admit_response(frame, ResponseCorrectionProfile::CompensatedAnchorV5)
-}
-
-fn admit_response(
+/// Shared admission for the finite-history physical consumers.
+pub(crate) fn admit_response(
     frame: &DetectorInputFrame,
     expected: ResponseCorrectionProfile,
 ) -> Result<PhysicalAdmission<'_>, StationMotionError> {

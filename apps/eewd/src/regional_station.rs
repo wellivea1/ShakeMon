@@ -318,6 +318,23 @@ impl RegionalStationRuntime {
         Ok(())
     }
 
+    pub(crate) fn enable_recorded_local_magnitude(&mut self) -> Result<()> {
+        for station in self.stations.values_mut() {
+            station.processor.enable_local_magnitude_waveforms()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_recorded_magnitude_waveforms(
+        &mut self,
+        station: &SeedLinkStationKey,
+    ) -> Result<Vec<eew_backend::station_motion::MagnitudeWaveformWindow>, String> {
+        self.stations.get_mut(station).map_or_else(
+            || Ok(Vec::new()),
+            |station| station.processor.take_local_magnitude_waveforms(),
+        )
+    }
+
     /// The live regional worker can withhold computed work when its generation
     /// changes. Only products admitted to the ordered journal can become heads.
     pub(crate) fn enable_journal_motion(

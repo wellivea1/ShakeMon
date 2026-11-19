@@ -629,6 +629,13 @@ impl RecordedHost {
         let Some(source) = &mut self.source else {
             return Ok(());
         };
+        if source.local_magnitude_enabled() {
+            let mut windows = self.runtime.take_recorded_magnitude_waveforms(station);
+            if let Some(failure) = update.failure.as_ref().or(update.motion_failure.as_ref()) {
+                windows = Err(failure.clone());
+            }
+            source.admit_magnitude(station, windows, reading, self.deliveries, output)?;
+        }
         source.observe(station, record, update, reading, self.deliveries, output)
     }
 

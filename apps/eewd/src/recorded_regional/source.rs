@@ -19,6 +19,8 @@ pub(crate) struct Selection {
     path: PathBuf,
     sha256: String,
     pub authority: String,
+    #[serde(default)]
+    pub local_magnitude: bool,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -43,6 +45,7 @@ impl Selection {
 pub(super) struct Track {
     source: live::Publisher,
     declaration: Value,
+    local_magnitude: bool,
 }
 
 impl Track {
@@ -50,17 +53,20 @@ impl Track {
         host: &RecordedHost,
         mut producer: ProducerIdentity,
         bytes: &[u8],
-        authority: &str,
+        selection: &Selection,
         reading: ClockReading,
         station_scoped: bool,
         work_budget: WorkBudget,
     ) -> Result<Self> {
+        let authority = &selection.authority;
         let mut stations = host.runtime.detector_configurations();
         let regional = work_budget == WorkBudget::RegionalObservationWindow;
         let (source, pins) = if station_scoped {
             let configured = crate::regional_station::station_detector_bindings(stations)?;
             let pins = crate::regional_station::station_detector_pins(&configured);
-            let publisher = if regional {
+            let publisher = if selection.local_magnitude {
+                live::Publisher::new_regional_station_scoped_with_local_magnitude
+            } else if regional {
                 live::Publisher::new_regional_station_scoped
             } else {
                 live::Publisher::new_recorded_station_scoped
@@ -93,9 +99,13 @@ impl Track {
         if regional {
             declaration["work_budget"] = json!(work_budget);
         }
+        if selection.local_magnitude {
+            declaration["local_magnitude"] = json!(true);
+        }
         Ok(Self {
             source,
             declaration,
+            local_magnitude: selection.local_magnitude,
         })
     }
 
@@ -105,6 +115,44 @@ impl Track {
 
     pub fn summary(&self) -> &live::Summary {
         &self.source.summary
+    }
+
+    pub(super) const fn local_magnitude_enabled(&self) -> bool {
+        self.local_magnitude
+    }
+
+    pub(super) fn admit_magnitude(
+        &mut self,
+        station: &SeedLinkStationKey,
+        windows: Result<Vec<eew_backend::station_motion::MagnitudeWaveformWindow>, String>,
+        reading: ClockReading,
+        deliveries: u64,
+        output: &mut impl RecordOutput,
+    ) -> Result<()> {
+        let windows = match windows {
+            Ok(windows) => windows,
+            Err(reason) => {
+                self.source.retire_regional_magnitude_station(station);
+                output.record(&json!({
+                    "record_type": "native_magnitude_station_refused",
+                    "network": station.network(), "station": station.station(),
+                    "after_delivery_count": deliveries,
+                    "processing_clock": reading, "reason": reason,
+                    "warning_capability": false,
+                }))?;
+                return Ok(());
+            }
+        };
+        let result = self
+            .source
+            .admit_regional_magnitude_waveforms(station, windows, reading);
+        self.record(
+            result.map(|()| Vec::new()),
+            reading,
+            deliveries,
+            None,
+            output,
+        )
     }
 
     pub fn observe(
@@ -117,7 +165,7 @@ impl Track {
         output: &mut impl RecordOutput,
     ) -> Result<()> {
         for (retirement, _) in &update.retired_groups {
-            self.source.retire_regional_receiver_group(retirement);
+            self.source.retire_regional_receiver_group(retirement)?;
         }
         if update.failure.is_some() {
             return self.withdraw_stations(

@@ -268,7 +268,7 @@ impl derived::Track for Source {
             return Ok(self.publisher.update(&[], clock)?);
         };
         for retirement in &work.retirements {
-            self.publisher.retire_regional_receiver_group(retirement);
+            self.publisher.retire_regional_receiver_group(retirement)?;
         }
         if work.reset.is_some() {
             return Ok(self

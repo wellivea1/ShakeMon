@@ -168,9 +168,19 @@ pub fn run_series_from_reader(
     let source_config = native_source
         .map(|selected| {
             let bytes = selected.read()?;
-            Ok::<_, anyhow::Error>((selected.authority, bytes))
+            Ok::<_, anyhow::Error>((selected, bytes))
         })
         .transpose()?;
+    let local_magnitude = source_config
+        .as_ref()
+        .is_some_and(|(selection, _)| selection.local_magnitude);
+    ensure!(
+        !local_magnitude
+            || (native_station_assembly.is_some()
+                && native_station_motion.is_some()
+                && native_source_work_budget == source::WorkBudget::RegionalObservationWindow),
+        "recorded local magnitude requires working declared triplets, station motion and regional source work"
+    );
     ensure!(
         native_direct_motion.is_none() || native_station_motion.is_some(),
         "recorded direct motion requires selected station motion"
@@ -272,12 +282,15 @@ pub fn run_series_from_reader(
                             .runtime
                             .enable_recorded_motion(&selection.authority, start.utc.utc())?;
                     }
-                    if let Some((authority, bytes)) = &source_config {
+                    if local_magnitude {
+                        new_host.runtime.enable_recorded_local_magnitude()?;
+                    }
+                    if let Some((selection, bytes)) = &source_config {
                         new_host.source = Some(source::Track::new(
                             &new_host,
                             producer.clone(),
                             bytes,
-                            authority,
+                            selection,
                             start,
                             native_station_assembly.is_some(),
                             native_source_work_budget,

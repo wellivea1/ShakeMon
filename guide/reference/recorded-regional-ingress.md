@@ -250,6 +250,28 @@ when deferred. Recorded deliveries and explicit clock advances drive recovery.
 This recorded development consumer uses unselected station inputs
 and has no warning authority. The terminal index row confirms the run ended.
 
+With working physical triplets, independent station motion and the regional
+observation-window budget enabled, set `"local_magnitude": true` inside
+`native_source`. The declared /5 or /6 response supplies the existing causal
+50 Hz Wood–Anderson observer. It requires complete filter history after any
+gap, overlap, invalid input or metadata retirement. The recorded source uses
+the existing Hutton–Boore development ML relation and at least two distinct
+fitted stations. The source conditions already available waveform timing and horizontal amplitudes on its modeled P arrival and the
+following 60 seconds.
+
+The optional profile retains up to 90 seconds of admitted waveform inputs and
+requires fresh support at the 30-second monotonic boundary. Its source
+revisions preserve the existing lease and original arrival-field identities
+when geometry and origin are unchanged. The companion
+`eew.product.source-magnitude/1` uses the same revision and expiry, pins the
+source payload and retains exact station-motion input hashes and waveform
+digests. The estimate uses `ML_hutton_boore1987_development` with unknown
+total uncertainty and remains ineligible for models that require Mw.
+Waveform failure is recorded for its station and its magnitude support is
+retired. Candidate and pick processing and independent station motion remain
+separate. Processing availability and lead in this mode use the authored
+recorded-series timeline.
+
 ### Independent station motion
 
 Set `"native_station_motion": {"authority": "RECORDED_RUN_AUTHORITY"}` in the

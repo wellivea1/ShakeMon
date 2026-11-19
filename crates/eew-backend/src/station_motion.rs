@@ -81,17 +81,47 @@ pub struct WaveformMagnitudeSummary {
     pub resets: u64,
 }
 
-/// Bounded internal waveform input; only support/peaks reach the magnitude
+/// In-process waveform input. Only support and peaks reach the magnitude
 /// product. The original motion product pins metadata, grids, units and quality.
 #[derive(Clone, Debug)]
-pub(crate) struct MagnitudeWaveformWindow {
-    pub site_id: String,
-    pub at_ns: u64,
-    pub instrument_group: ContentHash,
-    pub motion: StationMotionObservation,
-    pub motion_revision: u64,
-    pub motion_payload_sha256: ContentHash,
-    pub waveform: eew_core::WoodAndersonFrame,
+pub struct MagnitudeWaveformWindow {
+    pub(crate) site_id: String,
+    pub(crate) at_ns: u64,
+    pub(crate) instrument_group: ContentHash,
+    pub(crate) motion: StationMotionObservation,
+    pub(crate) motion_revision: u64,
+    pub(crate) motion_payload_sha256: ContentHash,
+    pub(crate) waveform: eew_core::WoodAndersonFrame,
+}
+
+impl MagnitudeWaveformWindow {
+    pub(crate) fn new(
+        group: &eew_core::ComponentGroupKey,
+        at_ns: u64,
+        motion: &StationMotionObservation,
+        envelope: &ProductEnvelope,
+        waveform: eew_core::WoodAndersonFrame,
+    ) -> Result<Self, BackendError> {
+        Ok(Self {
+            site_id: format!("{}.{}", group.network(), group.station()),
+            at_ns,
+            instrument_group: magnitude_group_digest(group)?,
+            motion: motion.clone(),
+            motion_revision: envelope.revision.get(),
+            motion_payload_sha256: ContentHash::from_bytes(
+                Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(failed)?).into(),
+            ),
+            waveform,
+        })
+    }
+}
+
+pub(crate) fn magnitude_group_digest(
+    group: &eew_core::ComponentGroupKey,
+) -> Result<ContentHash, BackendError> {
+    Ok(ContentHash::from_bytes(
+        Sha256::digest(serde_json::to_vec(group).map_err(failed)?).into(),
+    ))
 }
 
 const MAXIMUM_MAGNITUDE_SAMPLES: usize = 2_000_000;
@@ -415,19 +445,9 @@ impl Publisher {
                 summary.unavailable_windows += u64::from(waveform.unavailable.is_some());
                 summary.resets += u64::from(waveform.reset.is_some());
             }
-            self.magnitude_windows.push(MagnitudeWaveformWindow {
-                site_id: format!("{}.{}", group.network(), group.station()),
-                at_ns: offset,
-                instrument_group: ContentHash::from_bytes(
-                    Sha256::digest(serde_json::to_vec(group).map_err(failed)?).into(),
-                ),
-                motion: value.clone(),
-                motion_revision: envelope.revision.get(),
-                motion_payload_sha256: ContentHash::from_bytes(
-                    Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(failed)?).into(),
-                ),
-                waveform,
-            });
+            self.magnitude_windows.push(MagnitudeWaveformWindow::new(
+                group, offset, &value, &envelope, waveform,
+            )?);
         }
         self.schedule_expiry(&envelope, offset)?;
         let mmi = if self.config.mmi_development {

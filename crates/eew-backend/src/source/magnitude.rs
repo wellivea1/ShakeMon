@@ -1,7 +1,8 @@
 //! Waveform-conditioned development ML through the existing source authority.
 use super::{error, utc_at};
 use crate::{BackendError, historical::HistoricalSession, station_motion::MagnitudeWaveformWindow};
-use eew_domain::ContentHash;
+use eew_core::ClockReading;
+use eew_domain::{ContentHash, UtcTimestamp};
 use eew_products::{
     geometry::slant_distance_km,
     local_magnitude::{
@@ -93,8 +94,14 @@ fn work(counter: &mut u64) -> Result<(), BackendError> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Timeline<'a> {
+    Historical(&'a HistoricalSession),
+    Regional(ClockReading),
+}
+
 pub(super) struct Request<'a> {
-    pub descriptor: &'a HistoricalSession,
+    pub timeline: Timeline<'a>,
     pub fit: &'a LocatedHypothesis,
     pub observations: &'a [Observation],
     pub geometry_supported: bool,
@@ -102,6 +109,20 @@ pub(super) struct Request<'a> {
     pub source_id: &'a str,
     pub revision: u32,
     pub at: u64,
+}
+
+pub(super) fn estimate(
+    historical: Option<&mut Inputs<'_>>,
+    regional: Option<&mut Inputs<'_>>,
+    request: Request<'_>,
+) -> Result<SourceMagnitudeObservation, BackendError> {
+    if let Some(history) = historical {
+        history.estimate(request)
+    } else {
+        regional
+            .ok_or_else(|| error("magnitude waveform input ownership is absent"))?
+            .estimate(request)
+    }
 }
 
 pub(super) struct Inputs<'a> {
@@ -129,7 +150,7 @@ impl<'a> Inputs<'a> {
         request: Request<'_>,
     ) -> Result<SourceMagnitudeObservation, BackendError> {
         let Request {
-            descriptor,
+            timeline,
             fit,
             observations,
             geometry_supported,
@@ -138,11 +159,13 @@ impl<'a> Inputs<'a> {
             revision,
             at,
         } = request;
-        let available = utc_at(
-            eew_domain::UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos)
-                .map_err(error)?,
-            at,
-        )?
+        let available = match timeline {
+            Timeline::Historical(descriptor) => utc_at(
+                UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos).map_err(error)?,
+                at,
+            )?,
+            Timeline::Regional(reading) => reading.utc.utc(),
+        }
         .unix_nanos();
         let mut result = SourceMagnitudeObservation {
             schema_version: SOURCE_MAGNITUDE_SCHEMA.to_owned(),
@@ -178,11 +201,16 @@ impl<'a> Inputs<'a> {
             result.validate().map_err(error)?;
             return Ok(result);
         }
-        let expiry = descriptor
-            .station_motion_development
-            .as_ref()
-            .ok_or_else(|| error("magnitude missing waveform configuration"))?
-            .expiry_nanos;
+        let expiry = match timeline {
+            Timeline::Historical(descriptor) => {
+                descriptor
+                    .station_motion_development
+                    .as_ref()
+                    .ok_or_else(|| error("magnitude missing waveform configuration"))?
+                    .expiry_nanos
+            }
+            Timeline::Regional(_) => REGIONAL_WAVEFORM_FRESHNESS_NANOS,
+        };
         let mut stations = BTreeMap::new();
         for observation in observations
             .iter()
@@ -245,7 +273,13 @@ impl<'a> Inputs<'a> {
             let latest = prefix
                 .last()
                 .ok_or_else(|| error("magnitude prefix unavailable"))?;
-            if available.saturating_sub(latest.motion.available_at_utc.unix_nanos()) >= expiry {
+            let stale = match timeline {
+                Timeline::Historical(_) => {
+                    available.saturating_sub(latest.motion.available_at_utc.unix_nanos()) >= expiry
+                }
+                Timeline::Regional(_) => at.saturating_sub(latest.at_ns) >= expiry.unsigned_abs(),
+            };
+            if stale {
                 station.unavailable_reason = Some("stale_waveform_input".to_owned());
                 station.clipped = latest.motion.clipped;
                 station.inputs.push(reference(latest));
@@ -384,6 +418,64 @@ impl<'a> Inputs<'a> {
         }
         result.validate().map_err(error)?;
         Ok(result)
+    }
+}
+
+// Retain the full post-P window plus the bounded station-motion freshness lease.
+const REGIONAL_WAVEFORM_FRESHNESS_NANOS: i64 = 30_000_000_000;
+const REGIONAL_WAVEFORM_HISTORY_NANOS: u64 = 90_000_000_000;
+const MAX_REGIONAL_WAVEFORM_WINDOWS: usize = 8192;
+
+#[derive(Default)]
+pub(super) struct RegionalWaveforms {
+    windows: Vec<MagnitudeWaveformWindow>,
+}
+
+impl RegionalWaveforms {
+    pub(super) fn admit(
+        &mut self,
+        windows: Vec<MagnitudeWaveformWindow>,
+        now: ClockReading,
+    ) -> Result<(), BackendError> {
+        let now_ns = now.monotonic.nanos();
+        if windows
+            .iter()
+            .any(|window| window.at_ns > now_ns || window.motion.available_at_utc > now.utc.utc())
+        {
+            return Err(error(
+                "regional magnitude waveform availability is ahead of source clock",
+            ));
+        }
+        let fresh = |window: &MagnitudeWaveformWindow| {
+            now_ns.saturating_sub(window.at_ns) < REGIONAL_WAVEFORM_HISTORY_NANOS
+        };
+        let keep = self.windows.iter().filter(|window| fresh(window)).count();
+        let added = windows.iter().filter(|window| fresh(window)).count();
+        if keep.saturating_add(added) > MAX_REGIONAL_WAVEFORM_WINDOWS {
+            return Err(BackendError::DevelopmentSourceCapacity {
+                reason: "regional magnitude waveform capacity".to_owned(),
+            });
+        }
+        self.windows.retain(fresh);
+        self.windows.extend(windows.into_iter().filter(fresh));
+        Ok(())
+    }
+
+    pub(super) fn retire_group(&mut self, group: ContentHash) {
+        self.windows
+            .retain(|window| window.instrument_group != group);
+    }
+
+    pub(super) fn retire_station(&mut self, site: &str) {
+        self.windows.retain(|window| window.site_id != site);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.windows.clear();
+    }
+
+    pub(super) fn inputs(&self) -> Inputs<'_> {
+        Inputs::new(&self.windows)
     }
 }
 

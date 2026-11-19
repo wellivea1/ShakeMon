@@ -4,7 +4,10 @@ use super::{
     HistoricalSourceConfig, InputProvenance, Run, SourceBasis, SourceRunSummary,
     SystemOnsetSummary, SystemSourceConfig, error,
 };
-use crate::scenario::ScheduledProduct;
+use crate::{
+    scenario::ScheduledProduct,
+    station_motion::{MagnitudeWaveformWindow, magnitude_group_digest},
+};
 use eew_core::{
     Clock, ClockReading, ComponentGroupKey, ComponentGroupRetirement, EventLifecycleCommand,
     ManualClock, NormalizedWaveformRecord, ResponseCorrectionProfile,
@@ -15,6 +18,7 @@ use eew_products::{
     arrival::Phase,
     detection::DetectionCandidate,
     geometry::GeoPoint,
+    local_magnitude::{SOURCE_MAGNITUDE_SCHEMA, SourceMagnitudeObservation},
     phase_pick::{PhaseFamily, PhasePick, PickState},
     source_v2::{LiveSourceTiming, SourceRevisionV2},
 };
@@ -235,6 +239,7 @@ enum Profile {
     Legacy,
     Recorded,
     Regional,
+    RegionalLocalMagnitude,
 }
 
 fn digest(product: &ProductEnvelope) -> Result<ContentHash, crate::BackendError> {
@@ -318,6 +323,24 @@ impl Publisher {
         )
     }
 
+    /// Uses original station-scoped picks and bounded causal local-magnitude inputs.
+    pub fn new_regional_station_scoped_with_local_magnitude(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: &str,
+        start: UtcTimestamp,
+        configurations: BTreeMap<SeedLinkStationKey, StationDetectorConfiguration>,
+    ) -> Result<Self, crate::BackendError> {
+        Self::with_station_detectors(
+            producer,
+            bytes,
+            authority,
+            start,
+            Profile::RegionalLocalMagnitude,
+            configurations,
+        )
+    }
+
     fn with_station_detectors(
         producer: &ProducerIdentity,
         bytes: &[u8],
@@ -393,6 +416,9 @@ impl Publisher {
             Sha256::digest(
                 serde_json::to_vec(&(
                     match profile {
+                        Profile::RegionalLocalMagnitude => {
+                            "eew-backend/live-system-source/8/regional-causal-local-magnitude"
+                        }
                         Profile::Regional if !configurations.is_empty() => {
                             "eew-backend/live-system-source/7/regional-station-detector-configuration"
                         }
@@ -431,7 +457,7 @@ impl Publisher {
         let mut producer = producer.clone();
         producer.component = "eew-backend/live-system-source".to_owned();
         producer.configuration_sha256 = Sha256Hex::parse(&hash.to_hex()).map_err(error)?;
-        let state = Run::new_base(
+        let mut state = Run::new_base(
             &config.source,
             &producer,
             namespace,
@@ -443,6 +469,9 @@ impl Publisher {
             start,
             EvidenceClass::ComponentOnly,
         )?;
+        if matches!(profile, Profile::RegionalLocalMagnitude) {
+            state.regional_magnitude = Some(super::magnitude::RegionalWaveforms::default());
+        }
         let summary = Summary {
             configuration_sha256: hash.to_hex(),
             original_config_sha256,
@@ -476,7 +505,8 @@ impl Publisher {
                 .collect(),
             candidates: BTreeMap::new(),
             picks: BTreeMap::new(),
-            regional_work: matches!(profile, Profile::Regional).then(FittingWorkWindow::default),
+            regional_work: matches!(profile, Profile::Regional | Profile::RegionalLocalMagnitude)
+                .then(FittingWorkWindow::default),
             fit_retry: None,
             fit_work_transition: None,
             epochs: BTreeMap::new(),
@@ -534,7 +564,13 @@ impl Publisher {
 
     /// Retire receiver context tied to the station's exact closed metadata
     /// group. Accepted source observations retain their original typed pins.
-    pub fn retire_regional_receiver_group(&mut self, retirement: &ComponentGroupRetirement) {
+    pub fn retire_regional_receiver_group(
+        &mut self,
+        retirement: &ComponentGroupRetirement,
+    ) -> Result<(), crate::BackendError> {
+        if let Some(waveforms) = &mut self.state.regional_magnitude {
+            waveforms.retire_group(magnitude_group_digest(&retirement.group)?);
+        }
         let mut removed = std::collections::BTreeSet::new();
         self.epochs.retain(|(source, hash), epoch| {
             if epoch.regional_group.as_ref() == Some(&retirement.group) {
@@ -554,6 +590,38 @@ impl Publisher {
             });
         }
         self.summary.registered_epochs = self.epochs.len();
+        Ok(())
+    }
+
+    /// Admits waveform support produced in the same selected station batch.
+    pub fn admit_regional_magnitude_waveforms(
+        &mut self,
+        station: &SeedLinkStationKey,
+        windows: Vec<MagnitudeWaveformWindow>,
+        now: ClockReading,
+    ) -> Result<(), crate::BackendError> {
+        if self.disabled || windows.is_empty() {
+            return Ok(());
+        }
+        let waveforms = self
+            .state
+            .regional_magnitude
+            .as_mut()
+            .ok_or_else(|| error("regional magnitude is not selected"))?;
+        let site = format!("{}.{}", station.network(), station.station());
+        if !self.station_detectors.contains_key(station)
+            || windows.iter().any(|window| window.site_id != site)
+        {
+            return Err(error("regional magnitude station authority mismatch"));
+        }
+        waveforms.admit(windows, now)
+    }
+
+    /// Invalidates waveform evidence without withdrawing independent picks.
+    pub fn retire_regional_magnitude_station(&mut self, station: &SeedLinkStationKey) {
+        if let Some(waveforms) = &mut self.state.regional_magnitude {
+            waveforms.retire_station(&format!("{}.{}", station.network(), station.station()));
+        }
     }
 
     /// Regional diagnostics describe refusals at the configured clock boundary.
@@ -924,6 +992,9 @@ impl Publisher {
         )
         .map_err(error)?;
         if self.invalidated {
+            if let Some(waveforms) = &mut self.state.regional_magnitude {
+                waveforms.clear();
+            }
             self.state.revise(Vec::new(), at)?;
             self.state.observations.clear();
             self.state.inputs.clear();
@@ -934,6 +1005,12 @@ impl Publisher {
                 self.state.output.scheduled.clear();
                 self.withdrawal_already_published = false;
             }
+        }
+        if let Some(waveforms) = &mut self.state.regional_magnitude {
+            for station in lost_stations {
+                waveforms.retire_station(&format!("{}.{}", station.network(), station.station()));
+            }
+            waveforms.admit(Vec::new(), started)?;
         }
         self.state.expire_through(at)?;
         if !lost_stations.is_empty() {
@@ -1078,6 +1155,11 @@ impl Publisher {
                 }
             }
         }
+        if self.state.regional_magnitude.is_some() {
+            self.state.actual_clock = Some(clock.now()?);
+            self.state.expire_through(at)?;
+            self.state.revise_magnitudes(at)?;
+        }
         let completed = clock.now()?;
         if completed.monotonic < started.monotonic {
             return Err(crate::BackendError::PublicationClockMovedBackwards {
@@ -1102,7 +1184,7 @@ impl Publisher {
                     .values()
                     .any(|track| track.fit.observation_ids.contains(id))
         });
-        let mut output = Vec::new();
+        let mut output: Vec<ProductEnvelope> = Vec::new();
         for mut scheduled in scheduled {
             let original_expiry = scheduled
                 .envelope
@@ -1167,7 +1249,32 @@ impl Publisher {
             scheduled.envelope.created_utc = ProtocolTimestamp::from_utc(completed.utc.utc());
             scheduled.envelope.effective_utc = scheduled.envelope.created_utc;
             scheduled.envelope.expiry_utc = Some(ProtocolTimestamp::from_utc(expiry));
-            if scheduled.envelope.product_kind == ProductKind::SourceRevision {
+            if scheduled.envelope.payload_schema_version == SOURCE_MAGNITUDE_SCHEMA {
+                let mut magnitude: SourceMagnitudeObservation =
+                    serde_json::from_value(scheduled.envelope.payload).map_err(error)?;
+                magnitude.available_at_unix_nanos = completed.utc.utc().unix_nanos();
+                let parent = output
+                    .iter()
+                    .rev()
+                    .find(|parent| {
+                        parent.product_id.as_str() == magnitude.source_product_id
+                            && parent.revision.get() == u64::from(magnitude.source_revision)
+                            && parent.lifecycle == scheduled.envelope.lifecycle
+                    })
+                    .ok_or_else(|| error("regional magnitude source revision absent"))?;
+                let parent_payload_hash = format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&parent.payload).map_err(error)?)
+                );
+                let pin = scheduled
+                    .envelope
+                    .lineage
+                    .first_mut()
+                    .ok_or_else(|| error("regional magnitude source pin absent"))?;
+                pin.sha256 = Some(Sha256Hex::parse(&parent_payload_hash).map_err(error)?);
+                magnitude.validate().map_err(error)?;
+                scheduled.envelope.payload = serde_json::to_value(magnitude).map_err(error)?;
+            } else if scheduled.envelope.product_kind == ProductKind::SourceRevision {
                 let mut source: SourceRevisionV2 =
                     serde_json::from_value(scheduled.envelope.payload).map_err(error)?;
                 source.schema_version = SourceRevisionV2::LIVE_SCHEMA.to_owned();

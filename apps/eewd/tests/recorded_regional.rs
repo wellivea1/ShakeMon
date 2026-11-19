@@ -527,7 +527,7 @@ fn source_receiver_epochs_follow_closed_native_metadata_groups() -> Result<(), B
                 ));
                 for (closed, _) in &update.retired_groups {
                     assert_eq!(closed.group.station(), STATIONS[0]);
-                    source.retire_regional_receiver_group(closed);
+                    source.retire_regional_receiver_group(closed)?;
                     retired += 1;
                 }
                 source.register(&record, &reading)?;
@@ -549,7 +549,7 @@ fn source_receiver_epochs_follow_closed_native_metadata_groups() -> Result<(), B
             assert!(update.failure.is_none());
             for (closed, _) in &update.retired_groups {
                 assert_eq!(closed.group.station(), STATIONS[0]);
-                source.retire_regional_receiver_group(closed);
+                source.retire_regional_receiver_group(closed)?;
                 retired += 1;
             }
         }

@@ -1344,6 +1344,20 @@ fn nyquist_v6_actual_product_composition_reaches_valid_canonical_frames()
     );
     assert!(again.pga.valid_sample_count < again.pgv.valid_sample_count);
     assert_eq!(frames.len(), 40);
+    let mut legacy_magnitude = crate::WoodAndersonObserver::new(1)?;
+    let mut regional_magnitude = crate::WoodAndersonObserver::for_nyquist_regularized_response(1)?;
+    let mut observed_waveform = false;
+    for frame in &frames {
+        assert!(legacy_magnitude.observe(frame)?.samples.is_empty());
+        observed_waveform |= !regional_magnitude.observe(frame)?.samples.is_empty();
+    }
+    assert!(observed_waveform);
+    let last = frames.last().ok_or("missing last physical frame")?;
+    let group = &last.component_window().summary().group;
+    regional_magnitude.reset(group);
+    let after_retirement = regional_magnitude.observe(last)?;
+    assert!(after_retirement.samples.is_empty());
+    assert_eq!(after_retirement.reset, Some(crate::MotionReset::Initial));
     Ok(())
 }
 

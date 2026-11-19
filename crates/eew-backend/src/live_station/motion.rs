@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+use crate::station_motion::MagnitudeWaveformWindow;
+use eew_core::{ResponseCorrectionProfile, WoodAndersonObserver};
+
 pub const MAX_PRODUCTS: usize = 512;
 pub const MAX_PRODUCT_BYTES: usize = 15_728_640;
 const MAX_GROUPS: usize = 64;
@@ -45,6 +48,11 @@ pub(super) struct Publisher {
     pub summary: Summary,
     invalidated: bool,
     working: bool,
+    response: ResponseCorrectionProfile,
+    magnitude: Option<WoodAndersonObserver>,
+    magnitude_windows: Vec<MagnitudeWaveformWindow>,
+    magnitude_failure: Option<String>,
+    magnitude_failed: bool,
 }
 
 impl Publisher {
@@ -105,6 +113,11 @@ impl Publisher {
             groups: BTreeMap::new(),
             invalidated: false,
             working,
+            response,
+            magnitude: None,
+            magnitude_windows: Vec::new(),
+            magnitude_failure: None,
+            magnitude_failed: false,
             summary: Summary {
                 configuration_sha256: digest,
                 windows: 0,
@@ -115,6 +128,30 @@ impl Publisher {
                 failure: None,
             },
         })
+    }
+
+    pub fn enable_local_magnitude(&mut self) -> Result<(), crate::BackendError> {
+        if self.summary.windows != 0 || self.magnitude.is_some() || !self.working {
+            return Err(bad("local magnitude requires fresh working station motion"));
+        }
+        let observer = match self.response {
+            ResponseCorrectionProfile::CompensatedAnchorV5 => WoodAndersonObserver::new(MAX_GROUPS),
+            ResponseCorrectionProfile::NyquistRegularizedV6 => {
+                WoodAndersonObserver::for_nyquist_regularized_response(MAX_GROUPS)
+            }
+            _ => return Err(bad("unsupported physical response for local magnitude")),
+        }
+        .map_err(bad)?;
+        self.magnitude = Some(observer);
+        Ok(())
+    }
+
+    pub fn take_magnitude_windows(&mut self) -> Result<Vec<MagnitudeWaveformWindow>, String> {
+        if let Some(reason) = self.magnitude_failure.take() {
+            self.magnitude_windows.clear();
+            return Err(reason);
+        }
+        Ok(std::mem::take(&mut self.magnitude_windows))
     }
 
     pub fn register(
@@ -254,6 +291,34 @@ impl Publisher {
         self.summary.pgv_available += u64::from(value.pgv.peaks.is_some());
         self.summary.conversion_resets += u64::from(motion.reset.is_some());
         state.active = Some((envelope.clone(), MonotonicTimestamp::from_nanos(deadline)));
+        if let Some(observer) = self.magnitude.as_mut().filter(|_| !self.magnitude_failed) {
+            let observed = (|| {
+                let waveform = observer.observe(frame).map_err(bad)?;
+                let ready = clock.now()?;
+                if ready.monotonic < completed.monotonic || ready.utc < completed.utc {
+                    return Err(bad("local magnitude waveform clock regressed"));
+                }
+                if self.magnitude_windows.len() >= MAX_PRODUCTS {
+                    return Err(bad("local magnitude station batch capacity"));
+                }
+                MagnitudeWaveformWindow::new(
+                    group,
+                    ready.monotonic.nanos(),
+                    &value,
+                    &envelope,
+                    waveform,
+                )
+            })();
+            match observed {
+                Ok(window) => self.magnitude_windows.push(window),
+                Err(error) => {
+                    observer.reset_all();
+                    self.magnitude_windows.clear();
+                    self.magnitude_failed = true;
+                    self.magnitude_failure = Some(error.to_string());
+                }
+            }
+        }
         products.push(envelope);
         Ok(products)
     }
@@ -272,6 +337,9 @@ impl Publisher {
             Sha256::digest(serde_json::to_vec(group).map_err(bad)?)
         );
         self.observer.reset(group);
+        if let Some(observer) = &mut self.magnitude {
+            observer.reset(group);
+        }
         let Some((mut product, _)) = self.groups.remove(&key).and_then(|g| g.active) else {
             return Ok(None);
         };
@@ -296,6 +364,12 @@ impl Publisher {
 
     pub fn invalidate(&mut self) -> Result<(), crate::BackendError> {
         self.observer.reset_all();
+        if let Some(observer) = &mut self.magnitude {
+            observer.reset_all();
+        }
+        self.magnitude_windows.clear();
+        self.magnitude_failure = None;
+        self.magnitude_failed = false;
         self.invalidated = true;
         Ok(())
     }

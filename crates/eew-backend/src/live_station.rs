@@ -495,6 +495,23 @@ impl DevelopmentStationProcessor {
         self.motion.as_ref().map(|m| &m.summary)
     }
 
+    /// Selects the existing Wood–Anderson kernel on this station's declared response.
+    pub fn enable_local_magnitude_waveforms(&mut self) -> Result<(), crate::BackendError> {
+        self.motion
+            .as_mut()
+            .ok_or_else(|| failed("local magnitude requires station motion".to_owned()))?
+            .enable_local_magnitude()
+    }
+
+    /// Returns only windows produced by the current in-process station batch.
+    pub fn take_local_magnitude_waveforms(
+        &mut self,
+    ) -> Result<Vec<crate::station_motion::MagnitudeWaveformWindow>, String> {
+        self.motion
+            .as_mut()
+            .map_or_else(|| Ok(Vec::new()), motion::Publisher::take_magnitude_windows)
+    }
+
     pub fn enable_direct_nowcast(&mut self, bytes: &[u8]) -> Result<(), crate::BackendError> {
         if self.working_retirement {
             return Err(failed(

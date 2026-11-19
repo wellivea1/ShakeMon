@@ -40,6 +40,18 @@ use std::{
 pub(crate) use system::run_system_cancellable;
 pub use system::{IndeterminatePhasePolicy, SystemOnsetSummary, SystemSourceConfig, run_system};
 
+fn magnitude_timeline(
+    historical: Option<&HistoricalSession>,
+    actual: Option<ClockReading>,
+    at: u64,
+) -> Result<(magnitude::Timeline<'_>, u64), BackendError> {
+    if let Some(now) = actual {
+        return Ok((magnitude::Timeline::Regional(now), now.monotonic.nanos()));
+    }
+    let descriptor = historical.ok_or_else(|| error("magnitude timeline is unavailable"))?;
+    Ok((magnitude::Timeline::Historical(descriptor), at))
+}
+
 const QUALIFICATION: &str = "uncalibrated development constant-velocity fit; fixed depth assumed; calibrated origin/location uncertainty and clock accuracy unknown; retrospective external phase references with modeled availability; no system picking, H2, warning or captured-latency qualification";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -339,6 +351,7 @@ impl InputProvenance {
 
 struct Run<'a> {
     magnitude: Option<magnitude::Inputs<'a>>,
+    regional_magnitude: Option<magnitude::RegionalWaveforms>,
     magnitude_windows: &'a [crate::station_motion::MagnitudeWaveformWindow],
     magnitude_records: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
     pending_magnitudes: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
@@ -457,6 +470,7 @@ impl<'a> Run<'a> {
     ) -> Result<Self, BackendError> {
         Ok(Self {
             magnitude: None,
+            regional_magnitude: None,
             magnitude_windows: &[],
             magnitude_records: BTreeMap::new(),
             pending_magnitudes: BTreeMap::new(),
@@ -502,9 +516,14 @@ impl<'a> Run<'a> {
         self.magnitude = Some(magnitude::Inputs::new(self.magnitude_windows));
     }
     fn revise_magnitudes(&mut self, at: u64) -> Result<(), BackendError> {
-        let Some(inputs) = self.magnitude.as_mut() else {
+        let mut regional = self
+            .regional_magnitude
+            .as_ref()
+            .map(magnitude::RegionalWaveforms::inputs);
+        if self.active.is_empty() || (self.magnitude.is_none() && regional.is_none()) {
             return Ok(());
-        };
+        }
+        let (timeline, magnitude_at) = magnitude_timeline(self.descriptor, self.actual_clock, at)?;
         let mut changes = Vec::new();
         for (&sequence, track) in &self.active {
             let source_id = format!(
@@ -513,19 +532,21 @@ impl<'a> Run<'a> {
                 sequence
             );
             let revision = u32::try_from(track.record.identity.revision).map_err(error)?;
-            let candidate = inputs.estimate(magnitude::Request {
-                descriptor: self
-                    .descriptor
-                    .ok_or_else(|| error("magnitude requires a historical descriptor"))?,
-                fit: &track.fit,
-                observations: &self.observations,
-                geometry_supported: track.fit.azimuthal_gap_degrees < 270.0
-                    && !track.fit.near_scope_boundary,
-                velocity_p: self.config.fitting.model.velocity(Phase::P),
-                source_id: &source_id,
-                revision,
-                at,
-            })?;
+            let candidate = magnitude::estimate(
+                self.magnitude.as_mut(),
+                regional.as_mut(),
+                magnitude::Request {
+                    timeline,
+                    fit: &track.fit,
+                    observations: &self.observations,
+                    geometry_supported: track.fit.azimuthal_gap_degrees < 270.0
+                        && !track.fit.near_scope_boundary,
+                    velocity_p: self.config.fitting.model.velocity(Phase::P),
+                    source_id: &source_id,
+                    revision,
+                    at: magnitude_at,
+                },
+            )?;
             let mut old = self
                 .magnitude_records
                 .get(&sequence)
@@ -534,18 +555,24 @@ impl<'a> Run<'a> {
             old.available_at_unix_nanos = candidate.available_at_unix_nanos;
             if old != candidate {
                 let cause = magnitude::revision_cause(&old, &candidate);
-                changes.push((sequence, candidate, cause));
+                if self.actual_clock.is_none()
+                    || cause != magnitude::RevisionCause::OtherObservation
+                {
+                    changes.push((sequence, candidate, cause));
+                }
             }
         }
         for (sequence, mut candidate, cause) in changes {
-            self.magnitude_revisions += 1;
-            match cause {
-                magnitude::RevisionCause::Estimate => self.magnitude_estimate_changes += 1,
-                magnitude::RevisionCause::StationResult => {
-                    self.magnitude_station_result_changes += 1;
-                }
-                magnitude::RevisionCause::OtherObservation => {
-                    self.magnitude_other_observation_changes += 1;
+            if self.actual_clock.is_none() {
+                self.magnitude_revisions += 1;
+                match cause {
+                    magnitude::RevisionCause::Estimate => self.magnitude_estimate_changes += 1,
+                    magnitude::RevisionCause::StationResult => {
+                        self.magnitude_station_result_changes += 1;
+                    }
+                    magnitude::RevisionCause::OtherObservation => {
+                        self.magnitude_other_observation_changes += 1;
+                    }
                 }
             }
             if self.magnitude_revisions > self.config.maximum_updates {
@@ -567,7 +594,7 @@ impl<'a> Run<'a> {
                 .record
                 .expires_at_monotonic
                 .nanos()
-                .checked_sub(at)
+                .checked_sub(magnitude_at)
                 .ok_or_else(|| error("magnitude attempted to renew expired source"))?;
             let records = self
                 .owner
@@ -670,7 +697,8 @@ impl<'a> Run<'a> {
             Lifecycle::Cancelled => Operation::Cancel,
             _ => Operation::Upsert,
         };
-        let reuse_rays = self.magnitude.is_some()
+        let has_magnitude = self.magnitude.is_some() || self.regional_magnitude.is_some();
+        let reuse_rays = has_magnitude
             && !record.state.is_terminal()
             && self
                 .active
@@ -768,7 +796,7 @@ impl<'a> Run<'a> {
         });
         let geometry_supported = fit.azimuthal_gap_degrees < 270.0 && !fit.near_scope_boundary;
         let sequence = record.identity.event_id.sequence;
-        let magnitude = if let Some(inputs) = self.magnitude.as_mut() {
+        let magnitude = if has_magnitude {
             let mut value = if record.state.is_terminal() {
                 self.magnitude_records
                     .get(&sequence)
@@ -777,22 +805,34 @@ impl<'a> Run<'a> {
             } else if let Some(value) = self.pending_magnitudes.remove(&sequence) {
                 value
             } else {
-                inputs.estimate(magnitude::Request {
-                    descriptor: self
-                        .descriptor
-                        .ok_or_else(|| error("magnitude requires a historical descriptor"))?,
-                    fit: &fit,
-                    observations: &self.observations,
-                    geometry_supported,
-                    velocity_p: self.config.fitting.model.velocity(Phase::P),
-                    source_id: &format!("{id}.source"),
-                    revision,
-                    at,
-                })?
+                let mut regional = self
+                    .regional_magnitude
+                    .as_ref()
+                    .map(magnitude::RegionalWaveforms::inputs);
+                let (timeline, magnitude_at) =
+                    magnitude_timeline(self.descriptor, self.actual_clock, at)?;
+                magnitude::estimate(
+                    self.magnitude.as_mut(),
+                    regional.as_mut(),
+                    magnitude::Request {
+                        timeline,
+                        fit: &fit,
+                        observations: &self.observations,
+                        geometry_supported,
+                        velocity_p: self.config.fitting.model.velocity(Phase::P),
+                        source_id: &format!("{id}.source"),
+                        revision,
+                        at: magnitude_at,
+                    },
+                )?
             };
             value.source_revision = revision;
             value.available_at_unix_nanos = time.utc().unix_nanos();
-            let _old = self.magnitude_records.insert(sequence, value.clone());
+            if self.actual_clock.is_some() && record.state.is_terminal() {
+                self.magnitude_records.remove(&sequence);
+            } else {
+                self.magnitude_records.insert(sequence, value.clone());
+            }
             Some(value)
         } else {
             None
