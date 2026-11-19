@@ -4,10 +4,13 @@
 //! are an additional representation and are emitted only when one exact
 //! StationXML epoch and its admitted unit/calibration contract support them.
 
-use eew_capture::{CaptureReceipt, VerifiedCapture};
+use std::sync::Arc;
+
+use eew_capture::{CaptureError, CaptureFormatV1ObjectPlan, CaptureReceipt, VerifiedCapture};
 use eew_domain::{
     ContentHash, EndpointId, EvidenceClass, MetadataEpochTimestamp, MonotonicTimestamp, ProviderId,
-    RawRecordMetadata, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
+    RawRecordMetadata, RawTransportRecord, ServerReceiptTimestamp, TransportSessionId,
+    UtcTimestamp,
 };
 use eew_ingest::{
     AdmittedChannelEpoch, AdmittedMiniSeedRecord, AdmittedStationXmlSnapshot, CalibrationSupport,
@@ -233,10 +236,49 @@ impl JoinedChannelMetadata {
 pub struct NormalizedWaveformRecord {
     normalizer_identity: &'static str,
     raw_transport: RawRecordMetadata,
-    capture: CaptureReceipt,
+    capture: CaptureBinding,
     admitted_miniseed: AdmittedMiniSeedRecord,
     metadata: JoinedChannelMetadata,
     physical: PhysicalSampleState,
+}
+
+/// One immutable, once-stamped input shared by science and capture admission.
+/// The exact object plan is not a capture receipt or a durability acknowledgement.
+#[derive(Clone, Debug)]
+pub struct PreparedRawInput {
+    record: Arc<RawTransportRecord>,
+    plan: Arc<CaptureFormatV1ObjectPlan>,
+}
+
+impl PreparedRawInput {
+    pub fn new(record: Arc<RawTransportRecord>) -> Result<Self, CaptureError> {
+        let plan = Arc::new(CaptureFormatV1ObjectPlan::for_record(&record)?);
+        Ok(Self { record, plan })
+    }
+
+    #[must_use]
+    pub fn record(&self) -> &Arc<RawTransportRecord> {
+        &self.record
+    }
+
+    #[must_use]
+    pub fn plan(&self) -> &Arc<CaptureFormatV1ObjectPlan> {
+        &self.plan
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum CaptureBinding {
+    Verified(Arc<CaptureReceipt>),
+    Uncommitted(Arc<CaptureFormatV1ObjectPlan>),
+}
+
+/// Persistence truth at normalization time; a later acknowledgement is separate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureStateAtNormalization {
+    VerifiedCapture,
+    UncommittedInputPlan,
 }
 
 impl NormalizedWaveformRecord {
@@ -251,8 +293,39 @@ impl NormalizedWaveformRecord {
     }
 
     #[must_use]
-    pub const fn capture(&self) -> &CaptureReceipt {
-        &self.capture
+    pub fn capture(&self) -> Option<&CaptureReceipt> {
+        match &self.capture {
+            CaptureBinding::Verified(receipt) => Some(receipt),
+            CaptureBinding::Uncommitted(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn capture_state(&self) -> CaptureStateAtNormalization {
+        match &self.capture {
+            CaptureBinding::Verified(_) => CaptureStateAtNormalization::VerifiedCapture,
+            CaptureBinding::Uncommitted(_) => CaptureStateAtNormalization::UncommittedInputPlan,
+        }
+    }
+
+    /// Format-1 identity of the provider, endpoint, session, source and sequence.
+    /// Exact-byte deduplication also checks [`Self::input_payload_sha256`].
+    /// The envelope/manifest additionally binds arrival stamps and evidence class.
+    #[must_use]
+    pub fn input_record_id(&self) -> &str {
+        match &self.capture {
+            CaptureBinding::Verified(receipt) => &receipt.record_id,
+            CaptureBinding::Uncommitted(plan) => plan.record_id(),
+        }
+    }
+
+    /// Exact original transport-payload hash, independent of sample decoding.
+    #[must_use]
+    pub fn input_payload_sha256(&self) -> &str {
+        match &self.capture {
+            CaptureBinding::Verified(receipt) => &receipt.payload_sha256,
+            CaptureBinding::Uncommitted(plan) => plan.payload_sha256(),
+        }
     }
 
     #[must_use]
@@ -296,7 +369,9 @@ impl NormalizedWaveformRecord {
             },
         };
         WaveformNormalizationSummary {
-            schema_version: if self.metadata.snapshot.admission_conventions.is_some() {
+            schema_version: if self.capture().is_none() {
+                "eew.waveform-normalization.summary/4"
+            } else if self.metadata.snapshot.admission_conventions.is_some() {
                 "eew.waveform-normalization.summary/3"
             } else {
                 "eew.waveform-normalization.summary/2"
@@ -311,11 +386,20 @@ impl NormalizedWaveformRecord {
             transport_sequence: identity.sequence().get(),
             transport_arrival_utc: self.raw_transport.arrival_utc(),
             transport_arrival_monotonic: self.raw_transport.arrival_monotonic(),
-            capture_record_id: self.capture.record_id.clone(),
-            capture_chunk_id: self.capture.chunk_id.clone(),
-            capture_payload_sha256: self.capture.payload_sha256.clone(),
-            capture_manifest_sha256: self.capture.manifest_sha256.clone(),
-            capture_payload_size_bytes: self.capture.payload_size_bytes,
+            capture_record_id: self.input_record_id().to_owned(),
+            capture_chunk_id: match &self.capture {
+                CaptureBinding::Verified(receipt) => receipt.chunk_id.clone(),
+                CaptureBinding::Uncommitted(plan) => plan.chunk_id().to_owned(),
+            },
+            capture_payload_sha256: self.input_payload_sha256().to_owned(),
+            capture_manifest_sha256: match &self.capture {
+                CaptureBinding::Verified(receipt) => receipt.manifest_sha256.clone(),
+                CaptureBinding::Uncommitted(plan) => plan.manifest_sha256().to_owned(),
+            },
+            capture_payload_size_bytes: match &self.capture {
+                CaptureBinding::Verified(receipt) => receipt.payload_size_bytes,
+                CaptureBinding::Uncommitted(plan) => plan.payload_size_bytes(),
+            },
             miniseed_payload_sha256: self.admitted_miniseed.raw_sha256().to_hex(),
             miniseed_payload_size_bytes: self.admitted_miniseed.raw_record().len(),
             miniseed_parser_identity: self.admitted_miniseed.parser_identity(),
@@ -370,6 +454,10 @@ impl NormalizedWaveformRecord {
             experimental: true,
             warning_capability: false,
             qualification: "typed component boundary only; not response removal, scientific accuracy, or operational qualification",
+            capture_state_at_normalization: self
+                .capture()
+                .is_none()
+                .then_some(self.capture_state()),
         }
     }
 }
@@ -435,6 +523,10 @@ pub struct WaveformNormalizationSummary {
     pub experimental: bool,
     pub warning_capability: bool,
     pub qualification: &'static str,
+    /// Present in /4. Its capture identities describe planned immutable objects;
+    /// their existence and durability have not been acknowledged at this boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_state_at_normalization: Option<CaptureStateAtNormalization>,
 }
 
 /// Fixed-size transfer-function counts for a retained response model.
@@ -525,15 +617,13 @@ pub enum NormalizationError {
     #[error(transparent)]
     MiniSeed(#[from] MiniSeedError),
     #[error(
-        "verified capture sequence {captured_sequence} disagrees with SeedLink frame sequence {frame_sequence}"
+        "raw transport sequence {captured_sequence} disagrees with SeedLink frame sequence {frame_sequence}"
     )]
     TransportSequenceMismatch {
         captured_sequence: u64,
         frame_sequence: u64,
     },
-    #[error(
-        "verified capture source is not a canonical configured SeedLink subscription: {original}"
-    )]
+    #[error("raw transport source is not a canonical configured SeedLink subscription: {original}")]
     InvalidTransportSource { original: String },
     #[error(
         "configured SeedLink station {configured_station} disagrees with waveform station {waveform_station}"
@@ -593,8 +683,38 @@ pub fn normalize_verified_seedlink_capture(
     protocol: SeedLinkProtocol,
     snapshots: &[&AdmittedStationXmlSnapshot],
 ) -> Result<NormalizedWaveformRecord, NormalizationError> {
-    let frame = parse_exact_frame(protocol, capture.record().payload(), FrameLimits::default())?;
-    let captured_sequence = capture.record().metadata().identity().sequence().get();
+    let admitted = admit_seedlink_input(capture.record(), protocol)?;
+    normalize_admitted_waveform(
+        admitted,
+        capture.record().metadata().clone(),
+        capture.receipt().clone(),
+        snapshots,
+    )
+}
+
+/// Decode and join an immutable prepared input before capture acknowledgement.
+/// The shadow composition owns this boundary so other consumers cannot feed an
+/// unacknowledged record to an ordinary counts, motion or station processor.
+pub(crate) fn normalize_uncommitted_seedlink_input(
+    input: &PreparedRawInput,
+    protocol: SeedLinkProtocol,
+    snapshots: &[&AdmittedStationXmlSnapshot],
+) -> Result<NormalizedWaveformRecord, NormalizationError> {
+    let admitted = admit_seedlink_input(&input.record, protocol)?;
+    normalize_with_capture_binding(
+        admitted,
+        input.record.metadata().clone(),
+        CaptureBinding::Uncommitted(input.plan.clone()),
+        snapshots,
+    )
+}
+
+fn admit_seedlink_input(
+    record: &RawTransportRecord,
+    protocol: SeedLinkProtocol,
+) -> Result<AdmittedMiniSeedRecord, NormalizationError> {
+    let frame = parse_exact_frame(protocol, record.payload(), FrameLimits::default())?;
+    let captured_sequence = record.metadata().identity().sequence().get();
     if frame.sequence() != captured_sequence {
         return Err(NormalizationError::TransportSequenceMismatch {
             captured_sequence,
@@ -602,7 +722,7 @@ pub fn normalize_verified_seedlink_capture(
         });
     }
     let admitted = admit_seedlink_waveform(&frame, Default::default())?;
-    let transport_source = capture.record().metadata().identity().source().original();
+    let transport_source = record.metadata().identity().source().original();
     let configured_station = configured_seedlink_station(transport_source).ok_or_else(|| {
         NormalizationError::InvalidTransportSource {
             original: transport_source.to_owned(),
@@ -632,12 +752,7 @@ pub fn normalize_verified_seedlink_capture(
             });
         }
     }
-    normalize_admitted_waveform(
-        admitted,
-        capture.record().metadata().clone(),
-        capture.receipt().clone(),
-        snapshots,
-    )
+    Ok(admitted)
 }
 
 /// Normalizes one verified live capture against exactly one already pinned
@@ -678,6 +793,20 @@ pub(crate) fn normalize_admitted_waveform(
     admitted: AdmittedMiniSeedRecord,
     raw_transport: RawRecordMetadata,
     capture: CaptureReceipt,
+    snapshots: &[&AdmittedStationXmlSnapshot],
+) -> Result<NormalizedWaveformRecord, NormalizationError> {
+    normalize_with_capture_binding(
+        admitted,
+        raw_transport,
+        CaptureBinding::Verified(Arc::new(capture)),
+        snapshots,
+    )
+}
+
+fn normalize_with_capture_binding(
+    admitted: AdmittedMiniSeedRecord,
+    raw_transport: RawRecordMetadata,
+    capture: CaptureBinding,
     snapshots: &[&AdmittedStationXmlSnapshot],
 ) -> Result<NormalizedWaveformRecord, NormalizationError> {
     let (snapshot, epoch) = resolve_exact_epoch(&admitted, snapshots)?;
@@ -782,38 +911,13 @@ fn physical_samples(
     admitted: &AdmittedMiniSeedRecord,
     epoch: &AdmittedChannelEpoch,
 ) -> PhysicalSampleState {
-    if let CalibrationSupport::Unsupported(issues) = epoch.calibration_support() {
-        return unavailable(NonPhysicalReason::UnsupportedCalibration {
-            issues: issues.clone(),
-        });
-    }
-    if epoch.output_units() != Some("COUNTS") {
-        return unavailable(NonPhysicalReason::OutputUnitIsNotCounts {
-            observed: epoch.output_units().map(str::to_owned),
-        });
-    }
-    let unit = match epoch.input_units() {
-        Some("M/S**2") => PhysicalUnit::MetresPerSecondSquared,
-        Some("M/S") => PhysicalUnit::MetresPerSecond,
-        Some("M") => PhysicalUnit::Metres,
-        observed => {
-            return unavailable(NonPhysicalReason::UnsupportedInputUnit {
-                observed: observed.map(str::to_owned),
-            });
-        }
-    };
-    let Some(sensitivity) = epoch.sensitivity_value() else {
-        return unavailable(NonPhysicalReason::MissingSensitivity);
-    };
-    if !sensitivity.is_finite() || sensitivity <= 0.0 {
-        return unavailable(NonPhysicalReason::InvalidSensitivity);
-    }
-    let Some(frequency) = epoch.sensitivity_frequency_hz() else {
-        return unavailable(NonPhysicalReason::MissingSensitivityFrequency);
+    let (unit, basis) = match physical_sensitivity_basis(epoch) {
+        Ok(basis) => basis,
+        Err(reason) => return unavailable(reason),
     };
     let mut values = Vec::with_capacity(admitted.samples().len());
     for (sample_index, digital) in digital_values(admitted.samples()).enumerate() {
-        let value = digital / sensitivity;
+        let value = digital / basis.sensitivity_counts_per_unit();
         if !value.is_finite() {
             return unavailable(NonPhysicalReason::NonFiniteConvertedSample { sample_index });
         }
@@ -822,14 +926,52 @@ fn physical_samples(
     PhysicalSampleState::Available(PhysicalSamples {
         unit,
         values,
-        basis: InstrumentSensitivityBasis {
+        basis,
+    })
+}
+
+pub(crate) fn physical_sensitivity_basis(
+    epoch: &AdmittedChannelEpoch,
+) -> Result<(PhysicalUnit, InstrumentSensitivityBasis), NonPhysicalReason> {
+    if let CalibrationSupport::Unsupported(issues) = epoch.calibration_support() {
+        return Err(NonPhysicalReason::UnsupportedCalibration {
+            issues: issues.clone(),
+        });
+    }
+    if epoch.output_units() != Some("COUNTS") {
+        return Err(NonPhysicalReason::OutputUnitIsNotCounts {
+            observed: epoch.output_units().map(str::to_owned),
+        });
+    }
+    let unit = match epoch.input_units() {
+        Some("M/S**2") => PhysicalUnit::MetresPerSecondSquared,
+        Some("M/S") => PhysicalUnit::MetresPerSecond,
+        Some("M") => PhysicalUnit::Metres,
+        observed => {
+            return Err(NonPhysicalReason::UnsupportedInputUnit {
+                observed: observed.map(str::to_owned),
+            });
+        }
+    };
+    let Some(sensitivity) = epoch.sensitivity_value() else {
+        return Err(NonPhysicalReason::MissingSensitivity);
+    };
+    if !sensitivity.is_finite() || sensitivity <= 0.0 {
+        return Err(NonPhysicalReason::InvalidSensitivity);
+    }
+    let Some(frequency) = epoch.sensitivity_frequency_hz() else {
+        return Err(NonPhysicalReason::MissingSensitivityFrequency);
+    };
+    Ok((
+        unit,
+        InstrumentSensitivityBasis {
             method_identity: NORMALIZER_IDENTITY,
             sensitivity_counts_per_unit: sensitivity,
             sensitivity_frequency_hz: frequency,
             calibration_support: epoch.calibration_support().clone(),
             response_removed: false,
         },
-    })
+    ))
 }
 
 fn unavailable(reason: NonPhysicalReason) -> PhysicalSampleState {
@@ -1465,7 +1607,7 @@ mod tests {
         )?;
         assert_eq!(pinned_live.summary(), normalized.summary());
         assert_eq!(
-            normalized.capture().payload_sha256,
+            normalized.input_payload_sha256(),
             verified[0].receipt().payload_sha256
         );
         assert_eq!(normalized.original_samples(), admitted.samples());

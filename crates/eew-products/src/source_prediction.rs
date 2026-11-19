@@ -17,6 +17,8 @@ pub const COEFFICIENT_BITS_SHA256: &str =
     "76c2c348e2cb422f738e0f3502bf192ccb1a485da91addc726fd27659c70830b";
 pub const COMPONENT: &str =
     "GMRotI50 average horizontal; whole-event PGA/PGV or 5%-damped pseudo-spectral acceleration";
+/// Exclusive upper limit of the admitted BA08 Joyner–Boore distance domain.
+pub const MAX_R_JB_KM: f64 = 200.0;
 pub const STANDARD_GRAVITY_MPS2: f64 = 9.80665;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +108,7 @@ impl Input {
         if self.region != Region::WesternNorthAmericaActiveShallowCrust
             || !(5.0..=8.0).contains(&magnitude)
             || !self.r_jb_km.is_finite()
-            || !(0.0..200.0).contains(&self.r_jb_km)
+            || !(0.0..MAX_R_JB_KM).contains(&self.r_jb_km)
             || !self.vs30_mps.is_finite()
             || !(180.0..1300.0).contains(&self.vs30_mps)
         {
@@ -157,15 +159,19 @@ pub struct ReferenceSiteScenario {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FieldConfig {
+pub struct FieldConfig<G = Grid> {
     pub model_id: String,
-    pub grid: Grid,
+    pub grid: G,
     pub region: Region,
     pub fault_style: FaultStyle,
     pub distance_basis: DistanceBasis,
     pub reference_site: ReferenceSiteScenario,
     pub selected_sa_periods_s: Vec<f64>,
 }
+/// A source forecast request may omit its grid. Published fields always carry
+/// the resolved native grid, including their actual bounds and dimensions.
+pub type FieldRequest = FieldConfig<Option<Grid>>;
+
 impl FieldConfig {
     pub fn validate(&self) -> Result<(), ProductError> {
         let g = &self.grid;
@@ -184,11 +190,33 @@ impl FieldConfig {
         ] {
             GeoPoint::new(lat, lon, 0.0)?;
         }
-        if self.model_id != MODEL_ID
-            || g.crs != "EPSG:4326"
+        if g.crs != "EPSG:4326"
             || g.grid_id.is_empty()
             || g.grid_id.len() > 128
             || u64::from(g.rows()) * u64::from(g.columns()) > 256
+        {
+            return Err(invalid("reference field grid outside declared bounds"));
+        }
+        self.validate_parameters()
+    }
+}
+impl<G> FieldConfig<G> {
+    /// Bind the declared model and site parameters to the actual published grid.
+    #[must_use]
+    pub fn on_grid(&self, grid: Grid) -> FieldConfig {
+        FieldConfig {
+            grid,
+            model_id: self.model_id.clone(),
+            region: self.region,
+            fault_style: self.fault_style,
+            distance_basis: self.distance_basis,
+            reference_site: self.reference_site.clone(),
+            selected_sa_periods_s: self.selected_sa_periods_s.clone(),
+        }
+    }
+
+    pub fn validate_parameters(&self) -> Result<(), ProductError> {
+        if self.model_id != MODEL_ID
             || self.region != Region::WesternNorthAmericaActiveShallowCrust
             || !self.reference_site.vs30_mps.is_finite()
             || !(180.0..1300.0).contains(&self.reference_site.vs30_mps)
@@ -320,7 +348,7 @@ impl SourcePredictionField {
                 Some(UnavailableReason::SourceWithdrawn)
             } else if expected_distance.is_none() {
                 Some(UnavailableReason::UnsupportedGeometry)
-            } else if expected_distance.is_some_and(|d| d >= 200.0) {
+            } else if expected_distance.is_some_and(|d| d >= MAX_R_JB_KM) {
                 Some(UnavailableReason::OutsideDistanceScope)
             } else if scope_input.validate().is_err() {
                 Some(UnavailableReason::IncompatibleMagnitude)

@@ -103,7 +103,7 @@ fn point_cell(
         Some(UnavailableReason::SourceWithdrawn)
     } else if distance.is_none() {
         Some(UnavailableReason::UnsupportedGeometry)
-    } else if input.r_jb_km >= 200.0 {
+    } else if input.r_jb_km >= eew_products::source_prediction::MAX_R_JB_KM {
         Some(UnavailableReason::OutsideDistanceScope)
     } else if input.validate().is_err() {
         Some(UnavailableReason::IncompatibleMagnitude)
@@ -177,6 +177,104 @@ mod tests {
                 qualification: "authored Mw scenario; no natural inference".to_owned(),
             },
         ))
+    }
+
+    #[test]
+    fn model_footprint_follows_relocations_and_matches_independent_point_predictions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::ground_motion::resolve_field_config;
+        use eew_products::geometry::EARTH_RADIUS_KM;
+        use eew_products::source_prediction::{FieldRequest, MAX_R_JB_KM};
+        let (fixed, mut source) = fixture()?;
+        let mut requested = serde_json::to_value(&fixed)?;
+        requested.as_object_mut().unwrap().remove("grid");
+        let request: FieldRequest = serde_json::from_value(requested)?;
+        let mut previous = None;
+        for (lat, lon) in [(34.5, -117.5), (61.2, -149.9)] {
+            let origin = GeoPoint::new(lat, lon, 10.0)?;
+            source.geometry = SourceGeometry::PointSource { hypocenter: origin };
+            let cfg = resolve_field_config(&request, &source, &fixed.grid)?;
+            let g = &cfg.grid;
+            if let Some(old) = previous {
+                assert_ne!(g.grid_id, old);
+            }
+            previous = Some(g.grid_id.clone());
+            // Independent forward geodesic, including the oblique longitude extrema.
+            let angular = MAX_R_JB_KM / EARTH_RADIUS_KM;
+            for bearing in 0..360 {
+                let brg = f64::from(bearing).to_radians();
+                let phi = lat.to_radians();
+                let edge_lat =
+                    (phi.sin() * angular.cos() + phi.cos() * angular.sin() * brg.cos()).asin();
+                let edge_lon = lon
+                    + (brg.sin() * angular.sin() * phi.cos())
+                        .atan2(angular.cos() - phi.sin() * edge_lat.sin())
+                        .to_degrees();
+                assert!(g.cell_containing(edge_lat.to_degrees(), edge_lon).is_some());
+            }
+            for measure in cfg.measures() {
+                let field =
+                    predict_field(&cfg, &source, &"a".repeat(64), &"b".repeat(64), measure)?;
+                let mut available = 0;
+                for row in 0..g.rows() {
+                    for col in 0..g.columns() {
+                        let center = g.cell_center(row, col)?;
+                        let cell = &field.cells[(row * g.columns() + col) as usize];
+                        assert_eq!(*cell, predict_point(&cfg, &source, &center, measure)?);
+                        let inside = great_circle_km(&origin, &center) < MAX_R_JB_KM;
+                        assert_eq!(cell.prediction.is_some(), inside);
+                        if row == 0 || col == 0 || row + 1 == g.rows() || col + 1 == g.columns() {
+                            assert!(!inside, "modelled values cut off at grid edge");
+                        }
+                        available += usize::from(inside);
+                    }
+                }
+                assert!(available > 0 && available < g.cell_count());
+            }
+            source.supersedes_revision = Some(source.revision);
+            source.revision += 1;
+        }
+        let pinned: FieldRequest = serde_json::from_value(serde_json::to_value(&fixed)?)?;
+        assert_eq!(resolve_field_config(&pinned, &source, &fixed.grid)?, fixed);
+        Ok(())
+    }
+
+    #[test]
+    fn absent_model_support_replaces_previously_reportable_cells()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::ground_motion::resolve_field_config;
+        use eew_products::source_prediction::FieldRequest;
+        let (fixed, mut source) = fixture()?;
+        let mut raw = serde_json::to_value(&fixed)?;
+        raw.as_object_mut().unwrap().remove("grid");
+        let request: FieldRequest = serde_json::from_value(raw)?;
+        for (geometry, magnitude, reason) in [
+            (
+                source.geometry.clone(),
+                MagnitudeEstimate::Unavailable,
+                UnavailableReason::IncompatibleMagnitude,
+            ),
+            (
+                SourceGeometry::UnknownTentative,
+                source.magnitude.clone(),
+                UnavailableReason::UnsupportedGeometry,
+            ),
+        ] {
+            source.geometry = geometry;
+            source.magnitude = magnitude;
+            let cfg = resolve_field_config(&request, &source, &fixed.grid)?;
+            let field = predict_field(
+                &cfg,
+                &source,
+                &"a".repeat(64),
+                &"b".repeat(64),
+                Measure::Pga,
+            )?;
+            assert_eq!(field.cells.len(), 1);
+            assert_eq!(field.cells[0].unavailable_reason, Some(reason));
+            assert!(field.cells[0].prediction.is_none());
+        }
+        Ok(())
     }
 
     #[test]

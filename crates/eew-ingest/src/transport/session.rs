@@ -11,7 +11,7 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
-use crate::{ExactSeedLinkFrame, SeedLinkProtocol, read_exact_frame};
+use crate::{ExactSeedLinkFrame, SeedLinkProtocol, frame::FrameReadState};
 
 use super::{
     ResumeState, SeedLinkSessionConfig, SeedLinkTransportError, SeedLinkTransportSecurity,
@@ -87,6 +87,7 @@ pub struct SeedLinkSession<S> {
     security_state: TransportSecurityState,
     greeting: SeedLinkServerGreeting,
     frame_limits: crate::FrameLimits,
+    frame_read: FrameReadState,
     peer_address: Option<SocketAddr>,
 }
 
@@ -127,8 +128,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     /// Reads and validates one exact complete frame under its single frame deadline.
+    /// Dropping this wait preserves any partial header or payload and its original
+    /// deadline. A transport error ends the streaming session.
     pub async fn next_frame(&mut self) -> Result<ExactSeedLinkFrame, SeedLinkTransportError> {
-        Ok(read_exact_frame(&mut self.stream, self.protocol, self.frame_limits).await?)
+        Ok(self
+            .frame_read
+            .next(&mut self.stream, self.protocol, self.frame_limits)
+            .await?)
     }
 }
 
@@ -420,6 +426,7 @@ where
         security_state,
         greeting,
         frame_limits: config.frame_limits(),
+        frame_read: FrameReadState::default(),
         peer_address,
     })
 }
@@ -760,6 +767,102 @@ mod tests {
         let mut frame = format!("SL{sequence:06X}").into_bytes();
         frame.resize(520, 0);
         frame
+    }
+
+    async fn negotiated_fixture(
+        protocol: SeedLinkProtocol,
+    ) -> (
+        super::SeedLinkSession<tokio::io::DuplexStream>,
+        tokio::io::DuplexStream,
+    ) {
+        let config = config(
+            protocol,
+            SeedLinkTransportSecurity::Plaintext,
+            Duration::from_secs(2),
+        );
+        let resume = ResumeState::new(&config);
+        let (greeting, commands): (_, &[&str]) = match protocol {
+            SeedLinkProtocol::V3 => (
+                GREETING_V3,
+                &["STATION RUSF FR", "SELECT 00_HH?.D", "DATA", "END"],
+            ),
+            SeedLinkProtocol::V4 => (
+                GREETING_V4,
+                &[
+                    "SLPROTO 4.0",
+                    "USERAGENT experimental-eew/0.1",
+                    "STATION FR_RUSF",
+                    "SELECT 00_HH?.D",
+                    "DATA",
+                    "END",
+                ],
+            ),
+        };
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (session, peer) = tokio::join!(
+            negotiate_seedlink_stream(client, &config, &resume),
+            mock_session(
+                &mut server,
+                greeting,
+                commands.iter().map(|s| (*s).to_owned()).collect(),
+                None,
+                None
+            ),
+        );
+        peer.expect("fixture negotiation");
+        (session.expect("negotiated session"), server)
+    }
+
+    #[tokio::test]
+    async fn interrupted_session_read_preserves_partial_header_payload_and_next_packet() {
+        let mut v4 = b"SE3D".to_vec();
+        v4.extend_from_slice(&4_u32.to_le_bytes());
+        v4.extend_from_slice(&27_u64.to_le_bytes());
+        v4.extend_from_slice(b"\x07FR_RUSFdata");
+        for (protocol, bytes, splits) in [
+            (SeedLinkProtocol::V3, v3_frame(27), &[1, 8, 519][..]),
+            (SeedLinkProtocol::V4, v4, &[1, 16, 17, 20, 26][..]),
+        ] {
+            for &split in splits {
+                let (mut session, mut peer) = negotiated_fixture(protocol).await;
+                peer.write_all(&bytes[..split]).await.expect("prefix");
+                // Poll once through every currently available byte, then service
+                // another ready branch before the peer writes the remaining bytes.
+                tokio::select! { biased;
+                    result = session.next_frame() => panic!("partial read completed: {result:?}"),
+                    () = std::future::ready(()) => {}
+                }
+                peer.write_all(&bytes[split..]).await.expect("suffix");
+                peer.write_all(&bytes).await.expect("next packet");
+                peer.shutdown().await.expect("EOF");
+                for _ in 0..2 {
+                    let frame = session.next_frame().await.expect("whole original frame");
+                    assert_eq!(frame.raw_bytes(), bytes);
+                    assert_eq!(frame.sequence(), 27);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_session_read_keeps_original_deadline_and_received_count() {
+        let (mut session, mut peer) = negotiated_fixture(SeedLinkProtocol::V3).await;
+        session.frame_limits =
+            FrameLimits::new(1024, 2048, Duration::from_millis(40)).expect("fixture frame limits");
+        let bytes = v3_frame(27);
+        peer.write_all(&bytes[..19]).await.expect("prefix");
+        tokio::select! { biased;
+            result = session.next_frame() => panic!("partial read completed: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::sleep(session.frame_limits.read_timeout() + Duration::from_millis(1)).await;
+        peer.write_all(&bytes[19..]).await.expect("late suffix");
+        assert!(matches!(
+            session.next_frame().await,
+            Err(SeedLinkTransportError::Frame(
+                crate::FrameReadError::Timeout { received: 19, .. }
+            ))
+        ));
     }
 
     #[tokio::test]

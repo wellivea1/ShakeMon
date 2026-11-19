@@ -536,7 +536,7 @@ impl Values {
         let mut slices = Vec::new();
         for slice in frame.component_window().slices() {
             let reference = self.record(slice.record(), interval, configuration)?;
-            slices.push(json!({"record_reference_sha256":reference,"raw_record_sha256":slice.record().capture().record_id,
+            slices.push(json!({"record_reference_sha256":reference,"raw_record_sha256":slice.record().input_record_id(),
                 "source_first_index":slice.source_first_index(),"window_first_index":slice.window_first_index(),
                 "sample_count":slice.count(),"observed_grid":slice.observed_grid()}));
         }

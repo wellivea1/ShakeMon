@@ -73,6 +73,12 @@ impl DetectorInputPipelineConfig {
     }
 
     #[must_use]
+    pub const fn with_component_assembly(mut self, assembly: ComponentAssemblyConfig) -> Self {
+        self.component_assembly = assembly;
+        self
+    }
+
+    #[must_use]
     pub const fn waveform_health(self) -> WaveformHealthConfig {
         self.waveform_health
     }
@@ -320,15 +326,99 @@ impl DetectorInputFrame {
     }
 }
 
+/// Scientific output from the shadow composition. Its causal state was built
+/// without requiring capture acknowledgements. No conversion to an ordinary
+/// detector frame is provided, including after a subsequent capture succeeds.
+#[derive(Clone, Debug)]
+pub struct ShadowDetectorInputFrame(DetectorInputFrame);
+
+impl ShadowDetectorInputFrame {
+    #[must_use]
+    pub const fn summary(&self) -> &DetectorInputFrameSummary {
+        self.0.summary()
+    }
+
+    #[must_use]
+    pub fn canonical(&self) -> Option<&CanonicalZneSamples> {
+        self.0.canonical()
+    }
+
+    #[must_use]
+    pub const fn response_correction(&self) -> &CausalResponseCorrectionComponentWindow {
+        self.0.response_correction()
+    }
+}
+
+/// Isolated, default-off DSP for a once-stamped SeedLink stream. Ingest via
+/// [`crate::SeedLinkIngressConnection::ingest_shadow`] with pinned metadata.
+/// This composition never advances a durable cursor.
+/// All frames, including deadline and final flushes, stay on the shadow path.
+pub struct ShadowDetectorInputPipeline(DetectorInputPipeline);
+
+impl ShadowDetectorInputPipeline {
+    #[must_use]
+    pub fn new(config: DetectorInputPipelineConfig) -> Self {
+        Self(DetectorInputPipeline::new(config))
+    }
+
+    pub(crate) fn ingest_normalized(
+        &mut self,
+        record: NormalizedWaveformRecord,
+        clock: &dyn Clock,
+    ) -> Result<
+        (ComponentInputObservation, Vec<ShadowDetectorInputFrame>),
+        DetectorInputPipelineError,
+    > {
+        let result = self.0.ingest_record(&Arc::new(record), clock)?;
+        Ok((result.observation, shadow_frames(result.frames)))
+    }
+
+    /// A scoped loss discards causal state and keeps closed intervals closed.
+    pub fn reset_preserving_closed_progress(
+        &mut self,
+    ) -> Result<usize, DetectorInputPipelineError> {
+        self.0.reset_preserving_closed_progress()
+    }
+
+    pub fn advance(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ShadowDetectorInputFrame>, DetectorInputPipelineError> {
+        Ok(shadow_frames(self.0.advance(clock)?))
+    }
+
+    pub fn finish(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ShadowDetectorInputFrame>, DetectorInputPipelineError> {
+        Ok(shadow_frames(self.0.finish(clock)?))
+    }
+}
+
+fn shadow_frames(frames: Vec<DetectorInputFrame>) -> Vec<ShadowDetectorInputFrame> {
+    frames.into_iter().map(|mut frame| {
+        frame.summary.schema_version = "eew.shadow-detector-input-frame.summary/1";
+        frame.summary.qualification = "shadow DSP with unacknowledged input at normalization; planned identities only; experimental";
+        ShadowDetectorInputFrame(frame)
+    }).collect()
+}
+
 /// Result of one normalized input record, including any intervals whose bounded
 /// assembly deadline expired before the record was admitted.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DetectorInputIngestResult {
+    assembly_started_at: ClockReading,
     observation: ComponentInputObservation,
     frames: Vec<DetectorInputFrame>,
 }
 
 impl DetectorInputIngestResult {
+    /// The original clock read used to admit this record and close due windows.
+    #[must_use]
+    pub const fn assembly_started_at(&self) -> ClockReading {
+        self.assembly_started_at
+    }
+
     #[must_use]
     pub const fn observation(&self) -> &ComponentInputObservation {
         &self.observation
@@ -390,6 +480,8 @@ struct ProcessedWindow {
 /// from retained input rather than continuing with partially advanced state.
 #[derive(Debug, Error, PartialEq)]
 pub enum DetectorInputPipelineError {
+    #[error("uncommitted input requires an explicit shadow DSP admission profile")]
+    UncommittedInputNotEnabled,
     #[error("detector-input pipeline is poisoned after a prior hard failure")]
     Poisoned,
     #[error(
@@ -459,11 +551,44 @@ impl DetectorInputPipeline {
         config: DetectorInputPipelineConfig,
         release_policy: ComponentReleasePolicy,
     ) -> Self {
+        let assembler =
+            ComponentAssembler::with_release_policy(config.component_assembly(), release_policy);
+        Self::with_assembler(config, assembler)
+    }
+
+    /// Uses the ordinary detector input stages with a separately bounded
+    /// wait on explicitly declared three-component coverage.
+    pub fn with_declared_triplet_coverage_wait(
+        config: DetectorInputPipelineConfig,
+        triplet: crate::DeclaredComponentTriplet,
+        wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        Self::with_declared_triplet_wait(
+            config,
+            triplet,
+            crate::TripletRelease::CompleteTripletOrDeadline,
+            wait_nanos,
+        )
+    }
+
+    /// Uses the same bounded detector stages with the selected triplet coverage rule.
+    pub fn with_declared_triplet_wait(
+        config: DetectorInputPipelineConfig,
+        triplet: crate::DeclaredComponentTriplet,
+        release: crate::TripletRelease,
+        wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        let assembler = ComponentAssembler::with_coverage_wait(
+            config.component_assembly(),
+            ComponentReleasePolicy::DeclaredTriplet { triplet, release },
+            wait_nanos,
+        )?;
+        Ok(Self::with_assembler(config, assembler))
+    }
+
+    fn with_assembler(config: DetectorInputPipelineConfig, assembler: ComponentAssembler) -> Self {
         Self {
-            assembler: ComponentAssembler::with_release_policy(
-                config.component_assembly(),
-                release_policy,
-            ),
+            assembler,
             health: WaveformHealthAnalyzer::new(config.waveform_health()),
             correction: CausalResponseCorrectionAnalyzer::with_profile(
                 config.response_correction(),
@@ -489,10 +614,29 @@ impl DetectorInputPipeline {
         self.poisoned
     }
 
+    pub fn prepare_response(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+    ) -> Result<crate::ResponseDesignPreparation, CausalResponseCorrectionError> {
+        self.correction.prepare_epoch(epoch)
+    }
+
     /// Admits one normalized record using an injected coherent UTC/monotonic
     /// clock. The first reading drives bounded component deadlines. The second
     /// reading records when any emitted detector frame became observable.
     pub fn ingest(
+        &mut self,
+        record: &Arc<NormalizedWaveformRecord>,
+        clock: &dyn Clock,
+    ) -> Result<DetectorInputIngestResult, DetectorInputPipelineError> {
+        if record.capture().is_none() {
+            return Err(DetectorInputPipelineError::UncommittedInputNotEnabled);
+        }
+        self.ingest_record(record, clock)
+    }
+
+    // Only the shadow composition may pass a record without an acknowledgement.
+    fn ingest_record(
         &mut self,
         record: &Arc<NormalizedWaveformRecord>,
         clock: &dyn Clock,
@@ -508,6 +652,7 @@ impl DetectorInputPipeline {
         let observation = result.observation().clone();
         let frames = self.process_emitted(result.into_emitted(), clock, started)?;
         Ok(DetectorInputIngestResult {
+            assembly_started_at: started,
             observation,
             frames,
         })
@@ -518,6 +663,14 @@ impl DetectorInputPipeline {
         &mut self,
         clock: &dyn Clock,
     ) -> Result<Vec<DetectorInputFrame>, DetectorInputPipelineError> {
+        self.advance_measured(clock).map(|(_, frames)| frames)
+    }
+
+    /// Return the original call-start reading that drove assembly, including empty cuts.
+    pub fn advance_measured(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<(ClockReading, Vec<DetectorInputFrame>), DetectorInputPipelineError> {
         let started = self.begin_call(clock)?;
         let windows = match self.assembler.advance_to(started.monotonic) {
             Ok(windows) => windows,
@@ -526,7 +679,7 @@ impl DetectorInputPipeline {
                 return Err(error.into());
             }
         };
-        self.process_emitted(windows, clock, started)
+        Ok((started, self.process_emitted(windows, clock, started)?))
     }
 
     /// Processes one group's intervals through an externally decided window.
@@ -563,6 +716,75 @@ impl DetectorInputPipeline {
         self.assembler.has_pending(group)
     }
 
+    /// Explicit opt-in retirement of old quiescent metadata groups. Per-source
+    /// response/health/resampling state and the current group remain intact.
+    pub fn retire_superseded_metadata(
+        &mut self,
+        current: &ComponentGroupKey,
+    ) -> Result<Vec<crate::ComponentGroupRetirement>, DetectorInputPipelineError> {
+        if self.poisoned {
+            return Err(DetectorInputPipelineError::Poisoned);
+        }
+        let result = (|| {
+            let retired = self.assembler.retire_superseded_metadata(current)?;
+            for old in &retired {
+                self.coherence.reset_group(&old.group)?;
+            }
+            Ok(retired)
+        })();
+        if result.is_err() {
+            self.record_hard_failure()?;
+        }
+        result
+    }
+
+    /// Actual loss discards only this pipeline's pending/scientific state while
+    /// retaining closed sample progress and processing-clock ordering.
+    pub fn reset_preserving_closed_progress(
+        &mut self,
+    ) -> Result<usize, DetectorInputPipelineError> {
+        let result = (|| {
+            let discarded = self.assembler.reset_preserving_closed_progress()?;
+            self.health.reset()?;
+            self.correction.reset()?;
+            self.resampling.reset()?;
+            self.coherence.reset()?;
+            Ok(discarded)
+        })();
+        if result.is_err() {
+            self.record_hard_failure()?;
+        } else {
+            self.poisoned = false;
+        }
+        result
+    }
+
+    pub fn closed_progress(
+        &self,
+    ) -> Result<Vec<crate::ComponentGroupRetirement>, DetectorInputPipelineError> {
+        Ok(self.assembler.closed_progress()?)
+    }
+
+    /// Restores only verified finalized-input frontiers into a cold pipeline.
+    /// Every scientific stage retains its fresh zero state and visible warmup.
+    pub fn restore_closed_progress(
+        &mut self,
+        progress: &[crate::ComponentGroupRetirement],
+    ) -> Result<(), DetectorInputPipelineError> {
+        if self.poisoned {
+            return Err(DetectorInputPipelineError::Poisoned);
+        }
+        if self.last_processing_completion.is_some() {
+            return Err(ComponentAssemblyError::RestoreRequiresFreshState.into());
+        }
+        Ok(self.assembler.restore_closed_progress(progress)?)
+    }
+
+    #[must_use]
+    pub fn retirement_statistics(&self) -> (u64, usize) {
+        self.assembler.retirement_statistics()
+    }
+
     /// Flushes every pending component interval. The injected clock records both
     /// processing start and the completion instant visible to a downstream
     /// detector or picker.
@@ -570,6 +792,14 @@ impl DetectorInputPipeline {
         &mut self,
         clock: &dyn Clock,
     ) -> Result<Vec<DetectorInputFrame>, DetectorInputPipelineError> {
+        self.finish_measured(clock).map(|(_, frames)| frames)
+    }
+
+    /// Return the original call-start reading that drove assembly, including empty cuts.
+    pub fn finish_measured(
+        &mut self,
+        clock: &dyn Clock,
+    ) -> Result<(ClockReading, Vec<DetectorInputFrame>), DetectorInputPipelineError> {
         let started = self.begin_call(clock)?;
         let windows = match self.assembler.finish() {
             Ok(windows) => windows,
@@ -578,7 +808,7 @@ impl DetectorInputPipeline {
                 return Err(error.into());
             }
         };
-        self.process_emitted(windows, clock, started)
+        Ok((started, self.process_emitted(windows, clock, started)?))
     }
 
     #[must_use]
@@ -1052,7 +1282,8 @@ mod tests {
         assert!(result.frames().is_empty());
         clock.advance(DurationNanos::from_nanos(250_000_000))?;
 
-        let frames = pipeline.advance(&clock)?;
+        let (started, frames) = pipeline.advance_measured(&clock)?;
+        assert_eq!(started, clock.now()?);
         assert_eq!(frames.len(), 1);
         assert!(frames[0].canonical().is_none());
         assert_eq!(frames[0].summary().observation_wait_nanos, 250_000_000);
@@ -1120,7 +1351,8 @@ mod tests {
         }
 
         let completion_clock = ScriptedClock::new(vec![reading(10)?, reading(17)?]);
-        let frames = pipeline.finish(&completion_clock)?;
+        let (started, frames) = pipeline.finish_measured(&completion_clock)?;
+        assert_eq!(started, reading(10)?);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].summary().processing_duration_nanos, 7);
         assert_eq!(

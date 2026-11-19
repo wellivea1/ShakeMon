@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity;
 
-pub(crate) mod arrival;
+pub mod arrival;
 pub(crate) mod motion;
 pub mod policy;
 pub mod review;

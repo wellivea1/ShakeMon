@@ -244,7 +244,7 @@ fn every_unique_contributor_is_returned_once_in_a_deterministic_order() -> Resul
     let identifiers: Vec<&str> = window
         .records()
         .iter()
-        .map(|record| record.capture().record_id.as_str())
+        .map(|record| record.input_record_id())
         .collect();
     let unique: BTreeSet<&str> = identifiers.iter().copied().collect();
     assert_eq!(unique.len(), identifiers.len(), "a contributor repeated");
@@ -262,7 +262,7 @@ fn every_unique_contributor_is_returned_once_in_a_deterministic_order() -> Resul
                     .source()
                     .canonical()
                     .to_owned(),
-                record.capture().record_id.clone(),
+                record.input_record_id().to_owned(),
             )
         })
         .collect::<Vec<_>>();

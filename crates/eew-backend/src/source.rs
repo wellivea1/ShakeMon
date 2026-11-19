@@ -3,7 +3,7 @@
 //! header grouping/geometry never enters the fit; neither path qualifies warnings.
 pub mod live;
 mod magnitude;
-mod prediction;
+pub mod prediction;
 mod system;
 use crate::{
     BackendError,
@@ -40,6 +40,18 @@ use std::{
 pub(crate) use system::run_system_cancellable;
 pub use system::{IndeterminatePhasePolicy, SystemOnsetSummary, SystemSourceConfig, run_system};
 
+fn magnitude_timeline(
+    historical: Option<&HistoricalSession>,
+    actual: Option<ClockReading>,
+    at: u64,
+) -> Result<(magnitude::Timeline<'_>, u64), BackendError> {
+    if let Some(now) = actual {
+        return Ok((magnitude::Timeline::Regional(now), now.monotonic.nanos()));
+    }
+    let descriptor = historical.ok_or_else(|| error("magnitude timeline is unavailable"))?;
+    Ok((magnitude::Timeline::Historical(descriptor), at))
+}
+
 const QUALIFICATION: &str = "uncalibrated development constant-velocity fit; fixed depth assumed; calibrated origin/location uncertainty and clock accuracy unknown; retrospective external phase references with modeled availability; no system picking, H2, warning or captured-latency qualification";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,7 +59,7 @@ const QUALIFICATION: &str = "uncalibrated development constant-velocity fit; fix
 pub struct HistoricalSourceConfig {
     /// Opt-in named conditional reference model; native ML remains unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ground_motion: Option<eew_products::source_prediction::FieldConfig>,
+    pub ground_motion: Option<eew_products::source_prediction::FieldRequest>,
     /// Separate opt-in component-aware California GMICE consumer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intensity: Option<eew_products::source_intensity::FieldConfig>,
@@ -63,7 +75,11 @@ impl HistoricalSourceConfig {
     pub fn validate(&self) -> Result<(), eew_source::SourceError> {
         self.fitting.validate()?;
         if let Some(config) = &self.ground_motion {
-            config.validate().map_err(|_| {
+            let validation = match &config.grid {
+                Some(grid) => config.on_grid(grid.clone()).validate(),
+                None => config.validate_parameters(),
+            };
+            validation.map_err(|_| {
                 eew_source::SourceError::InvalidConfig("source prediction reference configuration")
             })?;
         }
@@ -127,7 +143,19 @@ fn error(reason: impl ToString) -> BackendError {
 /// Hash actual interpreted numeric bits, not a re-serialized decimal model.
 fn configuration_hash(config: &HistoricalSourceConfig) -> ContentHash {
     let mut hash = Sha256::new();
-    hash.update(b"eew-source-development-interpreted-config/1\0");
+    match config.fitting.search_strategy {
+        eew_source::SearchStrategy::CoarseConsensusV1 => {
+            hash.update(b"eew-source-development-interpreted-config/1\0");
+        }
+        eew_source::SearchStrategy::RefineSeedBeamV1 => {
+            hash.update(b"eew-source-development-interpreted-config/2\0refine_seed_beam_v1\0");
+        }
+        eew_source::SearchStrategy::RevalidatePreviousFitsV1 => {
+            hash.update(
+                b"eew-source-development-interpreted-config/3\0revalidate_previous_fits_v1\0",
+            );
+        }
+    }
     let f = &config.fitting;
     let g = &f.grid;
     for text in [&f.model.model_id, &g.grid_id] {
@@ -163,6 +191,17 @@ fn configuration_hash(config: &HistoricalSourceConfig) -> ContentHash {
         config.maximum_total_evaluations,
     ] {
         hash.update(value.to_le_bytes());
+    }
+    if !f.additional_depths_km.is_empty() {
+        hash.update(b"declared-additional-depths-km/1\0");
+        hash.update(
+            u64::try_from(f.additional_depths_km.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        for depth in &f.additional_depths_km {
+            hash.update(depth.to_bits().to_le_bytes());
+        }
     }
     ContentHash::from_bytes(hash.finalize().into())
 }
@@ -229,8 +268,8 @@ impl SourceBasis {
         }
     }
 
-    const fn qualification(self) -> &'static str {
-        match self {
+    fn qualification(self, fitting: &SourceConfig) -> std::borrow::Cow<'static, str> {
+        let baseline = match self {
             Self::ExternalReferences => QUALIFICATION,
             Self::SystemOnsets {
                 assume_indeterminate_p: false,
@@ -252,6 +291,16 @@ impl SourceBasis {
             } => {
                 "uncalibrated development constant-velocity fit from original unselected system assessments; explicit conditional P interpretation of indeterminate onsets retained, S remains S; fixed depth assumed; calibrated uncertainty and source/host UTC accuracy unknown; actual same-process fit/publication clocks and monotonic leases; no picking accuracy, H2, warning or qualified latency"
             }
+        };
+        if fitting.additional_depths_km.is_empty() {
+            baseline.into()
+        } else {
+            baseline
+                .replace(
+                    "fixed depth assumed",
+                    "bounded discrete depth search with uncalibrated depth",
+                )
+                .into()
         }
     }
 }
@@ -302,6 +351,7 @@ impl InputProvenance {
 
 struct Run<'a> {
     magnitude: Option<magnitude::Inputs<'a>>,
+    regional_magnitude: Option<magnitude::RegionalWaveforms>,
     magnitude_windows: &'a [crate::station_motion::MagnitudeWaveformWindow],
     magnitude_records: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
     pending_magnitudes: BTreeMap<u64, eew_products::local_magnitude::SourceMagnitudeObservation>,
@@ -369,6 +419,20 @@ fn pinned_lineage(
 }
 
 impl<'a> Run<'a> {
+    fn associate_current(
+        &self,
+        fitting: &SourceConfig,
+        deadline: Option<Instant>,
+    ) -> Result<eew_source::AssociationResult, eew_source::SourceError> {
+        let previous =
+            if fitting.search_strategy == eew_source::SearchStrategy::RevalidatePreviousFitsV1 {
+                self.active.values().map(|track| &track.fit).collect()
+            } else {
+                Vec::new()
+            };
+        eew_source::associate_with_previous(&self.observations, fitting, &previous, deadline)
+    }
+
     fn new(
         config: &'a HistoricalSourceConfig,
         descriptor: &'a HistoricalSession,
@@ -406,6 +470,7 @@ impl<'a> Run<'a> {
     ) -> Result<Self, BackendError> {
         Ok(Self {
             magnitude: None,
+            regional_magnitude: None,
             magnitude_windows: &[],
             magnitude_records: BTreeMap::new(),
             pending_magnitudes: BTreeMap::new(),
@@ -439,7 +504,7 @@ impl<'a> Run<'a> {
                 scheduled: Vec::new(),
                 summary: SourceRunSummary {
                     enabled: true,
-                    qualification: Some(basis.qualification().to_owned()),
+                    qualification: Some(basis.qualification(&config.fitting).into_owned()),
                     configuration_sha256: Some(config_hash.to_hex()),
                     ..SourceRunSummary::default()
                 },
@@ -451,9 +516,14 @@ impl<'a> Run<'a> {
         self.magnitude = Some(magnitude::Inputs::new(self.magnitude_windows));
     }
     fn revise_magnitudes(&mut self, at: u64) -> Result<(), BackendError> {
-        let Some(inputs) = self.magnitude.as_mut() else {
+        let mut regional = self
+            .regional_magnitude
+            .as_ref()
+            .map(magnitude::RegionalWaveforms::inputs);
+        if self.active.is_empty() || (self.magnitude.is_none() && regional.is_none()) {
             return Ok(());
-        };
+        }
+        let (timeline, magnitude_at) = magnitude_timeline(self.descriptor, self.actual_clock, at)?;
         let mut changes = Vec::new();
         for (&sequence, track) in &self.active {
             let source_id = format!(
@@ -462,19 +532,21 @@ impl<'a> Run<'a> {
                 sequence
             );
             let revision = u32::try_from(track.record.identity.revision).map_err(error)?;
-            let candidate = inputs.estimate(magnitude::Request {
-                descriptor: self
-                    .descriptor
-                    .ok_or_else(|| error("magnitude requires a historical descriptor"))?,
-                fit: &track.fit,
-                observations: &self.observations,
-                geometry_supported: track.fit.azimuthal_gap_degrees < 270.0
-                    && !track.fit.near_scope_boundary,
-                velocity_p: self.config.fitting.model.velocity(Phase::P),
-                source_id: &source_id,
-                revision,
-                at,
-            })?;
+            let candidate = magnitude::estimate(
+                self.magnitude.as_mut(),
+                regional.as_mut(),
+                magnitude::Request {
+                    timeline,
+                    fit: &track.fit,
+                    observations: &self.observations,
+                    geometry_supported: track.fit.azimuthal_gap_degrees < 270.0
+                        && !track.fit.near_scope_boundary,
+                    velocity_p: self.config.fitting.model.velocity(Phase::P),
+                    source_id: &source_id,
+                    revision,
+                    at: magnitude_at,
+                },
+            )?;
             let mut old = self
                 .magnitude_records
                 .get(&sequence)
@@ -483,18 +555,24 @@ impl<'a> Run<'a> {
             old.available_at_unix_nanos = candidate.available_at_unix_nanos;
             if old != candidate {
                 let cause = magnitude::revision_cause(&old, &candidate);
-                changes.push((sequence, candidate, cause));
+                if self.actual_clock.is_none()
+                    || cause != magnitude::RevisionCause::OtherObservation
+                {
+                    changes.push((sequence, candidate, cause));
+                }
             }
         }
         for (sequence, mut candidate, cause) in changes {
-            self.magnitude_revisions += 1;
-            match cause {
-                magnitude::RevisionCause::Estimate => self.magnitude_estimate_changes += 1,
-                magnitude::RevisionCause::StationResult => {
-                    self.magnitude_station_result_changes += 1;
-                }
-                magnitude::RevisionCause::OtherObservation => {
-                    self.magnitude_other_observation_changes += 1;
+            if self.actual_clock.is_none() {
+                self.magnitude_revisions += 1;
+                match cause {
+                    magnitude::RevisionCause::Estimate => self.magnitude_estimate_changes += 1,
+                    magnitude::RevisionCause::StationResult => {
+                        self.magnitude_station_result_changes += 1;
+                    }
+                    magnitude::RevisionCause::OtherObservation => {
+                        self.magnitude_other_observation_changes += 1;
+                    }
                 }
             }
             if self.magnitude_revisions > self.config.maximum_updates {
@@ -516,7 +594,7 @@ impl<'a> Run<'a> {
                 .record
                 .expires_at_monotonic
                 .nanos()
-                .checked_sub(at)
+                .checked_sub(magnitude_at)
                 .ok_or_else(|| error("magnitude attempted to renew expired source"))?;
             let records = self
                 .owner
@@ -619,7 +697,8 @@ impl<'a> Run<'a> {
             Lifecycle::Cancelled => Operation::Cancel,
             _ => Operation::Upsert,
         };
-        let reuse_rays = self.magnitude.is_some()
+        let has_magnitude = self.magnitude.is_some() || self.regional_magnitude.is_some();
+        let reuse_rays = has_magnitude
             && !record.state.is_terminal()
             && self
                 .active
@@ -681,6 +760,7 @@ impl<'a> Run<'a> {
         }
         lineage.sort_by(|a, b| a.id.cmp(&b.id));
         lineage.dedup();
+        let qualification = self.basis.qualification(&self.config.fitting);
         let hypothesis_payload = serde_json::json!({
             "schema_version": "eew.product.event-hypothesis/1", "hypothesis_id": id,
             "created_time_s": created_s, "lifecycle": lifecycle, "revisions": [revision],
@@ -691,7 +771,7 @@ impl<'a> Run<'a> {
             "distinct_stations": fit.distinct_stations, "azimuthal_gap_degrees": fit.azimuthal_gap_degrees,
             "near_scope_boundary": fit.near_scope_boundary, "search_scale_km": fit.search_scale_km,
             "cancelled_reason": if record.state.is_terminal() { Some("withdrawn or expired under declared development lifecycle") } else { None },
-            "probability": null, "qualification": self.basis.qualification()
+            "probability": null, "qualification": qualification
         });
         let mut hypothesis = crate::scenario::envelope(
             &self.producer,
@@ -716,7 +796,7 @@ impl<'a> Run<'a> {
         });
         let geometry_supported = fit.azimuthal_gap_degrees < 270.0 && !fit.near_scope_boundary;
         let sequence = record.identity.event_id.sequence;
-        let magnitude = if let Some(inputs) = self.magnitude.as_mut() {
+        let magnitude = if has_magnitude {
             let mut value = if record.state.is_terminal() {
                 self.magnitude_records
                     .get(&sequence)
@@ -725,22 +805,34 @@ impl<'a> Run<'a> {
             } else if let Some(value) = self.pending_magnitudes.remove(&sequence) {
                 value
             } else {
-                inputs.estimate(magnitude::Request {
-                    descriptor: self
-                        .descriptor
-                        .ok_or_else(|| error("magnitude requires a historical descriptor"))?,
-                    fit: &fit,
-                    observations: &self.observations,
-                    geometry_supported,
-                    velocity_p: self.config.fitting.model.velocity(Phase::P),
-                    source_id: &format!("{id}.source"),
-                    revision,
-                    at,
-                })?
+                let mut regional = self
+                    .regional_magnitude
+                    .as_ref()
+                    .map(magnitude::RegionalWaveforms::inputs);
+                let (timeline, magnitude_at) =
+                    magnitude_timeline(self.descriptor, self.actual_clock, at)?;
+                magnitude::estimate(
+                    self.magnitude.as_mut(),
+                    regional.as_mut(),
+                    magnitude::Request {
+                        timeline,
+                        fit: &fit,
+                        observations: &self.observations,
+                        geometry_supported,
+                        velocity_p: self.config.fitting.model.velocity(Phase::P),
+                        source_id: &format!("{id}.source"),
+                        revision,
+                        at: magnitude_at,
+                    },
+                )?
             };
             value.source_revision = revision;
             value.available_at_unix_nanos = time.utc().unix_nanos();
-            let _old = self.magnitude_records.insert(sequence, value.clone());
+            if self.actual_clock.is_some() && record.state.is_terminal() {
+                self.magnitude_records.remove(&sequence);
+            } else {
+                self.magnitude_records.insert(sequence, value.clone());
+            }
             Some(value)
         } else {
             None
@@ -814,11 +906,11 @@ impl<'a> Run<'a> {
             qualification: if magnitude.is_some() {
                 format!(
                     "{}; {}",
-                    self.basis.qualification(),
+                    qualification,
                     eew_products::local_magnitude::QUALIFICATION
                 )
             } else {
-                self.basis.qualification().to_owned()
+                qualification.into_owned()
             },
         };
         source.validate().map_err(error)?;
@@ -851,6 +943,7 @@ impl<'a> Run<'a> {
                 &source_product,
                 config,
                 &source,
+                &self.config.fitting.grid,
                 self.config.intensity.as_ref(),
             )?
         } else {
@@ -1423,7 +1516,20 @@ fn execute_timeline(
         if state.observations.len() > config.fitting.maximum_observations {
             return Err(error("source observation capacity exceeded"));
         }
-        let result = eew_source::associate(&state.observations, &config.fitting).map_err(error)?;
+        let deadline = if config.fitting.search_strategy
+            == eew_source::SearchStrategy::RevalidatePreviousFitsV1
+        {
+            Some(
+                started
+                    .checked_add(Duration::from_secs(60))
+                    .ok_or_else(|| error("historical source preparation deadline overflow"))?,
+            )
+        } else {
+            None
+        };
+        let result = state
+            .associate_current(&config.fitting, deadline)
+            .map_err(error)?;
         state.output.summary.evaluations = state
             .output
             .summary
@@ -1461,6 +1567,60 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn interpreted_hash_preserves_legacy_and_binds_opt_in_search()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let original = serde_json::json!({
+            "fitting": {
+                "model": {"model_id":"authored","p_velocity_km_s":6.0,"s_velocity_km_s":3.5,"fractional_uncertainty":0.1},
+                "grid": {"grid_id":"authored","crs":"EPSG:4326","min_latitude_deg":34.0,"max_latitude_deg":36.0,"min_longitude_deg":-119.0,"max_longitude_deg":-117.0,"rows":5,"columns":5},
+                "fixed_depth_km":10.0,"residual_tolerance_s":0.3,"minimum_stations":4,
+                "maximum_hypotheses":4,"maximum_observations":64,"maximum_distance_km":200.0,
+                "refinement_rounds":1,"maximum_evaluations":100_000
+            },
+            "availability_delay_nanos":0,"observation_window_nanos":30_000_000_000_u64,
+            "event_lease_nanos":10_000_000_000_u64,"maximum_updates":64,
+            "maximum_total_evaluations":1_000_000
+        });
+        let mut config: HistoricalSourceConfig = serde_json::from_value(original.clone())?;
+        config.validate()?;
+        assert_eq!(serde_json::to_value(&config)?, original);
+        // Original /1 domain and the declared numeric bit sequence, calculated
+        // independently with SHA-256 and little-endian u64/f64 encodings.
+        let legacy = configuration_hash(&config);
+        assert_eq!(
+            legacy.to_hex(),
+            "e1329772ae2bf490096d0b4ca1d81fb6e5e00b10d7d1ceab784b17425762d86b"
+        );
+        config.fitting.search_strategy = eew_source::SearchStrategy::RefineSeedBeamV1;
+        assert_ne!(configuration_hash(&config), legacy);
+        let bytes = serde_json::to_vec(&config)?;
+        let restored: HistoricalSourceConfig = serde_json::from_slice(&bytes)?;
+        assert_eq!(restored, config);
+        assert_eq!(configuration_hash(&restored), configuration_hash(&config));
+        config.fitting.search_strategy = eew_source::SearchStrategy::CoarseConsensusV1;
+        assert_eq!(configuration_hash(&config), legacy);
+        assert_eq!(serde_json::to_value(&config)?, original);
+        config.fitting.additional_depths_km = vec![5.0, 20.0];
+        let with_depths = configuration_hash(&config);
+        assert_ne!(with_depths, legacy);
+        let restored: HistoricalSourceConfig =
+            serde_json::from_value(serde_json::to_value(&config)?)?;
+        assert_eq!(configuration_hash(&restored), with_depths);
+        config.fitting.additional_depths_km.reverse();
+        assert_ne!(configuration_hash(&config), with_depths);
+        config.fitting.additional_depths_km[1] = 4.0;
+        assert_ne!(configuration_hash(&config), with_depths);
+        config.fitting.additional_depths_km.clear();
+        assert_eq!(configuration_hash(&config), legacy);
+        config.fitting.search_strategy = eew_source::SearchStrategy::RevalidatePreviousFitsV1;
+        assert_ne!(configuration_hash(&config), legacy);
+        let restored: HistoricalSourceConfig =
+            serde_json::from_value(serde_json::to_value(&config)?)?;
+        assert_eq!(configuration_hash(&restored), configuration_hash(&config));
+        Ok(())
+    }
+
+    #[test]
     fn assignment_overlap_drives_split_merge_cancel_and_expiry_without_resurrection()
     -> Result<(), Box<dyn std::error::Error>> {
         let point = GeoPoint::new(35.0, -118.0, 10.0)?;
@@ -1471,6 +1631,7 @@ mod tests {
                 model: eew_products::arrival::VelocityModel::new("authored", 6.0, 3.5, 0.1)?,
                 grid: eew_products::grid::Grid::new("authored", 34.0, 36.0, -119.0, -117.0, 5, 5)?,
                 fixed_depth_km: 10.0,
+                additional_depths_km: Vec::new(),
                 residual_tolerance_s: 0.3,
                 minimum_stations: 4,
                 maximum_hypotheses: 4,
@@ -1478,6 +1639,7 @@ mod tests {
                 maximum_distance_km: 200.0,
                 refinement_rounds: 1,
                 maximum_evaluations: 100_000,
+                search_strategy: eew_source::SearchStrategy::CoarseConsensusV1,
             },
             availability_delay_nanos: 0,
             observation_window_nanos: 30_000_000_000,
@@ -1592,7 +1754,7 @@ mod tests {
         authored_source.qualification =
             "authored Mw publisher test; no natural inference".to_owned();
         authored.envelope.payload = serde_json::to_value(&authored_source)?;
-        let prediction_config: eew_products::source_prediction::FieldConfig =
+        let prediction_config: eew_products::source_prediction::FieldRequest =
             serde_json::from_value(serde_json::json!({
                 "model_id": eew_products::source_prediction::MODEL_ID,"grid": config.fitting.grid,
                 "region": "western_north_america_active_shallow_crust","fault_style": "unspecified",
@@ -1609,9 +1771,103 @@ mod tests {
             &authored,
             &prediction_config,
             &authored_source,
+            &config.fitting.grid,
             Some(&intensity_config),
         )?;
         assert_eq!(children.len(), 4);
+        {
+            use eew_products::{
+                source_prediction::SourcePredictionField, source_v2::LiveSourceTiming,
+            };
+
+            let start = UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos)?;
+            let regional = live::Publisher::new_regional(
+                &producer,
+                &serde_json::to_vec(&SystemSourceConfig {
+                    source: config.clone(),
+                    indeterminate_phase: IndeterminatePhasePolicy::Exclude,
+                })?,
+                "authored.mw.projection",
+                start,
+            )?;
+            let request = prediction::RegionalPredictionRequest::from_bytes(&serde_json::to_vec(
+                &prediction_config,
+            )?)?;
+            let projector = request.bind(&regional.summary);
+            let mut source = authored_source.clone();
+            source.schema_version = SourceRevisionV2::LIVE_SCHEMA.to_owned();
+            let (_, recorded_config) = source
+                .model_hashes
+                .iter_mut()
+                .find(|(name, _)| name == "development-consumed-config/1")
+                .ok_or("original source configuration")?;
+            recorded_config.clone_from(&regional.summary.configuration_sha256);
+            let mut live = authored.envelope.clone();
+            let published = live.created_utc.utc();
+            let expiry = live.expiry_utc.ok_or("original cumulative lease")?.utc();
+            let mono = MonotonicTimestamp::from_nanos(authored.at_ns);
+            let end = MonotonicTimestamp::from_nanos(
+                mono.nanos() + u64::try_from(expiry.unix_nanos() - published.unix_nanos())?,
+            );
+            source.live_timing = Some(LiveSourceTiming {
+                fitting_performed: true,
+                session_start_utc: start,
+                fitting_started_utc: published,
+                fitting_started_monotonic: mono,
+                fitting_completed_utc: published,
+                fitting_completed_monotonic: mono,
+                published_utc: published,
+                published_monotonic: mono,
+                expiry_monotonic: end,
+                clock_basis: eew_products::source_v2::LIVE_CLOCK_BASIS.to_owned(),
+                data_age_qualified: false,
+            });
+            live.payload_schema_version = source.schema_version.clone();
+            live.payload = serde_json::to_value(&source)?;
+            let unbound = live.clone();
+            live.producer.configuration_sha256 =
+                eew_protocol::Sha256Hex::parse(&regional.summary.configuration_sha256)?;
+            let at = UtcTimestamp::from_unix_nanos(published.unix_nanos() + 10_000_000)?;
+            let clock = ManualClock::new(
+                ServerReceiptTimestamp::new(at),
+                MonotonicTimestamp::from_nanos(mono.nanos() + 10_000_000),
+            );
+            let projected = projector.products(&live, &clock)?;
+            assert!(projector.products(&unbound, &clock).is_err());
+            assert_eq!(projected.len(), 2);
+            for output in projected {
+                let field: SourcePredictionField = serde_json::from_value(output.payload.clone())?;
+                let matching = children
+                    .iter()
+                    .find(|item| item.envelope.product_id == output.product_id)
+                    .ok_or("existing historical model field")?;
+                let historical: SourcePredictionField =
+                    serde_json::from_value(matching.envelope.payload.clone())?;
+                assert_eq!(field.cells, historical.cells);
+                assert!(field.cells.iter().all(|cell| cell.prediction.is_some()));
+                assert_eq!(field.source, source);
+                assert_eq!(prediction::regional_expiry(&output)?, end);
+                assert_eq!(output.created_utc.utc(), at);
+                assert_eq!(output.expiry_utc, live.expiry_utc);
+            }
+            let at_deadline = ManualClock::new(ServerReceiptTimestamp::new(expiry), end);
+            assert!(projector.products(&live, &at_deadline)?.is_empty());
+
+            let shifted = UtcTimestamp::from_unix_nanos(expiry.unix_nanos() - 1)?;
+            let early = MonotonicTimestamp::from_nanos(mono.nanos() + 10_000_000);
+            let forward_step = ManualClock::new(ServerReceiptTimestamp::new(shifted), early);
+            let shortened = projector.products(&live, &forward_step)?;
+            assert_eq!(shortened.len(), 2);
+            for output in shortened {
+                assert_eq!(prediction::regional_expiry(&output)?, end);
+                assert_eq!(output.created_utc.utc(), shifted);
+                assert_eq!(output.expiry_utc, live.expiry_utc);
+            }
+            let utc_deadline = ManualClock::new(ServerReceiptTimestamp::new(expiry), early);
+            assert!(projector.products(&live, &utc_deadline)?.is_empty());
+            let monotonic_deadline = ManualClock::new(ServerReceiptTimestamp::new(at), end);
+            assert!(projector.products(&live, &monotonic_deadline)?.is_empty());
+        }
         for child in children.iter().filter(|p| {
             p.envelope.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
         }) {
@@ -1642,6 +1898,37 @@ mod tests {
             assert_eq!(child.at_ns, authored.at_ns);
             assert_eq!(child.operation, authored.operation);
             assert_eq!(child.envelope.created_utc, authored.envelope.created_utc);
+            assert_eq!(child.envelope.expiry_utc, authored.envelope.expiry_utc);
+        }
+        let adaptive = eew_products::source_prediction::FieldRequest {
+            grid: None,
+            ..prediction_config.clone()
+        };
+        let model_children = prediction::children(
+            &authored,
+            &adaptive,
+            &authored_source,
+            &config.fitting.grid,
+            Some(&intensity_config),
+        )?;
+        assert_eq!(model_children.len(), 4);
+        for child in model_children.iter().filter(|p| {
+            p.envelope.payload_schema_version == eew_products::source_intensity::FIELD_SCHEMA
+        }) {
+            let field: eew_products::source_intensity::SourceIntensityField =
+                serde_json::from_value(child.envelope.payload.clone())?;
+            field.validate()?;
+            let original = model_children
+                .iter()
+                .find(|p| p.envelope.product_id.as_str() == field.input_prediction.product_id)
+                .ok_or("adaptive original prediction")?;
+            assert_eq!(
+                serde_json::to_value(&field.input_prediction)?,
+                original.envelope.payload
+            );
+            assert_eq!(field.cells.len(), 225);
+            assert!(field.cells.iter().any(|c| c.estimate.is_some()));
+            assert!(field.cells.iter().any(|c| c.estimate.is_none()));
             assert_eq!(child.envelope.expiry_utc, authored.envelope.expiry_utc);
         }
         let parent = run

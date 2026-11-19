@@ -1,4 +1,4 @@
-//! Scoped development association and fixed-depth point-source fitting.
+//! Scoped development association and point-source fitting at declared depths.
 //!
 //! Consensus maximizes distinct station support, then minimizes arrival residual
 //! RMS under the declared constant-velocity reference. It is deterministic and
@@ -21,6 +21,24 @@ use eew_products::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Versioned search behavior; omission preserves the released coarse gate.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchStrategy {
+    #[default]
+    CoarseConsensusV1,
+    /// A bounded exploratory beam may refine points that are not yet accepted.
+    RefineSeedBeamV1,
+    /// Revalidate still-admitted support from earlier fits alongside the beam.
+    RevalidatePreviousFitsV1,
+}
+
+impl SearchStrategy {
+    fn is_legacy(&self) -> bool {
+        *self == Self::CoarseConsensusV1
+    }
+}
+
 /// Explicit development model, scope, support and work limits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +46,10 @@ pub struct SourceConfig {
     pub model: VelocityModel,
     pub grid: Grid,
     pub fixed_depth_km: f64,
+    /// Other discrete depths searched with the primary fixed depth. Equal
+    /// fits retain the primary depth or the earliest additional depth listed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_depths_km: Vec<f64>,
     pub residual_tolerance_s: f64,
     pub minimum_stations: usize,
     pub maximum_hypotheses: usize,
@@ -35,6 +57,9 @@ pub struct SourceConfig {
     pub maximum_distance_km: f64,
     pub refinement_rounds: u32,
     pub maximum_evaluations: u64,
+    /// Explicit opt-in; the legacy serialized configuration remains unchanged.
+    #[serde(default, skip_serializing_if = "SearchStrategy::is_legacy")]
+    pub search_strategy: SearchStrategy,
 }
 
 impl SourceConfig {
@@ -78,6 +103,19 @@ impl SourceConfig {
             || !(1..=10_000_000).contains(&self.maximum_evaluations)
         {
             return Err(SourceError::InvalidConfig("scope/support/work limits"));
+        }
+        if self.additional_depths_km.len() > 7 {
+            return Err(SourceError::InvalidConfig("at most eight depth candidates"));
+        }
+        for (index, depth) in self.additional_depths_km.iter().enumerate() {
+            if !(0.0..=80.0).contains(depth)
+                || std::slice::from_ref(&self.fixed_depth_km).contains(depth)
+                || self.additional_depths_km[..index].contains(depth)
+            {
+                return Err(SourceError::InvalidConfig(
+                    "unique depth candidates in 0..=80 km",
+                ));
+            }
         }
         Ok(())
     }
@@ -162,13 +200,13 @@ fn relative_seconds(time: UtcTimestamp, anchor: UtcTimestamp) -> f64 {
     (time.unix_nanos() - anchor.unix_nanos()) as f64 / 1_000_000_000.0
 }
 
-fn consensus(
+fn inferred_origins(
     position: GeoPoint,
     observations: &[&Observation],
     anchor: UtcTimestamp,
     config: &SourceConfig,
     evaluations: &mut u64,
-) -> Result<Option<Candidate>, SourceError> {
+) -> Result<Vec<(f64, usize)>, SourceError> {
     let mut origins = Vec::new();
     for (index, observation) in observations.iter().enumerate() {
         *evaluations = evaluations
@@ -177,13 +215,15 @@ fn consensus(
         if *evaluations > config.maximum_evaluations {
             return Err(SourceError::CapacityExceeded);
         }
-        if great_circle_km(&position, &observation.receiver) > config.maximum_distance_km {
+        let surface_arc_km = great_circle_km(&position, &observation.receiver);
+        if surface_arc_km > config.maximum_distance_km {
             continue;
         }
-        let travel =
-            config
-                .model
-                .travel_time_s(observation.phase, &position, &observation.receiver);
+        let travel = config.model.travel_time_for_surface_arc_s(
+            observation.phase,
+            surface_arc_km,
+            observation.receiver.depth_km() - position.depth_km(),
+        );
         let inferred = relative_seconds(observation.onset_utc, anchor) - travel;
         if !inferred.is_finite() {
             return Err(SourceError::InvalidObservation("non-finite travel time"));
@@ -194,11 +234,23 @@ fn consensus(
         a.0.total_cmp(&b.0)
             .then_with(|| observations[a.1].id.cmp(&observations[b.1].id))
     });
+    Ok(origins)
+}
+
+fn consensus(
+    position: GeoPoint,
+    observations: &[&Observation],
+    origins: &[(f64, usize)],
+    config: &SourceConfig,
+) -> Option<Candidate> {
     let mut best = None;
-    for start in 0..origins.len() {
-        let end = origins.partition_point(|entry| {
-            entry.0 <= origins[start].0 + 2.0 * config.residual_tolerance_s
-        });
+    let last_start = origins.len().checked_sub(config.minimum_stations)?;
+    for start in 0..=last_start {
+        let limit = origins[start].0 + 2.0 * config.residual_tolerance_s;
+        let end = start + origins[start..].partition_point(|entry| entry.0 <= limit);
+        if end - start < config.minimum_stations {
+            continue;
+        }
         let middle = (origins[start].0 + origins[end - 1].0) / 2.0;
         let mut chosen: BTreeMap<(&str, &str), (f64, usize)> = BTreeMap::new();
         for &(origin, index) in &origins[start..end] {
@@ -211,13 +263,14 @@ fn consensus(
                 chosen.insert(key, (origin, index));
             }
         }
+        // Map values remain in station/phase order when a residual is removed.
         let mut selected: Vec<_> = chosen.into_values().collect();
         loop {
             let stations = selected
-                .iter()
-                .map(|&(_, index)| observations[index].station_id.as_str())
-                .collect::<BTreeSet<_>>()
-                .len();
+                .chunk_by(|&(_, left), &(_, right)| {
+                    observations[left].station_id == observations[right].station_id
+                })
+                .count();
             if stations < config.minimum_stations {
                 break;
             }
@@ -254,22 +307,120 @@ fn consensus(
             break;
         }
     }
-    Ok(best)
+    best
 }
 
 fn count_f64(count: usize) -> f64 {
     f64::from(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
+// Part of RefineSeedBeamV1's declared algorithm, not an acceptance threshold.
+const EXPLORATORY_BEAM_WIDTH: usize = 4;
+
+#[derive(Clone)]
+struct ExplorationSeed {
+    position: GeoPoint,
+    spread: f64,
+    rms: f64,
+}
+
+fn seed_order(a: &ExplorationSeed, b: &ExplorationSeed) -> std::cmp::Ordering {
+    a.spread
+        .total_cmp(&b.spread)
+        .then_with(|| a.rms.total_cmp(&b.rms))
+        .then_with(|| {
+            a.position
+                .latitude_deg()
+                .total_cmp(&b.position.latitude_deg())
+        })
+        .then_with(|| {
+            a.position
+                .longitude_deg()
+                .total_cmp(&b.position.longitude_deg())
+        })
+}
+
+/// Find a promising origin cluster without claiming that it passes consensus.
+/// One representative per station prevents repeated channels/phases from
+/// manufacturing seed support. This ranking guides exploration only; the
+/// unchanged consensus function is the sole acceptance boundary.
+fn exploration_seed(
+    position: GeoPoint,
+    observations: &[&Observation],
+    origins: &[(f64, usize)],
+    minimum_stations: usize,
+) -> Option<ExplorationSeed> {
+    let mut best = None;
+    let last_start = origins.len().checked_sub(minimum_stations)?;
+    for start in 0..=last_start {
+        let mut stations = BTreeSet::new();
+        let mut end = start;
+        while end < origins.len() && stations.len() < minimum_stations {
+            stations.insert(observations[origins[end].1].station_id.as_str());
+            end += 1;
+        }
+        if stations.len() < minimum_stations {
+            break;
+        }
+        let middle = (origins[start].0 + origins[end - 1].0) / 2.0;
+        let mut chosen: BTreeMap<&str, f64> = BTreeMap::new();
+        for &(origin, index) in &origins[start..end] {
+            let station = observations[index].station_id.as_str();
+            if chosen
+                .get(station)
+                .is_none_or(|old| (origin - middle).abs() < (*old - middle).abs())
+            {
+                chosen.insert(station, origin);
+            }
+        }
+        let mean = chosen.values().sum::<f64>() / count_f64(chosen.len());
+        let lower = chosen.values().copied().fold(f64::INFINITY, f64::min);
+        let upper = chosen.values().copied().fold(f64::NEG_INFINITY, f64::max);
+        let seed = ExplorationSeed {
+            position,
+            spread: upper - lower,
+            rms: (chosen
+                .values()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / count_f64(chosen.len()))
+            .sqrt(),
+        };
+        if best
+            .as_ref()
+            .is_none_or(|old| seed_order(&seed, old).is_lt())
+        {
+            best = Some(seed);
+        }
+    }
+    best
+}
+
+fn retain_seed(seeds: &mut Vec<ExplorationSeed>, seed: ExplorationSeed) {
+    if seeds.iter().any(|old| old.position == seed.position) {
+        return;
+    }
+    seeds.push(seed);
+    seeds.sort_by(seed_order);
+    seeds.truncate(EXPLORATORY_BEAM_WIDTH);
+}
+
+#[derive(Default)]
+struct SearchResult {
+    accepted: Option<Candidate>,
+    seeds: Vec<ExplorationSeed>,
+}
+
 fn search(
-    grid: &Grid,
+    (grid, depth_km): (&Grid, f64),
     observations: &[&Observation],
     anchor: UtcTimestamp,
     config: &SourceConfig,
     evaluations: &mut u64,
     deadline: Option<Instant>,
-) -> Result<Option<Candidate>, SourceError> {
-    let mut best = None;
+    collect_seeds: bool,
+) -> Result<SearchResult, SourceError> {
+    let mut result = SearchResult::default();
     for point in grid
         .cell_centers()
         .map_err(|_| SourceError::InvalidConfig("grid centers"))?
@@ -277,19 +428,234 @@ fn search(
         if deadline.is_some_and(|cut| Instant::now() >= cut) {
             return Err(SourceError::DeadlineExceeded);
         }
-        let position = GeoPoint::new(
-            point.latitude_deg(),
-            point.longitude_deg(),
-            config.fixed_depth_km,
-        )
-        .map_err(|_| SourceError::InvalidConfig("source geometry"))?;
-        if let Some(candidate) = consensus(position, observations, anchor, config, evaluations)?
-            && best.as_ref().is_none_or(|old| better(&candidate, old))
+        let position = GeoPoint::new(point.latitude_deg(), point.longitude_deg(), depth_km)
+            .map_err(|_| SourceError::InvalidConfig("source geometry"))?;
+        let origins = inferred_origins(position, observations, anchor, config, evaluations)?;
+        if let Some(candidate) = consensus(position, observations, &origins, config)
+            && result
+                .accepted
+                .as_ref()
+                .is_none_or(|old| better(&candidate, old))
         {
-            best = Some(candidate);
+            result.accepted = Some(candidate);
+        }
+        if collect_seeds
+            && let Some(seed) =
+                exploration_seed(position, observations, &origins, config.minimum_stations)
+        {
+            retain_seed(&mut result.seeds, seed);
         }
     }
-    Ok(best)
+    Ok(result)
+}
+
+fn refinement_grid(
+    position: &GeoPoint,
+    lat_step: f64,
+    lon_step: f64,
+    config: &SourceConfig,
+) -> Result<Grid, SourceError> {
+    Grid::new(
+        "source-refinement",
+        (position.latitude_deg() - lat_step).max(config.grid.min_latitude_deg()),
+        (position.latitude_deg() + lat_step).min(config.grid.max_latitude_deg()),
+        (position.longitude_deg() - lon_step).max(config.grid.min_longitude_deg()),
+        (position.longitude_deg() + lon_step).min(config.grid.max_longitude_deg()),
+        11,
+        11,
+    )
+    .map_err(|_| SourceError::InvalidConfig("refinement grid"))
+}
+
+struct RefinedCandidate {
+    candidate: Candidate,
+    steps: (f64, f64),
+    rounds: u32,
+}
+
+/// Bounded heuristic fallback, not exhaustive search or calibrated coverage.
+/// At most four exploratory seeds survive each round; no seed is published.
+/// Every visited point shares the same charged origin calculation and exact
+/// acceptance test as legacy search. Exhausted work/deadlines propagate rather
+/// than returning an accepted prefix from an incomplete search round.
+fn refine_seeds(
+    mut seeds: Vec<ExplorationSeed>,
+    observations: &[&Observation],
+    anchor: UtcTimestamp,
+    config: &SourceConfig,
+    evaluations: &mut u64,
+    deadline: Option<Instant>,
+    mut steps: (f64, f64),
+) -> Result<Option<RefinedCandidate>, SourceError> {
+    for round in 0..config.refinement_rounds {
+        let mut accepted = None;
+        let mut next = Vec::new();
+        for seed in seeds {
+            let grid = refinement_grid(&seed.position, steps.0, steps.1, config)?;
+            let result = search(
+                (&grid, seed.position.depth_km()),
+                observations,
+                anchor,
+                config,
+                evaluations,
+                deadline,
+                true,
+            )?;
+            if let Some(candidate) = result.accepted
+                && accepted.as_ref().is_none_or(|old| better(&candidate, old))
+            {
+                accepted = Some(candidate);
+            }
+            for seed in result.seeds {
+                retain_seed(&mut next, seed);
+            }
+        }
+        steps.0 *= 2.0 / 11.0;
+        steps.1 *= 2.0 / 11.0;
+        if let Some(candidate) = accepted {
+            return Ok(Some(RefinedCandidate {
+                candidate,
+                steps,
+                rounds: round + 1,
+            }));
+        }
+        if next.is_empty() {
+            break;
+        }
+        seeds = next;
+    }
+    Ok(None)
+}
+
+fn fit_at_depth(
+    depth_km: f64,
+    observations: &[&Observation],
+    anchor: UtcTimestamp,
+    config: &SourceConfig,
+    evaluations: &mut u64,
+    deadline: Option<Instant>,
+) -> Result<Option<RefinedCandidate>, SourceError> {
+    let explore =
+        config.search_strategy != SearchStrategy::CoarseConsensusV1 && config.refinement_rounds > 0;
+    let coarse = search(
+        (&config.grid, depth_km),
+        observations,
+        anchor,
+        config,
+        evaluations,
+        deadline,
+        explore,
+    )?;
+    let lat_step = (config.grid.max_latitude_deg() - config.grid.min_latitude_deg())
+        / f64::from(config.grid.rows());
+    let lon_step = (config.grid.max_longitude_deg() - config.grid.min_longitude_deg())
+        / f64::from(config.grid.columns());
+    let mut fit = match coarse.accepted {
+        Some(candidate) => RefinedCandidate {
+            candidate,
+            steps: (lat_step, lon_step),
+            rounds: 0,
+        },
+        None if explore => {
+            let Some(fit) = refine_seeds(
+                coarse.seeds,
+                observations,
+                anchor,
+                config,
+                evaluations,
+                deadline,
+                (lat_step, lon_step),
+            )?
+            else {
+                return Ok(None);
+            };
+            fit
+        }
+        None => return Ok(None),
+    };
+    for _ in fit.rounds..config.refinement_rounds {
+        let grid = refinement_grid(&fit.candidate.position, fit.steps.0, fit.steps.1, config)?;
+        if let Some(refined) = search(
+            (&grid, depth_km),
+            observations,
+            anchor,
+            config,
+            evaluations,
+            deadline,
+            false,
+        )?
+        .accepted
+            && better(&refined, &fit.candidate)
+        {
+            fit.candidate = refined;
+        }
+        fit.steps.0 *= 2.0 / 11.0;
+        fit.steps.1 *= 2.0 / 11.0;
+    }
+    Ok(Some(fit))
+}
+
+fn revalidate_previous_fit(
+    prior: &LocatedHypothesis,
+    observations: &[&Observation],
+    anchor: UtcTimestamp,
+    config: &SourceConfig,
+    evaluations: &mut u64,
+    deadline: Option<Instant>,
+) -> Result<Option<RefinedCandidate>, SourceError> {
+    let position = prior.hypocenter;
+    let depth = position.depth_km();
+    if !config.contains(&position)
+        || !(std::slice::from_ref(&config.fixed_depth_km).contains(&depth)
+            || config.additional_depths_km.contains(&depth))
+    {
+        return Ok(None);
+    }
+    let assigned: BTreeSet<_> = prior.observation_ids.iter().map(String::as_str).collect();
+    let still_available: BTreeSet<_> = observations
+        .iter()
+        .filter(|observation| assigned.contains(observation.id.as_str()))
+        .map(|observation| observation.station_id.as_str())
+        .collect();
+    if still_available.len() < config.minimum_stations {
+        return Ok(None);
+    }
+    if deadline.is_some_and(|cut| Instant::now() >= cut) {
+        return Err(SourceError::DeadlineExceeded);
+    }
+    let origins = inferred_origins(position, observations, anchor, config, evaluations)?;
+    let remaining_support: Vec<_> = origins
+        .iter()
+        .copied()
+        .filter(|&(_, index)| assigned.contains(observations[index].id.as_str()))
+        .collect();
+    let Some(mut candidate) = consensus(position, observations, &remaining_support, config) else {
+        return Ok(None);
+    };
+    if let Some(extended) = consensus(position, observations, &origins, config)
+        && extended
+            .indices
+            .iter()
+            .any(|&index| assigned.contains(observations[index].id.as_str()))
+        && better(&extended, &candidate)
+    {
+        candidate = extended;
+    }
+    let mut steps = (
+        (config.grid.max_latitude_deg() - config.grid.min_latitude_deg())
+            / f64::from(config.grid.rows()),
+        (config.grid.max_longitude_deg() - config.grid.min_longitude_deg())
+            / f64::from(config.grid.columns()),
+    );
+    for _ in 0..config.refinement_rounds {
+        steps.0 *= 2.0 / 11.0;
+        steps.1 *= 2.0 / 11.0;
+    }
+    Ok(Some(RefinedCandidate {
+        candidate,
+        steps,
+        rounds: config.refinement_rounds,
+    }))
 }
 
 #[expect(
@@ -345,7 +711,7 @@ pub fn associate(
     observations: &[Observation],
     config: &SourceConfig,
 ) -> Result<AssociationResult, SourceError> {
-    associate_impl(observations, config, None)
+    associate_impl(observations, config, &[], None)
 }
 
 /// Same scientific operator, with cooperative grid/refinement deadline refusal.
@@ -354,19 +720,48 @@ pub fn associate_with_deadline(
     config: &SourceConfig,
     deadline: Instant,
 ) -> Result<AssociationResult, SourceError> {
-    associate_impl(observations, config, Some(deadline))
+    associate_impl(observations, config, &[], Some(deadline))
+}
+
+/// Compare fresh fits with candidates from the locator's own active fits.
+///
+/// Only `RevalidatePreviousFitsV1` may use previous fits. It recomputes the
+/// origin and residuals at each previous location using current observations.
+/// A previous fit must still have sufficient original support. The usual
+/// ranking, distance and work limits apply to the complete result.
+///
+/// # Errors
+/// Invalid configuration or exhausted work returns no partial result.
+pub fn associate_with_previous(
+    observations: &[Observation],
+    config: &SourceConfig,
+    previous: &[&LocatedHypothesis],
+    deadline: Option<Instant>,
+) -> Result<AssociationResult, SourceError> {
+    if !previous.is_empty() && config.search_strategy != SearchStrategy::RevalidatePreviousFitsV1 {
+        return Err(SourceError::InvalidConfig(
+            "previous fits require an explicit search strategy",
+        ));
+    }
+    associate_impl(observations, config, previous, deadline)
 }
 
 fn associate_impl(
     observations: &[Observation],
     config: &SourceConfig,
+    previous: &[&LocatedHypothesis],
     deadline: Option<Instant>,
 ) -> Result<AssociationResult, SourceError> {
     config.validate()?;
     if deadline.is_some_and(|cut| Instant::now() >= cut) {
         return Err(SourceError::DeadlineExceeded);
     }
-    if observations.len() > config.maximum_observations {
+    if observations.len() > config.maximum_observations
+        || previous.len() > config.maximum_hypotheses
+        || previous
+            .iter()
+            .any(|fit| fit.observation_ids.len() > config.maximum_observations)
+    {
         return Err(SourceError::CapacityExceeded);
     }
     let mut ids = BTreeSet::new();
@@ -417,46 +812,47 @@ fn associate_impl(
     while result.hypotheses.len() < config.maximum_hypotheses
         && available.len() >= config.minimum_stations
     {
-        let Some(mut best) = search(
-            &config.grid,
-            &available,
-            anchor,
-            config,
-            &mut result.evaluations,
-            deadline,
-        )?
-        else {
-            break;
-        };
-        let mut lat_step = (config.grid.max_latitude_deg() - config.grid.min_latitude_deg())
-            / f64::from(config.grid.rows());
-        let mut lon_step = (config.grid.max_longitude_deg() - config.grid.min_longitude_deg())
-            / f64::from(config.grid.columns());
-        for _ in 0..config.refinement_rounds {
-            let grid = Grid::new(
-                "source-refinement",
-                (best.position.latitude_deg() - lat_step).max(config.grid.min_latitude_deg()),
-                (best.position.latitude_deg() + lat_step).min(config.grid.max_latitude_deg()),
-                (best.position.longitude_deg() - lon_step).max(config.grid.min_longitude_deg()),
-                (best.position.longitude_deg() + lon_step).min(config.grid.max_longitude_deg()),
-                11,
-                11,
-            )
-            .map_err(|_| SourceError::InvalidConfig("refinement grid"))?;
-            if let Some(refined) = search(
-                &grid,
+        let mut best: Option<RefinedCandidate> = None;
+        for depth_km in std::iter::once(config.fixed_depth_km)
+            .chain(config.additional_depths_km.iter().copied())
+        {
+            if let Some(fit) = fit_at_depth(
+                depth_km,
                 &available,
                 anchor,
                 config,
                 &mut result.evaluations,
                 deadline,
-            )? && better(&refined, &best)
+            )? && best
+                .as_ref()
+                .is_none_or(|old| better(&fit.candidate, &old.candidate))
             {
-                best = refined;
+                best = Some(fit);
             }
-            lat_step *= 2.0 / 11.0;
-            lon_step *= 2.0 / 11.0;
         }
+        for prior in previous {
+            if let Some(fit) = revalidate_previous_fit(
+                prior,
+                &available,
+                anchor,
+                config,
+                &mut result.evaluations,
+                deadline,
+            )? && best
+                .as_ref()
+                .is_none_or(|old| better(&fit.candidate, &old.candidate))
+            {
+                best = Some(fit);
+            }
+        }
+        let Some(RefinedCandidate {
+            candidate: best,
+            steps: (lat_step, lon_step),
+            ..
+        }) = best
+        else {
+            break;
+        };
         let selected: BTreeSet<_> = best.indices.iter().copied().collect();
         let origin_utc = origin_timestamp(anchor, best.origin_relative_s)?;
         let mut residual_seconds = Vec::new();
@@ -483,7 +879,7 @@ fn associate_impl(
         let corner = GeoPoint::new(
             (best.position.latitude_deg() + lat_step).min(90.0),
             (best.position.longitude_deg() + lon_step).min(180.0),
-            config.fixed_depth_km,
+            best.position.depth_km(),
         )
         .map_err(|_| SourceError::InvalidConfig("search scale"))?;
         result.hypotheses.push(LocatedHypothesis {

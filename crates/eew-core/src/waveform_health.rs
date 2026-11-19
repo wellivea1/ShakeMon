@@ -703,11 +703,11 @@ impl WaveformHealthAnalyzer {
             let record = channel
                 .representative()
                 .ok_or(WaveformHealthError::ComponentCountMismatch)?;
-            if component.normalization.capture_record_id != record.capture().record_id
+            if component.normalization.capture_record_id != record.input_record_id()
                 || component.normalization.canonical_source != canonical_source(record)
             {
                 return Err(WaveformHealthError::ComponentSummaryMismatch {
-                    capture_record_id: record.capture().record_id.clone(),
+                    capture_record_id: record.input_record_id().to_owned(),
                 });
             }
             channels.push(self.assess_channel(channel, component)?);
@@ -836,7 +836,7 @@ impl WaveformHealthAnalyzer {
         Ok(ChannelWaveformHealthSummary {
             schema_version: "eew.channel-waveform-health.summary/2",
             analyzer_identity: WAVEFORM_HEALTH_ANALYZER_IDENTITY,
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
             availability: WaveformHealthAvailability::Available,
@@ -879,7 +879,7 @@ impl WaveformHealthAnalyzer {
         Ok(ChannelWaveformHealthSummary {
             schema_version: "eew.channel-waveform-health.summary/2",
             analyzer_identity: WAVEFORM_HEALTH_ANALYZER_IDENTITY,
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
             availability: WaveformHealthAvailability::Unavailable {
@@ -1379,7 +1379,7 @@ fn spike_assessment(
                 .checked_add(1)
                 .ok_or(WaveformHealthError::SampleArithmeticOverflow)?;
             if state.spike_outlier_started_record_id.is_none() {
-                state.spike_outlier_started_record_id = Some(record.capture().record_id.clone());
+                state.spike_outlier_started_record_id = Some(record.input_record_id().to_owned());
             }
             continue;
         }
@@ -1389,7 +1389,7 @@ fn spike_assessment(
                     .checked_add(1)
                     .ok_or(WaveformHealthError::SampleArithmeticOverflow)?;
                 if state.spike_outlier_started_record_id.as_deref()
-                    != Some(record.capture().record_id.as_str())
+                    != Some(record.input_record_id())
                 {
                     boundary_confirmations = boundary_confirmations
                         .checked_add(1)

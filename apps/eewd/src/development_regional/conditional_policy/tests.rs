@@ -1,0 +1,607 @@
+use std::{
+    fs,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use eew_backend::source::live::Publisher;
+use eew_core::{ManualClock, RELEASE_STAGE_ID};
+use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+use eew_products::{
+    arrival::{ArrivalField, ArrivalFieldRequest, Phase, point_source_arrival_field},
+    geometry::GeoPoint,
+    source_v2::SourceRevisionV2,
+};
+use eew_protocol::{BuildIdentity, MONITORED_SITE_STATE_SCHEMA};
+use tokio::{sync::watch, time::timeout};
+
+use super::*;
+use crate::development_regional::{Authority, site_arrivals, source_prediction};
+
+fn producer() -> Result<ProducerIdentity> {
+    Ok(ProducerIdentity {
+        component: "authored.source.policy".to_owned(),
+        build: BuildIdentity {
+            build_id: OpaqueId::new("build_id", "authored.source.policy")?,
+            version: "0.1.0".to_owned(),
+            commit_sha: "0".repeat(40),
+            target: "authored-test".to_owned(),
+            dirty: false,
+        },
+        configuration_sha256: Sha256Hex::parse(&"0".repeat(64)).map_err(anyhow::Error::msg)?,
+    })
+}
+
+fn original_config() -> Value {
+    json!({
+        "source":{"fitting":{
+            "model":{"model_id":"authored-km-s","p_velocity_km_s":6.0,"s_velocity_km_s":3.5,"fractional_uncertainty":0.1},
+            "grid":{"grid_id":"authored","crs":"EPSG:4326","min_latitude_deg":33.0,"max_latitude_deg":35.0,
+                    "min_longitude_deg":-119.0,"max_longitude_deg":-117.0,"rows":2,"columns":2},
+            "fixed_depth_km":10.0,"residual_tolerance_s":0.3,"minimum_stations":4,
+            "maximum_hypotheses":4,"maximum_observations":64,"maximum_distance_km":200.0,
+            "refinement_rounds":1,"maximum_evaluations":200000},
+            "availability_delay_nanos":0,"observation_window_nanos":30_000_000_000_u64,
+            "event_lease_nanos":15_000_000_000_u64,"maximum_updates":64,"maximum_total_evaluations":2000000
+        },
+        "indeterminate_phase":"exclude",
+    })
+}
+
+fn native_parents(
+    label: &str,
+    latitude: f64,
+    source: &eew_backend::source::live::Summary,
+    started: ClockReading,
+    published: ClockReading,
+) -> Result<Vec<ProductEnvelope>> {
+    let cfg = &source.config.source.fitting;
+    let point = GeoPoint::new(latitude, -118.0, 10.0)?;
+    let source_id = format!("authored.{label}.source");
+    let deadline = 20_000_000_000_u64;
+    let timing = json!({
+        "fitting_performed":true,"session_start_utc":started.utc.utc(),"fitting_started_utc":published.utc.utc(),
+        "fitting_started_monotonic":published.monotonic,"fitting_completed_utc":published.utc.utc(),
+        "fitting_completed_monotonic":published.monotonic,"published_utc":published.utc.utc(),
+        "published_monotonic":published.monotonic,"expiry_monotonic":deadline,
+        "clock_basis":eew_products::source_v2::LIVE_CLOCK_BASIS,"data_age_qualified":false
+    });
+    let mut producer = producer()?;
+    producer.configuration_sha256 =
+        Sha256Hex::parse(&source.configuration_sha256).map_err(anyhow::Error::msg)?;
+    let at = ProtocolTimestamp::from_utc(published.utc.utc());
+    let expires = ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(
+        started.utc.utc().unix_nanos() + i64::try_from(deadline)?,
+    )?);
+    let envelope = |id: &str, kind, schema: &str, payload| -> Result<ProductEnvelope> {
+        Ok(ProductEnvelope {
+            schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+            product_id: OpaqueId::new("product_id", id)?,
+            product_kind: kind,
+            payload_schema_version: schema.to_owned(),
+            revision: Revision::FIRST,
+            lifecycle: Lifecycle::Active,
+            created_utc: at,
+            effective_utc: at,
+            expiry_utc: Some(expires),
+            producer: producer.clone(),
+            lineage: Vec::new(),
+            status_reason: None,
+            canonical_content: None,
+            payload,
+        })
+    };
+    let body = json!({
+        "schema_version":SourceRevisionV2::LIVE_SCHEMA,"product_id":source_id,"revision":1,
+        "geometry":{"representation":"point_source","hypocenter":point},
+        "effective_time_s":10.0,"generated_time_s":10.0,"origin_time":{"nominal_s":1.25},
+        "magnitude":{"state":"provisional_uncalibrated","value":6.0,"scale":"Mw"},
+        "lifecycle":"stable","evidence_class":"component_only","expiry_time_s":20.0,
+        "model_hashes":[["development-consumed-config/1",source.configuration_sha256]],
+        "input_observation_ids":[format!("authored.{label}.pick")],
+        "qualification":"authored source geometry and Mw for engineering conformance","live_timing":timing,
+    });
+    let checked: SourceRevisionV2 = serde_json::from_value(body.clone())?;
+    checked.validate()?;
+    let mut products = vec![envelope(
+        &source_id,
+        ProductKind::SourceRevision,
+        SourceRevisionV2::LIVE_SCHEMA,
+        serde_json::to_value(&checked)?,
+    )?];
+    for phase in [Phase::P, Phase::S] {
+        let id = format!("authored.{label}.{}", phase.label());
+        let field = point_source_arrival_field(
+            ArrivalFieldRequest {
+                product_id: id.clone(),
+                source_revision_id: format!("{source_id}:1"),
+                phase,
+                origin_time_s: 1.25,
+                model: &cfg.model,
+                grid: &cfg.grid,
+                evidence_class: "component_only".to_owned(),
+            },
+            &point,
+        )?;
+        let mut payload = serde_json::to_value(field)?;
+        payload["live_timing"] = timing.clone();
+        products.push(envelope(
+            &id,
+            ProductKind::ArrivalField,
+            ArrivalField::SCHEMA,
+            payload,
+        )?);
+    }
+    Ok(products)
+}
+
+fn file_selection<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    name: &str,
+    value: &Value,
+) -> Result<T> {
+    let bytes = serde_json::to_vec(value)?;
+    let path = root.join(name);
+    fs::write(&path, &bytes)?;
+    Ok(serde_json::from_value(
+        json!({"path":path,"sha256":hash(&bytes)}),
+    )?)
+}
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _killed = self.0.kill();
+        let _waited = self.0.wait();
+    }
+}
+
+fn process(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+fn cuts(directory: &Path) -> Result<Vec<Value>> {
+    let mut files: Vec<_> = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
+    files.sort_by_key(fs::DirEntry::file_name);
+    files
+        .into_iter()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("cut-") && name.ends_with(".json")
+        })
+        .map(|entry| Ok(serde_json::from_slice(&fs::read(entry.path())?)?))
+        .collect()
+}
+
+async fn wait_for(directory: &Path, needed: usize) -> Result<Vec<Value>> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let current = cuts(directory)?;
+            if current.len() >= needed {
+                return Ok(current);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("conditional policy cut {needed} did not arrive"))?
+}
+
+async fn wait_child(child: &mut ChildGuard) -> Result<std::process::ExitStatus> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(status) = child.0.try_wait()? {
+                return Ok::<_, anyhow::Error>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+fn retain_control(
+    output: &Path,
+    publication: &Path,
+    transcript: &Path,
+    public: &str,
+    declaration: &str,
+) -> Result<()> {
+    fs::create_dir(output)?;
+    let content = output.join("content");
+    fs::create_dir(&content)?;
+    for entry in fs::read_dir(publication)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let label = name.to_string_lossy();
+        if label == "declaration.json" || label.starts_with("cut-") && label.ends_with(".json") {
+            fs::copy(entry.path(), output.join(name))?;
+        }
+    }
+    for entry in fs::read_dir(publication.join("content"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && entry.path().extension().is_some_and(|ext| ext == "bin")
+        {
+            fs::copy(entry.path(), content.join(entry.file_name()))?;
+        }
+    }
+    fs::copy(transcript, output.join("independent-receiver.jsonl"))?;
+    fs::write(
+        output.join("control.json"),
+        serde_json::to_vec_pretty(&json!({
+            "evidence_class":"component_only",
+            "clock_boundary":"authored source and processing clocks; independent local IPC receiver",
+            "public_key_hex":public,"declaration_sha256":declaration,"warning_capability":false,
+            "independent_receiver_sha256":hash(&fs::read(transcript)?),
+        }))?,
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires separate eewd and eewctl binaries via EEW_TEST_DAEMON and EEW_TEST_SHADOW_RECEIVER"]
+#[expect(
+    clippy::print_stdout,
+    reason = "opt-in check retains counted signed evidence"
+)]
+async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<()> {
+    use eew_backend::decision::DecisionView;
+    use eew_core::{DecisionAction, DecisionLifecycleRecord};
+
+    let daemon = std::env::var_os("EEW_TEST_DAEMON").context("eewd binary")?;
+    let receiver = std::env::var_os("EEW_TEST_SHADOW_RECEIVER").context("eewctl binary")?;
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let manual = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_795_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    ));
+    let started = manual.now()?;
+    let clock = Arc::new(AuthorityClock {
+        inner: manual.clone(),
+        last: Mutex::new(None),
+        authority: Arc::new(Authority {
+            failure: Mutex::new(None),
+            stop: watch::channel(false).0,
+            leases: Mutex::new(Vec::new()),
+        }),
+    });
+    let selection = original_config();
+    let publisher = Publisher::new_regional(
+        &producer()?,
+        &serde_json::to_vec(&selection)?,
+        "authored.source.policy",
+        started.utc.utc(),
+    )?;
+    let stamp = ProtocolTimestamp::from_utc(started.utc.utc());
+    let site = json!({
+        "schema_version":MONITORED_SITE_STATE_SCHEMA,"site_id":"authored.local","revision":1,"label":"private test",
+        "latitude_degrees":34.45,"longitude_degrees":-118.0,"horizontal_uncertainty_metres":50.0,"location_source":"manual",
+        "acquired_utc":stamp,"created_utc":stamp,"updated_utc":stamp,"persistence":"local_file","privacy":"private_local_exact","active":true,
+    });
+    let config = serde_json::to_vec(&json!({
+        "site":site,"evidence_class":"component_only","policy":{"profiles":[{
+            "policy_id":"authored-condition","policy_class":"human","measure":"pga",
+            "rule":{"kind":"conditional_source","exceedance_threshold_si":0.000001,"minimum_nominal_lead_s":0.25,
+                "velocity_model":selection["source"]["fitting"]["model"]},
+            "levels":[{"ordinal":1,"issue_score":0.5,"retain_score":0.3}],"maximum_lease_nanos":3_000_000_000_u64
+        }]}
+    }))?;
+    let policy = HostSourcePolicy::new(&config, started)?;
+    let (run, parents) = start(
+        path,
+        0,
+        producer()?,
+        Configuration {
+            original: config,
+            policy,
+            authority: "authored-conditional-receiver".to_owned(),
+        },
+        started,
+        clock.clone(),
+    )?;
+    let sites: site_arrivals::Selection =
+        file_selection(path, "target-input.json", &json!([site]))?;
+    let sites = site_arrivals::start(
+        path,
+        0,
+        producer()?,
+        sites.read()?,
+        &publisher.summary,
+        started,
+        clock.clone(),
+        Some(parents.clone()),
+    )?;
+    let request: source_prediction::Selection = file_selection(
+        path,
+        "prediction-input.json",
+        &json!({
+            "model_id":eew_products::source_prediction::MODEL_ID,"grid":selection["source"]["fitting"]["grid"],
+            "region":"western_north_america_active_shallow_crust","fault_style":"unspecified","distance_basis":"point_surface_projection_scenario",
+            "reference_site":{"vs30_mps":760.0,"label":"authored uniform reference rock"},"selected_sa_periods_s":[]
+        }),
+    )?;
+    let forecasts = source_prediction::start(
+        path,
+        0,
+        request.read()?,
+        &publisher.summary,
+        started,
+        clock,
+        Some(parents.clone()),
+    )?;
+    let declaration = &run.decisions.declaration;
+    let directory = path.join(
+        declaration["directory"]
+            .as_str()
+            .context("decision directory")?,
+    );
+    let declaration_sha = declaration["declaration_sha256"]
+        .as_str()
+        .context("declaration pin")?
+        .to_owned();
+    let key = path.join("fixture.pk8");
+    let output = process(Path::new(&receiver))
+        .args(["--json", "development-signing-key", "--output"])
+        .arg(&key)
+        .output()?;
+    anyhow::ensure!(output.status.success(), "fixture key creation failed");
+    let public: Value = serde_json::from_slice(&output.stdout)?;
+    let public = public["public_key_hex"].as_str().context("public pin")?;
+    #[cfg(windows)]
+    let endpoint = format!(
+        r"\\.\pipe\eew-conditional-policy-fixture-{}",
+        std::process::id()
+    );
+    #[cfg(unix)]
+    let endpoint = path
+        .join("relay.sock")
+        .to_str()
+        .context("socket path")?
+        .to_owned();
+    let relay_log = path.join("relay.log");
+    let mut relay = ChildGuard(
+        process(Path::new(&daemon))
+            .args([
+                "--serve",
+                "--endpoint",
+                &endpoint,
+                "--development-signing-key",
+            ])
+            .arg(&key)
+            .arg("--regional-policy")
+            .arg(&directory)
+            .arg(&declaration_sha)
+            .stdout(Stdio::from(fs::File::create(
+                path.join("relay-stdout.log"),
+            )?))
+            .stderr(Stdio::from(fs::File::create(&relay_log)?))
+            .spawn()?,
+    );
+    let transcript = path.join("source-decisions-received.jsonl");
+    let mut observer = ChildGuard(
+        process(Path::new(&receiver))
+            .args([
+                "--json",
+                "decision",
+                "receive-shadow",
+                "--endpoint",
+                &endpoint,
+                "--trusted-key",
+                public,
+                "--output",
+            ])
+            .arg(&transcript)
+            .args([
+                "--maximum-updates",
+                "8",
+                "--maximum-sessions",
+                "16",
+                "--deadline-millis",
+                "30000",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(path.join("observer.log"))?))
+            .spawn()?,
+    );
+    timeout(Duration::from_secs(8), async {
+        loop {
+            anyhow::ensure!(
+                relay.0.try_wait()?.is_none(),
+                "conditional relay stopped: {}",
+                fs::read_to_string(&relay_log)?
+            );
+            if fs::read_to_string(&transcript)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|r| r["adopted"] == true)
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    manual.advance(DurationNanos::from_nanos(10_000_000_000))?;
+    let published = manual.now()?;
+    let original_a = native_parents("a", 34.0, &publisher.summary, started, published)?;
+    let original_b = native_parents("b", 33.99, &publisher.summary, started, published)?;
+    let mut current = BTreeMap::new();
+    for (original, expected) in [(&original_a, 2), (&original_b, 4)] {
+        source_prediction::offer(&forecasts.dispatch, original);
+        current.extend(original.iter().map(|p| (p.product_id.clone(), p.clone())));
+        site_arrivals::offer(&sites.dispatch, &current);
+        wait_for(&directory, expected).await.with_context(|| {
+            format!(
+                "site={:?}, forecast={:?}, assessment={:?}, decision={:?}, relay={}",
+                sites.dispatch.status.failure(),
+                forecasts.dispatch.status.failure(),
+                run.assessments.dispatch.status.failure(),
+                run.decisions.dispatch.status.failure(),
+                fs::read_to_string(path.join("relay-stdout.log")).unwrap_or_default(),
+            )
+        })?;
+    }
+    for lost in original_a {
+        current.remove(&lost.product_id);
+    }
+    site_arrivals::offer(&sites.dispatch, &current);
+    let after_loss = wait_for(&directory, 6).await?;
+    let view: DecisionView = serde_json::from_value(after_loss[5]["decision_view"].clone())?;
+    let owner = view.recorded_owner()?.context("loss checkpoint")?;
+    assert_eq!(
+        owner
+            .records()
+            .filter(|record| !record.state.is_terminal())
+            .count(),
+        1
+    );
+    manual.advance(DurationNanos::from_nanos(3_000_000_000))?;
+    wait_for(&directory, 7).await?;
+    assert_eq!(sites.finish().await["journal_terminal_state"], "closed");
+    assert_eq!(forecasts.finish().await["journal_terminal_state"], "closed");
+    drop(parents);
+    let summary = run.finish(true).await;
+    assert_eq!(
+        summary["signed_decisions"]["terminal"], "upstream_closed",
+        "{summary:#}"
+    );
+    let published = wait_for(&directory, 8).await?;
+    assert_eq!(published.len(), 8);
+    let status = wait_child(&mut observer).await?;
+    assert!(
+        status.success(),
+        "{}\n{}",
+        fs::read_to_string(path.join("observer.log"))?,
+        fs::read_to_string(&relay_log)?
+    );
+    let received = fs::read_to_string(&transcript)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let adopted: Vec<_> = received.iter().filter(|r| r["adopted"] == true).collect();
+    assert_eq!(adopted.len(), published.len());
+    let mut actions = Vec::new();
+    for (row, expected) in adopted.iter().zip(&published) {
+        let message: Value = serde_json::from_str(
+            row["wire"]["message_utf8"]
+                .as_str()
+                .context("signed message")?,
+        )?;
+        let product = if let Some(products) = message["products"].as_array() {
+            &products[0]
+        } else {
+            &message["changes"][0]["product"]
+        };
+        assert_eq!(product["payload"], expected["decision_view"]);
+        assert_eq!(product["revision"], expected["ordinal"]);
+        let revisions: Vec<DecisionLifecycleRecord> =
+            serde_json::from_value(expected["decision_revisions"].clone())?;
+        actions.extend(revisions.into_iter().map(|record| record.action));
+    }
+    for action in [
+        DecisionAction::Issue,
+        DecisionAction::Update,
+        DecisionAction::Cancel,
+        DecisionAction::Expire,
+    ] {
+        assert!(actions.contains(&action), "{actions:?}");
+    }
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| **a == DecisionAction::Issue)
+            .count(),
+        2
+    );
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| **a == DecisionAction::Cancel)
+            .count(),
+        1
+    );
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| **a == DecisionAction::Expire)
+            .count(),
+        1
+    );
+    let cut = &published[1];
+    let final_view: DecisionView = serde_json::from_value(published[7]["decision_view"].clone())?;
+    let retained = eew_backend::decision::BackendDecision::read_snapshot(
+        directory.join("decisions"),
+        final_view.registration_sha256,
+        final_view.acknowledged_head,
+    )?;
+    assert!(!retained.has_unacknowledged_tail());
+    assert!(
+        final_view
+            .recorded_owner()?
+            .context("final checkpoint")?
+            .records()
+            .all(|record| record.state.is_terminal())
+    );
+    drop(retained);
+    if let Some(output) = std::env::var_os("EEW_TEST_SOURCE_POLICY_EVIDENCE") {
+        retain_control(
+            Path::new(&output),
+            &directory,
+            &transcript,
+            public,
+            &declaration_sha,
+        )?;
+    }
+    let eval = cut["evaluation_sha256"]
+        .as_str()
+        .context("issued evaluation")?;
+    let eval: Value = serde_json::from_slice(&fs::read(
+        directory.join("content").join(format!("{eval}.bin")),
+    )?)?;
+    let forecast = eval["forecast_envelope_sha256"]
+        .as_str()
+        .context("issued forecast pin")?;
+    fs::write(
+        directory.join("content").join(format!("{forecast}.bin")),
+        b"changed authored forecast",
+    )?;
+    let refusal_log = path.join("refusal.log");
+    let log = fs::File::create(&refusal_log)?;
+    let mut refusal = ChildGuard(
+        process(Path::new(&daemon))
+            .args([
+                "--serve",
+                "--endpoint",
+                &endpoint,
+                "--development-signing-key",
+            ])
+            .arg(key)
+            .arg("--regional-policy")
+            .arg(&directory)
+            .arg(declaration_sha)
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .spawn()?,
+    );
+    assert!(!wait_child(&mut refusal).await?.success());
+    let error = fs::read_to_string(&refusal_log)?;
+    assert!(error.contains("content hash mismatch"), "{error}");
+    println!(
+        "{}",
+        json!({"signed_cuts":adopted.len(),"actions":actions,"scoped_cancellation":true,
+        "tampered_forecast_refused":true,"warning_capability":false,"qualification":RELEASE_STAGE_ID})
+    );
+    Ok(())
+}

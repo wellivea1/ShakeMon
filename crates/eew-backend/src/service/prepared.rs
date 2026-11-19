@@ -17,6 +17,81 @@ pub(crate) struct PreparedReplay {
     health: crate::FeedHealth,
 }
 
+fn prepare_jma_review(
+    producer: &ProducerIdentity,
+    descriptor: &crate::historical::HistoricalSession,
+    verified: &mut crate::historical::VerifiedSession,
+    envelope: &mut eew_protocol::ProductEnvelope,
+) -> Result<Option<crate::scenario::ScheduledProduct>, String> {
+    let (session_start, session_end) = verified.span().map_err(|e| e.to_string())?;
+    let Some(file) = verified
+        .files_mut()
+        .iter_mut()
+        .find(|f| f.reference.kind == crate::historical::ReferenceKind::ReviewedJmaIntensities)
+    else {
+        return Ok(None);
+    };
+    use eew_products::jma_bulletin::{Bulletin, PRODUCT_ID, SCHEMA};
+    use eew_protocol::{Lifecycle, LineageKind, ProductKind, Revision, Sha256Hex};
+    let bytes = file
+        .take_verified_bytes()
+        .ok_or("JMA bulletin bytes unavailable")?;
+    let data: Bulletin = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    data.validate().map_err(|e| e.to_string())?;
+    if descriptor
+        .external_reference
+        .as_ref()
+        .is_none_or(|r| r.event_id != data.catalog_event_id)
+    {
+        return Err("JMA bulletin catalogue event does not match the session".into());
+    }
+    use sha2::{Digest, Sha256};
+    let payload = serde_json::to_value(&data).map_err(|e| e.to_string())?;
+    let payload_hash = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&payload).map_err(|e| e.to_string())?)
+    );
+    envelope.payload["jma_bulletin"] = serde_json::json!({
+        "event_id":data.catalog_event_id,"stations":data.stations.len(),
+        "file_sha256":file.reference.sha256,"payload_sha256":payload_hash,
+    });
+    let mut lineage = crate::scenario::lineage(LineageKind::Product, "session.open")
+        .map_err(|e| e.to_string())?;
+    let session_hash = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(|e| e.to_string())?)
+    );
+    lineage.sha256 = Some(Sha256Hex::parse(&session_hash).map_err(|e| e.to_string())?);
+    let mut inputs = vec![lineage];
+    for (id, hash) in [
+        ("jma.bulletin", &data.bulletin_sha256),
+        ("jma.station-epochs", &data.station_epochs_sha256),
+    ] {
+        let mut reference =
+            crate::scenario::lineage(LineageKind::ProviderObject, id).map_err(|e| e.to_string())?;
+        reference.sha256 = Some(Sha256Hex::parse(hash).map_err(|e| e.to_string())?);
+        inputs.push(reference);
+    }
+    let end = ProtocolTimestamp::from_utc(session_end);
+    let span = i128::from(session_end.unix_nanos()) - i128::from(session_start.unix_nanos());
+    Ok(Some(crate::scenario::ScheduledProduct {
+        at_ns: u64::try_from(span).map_err(|e| e.to_string())?,
+        operation: Operation::Upsert,
+        envelope: crate::scenario::envelope(
+            producer,
+            end,
+            PRODUCT_ID,
+            ProductKind::StationGroundMotion,
+            SCHEMA,
+            Revision::FIRST,
+            Lifecycle::Final,
+            inputs,
+            payload,
+        )
+        .map_err(|e| e.to_string())?,
+    }))
+}
+
 impl PreparedReplay {
     pub(crate) fn prepare(producer: &ProducerIdentity, path: &Path) -> Result<Self, String> {
         Self::prepare_cancellable(producer, path, &|| false)
@@ -105,6 +180,7 @@ impl PreparedReplay {
         // the same batch as the session itself. Publishing it later would let a
         // console draw a map of the session before it knew what the session was
         // centred on.
+        let bulletin = prepare_jma_review(producer, &descriptor, &mut verified, &mut envelope)?;
         let mut batch = vec![(Operation::Upsert, envelope)];
         if let Some(reference) = &descriptor.external_reference {
             batch.push((
@@ -153,6 +229,9 @@ impl PreparedReplay {
         scheduled
             .extend_products(post_event.scheduled, cancelled)
             .map_err(|error| error.to_string())?;
+        scheduled
+            .extend_products(bulletin, cancelled)
+            .map_err(|e| e.to_string())?;
         scheduled.sort_products();
         crate::preparation::checkpoint(cancelled).map_err(|error| error.to_string())?;
         let scheduled = scheduled.finish();

@@ -73,6 +73,7 @@ fn config() -> Result<HistoricalSourceConfig, Box<dyn Error>> {
             model: VelocityModel::new("authored-constant-reference/1", 6.0, 3.5, 0.1)?,
             grid: Grid::new("source-authored", 34.5, 35.5, -118.5, -117.5, 21, 21)?,
             fixed_depth_km: 10.0,
+            additional_depths_km: Vec::new(),
             residual_tolerance_s: 0.3,
             minimum_stations: 4,
             maximum_hypotheses: 4,
@@ -80,6 +81,7 @@ fn config() -> Result<HistoricalSourceConfig, Box<dyn Error>> {
             maximum_distance_km: 200.0,
             refinement_rounds: 3,
             maximum_evaluations: 2_000_000,
+            search_strategy: eew_source::SearchStrategy::CoarseConsensusV1,
         },
         availability_delay_nanos: 200_000_000,
         observation_window_nanos: 30_000_000_000,
@@ -205,6 +207,74 @@ fn fixture(
     Ok((dir, path, actual))
 }
 #[test]
+fn historical_source_consumes_opt_in_search_without_changing_legacy_admission()
+-> Result<(), Box<dyn Error>> {
+    let (_dir, path, actual) = fixture(false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    let fitting = &mut descriptor
+        .source_development
+        .as_mut()
+        .ok_or("source config")?
+        .fitting;
+    fitting.grid = Grid::new("source-authored", 34.5, 35.5, -118.5, -117.5, 2, 2)?;
+    fitting.refinement_rounds = 4;
+    for strategy in [
+        eew_source::SearchStrategy::CoarseConsensusV1,
+        eew_source::SearchStrategy::RefineSeedBeamV1,
+    ] {
+        descriptor
+            .source_development
+            .as_mut()
+            .ok_or("source config")?
+            .fitting
+            .search_strategy = strategy;
+        fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+        let mut backend = service()?;
+        let opened = backend.handle(&command(
+            &backend,
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some(path.display().to_string()),
+                ..Default::default()
+            },
+            "open-search-profile",
+        )?)?;
+        assert_eq!(
+            opened.result.status,
+            CommandStatus::Completed,
+            "{:?}",
+            opened.result
+        );
+        seek(&mut backend, 9_000_000_000, "seek-search-profile")?;
+        let products = backend.store().products();
+        let sources: Vec<_> = products
+            .iter()
+            .filter(|product| {
+                product.product_kind == ProductKind::SourceRevision
+                    && product.lifecycle.is_current()
+            })
+            .collect();
+        if strategy == eew_source::SearchStrategy::CoarseConsensusV1 {
+            assert!(
+                sources.is_empty(),
+                "legacy coarse grid has no accepted source"
+            );
+        } else {
+            assert_eq!(sources.len(), 1);
+            let source: SourceRevisionV2 = serde_json::from_value(sources[0].payload.clone())?;
+            assert!(
+                great_circle_km(source.geometry.hypocenter().ok_or("hypocenter")?, &actual) < 0.2
+            );
+            assert!(source.horizontal_uncertainty_km.is_none());
+            assert!(sources[0].lineage.iter().any(|input| input.kind
+                == eew_protocol::LineageKind::Configuration
+                && input.sha256.is_some()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn backend_publishes_computed_source_at_modeled_availability_then_expires()
 -> Result<(), Box<dyn Error>> {
     let (_dir, path, actual) = fixture(false)?;
@@ -299,6 +369,11 @@ fn backend_publishes_computed_source_at_modeled_availability_then_expires()
 #[test]
 fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
 -> Result<(), Box<dyn Error>> {
+    check_reference_replay(false)?;
+    check_reference_replay(true)
+}
+
+fn check_reference_replay(model_footprint: bool) -> Result<(), Box<dyn Error>> {
     use eew_products::source_prediction::{
         DistanceBasis, FIELD_SCHEMA, FaultStyle, FieldConfig, MODEL_ID, ReferenceSiteScenario,
         Region, SourcePredictionField, UnavailableReason,
@@ -311,7 +386,7 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         .ok_or("source config")?
         .ground_motion = Some(FieldConfig {
         model_id: MODEL_ID.to_owned(),
-        grid: Grid::new(
+        grid: Some(Grid::new(
             "native-reference-scenario",
             34.5,
             35.5,
@@ -319,7 +394,7 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
             -117.5,
             2,
             2,
-        )?,
+        )?),
         region: Region::WesternNorthAmericaActiveShallowCrust,
         fault_style: FaultStyle::Unspecified,
         distance_basis: DistanceBasis::PointSurfaceProjectionScenario,
@@ -340,7 +415,14 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         distance_basis:
             eew_products::source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
     });
-    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut input = serde_json::to_value(&descriptor)?;
+    if model_footprint {
+        input["source_development"]["ground_motion"]
+            .as_object_mut()
+            .ok_or("model request")?
+            .remove("grid");
+    }
+    fs::write(&path, serde_json::to_vec(&input)?)?;
     let mut service = service()?;
     let opened = service.handle(&command(
         &service,
@@ -440,7 +522,10 @@ fn source_reference_predictions_bind_original_parent_and_follow_replay_expiry()
         assert_eq!(child.revision, parent.revision);
         assert_eq!(child.created_utc, parent.created_utc);
         assert_eq!(child.expiry_utc, parent.expiry_utc);
-        assert_eq!(field.config.grid.rows(), 2);
+        assert_eq!(
+            field.config.grid.rows(),
+            if model_footprint { 1 } else { 2 }
+        );
         assert!(field.cells.iter().all(|c| c.prediction.is_none()
             && c.unavailable_reason == Some(UnavailableReason::IncompatibleMagnitude)));
     }

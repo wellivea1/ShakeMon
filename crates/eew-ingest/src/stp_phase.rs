@@ -5,9 +5,9 @@
 //! time uncertainty. These retrospective files contain no receipt/availability
 //! clock; a consumer must declare any modeled availability separately.
 
-use chrono::NaiveDate;
 use eew_domain::{ContentHash, SourceIdentity, UtcTimestamp};
 use sha2::{Digest, Sha256};
+use time::{Date, Month, PrimitiveDateTime, Time};
 
 /// Same bounded development file size used by the independent Python reader.
 pub const MAX_STP_PHASE_BYTES: usize = 262_144;
@@ -160,11 +160,14 @@ fn origin_utc(text: &str, line: usize) -> Result<UtcTimestamp, StpPhaseError> {
         text.parse().map_err(|_| bad())
     };
     let year = i32::try_from(component(date[0], 4)?).map_err(|_| bad())?;
-    let calendar = NaiveDate::from_ymd_opt(year, component(date[1], 2)?, component(date[2], 2)?)
-        .and_then(|date| {
-            date.and_hms_opt(component(time[0], 2).ok()?, component(time[1], 2).ok()?, 0)
-        })
-        .ok_or_else(bad)?;
+    let month = u8::try_from(component(date[1], 2)?).map_err(|_| bad())?;
+    let month = Month::try_from(month).map_err(|_| bad())?;
+    let day = u8::try_from(component(date[2], 2)?).map_err(|_| bad())?;
+    let day = Date::from_calendar_date(year, month, day).map_err(|_| bad())?;
+    let hour = u8::try_from(component(time[0], 2)?).map_err(|_| bad())?;
+    let minute = u8::try_from(component(time[1], 2)?).map_err(|_| bad())?;
+    let minute = Time::from_hms(hour, minute, 0).map_err(|_| bad())?;
+    let calendar = PrimitiveDateTime::new(day, minute).assume_utc();
     let seconds_whole = time[2].split('.').next().ok_or_else(bad)?;
     component(seconds_whole, 2)?;
     let seconds = decimal_nanos(time[2], line)?;
@@ -172,8 +175,7 @@ fn origin_utc(text: &str, line: usize) -> Result<UtcTimestamp, StpPhaseError> {
         return Err(bad());
     }
     let nanos = calendar
-        .and_utc()
-        .timestamp()
+        .unix_timestamp()
         .checked_mul(1_000_000_000)
         .and_then(|nanos| nanos.checked_add(seconds))
         .ok_or_else(bad)?;

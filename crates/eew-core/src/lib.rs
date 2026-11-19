@@ -70,16 +70,25 @@ mod rt0_reference_host;
 mod rt0_windows_host_verification;
 mod runtime;
 mod sample_grid;
+mod seedlink_ingress;
 mod station_motion;
 mod stationxml_refresh;
 mod stationxml_store;
+#[cfg(test)]
+mod uncommitted_input_tests;
 mod waveform_health;
 mod wood_anderson;
+
+pub use seedlink_ingress::{
+    SeedLinkIngressAdmission, SeedLinkIngressConnection, SeedLinkIngressError,
+};
 
 pub use acquisition::{
     AcquisitionError, CaptureRunPolicySummary, DevelopmentCaptureContext, SeedLinkCaptureEvent,
     SeedLinkCaptureLimit, SeedLinkCaptureRunSafety, SeedLinkCaptureSummary,
-    SeedLinkCaptureTermination, WaveformObservation, run_development_seedlink_capture,
+    SeedLinkCaptureTermination, VerifiedIntakeSummary, WaveformObservation,
+    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    run_development_regional_seedlink_capture_with_shadow, run_development_seedlink_capture,
     run_seedlink_capture,
 };
 pub use acquisition_application::{
@@ -220,25 +229,26 @@ pub use component_coherence::{
 pub use components::{
     AssembledComponentWindow, AssembledComponentWindowSummary,
     COMPONENT_ORIENTATION_TOLERANCE_DEGREES, COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY,
-    ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyError,
+    ClosedComponentPrefix, ComponentAssembler, ComponentAssemblyConfig, ComponentAssemblyError,
     ComponentAssemblyStatistics, ComponentChannelProcessingSummary, ComponentChannelWindow,
-    ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentIngestResult,
-    ComponentInputDisposition, ComponentInputObservation, ComponentOrientationClass,
-    ComponentProcessingResetReason, ComponentQualityReason, ComponentRecordSummary,
-    ComponentReleasePolicy, ComponentSampleSlice, ComponentSliceBoundarySummary,
-    ComponentSliceTimingObservation, ComponentTimingAlignment, ComponentWindowTimingBasis,
-    DEFAULT_COMPONENT_REORDER_WINDOW_NANOS, MAX_COMPONENT_RECORDS_PER_WINDOW,
-    MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity, RateContinuity, ResponseContinuity,
-    SampleContinuity, SessionContinuity, classify_component_orientation,
+    ComponentEligibility, ComponentEmissionReason, ComponentGroupKey, ComponentGroupRetirement,
+    ComponentIngestResult, ComponentInputDisposition, ComponentInputObservation,
+    ComponentOrientationClass, ComponentProcessingResetReason, ComponentQualityReason,
+    ComponentRecordSummary, ComponentReleasePolicy, ComponentSampleSlice,
+    ComponentSliceBoundarySummary, ComponentSliceTimingObservation, ComponentTimingAlignment,
+    ComponentWindowTimingBasis, DEFAULT_COMPONENT_REORDER_WINDOW_NANOS, DeclaredComponentTriplet,
+    MAX_COMPONENT_RECORDS_PER_WINDOW, MAX_COMPONENT_REORDER_WINDOW_NANOS, MetadataContinuity,
+    RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity, TripletRelease,
+    classify_component_orientation,
 };
 pub use config::{
     ACQUISITION_EXPOSURE_CHILD_IDENTITY, APPLICATION_DIAGNOSTICS_CHILD_IDENTITY, AppConfig,
-    CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError, ConfigValidationContext, MAX_CHANNEL_CAPACITY,
-    MAX_CONFIGURATION_BYTES, MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode,
-    ValidatedCaptureIntegration, ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology,
-    ValidatedConfig, ValidatedDevelopmentCapture, ValidatedLiveStationXmlActivation,
-    ValidatedProvider, ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider,
-    find_repository_root,
+    CAPTURE_RUN_LEDGER_CHILD_IDENTITY, ConfigError, ConfigValidationContext,
+    DevelopmentSeedLinkFormat, MAX_CHANNEL_CAPACITY, MAX_CONFIGURATION_BYTES,
+    MAX_QUEUED_PAYLOAD_BYTES, ValidatedCaptureExecutionMode, ValidatedCaptureIntegration,
+    ValidatedCaptureRunPolicy, ValidatedCaptureStorageTopology, ValidatedConfig,
+    ValidatedDevelopmentCapture, ValidatedLiveStationXmlActivation, ValidatedProvider,
+    ValidatedReservedMultiInflightCapture, ValidatedSeedLinkProvider, find_repository_root,
 };
 pub use coverage_frontier::{
     BarrierReason, ComponentRole, CoverageFrontierSummary, CoverageFrontiers,
@@ -281,7 +291,8 @@ pub use decision_lifecycle_ledger::{
 pub use detector_input::{
     DETECTOR_INPUT_PIPELINE_IDENTITY, DetectorInputFrame, DetectorInputFrameSummary,
     DetectorInputIngestResult, DetectorInputPipeline, DetectorInputPipelineConfig,
-    DetectorInputPipelineError, DetectorInputPipelineStatistics,
+    DetectorInputPipelineError, DetectorInputPipelineStatistics, ShadowDetectorInputFrame,
+    ShadowDetectorInputPipeline,
 };
 pub use detector_input_timing::{
     DETECTOR_INPUT_TIMING_BREAKDOWN_IDENTITY, DetectorInputTimingBreakdown,
@@ -366,10 +377,11 @@ pub use live_stationxml::{
     MAX_LIVE_STATIONXML_ROLLBACK_REASON_BYTES, MAX_LIVE_STATIONXML_SOURCE_URL_BYTES,
 };
 pub use normalization::{
-    InstrumentSensitivityBasis, JoinedChannelMetadata, MAX_SAMPLE_RATE_RELATIVE_ERROR,
-    NonPhysicalReason, NormalizationError, NormalizedWaveformRecord, PhysicalSampleState,
-    PhysicalSamples, PhysicalSummary, PhysicalUnit, ResponseModelSummary, ResponseStageKindCounts,
-    StationXmlSnapshotReference, WaveformNormalizationSummary, normalize_verified_seedlink_capture,
+    CaptureStateAtNormalization, InstrumentSensitivityBasis, JoinedChannelMetadata,
+    MAX_SAMPLE_RATE_RELATIVE_ERROR, NonPhysicalReason, NormalizationError,
+    NormalizedWaveformRecord, PhysicalSampleState, PhysicalSamples, PhysicalSummary, PhysicalUnit,
+    PreparedRawInput, ResponseModelSummary, ResponseStageKindCounts, StationXmlSnapshotReference,
+    WaveformNormalizationSummary, normalize_verified_seedlink_capture,
     normalize_verified_seedlink_capture_with_snapshot,
 };
 pub use orientation_transform::{
@@ -388,7 +400,10 @@ pub use orientation_transform::{
     OrientationInputRowHandedness, OrientationMetadataUncertainty,
     OrientationMetadataUncertaintyReason,
 };
-pub use pipeline::{GroundworkPipeline, PipelineClient, PipelineError, PipelineErrorCategory};
+pub use pipeline::{
+    GroundworkPipeline, InputPersistence, PipelineClient, PipelineError, PipelineErrorCategory,
+    PreparedCaptureAttempt,
+};
 pub use qualified_count_detector_input::{
     EXP0018_QUALIFIED_PROFILE_6B91, EXP0018_QUALIFIED_PROFILE_8E93, EXP0018_QUALIFIED_PROFILE_21DA,
     EXP0018_QUALIFIED_PROFILE_85BB, EXP0018_QUALIFIED_PROFILE_9622, EXP0018_QUALIFIED_PROFILE_EBB1,
@@ -440,11 +455,12 @@ pub use response_correction::{
     CausalResponseCorrectionComponentWindow, CausalResponseCorrectionComponentWindowSummary,
     CausalResponseCorrectionDesign, CausalResponseCorrectionError,
     CausalResponseCorrectionFrequencyResponse, CausalResponseCorrectionSamples,
-    CausalResponseCorrectionStatistics, InstrumentResponseGridError,
+    CausalResponseCorrectionStatistics, DEVELOPMENT_DISPLACEMENT_IDENTITY,
+    DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS, InstrumentResponseGridError,
     MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
     ResponseCorrectionContinuity, ResponseCorrectionImplementation, ResponseCorrectionProfile,
     ResponseCorrectionResetReason, ResponseCorrectionUnavailableReason, ResponseCorrectionValidity,
-    ResponseRoot,
+    ResponseDesignPreparation, ResponseRoot,
 };
 pub use rt0_control::{
     MAX_RT0_CONTROL_ARTIFACT_BYTES, MAX_RT0_RAW_OBJECTS, MAX_RT0_RESULT_EVIDENCE_REFERENCES,

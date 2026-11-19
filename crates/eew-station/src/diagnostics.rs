@@ -7,6 +7,7 @@ use eew_detect::{
     polarization::{Polarization, Unavailable},
     refine, s_pick,
 };
+use eew_domain::UtcTimestamp;
 use serde::Serialize;
 
 use crate::FrameResetReason;
@@ -29,6 +30,9 @@ pub struct StationFrameDiagnostics {
     /// Empty frames retain their earlier serialized diagnostic shape.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pick_assessments: Vec<PickAssessment>,
+    /// Original measurements for every candidate that reached AIC scoring.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refinement_assessments: Vec<RefinementAssessment>,
 }
 
 impl Default for StationFrameDiagnostics {
@@ -40,6 +44,7 @@ impl Default for StationFrameDiagnostics {
             deferred_picks: Vec::new(),
             discarded_pending_candidates: Vec::new(),
             pick_assessments: Vec::new(),
+            refinement_assessments: Vec::new(),
         }
     }
 }
@@ -157,11 +162,30 @@ pub struct DiscardedPendingCandidate {
     pub reset_reason: FrameResetReason,
 }
 
+/// The score search and polarization from the same candidate review.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RefinementAssessment {
+    pub candidate_id: String,
+    pub first_crossing_index: u64,
+    pub first_crossing_utc: UtcTimestamp,
+    pub window: refine::ScoredWindow,
+    pub window_first_utc: UtcTimestamp,
+    pub window_last_utc: UtcTimestamp,
+    pub winning_utc: UtcTimestamp,
+    /// Explicit covariance cutoff when the configuration uses the scored end.
+    /// Omission denotes covariance through the end of the frame's valid suffix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub polarization_end_index: Option<u64>,
+    pub polarization: Result<Polarization, Unavailable>,
+    /// Rectilinearity, horizontality and horizontal energy fraction.
+    pub polarization_bits_le: Option<[[u8; 8]; 3]>,
+}
+
 /// Actual phase-assessment arguments, not a phase correctness label.
-/// Indices share the processor's sample counter since the last reset. Covariance
-/// is measured after the frame's valid suffix; energy is split at the candidate
-/// crossing over the retained ring, not at the refined onset. The caller's
-/// configuration carries thresholds. The P path ignores first motion for a
+/// Indices share the processor's sample counter since the last reset. The
+/// refinement assessment records the covariance cutoff. Energy is split at the
+/// candidate crossing over the recorded bounds. The caller's configuration carries
+/// thresholds. The P path ignores first motion for a
 /// subsequent arrival; recording that argument does not make it S evidence.
 /// The little-endian f64 arrays are authoritative even if a nonfinite ordinary
 /// JSON measurement projects to null. Their order follows the named fields of

@@ -16,6 +16,7 @@ eew-capture.workspace = true
 eew-core.workspace = true
 eew-domain.workspace = true
 eew-ingest.workspace = true
+eew-protocol.workspace = true
 quick-xml.workspace = true
 ring.workspace = true
 serde.workspace = true

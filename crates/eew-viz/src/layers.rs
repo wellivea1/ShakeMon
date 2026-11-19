@@ -134,7 +134,7 @@ impl Layer {
             Self::Stations => "Direct observations",
             Self::Extrapolation => "Beyond support",
             Self::Age => "Data age",
-            Self::Graticule => "Graticule and scale",
+            Self::Graticule => "Geographic coordinate lines",
         }
     }
 

@@ -10,7 +10,7 @@
 //! so, rather than filling the space.
 
 use crate::{
-    paint::paint_scene,
+    paint::paint_surface,
     panels,
     projection::{Projected, StationProduct},
     theme::{self, Tone, chip, field, note, paint, section},
@@ -91,7 +91,7 @@ impl View {
 pub fn nav_rail(ui: &mut Ui, current: &mut View) {
     for view in View::all() {
         let active = *current == view;
-        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 52.0));
+        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 60.0));
         let response = ui.interact(rect, view.focus_id(), egui::Sense::click());
         if response.clicked() {
             *current = view;
@@ -111,7 +111,11 @@ pub fn nav_rail(ui: &mut Ui, current: &mut View) {
         let painter = ui.painter_at(rect);
 
         if active {
-            painter.rect_filled(rect, 0.0, paint(neutral::SURFACE_2));
+            painter.rect_filled(
+                rect.shrink2(egui::vec2(3.0, 2.0)),
+                4.0,
+                paint(neutral::SELECTION_BG),
+            );
             // A left accent bar, so the active destination is legible without
             // relying on the fill difference alone.
             painter.rect_filled(
@@ -134,16 +138,16 @@ pub fn nav_rail(ui: &mut Ui, current: &mut View) {
         let tint = if active {
             neutral::TEXT_PRIMARY
         } else {
-            neutral::TEXT_TERTIARY
+            neutral::TEXT_SECONDARY
         };
-        let glyph_centre = egui::pos2(rect.center().x, rect.top() + 17.0);
+        let glyph_centre = egui::pos2(rect.center().x, rect.top() + 22.0);
         glyph(&painter, view, glyph_centre, tint);
 
         painter.text(
-            egui::pos2(rect.center().x, rect.bottom() - 10.0),
+            egui::pos2(rect.center().x, rect.bottom() - 13.0),
             egui::Align2::CENTER_CENTER,
             view.label(),
-            FontId::new(9.0, FontFamily::Proportional),
+            FontId::new(theme::SMALL_PT, FontFamily::Proportional),
             paint(tint),
         );
         response.on_hover_text(view.label());
@@ -411,6 +415,7 @@ pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
 }
 
 pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
+    use crate::projection::RegionalDecisionEnd;
     use eew_backend::decision::DecisionViewScope;
     section(ui, "Local decision lifecycle");
     note(
@@ -422,6 +427,21 @@ pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
     }
     for projection in projected.decision_views() {
         let view = &projection.view;
+        match projection.regional_end {
+            Some(RegionalDecisionEnd::UpstreamClosed) => {
+                note(
+                    ui,
+                    "Final regional decision cut. The producer confirmed upstream closure.",
+                );
+            }
+            Some(RegionalDecisionEnd::UpstreamLost) => {
+                note(
+                    ui,
+                    "Final regional decision cut. The producer recorded upstream loss.",
+                );
+            }
+            None => {}
+        }
         ui.label(format!(
             "Decision authority {}; evidence {:?}; acknowledged commit {}",
             view.authority_sha256.to_hex(),
@@ -1177,7 +1197,7 @@ fn product_card(
             egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_thumbnail.clone())
         });
         match thumbnail {
-            Ok(scene) => paint_scene(&ui.painter_at(rect), &scene),
+            Ok(scene) => paint_surface(&ui.painter_at(rect), &scene),
             Err(error) => {
                 ui.painter_at(rect).text(
                     rect.center(),
@@ -1350,8 +1370,23 @@ fn source_intensity_details(ui: &mut Ui, projected: &Projected) {
 }
 
 /// Every station observation, section 8.1's observation surface.
-pub fn stations(ui: &mut Ui, projected: &Projected, clock_s: f64) {
-    station_motion_observations(ui, projected, clock_s);
+pub fn stations(
+    ui: &mut Ui,
+    projected: &Projected,
+    clock_s: f64,
+    selected: Option<&eew_protocol::OpaqueId>,
+) -> Option<eew_protocol::OpaqueId> {
+    let choice = crate::motion_ui::selector(ui, projected, selected);
+    station_records(ui, projected, clock_s);
+    choice
+}
+
+fn station_records(ui: &mut Ui, projected: &Projected, clock_s: f64) {
+    if !projected.station_motion().is_empty() {
+        egui::CollapsingHeader::new("Original observation records and timing")
+            .id_salt("station-original-motion-records")
+            .show(ui, |ui| station_motion_observations(ui, projected, clock_s));
+    }
     station_mmi_observations(ui, projected, clock_s);
     post_event_reviews(ui, projected);
     egui::CollapsingHeader::new("Detection and pick history")

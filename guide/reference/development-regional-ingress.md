@@ -1,0 +1,855 @@
+# Finite regional development ingress v1
+
+[Bounded live development](../live-development.md) · [Contract reference](README.md)
+
+`eewd --development-regional PRIVATE_DESCRIPTOR.json` runs explicitly enabled
+finite development profiles through the production v4 connector, immutable raw
+capture, pinned normalization and station-owned native /5 processing. It opens
+one pooled connection per declared provider. This mode remains experimental;
+external warnings and automated protective action are disabled.
+
+Use [recorded regional ingress](recorded-regional-ingress.md) for existing local
+captures without provider contact. The regional provider mode requires actual
+provider permission, reviewed terms and retention records in each original
+schema-4 profile. It does not expand registered RT0 activation authority.
+
+## Physical three-component inputs
+
+With `--regional-working-state`, a descriptor can select the three sources that form a physical instrument at each station. Use full FDSN identifiers from the selected connection's exact subscription. The daemon checks the declaration before reserving the run directories or opening a connection.
+
+```json
+{
+  "verified_station_assembly": {
+    "release": "complete_triplet_or_deadline",
+    "maximum_wait_nanos": 2000000000,
+    "triplets": [
+      ["FDSN:XF_REG01_00_H_H_E", "FDSN:XF_REG01_00_H_H_N", "FDSN:XF_REG01_00_H_H_Z"],
+      {
+        "sources": ["FDSN:XF_REG02__H_H_E", "FDSN:XF_REG02__H_H_N", "FDSN:XF_REG02__H_H_Z"],
+        "response_profile": "nyquist_regularized_v6",
+        "maximum_wait_nanos": 7000000000
+      }
+    ]
+  }
+}
+```
+
+A complete triplet can close its window when each source covers every native sample index. The alternative release setting `deadline` waits for the configured interval. The worker services pending windows during socket silence. Scheduling, queueing and computation can delay service beyond the configured wait. The source-array form uses compensated-anchor /5 correction. The explicit /6 form applies its existing response eligibility and validity checks.
+
+An object entry can override the shared wait for that triplet with
+`maximum_wait_nanos`. The shared wait and deadline-only release accept up to
+five seconds. An explicit triplet using `complete_triplet_or_deadline` or
+`precision_aligned_triplet_or_deadline` can select up to eight seconds.
+The precision-aligned setting uses the assembled window's existing timing
+basis and precision limits to accept contiguous, uniquely owned coverage.
+Late delivery and incomplete, conflicting or discontinuous coverage retain
+the deadline behavior. An object entry can omit `response_profile` to
+use compensated-anchor /5.
+
+The assembly object can select `detector` as `baer_kradolfer` for a fixed
+unselected comparison on the same declared triplets. The default
+`recursive_sta_lta` uses the existing producer identities. The alternate
+detector has its own producer configuration pin. Component release, physical
+preprocessing and phase assessment use the same settings for both methods.
+
+An explicit positive `phase_history_window_nanos` limits the station's prior
+arrival history in sample time. The interval starts at its first refined
+onset. A candidate crossing at or after the end can take the first-arrival P
+assessment path. Later picks within the interval retain the previous onset
+for S assessment. This unselected development setting leaves the detector,
+refiner, and ground-motion inputs in continuous operation. It is included in
+the station's producer configuration pin.
+
+Set `refinement_window` to `crossing_aligned` to score the exact declared
+samples before and after each candidate crossing. This unselected refinement
+mode reserves one second of additional history to cover frame delivery.
+Missing pre-crossing context is a typed refusal. The pick records the
+refinement method version, and station diagnostics retain the scored bounds,
+winning split, variances, and same-frame polarization.
+
+With crossing-aligned refinement, set `phase_energy_window` to
+`crossing_aligned` to measure amplitude growth and the first-motion
+background over the same sample bounds. The energy split is at the detector
+crossing. Polarization uses the rolling covariance at frame completion by default.
+Omit `phase_energy_window` to use the latest retained energy samples.
+
+With crossing-aligned refinement, set `phase_polarization_at_refinement_end`
+to `true` to assess the rolling covariance through the last scored sample.
+The rolling weighting and warmup are unchanged. The station retains enough
+covariance history to cover the refiner's bounded frame overhang. Diagnostics
+record the cutoff index alongside the scored bounds.
+
+Set `verified_station_diagnostics` to `true` to include frame observations and their completion clocks in the ordered station journal. Each observed native input carries the exact assembly admission clock. Observations identify the original component inputs, release reason, calibration stages, valid samples and available canonical-vector digest. A delivery withheld across a worker generation change retains its capture receipt and the stage where processing stopped. These rows count toward the existing journal bounds. The station's source and observed-motion consumers bind the configured producers for that station. Cold restart requires matching triplets, release rules, waits and response generations. It restores verified closed progress with fresh filter history.
+
+In working-state mode, a processed station input records `assembly_started_at`
+from the original component assembler call. Published advances and the successful
+finish row retain the reading used for that operation. These UTC and monotonic
+stamps are available with the ordinary journal settings. They identify the
+assembly boundary for replay even when detailed frame observations are omitted.
+An older row without the field has no exact assembly stamp at that boundary.
+
+## Registered vertical-count observations
+
+A native working-state MiniSEED 2 run can select the registered PASC and GSC
+verticals in `verified_vertical_counts`. Subscribe to each exact source on its
+selected station connection. The count processor uses read-back-verified raw
+records and its own one-channel assembly and recursive STA/LTA state.
+
+```json
+{
+  "verified_vertical_counts": {
+    "sources": ["FDSN:CI_PASC_00_H_H_Z", "FDSN:CI_GSC__H_N_Z"],
+    "assembly": {
+      "release": "complete_channel_or_deadline",
+      "maximum_wait_nanos": 5000000000
+    }
+  }
+}
+```
+
+`complete_channel_or_deadline` can release a complete channel window as soon as
+its original slices cover the input grid. This registered regional selection
+accepts a maximum wait of seven seconds for coverage release. The
+`deadline` selection releases pending windows on its timer and accepts a maximum
+wait of five seconds. A source entry can override the shared assembly settings
+using an object with `source` and `assembly` fields. This lets a longer-packet
+channel use a longer bound while the other channel uses the shared settings.
+
+The `qualified_vertical_count_update` journal rows
+carry raw lineage, window release, valid sample counts, threshold tests, and
+experimental count-domain candidates. Each station result records the selected
+configuration, counters and fault state. The count lane resets on a selected
+route generation change, and a cold successor withholds packets overlapping the
+verified native predecessor prefix. These rows support private count-domain
+diagnostics. Physical phases, source and decision products use their own
+admission paths.
+
+## Independent observed station motion
+
+Select `--regional-station-motion --regional-working-state` to journal
+development-band PGA and PGV from the verified station frames. Each observation
+retains its actual units, availability, grid, measurement method, processing
+clocks and epoch lineage. The result identifies the run's motion authority.
+The separate provisional DSP option processes pending inputs in its own lane.
+
+A station reset closes the last motion revision accepted by the ordered journal.
+Each withdrawal retains the original measured body. A late computation from a
+superseded worker generation is discarded. An ordinary motion refusal is visible
+at the affected station while native station processing continues. The terminal
+state is `closed` when the finite run and journal complete with all motion heads
+closed. An interrupted or failed drain leaves the terminal state unconfirmed.
+An absent result also leaves completion unknown. Cold native progress can start
+a fresh motion episode with a new run authority and fresh signal history.
+
+## Regional observed-motion grids
+
+With verified station motion selected, the descriptor can also include
+`"verified_direct_motion": {"path": "ABSOLUTE_CONFIG_PATH", "sha256":
+"ORIGINAL_CONFIG_SHA256", "authority": "FINITE_RUN_AUTHORITY",
+"maximum_cell_comparisons": 50000000}`. Use the existing direct-motion grid
+configuration for spatial support and data-age bounds. The comparison bound is
+positive and at most 50 million. The daemon retains the original configuration
+bytes in the primary run directory.
+
+The projector takes station-motion revisions after admission to the ordered
+station journal and uses the same run's monotonic clock. The raw records have
+already passed capture verification. Journal admission precedes final durable
+confirmation of station products. Each grid retains its original station
+product identities and payload hashes.
+
+Projection runs off the station workers with 16 pending batches, one in flight,
+a 16 MiB shared payload budget and a two-second queue residence ceiling. The
+`maximum_cell_comparisons` bound applies to each projection across both PGA
+and PGV. The processing summary accumulates comparisons across the run. The
+separate `regional-direct-motion.journal` retains grid revisions and final
+withdrawals. Projection pressure stops this track and withdraws its last
+admitted grids while station processing continues. The run reports an
+unconfirmed terminal state if the clock or grid journal cannot confirm closure.
+Data-age qualification, warnings and protective action remain disabled.
+
+Each emitted grid update records `grid_input_check_clock`, the publisher's
+original input lease and expiry check. `station_motion_batch_sha256` identifies
+the ordered station-motion envelopes supplied on that call. It is the SHA-256
+of the compact serde JSON array of typed `ProductEnvelope` values in admission
+order. An idle update has a null batch digest. Active fields retain their
+evaluation and completion readings in `live_timing`. Together these values
+support exact projection replay from the retained station batches.
+
+Set `verified_direct_motion_interval_millis` in a live regional descriptor to
+collect several station batches for one projection. Use a value from 1
+through 500. The interval starts when the collector dequeues the first batch.
+The collector continues receiving station batches while the projector works.
+It hands off up to 64 batches in FIFO order at a time. Up to three completed
+cuts can wait for the projector. The projector checks each batch against the
+two-second age ceiling. The input queue has 16 slots. The 16 MiB payload
+budget covers the queue and all collected cuts. Without the option, the
+worker makes a projection per batch.
+
+The direct-motion journal records each original batch digest and offer clock
+in `station_motion_input_batches`, with one digest for the full ordered input
+array. A cut without a grid change still records its consumed inputs. Policy
+receives grid revisions at the selected projection cuts. Idle lease expiry
+continues to use the actual processing clock.
+
+## Private observed-motion policy
+
+A finite run with verified station motion and a verified direct-motion grid can
+also select one private site. Set `verified_observed_policy` to an object with
+`path`, `sha256` and `authority`. Pin the exact configuration bytes. Use an
+active site, one human `observed_finite_window` profile and `component_only`
+evidence. The [recorded policy reference](recorded-regional-ingress.md#experimental-observed-motion-site-policy)
+describes the configuration fields.
+
+After the ordered grid journal accepts a change, the policy worker evaluates
+the current grids at the site using the run's host clock. The admission stamp,
+evaluation stamp and acknowledged decision revision retain their own timing.
+In cut /2, `decision_check_clock` records the actual producer reading used to
+check the lease after storing the evidence. Every submitted revision carries
+that same UTC and monotonic reading. `acknowledgement_observed_clock` records
+when the producer observed the durable acknowledgement. A cut with no new
+command has an empty revision list and a null acknowledgement reading. If a
+submitted operation has an unknown outcome, publication stops at the preceding
+confirmed cut. The reader also accepts complete /1 histories, whose no-submit
+check and acknowledgement observation times are unavailable.
+An issued or revised lease ends within the remaining grid lease, configured
+data-age limit and profile lease. Idle expiry uses the actual servicing time.
+The same scientific revision cannot renew an expired episode.
+
+The primary run's `regional-observed-policy` directory holds the declaration,
+numbered cuts, private content objects and the decision ledger. Each cut pins
+the previous cut's exact bytes, the current evaluation and any decision
+revisions. A cut becomes visible after its referenced content is durable and
+the decision owner has adopted any acknowledged revision. An empty revision
+list preserves the existing decision head. The directory contains exact site
+coordinates. Each fresh run has its own decision authority.
+
+The declaration limits the run to 512 cuts, 4 MiB per published object, 4,096
+content objects and 64 MiB of publication. The decision ledger has its own
+quota. Inspect `verified_observed_policy` in `result.json` for queue losses,
+closure and storage failures. An unconfirmed outcome leaves the last published
+cut and its original lease available for inspection. Host UTC is unqualified.
+All outputs are experimental diagnostics with warning capability disabled.
+
+### Replay a stopped policy
+
+Keep the stopped run directory and its original SHA-256 for `result.json`.
+For a run with a closed direct-motion journal, all policy batches admitted,
+and measured service clocks (cut format 2), use the following command.
+
+```sh
+cargo run -p eewd -- --replay-regional-policy /path/to/run/result.json RESULT_SHA256
+```
+
+The daemon reads the sealed direct-motion grid batches in order and re-evaluates
+the private site using the original configuration, grid admission times and
+service clocks. It recreates the decisions in temporary storage using the
+recorded producer identity. It compares each complete policy cut, retained
+content object, ledger commit, registration and acknowledgement with the
+original. A successful comparison prints their counts and the terminal cut
+and checkpoint hashes. A missing clock, accounting discrepancy, or content
+mismatch exits with an error. This comparison begins at journaled grids.
+Source-clock accuracy and field warning latency require separate evidence.
+
+## Native source and arrivals
+
+With `--regional-working-state`, the descriptor can include
+`"verified_source": {"path": "ABSOLUTE_CONFIG_PATH", "sha256":
+"ORIGINAL_CONFIG_SHA256", "authority": "FINITE_RUN_AUTHORITY"}`. Supply the
+existing system-source configuration and its explicit phase policy. The
+original bytes are retained in the primary run directory.
+
+The independent source worker admits receiver epochs only from selected,
+verified captures and takes original native candidate and pick revisions after
+ordered station journal admission. Its bounded queue and
+`regional-source.journal` are separate from the grid projector. Loss of a
+selected station generation drops its pending candidates and observations and
+closes hypotheses that used them. The withdrawal records the affected network
+and station. Source pressure withdraws the last source and arrival heads while
+station processing and observed motion continue. Native picking and source
+accuracy remain unselected.
+
+The regional source worker retains exact pick witnesses for the configured
+observation window starting at each original pick's monotonic availability.
+Picks whose original windows have closed are withheld. The worker applies
+`maximum_updates` and `maximum_total_evaluations` to fitting updates started
+within the same rolling monotonic observation window. A saturated window
+withdraws current source products and records a `source_fit_work` deferral with
+the limiting budget and earliest monotonic retry time. The worker continues
+admitting bounded input and retries with the still-eligible observations when
+work ages out, including during quiet input. The journal records resumption.
+Each fit also respects `fitting.maximum_evaluations` and the computation
+deadline. An over-limit fit with a fresh window, other source resource
+refusals, and computation deadline failures close the track.
+Successful fit counts cover the full run. An aborted search against the
+remaining window allowance spends that allowance before the next attempt.
+When input fails an availability check, the source summary separates
+pre-reset products, elapsed monotonic processing windows and onset times
+that fall ahead of host UTC or outside the configured onset-age window.
+The onset comparisons use unqualified host UTC and the original onset times.
+The worker drops receiver context when the native station closes the exact
+superseded metadata group. Already admitted source observations retain their
+original metadata pins, and other stations keep their receiver context.
+The revising source owner releases terminal working records after constructing
+their final product batch. The journal retains terminal revisions and the
+allocator continues issuing unique event identities.
+
+With declared physical triplets and `--regional-station-motion`, set
+`"local_magnitude": true` inside `verified_source` to enable provisional local
+magnitude for those instruments. The station owner runs the same causal
+Wood–Anderson kernel and 90-second rolling source history as the recorded
+regional adapter. It adds sample counts, processing clocks and digests to
+the ordered station journal alongside the original motion revision. The
+waveform values stay in bounded process memory. Only a verified station batch
+admitted to that journal can supply the source worker.
+
+The source revision retains the development ML scale and the companion
+magnitude product binds its exact source parent and original motion inputs.
+Both share the source's monotonic lease. Station loss withdraws affected
+sources and clears their station waveform histories. A scoped waveform failure
+retires only that station's magnitude evidence. Independent motion, picks,
+and unaffected stations continue. Site references and forecasts consume the
+source and arrival products. A forecast model requiring Mw withholds values
+on a development ML source. The mode uses the existing unqualified host and
+sample clock boundaries and carries no warning authority.
+
+Add `"verified_source_sites": {"path": "ABSOLUTE_SITE_SNAPSHOT_PATH",
+"sha256": "ORIGINAL_SITE_SNAPSHOT_SHA256"}` alongside `verified_source` to
+project conditional P/S arrivals at private nominal sites. The file contains
+an array of existing monitored-site records with local-file persistence.
+The daemon retains the selected bytes in the private primary run directory.
+
+The separate `regional-site-arrivals.journal` uses the original source and
+arrival envelopes after their journal admission. Each reference carries the
+site revision, parent hashes and the earliest applicable monotonic lease.
+The journal's `source_dispatch_clock` records when the admitted source heads
+were offered to the site worker. A
+missing, withdrawn or expired source yields a value-free reference when
+there are no other current sources. Sites outside the declared grid receive
+an explicit unavailable result. These references give conditional arrival
+times and carry no decision or warning authority.
+
+An optional `"verified_source_prediction": {"path": "ABSOLUTE_REQUEST_PATH",
+"sha256": "ORIGINAL_REQUEST_SHA256"}` selects the existing bounded source
+prediction request from [source models](source-models.md). The daemon retains
+the original request in the private primary run directory and writes
+`regional-source-prediction.journal` from the source revisions admitted by
+the regional journal. Each field binds the original source envelope, model
+coefficients and request. It inherits the original monotonic source lease.
+Tentative geometry, a missing compatible Mw and an out-of-scope cell produce
+explicit unavailable results. An expired or withdrawn source closes its
+dependent fields. This experimental forecast track carries no warning authority.
+
+With both projections selected, an optional `"verified_conditional_source_policy":
+{"path": "ABSOLUTE_POLICY_PATH", "sha256": "ORIGINAL_POLICY_SHA256",
+"authority": "PRIVATE_RUN_AUTHORITY"}` selects one active private site, the
+`component_only` evidence class and one human `conditional_source` profile.
+The policy's `site` matches the exact configured site snapshot. The profile
+declares PGA or PGV, a positive SI exceedance threshold, a minimum nominal S
+lead, explicit levels and a maximum lease. Its velocity model matches the
+regional source configuration.
+
+`regional-conditional-source-policy.journal` retains each assessment's two
+original envelope hashes. Evaluation joins the same source revision across the
+projections and checks both leases. Compatible inputs yield conditional model
+aleatory probability through the lead cutoff. An unavailable prediction can
+still carry the modeled nominal lead. These private assessments are
+experimental diagnostic products with warning capability disabled.
+
+The same selection opens a private `regional-conditional-source-decisions`
+directory. Its separate bounded worker retains the admitted assessment and
+both original envelopes. It records acknowledged issue, revision, withdrawal
+and expiry for each source and site. Each decision lease also respects the
+original UTC and monotonic deadlines. The daemon records the directory name
+and exact declaration SHA-256 in `signed_decisions.declaration`.
+
+Use `eewd --serve --endpoint LOCAL_ENDPOINT --development-signing-key KEY
+--regional-policy ABSOLUTE_DECISION_DIRECTORY DECLARATION_SHA256` to follow
+that publication. The relay verifies the acknowledgement, reconstructs the
+assessment from the retained parents and signs the resulting local decision
+view. The existing `eewctl decision receive-shadow` command authenticates it
+using the explicitly trusted public key. These are experimental human-policy
+records with warning and protective-action capability disabled.
+
+## Verified cold standby
+
+With `--regional-working-state`, a fresh verified capture can declare one
+standby connection per station. Use the same exact channel subscriptions and
+frame format on the distinct configured provider connections.
+
+```json
+{"verified_standbys":[{"network":"XF","station":"REG01","connection":"provider_b"}]}
+```
+
+An observed transport loss on the selected connection can promote the standby
+if every channel has a verified, compatible copy of the latest selected
+interval. Standby transport loss, dropped inputs or normalization refusal
+invalidate earlier overlap. The journal records the proof or the reason the
+handover was withheld. A selected standby starts fresh signal processing and
+withholds whole inputs that overlap closed sample time. It requires the
+witnessed standby session and metadata pins. After a standby transport loss,
+a new session on that connection must match the latest verified interval for
+every channel. The journal retains those overlap packets as evidence, and
+subsequent verified input starts fresh processing beyond closed sample time.
+The route stays on the standby once selected. With `--regional-checkpoint`,
+the confirmed cut binds the selected route and session generation to bounded
+original per-channel overlap witnesses. A cold successor verifies those
+witnesses against the pinned input, restores the closed physical frontier and
+waits for a new all-channel overlap on the standby before warming. A station
+with an incomplete witness set withholds input while the other stations
+continue. A cut taken before promotion keeps the configured primary, and
+captured input beyond confirmed progress remains subject to unknown-tail
+withholding across both configured routes.
+
+This option uses verified working ingress and excludes provisional DSP.
+Sample loss at the handover remains unknown.
+
+## Descriptor
+
+The strict JSON schema identity is `eew.development-regional/1`. Unknown fields
+are refused. Paths to original TOML and metadata files are absolute; hashes are
+lowercase SHA-256 of their original bytes.
+
+```json
+{
+  "schema_version": "eew.development-regional/1",
+  "format": "mini_seed3",
+  "connections": [
+    {
+      "id": "provider_a",
+      "profiles": [
+        { "path": "ABSOLUTE_STATION_PROFILE.toml", "sha256": "ORIGINAL_SHA256" }
+      ]
+    }
+  ],
+  "stations": [
+    { "network": "XF", "station": "REG01", "selected_connection": "provider_a" }
+  ],
+  "metadata": [
+    {
+      "path": "ABSOLUTE_ORIGINAL_STATIONXML.xml",
+      "sha256": "ORIGINAL_SHA256",
+      "provider_id": "original-metadata-provider",
+      "endpoint_id": "original-metadata-endpoint",
+      "session_id": "original-metadata-session",
+      "retrieved_at": 1800000000000000000,
+      "source_url": "https://metadata.invalid/original.xml",
+      "parser_identity": "ORIGINAL_ADMISSION_PARSER_IDENTITY"
+    }
+  ],
+  "metadata_rights_reference": "Reviewed terms for the original metadata",
+  "station_queue_capacity": 4
+}
+```
+
+Placeholders are intentionally unusable. `format` is `mini_seed2` or
+`mini_seed3`; one representation is requested, avoiding duplicate representations
+of the same physical stream. Each original profile must already pass its existing
+finite development readiness checks, use v4, and disable per-station live
+StationXML retrieval. This consumer translates the exact profile selector
+`00_HHZ.D` to the FDSN wire selector `00_H_H_Z.2D` or `00_H_H_Z.3D`.
+Use `_HHZ.D` for an empty location. It sends `_H_H_Z.2D` or `_H_H_Z.3D`
+and admits only records with an empty location and matching pinned StationXML.
+Use `locationCode=""` in the original StationXML for that channel. Wildcards and
+the display placeholder `--` are invalid in a profile selector. The original
+TOML and StationXML bytes are retained.
+
+One connection permits 1–64 original station profiles with identical provider,
+endpoint, transport/frame/timeouts, retry, finite policy, capture queue and
+terms/retention settings. Duplicate stations in a connection are refused. There
+are at most eight connections, 128 original profiles, 64 physical station owners,
+and one connection per provider and endpoint. Every subscription needs a station
+owner; its selected connection must subscribe to it. A secondary connection can
+be inspected for exact redundant equivalence but cannot replace the primary.
+
+The first profile in each connection supplies its new run directory and raw
+capture root. Other original profile run paths are not created. Every run parent
+must already exist outside Git; atomic directory creation refuses reuse, aliases
+and concurrent ownership. Metadata admission and all profile/assignment checks
+precede provider contact. Pinned snapshots retain original bytes, provenance,
+parser identity, epochs, response and units. No metadata network request or
+freshness qualification is performed in this mode.
+
+## Capture, processing and pressure
+
+Each connection independently negotiates all its stations and reconnects using
+durable per-station cursors. Original provider, endpoint, actual transport session,
+wire sequence, frame bytes and once-stamped receipt clocks remain in the released
+raw capture v1 objects. The raw writer persists and reads back before station
+dispatch. This capture-first adapter does not remove persistence latency.
+
+For the new pooled mode, only a byte-identical repeat of the latest station
+sequence is skipped. Changed resume overlaps and older unproved overlaps are
+retained when their transport identity is new. Reusing one identity with changed
+bytes in the same session reaches the existing immutable-collision refusal; it
+stops the connection and remains an unresolved frame, never an overwrite or a
+duplicate success. An unsubscribed wire station is retained with an explicit
+unrouted hash identity, without a physical station, cursor or scientific admission.
+Numerical sequence discontinuity alone does not establish sample loss.
+
+Set `"verified_buffered_capture": true` in the descriptor to read ahead within
+each connection's configured capture capacity. Each original profile must
+provide at least two capture slots. The cap includes one in-flight write and
+the ordered queue behind it. The connection reserves the existing byte and
+record budgets, stamps each complete frame once, and dispatches to stations
+only after durable capture and read-back. A refused staged frame has a
+separate exclusion. An unconfirmed write remains unresolved. This option
+supports confirmed checkpoints and excludes provisional DSP.
+
+The acquisition summary uses `eew.seedlink.capture.summary/6` and records
+`verified_intake` with the configured limit, peak pending inputs and maximum
+monotonic wait for an observed persistence outcome. The capture journal records
+`verified_intake_waiting` with the current count, bytes and oldest pending age
+when the reader pauses at a reservation or slot limit.
+
+Set `"verified_raw_capture_epochs": {"records_per_epoch": 512, "maximum_epochs": 8}`
+to store a connection's original capture objects in successive directories
+starting at `raw/epoch-0000`. Each layout allows 1–4096 records per directory
+and 2–64 directories, with enough slots to cover each connection's registered
+record limit. The daemon verifies the complete chunk and manifest pairs in
+each full directory before it creates the next one. Receipt identities and
+transport sessions carry across directory boundaries, and station processing
+continues in order. The original run policy covers all directories together,
+including record and byte limits, free-space stops, duration, and reconnects.
+The recorded regional reader and cold checkpoint recovery use the layout
+retained in the original `start.json`.
+
+Station reference queues have the configured capacity, 1–64, plus at most one
+in-flight record per station. Two science slots run blocking work outside the
+async executor. Each physical station owns its processor, selected input cache,
+normalization cursors and failure state. Native products are written incrementally
+and are not accumulated into a lifetime output vector.
+When a station's last subscribed connection finishes intake, the station drains
+its queued deliveries and closes its motion heads while other stations can
+continue receiving data.
+
+Full primary queues, primary normalization refusal, connection failure and
+excluded input invalidate only stations selected from that connection. A reserved
+generation counter cannot be hidden by a full queue. Queued older generations and
+results overtaken by invalidation are withheld. Redundant queue loss cannot reset
+the primary. Global receipt/processing clock or raw-integrity failure stops all
+connections and withholds subsequent native results. Observed queue residence and
+receipt-to-processing intervals are monotonic host measurements; they do not
+qualify source clocks, sample age or warning latency.
+
+Each transport-failure event retains `loss_observed_at` on the run's host clock
+before the scoped continuity invalidation. The event reports sample loss as
+unknown. This reading locates the host's observation, independently of any
+provider failure time or missing sample count.
+When the flat journal closes and syncs successfully, `result.json` records the
+SHA-256 of its emitted bytes alongside the byte and line counts. Segmented
+journals retain their segment and terminal receipts.
+
+The separate journal queue holds 128 records. Its dedicated writer checks a
+64 MiB total / 8 MiB line bound and the configured storage stop floor. Journal
+pressure/failure explicitly stops the run. Raw capture retains its original
+duration, record, received-frame, byte, file, storage, retry and deadline limits;
+none are raised by pooling. Station, capture and journal drains and result
+writes each have a five-second observation limit. Timed-out operations
+report an unknown outcome. A storage worker can finish after the deadline
+while retaining ownership of its original files.
+
+## Consecutive capture grants on loopback
+
+In working-state mode, a connection can list successor profile groups with
+independent hashes. By default, the daemon verifies every profile before it
+reserves a run directory or contacts a peer.
+
+```json
+{
+  "id": "archive",
+  "profiles": [{"path": "ABSOLUTE_FIRST_PROFILE", "sha256": "FIRST_SHA256"}],
+  "verified_capture_successors": [
+    {"profiles": [{"path": "ABSOLUTE_NEXT_PROFILE", "sha256": "NEXT_SHA256"}]}
+  ]
+}
+```
+
+This development mode uses literal loopback addresses for every connection in
+the descriptor. Each successor requires a fresh run directory and retains the
+same provider, session configuration, and terms record. Each run applies its
+own capture limits. A successor starts after an eligible bounded stop,
+successful raw read-back, and acknowledgement from each subscribed station's
+queue. Successor storage reservation has a five-second observation limit.
+Final raw read-back on each route times out after five seconds without
+verifying a record. A timeout or inaccessible store leaves that route's
+read-back unconfirmed and withholds its pending successors. Independent
+routes can finish their own read-back and start later grants. The journal
+records the affected route and why verification was unconfirmed. A missing
+or inconsistent acknowledged object stops the regional run. Shutdown, safety
+stops, and unconfirmed drain outcomes also withhold pending successors. A late
+reservation may leave files in its reserved directory without opening a
+transport session. The regional result records whether the plan completed.
+
+The daemon records the cut before the successor can deliver. The selected
+route preserves closed progress and sequence admission state while resetting
+signal continuity with an unknown sample loss. Independent routes can
+continue. Every grant's `start.json` and `connection-result.json` records its
+ordinal and root. The first run directory owns the regional result and
+journal. A later run can use a complete stopped plan as its cold predecessor.
+The daemon verifies every original grant's journal receipts, profile pins,
+clock bounds, and raw files before restoring closed station time. The restarted
+daemon can then enter a fresh loopback plan and retain frontier witnesses from
+its own successor grants. The optional [checkpoint mode](native-working-state.md#confirmed-checkpoints-and-unknown-input)
+also supports interrupted plans. It withholds unknown captured input from
+grants beyond the selected checkpoint. Provisional DSP uses single-grant
+descriptors.
+
+An operator can publish already pinned profile bytes while the daemon runs.
+The successor entry includes a `deferred` registration for its wait and storage limits.
+
+```json
+{
+  "profiles": [{"path": "ABSOLUTE_NEXT_PROFILE", "sha256": "NEXT_SHA256"}],
+  "deferred": {
+    "run_directory": "ABSOLUTE_NEXT_RUN_DIRECTORY",
+    "wait_millis": 10000,
+    "max_records": 100,
+    "stop_free_bytes": 8388608
+  }
+}
+```
+
+The daemon registers the profile hashes, fresh directory, and storage limits
+before contact. The wait begins at the scoped cut from the preceding grant and
+can last up to 60 seconds. Publish each profile by atomic rename to its pinned
+path. Once every file arrives, the daemon verifies the bytes, original provider
+and subscriptions, and exact registered storage limits before reserving a
+directory. The journal records the wait and admission clocks. Other routes
+keep processing. Changed files, a deadline, and
+operator stop can leave the successor unstarted. A checkpoint pins the same
+registered roots even when their profile files have yet to arrive.
+
+### Sign new profile pins during a run
+
+For a deferred successor whose profile hashes are unknown at startup, reserve a
+fresh directory, storage limits, exact profile count, and Ed25519 public key
+in the descriptor. Omit the successor's `profiles` field.
+
+```json
+{
+  "deferred": {
+    "run_directory": "ABSOLUTE_NEXT_RUN_DIRECTORY",
+    "wait_millis": 10000,
+    "max_records": 100,
+    "stop_free_bytes": 8388608,
+    "authorization": {
+      "path": "ABSOLUTE_AUTHORIZATION_JSON",
+      "public_key_hex": "ED25519_PUBLIC_KEY_HEX",
+      "profile_count": 1
+    }
+  }
+}
+```
+
+Generate a dedicated key with
+`eewctl --json development-signing-key --output capture-authority.pkcs8`.
+Use its `public_key_hex` in the descriptor. When the original profile files are
+available, publish the authorization with the same private key. Supply
+`--profile` once per profile, in order. Ordinal 1 is the first successor.
+
+```text
+eewctl development-capture-grant --descriptor regional.json --connection archive --ordinal 1 --profile next.toml --signing-key capture-authority.pkcs8 --output ABSOLUTE_AUTHORIZATION_JSON
+```
+
+The command hashes the exact descriptor and profile bytes and publishes a new
+authorization file atomically. The daemon verifies the signature, descriptor
+hash, connection, ordinal, and profile count. It then applies the same
+provider, subscriptions, terms, fresh-directory, and storage checks as for other
+successors. The scope is the descriptor's registered loopback route and slot.
+The profile count draws from the descriptor's existing 128-profile limit.
+
+The successor retains the exact signed file as
+`capture-grant-authorization.json`. Its SHA-256 appears in the admission
+journal entry and `start.json`. Closed recovery checks the signed file and
+retained profile bytes against the complete journal. Checkpoint recovery
+checks the admission digest in the confirmed prefix when it is present and
+keeps later captures outside the restored frontier. Both recoveries read the
+retained files after the original publication path becomes unavailable.
+
+## Retained output and scope
+
+Every connection writes immutable `start.json`, `regional-config.json`, original
+`station-profile-N.toml`, `raw/` objects and `connection-result.json` in its new
+run directory. The first connection additionally retains original
+`metadata-N.xml`, `regional.jsonl` and `result.json`. The journal contains original
+capture events, scoped refusals/resets, admitted normalization summaries, native
+products and finalization. New start/result identities are
+`eew.development-regional.start/1` and `eew.development-regional.result/1`.
+
+The pooled acquisition summary is `eew.seedlink.capture.summary/4` with execution
+mode `development_regional_provider`. Its `durable_resume_sequences` maps wire
+station IDs to durable cursors; the legacy scalar is null. Nonzero
+`unrouted_captured_frames` and `retained_unproved_overlap_frames` count retained
+input. Old empty/zero fields remain omitted in legacy summary serialization.
+Connection results retain observed received/captured/overlap/excluded counters,
+including on acquisition error, and reconcile durable counts by read-back.
+
+The regional result distinguishes connection-local failures from a global
+`authority_failure`, station counters/runtime summaries and journal outcome.
+`stopped` describes a successfully recorded finite stop, including exhausted
+transport retries with explicit unknown disconnect loss. `failed` describes an
+application, persistence, authority or drain failure. Missing result or journal
+finalization means incomplete evidence. Run start, journal and result bind the
+original descriptor; native scientific producer configuration identities remain.
+
+The default path is a finite development consumer, without continuous retirement, restart
+reconstruction, automatic failover, source association, policy, delivery or live
+client integration. Receipt UTC remains `unqualified_host_utc`; data age,
+complete exposure, continuous operation and operational qualification are false.
+Historical sample UTC does not turn a real provider run into synthetic input.
+Retention remains operator-owned, with no automatic deletion, upload or public
+redistribution authority.
+
+The separate explicit [native working-state option](native-working-state.md)
+retires closed superseded metadata groups and preserves finalized progress across
+loss resets. Fresh selected runs emit v2 execution records. Its explicit pinned
+finalized-predecessor option initializes a cold native successor and emits v4,
+retaining bounded original raw witnesses across quiet runs. The additional
+`--regional-checkpoint` option emits v5 execution records and writes confirmed
+journal-prefix checkpoints. It restores confirmed frontiers into cold science
+and explicitly withholds captured input whose prior outcome is unknown; it does
+not replay an interrupted tail. The default v1 path above remains.
+
+## Optional provisional DSP
+
+Add `--regional-shadow-dsp` to a fresh `--development-regional` run to compute
+station DSP from once-stamped input while raw capture is pending. This uses the
+same /5 DSP configuration, exact selected connection and pinned metadata as the
+durable station path. It is incompatible with checkpoint and predecessor modes.
+The validated capture channel capacity bounds pending raw intake per connection.
+With more than one slot, the reader can admit additional exact packets while
+the ordered raw writer is busy. A one-slot connection waits for each
+acknowledgement. Native station products and durable resume depend on verified
+capture.
+
+The multi-slot capture summary reports the selected limit, peak pending count
+and maximum wait to an observed persistence outcome. The capture journal
+records when finite slot or storage reservations pause intake, with the pending
+count, bytes and oldest local monotonic age.
+
+The immutable start records and journal headers identify the selected /2
+shadow policy, diagnostic location, and pending intake limit by connection.
+Join provisional input observations to capture outcomes using the planned
+record ID and manifest hash. The payload hash identifies the original bytes
+when a transport identity is reused. Pending means the bounded intake accepted
+the offer in memory. Committed includes the actual matching receipt. Failed
+distinguishes input refused before any offer from staged input refused before
+it was written. Both outcomes omit a receipt. Outcome unknown means the
+connector lacks confirmation, including after the acknowledgement deadline.
+Missing finalization or an unmatched pending observation leaves the outcome
+unresolved. A later committed receipt retains the provisional classification
+of any earlier frames.
+
+Each shadow station has a bounded queue, with a shared queued-payload budget and
+two DSP workers. Queue overflow, queue residence over 250 ms, selected delivery
+loss and unverifiable capture outcomes invalidate that station's generation.
+The worker discards stale-generation results and resets signal history while
+preserving closed sample progress. Diagnostics include processing and
+acknowledgement observations from the local monotonic clock. The separate
+diagnostic journal has its own bounded queue and storage limits. Its failure is
+visible in the shadow summary. A shared clock or raw integrity failure can
+invalidate the whole run. No provisional output can issue warnings or drive
+protective action.
+
+## Segmented diagnostics
+
+For a fresh run, `--regional-journal-segment-bytes 8388608` selects immutable
+numbered journals with an 8 MiB data-file ceiling. Choose a ceiling between
+8 KiB and 56 MiB. The run's immutable start records identify the layout in
+the primary run directory. The native journal uses `regional.journal`.
+When shadow DSP is selected, it uses its own `shadow-dsp.journal`.
+
+For lossless compression of the primary verified journal, set
+`"verified_journal_encoding": "gzip"` in the descriptor and supply
+`--regional-journal-segment-bytes`. The default encoding is `jsonl`.
+Each `segment-NNNNNNNN.jsonl.gz` contains standard concatenated gzip members.
+A multi-member gzip reader (for example, Python's `gzip.open`) returns the
+original event lines followed by the segment seal. The terminal file remains
+`finalization.jsonl`. The separate shadow, source and grid journals keep
+their declared formats.
+
+The /2 segment seal and receipt identify the stored event bytes and the exact
+decoded JSONL byte count and SHA-256, including newlines. The file digest covers
+the stored seal as well. Compression applies on the journal writer thread.
+The segment and aggregate storage limits apply to stored bytes. Each decoded
+line is at most 8 MiB and the primary run admits at most 256 MiB of decoded
+data events. A /3 checkpoint verifies the compressed segment prefix before
+restoring native progress. Earlier stream and plain segment checkpoints remain
+readable. A successor may select its own output encoding.
+
+Each journal keeps the 64 MiB aggregate byte ceiling and reserves up to 8 MiB
+for a separate `finalization.jsonl`. The data-file count is capped at 63.
+The writer checks the existing free-space floor with space reserved for the
+terminal record. Queue pressure, exhausted space, an oversized event or an
+unconfirmed write remain visible as a failure or unknown suffix. The terminal
+record has a reserved queue slot and records the confirmed prefix and any
+observed drops. The daemon retains the ordinary run-level `result.json`.
+
+A `segment_seal` records ordinal, event count, byte length and SHA-256 of the
+exact JSONL event bytes that precede it. Completed files are promoted
+individually. Readers can verify those files after an interruption even when
+the run's finalization is missing. With `--regional-checkpoint`, the primary
+checkpoint pins complete segments and a successor can consume that prefix.
+See [Confirmed checkpoints and unknown input](native-working-state.md#confirmed-checkpoints-and-unknown-input).
+Segmentation leaves the authorized provider duration, capture limits, and
+storage stop floor in force.
+
+### Rollover of the primary gzip journal
+
+With gzip segmentation and `--regional-checkpoint`, the descriptor may set
+`verified_journal_maximum_epochs` to an integer from 2 through 16. This lets one
+finite capture continue across the 63-file limit of a single directory.
+`regional.journal/epoch-0000` holds the first group. Before writing the first
+event in the next group, the writer durably promotes the previous group's
+`manifest.json`. Each manifest pins all 63 sealed files and the preceding
+manifest. Segment ordinals and event ordinals continue across directories.
+The station processors, capture writer and host clock continue in the same run.
+
+Checkpoint /4 pins the completed manifests and the current group's sealed
+segments. Recovery reads every referenced manifest and verifies every stored
+and decoded segment before accepting a station frontier. The terminal record
+reports the total data segment count, stored data bytes and manifest bytes.
+In the result, `journal.segments.completed_epochs` lists the sealed manifest
+identities and `completed_segments` lists the final group's segments.
+The 64 MiB stored quota includes manifest storage and the terminal reserve.
+The 256 MiB decoded-event bound, provider record and duration limits, free-space
+floor and unknown-suffix rules apply throughout the run.
+
+## Signed regional decision observation
+
+A separate `eewd --serve --regional-observed-policy DIRECTORY DECLARATION_SHA256
+--development-signing-key KEY --endpoint LOCAL_ENDPOINT` follows acknowledged
+cuts from a private regional observed-policy directory. Pin the SHA-256 of
+`declaration.json` after the producing daemon creates it. The relay validates
+the contiguous original cuts and their referenced immutable content before
+admitting them to the signed local stream.
+
+Use `eewctl decision receive-shadow --endpoint LOCAL_ENDPOINT --trusted-key
+PUBLIC_KEY_HEX --output NEW_TRANSCRIPT.jsonl` from an independent process.
+Set `--maximum-updates` to observe advancing cuts after the initial snapshot.
+The receiver records the original acknowledged decision records, the ledger
+head, degraded scope and signed wire bytes. The relay signs a final
+disposition when an original cut confirms upstream closure or loss. If the
+stream is interrupted before a terminal cut, finalization remains
+unconfirmed. A new session can recover the last acknowledged cut from
+storage under a fresh challenge. An ongoing receiver keeps cut order across
+relay restarts for the same declaration. A slow receiver may reconnect to
+the latest cut after its bounded queue falls behind. The recorded view
+carries original producer clocks and unqualified local transport clocks.
+Warning and protective-action capability remain disabled.
+
+To resume after the observer process exits, retain its closed transcript
+and record the complete file's SHA-256. Start a new observer with
+`--resume-from PRIOR_TRANSCRIPT.jsonl --resume-sha256 PRIOR_TRANSCRIPT_SHA256`
+and a new output path. It restores the last adopted cut for the same signer
+and regional declaration, then authenticates a fresh session. It refuses a
+lower cut or conflicting content at the restored ordinal. If a process stops
+before writing its footer, use the latest closed, pinned transcript you have.
+
+The relay serves up to four local signed receivers. A receiver's disconnect
+releases its slot even while the producer is quiet.
+
+For read-only inspection in the reference console, set `EEW_BACKEND_ENDPOINT`
+to the relay's local endpoint and run `eew-console --trusted-backend-key
+PUBLIC_KEY_HEX`. Local decision details retain the recorded actions and
+indicate whether the final cut confirmed upstream closure or loss.

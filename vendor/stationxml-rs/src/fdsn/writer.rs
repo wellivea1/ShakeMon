@@ -1,6 +1,6 @@
 //! FDSN StationXML writer: Inventory → fdsn types → XML.
 
-use chrono::{SecondsFormat, Utc};
+use crate::datetime::UtcDateTime;
 
 use crate::datetime::{format_datetime, format_datetime_opt};
 use crate::error::Result;
@@ -32,7 +32,7 @@ fn inventory_to_fdsn(inv: &Inventory) -> FdsnStationXml {
         created: inv
             .created
             .map(|dt| format_datetime(&dt))
-            .unwrap_or_else(|| Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)),
+            .unwrap_or_else(|| format_datetime(&UtcDateTime::now_utc())),
         networks: inv.networks.iter().map(convert_network).collect(),
     }
 }

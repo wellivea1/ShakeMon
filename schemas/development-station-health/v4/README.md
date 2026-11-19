@@ -21,6 +21,18 @@ registered metadata epochs, active hypotheses and publication/withdrawal counts.
 Counters establish development processing and support, not independent exposure,
 calibrated source accuracy or latency. Host/source clocks remain unqualified.
 
+A resource-capacity or fitting-deadline refusal disables only the finite source
+track. `source.onsets.scientific_path_available` becomes false and the existing
+`scientific_path_unavailable_reason` retains the refusal; `source.source.enabled`
+becomes false. Its qualification explicitly labels the retained counters as the
+last successful source cut. A total-work refusal includes the attempted cumulative
+evaluation count and configured limit in its reason. These are not successful new
+fits. Already returned current source/hypothesis/arrival bodies are withdrawn;
+unreturned work cannot replace that cut. Independent station motion and direct
+nowcast continue. This finite track remains disabled until a fresh processor;
+continuity resets do not silently reset its exhausted lifetime work budget.
+Authority-clock and integrity failures still stop the shared scientific authority.
+
 The same ordered native history retains station, source, hypothesis and arrival
 products, with reserved original-body withdrawal capacity and a 15 MiB byte bound.
 Source mode permits at most 2,000 native envelopes. Backend preflight checks

@@ -739,9 +739,9 @@ mod tests {
         let ch = &sta.channels[0];
         assert_eq!(ch.code, "BHZ");
         assert_eq!(ch.location_code, "");
-        assert!((ch.sample_rate - 40.0).abs() < 1e-6);
+        assert!((ch.sample_rate.unwrap() - 40.0).abs() < 1e-6);
         assert!((ch.depth - 4.0).abs() < 1e-6);
-        assert!((ch.dip - (-90.0)).abs() < 1e-6);
+        assert!((ch.dip.unwrap() - (-90.0)).abs() < 1e-6);
 
         // Sensor equipment
         let sensor = ch.sensor.as_ref().unwrap();
@@ -966,10 +966,10 @@ mod tests {
         assert_eq!(sta.channels.len(), 2);
         assert_eq!(sta.channels[0].location_code, "00");
         assert_eq!(sta.channels[0].code, "BHZ");
-        assert!((sta.channels[0].sample_rate - 20.0).abs() < 1e-6);
+        assert!((sta.channels[0].sample_rate.unwrap() - 20.0).abs() < 1e-6);
         assert_eq!(sta.channels[1].location_code, "10");
         assert_eq!(sta.channels[1].code, "HHZ");
-        assert!((sta.channels[1].sample_rate - 100.0).abs() < 1e-6);
+        assert!((sta.channels[1].sample_rate.unwrap() - 100.0).abs() < 1e-6);
     }
 
     #[test]

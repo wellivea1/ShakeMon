@@ -2,12 +2,10 @@
 //!
 //! This is the second backend for the scene model. The first is the software
 //! rasterizer in `eew-viz`, which the tests use. Both consume the same command
-//! list, so they can differ only in fidelity — never in what is drawn, in what
-//! order, or in which colour.
+//! list. The native map shows field qualifications as individual cell marks.
 //!
-//! Nothing here decides anything. Every colour, width, dash, and ordering
-//! arrives already determined by the pure `eew_viz` rendering modules, which keeps the
-//! rendered map and the tested scene the same picture.
+//! Field geometry, measurements and qualification states come from the scene.
+//! The native surface and its legend share the same dot and dash geometry.
 
 use eew_viz::{
     color::Rgb,
@@ -43,6 +41,120 @@ pub fn paint_scene(painter: &Painter, scene: &Scene) {
     for command in scene.commands() {
         paint_command(painter, command);
     }
+}
+
+/// Submit native cell interiors as tessellated quads with a single colour
+/// at all four vertices. Separate antialias fringes around touching cells
+/// would expose the background as a spurious grid at fractional zoom or DPI.
+pub fn paint_surface(painter: &Painter, scene: &Scene) {
+    let mut mesh = egui::Mesh::default();
+    // A field has one native grid. Its overlays are confined to their cell;
+    // drawing them above the batched fills preserves the quality encodings.
+    let mut after_first_cell = false;
+    for command in scene.commands() {
+        if let Command::FieldCell {
+            x,
+            y,
+            width,
+            height,
+            colour,
+            alpha,
+            ..
+        } = command
+        {
+            after_first_cell = true;
+            let rect = Rect::from_min_size(Pos2::new(*x, *y), egui::vec2(*width, *height));
+            if painter.clip_rect().intersects(rect) {
+                mesh.add_colored_rect(rect, translucent(*colour, *alpha));
+            }
+        } else if !after_first_cell {
+            paint_command(painter, command);
+        }
+    }
+    if after_first_cell {
+        painter.add(egui::Shape::mesh(mesh));
+        for command in scene
+            .commands()
+            .iter()
+            .skip_while(|c| !matches!(c, Command::FieldCell { .. }))
+        {
+            match command {
+                Command::FieldCell { .. } => {}
+                Command::Hatch {
+                    x,
+                    y,
+                    width,
+                    height,
+                    rising,
+                    ..
+                } => {
+                    let rect = Rect::from_min_size(Pos2::new(*x, *y), egui::vec2(*width, *height));
+                    paint_cell_quality(painter, rect, *rising);
+                }
+                other => paint_command(painter, other),
+            }
+        }
+    }
+}
+
+/// Paint one qualification inside the original cell. The marks use opposite
+/// sides of the centre so both can be read without creating crossing lines.
+/// The map legend uses this same geometry.
+pub(super) fn paint_cell_quality(painter: &Painter, rect: Rect, extrapolated: bool) {
+    let rect = rect.intersect(painter.clip_rect());
+    if !rect.is_positive() {
+        return;
+    }
+    let size = rect.width().min(rect.height());
+    let x = rect.center().x;
+    let y = rect.center().y;
+    let offset = (size * 0.19).min(4.0);
+    // At regional zoom the marks are tightly spaced. Restore contrast as
+    // individual cells become large enough for detailed inspection.
+    let ink = translucent(context_colours::LABEL, (size / 60.0).clamp(0.20, 0.65));
+    if extrapolated {
+        painter.circle_filled(Pos2::new(x - offset, y), (size * 0.078).min(1.4), ink);
+    } else {
+        let half = (size * 0.112).min(2.3);
+        painter.line_segment(
+            [
+                Pos2::new(x + offset - half, y),
+                Pos2::new(x + offset + half, y),
+            ],
+            Stroke::new((size * 0.092).min(1.35), ink),
+        );
+    }
+}
+
+/// An open ring and its authority label locate an external catalogue reference.
+pub(super) fn catalogue_origin(painter: &Painter, point: Point, authority: &str) -> Option<Rect> {
+    let anchor = position(point);
+    if !painter.clip_rect().contains(anchor) {
+        return None;
+    }
+    let ink = solid(eew_viz::tokens::neutral::TEXT_PRIMARY);
+    let galley = painter.layout_no_wrap(
+        format!("Reviewed epicentre · {authority}"),
+        FontId::proportional(12.0),
+        ink,
+    );
+    let rect = Rect::from_min_size(
+        anchor + egui::vec2(12.0, -galley.size().y / 2.0),
+        galley.size(),
+    );
+    painter.circle_filled(anchor, 6.0, solid(eew_viz::tokens::neutral::CANVAS));
+    painter.circle_stroke(anchor, 6.0, Stroke::new(1.5_f32, ink));
+    painter.circle_filled(anchor, 1.7, ink);
+    painter.rect_filled(
+        rect.expand(3.0),
+        2.0,
+        solid(eew_viz::tokens::neutral::SURFACE_1),
+    );
+    painter.galley(rect.min, galley, ink);
+    Some(
+        rect.expand(4.0)
+            .union(Rect::from_center_size(anchor, egui::vec2(15.0, 15.0))),
+    )
 }
 
 /// Paints only the land and water fill from an admitted context scene.
@@ -97,8 +209,23 @@ fn is_context_detail(command: &Command) -> bool {
 /// scientific layer. The pure renderer selected and collision-culled them;
 /// this function only supplies the bundled monospace glyphs.
 pub fn paint_context_labels(painter: &Painter, labels: &[ContextLabel]) {
+    paint_visible_context_labels(painter, labels, &[]);
+}
+
+pub fn paint_visible_context_labels(
+    painter: &Painter,
+    labels: &[ContextLabel],
+    occupied: &[egui::Rect],
+) {
     let font = FontId::new(CONTEXT_LABEL_FONT_PX, FontFamily::Monospace);
     for label in labels {
+        let rect = egui::Rect::from_center_size(
+            position(label.anchor),
+            egui::vec2(label.bounds.width, label.bounds.height),
+        );
+        if !painter.clip_rect().contains_rect(rect) || occupied.iter().any(|r| r.intersects(rect)) {
+            continue;
+        }
         painter.text(
             position(label.anchor),
             Align2::CENTER_CENTER,
@@ -109,9 +236,18 @@ pub fn paint_context_labels(painter: &Painter, labels: &[ContextLabel]) {
     }
 }
 
-fn paint_command(painter: &Painter, command: &Command) {
+pub(super) fn paint_command(painter: &Painter, command: &Command) {
     match command {
-        Command::FilledRect {
+        Command::FieldCell {
+            x,
+            y,
+            width,
+            height,
+            colour,
+            alpha,
+            ..
+        }
+        | Command::FilledRect {
             x,
             y,
             width,
@@ -180,26 +316,30 @@ fn paint_hatch(
         return;
     }
     let clip = Rect::from_min_size(Pos2::new(x, y), egui::vec2(width, height));
+    let clip = clip.intersect(painter.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
     let painter = painter.with_clip_rect(clip);
     let stroke = Stroke::new(1.0_f32, translucent(colour, alpha));
-
-    // Sweep the diagonal offset across the rectangle's full extent.
-    let span = width + height;
-    let mut offset = 0.0_f32;
-    while offset <= span {
-        let (start, end) = if rising {
-            (
-                Pos2::new(x + offset - height, y + height),
-                Pos2::new(x + offset, y),
-            )
-        } else {
-            (
-                Pos2::new(x + offset - height, y),
-                Pos2::new(x + offset, y + height),
-            )
-        };
-        painter.line_segment([start, end], stroke);
-        offset += pitch;
+    // Align the hatch phase across adjacent cells. Bound work by the visible
+    // rectangle even when a single zoomed cell extends beyond the window.
+    let (low, high) = if rising {
+        (clip.left() + clip.top(), clip.right() + clip.bottom())
+    } else {
+        (clip.left() - clip.bottom(), clip.right() - clip.top())
+    };
+    let mut intercept = (low / pitch).ceil() * pitch;
+    while intercept <= high {
+        let x_at = |y| if rising { intercept - y } else { intercept + y };
+        painter.line_segment(
+            [
+                Pos2::new(x_at(clip.top()), clip.top()),
+                Pos2::new(x_at(clip.bottom()), clip.bottom()),
+            ],
+            stroke,
+        );
+        intercept += pitch;
     }
 }
 

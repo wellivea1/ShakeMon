@@ -33,6 +33,9 @@ pub enum ClockError {
     /// The manual clock's explicit state lock was poisoned.
     #[error("manual clock state lock is poisoned")]
     Poisoned,
+    /// A shared processing authority observed its monotonic source regress.
+    #[error("processing authority monotonic clock moved backwards")]
+    MonotonicMovedBackwards,
 }
 
 /// Injected source of coherent UTC and monotonic readings.

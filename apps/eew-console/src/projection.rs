@@ -15,9 +15,9 @@ use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
 
 mod decision;
 mod site_policy;
-pub use decision::DecisionProjection;
 #[cfg(test)]
 pub(crate) use decision::envelopes_for_tests as decision_envelopes_for_tests;
+pub use decision::{DecisionProjection, RegionalDecisionEnd};
 use eew_products::{
     arrival::ArrivalField,
     detection::DetectionCandidate,
@@ -153,6 +153,9 @@ impl<T> SiteProduct<T> {
 /// of U0: the drawing code did not need to change to stop being a producer.
 #[derive(Clone, Debug, Default)]
 pub struct Projected {
+    bulletin: Option<crate::jma_map::Observations>,
+    /// Explicit user choice for the scalar map, keyed to the earthquake across revisions.
+    pub(super) map_source: Option<String>,
     backend_mode: Option<eew_protocol::BackendMode>,
     grid: Option<Grid>,
     patches: Vec<FaultPatch>,
@@ -385,6 +388,19 @@ impl Projected {
         &self.site_policy
     }
 
+    pub(crate) fn jma_bulletin(&self) -> Option<&crate::jma_map::Observations> {
+        if self.backend_mode != Some(eew_protocol::BackendMode::ArchiveReplay) {
+            return None;
+        }
+        let bulletin = self.bulletin.as_ref()?;
+        let session = self.session()?;
+        (session["jma_bulletin"]["event_id"].as_str() == Some(&bulletin.data.catalog_event_id)
+            && session["external_reference"]["event_id"].as_str()
+                == Some(&bulletin.data.catalog_event_id)
+            && session["jma_bulletin"]["stations"].as_u64()
+                == Some(bulletin.data.stations.len() as u64))
+        .then_some(bulletin)
+    }
     pub(crate) fn is_live_shadow(&self) -> bool {
         self.backend_mode == Some(eew_protocol::BackendMode::LiveShadow)
             || self.development_station_health.is_some()
@@ -419,7 +435,14 @@ impl Projected {
             // absence with no reason is indistinguishable from a product that
             // was never sent.
             let undecodable_before = projected.undecodable.len();
-            let drawn = envelope.lifecycle.is_current() && projected.draw(envelope);
+            let drawn = if envelope.payload_schema_version == eew_products::jma_bulletin::SCHEMA
+                && !crate::jma_map::matches_session(envelope, envelopes)
+            {
+                projected.undecodable.push(envelope.product_kind);
+                false
+            } else {
+                envelope.lifecycle.is_current() && projected.draw(envelope)
+            };
             let decode_failed = projected.undecodable.len() > undecodable_before;
             projected
                 .ledger
@@ -451,6 +474,20 @@ impl Projected {
         }
 
         match envelope.product_kind {
+            EnvelopeKind::StationGroundMotion
+                if envelope.payload_schema_version == eew_products::jma_bulletin::SCHEMA =>
+            {
+                let data = decode!(eew_products::jma_bulletin::Bulletin);
+                if data.validate().is_err()
+                    || envelope.product_id.as_str() != eew_products::jma_bulletin::PRODUCT_ID
+                    || envelope.lifecycle != eew_protocol::Lifecycle::Final
+                    || envelope.revision.get() != 1
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.bulletin = Some(crate::jma_map::Observations::new(data));
+            }
             EnvelopeKind::ExperimentalDecision
                 if envelope.payload_schema_version == eew_backend::site::policy::PREVIEW_SCHEMA =>
             {
@@ -1584,10 +1621,119 @@ impl Projected {
         self.motions.first()
     }
 
+    pub(crate) fn map_grids(&self) -> impl Iterator<Item = &Grid> {
+        self.grid
+            .iter()
+            .chain(self.arrival_fields.iter().map(|f| &f.grid))
+            .chain(self.motions.iter().map(|f| &f.grid))
+            .chain(self.direct_nowcasts.iter().map(|p| &p.payload.config.grid))
+            .chain(
+                self.source_predictions
+                    .iter()
+                    .map(|p| &p.payload.config.grid),
+            )
+            .chain(
+                self.source_intensities
+                    .iter()
+                    .map(|p| &p.payload.input_prediction.config.grid),
+            )
+    }
+
+    pub fn legacy_motion_for(&self, measure: eew_viz::ramp::Measure) -> Option<&GroundMotionGrid> {
+        self.motions
+            .iter()
+            .find(|f| measure.legacy_unit_scale(&f.measure, &f.units).is_some())
+    }
+
+    pub(crate) fn map_prefers_direct(&self) -> bool {
+        self.map_source.is_none() && !self.direct_nowcasts.is_empty()
+    }
+
+    pub(crate) fn map_prediction(
+        &self,
+        measure: eew_viz::ramp::Measure,
+    ) -> Option<&eew_products::source_prediction::SourcePredictionField> {
+        if let Some(id) = &self.map_source {
+            let measure = match measure {
+                eew_viz::ramp::Measure::Pga => eew_products::source_prediction::Measure::Pga,
+                eew_viz::ramp::Measure::Pgv => eew_products::source_prediction::Measure::Pgv,
+            };
+            self.source_predictions
+                .iter()
+                .map(|p| &p.payload)
+                .find(|p| p.source.product_id == *id && p.measure == measure)
+        } else {
+            self.source_prediction(measure)
+        }
+    }
+
+    /// The preferred published field for this measure, in the same order as the renderer.
+    pub fn map_field_info(
+        &self,
+        measure: eew_viz::ramp::Measure,
+    ) -> Option<(ProductKind, &Grid, &str, &str)> {
+        if self.map_prefers_direct() {
+            self.direct_nowcast(measure).map(|f| {
+                (
+                    ProductKind::DirectObservedNowcast,
+                    &f.config.grid,
+                    f.product_id.as_str(),
+                    f.qualification.as_str(),
+                )
+            })
+        } else if let Some(f) = self.map_prediction(measure) {
+            Some((
+                ProductKind::SourcePrediction,
+                &f.config.grid,
+                f.product_id.as_str(),
+                f.qualification.as_str(),
+            ))
+        } else if self.map_source.is_some() {
+            None
+        } else {
+            self.legacy_motion_for(measure).map(|f| {
+                (
+                    f.product_kind,
+                    &f.grid,
+                    f.product_id.as_str(),
+                    f.qualification.as_str(),
+                )
+            })
+        }
+    }
+
+    /// Use the active field's geometry for picking and pinning. Arrival-only
+    /// views still admit the grid supplied by their original product.
+    pub fn inspection_grid(&self, measure: eew_viz::ramp::Measure) -> Option<&Grid> {
+        self.map_field_info(measure)
+            .map(|(_, grid, _, _)| grid)
+            .or_else(|| self.grid())
+    }
+
+    /// Number of published numeric cells in the selected field.
+    pub fn numeric_cells(&self, measure: eew_viz::ramp::Measure) -> usize {
+        if self.map_prefers_direct() {
+            self.direct_nowcast(measure).map_or(0, |f| {
+                f.cells.iter().filter(|c| c.value_si.is_some()).count()
+            })
+        } else if let Some(f) = self.map_prediction(measure) {
+            f.cells.iter().filter(|c| c.prediction.is_some()).count()
+        } else if self.map_source.is_some() {
+            0
+        } else {
+            self.legacy_motion_for(measure).map_or(0, |f| {
+                f.quality
+                    .iter()
+                    .filter(|q| **q == eew_products::ground_motion::CellQuality::Ok)
+                    .count()
+            })
+        }
+    }
+
     /// The kind the map is painting, when there is one.
     #[must_use]
     pub fn dominant(&self) -> Option<ProductKind> {
-        if !self.direct_nowcasts.is_empty() {
+        if self.map_prefers_direct() {
             Some(ProductKind::DirectObservedNowcast)
         } else if !self.source_predictions.is_empty() {
             Some(ProductKind::SourcePrediction)
@@ -1672,6 +1818,21 @@ impl Projected {
     #[must_use]
     pub const fn external_reference(&self) -> Option<&SourceRevision> {
         self.external.as_ref()
+    }
+
+    /// A reviewed origin can locate a raw replay. It is never a system hypocentre.
+    pub(crate) fn catalogue_map_origin(&self) -> Option<(&str, &GeoPoint)> {
+        if self.grid.is_some()
+            || self.dominant().is_some()
+            || self.hypocenter().is_some()
+            || !self.source_estimates.is_empty()
+        {
+            return None;
+        }
+        Some((
+            self.external_authority()?,
+            self.external_reference()?.geometry.hypocenter()?,
+        ))
     }
 
     /// The authority that published the external reference.
@@ -2075,6 +2236,72 @@ pub(crate) fn bundled_with_external_reference_for_tests() -> Projected {
 #[cfg(test)]
 mod tests {
     use super::Projected;
+
+    #[test]
+    fn archive_bulletin_fits_remote_stations_without_creating_a_grid_or_a_live_observation() {
+        use eew_products::jma_bulletin::{Bulletin, Class, SCHEMA, Station};
+        let data = Bulletin {
+            schema_version: SCHEMA.into(),
+            catalog_event_id: "event.map".into(),
+            bulletin_sha256: "a".repeat(64),
+            station_epochs_sha256: "b".repeat(64),
+            stations: vec![
+                Station {
+                    code: "0000001".into(),
+                    name: "South".into(),
+                    latitude_deg: 24.5,
+                    longitude_deg: 123.0,
+                    class: Class::One,
+                },
+                Station {
+                    code: "0000002".into(),
+                    name: "North".into(),
+                    latitude_deg: 45.0,
+                    longitude_deg: 144.0,
+                    class: Class::FiveUpper,
+                },
+            ],
+        };
+        let mut view = Projected {
+            backend_mode: Some(eew_protocol::BackendMode::ArchiveReplay),
+            session: Some(
+                serde_json::json!({"jma_bulletin":{"event_id":"event.map","stations":2},"external_reference":{"event_id":"event.map"}}),
+            ),
+            bulletin: Some(crate::jma_map::Observations::new(data)),
+            ..Projected::default()
+        };
+        let bounds = crate::scene::map_bounds(&view).unwrap().unwrap();
+        assert!(bounds.south_deg() < 24.5 && bounds.north_deg() > 45.0);
+        assert!(bounds.west_deg() < 123.0 && bounds.east_deg() > 144.0);
+        assert!(view.inspection_grid(eew_viz::ramp::Measure::Pga).is_none());
+        view.backend_mode = Some(eew_protocol::BackendMode::LiveShadow);
+        assert!(view.jma_bulletin().is_none());
+        assert!(crate::scene::map_bounds(&view).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_catalogue_only_replay_has_camera_context_without_a_shaking_field() {
+        let fixture = super::bundled_with_external_reference_for_tests();
+        let external = fixture.external_reference().unwrap().clone();
+        let view = Projected {
+            external: Some(external),
+            ..Projected::default()
+        };
+        let (authority, point) = view.catalogue_map_origin().unwrap();
+        assert_eq!(authority, "usgs");
+        let bounds = crate::scene::map_bounds(&view).unwrap().unwrap();
+        assert!(
+            bounds.south_deg() < point.latitude_deg() && bounds.north_deg() > point.latitude_deg()
+        );
+        assert!(
+            bounds.west_deg() < point.longitude_deg() && bounds.east_deg() > point.longitude_deg()
+        );
+        assert!(
+            view.hypocenter().is_none()
+                && view.inspection_grid(eew_viz::ramp::Measure::Pga).is_none()
+        );
+        assert!(fixture.catalogue_map_origin().is_none());
+    }
 
     #[test]
     fn development_station_health_is_typed_and_refuses_false_qualification() {
@@ -2559,7 +2786,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1600.0, 1000.0));
-                    crate::views::stations(ui, &projected, 0.0);
+                    let _selection = crate::views::stations(ui, &projected, 0.0, None);
                 });
             });
             if let Some(tree) = output.platform_output.accesskit_update {
@@ -2775,6 +3002,49 @@ mod tests {
         fields.extend(intensity_fields.iter().cloned());
         let projected = Projected::from_envelopes(&fields);
         assert_eq!(projected.source_predictions().len(), 5);
+        // A second earthquake has its own model extent even when the first
+        // remains in the snapshot. Choosing it must change every map lookup.
+        let mut second = source.clone();
+        second.product_id = "event.second.source".to_owned();
+        second.geometry = SourceGeometry::PointSource {
+            hypocenter: GeoPoint::new(38.2, -122.3, 8.0)?,
+        };
+        let mut raw = serde_json::to_value(&config)?;
+        raw.as_object_mut()
+            .ok_or("forecast request")?
+            .remove("grid");
+        let req = serde_json::from_value(raw)?;
+        let resolved =
+            eew_source::ground_motion::resolve_field_config(&req, &second, &config.grid)?;
+        let second_field = eew_source::ground_motion::predict_field(
+            &resolved,
+            &second,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            source_prediction::Measure::Pga,
+        )?;
+        let mut item = fields[0].clone();
+        item.product_id = id(&second_field.product_id);
+        item.lineage[0].id = id(&format!("{}:1", second.product_id));
+        item.payload = serde_json::to_value(&second_field)?;
+        let mut both = fields.clone();
+        both.push(item);
+        let mut selected = Projected::from_envelopes(&both);
+        selected.map_source = Some(second.product_id.clone());
+        let (_, selected_grid, product, _) = selected
+            .map_field_info(Measure::Pga)
+            .ok_or("selected PGA")?;
+        assert_eq!(product, second_field.product_id);
+        assert_eq!(selected_grid, &resolved.grid);
+        assert_eq!(selected.inspection_grid(Measure::Pga), Some(&resolved.grid));
+        assert_eq!(
+            crate::scene::map_bounds(&selected)?,
+            Some(eew_viz::camera::GeographicBounds::from_grid(
+                &resolved.grid
+            )?)
+        );
+        assert!(selected.map_field_info(Measure::Pgv).is_none());
+
         assert_eq!(projected.source_intensities().len(), 2);
         assert!(projected.source_intensities().iter().all(|p| {
             p.payload
@@ -2845,7 +3115,7 @@ mod tests {
             preview
                 .commands()
                 .iter()
-                .filter(|c| matches!(c, Command::FilledRect { .. }))
+                .filter(|c| matches!(c, Command::FieldCell { .. }))
                 .count(),
             4
         );
@@ -3767,6 +4037,7 @@ mod tests {
             .unwrap();
         let layers = eew_viz::layers::LayerSet::default();
         let options = crate::scene::SceneOptions {
+            cell_edges: true,
             measure: Measure::Pga,
             layers: &layers,
             pinned: None,
@@ -3778,7 +4049,7 @@ mod tests {
             scene
                 .commands()
                 .iter()
-                .filter(|c| matches!(c, Command::FilledRect { .. }))
+                .filter(|c| matches!(c, Command::FieldCell { .. }))
                 .count(),
             1
         );
@@ -3787,7 +4058,7 @@ mod tests {
             !expired
                 .commands()
                 .iter()
-                .any(|c| matches!(c, Command::FilledRect { .. }))
+                .any(|c| matches!(c, Command::FieldCell { .. }))
         );
         // A product occupies its native extent even under another grid's transform.
         let outer =
@@ -3806,7 +4077,7 @@ mod tests {
         let rectangle = native_scene
             .commands()
             .iter()
-            .find(|c| matches!(c, Command::FilledRect { .. }))
+            .find(|c| matches!(c, Command::FieldCell { .. }))
             .unwrap();
         let northwest = outer_transform.project(
             frame.config.grid.max_latitude_deg(),
@@ -3940,7 +4211,7 @@ mod tests {
             live_scene
                 .commands()
                 .iter()
-                .any(|c| matches!(c, Command::FilledRect { .. })),
+                .any(|c| matches!(c, Command::FieldCell { .. })),
             "a live field does not use the replay presentation clock"
         );
         for elapsed in [10, 11] {
@@ -4547,6 +4818,7 @@ mod tests {
             viewport,
             None,
             crate::scene::SceneOptions {
+                cell_edges: true,
                 measure: Measure::Pga,
                 layers: &layers,
                 pinned: None,
@@ -4718,7 +4990,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1200.0, 800.0));
-                    crate::views::stations(ui, &view, 0.0);
+                    let _selection = crate::views::stations(ui, &view, 0.0, None);
                 });
             });
             if let Some(tree) = output.platform_output.accesskit_update {
@@ -4820,7 +5092,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1800.0, 4000.0));
-                    crate::views::stations(ui, &projected, 0.0);
+                    let _selection = crate::views::stations(ui, &projected, 0.0, None);
                 });
             });
             if let Some(tree) = output.platform_output.accesskit_update {
@@ -4873,7 +5145,7 @@ mod tests {
                 ui.min_rect().min,
                 egui::vec2(1800.0, 4000.0),
             ));
-            crate::views::stations(ui, &quiet_view, 0.0);
+            let _selection = crate::views::stations(ui, &quiet_view, 0.0, None);
         })
         .nodes
         .iter()

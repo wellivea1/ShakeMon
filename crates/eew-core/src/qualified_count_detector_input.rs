@@ -1172,7 +1172,7 @@ fn qualify_slice(
 
 fn source_ownership(slice: &crate::ComponentSampleSlice) -> QualifiedCountSourceOwnership {
     QualifiedCountSourceOwnership {
-        capture_record_id: slice.record().capture().record_id.clone(),
+        capture_record_id: slice.record().input_record_id().to_owned(),
         raw_record_sha256: slice.record().admitted_miniseed().raw_sha256().to_hex(),
         source_first_index: slice.source_first_index(),
         window_first_index: slice.window_first_index(),
@@ -1242,12 +1242,12 @@ fn boundary_reasons(
         normalize_reasons(&mut reasons);
         return reasons;
     }
-    let current_id = &record.capture().record_id;
+    let current_id = record.input_record_id();
     let Some(boundary) = component
         .processing
         .within_window_boundaries
         .iter()
-        .find(|boundary| &boundary.current_capture_record_id == current_id)
+        .find(|boundary| boundary.current_capture_record_id == current_id)
     else {
         return vec![QualifiedCountResetReason::ComponentProcessingBasisReset];
     };
@@ -2603,7 +2603,7 @@ mod tests {
         let mut bytes = PROFILE_6B91.to_vec();
         bytes[36] ^= 0x01;
         let record = normalized_record(&bytes, &metadata, 77)?;
-        let expected_record_id = record.capture().record_id.clone();
+        let expected_record_id = record.input_record_id().to_owned();
         let expected_raw_sha256 = record.admitted_miniseed().raw_sha256().to_hex();
         let expected_profile_id = record
             .admitted_miniseed()

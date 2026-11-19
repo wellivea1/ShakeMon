@@ -570,13 +570,13 @@ fn float_to_fraction(rate: f64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use crate::datetime::UtcDateTime;
 
     fn make_test_inventory() -> Inventory {
         Inventory {
             source: "Test".into(),
             sender: None,
-            created: Some(Utc::now()),
+            created: Some(UtcDateTime::now_utc()),
             networks: vec![Network {
                 code: "XX".into(),
                 description: Some("Test Network".into()),
@@ -600,13 +600,14 @@ mod tests {
                         Channel {
                             code: "SHZ".into(),
                             location_code: "00".into(),
+                            channel_types: Vec::new(),
                             latitude: -7.7714,
                             longitude: 110.3776,
                             elevation: 150.0,
                             depth: 0.0,
-                            azimuth: 0.0,
-                            dip: -90.0,
-                            sample_rate: 100.0,
+                            azimuth: Some(0.0),
+                            dip: Some(-90.0),
+                            sample_rate: Some(100.0),
                             start_date: None,
                             end_date: None,
                             sensor: Some(Equipment {
@@ -722,13 +723,14 @@ mod tests {
                         Channel {
                             code: "SHN".into(),
                             location_code: "00".into(),
+                            channel_types: Vec::new(),
                             latitude: -7.7714,
                             longitude: 110.3776,
                             elevation: 150.0,
                             depth: 0.0,
-                            azimuth: 0.0,
-                            dip: 0.0,
-                            sample_rate: 100.0,
+                            azimuth: Some(0.0),
+                            dip: Some(0.0),
+                            sample_rate: Some(100.0),
                             start_date: None,
                             end_date: None,
                             sensor: Some(Equipment {

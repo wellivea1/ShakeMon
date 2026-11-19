@@ -892,6 +892,30 @@ impl DecisionLifecycleLedgerClient {
     > {
         self.limits.check_command_bounds(&command)?;
         let at = clock.now().map_err(DecisionLifecycleError::from)?;
+        self.enqueue(command, at)
+    }
+
+    /// Submit a command derived at this same original clock boundary.
+    pub fn try_submit_at(
+        &self,
+        command: DecisionLifecycleCommand,
+        at: ClockReading,
+    ) -> Result<
+        oneshot::Receiver<Result<DecisionLifecycleCommitReceipt, DecisionLifecycleLedgerError>>,
+        DecisionLifecycleLedgerError,
+    > {
+        self.limits.check_command_bounds(&command)?;
+        self.enqueue(command, at)
+    }
+
+    fn enqueue(
+        &self,
+        command: DecisionLifecycleCommand,
+        at: ClockReading,
+    ) -> Result<
+        oneshot::Receiver<Result<DecisionLifecycleCommitReceipt, DecisionLifecycleLedgerError>>,
+        DecisionLifecycleLedgerError,
+    > {
         let (response, receiver) = oneshot::channel();
         match self.sender.try_send(Request {
             command,

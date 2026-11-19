@@ -1,0 +1,533 @@
+//! Finite, one-site diagnostic policy over original journal-admitted host-clock grids.
+mod replay;
+pub use replay::replay_observed_policy;
+
+use super::{AuthorityClock, derived, nowcast};
+use crate::recorded_regional::read_bounded;
+use anyhow::{Context, Result, ensure};
+use eew_backend::{
+    decision::{BackendDecision, BackendDecisionSettings},
+    site::policy::{HostAssessment, HostObservedPolicy},
+};
+use eew_capture::ImmutableObjectWriter;
+use eew_core::{
+    Clock, ClockReading, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DecisionAction, DecisionBasis,
+    DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer, DecisionLifecycleRecord,
+};
+use eew_domain::{ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp};
+use eew_protocol::{BackendMode, ProductEnvelope};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+
+const UPSTREAM_PENDING: u8 = 0;
+const UPSTREAM_CLOSED: u8 = 1;
+const UPSTREAM_LOST: u8 = 2;
+const DIRECTORY: &str = "regional-observed-policy";
+pub(super) const MAX_CUTS: usize = 512;
+pub(super) const MAX_OBJECT: usize = 4 * 1024 * 1024;
+pub(super) const MAX_CONTENT: usize = 4096;
+pub(super) const MAX_PUBLICATION: usize = 64 * 1024 * 1024;
+
+pub(super) fn digest(bytes: &[u8]) -> ContentHash {
+    ContentHash::from_bytes(Sha256::digest(bytes).into())
+}
+
+pub(super) struct Publication {
+    pub(super) root: PathBuf,
+    content: PathBuf,
+    known: BTreeSet<ContentHash>,
+    pub(super) bytes: usize,
+    minimum_free: u64,
+}
+impl Publication {
+    pub(super) fn new(root: &Path, directory: &str, minimum_free: u64) -> Result<Self> {
+        let root = root.join(directory);
+        fs::create_dir(&root)?;
+        let content = root.join("content");
+        fs::create_dir(&content)?;
+        Ok(Self {
+            root,
+            content,
+            known: BTreeSet::new(),
+            bytes: 0,
+            minimum_free,
+        })
+    }
+    pub(super) fn write(&mut self, name: &str, data: &[u8], content: bool) -> Result<()> {
+        let next = self
+            .bytes
+            .checked_add(data.len())
+            .context("policy publication overflow")?;
+        ensure!(
+            data.len() <= MAX_OBJECT && next <= MAX_PUBLICATION,
+            "policy publication byte limit"
+        );
+        ensure!(
+            fs4::available_space(&self.root)?
+                >= self.minimum_free.saturating_add(u64::try_from(data.len())?),
+            "policy free space floor"
+        );
+        let mut object =
+            ImmutableObjectWriter::create(if content { &self.content } else { &self.root }, name)?;
+        object.write(data)?;
+        object.promote()?;
+        self.bytes = next;
+        Ok(())
+    }
+    pub(super) fn retain(&mut self, data: &[u8]) -> Result<ContentHash> {
+        ensure!(data.len() <= MAX_OBJECT, "policy content byte limit");
+        let id = digest(data);
+        let name = format!("{id}.bin");
+        if self.known.contains(&id) {
+            let path = self.content.join(name);
+            ensure!(
+                fs::symlink_metadata(&path)?.is_file() && read_bounded(&path, MAX_OBJECT)? == data,
+                "policy content differs"
+            );
+        } else {
+            ensure!(self.known.len() < MAX_CONTENT, "policy content count limit");
+            self.write(&name, data, true)?;
+            self.known.insert(id);
+        }
+        Ok(id)
+    }
+}
+
+struct Worker {
+    publication: Publication,
+    policy: HostObservedPolicy,
+    decisions: BackendDecision,
+    clock: Arc<AuthorityClock>,
+    authority: String,
+    ordinal: usize,
+    previous: Option<String>,
+    last_parent: Option<ContentHash>,
+    revisions: usize,
+    processed_batches: u64,
+    terminal: Arc<AtomicU8>,
+    status: Arc<derived::Status>,
+}
+struct PolicyOrigin<'a> {
+    authority: &'a str,
+    original: &'a [u8],
+    started: ClockReading,
+    software: ContentHash,
+}
+
+impl Worker {
+    fn open(
+        root: &Path,
+        minimum_free: u64,
+        policy: HostObservedPolicy,
+        origin: PolicyOrigin<'_>,
+        clock: Arc<AuthorityClock>,
+        status: Arc<derived::Status>,
+    ) -> Result<(Self, Value)> {
+        let PolicyOrigin {
+            authority,
+            original,
+            started,
+            software,
+        } = origin;
+        let mut publication = Publication::new(root, DIRECTORY, minimum_free)?;
+        let config = publication.retain(original)?;
+        ensure!(
+            publication.retain(&serde_json::to_vec(policy.profile())?)? == policy.policy_sha256()
+                && publication.retain(&serde_json::to_vec(policy.site())?)?
+                    == policy.target().snapshot_sha256,
+            "policy configuration identity differs"
+        );
+        let epoch = digest(&serde_json::to_vec(&(
+            "finite-regional-observed-policy/1",
+            authority,
+            config,
+            started,
+        ))?);
+        let decisions = BackendDecision::open_or_create(
+            publication.root.join("decisions"),
+            BackendDecisionSettings {
+                evidence_class: EvidenceClass::ComponentOnly,
+                producer: DecisionLifecycleProducer {
+                    software_sha256: software,
+                    configuration_sha256: config,
+                },
+                max_decisions: 64,
+                max_targets: 1,
+                max_evidence_refs: 2,
+                max_event_refs: 1,
+                max_commits: 1024,
+                max_storage_bytes: 32 * 1024 * 1024,
+            },
+            digest(&serde_json::to_vec(&(
+                "finite-regional-observed-owner/1",
+                authority,
+                epoch,
+            ))?),
+            epoch,
+            clock.clone(),
+        )?;
+        let declaration = json!({"schema_version":"eew.development-regional.observed-policy/1","authority":authority,
+            "original_config_sha256":config.to_hex(),"registration_sha256":decisions.registration_sha256().to_hex(),
+            "started_at":started,"warning_capability":false,"maximum_cuts":MAX_CUTS,"maximum_object_bytes":MAX_OBJECT,
+            "maximum_content_objects":MAX_CONTENT,"maximum_publication_bytes":MAX_PUBLICATION});
+        publication.write(
+            "declaration.json",
+            &serde_json::to_vec(&declaration)?,
+            false,
+        )?;
+        let worker = Worker {
+            policy,
+            publication,
+            decisions,
+            clock,
+            authority: authority.to_owned(),
+            ordinal: 0,
+            previous: None,
+            last_parent: None,
+            revisions: 0,
+            processed_batches: 0,
+            terminal: Arc::new(AtomicU8::new(UPSTREAM_PENDING)),
+            status,
+        };
+        Ok((worker, declaration))
+    }
+
+    fn live(&self) -> Option<&DecisionLifecycleRecord> {
+        self.decisions
+            .records()
+            .find(|record| !record.state.is_terminal())
+    }
+    fn upstream_lost(&self) -> bool {
+        self.terminal.load(Ordering::Acquire) == UPSTREAM_LOST
+            || self.status.failure().is_some()
+            || self.clock.authority.failure().is_some()
+    }
+    fn due(&self, at: ClockReading) -> bool {
+        self.live()
+            .is_some_and(|record| record.expires_at_monotonic <= at.monotonic)
+    }
+    fn cut(
+        &mut self,
+        trigger: &str,
+        parents: &[ProductEnvelope],
+        admitted: Option<ClockReading>,
+    ) -> Result<bool> {
+        ensure!(self.ordinal < MAX_CUTS, "policy cut limit");
+        let reading = self.clock.now()?;
+        ensure!(
+            admitted.is_none_or(|at| at.monotonic <= reading.monotonic),
+            "policy admission clock moved backwards"
+        );
+        let (reference, evaluation) = self.policy.assess(parents, reading)?;
+        let reference_hash = self.publication.retain(&serde_json::to_vec(&reference)?)?;
+        ensure!(
+            reference_hash == evaluation.reference_payload_sha256,
+            "policy reference identity differs"
+        );
+        let mut evidence = vec![reference_hash];
+        if let Some(id) = evaluation.parent_payload_sha256 {
+            let mut found = false;
+            for parent in parents {
+                let bytes = serde_json::to_vec(&parent.payload)?;
+                if digest(&bytes) == id {
+                    self.publication.retain(&bytes)?;
+                    found = true;
+                    break;
+                }
+            }
+            ensure!(found, "policy original grid missing");
+            evidence.push(id);
+        }
+        evidence.sort_unstable();
+        evidence.dedup();
+        let evaluation_hash = self.publication.retain(&serde_json::to_vec(&evaluation)?)?;
+        let basis = DecisionBasis {
+            policy_class: self.policy.profile().policy_class,
+            policy_sha256: self.policy.policy_sha256(),
+            evaluation_sha256: evaluation_hash,
+            targets: vec![self.policy.target()],
+            evidence_refs: evidence,
+            event_refs: vec![],
+        };
+        let live = self.live().cloned();
+        let level = self
+            .policy
+            .profile()
+            .level_for(evaluation.score.value, live.as_ref().map(|r| r.level));
+        let changed = evaluation.parent_payload_sha256 != self.last_parent;
+        if trigger == "grid" && self.upstream_lost() {
+            return Ok(false);
+        }
+        let (decision_check_clock, acknowledgement_observed_clock, revisions) =
+            acknowledged(&mut self.decisions, self.clock.as_ref(), |at| {
+                command(at, &evaluation, live.as_ref(), basis, level, changed)
+            })?;
+        // A previous episode can expire while this grid's evidence is on disk.
+        // Publish that acknowledgement first, then reassess the still-unconsumed grid.
+        let retry_grid = trigger == "grid"
+            && changed
+            && revisions.iter().any(|r| r.action == DecisionAction::Expire);
+        if trigger != "lease_expiry" && !retry_grid {
+            self.last_parent = evaluation.parent_payload_sha256;
+        }
+        let view = self.decisions.view(BackendMode::LiveShadow)?;
+        ensure!(
+            view.data.is_some(),
+            "policy checkpoint exceeds publication bound"
+        );
+        let ordinal = self.ordinal + 1;
+        let bytes = serde_json::to_vec(&json!({
+            "schema_version":"eew.development-regional.observed-policy-cut/2","authority":self.authority,
+            "ordinal":ordinal,"previous_cut_sha256":self.previous,"trigger":trigger,
+            "grid_admission_clock":admitted,"evaluation_clock":reading,"policy_sha256":self.policy.policy_sha256().to_hex(),
+            "decision_check_clock":decision_check_clock,"acknowledgement_observed_clock":acknowledgement_observed_clock,
+            "evaluation_sha256":evaluation_hash.to_hex(),"reference_payload_sha256":reference_hash.to_hex(),
+            "decision_view":view,"decision_revisions":revisions,"warning_capability":false
+        }))?;
+        self.publication
+            .write(&format!("cut-{ordinal:08}.json"), &bytes, false)?;
+        self.previous = Some(digest(&bytes).to_hex());
+        self.ordinal = ordinal;
+        self.revisions += revisions.len();
+        Ok(retry_grid)
+    }
+    fn process(
+        &mut self,
+        inputs: &mpsc::Receiver<derived::Batch<Vec<ProductEnvelope>>>,
+    ) -> Result<&'static str> {
+        loop {
+            let at = self.clock.now()?;
+            if self.due(at) {
+                self.cut("lease_expiry", &[], None)?;
+            }
+            if self.upstream_lost() {
+                self.cut("upstream_lost", &[], None)?;
+                return Ok("upstream_lost");
+            }
+            // The coordinator sets the terminal reason after the upstream writer
+            // finishes. Drain accepted FIFO work before publishing a normal closure.
+            match inputs.recv_timeout(Duration::from_millis(10)) {
+                Ok(batch) => {
+                    if self.cut("grid", &batch.work, Some(batch.offered_at))?
+                        && !self.upstream_lost()
+                    {
+                        self.cut("grid", &batch.work, Some(batch.offered_at))?;
+                    }
+                    self.processed_batches += 1;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let trigger = if self.terminal.load(Ordering::Acquire) == UPSTREAM_CLOSED {
+                        "upstream_closed"
+                    } else {
+                        "upstream_lost"
+                    };
+                    self.cut(trigger, &[], None)?;
+                    return Ok(trigger);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn acknowledged(
+    decisions: &mut BackendDecision,
+    clock: &dyn Clock,
+    prepare: impl FnOnce(ClockReading) -> Option<DecisionLifecycleCommand>,
+) -> Result<(
+    ClockReading,
+    Option<ClockReading>,
+    Vec<DecisionLifecycleRecord>,
+)> {
+    let mut checked = None;
+    let submitted = decisions.submit_measured(|at| {
+        checked = Some(at);
+        prepare(at)
+    })?;
+    let checked = checked.context("policy decision clock unavailable")?;
+    if !submitted {
+        return Ok((checked, None, Vec::new()));
+    }
+    let deadline = Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
+    loop {
+        if let Some(receipt) = decisions.poll()? {
+            return Ok((checked, Some(clock.now()?), receipt.revisions));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "policy acknowledgement outcome unknown"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn command(
+    at: ClockReading,
+    evaluation: &HostAssessment,
+    live: Option<&DecisionLifecycleRecord>,
+    basis: DecisionBasis,
+    level: Option<u16>,
+    changed: bool,
+) -> Option<DecisionLifecycleCommand> {
+    policy_command(
+        at,
+        evaluation.evaluated_at,
+        evaluation
+            .valid_until_monotonic
+            .zip(evaluation.valid_until_utc_nanos),
+        live,
+        basis,
+        level,
+        changed,
+    )
+}
+
+pub(super) fn policy_command(
+    at: ClockReading,
+    evaluated_at: ClockReading,
+    deadline: Option<(MonotonicTimestamp, i64)>,
+    live: Option<&DecisionLifecycleRecord>,
+    basis: DecisionBasis,
+    level: Option<u16>,
+    changed: bool,
+) -> Option<DecisionLifecycleCommand> {
+    if live.is_some_and(|r| at.monotonic >= r.expires_at_monotonic) {
+        return Some(DecisionLifecycleCommand::ExpireDue);
+    }
+    let lease = deadline
+        .and_then(|(mono, utc)| {
+            if at.utc < evaluated_at.utc || at.monotonic < evaluated_at.monotonic {
+                return None;
+            }
+            let monotonic_remaining = mono.nanos().checked_sub(at.monotonic.nanos())?;
+            let utc_remaining = u64::try_from(utc.checked_sub(at.utc.utc().unix_nanos())?).ok()?;
+            Some(monotonic_remaining.min(utc_remaining))
+        })
+        .filter(|n| *n > 0);
+    let Some((level, nanos)) = level.zip(lease) else {
+        return live.map(|r| DecisionLifecycleCommand::Cancel {
+            expected: r.identity,
+            basis,
+        });
+    };
+    if !changed {
+        return None;
+    }
+    let draft = DecisionDraft {
+        basis,
+        level,
+        lease: DurationNanos::from_nanos(nanos),
+    };
+    Some(match live {
+        None => DecisionLifecycleCommand::Issue(draft),
+        Some(r) => DecisionLifecycleCommand::Revise {
+            expected: r.identity,
+            action: match level.cmp(&r.level) {
+                std::cmp::Ordering::Greater => DecisionAction::Escalate,
+                std::cmp::Ordering::Less => DecisionAction::Downgrade,
+                std::cmp::Ordering::Equal => DecisionAction::Update,
+            },
+            draft,
+        },
+    })
+}
+
+pub(super) struct Run {
+    pub dispatch: nowcast::Dispatch,
+    terminal: Arc<AtomicU8>,
+    done: oneshot::Receiver<Value>,
+    pub declaration: Value,
+}
+impl Run {
+    pub fn start(
+        root: &Path,
+        minimum_free: u64,
+        authority: &str,
+        original: &[u8],
+        policy: HostObservedPolicy,
+        started: ClockReading,
+        clock: Arc<AuthorityClock>,
+    ) -> Result<Self> {
+        let (dispatch, inputs) = derived::Dispatch::channel("observed-policy", clock.clone());
+        let origin = PolicyOrigin {
+            authority,
+            original,
+            started,
+            software: crate::current_binary_hash()?,
+        };
+        let (mut worker, declaration) = Worker::open(
+            root,
+            minimum_free,
+            policy,
+            origin,
+            clock,
+            dispatch.status.clone(),
+        )?;
+        let terminal = worker.terminal.clone();
+        worker.cut("started", &[], None)?;
+        let (send, done) = oneshot::channel();
+        thread::Builder::new()
+            .name("eew-regional-observed-policy".into())
+            .spawn(move || {
+                let outcome = worker.process(&inputs);
+                if let Err(error) = &outcome {
+                    worker.status.fail(error.to_string());
+                }
+                let end = outcome.unwrap_or("unconfirmed");
+                let summary = json!({
+                    "terminal": end, "failure": worker.status.failure(),
+                    "cuts": worker.ordinal, "decision_revisions": worker.revisions,
+                    "processed_batches": worker.processed_batches,
+                    "last_cut_sha256": worker.previous, "publication_bytes": worker.publication.bytes,
+                    "warning_capability": false
+                });
+                send.send(summary).unwrap_or(());
+            })?;
+        Ok(Self {
+            dispatch,
+            terminal,
+            done,
+            declaration,
+        })
+    }
+    pub async fn finish(self, closed: bool) -> Value {
+        self.terminal.store(
+            if closed {
+                UPSTREAM_CLOSED
+            } else {
+                UPSTREAM_LOST
+            },
+            Ordering::Release,
+        );
+        let (accepted, refused) = self.dispatch.counts();
+        drop(self.dispatch);
+        match tokio::time::timeout(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, self.done).await {
+            Ok(Ok(mut summary)) => {
+                summary["accepted_batches"] = json!(accepted);
+                summary["refused_batches"] = json!(refused);
+                summary["unprocessed_accepted_batches"] = json!(
+                    summary["processed_batches"]
+                        .as_u64()
+                        .map(|n| accepted.saturating_sub(n))
+                );
+                summary
+            }
+            _ => {
+                json!({"terminal":"unconfirmed","failure":"policy completion outcome unknown","warning_capability":false})
+            }
+        }
+    }
+}

@@ -6,11 +6,25 @@ This is an advanced development workflow for a **permitted provider**, not the
 default app launch. Start with the [offline demo](getting-started.md) if you just
 want to explore ShakeMon.
 
+For existing local SeedLink captures, use the network-free
+[recorded regional ingress](reference/recorded-regional-ingress.md) to exercise
+multiple connection subscriptions and station-owned processing. Its explicitly
+authored processing clocks do not establish live latency or continuous operation.
+
+The explicit [regional provider adapter](reference/development-regional-ingress.md)
+pools compatible enabled finite profiles into one v4 connection per provider and
+dispatches real verified receipts to bounded station workers. It uses pinned local
+metadata and requires new run directories. The separate
+[native working-state option](reference/native-working-state.md) supports explicit
+cold initialization from a pinned finalized predecessor; interrupted tails remain
+unsupported. Neither path has continuous-operation, latency or warning qualification.
+
 ## Choose how far to process a capture
 
 | Mode | Entry point | Requirements / scope |
 | --- | --- | --- |
 | Raw capture | `eewctl provider capture` or `eewd --development-capture` | Enabled schema-4 development profile; finite raw capture |
+| Regional station processing | `eewd --development-regional PRIVATE_DESCRIPTOR` | Compatible finite v4 profiles, original pinned metadata and explicit station assignments |
 | Capture with metadata | `eewd --development-capture` | Also enable development StationXML |
 | Station processing | Add `--development-station-processing` | Pinned metadata and supported /5 processing inputs |
 | Local live-shadow service | `eewd --serve --development-live-shadow` | Finite capture plus metadata; separate from replay |
@@ -33,6 +47,9 @@ actually permitted provider and its terms/retention record, then enable that
 profile. Use a new run directory whose parent already exists outside Git.
 Only exact two-character location and three-character channel data selectors
 are supported, with up to three selectors at one station.
+The schema-4 v4 configuration retains a legacy compact stream/`.D` convention;
+formal v4 SELECT interoperability is not established for that profile. The
+recorded regional consumer uses the FDSN split stream and `.2D`/`.3D` syntax.
 
 ```sh
 cargo run -p eewctl -- --config PRIVATE_CONFIG config validate --json

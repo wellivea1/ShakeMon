@@ -45,7 +45,7 @@ pub(crate) fn products(
     if let Some(config) = envelope_config {
         config.validate().map_err(error)?;
     }
-    let (count, parents) = parents(store, now)?;
+    let (count, parents) = parents(store, now, false)?;
     let per_site_budget = byte_budget / sites.len();
     let mut outputs = Vec::new();
     for site in sites {
@@ -88,6 +88,27 @@ pub(crate) fn products(
     Ok(outputs)
 }
 
+pub(super) fn recorded_direct_product(
+    store: &ProductStore,
+    site: &MonitoredSite,
+    producer: &ProducerIdentity,
+    now: ProtocolTimestamp,
+    position: u64,
+    byte_budget: usize,
+) -> Result<Option<ProductEnvelope>, BackendError> {
+    let (count, parents) = parents(store, now, true)?;
+    product(
+        store,
+        site,
+        producer,
+        now,
+        position,
+        count,
+        &parents,
+        byte_budget,
+    )
+}
+
 /// Reuse the submitted-maximum operator with an already revalidated original
 /// reference. Recovery does not invent reference revisions or payload hashes.
 pub(crate) fn reconstructed_maximum(
@@ -97,7 +118,7 @@ pub(crate) fn reconstructed_maximum(
     now: ProtocolTimestamp,
     position: u64,
 ) -> Result<Option<ProductEnvelope>, BackendError> {
-    let (_, parents) = parents(store, now)?;
+    let (_, parents) = parents(store, now, false)?;
     envelope::product(
         store,
         reference,
@@ -112,17 +133,19 @@ pub(crate) fn reconstructed_maximum(
 fn parents(
     store: &ProductStore,
     now: ProtocolTimestamp,
+    recorded_direct: bool,
 ) -> Result<(usize, Vec<Parent<'_>>), BackendError> {
     let envelopes: Vec<_> = store
         .products()
         .into_iter()
         .filter(|e| {
-            matches!(
-                e.payload_schema_version.as_str(),
-                source_prediction::FIELD_SCHEMA
-                    | source_intensity::FIELD_SCHEMA
-                    | direct_motion::SCHEMA
-            )
+            (recorded_direct && e.payload_schema_version == direct_motion::LIVE_SCHEMA)
+                || matches!(
+                    e.payload_schema_version.as_str(),
+                    source_prediction::FIELD_SCHEMA
+                        | source_intensity::FIELD_SCHEMA
+                        | direct_motion::SCHEMA
+                )
         })
         .filter(|e| {
             e.lifecycle.is_current()
@@ -158,6 +181,7 @@ fn decode(envelope: &ProductEnvelope) -> Option<Input> {
         source_prediction::FIELD_SCHEMA => {
             let f: SourcePredictionField = serde_json::from_value(envelope.payload.clone()).ok()?;
             (f.validate().is_ok()
+                && f.source.live_timing.is_none()
                 && f.product_id == envelope.product_id.as_str()
                 && u64::from(f.revision) == envelope.revision.get())
             .then(|| Input::Source(Box::new(f)))
@@ -169,11 +193,17 @@ fn decode(envelope: &ProductEnvelope) -> Option<Input> {
                 && u64::from(f.revision) == envelope.revision.get())
             .then(|| Input::Mmi(Box::new(f)))
         }
-        direct_motion::SCHEMA => {
+        direct_motion::SCHEMA | direct_motion::LIVE_SCHEMA => {
             let f: DirectMotionNowcast = serde_json::from_value(envelope.payload.clone()).ok()?;
             (f.validate().is_ok()
+                && f.schema_version == envelope.payload_schema_version
                 && f.product_id == envelope.product_id.as_str()
                 && f.revision == envelope.revision.get()
+                && (f.live_timing.is_none()
+                    || (envelope.product_kind == ProductKind::GroundMotionGrid
+                        && envelope.created_utc.unix_nanos() == f.available_at_unix_nanos
+                        && f.configuration_sha256
+                            == envelope.producer.configuration_sha256.to_hex()))
                 && envelope
                     .expiry_utc
                     .is_some_and(|t| t.unix_nanos() == f.expiry_unix_nanos))
@@ -310,6 +340,35 @@ fn envelope(
         .transpose()?;
     envelope.validate().map_err(error)?;
     Ok(envelope)
+}
+
+/// Evaluate one authentic live grid with the same nominal-site operator used by replay.
+pub(super) fn host_direct_track(
+    envelope: &ProductEnvelope,
+    point: &GeoPoint,
+    now: i64,
+) -> Result<(MotionTrack, Box<DirectMotionNowcast>), BackendError> {
+    if envelope.payload_schema_version != direct_motion::LIVE_SCHEMA
+        || !envelope.lifecycle.is_current()
+    {
+        return Err(error(
+            "host observed input requires a current original live grid",
+        ));
+    }
+    envelope.validate().map_err(error)?;
+    let parent = Parent {
+        envelope,
+        input: decode(envelope),
+        hash: format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(error)?)
+        ),
+    };
+    let result = track(&parent, point, now)?;
+    let Some(Input::Direct(frame)) = parent.input else {
+        return Err(error("invalid original direct-motion grid"));
+    };
+    Ok((result, frame))
 }
 
 fn track(parent: &Parent<'_>, point: &GeoPoint, now: i64) -> Result<MotionTrack, BackendError> {

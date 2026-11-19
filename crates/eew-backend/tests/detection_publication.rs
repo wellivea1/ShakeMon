@@ -409,6 +409,7 @@ fn write_system_source_session(
                 model: VelocityModel::new("authored-system/1", 6.0, 3.5, 0.1)?,
                 grid: Grid::new("authored-system", 33.5, 34.5, -118.5, -117.5, 21, 21)?,
                 fixed_depth_km: 10.0,
+                additional_depths_km: Vec::new(),
                 residual_tolerance_s: 0.3,
                 minimum_stations: 4,
                 maximum_hypotheses: 4,
@@ -416,6 +417,7 @@ fn write_system_source_session(
                 maximum_distance_km: 200.0,
                 refinement_rounds: 3,
                 maximum_evaluations: 2_000_000,
+                search_strategy: eew_source::SearchStrategy::CoarseConsensusV1,
             },
             availability_delay_nanos: 0,
             observation_window_nanos: 30_000_000_000,
@@ -1902,6 +1904,7 @@ fn compensated_backend_consumes_retained_natural_contexts() -> Result<(), Box<dy
                         5,
                     )?,
                     fixed_depth_km: 10.0,
+                    additional_depths_km: Vec::new(),
                     residual_tolerance_s: 0.3,
                     minimum_stations: 4,
                     maximum_hypotheses: 4,
@@ -1909,6 +1912,7 @@ fn compensated_backend_consumes_retained_natural_contexts() -> Result<(), Box<dy
                     maximum_distance_km: 500.0,
                     refinement_rounds: 1,
                     maximum_evaluations: 100_000,
+                    search_strategy: eew_source::SearchStrategy::CoarseConsensusV1,
                 },
                 availability_delay_nanos: 0,
                 observation_window_nanos: 900_000_000_000,
@@ -2400,16 +2404,23 @@ fn coincident_development_keeps_three_station_support_and_original_assessments()
 fn live_source_consumes_actual_station_picks_metadata_and_finite_withdrawals()
 -> Result<(), Box<dyn Error>> {
     use eew_products::source_v2::SourceRevisionV2;
-    for indeterminate in [false, true] {
+    use eew_source::SearchStrategy::{CoarseConsensusV1, RefineSeedBeamV1};
+    let mut legacy_assumed_p_hash = None;
+    for (indeterminate, strategy) in [
+        (false, CoarseConsensusV1),
+        (true, CoarseConsensusV1),
+        (true, RefineSeedBeamV1),
+    ] {
         let scratch = Scratch::new("live-source-station-picks")?;
         let path = write_system_source_session(&scratch, indeterminate)?;
         let mut session = eew_backend::historical::verify_file_path(&path)?;
-        let config = session
+        let mut config = session
             .descriptor()
             .system_source_development
             .as_ref()
             .ok_or("source config")?
             .clone();
+        config.source.fitting.search_strategy = strategy;
         let bytes = serde_json::to_vec_pretty(&config)?;
         let archive = eew_backend::read_session(&mut session)?;
         let run=||->Result<(Vec<eew_protocol::ProductEnvelope>,eew_backend::live_station::DevelopmentStationProcessor),Box<dyn Error>> {
@@ -2421,6 +2432,15 @@ fn live_source_consumes_actual_station_picks_metadata_and_finite_withdrawals()
         };
         let (products, processor) = run()?;
         let summary = processor.source_summary().ok_or("source summary")?;
+        assert_eq!(summary.config.source.fitting.search_strategy, strategy);
+        if indeterminate && strategy == CoarseConsensusV1 {
+            legacy_assumed_p_hash = Some(summary.configuration_sha256.clone());
+        } else if strategy == RefineSeedBeamV1 {
+            assert_ne!(
+                Some(&summary.configuration_sha256),
+                legacy_assumed_p_hash.as_ref()
+            );
+        }
         assert!(summary.source.admitted_observations >= 4, "{summary:?}");
         assert!(summary.source.births > 0, "{summary:?}");
         if !indeterminate {
@@ -2574,6 +2594,175 @@ fn live_source_expiry_uses_monotonic_time_across_backwards_utc() -> Result<(), B
         p.product_kind,
         ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
     )));
+    Ok(())
+}
+
+#[test]
+fn live_source_work_refusal_keeps_independent_motion_running() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("source-work-refusal-independent-motion")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let mut config = session
+        .descriptor()
+        .system_source_development
+        .as_ref()
+        .ok_or("source config")?
+        .clone();
+    config.source.maximum_total_evaluations = 1;
+    let bytes = serde_json::to_vec(&config)?;
+    let archive = eew_backend::read_session(&mut session)?;
+    let nowcast = serde_json::to_vec(&eew_products::direct_motion::NowcastConfig {
+        grid: eew_products::grid::Grid::new(
+            "authored.source-refusal.grid",
+            33.9,
+            34.1,
+            -118.1,
+            -117.9,
+            2,
+            2,
+        )?,
+        radius_km: 60.0,
+        decay_exponent: 1.2,
+        extrapolation_radius_km: 5.0,
+        maximum_data_age_nanos: 60_000_000_000,
+    })?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    processor.enable_motion(
+        "authored.motion-source-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    processor.enable_direct_nowcast(&nowcast)?;
+    processor.enable_source(
+        &bytes,
+        "authored.source-work-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    let products =
+        deadline_station_products(archive.normalized(), &mut processor, ORIGIN_NANOS, false)?;
+    assert!(processor.summary().failure.is_none());
+    assert_eq!(
+        processor.summary().records_consumed,
+        u64::try_from(archive.normalized().len())?
+    );
+    let motion = processor.motion_summary().ok_or("motion summary")?;
+    assert!(motion.pga_available > 0 && motion.pgv_available > 0);
+    let direct = processor.nowcast_summary().ok_or("direct summary")?;
+    assert!(
+        direct.window_products > 0
+            && direct.pga_supported_cells > 0
+            && direct.pgv_supported_cells > 0
+    );
+    let source = processor.source_summary().ok_or("source summary")?;
+    assert!(!source.source.enabled);
+    assert!(
+        source
+            .source
+            .qualification
+            .as_ref()
+            .is_some_and(|q| q.contains("capacity"))
+    );
+    assert_eq!(source.active_hypotheses, 0);
+    assert!(
+        products
+            .iter()
+            .any(|p| p.product_kind == ProductKind::StationGroundMotion
+                && p.lifecycle == eew_protocol::Lifecycle::Active)
+    );
+    let mut latest = std::collections::BTreeMap::new();
+    for product in &products {
+        if matches!(
+            product.product_kind,
+            ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
+        ) {
+            latest.insert(product.product_id.clone(), product);
+        }
+    }
+    assert!(latest.values().all(|p| !p.lifecycle.is_current()));
+    let mut baseline =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    baseline.enable_motion(
+        "authored.motion-source-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    baseline.enable_direct_nowcast(&nowcast)?;
+    let baseline =
+        deadline_station_products(archive.normalized(), &mut baseline, ORIGIN_NANOS, false)?;
+    let independent = |p: &&eew_protocol::ProductEnvelope| {
+        matches!(
+            p.product_kind,
+            ProductKind::StationGroundMotion | ProductKind::GroundMotionGrid
+        )
+    };
+    assert_eq!(
+        products.iter().filter(independent).collect::<Vec<_>>(),
+        baseline.iter().filter(independent).collect::<Vec<_>>()
+    );
+    exercise_live_station_bridge(
+        archive.normalized(),
+        processor.summary(),
+        &products,
+        Some(motion),
+        Some(direct),
+        Some(source),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn live_source_authority_clock_failure_is_not_a_local_resource_refusal()
+-> Result<(), Box<dyn Error>> {
+    struct FailedClock;
+    impl eew_core::Clock for FailedClock {
+        fn now(&self) -> Result<eew_core::ClockReading, eew_core::ClockError> {
+            Err(eew_core::ClockError::Overflow)
+        }
+    }
+    let scratch = Scratch::new("source-authority-clock-global")?;
+    let path = write_system_source_session(&scratch, true)?;
+    let mut session = eew_backend::historical::verify_file_path(&path)?;
+    let bytes = serde_json::to_vec(
+        session
+            .descriptor()
+            .system_source_development
+            .as_ref()
+            .ok_or("source config")?,
+    )?;
+    let archive = eew_backend::read_session(&mut session)?;
+    let mut processor =
+        eew_backend::live_station::DevelopmentStationProcessor::new(service()?.producer().clone())?;
+    processor.enable_motion(
+        "authored.motion-clock-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    processor.enable_source(
+        &bytes,
+        "authored.source-clock-refusal",
+        UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+    )?;
+    assert!(
+        processor
+            .ingest(
+                archive.normalized().first().ok_or("normalized input")?,
+                &FailedClock
+            )
+            .is_err()
+    );
+    assert!(processor.summary().failure.is_some());
+    assert!(
+        processor
+            .source_summary()
+            .ok_or("source summary")?
+            .source
+            .enabled
+    );
+    let now = eew_core::ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+            ORIGIN_NANOS + 40_000_000_000,
+        )?),
+        eew_domain::MonotonicTimestamp::from_nanos(40_000_000_000),
+    );
+    assert!(processor.advance(&now).is_err());
     Ok(())
 }
 
@@ -2732,6 +2921,65 @@ fn live_source_saved_site_arrivals_use_actual_pipeline_and_deletion_preserves_na
     assert!(backend.store().get(&reference_id).is_none());
     assert!(!serde_json::to_string(&backend.snapshot())?.contains(site.site_id.as_str()));
     assert!(backend.poll_development_live_station()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn historical_system_source_consumes_the_opt_in_search_profile() -> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("system-source-search-profile")?;
+    let path = write_system_source_session(&scratch, false)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor
+        .system_source_development
+        .as_mut()
+        .ok_or("source config")?
+        .source
+        .fitting
+        .search_strategy = eew_source::SearchStrategy::RefineSeedBeamV1;
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    seek_to(&mut backend, &epoch, 49_000_000_000)?;
+    let products = backend.store().products();
+    let session = products
+        .iter()
+        .find(|product| product.product_kind == ProductKind::HistoricalSession)
+        .ok_or("session summary")?;
+    let summary = &session.payload["system_source_development"];
+    assert!(
+        summary["system_onsets"]["s_assessments"]
+            .as_u64()
+            .ok_or("S count")?
+            >= 4
+    );
+    assert_eq!(summary["system_onsets"]["indeterminate_assumed_p"], 0);
+    assert!(
+        summary["configuration_sha256"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64)
+    );
+    assert!(
+        products
+            .iter()
+            .any(|product| product.product_kind == ProductKind::SourceRevision)
+    );
+    for hypothesis in products
+        .iter()
+        .filter(|product| product.product_kind == ProductKind::EventHypothesis)
+    {
+        assert_eq!(
+            hypothesis.payload["observation_basis"],
+            "unselected_system_phase_pick"
+        );
+        for input in hypothesis.payload["input_provenance"]
+            .as_array()
+            .ok_or("provenance")?
+        {
+            assert_eq!(input["original_phase_assessment"], "s");
+            assert_eq!(input["phase_used"], "S");
+            assert_eq!(input["phase_assumed"], false);
+        }
+    }
     Ok(())
 }
 

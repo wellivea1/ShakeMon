@@ -48,6 +48,7 @@ pub struct Focus {
 /// Presentation-only choices for one scientific scene build.
 #[derive(Clone, Copy)]
 pub struct SceneOptions<'a> {
+    pub cell_edges: bool,
     pub measure: Measure,
     pub layers: &'a LayerSet,
     pub pinned: Option<(u32, u32)>,
@@ -119,19 +120,108 @@ pub fn fitted_camera(
 /// original motion positions. Padding is only camera whitespace, never a
 /// product grid, support radius or measured position uncertainty.
 pub(crate) fn map_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, CameraError> {
-    if let Some(grid) = projected.grid() {
-        return GeographicBounds::from_grid(grid).map(Some);
+    let native = native_bounds(projected)?;
+    let Some(review) = projected.jma_bulletin() else {
+        return Ok(native);
+    };
+    let (mut south, mut north, mut west, mut east) = review.bounds;
+    if let Some((_, point)) = projected.catalogue_map_origin() {
+        south = south.min(point.latitude_deg());
+        north = north.max(point.latitude_deg());
+        west = west.min(point.longitude_deg());
+        east = east.max(point.longitude_deg());
     }
-    let mut locations = projected
-        .station_motion()
+    let dy = ((north - south) * 0.04).max(0.05);
+    let dx = ((east - west) * 0.04).max(0.05);
+    // Leave the southernmost reported sites above the map notices in the fitted view.
+    let notice_padding = ((north - south) * 0.14).max(dy);
+    south = (south - notice_padding).max(-REGIONAL_LATITUDE_LIMIT_DEG);
+    north = (north + dy).min(REGIONAL_LATITUDE_LIMIT_DEG);
+    west = (west - dx).max(-180.0);
+    east = (east + dx).min(180.0);
+    if let Some(existing) = native {
+        south = south.min(existing.south_deg());
+        north = north.max(existing.north_deg());
+        east = east.max(existing.east_deg());
+        west = west.min(existing.west_deg());
+    }
+    GeographicBounds::new(south, north, west, east).map(Some)
+}
+
+fn native_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, CameraError> {
+    if projected.map_source.is_some()
+        && let Some(field) = projected
+            .map_prediction(Measure::Pga)
+            .or_else(|| projected.map_prediction(Measure::Pgv))
+    {
+        return GeographicBounds::from_grid(&field.config.grid).map(Some);
+    }
+    let mut grids = projected.map_grids();
+    let field = grids.next().map(GeographicBounds::from_grid).transpose()?;
+    let mut points = projected
+        .stations()
         .iter()
-        .filter_map(|p| p.payload.location);
-    let Some(first) = locations.next() else {
+        .map(|s| s.location)
+        .chain(
+            projected
+                .station_motion()
+                .iter()
+                .filter_map(|s| s.payload.location),
+        )
+        .chain(projected.hypocenter().copied())
+        .chain(projected.patches().iter().map(|p| p.center))
+        .chain(
+            projected
+                .source_estimates()
+                .iter()
+                .filter_map(|s| s.geometry.hypocenter().copied()),
+        );
+    let (mut south, mut north, mut west, mut east) = if let Some(bounds) = field {
+        (
+            bounds.south_deg(),
+            bounds.north_deg(),
+            bounds.west_deg(),
+            bounds.east_deg(),
+        )
+    } else if let Some(first) = points.next() {
+        (
+            first.latitude_deg(),
+            first.latitude_deg(),
+            first.longitude_deg(),
+            first.longitude_deg(),
+        )
+    } else if projected.jma_bulletin().is_none()
+        && let Some((_, origin)) = projected.catalogue_map_origin()
+    {
+        // This is geographic orientation for one isolated catalogue point.
+        // No scientific cell, support radius or inferred source is created.
+        let lat = origin.latitude_deg();
+        let lon = origin.longitude_deg();
+        if lat.abs() > REGIONAL_LATITUDE_LIMIT_DEG {
+            return Err(CameraError::HighLatitudeUnsupported);
+        }
+        let half_span = 8.0;
+        return GeographicBounds::new(
+            (lat - half_span).max(-REGIONAL_LATITUDE_LIMIT_DEG),
+            (lat + half_span).min(REGIONAL_LATITUDE_LIMIT_DEG),
+            (lon - half_span).max(-180.0),
+            (lon + half_span).min(180.0),
+        )
+        .map(Some);
+    } else {
         return Ok(None);
     };
-    let (mut south, mut north) = (first.latitude_deg(), first.latitude_deg());
-    let (mut west, mut east) = (first.longitude_deg(), first.longitude_deg());
-    for point in locations {
+    for grid in grids {
+        let bounds = GeographicBounds::from_grid(grid)?;
+        south = south.min(bounds.south_deg());
+        north = north.max(bounds.north_deg());
+        west = west.min(bounds.west_deg());
+        east = east.max(bounds.east_deg());
+    }
+    if field.is_some() {
+        return GeographicBounds::new(south, north, west, east).map(Some);
+    }
+    for point in points {
         south = south.min(point.latitude_deg());
         north = north.max(point.latitude_deg());
         west = west.min(point.longitude_deg());
@@ -216,7 +306,7 @@ pub fn camera_status_text_with_context(
         |sequence| format!("last camera interaction sequence {}", sequence.get()),
     );
     let basis = if projected.grid().is_some() {
-        "original field extent"
+        "extent of original fields"
     } else {
         "padded original motion positions; no field or spatial support inferred"
     };
@@ -243,10 +333,7 @@ pub fn inspect(
     focus: &Focus,
     measure: Measure,
 ) -> Option<Inspection> {
-    let grid = projected
-        .direct_nowcast(measure)
-        .map(|f| &f.config.grid)
-        .or_else(|| projected.grid())?;
+    let grid = projected.inspection_grid(measure)?;
     let projection = map_projection(projected, camera)?;
     let arrivals = projected.arrival_fields();
     let motions = projected.motions();
@@ -256,7 +343,16 @@ pub fn inspect(
         motions: &motions,
         dominant: projected.dominant()?,
         stations: projected.stations(),
-        hypocenter: projected.hypocenter(),
+        hypocenter: if projected.dominant()
+            == Some(eew_products::ground_motion::ProductKind::SourcePrediction)
+        {
+            projected
+                .map_prediction(measure)
+                .and_then(|f| f.source.geometry.hypocenter())
+                .or_else(|| projected.hypocenter())
+        } else {
+            projected.hypocenter()
+        },
         patches: projected.patches(),
         clock_s,
         scenario: if projected.is_live_shadow() {
@@ -267,7 +363,9 @@ pub fn inspect(
     };
     let mut inspection = probe(&subject, &projection, focus.point, focus.hold)?;
     let clock_s = clock_s.unwrap_or(f64::NAN);
-    if let Some(frame) = projected.direct_nowcast(measure) {
+    if projected.map_prefers_direct()
+        && let Some(frame) = projected.direct_nowcast(measure)
+    {
         use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
         let cell = frame.cells.get(inspection.target.index)?;
         let elapsed = clock_s
@@ -277,7 +375,7 @@ pub fn inspect(
         let expiry_s = (i128::from(frame.expiry_unix_nanos)
             - i128::from(frame.session_start_unix_nanos)) as f64
             / 1e9;
-        let value = if frame.live_timing.is_none() && clock_s >= expiry_s {
+        let value = if frame.live_timing.is_none() && !(elapsed >= 0.0 && clock_s < expiry_s) {
             None
         } else {
             cell.value_si
@@ -333,9 +431,9 @@ pub fn inspect(
             });
         }
     }
-    if let Some(field) = projected.source_prediction(measure) {
+    if let Some(field) = projected.map_prediction(measure) {
         use eew_viz::inspect::{Availability, CellValue, PresentRow, ProvenanceEntry};
-        if projected.direct_nowcasts().is_empty() {
+        if !projected.map_prefers_direct() {
             inspection.qualification = field.qualification.clone();
         }
         let compatible = eew_viz::inspect::same_geometry(grid, &field.config.grid);
@@ -366,7 +464,7 @@ pub fn inspect(
                     support_count: 0,
                     age_s: (clock_s - field.source.generated_time_s).max(0.0),
                     extrapolated: true,
-                    dominant: projected.direct_nowcasts().is_empty(),
+                    dominant: !projected.map_prefers_direct(),
                     qualification: format!(
                         "{}; unavailable {:?}",
                         field.qualification, cell.unavailable_reason
@@ -448,11 +546,14 @@ pub fn build_layers(
     }
     if options.layers.is_on(Layer::Field) {
         let fields = FieldOptions {
+            fill_alpha: eew_viz::fields::MAP_FIELD_ALPHA,
+            show_cell_boundaries: options.cell_edges,
             show_extrapolation: options.layers.is_on(Layer::Extrapolation),
             show_age: options.layers.is_on(Layer::Age),
             ..FieldOptions::default()
         };
-        if let Some(frame) = projected.direct_nowcast(options.measure)
+        if projected.map_prefers_direct()
+            && let Some(frame) = projected.direct_nowcast(options.measure)
             && (clock_s.is_some() || frame.live_timing.is_some())
         {
             push_direct_motion_nowcast(
@@ -462,13 +563,14 @@ pub fn build_layers(
                 clock_s.unwrap_or(0.0),
                 &fields,
             );
-        } else if projected.direct_nowcasts().is_empty()
-            && let Some(field) = projected.source_prediction(options.measure)
+        } else if !projected.map_prefers_direct()
+            && let Some(field) = projected.map_prediction(options.measure)
             && let Some(clock_s) = clock_s
         {
             push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
-        } else if projected.direct_nowcasts().is_empty()
-            && let Some(motion) = projected.dominant_motion()
+        } else if projected.map_source.is_none()
+            && projected.direct_nowcasts().is_empty()
+            && let Some(motion) = projected.legacy_motion_for(options.measure)
         {
             push_ground_motion_grid(&mut surface, &projection, motion, options.measure, &fields);
         }
@@ -548,14 +650,14 @@ pub fn build_layers(
     // chose, and hiding it behind a layer toggle would let the inspector report
     // a cell with nothing on the map pointing at it.
     if let Some((row, column)) = options.pinned
-        && let Some(grid) = projected.grid()
+        && let Some(grid) = projected.inspection_grid(options.measure)
     {
         push_pin(&mut marks, &projection, grid, row, column);
     }
-    if options.layers.is_on(Layer::Graticule) {
+    {
         // Last, and in a corner: the bar states the map's scale and must never
         // be the thing a data mark happens to cover.
-        push_scale_bar(&mut marks, &projection);
+        push_scale_bar(&mut marks, &projection.context_extent());
     }
     ScientificLayers { surface, marks }
 }
@@ -680,7 +782,10 @@ pub fn site_at(
 #[must_use]
 pub fn scale_bar(projected: &Projected, camera: Option<&MapCameraState>) -> Option<ScaleBar> {
     let mut discard = Scene::new(1, 1, neutral::CANVAS);
-    push_scale_bar(&mut discard, &map_projection(projected, camera)?)
+    push_scale_bar(
+        &mut discard,
+        &map_projection(projected, camera)?.context_extent(),
+    )
 }
 
 /// Hit-test the exact original motion observation, using its admitted location
@@ -783,9 +888,49 @@ mod tests {
     };
     use crate::projection::{Projected, bundled_for_tests, bundled_with_site_for_tests};
     use eew_viz::{
-        fields::FIELD_ALPHA, layers::LayerSet, layout::Rect, ramp::Measure, raster::Command,
+        fields::MAP_FIELD_ALPHA, layers::LayerSet, layout::Rect, ramp::Measure, raster::Command,
         tokens::neutral,
     };
+
+    #[test]
+    fn the_initial_station_only_demo_has_markers_without_a_grid() {
+        let projected =
+            Projected::from_envelopes(&crate::projection::bundled_envelopes_for_tests(0));
+        assert!(projected.grid().is_none());
+        assert!(!projected.stations().is_empty());
+        let viewport = Rect::new(72.0, 100.0, 900.0, 600.0);
+        let camera = fitted_camera(&projected, viewport, 1.0)
+            .unwrap()
+            .expect("station extent");
+        let scene = build_layers(
+            &projected,
+            Some(&camera),
+            viewport,
+            Some(0.0),
+            SceneOptions {
+                cell_edges: true,
+                measure: Measure::Pga,
+                layers: &LayerSet::default(),
+                pinned: None,
+                selected_site_id: None,
+                selected_motion_id: None,
+            },
+        );
+        assert!(
+            !scene
+                .surface()
+                .commands()
+                .iter()
+                .any(|c| matches!(c, Command::FieldCell { .. }))
+        );
+        assert!(
+            scene
+                .marks()
+                .commands()
+                .iter()
+                .any(|c| matches!(c, Command::Disc { .. }))
+        );
+    }
 
     #[test]
     fn missing_replay_clock_cannot_draw_time_dependent_fronts_bands_or_rupture() {
@@ -795,6 +940,7 @@ mod tests {
         let camera = fitted_camera(&projected, viewport, 1.0).unwrap().unwrap();
         let enabled = LayerSet::default();
         let options = SceneOptions {
+            cell_edges: true,
             measure: Measure::Pga,
             layers: &enabled,
             pinned: None,
@@ -857,6 +1003,7 @@ mod tests {
             viewport,
             0.0,
             SceneOptions {
+                cell_edges: true,
                 measure: Measure::Pga,
                 layers: &LayerSet::default(),
                 pinned: None,
@@ -894,6 +1041,7 @@ mod tests {
             viewport,
             40.0,
             SceneOptions {
+                cell_edges: true,
                 measure: Measure::Pga,
                 layers: &LayerSet::default(),
                 pinned: None,
@@ -922,7 +1070,7 @@ mod tests {
             .position(|command| {
                 matches!(
                     command,
-                    Command::FilledRect { alpha, .. } if *alpha == FIELD_ALPHA
+                    Command::FieldCell { alpha, .. } if *alpha == MAP_FIELD_ALPHA
                 )
             })
             .expect("a scalar-field cell");
@@ -942,6 +1090,7 @@ mod tests {
             .expect("bundled geography");
         let layers = LayerSet::default();
         let options = SceneOptions {
+            cell_edges: true,
             measure: Measure::Pga,
             layers: &layers,
             pinned: None,
@@ -951,10 +1100,10 @@ mod tests {
         let split = build_layers(&projected, Some(&camera), viewport, Some(40.0), options);
 
         assert!(split.surface().commands().iter().any(|command| {
-            matches!(command, Command::FilledRect { alpha, .. } if *alpha == FIELD_ALPHA)
+            matches!(command, Command::FieldCell { alpha, .. } if *alpha == MAP_FIELD_ALPHA)
         }));
         assert!(!split.marks().commands().iter().any(|command| {
-            matches!(command, Command::FilledRect { alpha, .. } if *alpha == FIELD_ALPHA)
+            matches!(command, Command::FieldCell { alpha, .. } if *alpha == MAP_FIELD_ALPHA)
         }));
         assert!(
             split
@@ -1095,12 +1244,14 @@ mod tests {
             }
         }
         assert!(!expected.commands().is_empty());
+        eew_viz::chrome::push_scale_bar(&mut expected, &projection.context_extent());
         let scene = build(
             &projected,
             Some(&camera),
             viewport,
             10.0,
             SceneOptions {
+                cell_edges: true,
                 measure: Measure::Pga,
                 layers: &layers,
                 pinned: None,

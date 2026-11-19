@@ -22,16 +22,21 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};
+use eew_backend::{
+    DEFAULT_MAX_FRAME_BYTES, client_hello,
+    decision::{DECISION_VIEW_SCHEMA, regional_decision_declaration},
+    read_frame, write_frame,
+};
 use eew_protocol::signed::{
     ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
     VerifiedMessage, signed_frame_limit,
 };
 use eew_protocol::{
-    BackendPublication, BuildIdentity, COMMAND_SCHEMA, ClientReducer, ClockRunState, ClockState,
-    Command, CommandArguments, CommandResult, CommandStatus, CommandType, DeleteMonitoredSite,
-    Limits, LogicalMessage, MessageTransitTiming, MonitoredSiteDraft, OpaqueId, PROTOCOL_VERSION,
-    ProtocolTimestamp, Recovery, ReducerState, ReplaceMonitoredSite,
+    BackendMode, BackendPublication, BuildIdentity, COMMAND_SCHEMA, ClientReducer, ClockRunState,
+    ClockState, Command, CommandArguments, CommandResult, CommandStatus, CommandType,
+    DeleteMonitoredSite, Limits, LogicalMessage, MessageTransitTiming, MonitoredSiteDraft,
+    OpaqueId, PROTOCOL_VERSION, ProductEnvelope, ProductKind, ProtocolTimestamp, Recovery,
+    ReducerState, ReplaceMonitoredSite, Sequence, Sha256Hex,
 };
 use tokio::io::AsyncRead;
 
@@ -513,13 +518,16 @@ async fn session(
     }
     let mut reducer = ClientReducer::new(client_limits());
 
-    let hello = client_hello(
+    let mut hello = client_hello(
         client_instance_id,
         console_build(),
         now_timestamp()?,
         u64::from(DEFAULT_MAX_FRAME_BYTES),
     )
     .map_err(|error| error.to_string())?;
+    hello
+        .supported_product_schema_versions
+        .push(DECISION_VIEW_SCHEMA.to_owned());
     let authentication_clock = Arc::new(AuthenticationClock::new());
     let mut receiver = None;
     if let Some(keys) = keys {
@@ -541,8 +549,7 @@ async fn session(
         .map_err(|e| e.to_string())?;
     }
     let server = read_authenticated(&mut stream, &mut receiver, &authentication_clock).await?;
-    let server = server.message;
-    let (service_instance_id, mut stream_epoch) = match server {
+    let (service_instance_id, mut stream_epoch, regional_declaration) = match server.message {
         LogicalMessage::ServerHello(hello) => {
             hello.validate().map_err(|error| error.to_string())?;
             if hello.selected_protocol_version != PROTOCOL_VERSION {
@@ -558,7 +565,14 @@ async fn session(
                 }
                 return Err(detail);
             }
-            (hello.service_instance_id, hello.stream_epoch)
+            let declaration = regional_decision_declaration(hello.mode, &hello.stream_epoch)
+                .map_err(str::to_owned)?;
+            if declaration.is_some() && server.authentication.is_none() {
+                return Err(
+                    "The regional decision relay requires a trusted signing key.".to_owned(),
+                );
+            }
+            (hello.service_instance_id, hello.stream_epoch, declaration)
         }
         LogicalMessage::ProtocolError(error) => {
             error.validate().map_err(|error| error.to_string())?;
@@ -603,6 +617,16 @@ async fn session(
             let Some(queued) = queued else {
                 break;
             };
+            if regional_declaration.is_some() {
+                if let Ok(mut guard) = view.lock() {
+                    let view = Arc::make_mut(&mut guard);
+                    delivery::record(view, queued.id, delivery::Phase::Failed);
+                    view.last_command_error =
+                        Some("Signed regional decision observation is read-only.".to_owned());
+                }
+                wake.request();
+                continue;
+            }
             if let Ok(mut guard) = view.lock() {
                 delivery::record(Arc::make_mut(&mut guard), queued.id, delivery::Phase::Sent);
             }
@@ -656,6 +680,17 @@ async fn session(
         if let Err(error) = message.validate_admission(&authentication_clock) {
             break Err(error);
         }
+        if let Some(declaration) = regional_declaration
+            && let Err(error) = validate_regional_publication(
+                &message.message,
+                &service_instance_id,
+                &stream_epoch,
+                declaration,
+                view,
+            )
+        {
+            break Err(error);
+        }
         let authentication = message.authentication;
         if let LogicalMessage::CommandResult(result) = &message.message {
             in_flight.remove(&result.command_id);
@@ -672,6 +707,11 @@ async fn session(
         ) {
             break Err(error);
         }
+        if regional_declaration.is_some()
+            && !view.lock().is_ok_and(|view| view.connection.is_current())
+        {
+            break Err("The regional decision stream requires a fresh signed snapshot.".to_owned());
+        }
         if let Ok(mut view) = view.lock() {
             let view = Arc::make_mut(&mut view);
             view.authentication_sha256 = authentication;
@@ -679,6 +719,58 @@ async fn session(
     };
     reader_task.abort();
     outcome
+}
+
+fn validate_regional_publication(
+    message: &LogicalMessage,
+    service: &OpaqueId,
+    epoch: &OpaqueId,
+    declaration: Sha256Hex,
+    view: &SharedView,
+) -> Result<(), String> {
+    let valid_owner = |envelope: &ProductEnvelope| {
+        envelope.product_id.as_str() == "decision.owner"
+            && envelope.product_kind == ProductKind::DiagnosticEvent
+            && envelope.payload_schema_version == DECISION_VIEW_SCHEMA
+            && envelope.producer.configuration_sha256 == declaration
+    };
+    match message {
+        LogicalMessage::Snapshot(snapshot) => {
+            let valid_state = match snapshot.products.as_slice() {
+                [] => snapshot.sequence == Sequence::ORIGIN,
+                [owner] => snapshot.sequence != Sequence::ORIGIN && valid_owner(owner),
+                _ => false,
+            };
+            if snapshot.mode != BackendMode::LiveShadow
+                || snapshot.service_instance_id != *service
+                || snapshot.stream_epoch != *epoch
+                || !valid_state
+            {
+                return Err("Signed regional snapshot differs from its declaration.".to_owned());
+            }
+            let prior = view
+                .lock()
+                .map(|view| Arc::clone(&view))
+                .map_err(|_| "The current console view is unavailable.")?;
+            if prior.mode == Some(BackendMode::LiveShadow)
+                && prior.stream_epoch.as_deref() == Some(epoch.as_str())
+                && (snapshot.sequence.get() < prior.sequence
+                    || (snapshot.sequence.get() == prior.sequence
+                        && snapshot.products.as_slice() != prior.products.as_ref()))
+            {
+                return Err(
+                    "Signed regional snapshot conflicts with the last observed cut.".to_owned(),
+                );
+            }
+        }
+        LogicalMessage::Delta(delta)
+            if delta
+                .changes
+                .iter()
+                .all(|change| valid_owner(&change.product)) => {}
+        _ => return Err("Unexpected message in the signed regional decision stream.".to_owned()),
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -698,21 +790,10 @@ impl ReceivedMessage {
         let Some((issued, expires, prior)) = self.signed_window else {
             return Ok(());
         };
-        let elapsed = now
-            .monotonic
-            .nanos()
-            .checked_sub(prior.monotonic.nanos())
-            .ok_or("signed-message admission clock moved backwards")?;
-        let wall = i128::from(now.utc.unix_nanos()) - i128::from(prior.utc.unix_nanos());
-        if now.utc < issued
-            || now.utc >= expires
-            || (wall - i128::from(elapsed)).abs() > 1_000_000_000
-        {
-            return Err(
-                "signed message expired or clock changed before reducer admission".to_owned(),
-            );
-        }
-        Ok(())
+        now.validate_window(issued, expires, Some(prior))
+            .map_err(|_| {
+                "signed message expired or clock changed before reducer admission".to_owned()
+            })
     }
 }
 struct AuthenticationClock {
@@ -1252,8 +1333,9 @@ mod tests {
     use super::{
         AuthenticationClock, BackendClient, BackendView, Connection, Request, apply_message,
         as_f64, build_command, client_limits, console_build, mark_snapshot_compatible, read_pump,
-        record_session_loss, retain_command_result,
+        record_session_loss, retain_command_result, validate_regional_publication,
     };
+    use eew_backend::decision::REGIONAL_DECISION_EPOCH_PREFIX;
     use eew_domain::MonotonicTimestamp;
     use eew_protocol::{
         BackendMode, BackendPublication, BoundaryClockQuality, BoundaryUnavailableReason,
@@ -1349,6 +1431,237 @@ mod tests {
             products: Vec::new(),
             qualification: Some("experimental test fixture".to_owned()),
         }
+    }
+
+    #[test]
+    fn regional_reconnect_validates_declaration_and_retains_the_last_cut() {
+        let products = crate::projection::decision_envelopes_for_tests(Some("upstream_closed"));
+        let declaration = products[0].producer.configuration_sha256;
+        let epoch = OpaqueId::new(
+            "test",
+            format!("{REGIONAL_DECISION_EPOCH_PREFIX}{}", declaration.to_hex()),
+        )
+        .expect("valid epoch");
+        let service = OpaqueId::new("test", "relay.restarted").expect("valid ID");
+        let prior = Arc::new(Mutex::new(Arc::new(BackendView {
+            mode: Some(BackendMode::LiveShadow),
+            stream_epoch: Some(epoch.as_str().to_owned()),
+            sequence: 2,
+            products: Arc::from(products.clone()),
+            ..BackendView::default()
+        })));
+        let mut original = snapshot(&service, &epoch);
+        original.mode = BackendMode::LiveShadow;
+        original.sequence = Sequence::new(2);
+        original.products = products;
+        let validates = |view: Snapshot| {
+            validate_regional_publication(
+                &LogicalMessage::Snapshot(Box::new(view)),
+                &service,
+                &epoch,
+                declaration,
+                &prior,
+            )
+        };
+        validates(original.clone()).expect("same cut after restart");
+
+        let mut earlier = original.clone();
+        earlier.sequence = Sequence::new(1);
+        assert!(
+            validates(earlier)
+                .expect_err("older cut")
+                .contains("last observed cut")
+        );
+
+        let mut different = original.clone();
+        different.products[0].status_reason = Some("upstream_lost".to_owned());
+        assert!(
+            validates(different)
+                .expect_err("conflicting same cut")
+                .contains("last observed cut")
+        );
+
+        let mut foreign = original;
+        foreign.products[0].producer.configuration_sha256 =
+            eew_protocol::Sha256Hex::parse(&"a".repeat(64)).expect("valid digest");
+        assert!(
+            validates(foreign)
+                .expect_err("foreign authority")
+                .contains("declaration")
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_regional_session_adopts_final_state_and_keeps_commands_local() {
+        use super::{QueuedRequest, Wake, now_timestamp, queue, session};
+        use eew_backend::{
+            DEFAULT_MAX_FRAME_BYTES, decision::DECISION_VIEW_SCHEMA, read_frame, write_frame,
+        };
+        use eew_protocol::{
+            HelloDirection, SERVER_HELLO_SCHEMA, ServerHello,
+            signed::{
+                DevelopmentSigner, SignedSessionRequest, TrustedBackendKey, signed_frame_limit,
+            },
+        };
+        use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("local endpoint directory");
+        #[cfg(windows)]
+        let (endpoint, listener) = {
+            let endpoint = format!(
+                r"\\.\pipe\eew-console-regional-{}-{}",
+                std::process::id(),
+                directory
+                    .path()
+                    .file_name()
+                    .expect("temp name")
+                    .to_string_lossy()
+            );
+            let listener = tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&endpoint)
+                .expect("local listener");
+            (endpoint, listener)
+        };
+        #[cfg(unix)]
+        let (endpoint, listener) = {
+            let socket = directory.path().join("decision.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).expect("local listener");
+            (socket.to_string_lossy().into_owned(), listener)
+        };
+
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("test key");
+        let signer = DevelopmentSigner::from_pkcs8(key.as_ref()).expect("signer");
+        let trusted = TrustedBackendKey::from_hex(&signer.public_key_hex()).expect("trusted pin");
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let (commands, mut requests) = queue::channel(view.clone());
+        let wake = Wake::new(egui::Context::default());
+        let products = tokio::task::spawn_blocking(|| {
+            crate::projection::decision_envelopes_for_tests(Some("upstream_closed"))
+        })
+        .await
+        .expect("decision fixture");
+        let engine = session(
+            &endpoint,
+            &view,
+            &mut requests,
+            "console.regional.test",
+            &wake,
+            Some(vec![trusted]),
+        );
+        let peer = async {
+            #[cfg(windows)]
+            let mut wire = {
+                listener.connect().await.expect("connect");
+                listener
+            };
+            #[cfg(unix)]
+            let (mut wire, _) = listener.accept().await.expect("connect");
+
+            let request: SignedSessionRequest = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .expect("client hello");
+            assert!(
+                request
+                    .hello
+                    .supported_product_schema_versions
+                    .iter()
+                    .any(|schema| schema == DECISION_VIEW_SCHEMA)
+            );
+            let mut sender = signer.session(request.session_nonce);
+            let at = now_timestamp().expect("host time");
+            let service = OpaqueId::new("test", "relay.regional.test").expect("service");
+            let pin = products[0].producer.configuration_sha256.to_hex();
+            let epoch = OpaqueId::new("test", format!("{REGIONAL_DECISION_EPOCH_PREFIX}{pin}"))
+                .expect("epoch");
+            let mut snapshot = snapshot(&service, &epoch);
+            snapshot.generated_utc = at;
+            snapshot.clock.observed_at_utc = at;
+            snapshot.clock.replay_position_ns = None;
+            snapshot.backend_publication = Some(BackendPublication::host_unqualified(
+                at,
+                MonotonicTimestamp::from_nanos(1),
+            ));
+            snapshot.mode = BackendMode::LiveShadow;
+            snapshot.sequence = Sequence::new(2);
+            snapshot.earliest_journal_sequence_available = snapshot.sequence;
+            snapshot.capabilities.modes = vec![snapshot.mode];
+            snapshot.capabilities.product_schema_versions = vec![DECISION_VIEW_SCHEMA.to_owned()];
+            snapshot.products = products;
+            let hello = ServerHello {
+                schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                direction: HelloDirection::ServerToClient,
+                message_id: OpaqueId::new("test", "relay.hello").expect("message"),
+                generated_utc: at,
+                service_instance_id: service,
+                stream_epoch: epoch,
+                mode: snapshot.mode,
+                build: console_build(),
+                selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+                capabilities: snapshot.capabilities.clone(),
+                resnapshot_required: true,
+            };
+            let maximum = signed_frame_limit(DEFAULT_MAX_FRAME_BYTES).expect("frame limit");
+            for message in [
+                LogicalMessage::ServerHello(Box::new(hello)),
+                LogicalMessage::Snapshot(Box::new(snapshot)),
+            ] {
+                let frame = sender
+                    .sign(&message, at, DEFAULT_MAX_FRAME_BYTES)
+                    .expect("sign frame");
+                write_frame(&mut wire, &frame, maximum)
+                    .await
+                    .expect("send frame");
+            }
+            loop {
+                if view.lock().expect("view").authentication_sha256 == Some(signer.identity()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            {
+                let view = view.lock().expect("view");
+                assert_eq!(view.sequence, 2);
+                assert_eq!(
+                    view.products[0].status_reason.as_deref(),
+                    Some("upstream_closed")
+                );
+            }
+            commands
+                .enqueue(
+                    QueuedRequest {
+                        id: 1,
+                        request: Request::Play,
+                    },
+                    &view,
+                )
+                .expect("queue request");
+            loop {
+                if view.lock().expect("view").last_command_error.as_deref()
+                    == Some("Signed regional decision observation is read-only.")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(25),
+                    read_frame::<_, LogicalMessage>(&mut wire, maximum)
+                )
+                .await
+                .is_err()
+            );
+            drop(commands);
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(engine, peer) })
+                .await
+                .expect("bounded signed session");
+        assert!(result.is_err());
     }
 
     #[test]

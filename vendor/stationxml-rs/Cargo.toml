@@ -64,9 +64,9 @@ path = "tests/gain_only_units.rs"
 name = "sc3ml_roundtrip"
 path = "tests/sc3ml_roundtrip.rs"
 
-[dependencies.chrono]
-version = "0.4"
-features = ["serde"]
+[dependencies.time]
+version = "=0.3.55"
+features = ["formatting", "parsing"]
 
 [dependencies.quick-xml]
 version = "0.41"

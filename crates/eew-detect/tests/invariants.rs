@@ -530,3 +530,43 @@ fn baer_kradolfer_freezes_its_noise_before_it_triggers() -> Result<(), Box<dyn E
     }
     Ok(())
 }
+
+#[test]
+fn recursive_opening_test_reports_only_comparisons_with_a_learned_background()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut config = StaLtaConfig::unselected();
+    config.warmup_seconds = 0.03;
+    let mut detector = StaLtaDetector::new(config, 100.0)?;
+    let mut plain = detector.clone();
+    for (value, eligibility, expected_phase, tested) in [
+        (1.0, Eligibility::Eligible, Phase::Warmup, false),
+        (1.0, Eligibility::Eligible, Phase::Warmup, false),
+        (50.0, Eligibility::Excluded, Phase::Warmup, false),
+        (50.0, Eligibility::DetectOnly, Phase::Triggered, true),
+        (50.0, Eligibility::Eligible, Phase::Triggered, false),
+    ] {
+        let mut comparison = None;
+        let step = detector
+            .observe_with_trigger_test(value, eligibility, |ratio| comparison = Some(ratio));
+        assert_eq!(step, plain.observe(value, eligibility));
+        assert_eq!(step.phase, expected_phase);
+        assert_eq!(comparison.is_some(), tested);
+        if let Some(ratio) = comparison {
+            assert_eq!(ratio.to_bits(), step.characteristic_value.to_bits());
+            assert!(ratio >= detector.config().thresholds.trigger);
+        }
+    }
+
+    detector.reset(ResetReason::Discontinuity);
+    for value in [0.0, 0.0, 0.0, 1.0] {
+        let mut tested = false;
+        let step =
+            detector.observe_with_trigger_test(value, Eligibility::Eligible, |_| tested = true);
+        assert!(!tested);
+        assert!(step.noise_updated);
+    }
+    let mut tested = false;
+    detector.observe_with_trigger_test(1.0, Eligibility::Eligible, |_| tested = true);
+    assert!(tested);
+    Ok(())
+}

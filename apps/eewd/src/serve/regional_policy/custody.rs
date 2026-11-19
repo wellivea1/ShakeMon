@@ -1,0 +1,808 @@
+//! Verify the bounded immutable prefix before a cut can enter signed transport.
+
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use eew_backend::{
+    decision::{
+        BackendDecisionSettings, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
+        CONDITIONAL_SOURCE_CUT_SCHEMA as CUT, CONDITIONAL_SOURCE_DECLARATION_SCHEMA as DECLARATION,
+        DECISION_VIEW_SCHEMA, DecisionView,
+    },
+    site::policy::{HostSourceAssessment, HostSourcePolicy},
+};
+use eew_core::{
+    ClockReading, DecisionLifecycleLedgerHead, DecisionLifecycleOwner, DecisionLifecycleRecord,
+};
+use eew_domain::{ContentHash, EvidenceClass};
+use eew_protocol::{
+    BackendMode, Lifecycle, LineageKind, LineageReference, OpaqueId, PRODUCT_ENVELOPE_SCHEMA,
+    ProducerIdentity, ProductEnvelope, ProductKind, ProtocolTimestamp, Revision, Sequence,
+    Sha256Hex,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const DECLARATION_BYTES: u64 = 16 * 1024;
+const MAX_CUTS: u64 = 512;
+const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONTENT_OBJECTS: usize = 4_096;
+const MAX_PUBLICATION_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_DIRECTORY_ENTRIES: usize = 528;
+const GAP_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    schema_version: String,
+    authority: String,
+    original_config_sha256: Sha256Hex,
+    registration_sha256: Sha256Hex,
+    started_at: ClockReading,
+    maximum_cuts: u64,
+    maximum_object_bytes: u64,
+    maximum_content_objects: usize,
+    maximum_publication_bytes: u64,
+    warning_capability: bool,
+}
+
+/// An absent /1 field and an explicit /2 no-submit observation have different meanings.
+#[derive(Clone, Copy, Default)]
+enum CutClock {
+    #[default]
+    Missing,
+    NoReading,
+    At(ClockReading),
+}
+impl<'de> Deserialize<'de> for CutClock {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(Option::<ClockReading>::deserialize(deserializer)?.map_or(Self::NoReading, Self::At))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cut {
+    schema_version: String,
+    ordinal: u64,
+    authority: String,
+    previous_cut_sha256: Option<Sha256Hex>,
+    trigger: String,
+    grid_admission_clock: Option<ClockReading>,
+    #[serde(default)]
+    assessment_admission_clock: Option<ClockReading>,
+    evaluation_clock: ClockReading,
+    #[serde(default)]
+    decision_check_clock: CutClock,
+    #[serde(default)]
+    acknowledgement_observed_clock: CutClock,
+    policy_sha256: Sha256Hex,
+    evaluation_sha256: Sha256Hex,
+    reference_payload_sha256: Option<Sha256Hex>,
+    decision_view: DecisionView,
+    decision_revisions: Vec<DecisionLifecycleRecord>,
+    warning_capability: bool,
+}
+
+impl Cut {
+    fn last_service_clock(&self) -> Result<ClockReading> {
+        if self.schema_version == "eew.development-regional.observed-policy-cut/1" {
+            ensure!(
+                matches!(
+                    (
+                        self.decision_check_clock,
+                        self.acknowledgement_observed_clock
+                    ),
+                    (CutClock::Missing, CutClock::Missing)
+                ),
+                "legacy regional decision cut carries unknown service clocks"
+            );
+            return Ok(self.evaluation_clock);
+        }
+        ensure!(
+            matches!(
+                self.schema_version.as_str(),
+                "eew.development-regional.observed-policy-cut/2" | CUT
+            ),
+            "regional decision cut schema differs"
+        );
+        let CutClock::At(checked) = self.decision_check_clock else {
+            anyhow::bail!("regional decision check clock missing");
+        };
+        ensure!(
+            checked.monotonic >= self.evaluation_clock.monotonic,
+            "regional decision check precedes evaluation"
+        );
+        match self.acknowledgement_observed_clock {
+            CutClock::At(ack) => {
+                ensure!(
+                    !self.decision_revisions.is_empty()
+                        && ack.monotonic >= checked.monotonic
+                        && self
+                            .decision_revisions
+                            .iter()
+                            .all(|r| r.generated_at_monotonic == checked.monotonic
+                                && r.generated_at_utc == checked.utc),
+                    "regional decision acknowledgement or original submission stamp differs"
+                );
+                Ok(ack)
+            }
+            CutClock::NoReading if self.decision_revisions.is_empty() => Ok(checked),
+            _ => anyhow::bail!("regional decision acknowledgement clock missing"),
+        }
+    }
+}
+
+pub(super) struct Publication {
+    pub sequence: Sequence,
+    pub envelope: ProductEnvelope,
+}
+
+struct Acknowledged {
+    last_service_clock: ClockReading,
+    cut_schema: String,
+    file_sha256: ContentHash,
+    head: DecisionLifecycleLedgerHead,
+    checkpoint: ContentHash,
+    authority: ContentHash,
+    writer: BackendDecisionSettings,
+    owner: DecisionLifecycleOwner,
+    created_utc: ProtocolTimestamp,
+    finalized: bool,
+}
+
+pub(super) struct Chain {
+    root: PathBuf,
+    declaration: Declaration,
+    next_ordinal: u64,
+    bytes: u64,
+    content: BTreeSet<ContentHash>,
+    previous: Option<Acknowledged>,
+    last_gap_scan: Option<Instant>,
+    source_policy: Option<HostSourcePolicy>,
+}
+
+impl Chain {
+    pub(super) async fn open(root: &Path, expected: ContentHash) -> Result<Self> {
+        ensure!(
+            root.is_absolute(),
+            "regional decision directory must be absolute"
+        );
+        let root = root.to_path_buf();
+        let root = tokio::task::spawn_blocking(move || fs::canonicalize(root)).await??;
+        let bytes = read(&root.join("declaration.json"), DECLARATION_BYTES)
+            .await?
+            .context("missing regional decision declaration")?;
+        ensure!(
+            digest(&bytes) == expected,
+            "regional decision declaration hash mismatch"
+        );
+        let declaration: Declaration = serde_json::from_slice(&bytes)?;
+        ensure!(
+            matches!(
+                declaration.schema_version.as_str(),
+                "eew.development-regional.observed-policy/1" | DECLARATION
+            ) && !declaration.warning_capability
+                && !declaration.authority.is_empty()
+                && declaration.authority.len() <= 256
+                && (1..=MAX_CUTS).contains(&declaration.maximum_cuts)
+                && (1..=MAX_OBJECT_BYTES).contains(&declaration.maximum_object_bytes)
+                && (1..=MAX_CONTENT_OBJECTS).contains(&declaration.maximum_content_objects)
+                && (1..=MAX_PUBLICATION_BYTES).contains(&declaration.maximum_publication_bytes),
+            "regional decision declaration exceeds its supported bounds"
+        );
+        let config = declaration.original_config_sha256.content_hash();
+        let mut chain = Self {
+            root,
+            declaration,
+            next_ordinal: 1,
+            bytes: bytes.len() as u64,
+            content: BTreeSet::new(),
+            previous: None,
+            last_gap_scan: None,
+            source_policy: None,
+        };
+        if chain.declaration.schema_version == DECLARATION {
+            let bytes = chain.read_content(config).await?;
+            chain.source_policy =
+                Some(HostSourcePolicy::new(&bytes, chain.declaration.started_at)?);
+        } else {
+            chain.verify_content(config).await?;
+        }
+        Ok(chain)
+    }
+
+    async fn verify_content(&mut self, hash: ContentHash) -> Result<()> {
+        if self.content.contains(&hash) {
+            return Ok(());
+        }
+        self.read_content(hash).await?;
+        Ok(())
+    }
+
+    async fn read_content(&mut self, hash: ContentHash) -> Result<Vec<u8>> {
+        let path = self
+            .root
+            .join("content")
+            .join(format!("{}.bin", hash.to_hex()));
+        let bytes = read(&path, self.declaration.maximum_object_bytes)
+            .await?
+            .context("missing regional decision content")?;
+        ensure!(
+            digest(&bytes) == hash,
+            "regional decision content hash mismatch"
+        );
+        if !self.content.contains(&hash) {
+            ensure!(
+                self.content.len() < self.declaration.maximum_content_objects,
+                "regional decision content count exceeded"
+            );
+            self.charge(bytes.len())?;
+            self.content.insert(hash);
+        }
+        Ok(bytes)
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self
+            .bytes
+            .checked_add(u64::try_from(bytes)?)
+            .context("regional decision byte count overflow")?;
+        ensure!(
+            self.bytes <= self.declaration.maximum_publication_bytes,
+            "regional decision publication byte bound"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        producer: &ProducerIdentity,
+    ) -> Result<Option<Publication>> {
+        let name = format!("cut-{:08}.json", self.next_ordinal);
+        let Some(bytes) = read(
+            &self.root.join(&name),
+            self.declaration.maximum_object_bytes,
+        )
+        .await?
+        else {
+            if self
+                .last_gap_scan
+                .is_none_or(|last| last.elapsed() >= GAP_SCAN_INTERVAL)
+            {
+                let root = self.root.clone();
+                let expected = self.next_ordinal;
+                tokio::task::spawn_blocking(move || check_gap(&root, expected)).await??;
+                self.last_gap_scan = Some(Instant::now());
+            }
+            return Ok(None);
+        };
+        ensure!(
+            self.next_ordinal <= self.declaration.maximum_cuts,
+            "regional decision cut capacity exceeded"
+        );
+        let file_sha256 = digest(&bytes);
+        let cut: Cut = serde_json::from_slice(&bytes)?;
+        let conditional = self.source_policy.is_some();
+        ensure!(
+            conditional == (cut.schema_version == CUT)
+                && if conditional {
+                    cut.grid_admission_clock.is_none()
+                        && matches!(cut.trigger.as_str(), "assessment" | "assessment_removed")
+                            == cut.assessment_admission_clock.is_some()
+                } else {
+                    cut.assessment_admission_clock.is_none()
+                },
+            "regional decision declaration and cut scopes differ"
+        );
+        let previous = self.previous.as_ref();
+        ensure!(
+            previous.is_none_or(|previous| !previous.finalized),
+            "regional decision cut follows confirmed upstream termination"
+        );
+        let last_service_clock = cut.last_service_clock()?;
+        let clock_floor = previous.map_or(self.declaration.started_at, |p| p.last_service_clock);
+        ensure!(
+            previous.is_none_or(|p| p.cut_schema == cut.schema_version)
+                && cut.ordinal == self.next_ordinal
+                && cut.authority == self.declaration.authority
+                && cut.previous_cut_sha256.map(Sha256Hex::content_hash)
+                    == previous.map(|previous| previous.file_sha256)
+                && !cut.warning_capability
+                && !cut.trigger.is_empty()
+                && cut.trigger.len() <= 128
+                && cut.evaluation_clock.monotonic >= clock_floor.monotonic
+                && cut.grid_admission_clock.is_none_or(|grid| {
+                    grid.monotonic >= self.declaration.started_at.monotonic
+                        && grid.monotonic <= cut.evaluation_clock.monotonic
+                })
+                && cut.assessment_admission_clock.is_none_or(|admission| {
+                    admission.monotonic >= self.declaration.started_at.monotonic
+                        && admission.monotonic <= cut.evaluation_clock.monotonic
+                }),
+            "regional decision cut chain or evaluation clock differs"
+        );
+        let view = &cut.decision_view;
+        ensure!(
+            view.mode == BackendMode::LiveShadow
+                && view.registration_sha256 == self.declaration.registration_sha256.content_hash()
+                && view.current_writer.producer.configuration_sha256
+                    == self.declaration.original_config_sha256.content_hash()
+                && !view.storage_faulted
+                && !view.lease_clock_faulted
+                && previous.is_none_or(|previous| {
+                    view.authority_sha256 == previous.authority
+                        && view.current_writer == previous.writer
+                        && (view.acknowledged_head.sequence > previous.head.sequence
+                            || (view.acknowledged_head == previous.head
+                                && view.checkpoint_sha256 == previous.checkpoint
+                                && cut.decision_revisions.is_empty()))
+                }),
+            "regional decision acknowledgement differs or is faulted"
+        );
+        if matches!(cut.decision_check_clock, CutClock::At(_)) {
+            let consistent = match (previous, cut.acknowledgement_observed_clock) {
+                (None, CutClock::NoReading) => cut.trigger == "started",
+                (Some(prior), CutClock::NoReading) => {
+                    view.acknowledged_head == prior.head
+                        && view.checkpoint_sha256 == prior.checkpoint
+                }
+                (Some(prior), CutClock::At(_)) => {
+                    prior.head.sequence.checked_add(1) == Some(view.acknowledged_head.sequence)
+                }
+                _ => false,
+            };
+            ensure!(
+                consistent,
+                "regional decision service clocks differ from ledger head progression"
+            );
+        }
+        let owner = view
+            .recorded_owner()?
+            .context("regional decision checkpoint unavailable")?;
+        let final_reason = match cut.trigger.as_str() {
+            reason @ ("upstream_closed" | "upstream_lost") => Some(reason),
+            _ => None,
+        };
+        ensure!(
+            final_reason.is_none() || owner.records().all(|record| record.state.is_terminal()),
+            "regional decision terminal cut retains a recorded active decision"
+        );
+        let mut revised = BTreeSet::new();
+        for revision in &cut.decision_revisions {
+            let id = revision.identity.decision_id;
+            let old = previous.and_then(|previous| previous.owner.record(id));
+            ensure!(
+                revised.insert(id)
+                    && owner.record(id) == Some(revision)
+                    && old.map_or(revision.identity.revision == 1, |old| {
+                        !old.state.is_terminal()
+                            && revision.supersedes_revision == Some(old.identity.revision)
+                            && revision.clock_epoch_sha256 == old.clock_epoch_sha256
+                            && revision.generated_at_monotonic >= old.generated_at_monotonic
+                    }),
+                "regional decision revision differs from acknowledged checkpoint"
+            );
+        }
+        for record in owner.records() {
+            let id = record.identity.decision_id;
+            ensure!(
+                revised.contains(&id)
+                    || previous.is_some_and(|previous| previous.owner.record(id) == Some(record)),
+                "regional decision cut omits an acknowledged revision"
+            );
+        }
+        if let Some(previous) = previous {
+            ensure!(
+                previous.owner.records().all(|old| {
+                    old.state.is_terminal() || owner.record(old.identity.decision_id).is_some()
+                }),
+                "regional decision cut removed a nonterminal revision"
+            );
+        }
+        let at = ProtocolTimestamp::from_utc(cut.evaluation_clock.utc.utc());
+        let created_utc = previous.map_or(at, |previous| previous.created_utc);
+
+        self.charge(bytes.len())?;
+        if conditional {
+            self.verify_source_cut(&cut).await?;
+        }
+        self.verify_content(cut.policy_sha256.content_hash())
+            .await?;
+        self.verify_content(cut.evaluation_sha256.content_hash())
+            .await?;
+        if let Some(reference) = cut.reference_payload_sha256 {
+            self.verify_content(reference.content_hash()).await?;
+        }
+        for revision in &cut.decision_revisions {
+            ensure!(
+                revision.basis.policy_sha256 == cut.policy_sha256.content_hash()
+                    && revision.basis.policy_class == eew_core::DecisionPolicyClass::Human
+                    && revision.basis.event_refs.is_empty(),
+                "regional decision revision exceeds the human policy scope"
+            );
+            self.verify_content(revision.basis.evaluation_sha256)
+                .await?;
+            for target in &revision.basis.targets {
+                self.verify_content(target.snapshot_sha256).await?;
+            }
+            for hash in &revision.basis.evidence_refs {
+                self.verify_content(*hash).await?;
+            }
+        }
+        let mut lineage = vec![
+            pin(
+                LineageKind::Diagnostic,
+                &name,
+                Sha256Hex::from_content_hash(file_sha256),
+            )?,
+            pin(
+                LineageKind::Configuration,
+                if conditional {
+                    "conditional-source-policy-config"
+                } else {
+                    "observed-policy-config"
+                },
+                self.declaration.original_config_sha256,
+            )?,
+            pin(
+                LineageKind::Configuration,
+                if conditional {
+                    "conditional-source-policy-profile"
+                } else {
+                    "observed-policy-profile"
+                },
+                cut.policy_sha256,
+            )?,
+            pin(
+                LineageKind::Diagnostic,
+                "policy-evaluation",
+                cut.evaluation_sha256,
+            )?,
+        ];
+        if let Some(reference) = cut.reference_payload_sha256 {
+            lineage.push(pin(
+                LineageKind::Product,
+                if conditional {
+                    "source-policy-assessment"
+                } else {
+                    "nominal-site-motion"
+                },
+                reference,
+            )?);
+        }
+        let envelope = ProductEnvelope {
+            schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+            product_id: OpaqueId::new("product_id", "decision.owner")?,
+            product_kind: ProductKind::DiagnosticEvent,
+            payload_schema_version: DECISION_VIEW_SCHEMA.to_owned(),
+            revision: Revision::new(cut.ordinal)?,
+            lifecycle: if final_reason.is_some() {
+                Lifecycle::Final
+            } else {
+                Lifecycle::Active
+            },
+            created_utc,
+            effective_utc: at,
+            expiry_utc: None,
+            producer: producer.clone(),
+            lineage,
+            status_reason: final_reason.map(str::to_owned),
+            canonical_content: None,
+            payload: serde_json::to_value(view)?,
+        };
+        envelope.validate()?;
+        self.previous = Some(Acknowledged {
+            last_service_clock,
+            cut_schema: cut.schema_version,
+            file_sha256,
+            head: view.acknowledged_head,
+            checkpoint: view.checkpoint_sha256,
+            authority: view.authority_sha256,
+            writer: view.current_writer.clone(),
+            owner,
+            created_utc,
+            finalized: final_reason.is_some(),
+        });
+        self.next_ordinal += 1;
+        Ok(Some(Publication {
+            sequence: Sequence::new(cut.ordinal),
+            envelope,
+        }))
+    }
+
+    async fn verify_source_cut(&mut self, cut: &Cut) -> Result<()> {
+        let profile = self
+            .source_policy
+            .as_ref()
+            .context("missing conditional policy")?;
+        ensure!(
+            cut.policy_sha256.content_hash() == profile.policy_sha256(),
+            "conditional cut profile differs from original configuration"
+        );
+        let target = profile.target();
+        for revision in &cut.decision_revisions {
+            ensure!(
+                revision.evidence_class == EvidenceClass::ComponentOnly
+                    && revision.basis.targets == [target],
+                "conditional decision target or evidence class differs"
+            );
+        }
+        let evaluated = self
+            .read_content(cut.evaluation_sha256.content_hash())
+            .await?;
+        if cut.trigger != "assessment" {
+            let withdrawal = if let Some(reference) = cut.reference_payload_sha256 {
+                Some(serde_json::from_slice::<ProductEnvelope>(
+                    &self.read_content(reference.content_hash()).await?,
+                )?)
+            } else {
+                None
+            };
+            return verify_source_control(
+                cut,
+                &evaluated,
+                self.previous.as_ref(),
+                withdrawal.as_ref(),
+            );
+        }
+        let evaluation: HostSourceAssessment = serde_json::from_slice(&evaluated)?;
+        let admission = cut
+            .assessment_admission_clock
+            .context("missing assessment admission")?;
+        let reference = cut
+            .reference_payload_sha256
+            .context("missing original assessment")?;
+        let assessment: ProductEnvelope =
+            serde_json::from_slice(&self.read_content(reference.content_hash()).await?)?;
+        let forecast: ProductEnvelope = serde_json::from_slice(
+            &self
+                .read_content(evaluation.forecast_envelope_sha256.content_hash())
+                .await?,
+        )?;
+        let arrivals: ProductEnvelope = serde_json::from_slice(
+            &self
+                .read_content(evaluation.arrival_envelope_sha256.content_hash())
+                .await?,
+        )?;
+        let profile = self
+            .source_policy
+            .as_ref()
+            .context("missing conditional policy")?;
+        let reproduced = profile.assess(&forecast, &arrivals, evaluation.evaluated_at)?;
+        assessment.validate()?;
+        let deadline_utc = evaluation.valid_until_utc_nanos;
+        ensure!(
+            evaluation.target == target
+                && evaluation.policy_sha256 == profile.policy_sha256()
+                && evaluation.source_envelope_sha256.is_some()
+                && !evaluation.warning_capability
+                && evaluation.evaluated_at.monotonic <= admission.monotonic
+                && assessment.product_kind == ProductKind::DiagnosticEvent
+                && assessment.revision == Revision::FIRST
+                && assessment.producer.configuration_sha256
+                    == self.declaration.original_config_sha256
+                && assessment.payload_schema_version == evaluation.schema_version
+                && assessment.created_utc.utc() == evaluation.evaluated_at.utc.utc()
+                && assessment.effective_utc == assessment.created_utc
+                && assessment.lifecycle.is_current() == deadline_utc.is_some()
+                && assessment.expiry_utc.map(ProtocolTimestamp::unix_nanos)
+                    == Some(deadline_utc.unwrap_or(assessment.created_utc.unix_nanos()))
+                && assessment.lineage.len() == 2
+                && assessment
+                    .lineage
+                    .iter()
+                    .zip([
+                        (&forecast, evaluation.forecast_envelope_sha256),
+                        (&arrivals, evaluation.arrival_envelope_sha256)
+                    ])
+                    .all(|(line, (parent, hash))| line.kind == LineageKind::Product
+                        && line.id == parent.product_id
+                        && line.sha256 == Some(hash))
+                && assessment.payload == serde_json::to_value(reproduced)?
+                && serde_json::to_vec(&assessment.payload)? == evaluated,
+            "original conditional assessment, parents or clocks differ"
+        );
+        let mut evidence = [
+            evaluation.forecast_envelope_sha256.content_hash(),
+            evaluation.arrival_envelope_sha256.content_hash(),
+        ];
+        evidence.sort_unstable();
+        let profile = profile.profile().clone();
+        for revision in &cut.decision_revisions {
+            let previous = self
+                .previous
+                .as_ref()
+                .and_then(|prior| prior.owner.record(revision.identity.decision_id))
+                .cloned();
+            if revision.action == eew_core::DecisionAction::Expire {
+                ensure!(
+                    previous.is_some_and(|old| old.basis == revision.basis),
+                    "conditional expiry replaced its recorded basis"
+                );
+                continue;
+            }
+            ensure!(
+                revision.basis.evaluation_sha256 == cut.evaluation_sha256.content_hash()
+                    && revision.basis.evidence_refs == evidence,
+                "conditional decision lacks both exact original parents"
+            );
+            if let Some(old) = &previous {
+                let previous_eval: HostSourceAssessment =
+                    serde_json::from_slice(&self.read_content(old.basis.evaluation_sha256).await?)?;
+                let previous_forecast: ProductEnvelope = serde_json::from_slice(
+                    &self
+                        .read_content(previous_eval.forecast_envelope_sha256.content_hash())
+                        .await?,
+                )?;
+                ensure!(
+                    previous_forecast.product_id == forecast.product_id,
+                    "conditional decision revision crosses source identities"
+                );
+            }
+            if !revision.state.is_terminal() {
+                ensure!(
+                    profile.level_for(
+                        evaluation.score.value,
+                        previous.as_ref().map(|old| old.level)
+                    ) == Some(revision.level)
+                        && evaluation
+                            .valid_until_monotonic
+                            .is_some_and(|deadline| revision.expires_at_monotonic <= deadline),
+                    "conditional decision level or monotonic lease differs"
+                );
+                let lease = revision
+                    .expires_at_monotonic
+                    .nanos()
+                    .checked_sub(revision.generated_at_monotonic.nanos())
+                    .and_then(|n| i64::try_from(n).ok())
+                    .context("conditional decision lease missing")?;
+                let expiry = revision
+                    .generated_at_utc
+                    .utc()
+                    .unix_nanos()
+                    .checked_add(lease)
+                    .context("conditional decision UTC lease overflow")?;
+                ensure!(
+                    deadline_utc.is_some_and(|deadline| expiry <= deadline)
+                        && revision.generated_at_utc >= evaluation.evaluated_at.utc,
+                    "conditional decision exceeds assessed UTC lease"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_source_control(
+    cut: &Cut,
+    bytes: &[u8],
+    previous: Option<&Acknowledged>,
+    withdrawal: Option<&ProductEnvelope>,
+) -> Result<()> {
+    let body: Value = serde_json::from_slice(bytes)?;
+    use eew_core::DecisionAction::{Cancel, Expire};
+    ensure!(
+        matches!(
+            cut.trigger.as_str(),
+            "started"
+                | "lease_expiry"
+                | "assessment_removed"
+                | "assessment_end"
+                | "upstream_lost"
+                | "upstream_closed"
+        ) && (cut.trigger == "assessment_removed") == withdrawal.is_some()
+            && body
+                == json!({"schema_version":CONTROL,"evaluated_at":cut.evaluation_clock,
+                "trigger":cut.trigger,"warning_capability":false})
+            && cut
+                .decision_revisions
+                .iter()
+                .all(|r| match cut.trigger.as_str() {
+                    "lease_expiry" => r.action == Expire,
+                    "assessment_removed" | "assessment_end" => matches!(r.action, Cancel | Expire),
+                    _ => false,
+                } && r.state.is_terminal()
+                    && previous
+                        .and_then(|p| p.owner.record(r.identity.decision_id))
+                        .is_some_and(|old| old.basis == r.basis)),
+        "conditional decision control or terminal basis differs"
+    );
+    if let Some(withdrawal) = withdrawal {
+        withdrawal.validate()?;
+        let original = digest(&serde_json::to_vec(&withdrawal.payload)?);
+        ensure!(
+            withdrawal.revision.get() == 2
+                && withdrawal.lifecycle == Lifecycle::Expired
+                && withdrawal.product_kind == ProductKind::DiagnosticEvent
+                && withdrawal.expiry_utc == Some(withdrawal.created_utc)
+                && previous.is_some_and(|prior| prior
+                    .owner
+                    .records()
+                    .any(|r| !r.state.is_terminal() && r.basis.evaluation_sha256 == original))
+                && cut
+                    .decision_revisions
+                    .iter()
+                    .all(|r| r.action != Cancel || r.basis.evaluation_sha256 == original),
+            "conditional assessment withdrawal differs from its acknowledged source"
+        );
+    }
+    Ok(())
+}
+
+async fn read(path: &Path, maximum: u64) -> Result<Option<Vec<u8>>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_file(&path, maximum)).await?
+}
+
+fn read_file(path: &Path, maximum: u64) -> Result<Option<Vec<u8>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.file_type().is_file() && metadata.len() <= maximum,
+        "regional decision artifact is not a bounded regular file"
+    );
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(maximum + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() as u64 == metadata.len(),
+        "regional decision artifact length changed"
+    );
+    Ok(Some(bytes))
+}
+
+fn check_gap(root: &Path, expected: u64) -> Result<()> {
+    for (index, entry) in fs::read_dir(root)?.enumerate() {
+        ensure!(
+            index < MAX_DIRECTORY_ENTRIES,
+            "regional decision directory entry bound"
+        );
+        let name = entry?.file_name();
+        let Some(ordinal) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("cut-"))
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .filter(|digits| digits.len() == 8 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if ordinal > expected {
+            // The writer may have promoted the expected cut since the read.
+            ensure!(
+                root.join(format!("cut-{expected:08}.json")).try_exists()?,
+                "regional decision cut {expected} is missing before observed cut {ordinal}"
+            );
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn digest(bytes: &[u8]) -> ContentHash {
+    ContentHash::from_bytes(Sha256::digest(bytes).into())
+}
+
+fn pin(kind: LineageKind, id: &str, hash: Sha256Hex) -> Result<LineageReference> {
+    Ok(LineageReference {
+        kind,
+        id: OpaqueId::new("lineage", id)?,
+        sha256: Some(hash),
+    })
+}

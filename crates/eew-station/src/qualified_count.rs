@@ -13,11 +13,12 @@ use eew_core::{
     RepeatedRailAssessment, WaveformHealthLevel,
 };
 use eew_detect::{
-    CandidateDetector, Phase, ResetReason, ThresholdBasis,
+    CandidateDetector, Phase, ResetReason, Step, ThresholdBasis,
     candidate::{
         CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, DetectorIdentity,
         Eligibility, EligibilityReason, InputCondition, InputLineage, StreamIdentity,
     },
+    recursive_sta_lta::Detector,
     timing::{
         StationMonotonicBoundaries, StationProcessingTiming, StationTimingError,
         StationUtcBoundaries,
@@ -127,6 +128,21 @@ impl QualifiedCountStationResetReason {
             Self::HealthExcluded => "health_excluded".to_owned(),
         }
     }
+}
+
+/// Counts actual recursive STA/LTA decisions in one accepted frame. Sample
+/// offsets index the offered valid suffix, after upstream validity and health.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct QualifiedCountDetectorDiagnostics {
+    pub samples_observed: usize,
+    pub warmup_samples_after_step: usize,
+    pub detect_only_samples: usize,
+    pub noise_updates: usize,
+    pub opening_threshold_tests: usize,
+    pub opening_threshold_crossings: usize,
+    pub first_test_offset_in_valid_suffix: Option<usize>,
+    pub peak_tested_ratio: Option<f64>,
+    pub max_samples_since_detector_reset: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -257,6 +273,52 @@ pub struct QualifiedCountStationProcessor<D, F> {
     counters: Counters,
 }
 
+impl<F> QualifiedCountStationProcessor<Detector, F>
+where
+    F: Fn(f64) -> Result<Detector, QualifiedCountStationError>,
+{
+    /// Observes the same single pass and returns diagnostics only on frame commit.
+    pub fn observe_with_diagnostics(
+        &mut self,
+        frame: &QualifiedCountDetectorInputFrame,
+        clock: &dyn Clock,
+    ) -> Result<
+        (
+            QualifiedCountFrameOutcome,
+            QualifiedCountDetectorDiagnostics,
+        ),
+        QualifiedCountStationError,
+    > {
+        let mut diagnostics = QualifiedCountDetectorDiagnostics::default();
+        let outcome = self.observe_using(frame, clock, |detector, value, eligibility| {
+            let mut tested = false;
+            let step = detector.observe_with_trigger_test(value, eligibility, |ratio| {
+                diagnostics
+                    .first_test_offset_in_valid_suffix
+                    .get_or_insert(diagnostics.samples_observed);
+                diagnostics.opening_threshold_tests += 1;
+                diagnostics.peak_tested_ratio = Some(
+                    diagnostics
+                        .peak_tested_ratio
+                        .map_or(ratio, |peak| peak.max(ratio)),
+                );
+                tested = true;
+            });
+            diagnostics.opening_threshold_crossings +=
+                usize::from(tested && step.phase == Phase::Triggered);
+            diagnostics.samples_observed += 1;
+            diagnostics.warmup_samples_after_step += usize::from(step.phase == Phase::Warmup);
+            diagnostics.detect_only_samples += usize::from(eligibility == Eligibility::DetectOnly);
+            diagnostics.noise_updates += usize::from(step.noise_updated);
+            diagnostics.max_samples_since_detector_reset = diagnostics
+                .max_samples_since_detector_reset
+                .max(detector.samples_seen());
+            step
+        })?;
+        Ok((outcome, diagnostics))
+    }
+}
+
 impl<D, F> QualifiedCountStationProcessor<D, F>
 where
     D: CandidateDetector + Clone,
@@ -292,9 +354,18 @@ where
         frame: &QualifiedCountDetectorInputFrame,
         clock: &dyn Clock,
     ) -> Result<QualifiedCountFrameOutcome, QualifiedCountStationError> {
+        self.observe_using(frame, clock, D::observe)
+    }
+
+    fn observe_using(
+        &mut self,
+        frame: &QualifiedCountDetectorInputFrame,
+        clock: &dyn Clock,
+        observe_sample: impl FnMut(&mut D, f64, Eligibility) -> Step,
+    ) -> Result<QualifiedCountFrameOutcome, QualifiedCountStationError> {
         let prior_stations = self.stations.clone();
         let prior_counters = self.counters.clone();
-        match self.observe_inner(frame, clock) {
+        match self.observe_inner(frame, clock, observe_sample) {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 self.stations = prior_stations;
@@ -308,6 +379,7 @@ where
         &mut self,
         frame: &QualifiedCountDetectorInputFrame,
         clock: &dyn Clock,
+        mut observe_sample: impl FnMut(&mut D, f64, Eligibility) -> Step,
     ) -> Result<QualifiedCountFrameOutcome, QualifiedCountStationError> {
         let frame_timing = frame.timing_breakdown()?;
         let started = clock.now()?;
@@ -436,7 +508,7 @@ where
         let mut crossings = Vec::new();
         for value in valid_values {
             let latest_index = station.detector.samples_seen();
-            let step = station.detector.observe(*value, eligibility);
+            let step = observe_sample(&mut station.detector, *value, eligibility);
             if let Some(onset) = step.candidate {
                 crossings.push((latest_index, onset, step.phase));
             }

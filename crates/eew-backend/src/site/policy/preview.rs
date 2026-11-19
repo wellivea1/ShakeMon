@@ -14,7 +14,7 @@ use eew_domain::{
     ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp, ServerReceiptTimestamp,
 };
 use eew_products::{
-    direct_motion::{DirectMotionNowcast, MotionMeasure},
+    direct_motion::{self, DirectMotionNowcast, MotionMeasure},
     geometry::GeoPoint,
     site_motion::{NominalSiteMotion, PointResult},
     source_prediction::{Measure, SourcePredictionField},
@@ -88,7 +88,7 @@ impl PolicyEvaluation {
         ContentHash::from_hex(&self.reference_payload_sha256).map_err(error)?;
         match &profile.rule {
             PolicyRule::ObservedFiniteWindow => {
-                if self.parent_schema != eew_products::direct_motion::SCHEMA
+                if !observed_schema(&self.parent_schema)
                     || self.score.units != profile.measure.units()
                     || self.score.source_model_median_si.is_some()
                     || self.score.source_model_aleatory_sigma_ln.is_some()
@@ -172,10 +172,15 @@ impl PolicyPreview {
     /// decision owner, evaluating current leases or authoring a new decision.
     pub fn recorded_owner(&self) -> Result<Option<DecisionLifecycleOwner>, BackendError> {
         self.config.validate().map_err(error)?;
-        if !matches!(
-            self.evidence_class,
-            EvidenceClass::HistoricalScientificReplay | EvidenceClass::SyntheticFaultInjection
-        ) || self.schema_version != PREVIEW_SCHEMA
+        let supported_evidence = match self.evidence_class {
+            EvidenceClass::HistoricalScientificReplay | EvidenceClass::SyntheticFaultInjection => {
+                true
+            }
+            EvidenceClass::ComponentOnly => super::recorded::observed_only(&self.config),
+            _ => false,
+        };
+        if !supported_evidence
+            || self.schema_version != PREVIEW_SCHEMA
             || self.product_id.is_empty()
             || self.product_id.len() > 160
             || self.revision == 0
@@ -318,6 +323,10 @@ pub struct PolicyReconstructionContext {
 enum Context {
     Source(Box<SourcePredictionField>),
     Direct(Box<DirectMotionNowcast>),
+}
+
+fn observed_schema(schema: &str) -> bool {
+    matches!(schema, direct_motion::SCHEMA | direct_motion::LIVE_SCHEMA)
 }
 
 pub fn configuration_hash(config: &PolicyConfig) -> Result<String, BackendError> {
@@ -472,6 +481,12 @@ impl Runtime {
             && self.epoch == epoch
             && self.owner.evidence_class() == evidence_class
     }
+
+    pub(super) fn expiry_due(&self, reading: ClockReading) -> bool {
+        self.owner.records().any(|record| {
+            !record.state.is_terminal() && reading.monotonic >= record.expires_at_monotonic
+        })
+    }
     fn apply(
         &mut self,
         command: DecisionLifecycleCommand,
@@ -558,11 +573,12 @@ impl Runtime {
                         })
                         .map(|f| Context::Source(Box::new(f)))
                 }
-                eew_products::direct_motion::SCHEMA => {
+                direct_motion::SCHEMA | direct_motion::LIVE_SCHEMA => {
                     serde_json::from_value::<DirectMotionNowcast>(e.payload.clone())
                         .ok()
                         .filter(|f| {
                             f.validate().is_ok()
+                                && f.schema_version == e.payload_schema_version
                                 && f.product_id == e.product_id.as_str()
                                 && f.revision == e.revision.get()
                         })
@@ -596,9 +612,7 @@ impl Runtime {
             for profile in &self.config.profiles {
                 for track in &reference.tracks {
                     let compatible = match profile.rule {
-                        PolicyRule::ObservedFiniteWindow => {
-                            track.parent_schema == eew_products::direct_motion::SCHEMA
-                        }
+                        PolicyRule::ObservedFiniteWindow => observed_schema(&track.parent_schema),
                         PolicyRule::ConditionalSource { .. } => {
                             track.parent_schema == eew_products::source_prediction::FIELD_SCHEMA
                         }
@@ -666,6 +680,14 @@ impl Runtime {
                             .and_then(|n| u64::try_from(n).ok())
                             .unwrap_or(0);
                         lease = lease.min(remaining);
+                        if let Some(timing) = &frame.live_timing {
+                            let monotonic_lease = if timing.completed_monotonic <= clock.monotonic {
+                                timing.expiry_monotonic.nanos().saturating_sub(position)
+                            } else {
+                                0
+                            };
+                            lease = lease.min(monotonic_lease);
+                        }
                     }
                     if let PolicyRule::ConditionalSource {
                         minimum_nominal_lead_s,
@@ -828,11 +850,23 @@ impl Runtime {
                 .cloned()
             {
                 let mut basis = record.basis;
-                basis.evaluation_sha256 = hash(&(
-                    "site-policy-input-unavailable/1",
-                    &episode.evaluation,
-                    clock,
-                ))?;
+                if episode.evaluation.parent_schema == direct_motion::LIVE_SCHEMA {
+                    let mut evaluation = episode.evaluation;
+                    evaluation.evaluated_replay_nanos = clock.monotonic.nanos();
+                    evaluation.evaluated_unix_nanos = clock.utc.utc().unix_nanos();
+                    evaluation.score = PolicyScore::unavailable(
+                        super::ConditionUnavailable::InputLeaseUnavailable,
+                        &evaluation.score.units,
+                    );
+                    basis.evaluation_sha256 = hash(&evaluation)?;
+                    self.evaluations.insert(basis.evaluation_sha256, evaluation);
+                } else {
+                    basis.evaluation_sha256 = hash(&(
+                        "site-policy-input-unavailable/1",
+                        &episode.evaluation,
+                        clock,
+                    ))?;
+                }
                 self.apply(
                     DecisionLifecycleCommand::Cancel {
                         expected: record.identity,
@@ -1005,7 +1039,7 @@ fn position_deadline(clock: ClockReading, lease: u64) -> Option<u64> {
 // Floor a finite nonnegative nominal duration so rounding cannot extend it.
 // The cast saturates; callers also cap it by their <=60-second policy lease.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn floor_nonnegative_nanos(seconds: f64) -> u64 {
+pub(super) fn floor_nonnegative_nanos(seconds: f64) -> u64 {
     if !seconds.is_finite() || seconds <= 0.0 {
         return 0;
     }

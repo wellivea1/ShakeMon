@@ -40,20 +40,23 @@ mod qualified_count;
 
 pub use diagnostics::{
     DeclinedPick, DeferredPick, DetectorObservationRange, DetectorSampleObservation,
-    DiscardedPendingCandidate, PickAssessment, PickRefusal, RefusalNumericBits,
-    STATION_FRAME_DIAGNOSTICS_SCHEMA, StationFrameDiagnostics,
+    DiscardedPendingCandidate, PickAssessment, PickRefusal, RefinementAssessment,
+    RefusalNumericBits, STATION_FRAME_DIAGNOSTICS_SCHEMA, StationFrameDiagnostics,
 };
 
 pub use qualified_count::{
     QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY,
     QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY,
-    QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY, QualifiedCountFrameOutcome,
-    QualifiedCountStationError, QualifiedCountStationProcessor,
+    QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY, QualifiedCountDetectorDiagnostics,
+    QualifiedCountFrameOutcome, QualifiedCountStationError, QualifiedCountStationProcessor,
     QualifiedCountStationProcessorConfig, QualifiedCountStationProcessorStatistics,
     QualifiedCountStationResetReason,
 };
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    num::NonZeroU64,
+};
 
 use eew_core::{
     CanonicalOrientationBasis, Clock, ClockError, ClockReading, ComponentEligibility,
@@ -106,6 +109,17 @@ pub struct StationProcessorConfig {
     pub s_thresholds: SThresholds,
     pub max_tracked_stations: usize,
     pub max_pending_candidates: usize,
+    /// Optional sample-time limit for treating later onsets as part of the
+    /// same station arrival sequence. Measured from its first refined onset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_history_window_nanos: Option<NonZeroU64>,
+    /// Selects the samples used for phase-amplitude growth and first-motion
+    /// background. Crossing alignment uses the same bounds as the refiner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_energy_window: Option<refine::WindowPosition>,
+    /// Assess rolling covariance through the last sample scored by the refiner.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub phase_polarization_at_refinement_end: bool,
 }
 
 impl StationProcessorConfig {
@@ -122,6 +136,9 @@ impl StationProcessorConfig {
             s_thresholds: SThresholds::unselected(),
             max_tracked_stations: MAX_TRACKED_STATIONS,
             max_pending_candidates: MAX_PENDING_CANDIDATES,
+            phase_history_window_nanos: None,
+            phase_energy_window: None,
+            phase_polarization_at_refinement_end: false,
         }
     }
 
@@ -135,6 +152,22 @@ impl StationProcessorConfig {
                 detail: error.to_string(),
             }
         })?;
+        if self.phase_energy_window == Some(refine::WindowPosition::CrossingAligned)
+            && self.refinement.window_position != refine::WindowPosition::CrossingAligned
+        {
+            return Err(StationError::UnusableRefinementConfiguration {
+                detail: "crossing-aligned phase energy requires crossing-aligned refinement"
+                    .to_owned(),
+            });
+        }
+        if self.phase_polarization_at_refinement_end
+            && self.refinement.window_position != refine::WindowPosition::CrossingAligned
+        {
+            return Err(StationError::UnusableRefinementConfiguration {
+                detail: "refinement-end polarization requires crossing-aligned refinement"
+                    .to_owned(),
+            });
+        }
         if !(1..=MAX_TRACKED_STATIONS).contains(&self.max_tracked_stations) {
             return Err(StationError::InvalidBound {
                 bound: "max_tracked_stations",
@@ -211,7 +244,10 @@ impl StationProcessorConfig {
                 s_pick::PICKER,
                 s_pick::PICKER_VERSION,
             ),
-            (refine::METHOD, refine::METHOD_VERSION),
+            (
+                refine::METHOD,
+                self.refinement.window_position.method_version(),
+            ),
             configuration,
         ))
         .map_err(|error| StationError::IdentitySerialization {
@@ -256,6 +292,8 @@ pub enum StationError {
     ContradictoryCanonicalValidity,
     #[error("source time for sample {index} is outside the retained refinement window")]
     UnretainedSourceTime { index: u64 },
+    #[error("station polarization state for sample index {index} is no longer retained")]
+    UnretainedPolarization { index: u64 },
     #[error(transparent)]
     DetectorInputTiming(#[from] DetectorInputTimingError),
     #[error(transparent)]
@@ -423,6 +461,7 @@ pub struct StationProcessorStatistics {
 struct PendingCandidate {
     candidate_id: String,
     first_crossing_index: u64,
+    first_crossing_utc: UtcTimestamp,
     sample_rate_hz: f64,
 }
 
@@ -444,10 +483,11 @@ struct EnergyRing {
     next: usize,
     filled: usize,
     latest_index: u64,
+    assessment_capacity: usize,
 }
 
 impl EnergyRing {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, assessment_capacity: usize) -> Self {
         let capacity = capacity.max(3);
         Self {
             vertical: vec![0.0; capacity],
@@ -456,6 +496,7 @@ impl EnergyRing {
             next: 0,
             filled: 0,
             latest_index: 0,
+            assessment_capacity,
         }
     }
 
@@ -486,6 +527,12 @@ impl EnergyRing {
         self.latest_index.saturating_sub(retained)
     }
 
+    fn assessment_start_index(&self) -> u64 {
+        let retained = u64::try_from(self.filled.min(self.assessment_capacity).saturating_sub(1))
+            .unwrap_or(u64::MAX);
+        self.latest_index.saturating_sub(retained)
+    }
+
     fn time_at(&self, index: u64) -> Result<UtcTimestamp, StationError> {
         if self.filled == 0 || index < self.oldest_index() || index > self.latest_index {
             return Err(StationError::UnretainedSourceTime { index });
@@ -505,19 +552,30 @@ impl EnergyRing {
     ///
     /// Returns `None` when either side is empty: a growth ratio computed from
     /// no samples is a number with no measurement behind it.
-    fn split_energy(&self, split_index: u64) -> Option<(f64, f64, f64, f64)> {
-        if self.filled == 0 || split_index <= self.oldest_index() || split_index > self.latest_index
+    fn split_energy(
+        &self,
+        split_index: u64,
+        (first_index, last_index): (u64, u64),
+    ) -> Option<(f64, f64, f64, f64)> {
+        let oldest_index = self.oldest_index();
+        if self.filled == 0
+            || first_index < oldest_index
+            || split_index <= first_index
+            || split_index > last_index
+            || last_index > self.latest_index
         {
             return None;
         }
+        let first_offset = usize::try_from(first_index - oldest_index).ok()?;
+        let last_offset = usize::try_from(last_index - oldest_index).ok()?;
         let capacity = self.vertical.len();
         let start = if self.filled < capacity { 0 } else { self.next };
+        let split_offset = usize::try_from(split_index - oldest_index).ok()?;
         let mut before = (0.0_f64, 0.0_f64, 0_u32);
         let mut after = (0.0_f64, 0.0_f64, 0_u32);
-        for offset in 0..self.filled {
+        for offset in first_offset..=last_offset {
             let slot = (start + offset) % capacity;
-            let index = self.oldest_index().saturating_add(offset as u64);
-            let bucket = if index < split_index {
+            let bucket = if offset < split_offset {
                 &mut before
             } else {
                 &mut after
@@ -547,6 +605,8 @@ struct StationState<D> {
     detector: D,
     refinement: RefinementWindow,
     covariance: Covariance,
+    covariance_history: VecDeque<Covariance>,
+    covariance_history_capacity: usize,
     energy: EnergyRing,
     /// Absolute sample counter since the last reset.
     sample_index: u64,
@@ -564,9 +624,25 @@ struct StationState<D> {
     sample_rate_hz: Option<u32>,
     unit: Option<PhysicalUnit>,
     metadata_epoch: Option<String>,
-    history: ArrivalHistory,
+    history: Option<ArrivalEpisode>,
     pending: Vec<PendingCandidate>,
     last_reset: FrameResetReason,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ArrivalEpisode {
+    first_onset_utc: UtcTimestamp,
+    previous_onset_index: u64,
+}
+
+impl ArrivalEpisode {
+    fn includes(self, crossing_utc: UtcTimestamp, window: Option<NonZeroU64>) -> bool {
+        window.is_none_or(|limit| {
+            let age = i128::from(crossing_utc.unix_nanos())
+                - i128::from(self.first_onset_utc.unix_nanos());
+            age < i128::from(limit.get())
+        })
+    }
 }
 
 /// Drives one detector and one picker per station over detector-input frames.
@@ -607,6 +683,17 @@ where
         })
     }
 
+    /// Builds an empty processor with the same settings and detector factory.
+    ///
+    /// # Errors
+    /// Returns an error if those settings fail validation.
+    pub fn fresh(&self) -> Result<Self, StationError>
+    where
+        F: Clone,
+    {
+        Self::new(self.config.clone(), self.make_detector.clone())
+    }
+
     #[must_use]
     pub fn statistics(&self) -> StationProcessorStatistics {
         let mut statistics = self.counters.clone();
@@ -619,7 +706,26 @@ where
         statistics
     }
 
-    /// Consumes one detector-input frame.
+    /// Removes a finalized superseded metadata group after its upstream windows
+    /// have been delivered. Returns the number of unfinished refinements
+    /// explicitly discarded; no candidate or pick is rewritten or fabricated.
+    pub fn retire_group(&mut self, group: &ComponentGroupKey) -> Option<usize> {
+        self.stations.remove(group).map(|state| state.pending.len())
+    }
+
+    /// Consumes one detector-input frame. The independent shadow DSP path
+    /// cannot enter a picker, even after a later capture acknowledgement.
+    ///
+    /// ```compile_fail,E0308
+    /// use eew_core::{Clock, ShadowDetectorInputFrame};
+    /// use eew_detect::CandidateDetector;
+    /// use eew_station::{StationProcessor, StationError};
+    /// fn observe_shadow<D, F>(
+    ///     processor: &mut StationProcessor<D, F>, frame: &ShadowDetectorInputFrame, clock: &dyn Clock,
+    /// ) where D: CandidateDetector + Clone, F: Fn(f64) -> Result<D, StationError> {
+    ///     processor.observe(frame, clock);
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
@@ -860,6 +966,12 @@ where
                     north: vector.north,
                     east: vector.east,
                 });
+                if station.covariance_history_capacity > 0 {
+                    if station.covariance_history.len() == station.covariance_history_capacity {
+                        station.covariance_history.pop_front();
+                    }
+                    station.covariance_history.push_back(station.covariance);
+                }
                 station.refinement.push(index, vector.z_up);
                 station.energy.push(
                     index,
@@ -926,6 +1038,7 @@ where
             station.pending.push(PendingCandidate {
                 candidate_id: candidate.candidate_id.clone(),
                 first_crossing_index: crossing.onset.first_crossing_index,
+                first_crossing_utc: crossing.first_crossing_utc,
                 sample_rate_hz: f64::from(rate_hz),
             });
             outcome.candidates.push(candidate);
@@ -1105,11 +1218,23 @@ where
         let Some(station) = self.stations.get_mut(group) else {
             return Ok(picks);
         };
+        let align_energy =
+            self.config.phase_energy_window == Some(refine::WindowPosition::CrossingAligned);
+        let align_polarization = self.config.phase_polarization_at_refinement_end;
         let pending = std::mem::take(&mut station.pending);
         for candidate in pending {
-            let refinement = station
-                .refinement
-                .refine(&self.config.refinement, candidate.first_crossing_index);
+            let mut scored = None;
+            let refinement = if diagnostics.is_some() || align_energy || align_polarization {
+                station.refinement.refine_with_assessment(
+                    &self.config.refinement,
+                    candidate.first_crossing_index,
+                    |assessment| scored = Some(assessment),
+                )
+            } else {
+                station
+                    .refinement
+                    .refine(&self.config.refinement, candidate.first_crossing_index)
+            };
             if let Err(refusal @ refine::Refused::WindowIncomplete { .. }) = refinement {
                 // Not a decision yet. The observation wait has not elapsed, and
                 // saying how much is left is more useful than a guess.
@@ -1123,35 +1248,84 @@ where
                 continue;
             }
 
-            let polarization = station.covariance.measure();
-            let evolution = station
-                .energy
-                .split_energy(candidate.first_crossing_index)
-                .map_or(
-                    AmplitudeEvolution {
-                        horizontal_growth: 1.0,
-                        vertical_growth: 1.0,
-                    },
-                    |(before_v, before_h, after_v, after_h)| AmplitudeEvolution {
-                        horizontal_growth: growth_ratio(before_h, after_h),
-                        vertical_growth: growth_ratio(before_v, after_v),
-                    },
-                );
+            let polarization_end_index = scored
+                .filter(|_| align_polarization)
+                .map(|window| window.last_index);
+            let polarization = match polarization_end_index {
+                Some(index) => station.covariance_at(index)?.measure(),
+                None => station.covariance.measure(),
+            };
+            if let (Some(diagnostics), Some(window)) = (diagnostics.as_mut(), scored) {
+                diagnostics
+                    .refinement_assessments
+                    .push(RefinementAssessment {
+                        candidate_id: candidate.candidate_id.clone(),
+                        first_crossing_index: candidate.first_crossing_index,
+                        first_crossing_utc: candidate.first_crossing_utc,
+                        window,
+                        window_first_utc: station.energy.time_at(window.first_index)?,
+                        window_last_utc: station.energy.time_at(window.last_index)?,
+                        winning_utc: station.energy.time_at(window.winning_index)?,
+                        polarization_end_index,
+                        polarization,
+                        polarization_bits_le: polarization.as_ref().ok().map(|p| {
+                            [
+                                p.rectilinearity,
+                                p.horizontality,
+                                p.horizontal_energy_fraction,
+                            ]
+                            .map(f64::to_le_bytes)
+                        }),
+                    });
+            }
+            // A successful refinement always reports its scored bounds to the
+            // callback. A refusal without a score cannot produce a phase pick.
+            let energy_bounds = if align_energy {
+                scored.map(|window| (window.first_index, window.last_index))
+            } else {
+                Some((
+                    station.energy.assessment_start_index(),
+                    station.energy.latest_index,
+                ))
+            };
+            let phase_energy = energy_bounds.and_then(|bounds| {
+                station
+                    .energy
+                    .split_energy(candidate.first_crossing_index, bounds)
+            });
+            let evolution = phase_energy.map_or(
+                AmplitudeEvolution {
+                    horizontal_growth: 1.0,
+                    vertical_growth: 1.0,
+                },
+                |(before_v, before_h, after_v, after_h)| AmplitudeEvolution {
+                    horizontal_growth: growth_ratio(before_h, after_h),
+                    vertical_growth: growth_ratio(before_v, after_v),
+                },
+            );
             let first_motion = refinement.as_ref().ok().and_then(|refined| {
                 let amplitude = station.refinement.value_at(refined.onset_index)?;
-                let background = station
-                    .energy
-                    .split_energy(candidate.first_crossing_index)
-                    .map(|(before_v, _, _, _)| before_v.sqrt())?;
+                let (before_v, _, _, _) = phase_energy?;
                 Some(FirstMotion {
                     vertical_amplitude: amplitude,
-                    background_amplitude: background,
+                    background_amplitude: before_v.sqrt(),
                 })
             });
 
+            let episode = station.history.filter(|episode| {
+                episode.includes(
+                    candidate.first_crossing_utc,
+                    self.config.phase_history_window_nanos,
+                )
+            });
+            let history = episode.map_or(ArrivalHistory::First, |episode| {
+                ArrivalHistory::Subsequent {
+                    previous_onset_index: episode.previous_onset_index,
+                }
+            });
             let determination = determine(
                 &self.config,
-                station.history,
+                history,
                 polarization,
                 refinement,
                 evolution,
@@ -1159,12 +1333,14 @@ where
             );
             match determination {
                 Ok(determination) => {
-                    if let Some(diagnostics) = diagnostics.as_mut() {
+                    if let (Some(diagnostics), Some((energy_start, energy_end))) =
+                        (diagnostics.as_mut(), energy_bounds)
+                    {
                         diagnostics.pick_assessments.push(PickAssessment {
                             candidate_id: candidate.candidate_id.clone(),
                             family: determination.family,
                             picker: determination.picker,
-                            previous_onset_index: match station.history {
+                            previous_onset_index: match history {
                                 ArrivalHistory::First => None,
                                 ArrivalHistory::Subsequent {
                                     previous_onset_index,
@@ -1172,8 +1348,8 @@ where
                             },
                             first_crossing_index: candidate.first_crossing_index,
                             refined_onset_index: determination.refinement.onset_index,
-                            energy_start_index: station.energy.oldest_index(),
-                            energy_end_index_inclusive: station.energy.latest_index,
+                            energy_start_index: energy_start,
+                            energy_end_index_inclusive: energy_end,
                             polarization,
                             amplitude_evolution: evolution,
                             p_path_first_motion: first_motion,
@@ -1205,9 +1381,11 @@ where
                         &determination,
                         &self.config.refinement,
                     ));
-                    station.history = ArrivalHistory::Subsequent {
+                    station.history = Some(ArrivalEpisode {
+                        first_onset_utc: episode
+                            .map_or(onset_utc, |episode| episode.first_onset_utc),
                         previous_onset_index: determination.refinement.onset_index,
-                    };
+                    });
                 }
                 Err(refusal) => {
                     if let Some(diagnostics) = diagnostics.as_mut() {
@@ -1361,7 +1539,7 @@ fn build_pick(
             threshold_basis: Some(determination.threshold_basis),
             refiner: Some(RefinerIdentity {
                 algorithm: refine::METHOD.to_owned(),
-                algorithm_version: refine::METHOD_VERSION.to_owned(),
+                algorithm_version: refinement.window_position.method_version().to_owned(),
                 configuration_version: refinement.version.clone(),
                 threshold_basis: Some(refinement.basis),
             }),
@@ -1439,12 +1617,23 @@ impl<D: CandidateDetector> StationState<D> {
                 }
             })?;
         let capacity = refinement.capacity();
+        let (pre, post) = refinement.capacities();
+        // A retained crossing-aligned scored window uses pre + post + 1
+        // samples. Only its possible frame overhang can precede the current
+        // covariance, so keep one snapshot per possible distance to that end.
+        let covariance_history_capacity = if config.phase_polarization_at_refinement_end {
+            capacity - (pre + post)
+        } else {
+            0
+        };
         Ok(Self {
             detector,
             configuration_sha256,
             refinement,
             covariance,
-            energy: EnergyRing::new(capacity),
+            covariance_history: VecDeque::with_capacity(covariance_history_capacity),
+            covariance_history_capacity,
+            energy: EnergyRing::new(capacity, (pre + post).max(3)),
             sample_index: 0,
             state_start_utc: None,
             next_expected_utc: None,
@@ -1452,10 +1641,24 @@ impl<D: CandidateDetector> StationState<D> {
             sample_rate_hz: None,
             unit: None,
             metadata_epoch: None,
-            history: ArrivalHistory::First,
+            history: None,
             pending: Vec::new(),
             last_reset: FrameResetReason::FirstFrame,
         })
+    }
+
+    fn covariance_at(&self, index: u64) -> Result<&Covariance, StationError> {
+        let back = self
+            .energy
+            .latest_index
+            .checked_sub(index)
+            .and_then(|back| usize::try_from(back).ok())
+            .ok_or(StationError::UnretainedPolarization { index })?;
+        self.covariance_history
+            .iter()
+            .rev()
+            .nth(back)
+            .ok_or(StationError::UnretainedPolarization { index })
     }
 
     /// Every reason this frame breaks continuity with the last one.
@@ -1521,6 +1724,7 @@ impl<D: CandidateDetector> StationState<D> {
         self.detector.reset(reason.detector_reason());
         self.refinement.clear();
         self.covariance.clear();
+        self.covariance_history.clear();
         self.energy.clear();
         self.sample_index = 0;
         self.state_start_utc = None;
@@ -1530,7 +1734,7 @@ impl<D: CandidateDetector> StationState<D> {
         // The arrival history resets with the state: after a discontinuity the
         // next arrival is the first one this stream has seen, which is what
         // makes it eligible to be a P again.
-        self.history = ArrivalHistory::First;
+        self.history = None;
         self.last_reset = reason;
     }
 }
@@ -1847,9 +2051,50 @@ fn bump(value: &mut u64) -> Result<(), StationError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EnergyRing, StationError, candidate_identity, precision_limits};
+    use super::{ArrivalEpisode, EnergyRing, StationError, candidate_identity, precision_limits};
     use eew_detect::StreamIdentity;
     use eew_domain::UtcTimestamp;
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn energy_split_uses_only_its_requested_retained_samples()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut energy = super::EnergyRing::new(8, 5);
+        let utc = UtcTimestamp::from_unix_nanos(1_500_000_000_000_000_000)?;
+        for index in 0..8 {
+            let (vertical, horizontal) = if index < 5 { (1.0, 9.0) } else { (16.0, 4.0) };
+            energy.push(index, utc, vertical, horizontal);
+        }
+        let expected = Some((1.0, 9.0, 16.0, 4.0));
+        assert_eq!(energy.split_energy(5, (3, 7)), expected);
+        for index in 8..11 {
+            energy.push(index, utc, 5_000.0, 6_000.0);
+        }
+        assert_eq!(energy.split_energy(5, (3, 7)), expected);
+        assert_eq!(energy.split_energy(5, (2, 7)), None);
+        assert_eq!(energy.split_energy(5, (5, 7)), None);
+        assert_eq!(energy.split_energy(5, (3, 11)), None);
+        energy.clear();
+        assert_eq!(energy.split_energy(5, (3, 7)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn arrival_history_uses_a_half_open_window_from_the_first_onset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let origin = 1_500_000_000_000_000_000_i64;
+        let end = origin + 60_000_000_000;
+        let window = NonZeroU64::new(60_000_000_000);
+        let episode = ArrivalEpisode {
+            first_onset_utc: UtcTimestamp::from_unix_nanos(origin)?,
+            previous_onset_index: 2_900,
+        };
+        assert!(episode.includes(UtcTimestamp::from_unix_nanos(end - 1)?, window));
+        assert!(!episode.includes(UtcTimestamp::from_unix_nanos(end)?, window));
+        assert!(!episode.includes(UtcTimestamp::from_unix_nanos(end + 1)?, window));
+        assert!(episode.includes(UtcTimestamp::from_unix_nanos(end + 1)?, None));
+        Ok(())
+    }
 
     #[test]
     fn determination_retains_actual_terminal_paths_and_all_supported_families() {
@@ -2050,7 +2295,7 @@ mod tests {
 
     #[test]
     fn retained_source_times_follow_ring_wrap_and_reset_without_extrapolation() {
-        let mut ring = EnergyRing::new(3);
+        let mut ring = EnergyRing::new(3, 3);
         for index in 0..5 {
             let time = UtcTimestamp::from_unix_nanos(
                 1_000

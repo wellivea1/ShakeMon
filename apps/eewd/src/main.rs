@@ -20,6 +20,7 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 mod serve;
 
 #[derive(Debug, Parser)]
+#[command(group(clap::ArgGroup::new("regional_input").args(["recorded_regional", "development_regional"])))]
 #[command(
     name = "eewd",
     version,
@@ -33,6 +34,62 @@ struct Cli {
     /// Validate, start the bounded pipeline, report health, and shut down immediately.
     #[arg(long)]
     dry_run: bool,
+
+    /// Reproduce a stopped regional shadow policy from its original grids and observed service clocks.
+    /// Supply result.json and its SHA-256. Prints a comparison after regenerating in temporary storage.
+    #[arg(long, num_args=2, value_names=["RESULT","SHA256"], conflicts_with_all=["serve","dry_run","development_capture","development_station_processing","recorded_regional","development_regional"])]
+    replay_regional_policy: Vec<String>,
+
+    /// Process existing verified regional SeedLink captures without provider contact.
+    /// Processing clocks/order are authored; this is not continuous or latency evidence.
+    #[arg(long, requires = "recorded_regional_output", conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "development_regional"])]
+    recorded_regional: Option<PathBuf>,
+
+    /// New JSONL output retaining original input provenance and native station products.
+    #[arg(long, requires = "recorded_regional")]
+    recorded_regional_output: Option<PathBuf>,
+
+    /// Interpret the recorded regional input as a segmented series index.
+    /// Use '-' as the input path to read index rows from standard input.
+    /// Provide a new output directory for its separate journals.
+    #[arg(long, requires = "recorded_regional")]
+    recorded_regional_series: bool,
+
+    /// Explicit finite regional provider run using enabled profiles and pinned metadata.
+    /// Real transport clocks remain unqualified; no warning delivery or restart resume.
+    #[arg(long, conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
+    development_regional: Option<PathBuf>,
+
+    /// Run bounded station DSP on provisional regional inputs and retain its private diagnostics.
+    #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
+    regional_shadow_dsp: bool,
+
+    /// Journal independently observed motion from verified regional captures.
+    #[arg(long, requires_all = ["development_regional","regional_working_state"])]
+    regional_station_motion: bool,
+
+    /// Rotate regional diagnostics into immutable data segments with this byte cap.
+    #[arg(long, requires = "development_regional")]
+    regional_journal_segment_bytes: Option<usize>,
+
+    /// Retire closed superseded native metadata groups and preserve late-input
+    /// frontiers across loss resets. Still finite; cold restart requires a pinned predecessor.
+    #[arg(long, requires = "regional_input")]
+    regional_working_state: bool,
+
+    /// Write confirmed journal-prefix checkpoints and explicitly withhold unknown
+    /// captured tails during cold recovery. Still finite and non-operational.
+    #[arg(long, requires_all = ["regional_working_state", "development_regional"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    regional_checkpoint: bool,
+
+    /// Pinned finalized native regional result for cold progress recovery.
+    /// Requires the original capture roots and a new run directory; no crash-tail resume.
+    #[arg(long, requires_all = ["regional_working_state", "development_regional", "regional_predecessor_sha256"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    regional_predecessor: Option<PathBuf>,
+
+    /// Exact SHA-256 of the finalized predecessor result supplied above.
+    #[arg(long, requires = "regional_predecessor", conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    regional_predecessor_sha256: Option<String>,
 
     /// Execute one explicitly configured finite development provider capture.
     #[arg(long, conflicts_with_all = ["serve", "dry_run"])]
@@ -100,6 +157,16 @@ struct Cli {
     /// PKCS#8 Ed25519 development key; signed local messages only, no delivery authority.
     #[arg(long, requires = "serve")]
     development_signing_key: Option<PathBuf>,
+    /// Relay pinned recorded-regional policy files over signed local IPC. Repeat
+    /// for each segment in order, then its finalization file and original hash.
+    #[arg(long, num_args=2,value_names=["PATH","SHA256"],action=clap::ArgAction::Append,
+        requires_all=["serve","development_signing_key"],conflicts_with_all=["dry_run","development_live_shadow","development_capture","development_regional","recorded_regional","site_registry","lifecycle_root","decision_root","development_replay_checkpoint","lifecycle_demo"])]
+    recorded_policy_file: Vec<String>,
+    /// Follow a private regional policy directory over signed local IPC.
+    /// Pin the exact SHA-256 of that directory's declaration.json.
+    #[arg(long="regional-policy", visible_alias="regional-observed-policy", num_args=2, value_names=["DIRECTORY","DECLARATION_SHA256"],
+        requires_all=["serve","development_signing_key"],conflicts_with_all=["dry_run","development_live_shadow","development_capture","development_regional","recorded_regional","site_registry","lifecycle_root","decision_root","development_replay_checkpoint","lifecycle_demo","recorded_policy_file"])]
+    regional_observed_policy: Vec<String>,
     /// Private development replay checkpoint; requires explicit persistent sites.
     #[arg(long, requires_all = ["serve", "site_registry"], conflicts_with_all = ["lifecycle_root", "decision_root"])]
     development_replay_checkpoint: Option<PathBuf>,
@@ -129,7 +196,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let development = cli.development_capture || cli.development_live_shadow;
+    let development = cli.development_capture
+        || cli.development_live_shadow
+        || cli.development_regional.is_some()
+        || !cli.regional_observed_policy.is_empty();
     let outcome = runtime.block_on(run(cli));
     if development {
         runtime.shutdown_timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT);
@@ -164,7 +234,118 @@ fn initialize_tracing() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let [result, expected] = cli.replay_regional_policy.as_slice() {
+        let summary = eewd::development_regional::replay_observed_policy(
+            std::path::Path::new(result),
+            eew_domain::ContentHash::from_hex(expected)?,
+        )
+        .await?;
+        writeln!(io::stdout().lock(), "{}", serde_json::to_string(&summary)?)?;
+        return Ok(());
+    }
+    if let Some(path) = &cli.development_regional {
+        let current_directory = env::current_dir().context("determine current directory")?;
+        let context =
+            ConfigValidationContext::from_process(find_repository_root(&current_directory))?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let interrupt = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                stop.send_replace(true);
+            }
+        });
+        let result = eewd::development_regional::run_with_options(
+            path,
+            &context,
+            serve::development_producer()?,
+            Arc::new(eew_core::SystemClock::new()),
+            shutdown,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: cli.regional_working_state,
+                checkpoint: cli.regional_checkpoint,
+                shadow_dsp: cli.regional_shadow_dsp,
+                station_motion: cli.regional_station_motion,
+                journal_segment_bytes: cli.regional_journal_segment_bytes,
+                predecessor: cli
+                    .regional_predecessor
+                    .as_ref()
+                    .map(|result| {
+                        Ok::<_, anyhow::Error>(eewd::development_regional::PredecessorInput {
+                            result: result.clone(),
+                            sha256: cli
+                                .regional_predecessor_sha256
+                                .clone()
+                                .context("regional predecessor SHA-256 required")?,
+                        })
+                    })
+                    .transpose()?,
+            },
+        )
+        .await;
+        interrupt.abort();
+        let summary = result?;
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&summary)?
+        )?;
+        anyhow::ensure!(
+            summary["status"] == "stopped",
+            "regional development run failed; retained result records the limits and outcome"
+        );
+        return Ok(());
+    }
+    if let Some(path) = &cli.recorded_regional {
+        let output = cli
+            .recorded_regional_output
+            .as_ref()
+            .context("recorded regional output is required")?;
+        let producer = serve::development_producer()?;
+        let summary = if cli.recorded_regional_series && path.as_os_str() == "-" {
+            eewd::recorded_regional::run_series_from_reader(io::stdin().lock(), output, producer)?
+        } else if cli.recorded_regional_series {
+            eewd::recorded_regional::run_series(path, output, producer)?
+        } else {
+            eewd::recorded_regional::run_selected(
+                path,
+                output,
+                producer,
+                cli.regional_working_state,
+            )?
+        };
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(&summary)?
+        )?;
+        return Ok(());
+    }
     if cli.serve {
+        if !cli.recorded_policy_file.is_empty() || !cli.regional_observed_policy.is_empty() {
+            let endpoint = match cli.endpoint {
+                Some(endpoint) => endpoint,
+                None => serve::default_endpoint()?,
+            };
+            let key = cli
+                .development_signing_key
+                .as_deref()
+                .context("signed regional policy requires a development key")?;
+            if !cli.regional_observed_policy.is_empty() {
+                return serve::run_regional_policy(
+                    &cli.regional_observed_policy,
+                    &endpoint,
+                    key,
+                    cli.service_instance_id.as_deref(),
+                )
+                .await;
+            }
+            return serve::run_recorded_policy(
+                &cli.recorded_policy_file,
+                &endpoint,
+                key,
+                cli.service_instance_id.as_deref(),
+            )
+            .await;
+        }
         let live_config = if cli.development_live_shadow {
             let current_directory = env::current_dir().context("determine current directory")?;
             let context =
@@ -385,6 +566,102 @@ mod tests {
     use super::*;
 
     #[test]
+    fn working_retirement_requires_an_explicit_regional_consumer() {
+        assert!(Cli::try_parse_from(["eewd", "--regional-working-state"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--development-regional",
+                "private.json",
+                "--regional-working-state"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--recorded-regional",
+                "private.json",
+                "--recorded-regional-output",
+                "new.jsonl",
+                "--regional-working-state"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["eewd", "--development-capture", "--regional-working-state"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn regional_provider_mode_is_explicit_and_excludes_other_daemon_modes() {
+        let base = ["eewd", "--development-regional", "private.json"];
+        assert!(Cli::try_parse_from(base).is_ok());
+        for flag in [
+            "--serve",
+            "--dry-run",
+            "--development-capture",
+            "--development-station-processing",
+            "--recorded-regional-series",
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain([flag])).is_err());
+        }
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain([
+                "--recorded-regional",
+                "recorded.json",
+                "--recorded-regional-output",
+                "out.jsonl"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn regional_journal_segments_require_a_provider_run() {
+        let option = ["--regional-journal-segment-bytes", "8192"];
+        assert!(Cli::try_parse_from(["eewd"].into_iter().chain(option)).is_err());
+        let provider = ["eewd", "--development-regional", "private.json"];
+        assert!(Cli::try_parse_from(provider.into_iter().chain(option)).is_ok());
+        assert!(
+            Cli::try_parse_from(
+                provider
+                    .into_iter()
+                    .chain(option)
+                    .chain(["--regional-working-state", "--regional-checkpoint"])
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn recorded_regional_requires_a_new_output_and_excludes_provider_modes() {
+        assert!(Cli::try_parse_from(["eewd", "--recorded-regional", "private.json"]).is_err());
+        assert!(Cli::try_parse_from(["eewd", "--recorded-regional-output", "new.jsonl"]).is_err());
+        assert!(Cli::try_parse_from(["eewd", "--recorded-regional-series"]).is_err());
+        let base = [
+            "eewd",
+            "--recorded-regional",
+            "private.json",
+            "--recorded-regional-output",
+            "new.jsonl",
+        ];
+        assert!(Cli::try_parse_from(base).is_ok());
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--recorded-regional-series"])).is_ok()
+        );
+        for flag in [
+            "--serve",
+            "--development-capture",
+            "--development-station-processing",
+            "--dry-run",
+        ] {
+            assert!(Cli::try_parse_from(base.into_iter().chain([flag])).is_err());
+        }
+    }
+
+    #[test]
     fn development_station_processing_requires_explicit_capture() {
         assert!(Cli::try_parse_from(["eewd", "--development-station-processing"]).is_err());
         assert!(
@@ -529,7 +806,10 @@ mod tests {
         for flag in ["--lifecycle-root", "--decision-root"] {
             let mut arguments = base.to_vec();
             arguments.extend([flag, "private-ledger"]);
-            assert!(Cli::try_parse_from(arguments).is_err());
+            assert!(
+                Cli::try_parse_from(arguments.clone()).is_err(),
+                "{arguments:?}"
+            );
         }
     }
 
@@ -570,6 +850,93 @@ mod tests {
                 "--decision-root",
                 "private",
                 "--decision-demo"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn regional_checkpoint_requires_the_actual_working_provider_consumer() {
+        for arguments in [
+            vec!["eewd", "--regional-checkpoint"],
+            vec![
+                "eewd",
+                "--regional-checkpoint",
+                "--development-regional",
+                "input.json",
+            ],
+            vec![
+                "eewd",
+                "--regional-checkpoint",
+                "--regional-working-state",
+                "--recorded-regional",
+                "input.json",
+                "--recorded-regional-output",
+                "output.jsonl",
+            ],
+            vec![
+                "eewd",
+                "--regional-checkpoint",
+                "--regional-working-state",
+                "--development-regional",
+                "input.json",
+                "--serve",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--regional-checkpoint",
+                "--regional-working-state",
+                "--development-regional",
+                "input.json"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn regional_predecessor_requires_provider_working_mode_and_explicit_pin() {
+        let hash = "a".repeat(64);
+        for arguments in [
+            vec!["eewd", "--regional-predecessor", "old/result.json"],
+            vec!["eewd", "--regional-predecessor-sha256", hash.as_str()],
+            vec![
+                "eewd",
+                "--development-regional",
+                "input.json",
+                "--regional-predecessor",
+                "old/result.json",
+                "--regional-predecessor-sha256",
+                hash.as_str(),
+            ],
+            vec![
+                "eewd",
+                "--recorded-regional",
+                "input.json",
+                "--recorded-regional-output",
+                "out.jsonl",
+                "--regional-working-state",
+                "--regional-predecessor",
+                "old/result.json",
+                "--regional-predecessor-sha256",
+                hash.as_str(),
+            ],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+        assert!(
+            Cli::try_parse_from([
+                "eewd",
+                "--development-regional",
+                "input.json",
+                "--regional-working-state",
+                "--regional-predecessor",
+                "old/result.json",
+                "--regional-predecessor-sha256",
+                hash.as_str()
             ])
             .is_ok()
         );

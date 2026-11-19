@@ -101,7 +101,7 @@ fn revision_diagnostics_distinguish_actual_estimate_station_and_support_changes(
     } = fixture()?;
     let estimate = |windows: &[MagnitudeWaveformWindow], at| {
         Inputs::new(windows).estimate(Request {
-            descriptor: &descriptor,
+            timeline: super::Timeline::Historical(&descriptor),
             fit: &fit,
             observations: &observations,
             geometry_supported: true,
@@ -170,7 +170,7 @@ fn magnitude_consumer_withholds_clipped_stale_zero_ambiguous_future_and_unaligne
     } = fixture()?;
     let estimate = |windows: &[MagnitudeWaveformWindow], at| {
         Inputs::new(windows).estimate(Request {
-            descriptor: &descriptor,
+            timeline: super::Timeline::Historical(&descriptor),
             fit: &fit,
             observations: &observations,
             geometry_supported: true,
@@ -284,6 +284,74 @@ fn magnitude_consumer_withholds_clipped_stale_zero_ambiguous_future_and_unaligne
             .stations
             .iter()
             .all(|s| s.unavailable_reason.as_deref() == Some("unknown_upstream_time_alignment"))
+    );
+    Ok(())
+}
+
+#[test]
+fn regional_magnitude_respects_monotonic_freshness_and_scoped_retirement()
+-> Result<(), Box<dyn Error>> {
+    let Fixture {
+        fit,
+        observations,
+        windows,
+        ..
+    } = fixture()?;
+    let mut history = super::RegionalWaveforms::default();
+    let clock = |relative_utc, monotonic| -> Result<eew_core::ClockReading, Box<dyn Error>> {
+        Ok(eew_core::ClockReading {
+            utc: eew_domain::ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
+                ORIGIN + relative_utc,
+            )?),
+            monotonic: eew_domain::MonotonicTimestamp::from_nanos(monotonic),
+        })
+    };
+    let estimate = |history: &super::RegionalWaveforms, reading: eew_core::ClockReading| {
+        history.inputs().estimate(Request {
+            timeline: super::Timeline::Regional(reading),
+            fit: &fit,
+            observations: &observations,
+            geometry_supported: true,
+            velocity_p: 6.0,
+            source_id: "source.regional",
+            revision: 1,
+            at: reading.monotonic.nanos(),
+        })
+    };
+    let first = clock(10_000_000_000, 10_000_000_000)?;
+    assert!(
+        history
+            .admit(windows.clone(), clock(10_000_000_000, 9_999_999_999)?)
+            .is_err()
+    );
+    assert!(estimate(&history, first)?.estimate.value().is_none());
+    history.admit(windows.clone(), first)?;
+    let just_fresh = estimate(&history, clock(70_000_000_000, 39_999_999_999)?)?;
+    assert!(just_fresh.estimate.value().is_some());
+    let stale = estimate(&history, clock(11_000_000_000, 40_000_000_000)?)?;
+    assert!(stale.estimate.value().is_none());
+    assert!(
+        stale.stations.iter().all(|station| {
+            station.unavailable_reason.as_deref() == Some("stale_waveform_input")
+        })
+    );
+    history.retire_group(windows[0].instrument_group);
+    let remaining = estimate(&history, first)?;
+    assert!(remaining.estimate.value().is_none());
+    assert_eq!(
+        remaining
+            .stations
+            .iter()
+            .filter(|station| station.station_ml.is_some())
+            .count(),
+        1
+    );
+    history.retire_station(&windows[1].site_id);
+    assert!(
+        estimate(&history, first)?
+            .stations
+            .iter()
+            .all(|station| station.inputs.is_empty())
     );
     Ok(())
 }

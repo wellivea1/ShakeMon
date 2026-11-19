@@ -1,0 +1,214 @@
+//! Finite motion grids over revisions admitted by the ordered station journal.
+
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+
+use anyhow::Result;
+use anyhow::ensure;
+use eew_backend::live_station::nowcast::Publisher;
+use eew_core::{Clock, ClockReading};
+use eew_domain::ContentHash;
+use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind, Sha256Hex};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{AuthorityClock, DirectMotionSelection, derived, hash};
+
+const JOURNAL_NAME: &str = "regional-direct-motion.journal";
+pub(super) const CONFIG_NAME: &str = "regional-direct-motion-config.json";
+pub(super) const PROJECTION_SCHEDULE: &str = "bounded_fifo_collection/1";
+
+pub(super) fn declaration(
+    selection: &DirectMotionSelection,
+    bytes: &[u8],
+    projection_interval: Option<u64>,
+) -> Value {
+    let mut value = derived::declaration(JOURNAL_NAME);
+    value["authority"] = json!(selection.authority);
+    value["original_config_sha256"] = json!(hash(bytes));
+    value["original_config"] = json!(CONFIG_NAME);
+    value["maximum_cell_comparisons"] = json!(selection.maximum_cell_comparisons);
+    value["comparison_budget_scope"] = json!("per_projection");
+    value["input"] = json!("verified station motion admitted to the ordered regional journal");
+    if let Some(millis) = projection_interval {
+        value["projection_schedule"] = json!(PROJECTION_SCHEDULE);
+        value["projection_interval_millis"] = json!(millis);
+        value["collecting_batches"] = json!(derived::MAX_PROJECTION_BATCHES);
+        value["pending_projections"] = json!(derived::PENDING_PROJECTIONS);
+        value["in_flight_batches"] = json!(derived::MAX_PROJECTION_BATCHES);
+    }
+    value
+}
+
+pub(super) type Dispatch = derived::Dispatch<Vec<ProductEnvelope>>;
+pub(super) type Run = derived::Run<Motion>;
+
+pub(super) fn offer(dispatch: &Dispatch, products: &[ProductEnvelope]) {
+    let motion = products
+        .iter()
+        .filter(|product| product.product_kind == ProductKind::StationGroundMotion);
+    if motion.clone().next().is_some() {
+        dispatch.offer(motion.cloned().collect());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn start(
+    root: &Path,
+    minimum_free_bytes: u64,
+    producer: &ProducerIdentity,
+    selection: &DirectMotionSelection,
+    bytes: &[u8],
+    started: ClockReading,
+    motion_config: eew_backend::live_station::nowcast::MotionConfigurations,
+    clock: Arc<AuthorityClock>,
+    projection_interval: Option<u64>,
+    policy: Option<Dispatch>,
+) -> Result<Run> {
+    let run_id = ContentHash::from_bytes(
+        Sha256::digest(serde_json::to_vec(&(
+            "finite-regional-direct-motion/1",
+            &selection.authority,
+            started,
+        ))?)
+        .into(),
+    );
+    let mut header = json!({"selection":declaration(selection, bytes, projection_interval)});
+    let field = match &motion_config {
+        eew_backend::live_station::nowcast::MotionConfigurations::Common(_) => {
+            "station_motion_configuration_sha256"
+        }
+        eew_backend::live_station::nowcast::MotionConfigurations::ByStation(_) => {
+            "station_motion_configurations"
+        }
+    };
+    header[field] = json!(motion_config);
+    let publisher = Publisher::new_regional_working(
+        producer,
+        bytes,
+        run_id,
+        started.utc.utc(),
+        motion_config,
+        selection.maximum_cell_comparisons,
+    )?;
+    header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
+    Run::start(
+        root,
+        minimum_free_bytes,
+        Motion {
+            publisher,
+            policy,
+            input_cut: None,
+        },
+        started,
+        clock,
+        header,
+        projection_interval.map(Duration::from_millis),
+    )
+}
+
+pub(super) struct Motion {
+    publisher: Publisher,
+    policy: Option<Dispatch>,
+    input_cut: Option<derived::GridInputCut>,
+}
+
+impl derived::Input for Vec<ProductEnvelope> {
+    fn accounted_bytes(&self) -> Result<usize> {
+        derived::product_bytes(self)
+    }
+}
+
+impl derived::Track for Motion {
+    type Input = Vec<ProductEnvelope>;
+    const NAME: &'static str = "direct-motion";
+    const UPDATE: &'static str = "native_direct_motion_update";
+    const JOURNAL_FILE: &'static str = "regional-direct-motion.jsonl";
+
+    fn update(
+        &mut self,
+        work: Option<&Self::Input>,
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>> {
+        let (checked, products) = self
+            .publisher
+            .update_measured(work.map_or(&[], Vec::as_slice), clock)?;
+        self.input_cut = None;
+        if !products.is_empty() {
+            self.input_cut = Some(derived::GridInputCut {
+                checked,
+                combined_sha256: work.map(|parents| batch_digest(parents)).transpose()?,
+                batches: Vec::new(),
+            });
+        }
+        Ok(products)
+    }
+
+    fn update_projection_cut(
+        &mut self,
+        batches: &mut [derived::Batch<Self::Input>],
+        clock: &dyn Clock,
+    ) -> Result<Vec<ProductEnvelope>> {
+        let mut combined = Vec::new();
+        let mut combined_digest = Sha256::new();
+        combined_digest.update(b"[");
+        let mut originals = Vec::with_capacity(batches.len());
+        for batch in batches {
+            ensure!(!batch.work.is_empty(), "empty original motion batch");
+            let encoded = serde_json::to_vec(&batch.work)?;
+            originals.push(derived::ProjectionBatchIdentity {
+                offered_at: batch.offered_at,
+                sha256: Sha256Hex::from_content_hash(ContentHash::from_bytes(
+                    Sha256::digest(&encoded).into(),
+                )),
+            });
+            if !combined.is_empty() {
+                combined_digest.update(b",");
+            }
+            // The interior of a compact JSON array already contains the
+            // original envelope bytes and all within-batch separators.
+            combined_digest.update(&encoded[1..encoded.len() - 1]);
+            combined.append(&mut batch.work);
+        }
+        combined_digest.update(b"]");
+        let combined_sha256 = Sha256Hex::from_content_hash(ContentHash::from_bytes(
+            combined_digest.finalize().into(),
+        ));
+        let (checked, products) = self.publisher.update_measured(&combined, clock)?;
+        self.input_cut = Some(derived::GridInputCut {
+            checked,
+            combined_sha256: Some(combined_sha256),
+            batches: originals,
+        });
+        Ok(products)
+    }
+
+    fn withdraw(
+        &mut self,
+        confirmed: &[ProductEnvelope],
+        reading: ClockReading,
+        reason: &str,
+    ) -> Result<Vec<ProductEnvelope>> {
+        Ok(self
+            .publisher
+            .withdraw_published(confirmed, reading, reason)?)
+    }
+
+    fn grid_input_cut(&self) -> Option<&derived::GridInputCut> {
+        self.input_cut.as_ref()
+    }
+    fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
+        if let Some(policy) = &self.policy {
+            policy.offer(heads.values().cloned().collect());
+        }
+    }
+    fn summary(&self) -> Value {
+        json!(&self.publisher.summary)
+    }
+}
+
+fn batch_digest(parents: &[ProductEnvelope]) -> Result<Sha256Hex> {
+    let encoded = serde_json::to_vec(parents)?;
+    Ok(Sha256Hex::from_content_hash(ContentHash::from_bytes(
+        Sha256::digest(encoded).into(),
+    )))
+}

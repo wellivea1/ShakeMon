@@ -119,6 +119,19 @@ impl ComponentAssemblyConfig {
         })
     }
 
+    /// Keeps the validated capacity limits while selecting a different bounded wait.
+    pub fn with_reorder_window_nanos(self, nanos: u64) -> Result<Self, ComponentAssemblyError> {
+        Self::new(
+            nanos,
+            self.max_pending_records,
+            self.max_pending_windows,
+            self.max_windows_per_record,
+            self.max_tracked_groups,
+            self.max_tracked_streams,
+            self.max_recent_record_ids,
+        )
+    }
+
     #[must_use]
     pub const fn reorder_window_nanos(self) -> u64 {
         self.reorder_window_nanos
@@ -183,7 +196,73 @@ pub struct ComponentGroupKey {
     metadata_endpoint: EndpointId,
 }
 
+// A retirement frontier covers one delivery-bound instrument across metadata
+// documents. It does not establish equivalence across providers or responses.
+type DeliveryInstrumentKey = (
+    ProviderId,
+    EndpointId,
+    String,
+    String,
+    String,
+    String,
+    ProviderId,
+    EndpointId,
+);
+
+/// Closed sample-window progress retained after a metadata group is retired.
+/// The full original group is provenance; its whole-document hash is excluded
+/// from the bounded frontier key so a document refresh cannot reopen old time.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ComponentGroupRetirement {
+    pub group: ComponentGroupKey,
+    pub finalized_through: WindowIndex,
+    pub finalized_through_start_utc: UtcTimestamp,
+}
+
+impl ComponentGroupRetirement {
+    /// A retained raw-input witness for this delivery/metadata group and closed
+    /// window. This proves coverage, not that a caller actually finalized it.
+    pub fn is_covered_by(
+        &self,
+        record: &NormalizedWaveformRecord,
+    ) -> Result<bool, ComponentAssemblyError> {
+        if self.group != ComponentGroupKey::for_record(record)? {
+            return Ok(false);
+        }
+        let (_, coverage) = ComponentAssembler::coverage_for(record)?;
+        Ok(coverage
+            .iter()
+            .any(|part| part.window == self.finalized_through))
+    }
+}
+
 impl ComponentGroupKey {
+    /// Delivery-bound instrument match, excluding metadata document packaging.
+    /// This is not a cross-provider physical or response equivalence decision.
+    #[must_use]
+    pub fn same_delivery_instrument(&self, other: &Self) -> bool {
+        self.waveform_provider == other.waveform_provider
+            && self.waveform_endpoint == other.waveform_endpoint
+            && self.network == other.network
+            && self.station == other.station
+            && self.location == other.location
+            && self.channel_family == other.channel_family
+            && self.metadata_provider == other.metadata_provider
+            && self.metadata_endpoint == other.metadata_endpoint
+    }
+
+    fn delivery_instrument(&self) -> DeliveryInstrumentKey {
+        (
+            self.waveform_provider.clone(),
+            self.waveform_endpoint.clone(),
+            self.network.clone(),
+            self.station.clone(),
+            self.location.clone(),
+            self.channel_family.clone(),
+            self.metadata_provider.clone(),
+            self.metadata_endpoint.clone(),
+        )
+    }
     /// The group a record belongs to.
     ///
     /// # Errors
@@ -513,8 +592,7 @@ impl ComponentChannelWindow {
         self.slices
             .iter()
             .find(|slice| {
-                slice.record().capture().record_id
-                    == self.processing.representative_capture_record_id
+                slice.record().input_record_id() == self.processing.representative_capture_record_id
             })
             .map(ComponentSampleSlice::record)
     }
@@ -529,6 +607,85 @@ struct PendingWindow {
     /// through these; a parallel vector of records was a second deep copy of
     /// evidence the slices already held.
     slices: Vec<ComponentSampleSlice>,
+}
+
+impl PendingWindow {
+    fn complete_channel_coverage(&self) -> bool {
+        Self::complete_slices(self.slices.iter(), true)
+    }
+
+    fn complete_slices<'a>(
+        mut slices: impl Iterator<Item = &'a ComponentSampleSlice>,
+        exact_phase: bool,
+    ) -> bool {
+        let Some(first) = slices.next() else {
+            return false;
+        };
+        let grid = first.observed_grid;
+        let Some(second) = slices.next() else {
+            return first.window_first_index == 0
+                && first.count == grid.rate().samples_per_window();
+        };
+        let mut parts = vec![first, second];
+        parts.extend(slices);
+        // Only a disjoint tiling establishes unique ownership of every sample.
+        parts.sort_unstable_by_key(|slice| slice.window_first_index);
+        let mut next = 0;
+        for part in parts {
+            if part.observed_grid.rate() != grid.rate()
+                || exact_phase && part.observed_grid != grid
+                || part.window_first_index != next
+            {
+                return false;
+            }
+            next += part.count;
+        }
+        next == grid.rate().samples_per_window()
+    }
+
+    fn channel_slices<'a>(
+        &'a self,
+        source: &'a str,
+    ) -> impl Iterator<Item = &'a ComponentSampleSlice> {
+        self.slices
+            .iter()
+            .filter(move |part| canonical_source(&part.record) == source)
+    }
+
+    fn covers_triplet(
+        &self,
+        triplet: &DeclaredComponentTriplet,
+        release: TripletRelease,
+        window: WindowIndex,
+    ) -> Result<bool, ComponentAssemblyError> {
+        let exact_phase = release == TripletRelease::CompleteTripletOrDeadline;
+        if !triplet
+            .sources
+            .iter()
+            .all(|source| Self::complete_slices(self.channel_slices(source), exact_phase))
+        {
+            return Ok(false);
+        }
+        if !exact_phase {
+            let basis = select_window_timing_basis(window, &self.slices)?;
+            for source in &triplet.sources {
+                let processing =
+                    build_channel_processing(window, self.channel_slices(source), &basis)?;
+                if !processing.continuous_processing_eligible
+                    || processing.within_window_boundaries.iter().any(|boundary| {
+                        !matches!(
+                            boundary.sample_continuity,
+                            SampleContinuity::Contiguous
+                                | SampleContinuity::ContiguousWithinPrecision { .. }
+                        )
+                    })
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -559,11 +716,21 @@ struct FinalizedWindow {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "disposition", rename_all = "snake_case")]
 pub enum ComponentInputDisposition {
+    /// Verified input outside the three channels explicitly selected for physical processing.
+    OutsideDeclaredTriplet,
     AcceptedPending,
     Duplicate,
     Late {
         finalized_through_start_utc: UtcTimestamp,
     },
+}
+
+/// Leading source samples in a partially admitted record that belong to
+/// already finalized windows. The original capture still owns these samples.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ClosedComponentPrefix {
+    pub sample_count: u32,
+    pub finalized_through_start_utc: UtcTimestamp,
 }
 
 /// Value-free observation returned for every non-error input.
@@ -573,12 +740,22 @@ pub struct ComponentInputObservation {
     pub canonical_source: String,
     pub record_start_utc: UtcTimestamp,
     pub disposition: ComponentInputDisposition,
+    /// Present only when assembly accepts a suffix of this record. A wholly
+    /// late or duplicate record already has its own disposition.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_prefix: Option<ClosedComponentPrefix>,
 }
 
 /// Why an assembled interval was emitted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentEmissionReason {
+    /// The named channel fully covered the window on one exact sample grid.
+    CompleteChannelCoverage,
+    /// Each declared source has a disjoint full native-grid tiling in this group.
+    CompleteTripletCoverage,
+    /// An older pending window had to close for a later window's expired deadline.
+    PrecedingExpiredWindow,
     Deadline,
     FinalFlush,
     /// An external coverage watermark decided the window, ADR-0041 decision 5.
@@ -597,12 +774,20 @@ pub enum ComponentEmissionReason {
 /// interval only discards windows whose components ended at unrelated instants.
 /// Both rules are correct for their input and neither is correct for the other's,
 /// which is why this is a policy rather than a heuristic.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComponentReleasePolicy {
     /// The bounded reorder deadline expires. ADR-0040, and the default.
     #[default]
     Deadline,
+    /// One explicitly named channel can release its fully covered head windows
+    /// immediately. An incomplete window retains its first-observation deadline.
+    CompleteChannelOrDeadline { canonical_source: String },
+    /// Explicit physical channel set with an independently bounded release choice.
+    DeclaredTriplet {
+        triplet: DeclaredComponentTriplet,
+        release: TripletRelease,
+    },
     /// Only [`ComponentAssembler::release_through`] emits, ADR-0041.
     ///
     /// The monotonic clock still orders processing and still refuses to move
@@ -611,6 +796,103 @@ pub enum ComponentReleasePolicy {
     /// never applied, because a recorded deadline that nothing enforces is the
     /// kind of field that gets subtracted later.
     CoverageWatermark,
+}
+
+/// Three distinct full source identifiers from one station, location and channel family.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DeclaredComponentTriplet {
+    sources: [String; 3],
+}
+
+impl DeclaredComponentTriplet {
+    pub fn new(mut sources: [String; 3]) -> Result<Self, ComponentAssemblyError> {
+        sources.sort();
+        let mut family = None;
+        for source in &sources {
+            eew_ingest::WaveformSourceIdentity::from_fdsn_source_id(source).map_err(|_| {
+                ComponentAssemblyError::InvalidConfig {
+                    reason: "invalid declared triplet source identifier",
+                }
+            })?;
+            let (key, _) =
+                source
+                    .rsplit_once('_')
+                    .ok_or(ComponentAssemblyError::InvalidConfig {
+                        reason: "missing component in declared triplet",
+                    })?;
+            if family.replace(key).is_some_and(|old| old != key) {
+                return Err(ComponentAssemblyError::InvalidConfig {
+                    reason: "declared triplet crosses an instrument family",
+                });
+            }
+        }
+        if sources[0] == sources[1] || sources[1] == sources[2] {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "declared triplet repeats a source",
+            });
+        }
+        Ok(Self { sources })
+    }
+
+    #[must_use]
+    pub const fn sources(&self) -> &[String; 3] {
+        &self.sources
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TripletRelease {
+    Deadline,
+    CompleteTripletOrDeadline,
+    /// Unique coverage on the same timing basis used to assemble the window.
+    PrecisionAlignedTripletOrDeadline,
+}
+
+impl TripletRelease {
+    /// Upper bound for the wait selected by a declared physical triplet.
+    #[must_use]
+    pub const fn maximum_wait_nanos(self) -> u64 {
+        match self {
+            Self::Deadline => MAX_COMPONENT_REORDER_WINDOW_NANOS,
+            Self::CompleteTripletOrDeadline | Self::PrecisionAlignedTripletOrDeadline => {
+                8_000_000_000
+            }
+        }
+    }
+}
+
+impl ComponentReleasePolicy {
+    fn coverage_reason(
+        &self,
+        key: WindowIndex,
+        window: &PendingWindow,
+    ) -> Result<Option<ComponentEmissionReason>, ComponentAssemblyError> {
+        Ok(match self {
+            Self::CompleteChannelOrDeadline { .. } if window.complete_channel_coverage() => {
+                Some(ComponentEmissionReason::CompleteChannelCoverage)
+            }
+            Self::DeclaredTriplet { triplet, release }
+                if *release != TripletRelease::Deadline
+                    && window.covers_triplet(triplet, *release, key)? =>
+            {
+                Some(ComponentEmissionReason::CompleteTripletCoverage)
+            }
+            _ => None,
+        })
+    }
+
+    fn releases_on_coverage(&self) -> bool {
+        matches!(
+            self,
+            Self::CompleteChannelOrDeadline { .. }
+                | Self::DeclaredTriplet {
+                    release: TripletRelease::CompleteTripletOrDeadline
+                        | TripletRelease::PrecisionAlignedTripletOrDeadline,
+                    ..
+                }
+        )
+    }
 }
 
 /// Geometry class derived from admitted StationXML azimuth and dip.
@@ -1128,6 +1410,8 @@ pub struct ComponentAssemblyStatistics {
     pub input_records: u64,
     pub accepted_records: u64,
     pub duplicate_records: u64,
+    #[serde(skip_serializing_if = "is_zero_count")]
+    pub outside_declared_triplet: u64,
     pub late_records: u64,
     pub overload_rejections: u64,
     pub state_resets: u64,
@@ -1163,6 +1447,7 @@ struct Counters {
     input_records: u64,
     accepted_records: u64,
     duplicate_records: u64,
+    outside_declared_triplet: u64,
     late_records: u64,
     overload_rejections: u64,
     state_resets: u64,
@@ -1199,6 +1484,16 @@ impl ComponentIngestResult {
 /// Configuration, clock, identity, or explicit resource failure.
 #[derive(Debug, Error, PartialEq)]
 pub enum ComponentAssemblyError {
+    #[error(
+        "raw transport identity {record_id} has conflicting payload hashes {retained} and {observed}"
+    )]
+    ConflictingPayload {
+        record_id: String,
+        retained: ContentHash,
+        observed: ContentHash,
+    },
+    #[error("raw input lacks its exact SHA-256 payload digest")]
+    InvalidPayloadDigest,
     /// The record's sample rate has no exact position on a window grid.
     ///
     /// Refused rather than rounded: a rate that does not divide the window
@@ -1267,8 +1562,25 @@ pub enum ComponentAssemblyError {
     CounterOverflow,
     #[error("component pending-state invariant failed")]
     PendingStateInvariant,
+    #[error("closed component progress can only initialize a fresh assembler")]
+    RestoreRequiresFreshState,
+    #[error("invalid closed component progress: {reason}")]
+    InvalidClosedProgress { reason: &'static str },
     #[error("component state cannot reset while {pending_records} record(s) remain pending")]
     ResetWithPendingRecords { pending_records: usize },
+}
+
+#[derive(Debug)]
+struct PendingRecordReferences {
+    windows: usize,
+    payload: ContentHash,
+}
+
+fn payload_digest(
+    record: &NormalizedWaveformRecord,
+) -> Result<ContentHash, ComponentAssemblyError> {
+    ContentHash::from_hex(record.input_payload_sha256())
+        .map_err(|_| ComponentAssemblyError::InvalidPayloadDigest)
 }
 
 /// Stateful bounded component assembler.
@@ -1276,20 +1588,26 @@ pub enum ComponentAssemblyError {
 pub struct ComponentAssembler {
     config: ComponentAssemblyConfig,
     release_policy: ComponentReleasePolicy,
+    deadline_wait_nanos: u64,
     last_processing_time: Option<MonotonicTimestamp>,
     pending: BTreeMap<WindowKey, PendingWindow>,
     /// Number of pending windows that still retain each unique capture record.
-    pending_record_window_refs: BTreeMap<String, usize>,
+    pending_record_window_refs: BTreeMap<String, PendingRecordReferences>,
     tracked_groups: BTreeSet<ComponentGroupKey>,
     tracked_streams: BTreeSet<ChannelStreamKey>,
     finalized_through: BTreeMap<ComponentGroupKey, FinalizedWindow>,
+    closed_progress: BTreeMap<DeliveryInstrumentKey, ComponentGroupRetirement>,
+    retired_groups: u64,
     stream_state: BTreeMap<ChannelStreamKey, StreamContinuityState>,
-    recent_record_ids: BTreeSet<String>,
+    recent_record_payloads: BTreeMap<String, ContentHash>,
     recent_record_order: VecDeque<String>,
     counters: Counters,
 }
 
 impl ComponentAssembler {
+    /// Longest supported wait under explicit single-channel coverage release.
+    pub const MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS: u64 = 7_000_000_000;
+
     #[must_use]
     pub fn new(config: ComponentAssemblyConfig) -> Self {
         Self::with_release_policy(config, ComponentReleasePolicy::Deadline)
@@ -1305,17 +1623,65 @@ impl ComponentAssembler {
         Self {
             config,
             release_policy,
+            deadline_wait_nanos: config.reorder_window_nanos(),
             last_processing_time: None,
             pending: BTreeMap::new(),
             pending_record_window_refs: BTreeMap::new(),
             tracked_groups: BTreeSet::new(),
             tracked_streams: BTreeSet::new(),
             finalized_through: BTreeMap::new(),
+            closed_progress: BTreeMap::new(),
+            retired_groups: 0,
             stream_state: BTreeMap::new(),
-            recent_record_ids: BTreeSet::new(),
+            recent_record_payloads: BTreeMap::new(),
             recent_record_order: VecDeque::new(),
             counters: Counters::default(),
         }
+    }
+
+    /// Allows a longer bounded wait for a split window on one pinned channel.
+    /// Complete coverage still releases in order as soon as it is admitted.
+    pub fn with_single_channel_coverage_wait(
+        config: ComponentAssemblyConfig,
+        canonical_source: String,
+        deadline_wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        Self::with_coverage_wait(
+            config,
+            ComponentReleasePolicy::CompleteChannelOrDeadline { canonical_source },
+            deadline_wait_nanos,
+        )
+    }
+
+    pub(crate) fn with_coverage_wait(
+        config: ComponentAssemblyConfig,
+        policy: ComponentReleasePolicy,
+        deadline_wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        let max_wait = match &policy {
+            ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
+                Self::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS
+            }
+            ComponentReleasePolicy::DeclaredTriplet {
+                release:
+                    release @ (TripletRelease::CompleteTripletOrDeadline
+                    | TripletRelease::PrecisionAlignedTripletOrDeadline),
+                ..
+            } => release.maximum_wait_nanos(),
+            _ => {
+                return Err(ComponentAssemblyError::InvalidConfig {
+                    reason: "extended wait requires explicit coverage release",
+                });
+            }
+        };
+        if deadline_wait_nanos > max_wait {
+            return Err(ComponentAssemblyError::InvalidConfig {
+                reason: "coverage wait exceeds the selected policy ceiling",
+            });
+        }
+        let mut assembler = Self::with_release_policy(config, policy);
+        assembler.deadline_wait_nanos = deadline_wait_nanos;
+        Ok(assembler)
     }
 
     #[must_use]
@@ -1324,8 +1690,8 @@ impl ComponentAssembler {
     }
 
     #[must_use]
-    pub const fn release_policy(&self) -> ComponentReleasePolicy {
-        self.release_policy
+    pub fn release_policy(&self) -> ComponentReleasePolicy {
+        self.release_policy.clone()
     }
 
     #[must_use]
@@ -1337,7 +1703,7 @@ impl ComponentAssembler {
         let mut retained_samples = 0_usize;
         for window in self.pending.values() {
             for slice in &window.slices {
-                if counted.insert(slice.record.capture().record_id.as_str()) {
+                if counted.insert(slice.record.input_record_id()) {
                     retained_samples =
                         retained_samples.saturating_add(slice.record.original_samples().len());
                 }
@@ -1348,6 +1714,7 @@ impl ComponentAssembler {
             input_records: self.counters.input_records,
             accepted_records: self.counters.accepted_records,
             duplicate_records: self.counters.duplicate_records,
+            outside_declared_triplet: self.counters.outside_declared_triplet,
             late_records: self.counters.late_records,
             overload_rejections: self.counters.overload_rejections,
             state_resets: self.counters.state_resets,
@@ -1375,9 +1742,49 @@ impl ComponentAssembler {
         record: &Arc<NormalizedWaveformRecord>,
         observed_at: MonotonicTimestamp,
     ) -> Result<ComponentIngestResult, ComponentAssemblyError> {
+        // A format-1 record ID binds transport identity; the payload is hashed
+        // separately. Check both before releasing deadlines or altering state.
+        if let ComponentReleasePolicy::CompleteChannelOrDeadline {
+            canonical_source: expected,
+        } = &self.release_policy
+        {
+            if canonical_source(record) != expected {
+                return Err(ComponentAssemblyError::InvalidConfig {
+                    reason: "single-channel release received a different canonical source",
+                });
+            }
+            let bound = self.tracked_groups.first().or_else(|| {
+                self.closed_progress
+                    .first_key_value()
+                    .map(|(_, cut)| &cut.group)
+            });
+            if let Some(bound) = bound
+                && !bound.same_delivery_instrument(&ComponentGroupKey::from_record(record)?)
+            {
+                return Err(ComponentAssemblyError::InvalidConfig {
+                    reason: "single-channel release received a different delivery route",
+                });
+            }
+        }
+        let id = record.input_record_id();
+        let payload = payload_digest(record)?;
+        let retained = self
+            .pending_record_window_refs
+            .get(id)
+            .map(|pending| &pending.payload)
+            .or_else(|| self.recent_record_payloads.get(id));
+        if let Some(&retained) = retained
+            && retained != payload
+        {
+            return Err(ComponentAssemblyError::ConflictingPayload {
+                record_id: id.to_owned(),
+                retained,
+                observed: payload,
+            });
+        }
         bump(&mut self.counters.input_records)?;
         let mut emitted = self.advance_to(observed_at)?;
-        let capture_record_id = record.capture().record_id.clone();
+        let capture_record_id = record.input_record_id().to_owned();
         let canonical_source = record
             .admitted_miniseed()
             .source()
@@ -1385,10 +1792,25 @@ impl ComponentAssembler {
             .canonical()
             .to_owned();
         let record_start_utc = record.admitted_miniseed().start_time_utc();
+        if let ComponentReleasePolicy::DeclaredTriplet { triplet, .. } = &self.release_policy
+            && !triplet.sources.contains(&canonical_source)
+        {
+            bump(&mut self.counters.outside_declared_triplet)?;
+            return Ok(ComponentIngestResult {
+                observation: ComponentInputObservation {
+                    capture_record_id,
+                    canonical_source,
+                    record_start_utc,
+                    disposition: ComponentInputDisposition::OutsideDeclaredTriplet,
+                    closed_prefix: None,
+                },
+                emitted,
+            });
+        }
         if self
             .pending_record_window_refs
             .contains_key(&capture_record_id)
-            || self.recent_record_ids.contains(&capture_record_id)
+            || self.recent_record_payloads.contains_key(&capture_record_id)
         {
             bump(&mut self.counters.duplicate_records)?;
             return Ok(ComponentIngestResult {
@@ -1397,6 +1819,7 @@ impl ComponentAssembler {
                     canonical_source,
                     record_start_utc,
                     disposition: ComponentInputDisposition::Duplicate,
+                    closed_prefix: None,
                 },
                 emitted,
             });
@@ -1406,13 +1829,42 @@ impl ComponentAssembler {
 
         // ADR-0034: the record fans out across every window its samples cover,
         // on the grid its own instrument defines.
-        let (grid, coverage) = self.coverage_for(record)?;
+        let (grid, coverage) = Self::coverage_for(record)?;
 
         // Lateness is decided per window, not by the record's start. A record
         // starting inside an already-finalized window used to pass this check
         // because its start was after the window's start, and it would then
         // reopen a window that had already been emitted.
-        let finalized = self.finalized_through.get(&group).copied();
+        let local = if matches!(
+            self.release_policy,
+            ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
+                | ComponentReleasePolicy::DeclaredTriplet { .. }
+        ) {
+            // Metadata changes do not rewind the physical cut for this channel.
+            self.finalized_through
+                .iter()
+                .filter(|(prior, _)| prior.same_delivery_instrument(&group))
+                .map(|(_, cut)| *cut)
+                .max_by_key(|cut| cut.index)
+        } else {
+            self.finalized_through.get(&group).copied()
+        };
+        let closed = self
+            .closed_progress
+            .get(&group.delivery_instrument())
+            .map(|progress| FinalizedWindow {
+                index: progress.finalized_through,
+                selected_start_utc: progress.finalized_through_start_utc,
+            });
+        let finalized = match (local, closed) {
+            (Some(local), Some(closed)) => Some(if local.index > closed.index {
+                local
+            } else {
+                closed
+            }),
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        };
         let remaining = match finalized {
             Some(finalized) => coverage
                 .into_iter()
@@ -1427,6 +1879,7 @@ impl ComponentAssembler {
                     capture_record_id,
                     canonical_source,
                     record_start_utc,
+                    closed_prefix: None,
                     disposition: ComponentInputDisposition::Late {
                         finalized_through_start_utc: finalized
                             .map(|window| window.selected_start_utc)
@@ -1438,6 +1891,14 @@ impl ComponentAssembler {
         }
         self.ensure_capacity(record, &group)?;
 
+        let closed_prefix = finalized
+            .zip(remaining.first())
+            .and_then(|(closed, first)| {
+                (first.source_first_index > 0).then_some(ClosedComponentPrefix {
+                    sample_count: first.source_first_index,
+                    finalized_through_start_utc: closed.selected_start_utc,
+                })
+            });
         if remaining.len() > self.config.max_windows_per_record {
             bump(&mut self.counters.overload_rejections)?;
             return Err(ComponentAssemblyError::RecordWindowCapacityExceeded {
@@ -1448,14 +1909,18 @@ impl ComponentAssembler {
         }
 
         let deadline = match self.release_policy {
-            ComponentReleasePolicy::Deadline => Some(MonotonicTimestamp::from_nanos(
-                observed_at
-                    .nanos()
-                    .checked_add(self.config.reorder_window_nanos)
-                    .ok_or(ComponentAssemblyError::DeadlineOverflow {
-                        observed_nanos: observed_at.nanos(),
-                    })?,
-            )),
+            ComponentReleasePolicy::Deadline
+            | ComponentReleasePolicy::DeclaredTriplet { .. }
+            | ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
+                Some(MonotonicTimestamp::from_nanos(
+                    observed_at
+                        .nanos()
+                        .checked_add(self.deadline_wait_nanos)
+                        .ok_or(ComponentAssemblyError::DeadlineOverflow {
+                            observed_nanos: observed_at.nanos(),
+                        })?,
+                ))
+            }
             ComponentReleasePolicy::CoverageWatermark => None,
         };
 
@@ -1531,16 +1996,21 @@ impl ComponentAssembler {
                 count: contribution.count,
             });
         }
-        let previous = self
-            .pending_record_window_refs
-            .insert(capture_record_id.clone(), pending_window_refs);
+        let previous = self.pending_record_window_refs.insert(
+            capture_record_id.clone(),
+            PendingRecordReferences {
+                windows: pending_window_refs,
+                payload,
+            },
+        );
         debug_assert!(previous.is_none(), "duplicate admission was preflighted");
         self.tracked_groups.insert(group);
         self.tracked_streams.insert(stream_key(record));
         self.counters.accepted_records = accepted_records;
 
-        if self.release_policy == ComponentReleasePolicy::Deadline
-            && self.config.reorder_window_nanos == 0
+        if self.release_policy.releases_on_coverage()
+            || (self.release_policy != ComponentReleasePolicy::CoverageWatermark
+                && self.deadline_wait_nanos == 0)
         {
             emitted.append(&mut self.flush_ready(observed_at)?);
         }
@@ -1550,6 +2020,7 @@ impl ComponentAssembler {
                 canonical_source,
                 record_start_utc,
                 disposition: ComponentInputDisposition::AcceptedPending,
+                closed_prefix,
             },
             emitted,
         })
@@ -1562,7 +2033,6 @@ impl ComponentAssembler {
     /// what it is. A rate the grid cannot represent exactly is a refusal rather
     /// than a rounding.
     fn coverage_for(
-        &self,
         record: &NormalizedWaveformRecord,
     ) -> Result<(SampleGrid, Vec<crate::sample_grid::WindowCoverage>), ComponentAssemblyError> {
         let admitted = record.admitted_miniseed();
@@ -1652,6 +2122,183 @@ impl ComponentAssembler {
         self.pending.keys().any(|key| &key.group == group)
     }
 
+    /// Retires only finalized, quiescent predecessors of an admitted replacement.
+    /// Keeps per-source continuity and the replacement's live state untouched.
+    /// Closed progress rejects old windows even after recent record IDs expire.
+    /// Callers must separately retire their downstream group-owned state.
+    pub fn retire_superseded_metadata(
+        &mut self,
+        current: &ComponentGroupKey,
+    ) -> Result<Vec<ComponentGroupRetirement>, ComponentAssemblyError> {
+        if !self.tracked_groups.contains(current) {
+            return Ok(Vec::new());
+        }
+        let retired: Vec<_> = self
+            .finalized_through
+            .iter()
+            .filter(|(group, _)| {
+                *group != current
+                    && group.same_delivery_instrument(current)
+                    && !self.has_pending(group)
+            })
+            .map(|(group, window)| ComponentGroupRetirement {
+                group: group.clone(),
+                finalized_through: window.index,
+                finalized_through_start_utc: window.selected_start_utc,
+            })
+            .collect();
+        if retired.is_empty() {
+            return Ok(retired);
+        }
+        let key = current.delivery_instrument();
+        if !self.closed_progress.contains_key(&key)
+            && self.closed_progress.len() >= self.config.max_tracked_groups
+        {
+            return Err(ComponentAssemblyError::TrackedGroupCapacityExceeded {
+                capacity: self.config.max_tracked_groups,
+            });
+        }
+        let count = self
+            .retired_groups
+            .checked_add(
+                u64::try_from(retired.len())
+                    .map_err(|_| ComponentAssemblyError::CounterOverflow)?,
+            )
+            .ok_or(ComponentAssemblyError::CounterOverflow)?;
+        for retirement in &retired {
+            Self::retain_closed(&mut self.closed_progress, retirement.clone());
+            self.tracked_groups.remove(&retirement.group);
+            self.finalized_through.remove(&retirement.group);
+        }
+        self.retired_groups = count;
+        Ok(retired)
+    }
+
+    /// Compact closed progress for a future replay/restart boundary. Pending
+    /// windows are absent: they have not produced finalized scientific evidence.
+    pub fn closed_progress(&self) -> Result<Vec<ComponentGroupRetirement>, ComponentAssemblyError> {
+        Ok(self.compact_closed_progress()?.into_values().collect())
+    }
+
+    /// Initializes a cold process from caller-verified closed progress. No
+    /// signal, pending-window, duplicate-cache or old monotonic state is restored.
+    /// The durable consumer must verify the original configuration and captures;
+    /// this boundary validates capacity, unique instruments and window arithmetic.
+    pub fn restore_closed_progress(
+        &mut self,
+        progress: &[ComponentGroupRetirement],
+    ) -> Result<(), ComponentAssemblyError> {
+        if self.last_processing_time.is_some()
+            || self.counters.input_records != 0
+            || self.counters.state_resets != 0
+            || !self.closed_progress.is_empty()
+        {
+            return Err(ComponentAssemblyError::RestoreRequiresFreshState);
+        }
+        if progress.len() > self.config.max_tracked_groups {
+            return Err(ComponentAssemblyError::TrackedGroupCapacityExceeded {
+                capacity: self.config.max_tracked_groups,
+            });
+        }
+        if matches!(
+            self.release_policy,
+            ComponentReleasePolicy::CompleteChannelOrDeadline { .. }
+        ) && progress.len() > 1
+        {
+            return Err(ComponentAssemblyError::InvalidClosedProgress {
+                reason: "a single-channel assembler can restore only one delivery route",
+            });
+        }
+        let mut restored = BTreeMap::new();
+        for frontier in progress {
+            if frontier
+                .finalized_through_start_utc
+                .unix_nanos()
+                .div_euclid(crate::sample_grid::WINDOW_DURATION_NANOS)
+                != frontier.finalized_through.get()
+            {
+                return Err(ComponentAssemblyError::InvalidClosedProgress {
+                    reason: "window ordinal and selected UTC start disagree",
+                });
+            }
+            if restored
+                .insert(frontier.group.delivery_instrument(), frontier.clone())
+                .is_some()
+            {
+                return Err(ComponentAssemblyError::InvalidClosedProgress {
+                    reason: "duplicate delivery-bound instrument",
+                });
+            }
+        }
+        self.closed_progress = restored;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn retirement_statistics(&self) -> (u64, usize) {
+        (self.retired_groups, self.closed_progress.len())
+    }
+
+    /// Explicit loss reset preserving finalized progress, counters and clock
+    /// ordering. Returns the number of discarded pending backing records.
+    /// This is not periodic healthy-state retirement or automatic restart.
+    pub fn reset_preserving_closed_progress(&mut self) -> Result<usize, ComponentAssemblyError> {
+        let progress = self.compact_closed_progress()?;
+        let resets = self
+            .counters
+            .state_resets
+            .checked_add(1)
+            .ok_or(ComponentAssemblyError::CounterOverflow)?;
+        let discarded = self.pending_record_window_refs.len();
+        self.closed_progress = progress;
+        self.pending.clear();
+        self.pending_record_window_refs.clear();
+        self.tracked_groups.clear();
+        self.tracked_streams.clear();
+        self.finalized_through.clear();
+        self.stream_state.clear();
+        self.recent_record_payloads.clear();
+        self.recent_record_order.clear();
+        self.counters.state_resets = resets;
+        Ok(discarded)
+    }
+
+    fn retain_closed(
+        progress: &mut BTreeMap<DeliveryInstrumentKey, ComponentGroupRetirement>,
+        next: ComponentGroupRetirement,
+    ) {
+        let key = next.group.delivery_instrument();
+        if progress
+            .get(&key)
+            .is_none_or(|old| next.finalized_through > old.finalized_through)
+        {
+            progress.insert(key, next);
+        }
+    }
+
+    fn compact_closed_progress(
+        &self,
+    ) -> Result<BTreeMap<DeliveryInstrumentKey, ComponentGroupRetirement>, ComponentAssemblyError>
+    {
+        let mut progress = self.closed_progress.clone();
+        for (group, window) in &self.finalized_through {
+            Self::retain_closed(
+                &mut progress,
+                ComponentGroupRetirement {
+                    group: group.clone(),
+                    finalized_through: window.index,
+                    finalized_through_start_utc: window.selected_start_utc,
+                },
+            );
+            if progress.len() > self.config.max_tracked_groups {
+                return Err(ComponentAssemblyError::TrackedGroupCapacityExceeded {
+                    capacity: self.config.max_tracked_groups,
+                });
+            }
+        }
+        Ok(progress)
+    }
+
     /// Explicitly clears all continuity/deduplication state while preserving counters.
     ///
     /// A caller must surface this reset because records seen before it can no longer
@@ -1668,8 +2315,9 @@ impl ComponentAssembler {
         self.tracked_groups.clear();
         self.tracked_streams.clear();
         self.finalized_through.clear();
+        self.closed_progress.clear();
         self.stream_state.clear();
-        self.recent_record_ids.clear();
+        self.recent_record_payloads.clear();
         self.recent_record_order.clear();
         bump(&mut self.counters.state_resets)
     }
@@ -1683,7 +2331,7 @@ impl ComponentAssembler {
             bump(&mut self.counters.overload_rejections)?;
             return Err(ComponentAssemblyError::PendingCapacityExceeded {
                 capacity: self.config.max_pending_records,
-                capture_record_id: record.capture().record_id.clone(),
+                capture_record_id: record.input_record_id().to_owned(),
             });
         }
         if !self.tracked_groups.contains(group)
@@ -1710,7 +2358,10 @@ impl ComponentAssembler {
         &mut self,
         now: MonotonicTimestamp,
     ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
-        if self.release_policy != ComponentReleasePolicy::Deadline {
+        if self.release_policy.releases_on_coverage() {
+            return self.flush_covered(now);
+        }
+        if self.release_policy == ComponentReleasePolicy::CoverageWatermark {
             return Ok(Vec::new());
         }
         let keys = self
@@ -1722,14 +2373,56 @@ impl ComponentAssembler {
         self.flush_keys(keys, ComponentEmissionReason::Deadline)
     }
 
+    fn flush_covered(
+        &mut self,
+        now: MonotonicTimestamp,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        // BTreeMap orders source windows chronologically. An out-of-order older
+        // partial window must neither let a newer complete window jump the queue
+        // nor push an already promised deadline into the future.
+        let mut last_due = BTreeMap::new();
+        for (key, window) in &self.pending {
+            if window.deadline.is_some_and(|deadline| deadline <= now) {
+                last_due.insert(key.group.delivery_instrument(), key);
+            }
+        }
+        let mut blocked = BTreeSet::new();
+        let mut decisions = Vec::new();
+        for (key, window) in &self.pending {
+            let route = key.group.delivery_instrument();
+            if blocked.contains(&route) {
+                continue;
+            }
+            let reason = if window.deadline.is_some_and(|deadline| deadline <= now) {
+                ComponentEmissionReason::Deadline
+            } else if let Some(reason) = self.release_policy.coverage_reason(key.window, window)? {
+                reason
+            } else if last_due.get(&route).is_some_and(|due| key < *due) {
+                ComponentEmissionReason::PrecedingExpiredWindow
+            } else {
+                blocked.insert(route);
+                continue;
+            };
+            decisions.push((key.clone(), reason));
+        }
+        self.flush_decisions(decisions.into_iter())
+    }
+
     fn flush_keys(
         &mut self,
         mut keys: Vec<WindowKey>,
         reason: ComponentEmissionReason,
     ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
         keys.sort();
-        let mut emitted = Vec::with_capacity(keys.len());
-        for key in keys {
+        self.flush_decisions(keys.into_iter().map(|key| (key, reason)))
+    }
+
+    fn flush_decisions(
+        &mut self,
+        decisions: impl ExactSizeIterator<Item = (WindowKey, ComponentEmissionReason)>,
+    ) -> Result<Vec<AssembledComponentWindow>, ComponentAssemblyError> {
+        let mut emitted = Vec::with_capacity(decisions.len());
+        for (key, reason) in decisions {
             let window = self
                 .pending
                 .remove(&key)
@@ -1737,7 +2430,7 @@ impl ComponentAssembler {
             let contributing_ids = window
                 .slices
                 .iter()
-                .map(|slice| slice.record.capture().record_id.clone())
+                .map(|slice| slice.record.input_record_id().to_owned())
                 .collect::<BTreeSet<_>>();
             for record_id in &contributing_ids {
                 let remove = {
@@ -1745,10 +2438,11 @@ impl ComponentAssembler {
                         .pending_record_window_refs
                         .get_mut(record_id)
                         .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
-                    *references = references
+                    references.windows = references
+                        .windows
                         .checked_sub(1)
                         .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
-                    *references == 0
+                    references.windows == 0
                 };
                 if remove {
                     self.pending_record_window_refs.remove(record_id);
@@ -1788,16 +2482,28 @@ impl ComponentAssembler {
         }
     }
 
-    fn remember_record_id(&mut self, record_id: String) {
-        if self.recent_record_ids.insert(record_id.clone()) {
+    fn remember_record_id(&mut self, record_id: String, payload: ContentHash) {
+        if self
+            .recent_record_payloads
+            .insert(record_id.clone(), payload)
+            .is_none()
+        {
             self.recent_record_order.push_back(record_id);
         }
         while self.recent_record_order.len() > self.config.max_recent_record_ids {
             if let Some(expired) = self.recent_record_order.pop_front() {
-                self.recent_record_ids.remove(&expired);
+                self.recent_record_payloads.remove(&expired);
             }
         }
     }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the scalar by reference"
+)]
+fn is_zero_count(value: &u64) -> bool {
+    *value == 0
 }
 
 fn bump(value: &mut u64) -> Result<(), ComponentAssemblyError> {
@@ -1879,7 +2585,7 @@ fn select_window_timing_basis(
         )
         .map_err(|_| ComponentAssemblyError::PendingStateInvariant)?;
     Ok(ComponentWindowTimingBasis {
-        reference_capture_record_id: reference.record().capture().record_id.clone(),
+        reference_capture_record_id: reference.record().input_record_id().to_owned(),
         window_index: window.get(),
         window_start_utc: start,
         window_end_exclusive_utc: end,
@@ -1916,9 +2622,8 @@ fn timing_reference_order(
         })
         .then_with(|| {
             left.record()
-                .capture()
-                .record_id
-                .cmp(&right.record().capture().record_id)
+                .input_record_id()
+                .cmp(right.record().input_record_id())
         })
 }
 
@@ -1944,9 +2649,8 @@ fn causal_slice_order(
         })
         .then_with(|| {
             left_record
-                .capture()
-                .record_id
-                .cmp(&right_record.capture().record_id)
+                .input_record_id()
+                .cmp(right_record.input_record_id())
         })
 }
 
@@ -1960,12 +2664,13 @@ fn causal_last_record(slices: &[ComponentSampleSlice]) -> Option<&NormalizedWave
     causal_slices(slices).last().map(|slice| slice.record())
 }
 
-fn build_channel_processing(
+fn build_channel_processing<'a>(
     window: WindowIndex,
-    slices: &[ComponentSampleSlice],
+    slices: impl Iterator<Item = &'a ComponentSampleSlice>,
     timing_basis: &ComponentWindowTimingBasis,
 ) -> Result<ComponentChannelProcessingSummary, ComponentAssemblyError> {
-    let ordered = causal_slices(slices);
+    let mut ordered = slices.collect::<Vec<_>>();
+    ordered.sort_by(causal_slice_order);
     let representative = ordered
         .first()
         .ok_or(ComponentAssemblyError::PendingStateInvariant)?
@@ -1997,7 +2702,7 @@ fn build_channel_processing(
         match alignment {
             ComponentTimingAlignment::RejectedSampleRateMismatch => {
                 reset_reasons.push(ComponentProcessingResetReason::SampleRateMismatch {
-                    capture_record_id: record.capture().record_id.clone(),
+                    capture_record_id: record.input_record_id().to_owned(),
                     reference_hz: selected_rate.hertz(),
                     observed_hz: observed_rate.hertz(),
                 });
@@ -2005,7 +2710,7 @@ fn build_channel_processing(
             ComponentTimingAlignment::RejectedOutsideRepresentationalPrecision => {
                 reset_reasons.push(
                     ComponentProcessingResetReason::TimingResidualOutsidePrecision {
-                        capture_record_id: record.capture().record_id.clone(),
+                        capture_record_id: record.input_record_id().to_owned(),
                         residual_nanos,
                         allowed_nanos: allowed_residual_nanos,
                     },
@@ -2014,7 +2719,7 @@ fn build_channel_processing(
             ComponentTimingAlignment::RejectedAmbiguousSampleIndex => {
                 reset_reasons.push(
                     ComponentProcessingResetReason::TimingResidualAmbiguousSampleIndex {
-                        capture_record_id: record.capture().record_id.clone(),
+                        capture_record_id: record.input_record_id().to_owned(),
                         residual_nanos,
                         sample_period_nanos: timing_basis.sample_period_nanos,
                     },
@@ -2024,7 +2729,7 @@ fn build_channel_processing(
             | ComponentTimingAlignment::WithinRepresentationalPrecision => {}
         }
         slice_timing.push(ComponentSliceTimingObservation {
-            capture_record_id: record.capture().record_id.clone(),
+            capture_record_id: record.input_record_id().to_owned(),
             source_first_index: slice.source_first_index,
             window_first_index: slice.window_first_index,
             count: slice.count,
@@ -2054,8 +2759,8 @@ fn build_channel_processing(
         let session_continuity = session_relation(previous, current);
         let encoding_changed =
             previous.admitted_miniseed().encoding() != current.admitted_miniseed().encoding();
-        let previous_id = previous.capture().record_id.clone();
-        let current_id = current.capture().record_id.clone();
+        let previous_id = previous.input_record_id().to_owned();
+        let current_id = current.input_record_id().to_owned();
 
         if let SampleContinuity::Gap { duration_nanos, .. } = sample_continuity {
             reset_reasons.push(ComponentProcessingResetReason::GapInsideWindow {
@@ -2130,7 +2835,7 @@ fn build_channel_processing(
         });
     }
     Ok(ComponentChannelProcessingSummary {
-        representative_capture_record_id: representative.capture().record_id.clone(),
+        representative_capture_record_id: representative.input_record_id().to_owned(),
         timing_basis: timing_basis.clone(),
         slice_timing,
         within_window_boundaries,
@@ -2260,9 +2965,8 @@ impl ComponentAssembler {
                 })
                 .then_with(|| {
                     left.record
-                        .capture()
-                        .record_id
-                        .cmp(&right.record.capture().record_id)
+                        .input_record_id()
+                        .cmp(right.record.input_record_id())
                 })
         });
         // Every unique contributing record, once each. The slices are already
@@ -2272,14 +2976,14 @@ impl ComponentAssembler {
         let mut contributors: Vec<Arc<NormalizedWaveformRecord>> = Vec::new();
         let mut seen_contributors = BTreeSet::new();
         for slice in &window.slices {
-            if seen_contributors.insert(slice.record.capture().record_id.clone()) {
+            if seen_contributors.insert(slice.record.input_record_id().to_owned()) {
                 contributors.push(Arc::clone(&slice.record));
             }
         }
         contributors.sort_by(|left, right| {
             canonical_source(left)
                 .cmp(canonical_source(right))
-                .then_with(|| left.capture().record_id.cmp(&right.capture().record_id))
+                .then_with(|| left.input_record_id().cmp(right.input_record_id()))
         });
 
         // Group the slices by channel. A channel reaching a window through two
@@ -2298,7 +3002,8 @@ impl ComponentAssembler {
         let mut components = Vec::with_capacity(by_source.len());
         let mut representatives = Vec::with_capacity(by_source.len());
         for (source, slices) in by_source {
-            let processing = build_channel_processing(key.window, &slices, &window_timing_basis)?;
+            let processing =
+                build_channel_processing(key.window, slices.iter(), &window_timing_basis)?;
             // Overlap ownership, ADR-0034 decision 9: the first contribution to
             // claim a window sample in deterministic causal/evidence order owns
             // it, and a later one is retained rather than replacing it.
@@ -2317,8 +3022,7 @@ impl ComponentAssembler {
             let representative = slices
                 .iter()
                 .find(|slice| {
-                    slice.record().capture().record_id
-                        == processing.representative_capture_record_id
+                    slice.record().input_record_id() == processing.representative_capture_record_id
                 })
                 .map(|slice| Arc::clone(slice.shared_record()))
                 .ok_or(ComponentAssemblyError::PendingStateInvariant)?;
@@ -2343,7 +3047,10 @@ impl ComponentAssembler {
                 true,
             )?;
             for slice in &slices {
-                self.remember_record_id(slice.record().capture().record_id.clone());
+                self.remember_record_id(
+                    slice.record().input_record_id().to_owned(),
+                    payload_digest(slice.record())?,
+                );
             }
 
             let epoch = representative.metadata().epoch();
@@ -2383,6 +3090,12 @@ impl ComponentAssembler {
             schema_version: "eew.component-window.summary/2",
             assembler_identity: match self.release_policy {
                 ComponentReleasePolicy::Deadline => COMPONENT_ASSEMBLER_IDENTITY,
+                ComponentReleasePolicy::DeclaredTriplet { .. } => {
+                    "eew-core/bounded-declared-triplet-window/1"
+                }
+                ComponentReleasePolicy::CompleteChannelOrDeadline { .. } => {
+                    "eew-core/bounded-complete-channel-window/1"
+                }
                 ComponentReleasePolicy::CoverageWatermark => {
                     COVERAGE_WATERMARK_COMPONENT_WINDOW_IDENTITY
                 }
@@ -3527,6 +4240,451 @@ mod tests {
     }
 
     #[test]
+    fn declared_triplet_requires_three_separate_exact_tilings_before_early_release()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("TRIPL", "triplet", &zne_specs())?;
+        let group = group_records_in_second(&metadata, "TRIPL", 3, 0, 10, "a")?;
+        let sources: [String; 3] = std::array::from_fn(|i| canonical_source(&group[i]).to_owned());
+        let triplet = DeclaredComponentTriplet::new(sources.clone())?;
+        assert!(
+            DeclaredComponentTriplet::new([
+                sources[0].clone(),
+                sources[1].clone(),
+                sources[0].clone()
+            ])
+            .is_err()
+        );
+        assert!(
+            DeclaredComponentTriplet::new([
+                sources[0].clone(),
+                sources[1].clone(),
+                sources[2].replace("TRIPL", "WRONG")
+            ])
+            .is_err()
+        );
+        let mut assembler = ComponentAssembler::with_release_policy(
+            standard_config(16)?,
+            ComponentReleasePolicy::DeclaredTriplet {
+                triplet,
+                release: TripletRelease::CompleteTripletOrDeadline,
+            },
+        );
+        let t = MonotonicTimestamp::from_nanos;
+        for (record, time) in group.iter().take(2).zip([0, 1]) {
+            assert!(assembler.ingest(record, t(time))?.into_emitted().is_empty());
+        }
+        let last_channel = group[2].admitted_miniseed().source().channel();
+        let half = |ns, n, seq| {
+            normalized_record(
+                &metadata,
+                "TRIPL",
+                last_channel,
+                ns,
+                100.0,
+                vec![1; n],
+                seq,
+                "a",
+            )
+        };
+        assert!(
+            assembler
+                .ingest(&half(0, 50, 14)?, t(2))?
+                .into_emitted()
+                .is_empty()
+        );
+        let windows = assembler
+            .ingest(&half(500_000_000, 50, 15)?, t(3))?
+            .into_emitted();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            windows[0].summary().emission_reason,
+            ComponentEmissionReason::CompleteTripletCoverage
+        );
+        assert!(
+            windows[0]
+                .channels()
+                .iter()
+                .all(|channel| channel.covered_samples() == 100)
+        );
+        let other_meta = snapshot("OTHER", "other", &zne_specs())?;
+        let other = group_records_in_second(&other_meta, "OTHER", 4, 0, 20, "a")?;
+        assert_eq!(
+            assembler.ingest(&other[0], t(4))?.observation().disposition,
+            ComponentInputDisposition::OutsideDeclaredTriplet
+        );
+        assert_eq!(assembler.statistics().outside_declared_triplet, 1);
+        let next = group_records_in_second(&metadata, "TRIPL", 4, 0, 30, "a")?;
+        assembler.ingest(&next[0], t(5))?;
+        assembler.ingest(&next[1], t(6))?;
+        assert!(assembler.advance_to(t(254))?.is_empty());
+        assert_eq!(
+            assembler.advance_to(t(255))?[0].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        assert!(matches!(
+            assembler
+                .ingest(&next[2], t(256))?
+                .observation()
+                .disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn long_declared_triplet_releases_on_coverage_and_expires_at_its_bound()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("LONG", "long-triplet", &zne_specs())?;
+        let records = group_records_in_second(&metadata, "LONG", 3, 0, 1, "a")?;
+        let triplet = DeclaredComponentTriplet::new(std::array::from_fn(|index| {
+            canonical_source(&records[index]).to_owned()
+        }))?;
+        let release = TripletRelease::CompleteTripletOrDeadline;
+        let policy = ComponentReleasePolicy::DeclaredTriplet {
+            triplet: triplet.clone(),
+            release,
+        };
+        let base = standard_config(16)?;
+        let wait = release.maximum_wait_nanos();
+        assert!(ComponentAssembler::with_coverage_wait(base, policy.clone(), wait + 1).is_err());
+        assert!(
+            ComponentAssembler::with_coverage_wait(
+                base,
+                ComponentReleasePolicy::DeclaredTriplet {
+                    triplet,
+                    release: TripletRelease::Deadline,
+                },
+                wait
+            )
+            .is_err()
+        );
+        let mut assembler = ComponentAssembler::with_coverage_wait(base, policy, wait)?;
+        let t = MonotonicTimestamp::from_nanos;
+        assembler.ingest(&records[0], t(0))?;
+        assembler.ingest(&records[1], t(10))?;
+        assert!(assembler.advance_to(t(7_000_000_000))?.is_empty());
+        let complete = assembler
+            .ingest(&records[2], t(7_430_000_000))?
+            .into_emitted();
+        assert_eq!(complete.len(), 1);
+        assert_eq!(
+            complete[0].summary().emission_reason,
+            ComponentEmissionReason::CompleteTripletCoverage
+        );
+        assert_eq!(complete[0].summary().deadline, Some(t(wait)));
+        assert!(
+            complete[0]
+                .channels()
+                .iter()
+                .all(|channel| channel.covered_samples() == 100)
+        );
+        let next = group_records_in_second(&metadata, "LONG", 4, 0, 4, "a")?;
+        assembler.ingest(&next[0], t(wait))?;
+        assert!(assembler.advance_to(t(2 * wait - 1))?.is_empty());
+        let expired = assembler.advance_to(t(2 * wait))?;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(
+            expired[0].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        assert!(matches!(
+            assembler
+                .ingest(&next[1], t(2 * wait))?
+                .observation()
+                .disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn precision_aligned_release_requires_unique_continuous_triplet_coverage()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("PREC1", "precision-aligned-triplet", &zne_specs())?;
+        let record = |channel, phase, samples, sequence| {
+            normalized_record(
+                &metadata,
+                "PREC1",
+                channel,
+                phase,
+                100.0,
+                (0..samples).collect(),
+                sequence,
+                "a",
+            )
+        };
+        let records = [
+            record("HHZ", 0, 100, 1)?,
+            record("HHE", 0, 100, 2)?,
+            record("HHN", 0, 50, 3)?,
+        ];
+        let triplet = DeclaredComponentTriplet::new(std::array::from_fn(|i| {
+            canonical_source(&records[i]).to_owned()
+        }))?;
+        let t = MonotonicTimestamp::from_nanos;
+        let cases = [
+            (
+                TripletRelease::CompleteTripletOrDeadline,
+                500_000_002,
+                50,
+                false,
+            ),
+            (
+                TripletRelease::PrecisionAlignedTripletOrDeadline,
+                500_000_002,
+                50,
+                true,
+            ),
+            (
+                TripletRelease::PrecisionAlignedTripletOrDeadline,
+                500_000_004,
+                50,
+                false,
+            ),
+            (
+                TripletRelease::PrecisionAlignedTripletOrDeadline,
+                510_000_002,
+                49,
+                false,
+            ),
+            (
+                TripletRelease::PrecisionAlignedTripletOrDeadline,
+                490_000_002,
+                51,
+                false,
+            ),
+        ];
+        let mut exact_result = None;
+        for (release, second_start, count, early) in cases {
+            let mut assembler = ComponentAssembler::with_coverage_wait(
+                standard_config(16)?,
+                ComponentReleasePolicy::DeclaredTriplet {
+                    triplet: triplet.clone(),
+                    release,
+                },
+                5_000_000_000,
+            )?;
+            for (sequence, record) in [2, 0, 1].into_iter().map(|i| &records[i]).enumerate() {
+                assert!(
+                    assembler
+                        .ingest(record, t(u64::try_from(sequence)?))?
+                        .emitted()
+                        .is_empty()
+                );
+            }
+            let complete = assembler
+                .ingest(&record("HHN", second_start, count, 4)?, t(3))?
+                .into_emitted();
+            let windows = if early {
+                complete
+            } else {
+                assert!(complete.is_empty());
+                assembler.advance_to(t(5_000_000_000))?
+            };
+            assert_eq!(windows.len(), 1);
+            let observed = &windows[0];
+            assert_eq!(
+                observed.summary().emission_reason,
+                if early {
+                    ComponentEmissionReason::CompleteTripletCoverage
+                } else {
+                    ComponentEmissionReason::Deadline
+                }
+            );
+            let science = observed
+                .channels()
+                .iter()
+                .map(|channel| (channel.processing().clone(), channel.original_values()))
+                .collect::<Vec<_>>();
+            if release == TripletRelease::CompleteTripletOrDeadline {
+                exact_result = Some(science);
+            } else if early {
+                assert_eq!(
+                    science,
+                    *exact_result.as_ref().ok_or("original deadline baseline")?
+                );
+                assert!(
+                    observed
+                        .channels()
+                        .iter()
+                        .all(|c| c.continuous_processing_eligible())
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extended_single_channel_wait_keeps_split_packet_samples_until_coverage_or_deadline()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("LONG", "long-channel", &zne_specs())?;
+        let record = |second, nanos, samples, sequence| {
+            normalized_record_in_second(
+                &metadata,
+                "LONG",
+                "HHZ",
+                second,
+                nanos,
+                100.0,
+                vec![1; samples],
+                sequence,
+                "a",
+            )
+        };
+        let first = record(3, 0, 50, 1)?;
+        let source = canonical_source(&first).to_owned();
+        let base = standard_config(16)?;
+        let wait = ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS;
+        assert!(base.with_reorder_window_nanos(wait).is_err());
+        assert!(
+            ComponentAssembler::with_single_channel_coverage_wait(base, source.clone(), wait + 1)
+                .is_err()
+        );
+        let mut assembler =
+            ComponentAssembler::with_single_channel_coverage_wait(base, source, wait)?;
+        let t = MonotonicTimestamp::from_nanos;
+        assert!(assembler.ingest(&first, t(0))?.into_emitted().is_empty());
+        assert!(assembler.advance_to(t(5_000_000_000))?.is_empty());
+        let last_arrival = 6_160_000_000;
+        let joined = assembler.ingest(&record(3, 500_000_000, 150, 2)?, t(last_arrival))?;
+        assert!(joined.observation().closed_prefix.is_none());
+        let complete = joined.into_emitted();
+        assert_eq!(complete.len(), 2);
+        for (window, first_observation) in complete.iter().zip([0, last_arrival]) {
+            assert_eq!(window.channels()[0].covered_samples(), 100);
+            assert_eq!(
+                window.summary().emission_reason,
+                ComponentEmissionReason::CompleteChannelCoverage
+            );
+            assert_eq!(window.summary().deadline, Some(t(first_observation + wait)));
+        }
+
+        let pending_at = last_arrival + 1;
+        assembler.ingest(&record(5, 0, 50, 3)?, t(pending_at))?;
+        assert!(assembler.advance_to(t(pending_at + wait - 1))?.is_empty());
+        let expired = assembler.advance_to(t(pending_at + wait))?;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].channels()[0].covered_samples(), 50);
+        assert_eq!(
+            expired[0].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        let late = assembler.ingest(&record(5, 500_000_000, 50, 4)?, t(pending_at + wait))?;
+        assert!(matches!(
+            late.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert!(late.into_emitted().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn complete_channel_releases_exact_tiles_and_preserves_deadlines_and_closed_time()
+    -> Result<(), Box<dyn Error>> {
+        let meta = snapshot("TILE", "tile", &zne_specs())?;
+        let record = |sec, ns, n, seq| {
+            normalized_record_in_second(&meta, "TILE", "HHZ", sec, ns, 100.0, vec![1; n], seq, "a")
+        };
+        let lower = record(3, 0, 50, 1)?;
+        let source = canonical_source(&lower).to_owned();
+        let policy = ComponentReleasePolicy::CompleteChannelOrDeadline {
+            canonical_source: source.clone(),
+        };
+        let mut assembler =
+            ComponentAssembler::with_release_policy(standard_config(16)?, policy.clone());
+        let t = MonotonicTimestamp::from_nanos;
+        assert!(assembler.ingest(&lower, t(0))?.into_emitted().is_empty());
+        // Complete newer coverage must wait for the known older incomplete head.
+        assert!(
+            assembler
+                .ingest(&record(4, 0, 100, 2)?, t(1))?
+                .into_emitted()
+                .is_empty()
+        );
+        let early = assembler
+            .ingest(&record(3, 500_000_000, 50, 3)?, t(2))?
+            .into_emitted();
+        assert_eq!(early.len(), 2);
+        for (window, first_at) in early.iter().zip([0, 1]) {
+            assert_eq!(
+                window.summary().emission_reason,
+                ComponentEmissionReason::CompleteChannelCoverage
+            );
+            assert_eq!(window.summary().deadline, Some(t(first_at + 250)));
+            assert_eq!(window.channels()[0].covered_samples(), 100);
+        }
+        assert!(early[0].summary().record_start_utc < early[1].summary().record_start_utc);
+        let other_meta = snapshot("TILE", "tile-new-metadata", &zne_specs())?;
+        let old = normalized_record_in_second(
+            &other_meta,
+            "TILE",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            window_samples(),
+            4,
+            "a",
+        )?;
+        assert!(matches!(
+            assembler.ingest(&old, t(3))?.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        let wrong = normalized_record(&meta, "TILE", "HHN", 0, 100.0, window_samples(), 5, "a")?;
+        assert!(matches!(
+            assembler.ingest(&wrong, t(999)),
+            Err(ComponentAssemblyError::InvalidConfig { .. })
+        ));
+        // The wrong source did not advance the owner clock.
+        assert!(assembler.advance_to(t(4))?.is_empty());
+
+        // The newer window expires first. Close its older blocker with its actual reason.
+        let mut other =
+            ComponentAssembler::with_release_policy(standard_config(16)?, policy.clone());
+        other.ingest(&record(5, 0, 50, 6)?, t(0))?;
+        other.ingest(&record(4, 0, 50, 7)?, t(100))?;
+        assert!(other.advance_to(t(249))?.is_empty());
+        let expired = other.advance_to(t(250))?;
+        assert_eq!(expired.len(), 2);
+        assert_eq!(
+            expired[0].summary().emission_reason,
+            ComponentEmissionReason::PrecedingExpiredWindow
+        );
+        assert_eq!(expired[0].summary().deadline, Some(t(350)));
+        assert_eq!(
+            expired[1].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        assert!(matches!(
+            other
+                .ingest(&record(5, 500_000_000, 50, 8)?, t(250))?
+                .observation()
+                .disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+
+        // Equal counts cannot establish complete coverage across overlaps or a grid change.
+        for (ns, samples) in [(490_000_000, 51), (500_002_000, 50)] {
+            let mut mixed =
+                ComponentAssembler::with_release_policy(standard_config(16)?, policy.clone());
+            mixed.ingest(&lower, t(0))?;
+            assert!(
+                mixed
+                    .ingest(&record(3, ns, samples, 9)?, t(10))?
+                    .into_emitted()
+                    .is_empty()
+            );
+            let final_window = mixed.finish()?;
+            assert_eq!(final_window.len(), 1);
+            assert_eq!(
+                final_window[0].summary().emission_reason,
+                ComponentEmissionReason::FinalFlush
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn duplicates_are_idempotent_and_new_records_for_finalized_windows_are_late()
     -> Result<(), Box<dyn Error>> {
         let metadata = snapshot("DIF01", "dedupe", &zne_specs())?;
@@ -3564,10 +4722,44 @@ mod tests {
             } if finalized_through_start_utc.unix_nanos()
                 == records[0].summary().record_start_utc.unix_nanos()
         ));
+        assert!(first.observation().closed_prefix.is_none());
+        assert!(duplicate.observation().closed_prefix.is_none());
+        assert!(late.observation().closed_prefix.is_none());
+        let spanning = normalized_record(
+            &metadata,
+            "DIF01",
+            "HHZ",
+            750_000_000,
+            100.0,
+            window_samples(),
+            71,
+            "session-a",
+        )?;
+        let partial = assembler.ingest(&spanning, MonotonicTimestamp::from_nanos(5))?;
+        let observation = partial.observation();
+        assert_eq!(
+            observation.disposition,
+            ComponentInputDisposition::AcceptedPending
+        );
+        assert_eq!(observation.capture_record_id, spanning.input_record_id());
+        let prefix = observation
+            .closed_prefix
+            .as_ref()
+            .ok_or("missing partial late prefix")?;
+        assert_eq!(prefix.sample_count, 25);
+        assert_eq!(
+            prefix.finalized_through_start_utc,
+            records[0].summary().record_start_utc
+        );
+        let tail = assembler.finish()?;
+        assert_eq!(tail.len(), 1);
+        let channel = &tail[0].channels()[0];
+        assert_eq!(channel.slices().len(), 1);
+        assert_eq!(channel.slices()[0].source_range(), 25..100);
         let stats = assembler.statistics();
         assert_eq!(stats.duplicate_records, 1);
         assert_eq!(stats.late_records, 1);
-        assert_eq!(stats.emitted_windows, 1);
+        assert_eq!(stats.emitted_windows, 2);
         Ok(())
     }
 
@@ -4865,6 +6057,299 @@ mod tests {
         assert!(!channel.continuous_processing_eligible());
         assert!(channel.original_values().is_none());
         assert!(channel.physical_values().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn working_retirement_reuses_capacity_but_never_reopens_evicted_record_time()
+    -> Result<(), Box<dyn Error>> {
+        let config = ComponentAssemblyConfig::new(250_000_000, 16, 16, 8, 2, 3, 1)?;
+        let mut finite = ComponentAssembler::new(config);
+        let mut working = ComponentAssembler::new(config);
+        let mut original = None;
+        let mut finite_failed = false;
+        for second in 3..11_u8 {
+            let metadata = snapshot("RET01", &format!("document-{second}"), &zne_specs())?;
+            let record = normalized_record_in_second(
+                &metadata,
+                "RET01",
+                "HHZ",
+                second,
+                0,
+                100.0,
+                (0..100).collect(),
+                u64::from(second),
+                "retirement-test",
+            )?;
+            original.get_or_insert_with(|| record.clone());
+            let now = MonotonicTimestamp::from_nanos(u64::from(second) * 1_000_000_000);
+            if !finite_failed {
+                match finite.ingest(&record, now) {
+                    Ok(_) => {
+                        finite.finish()?;
+                    }
+                    Err(ComponentAssemblyError::TrackedGroupCapacityExceeded { capacity: 2 }) => {
+                        finite_failed = true
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            working.ingest(&record, now)?;
+            working.finish()?;
+            let current = ComponentGroupKey::for_record(&record)?;
+            working.retire_superseded_metadata(&current)?;
+            assert_eq!(working.statistics().tracked_groups, 1);
+            assert!(working.retirement_statistics().1 <= 1);
+        }
+        assert!(finite_failed, "the original lifetime cap must be exercised");
+        assert_eq!(working.retirement_statistics(), (7, 1));
+        let original = original.ok_or("original record")?;
+        assert!(
+            !working
+                .recent_record_payloads
+                .contains_key(original.input_record_id())
+        );
+        let replay = working.ingest(&original, MonotonicTimestamp::from_nanos(20_000_000_000))?;
+        assert!(matches!(
+            replay.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert!(replay.emitted().is_empty());
+        assert_eq!(working.statistics().tracked_groups, 1);
+        // A different metadata document and fresh transport identity cannot make
+        // the same retired sample window fresh evidence either.
+        let metadata = snapshot("RET01", "fresh-document-old-time", &zne_specs())?;
+        let old_time = normalized_record_in_second(
+            &metadata,
+            "RET01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            900,
+            "new-session",
+        )?;
+        let replay = working.ingest(&old_time, MonotonicTimestamp::from_nanos(21_000_000_000))?;
+        assert!(matches!(
+            replay.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert_eq!(working.statistics().tracked_groups, 1);
+        let other_metadata = snapshot("OTHER", "independent-old-time", &zne_specs())?;
+        let other = normalized_record_in_second(
+            &other_metadata,
+            "OTHER",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            901,
+            "new-session",
+        )?;
+        let independent = working.ingest(&other, MonotonicTimestamp::from_nanos(22_000_000_000))?;
+        assert_eq!(
+            independent.observation().disposition,
+            ComponentInputDisposition::AcceptedPending
+        );
+        assert_eq!(working.statistics().tracked_groups, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_frontier_restore_keeps_old_time_late_and_future_windows_fresh()
+    -> Result<(), Box<dyn Error>> {
+        let config = ComponentAssemblyConfig::new(0, 16, 16, 8, 1, 6, 1)?;
+        let metadata = snapshot("RST01", "original", &zne_specs())?;
+        let original = normalized_record_in_second(
+            &metadata,
+            "RST01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            1,
+            "before-restart",
+        )?;
+        let mut previous = ComponentAssembler::new(config);
+        previous.ingest(&original, MonotonicTimestamp::from_nanos(9_000_000_000))?;
+        previous.finish()?;
+        let progress = previous.closed_progress()?;
+        assert_eq!(progress.len(), 1);
+        assert!(progress[0].is_covered_by(&original)?);
+        let mut unwitnessed = progress[0].clone();
+        unwitnessed.finalized_through = unwitnessed.finalized_through.next()?;
+        unwitnessed.finalized_through_start_utc = UtcTimestamp::from_unix_nanos(
+            unwitnessed.finalized_through_start_utc.unix_nanos() + 1_000_000_000,
+        )?;
+        assert!(!unwitnessed.is_covered_by(&original)?);
+        let mut restarted = ComponentAssembler::new(config);
+        restarted.restore_closed_progress(&progress)?;
+        assert_eq!(restarted.retirement_statistics(), (0, 1));
+        assert_eq!(
+            restarted.restore_closed_progress(&progress),
+            Err(ComponentAssemblyError::RestoreRequiresFreshState)
+        );
+        let changed_metadata = snapshot("RST01", "new-document", &zne_specs())?;
+        let replay = normalized_record_in_second(
+            &changed_metadata,
+            "RST01",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            2,
+            "after-restart",
+        )?;
+        // The new process has a new monotonic origin. No old monotonic reading
+        // is restored or compared across processes.
+        let old = restarted.ingest(&replay, MonotonicTimestamp::from_nanos(0))?;
+        assert!(matches!(
+            old.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert!(old.emitted().is_empty());
+        let future = normalized_record_in_second(
+            &changed_metadata,
+            "RST01",
+            "HHZ",
+            4,
+            0,
+            100.0,
+            (100..200).collect(),
+            3,
+            "after-restart",
+        )?;
+        let actual = restarted.ingest(&future, MonotonicTimestamp::from_nanos(1))?;
+        let mut fresh = ComponentAssembler::new(config);
+        let expected = fresh.ingest(&future, MonotonicTimestamp::from_nanos(1))?;
+        assert_eq!(actual, expected);
+        assert!(!actual.emitted().is_empty());
+        assert_eq!(restarted.statistics().late_records, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_frontier_validation_is_bounded_atomic_and_rejects_used_state()
+    -> Result<(), Box<dyn Error>> {
+        let config = ComponentAssemblyConfig::new(0, 16, 16, 8, 2, 6, 1)?;
+        let metadata = snapshot("RST02", "original", &zne_specs())?;
+        let record = normalized_record_in_second(
+            &metadata,
+            "RST02",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            1,
+            "original",
+        )?;
+        let mut previous = ComponentAssembler::new(config);
+        previous.ingest(&record, MonotonicTimestamp::from_nanos(1))?;
+        previous.finish()?;
+        let progress = previous.closed_progress()?.remove(0);
+        let mut cold = ComponentAssembler::new(config);
+        let before = cold.statistics();
+        let mut wrong_time = progress.clone();
+        wrong_time.finalized_through_start_utc = UtcTimestamp::from_unix_nanos(
+            wrong_time.finalized_through_start_utc.unix_nanos() + 1_000_000_000,
+        )?;
+        assert!(matches!(
+            cold.restore_closed_progress(&[wrong_time]),
+            Err(ComponentAssemblyError::InvalidClosedProgress { .. })
+        ));
+        assert!(matches!(
+            cold.restore_closed_progress(&[progress.clone(), progress.clone()]),
+            Err(ComponentAssemblyError::InvalidClosedProgress { .. })
+        ));
+        assert_eq!(
+            cold.restore_closed_progress(&[progress.clone(), progress.clone(), progress.clone()]),
+            Err(ComponentAssemblyError::TrackedGroupCapacityExceeded { capacity: 2 })
+        );
+        assert_eq!(cold.statistics(), before);
+        assert!(cold.closed_progress()?.is_empty());
+        previous.reset_state()?;
+        assert_eq!(
+            previous.restore_closed_progress(&[progress]),
+            Err(ComponentAssemblyError::RestoreRequiresFreshState)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_waits_for_pending_windows_and_loss_reset_preserves_only_closed_time()
+    -> Result<(), Box<dyn Error>> {
+        let config = ComponentAssemblyConfig::new(250_000_000, 16, 16, 8, 2, 6, 1)?;
+        let first_metadata = snapshot("RET02", "first", &zne_specs())?;
+        let next_metadata = snapshot("RET02", "next", &zne_specs())?;
+        let first = normalized_record_in_second(
+            &first_metadata,
+            "RET02",
+            "HHZ",
+            3,
+            0,
+            100.0,
+            (0..100).collect(),
+            1,
+            "retirement",
+        )?;
+        let next = normalized_record_in_second(
+            &next_metadata,
+            "RET02",
+            "HHZ",
+            4,
+            0,
+            100.0,
+            (0..100).collect(),
+            2,
+            "retirement",
+        )?;
+        let mut assembler = ComponentAssembler::new(config);
+        assembler.ingest(&first, MonotonicTimestamp::from_nanos(0))?;
+        assembler.ingest(&next, MonotonicTimestamp::from_nanos(0))?;
+        let current = ComponentGroupKey::for_record(&next)?;
+        assert!(assembler.retire_superseded_metadata(&current)?.is_empty());
+        assert_eq!(assembler.statistics().pending_windows, 2);
+        assembler.advance_to(MonotonicTimestamp::from_nanos(250_000_000))?;
+        assert_eq!(assembler.retire_superseded_metadata(&current)?.len(), 1);
+        let pending = normalized_record_in_second(
+            &next_metadata,
+            "RET02",
+            "HHZ",
+            5,
+            0,
+            100.0,
+            (0..100).collect(),
+            3,
+            "retirement",
+        )?;
+        assembler.ingest(&pending, MonotonicTimestamp::from_nanos(300_000_000))?;
+        assert_eq!(assembler.reset_preserving_closed_progress()?, 1);
+        assert_eq!(assembler.statistics().tracked_groups, 0);
+        let progress = assembler.closed_progress()?;
+        assert_eq!(progress.len(), 1);
+        assert_eq!(
+            progress[0].finalized_through_start_utc,
+            next.admitted_miniseed().start_time_utc()
+        );
+        let replay = assembler.ingest(&first, MonotonicTimestamp::from_nanos(400_000_000))?;
+        assert!(matches!(
+            replay.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        let not_closed = assembler.ingest(&pending, MonotonicTimestamp::from_nanos(500_000_000))?;
+        assert_eq!(
+            not_closed.observation().disposition,
+            ComponentInputDisposition::AcceptedPending
+        );
+        assert!(matches!(
+            assembler.advance_to(MonotonicTimestamp::from_nanos(499_000_000)),
+            Err(ComponentAssemblyError::ProcessingClockMovedBackwards { .. })
+        ));
         Ok(())
     }
 

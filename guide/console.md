@@ -48,7 +48,7 @@ available even when physical motion is unavailable; missing or conflicting
 positions withhold the marker. The neutral marker grammar distinguishes
 available motion, unavailable measures, clipping and selection.
 
-Select an original motion observation in **Stations** or its admitted map marker
+Select a station row in **Stations** or its admitted map marker
 to open the observation inspector. The station identity and revision stay visible
 while **Original window and inputs** scrolls separately. At ordinary heights,
 PGA/PGV and their qualifications also stay visible; short windows let that value
@@ -56,9 +56,21 @@ block scroll so the original inputs remain reachable. Tab to the values block,
 then use Up/Down or Page Up/Page Down to scroll its qualifications. At enlarged
 text scales with very little vertical space, the whole observation scrolls.
 The disclosure includes the full observation identity, original component peaks,
-UTC windows and explicit waveform choices. The map's **Layers +** and **Legend +**
-tabs expand supporting
-controls while keeping the motion selection.
+UTC windows and explicit waveform choices. The **Inspector** button opens or closes the right panel. **Inspect**, **Layers**, **Legend** and **Sites** share that space. Switching tabs preserves the selected observation.
+
+## Work with the map
+
+Choose **PGA** or **PGV** above the map to display a published field in its own measure. The key identifies the displayed track, units and scale. A field with an unknown unit or a different measure is withheld. Hold a cell or select a station marker to inspect it. The station strip below the map provides the same selection by keyboard, including native observations without a geographic position.
+
+Every filled block has one colour from the published value for its native cell. Its face is opaque so background terrain cannot change the apparent measurement. Roads, labels and quality marks are drawn separately. **Layers → Show native cell edges** makes the product resolution visible. **Geographic coordinate lines** adds a separate latitude/longitude reference. When the backend has published stations and no field yet, the map fits the original station locations and draws points. For direct motion, an empty cell can mean no eligible station within the configured radius. A dot inside a native cell marks extrapolation. A short dash marks stale data. Both can appear in the same cell and have matching map keys. The inspector reports the native grid dimensions and how many cells have published values. PGA and PGV use physical units. MMI is an ordinal intensity scale.
+
+A waveform replay with a reviewed catalogue origin can open a geographic map before any shaking field is available. Its marker names the external authority.
+
+For conditional source forecasts, the backend can generate an event-centred grid at each earthquake revision. In the map inspector, **Displayed map** lets you follow one earthquake when several source tracks or a direct station field are available. **Automatic** returns to the overview. The fit, legend and cell inspector use the chosen field. [Source-model coverage](reference/source-models.md#inspect-conditional-ground-motion-scenarios)
+
+The bundled regional demo computes PGA at the centres of a 58-row by 70-column grid at 0.1° spacing. It publishes an authored shaking footprint out to 300 km. Centres beyond 110 km are extrapolated, centres beyond 135 km carry a stale age, and a sector east-southeast of the source has missing coverage beyond 110 km. All four grid edges lie outside the footprint. The map shows the geographic context beyond it. The earlier 30-by-30 reference replay retains its original 165 km limit. A direct-motion field samples eligible station inputs at the centres of its configured grid. The radius, age, clipping and input-quality rules can leave adjacent centres without a value. A purple or cyan arrival band belongs to the separate S or P timing layer.
+
+**System status** in the app bar opens the connection details, input health, processing history and local alert preferences from any view. The map uses an offline Natural Earth basemap and adds shaded relief, major roads and place names across the western US from 31–43°N and 125–112°W. These layers provide geographic context for the native product grids. [Cartographic sources and coverage](../assets/map-context/western-us/README.md)
 
 ## Use replay controls
 

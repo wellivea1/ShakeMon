@@ -81,17 +81,102 @@ pub struct WaveformMagnitudeSummary {
     pub resets: u64,
 }
 
-/// Bounded internal waveform input; only support/peaks reach the magnitude
+/// In-process waveform input. Only support and peaks reach the magnitude
 /// product. The original motion product pins metadata, grids, units and quality.
 #[derive(Clone, Debug)]
-pub(crate) struct MagnitudeWaveformWindow {
-    pub site_id: String,
-    pub at_ns: u64,
-    pub instrument_group: ContentHash,
-    pub motion: StationMotionObservation,
-    pub motion_revision: u64,
-    pub motion_payload_sha256: ContentHash,
-    pub waveform: eew_core::WoodAndersonFrame,
+pub struct MagnitudeWaveformWindow {
+    pub(crate) site_id: String,
+    pub(crate) at_ns: u64,
+    pub(crate) instrument_group: ContentHash,
+    pub(crate) motion: StationMotionObservation,
+    pub(crate) motion_revision: u64,
+    pub(crate) motion_payload_sha256: ContentHash,
+    pub(crate) waveform: eew_core::WoodAndersonFrame,
+}
+
+impl MagnitudeWaveformWindow {
+    /// Accounts for the in-process samples and the original typed motion support.
+    pub fn accounted_payload_bytes(&self) -> Result<usize, BackendError> {
+        Ok(serde_json::to_vec(&self.motion)
+            .map_err(failed)?
+            .len()
+            .saturating_add(
+                self.waveform
+                    .samples
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<eew_core::CanonicalZneVector>()),
+            )
+            .saturating_add(self.site_id.len())
+            .saturating_add(std::mem::size_of::<Self>()))
+    }
+
+    /// The journal witness excludes samples and binds the exact motion parent
+    /// returned in the same admitted station cut.
+    pub fn station_journal_witness(
+        &self,
+        products: &[ProductEnvelope],
+    ) -> Result<serde_json::Value, BackendError> {
+        let parent = products
+            .iter()
+            .find(|product| {
+                product.product_kind == ProductKind::StationGroundMotion
+                    && product.lifecycle.is_current()
+                    && product.product_id.as_str() == self.motion.observation_id
+                    && product.revision.get() == self.motion_revision
+            })
+            .ok_or_else(|| {
+                failed("magnitude waveform lacks its original station motion in the admission cut")
+            })?;
+        let actual_hash = ContentHash::from_bytes(
+            Sha256::digest(serde_json::to_vec(&parent.payload).map_err(failed)?).into(),
+        );
+        if actual_hash != self.motion_payload_sha256 {
+            return Err(failed("magnitude waveform station motion digest changed"));
+        }
+        Ok(serde_json::json!({
+            "station_id":self.site_id,
+            "instrument_group_sha256":self.instrument_group.to_hex(),
+            "waveform_ready_monotonic":self.at_ns,
+            "motion_product_id":parent.product_id,
+            "motion_revision":parent.revision,
+            "motion_payload_sha256":self.motion_payload_sha256.to_hex(),
+            "waveform_values_sha256":self.waveform.output_values_sha256.to_hex(),
+            "coefficient_bits_sha256":self.waveform.coefficient_bits_sha256.map(|digest| digest.to_hex()),
+            "output_start_utc":self.waveform.output_start_utc,
+            "output_end_exclusive_utc":self.waveform.output_end_exclusive_utc,
+            "sample_count":self.waveform.samples.len(),
+            "unavailable":self.waveform.unavailable,
+            "reset":self.waveform.reset,
+        }))
+    }
+
+    pub(crate) fn new(
+        group: &eew_core::ComponentGroupKey,
+        at_ns: u64,
+        motion: &StationMotionObservation,
+        envelope: &ProductEnvelope,
+        waveform: eew_core::WoodAndersonFrame,
+    ) -> Result<Self, BackendError> {
+        Ok(Self {
+            site_id: format!("{}.{}", group.network(), group.station()),
+            at_ns,
+            instrument_group: magnitude_group_digest(group)?,
+            motion: motion.clone(),
+            motion_revision: envelope.revision.get(),
+            motion_payload_sha256: ContentHash::from_bytes(
+                Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(failed)?).into(),
+            ),
+            waveform,
+        })
+    }
+}
+
+pub(crate) fn magnitude_group_digest(
+    group: &eew_core::ComponentGroupKey,
+) -> Result<ContentHash, BackendError> {
+    Ok(ContentHash::from_bytes(
+        Sha256::digest(serde_json::to_vec(group).map_err(failed)?).into(),
+    ))
 }
 
 const MAXIMUM_MAGNITUDE_SAMPLES: usize = 2_000_000;
@@ -415,19 +500,9 @@ impl Publisher {
                 summary.unavailable_windows += u64::from(waveform.unavailable.is_some());
                 summary.resets += u64::from(waveform.reset.is_some());
             }
-            self.magnitude_windows.push(MagnitudeWaveformWindow {
-                site_id: format!("{}.{}", group.network(), group.station()),
-                at_ns: offset,
-                instrument_group: ContentHash::from_bytes(
-                    Sha256::digest(serde_json::to_vec(group).map_err(failed)?).into(),
-                ),
-                motion: value.clone(),
-                motion_revision: envelope.revision.get(),
-                motion_payload_sha256: ContentHash::from_bytes(
-                    Sha256::digest(serde_json::to_vec(&envelope.payload).map_err(failed)?).into(),
-                ),
-                waveform,
-            });
+            self.magnitude_windows.push(MagnitudeWaveformWindow::new(
+                group, offset, &value, &envelope, waveform,
+            )?);
         }
         self.schedule_expiry(&envelope, offset)?;
         let mmi = if self.config.mmi_development {

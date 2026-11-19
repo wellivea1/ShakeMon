@@ -22,8 +22,6 @@ use crate::BackendError;
 const SUPPORTED_WITHIN_KM: f64 = 110.0;
 /// Beyond this distance the demo reports an old observation.
 const STALE_BEYOND_KM: f64 = 135.0;
-/// Beyond this distance the demo reports no coverage at all.
-const MISSING_BEYOND_KM: f64 = 165.0;
 /// Centre bearing of the demo's coverage gap.
 const GAP_BEARING_DEG: f64 = 118.0;
 /// Half-width of that gap.
@@ -204,7 +202,11 @@ pub fn build(grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
 ///
 /// Returns [`BackendError::ScenarioUnavailable`] when the grid will not yield
 /// its cell centres.
-pub fn motion(grid: &Grid, hypocenter: &GeoPoint) -> Result<GroundMotionGrid, BackendError> {
+pub fn motion(
+    grid: &Grid,
+    hypocenter: &GeoPoint,
+    coverage_radius_km: f64,
+) -> Result<GroundMotionGrid, BackendError> {
     let count = grid.cell_count();
     let mut values = Vec::with_capacity(count);
     let mut ages = Vec::with_capacity(count);
@@ -228,7 +230,7 @@ pub fn motion(grid: &Grid, hypocenter: &GeoPoint) -> Result<GroundMotionGrid, Ba
         let bearing = initial_bearing_deg(hypocenter, site);
         let in_gap = (bearing - GAP_BEARING_DEG).abs() <= GAP_HALF_WIDTH_DEG;
         quality.push(
-            if distance > MISSING_BEYOND_KM || (in_gap && distance > SUPPORTED_WITHIN_KM) {
+            if distance > coverage_radius_km || (in_gap && distance > SUPPORTED_WITHIN_KM) {
                 CellQuality::Missing
             } else {
                 CellQuality::Ok

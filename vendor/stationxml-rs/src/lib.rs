@@ -47,6 +47,7 @@ pub mod sensor;
 
 pub use builder::InventoryBuilder;
 pub use conversion::AdcConversion;
+pub use datetime::UtcDateTime;
 pub use error::{Result, StationXmlError};
 pub use fdsn::Fdsn;
 pub use format::{Format, StationXmlFormat, detect_format};

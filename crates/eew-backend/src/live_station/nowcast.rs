@@ -39,11 +39,48 @@ struct Active {
     deadline: MonotonicTimestamp,
 }
 
-pub(super) struct Publisher {
+#[derive(Clone, Copy)]
+enum ComparisonBudget {
+    LegacyRun,
+    RecordedRun(u64),
+    RegionalProjection(u64),
+}
+
+impl ComparisonBudget {
+    fn maximum(self) -> u64 {
+        match self {
+            Self::LegacyRun => MAX_COMPARISONS,
+            Self::RecordedRun(maximum) | Self::RegionalProjection(maximum) => maximum,
+        }
+    }
+}
+
+/// Motion producer identities inherited from the configured station processors.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub enum MotionConfigurations {
+    Common(String),
+    ByStation(BTreeMap<String, Sha256Hex>),
+}
+
+impl From<&str> for MotionConfigurations {
+    fn from(value: &str) -> Self {
+        Self::Common(value.to_owned())
+    }
+}
+
+impl From<&String> for MotionConfigurations {
+    fn from(value: &String) -> Self {
+        value.as_str().into()
+    }
+}
+
+/// Experimental projection of original observed station motion.
+pub struct Publisher {
     config: NowcastConfig,
     original_config: Vec<u8>,
     producer: ProducerIdentity,
-    motion_configuration: String,
+    motion_configuration: MotionConfigurations,
     namespace: String,
     start: UtcTimestamp,
     inputs: BTreeMap<String, (NowcastInput, MonotonicTimestamp)>,
@@ -52,6 +89,7 @@ pub(super) struct Publisher {
     next_age: Option<(i64, MonotonicTimestamp)>,
     last_monotonic: Option<MonotonicTimestamp>,
     invalidated: bool,
+    comparison_budget: ComparisonBudget,
     pub summary: Summary,
 }
 
@@ -63,26 +101,92 @@ impl Publisher {
         start: UtcTimestamp,
         motion_configuration: &str,
     ) -> Result<Self, crate::BackendError> {
+        Self::with_comparison_limit(
+            producer,
+            bytes,
+            authority,
+            start,
+            motion_configuration.into(),
+            ComparisonBudget::LegacyRun,
+        )
+    }
+
+    /// Selects a bounded recorded projection with explicitly scoped resource refusal.
+    pub fn new_bounded_regional(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: ContentHash,
+        start: UtcTimestamp,
+        motion_configuration: impl Into<MotionConfigurations>,
+        maximum_comparisons: u64,
+    ) -> Result<Self, crate::BackendError> {
+        if !(1..=MAX_COMPARISONS).contains(&maximum_comparisons) {
+            return Err(bad("recorded comparison limit outside supported bounds"));
+        }
+        Self::with_comparison_limit(
+            producer,
+            bytes,
+            authority,
+            start,
+            motion_configuration.into(),
+            ComparisonBudget::RecordedRun(maximum_comparisons),
+        )
+    }
+
+    /// Bounds each live projection independently of previously admitted work.
+    pub fn new_regional_working(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: ContentHash,
+        start: UtcTimestamp,
+        motion_configuration: impl Into<MotionConfigurations>,
+        maximum_comparisons: u64,
+    ) -> Result<Self, crate::BackendError> {
+        if !(1..=MAX_COMPARISONS).contains(&maximum_comparisons) {
+            return Err(bad(
+                "regional projection comparison limit outside supported bounds",
+            ));
+        }
+        Self::with_comparison_limit(
+            producer,
+            bytes,
+            authority,
+            start,
+            motion_configuration.into(),
+            ComparisonBudget::RegionalProjection(maximum_comparisons),
+        )
+    }
+
+    fn with_comparison_limit(
+        producer: &ProducerIdentity,
+        bytes: &[u8],
+        authority: ContentHash,
+        start: UtcTimestamp,
+        motion_configuration: MotionConfigurations,
+        comparison_budget: ComparisonBudget,
+    ) -> Result<Self, crate::BackendError> {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err(bad("configuration byte capacity"));
         }
         let config: NowcastConfig = serde_json::from_slice(bytes).map_err(bad)?;
         config.validate().map_err(bad)?;
         let original_config_sha256 = format!("{:x}", Sha256::digest(bytes));
-        let configuration_sha256 = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&(
-                    direct_motion::MODEL_ID,
-                    direct_motion::LIVE_SCHEMA,
-                    &original_config_sha256,
-                    motion_configuration,
-                    MAX_COMPARISONS,
-                    MAX_COMPUTE_NANOS,
-                ))
-                .map_err(bad)?
-            )
+        let identity = (
+            direct_motion::MODEL_ID,
+            direct_motion::LIVE_SCHEMA,
+            &original_config_sha256,
+            &motion_configuration,
+            comparison_budget.maximum(),
+            MAX_COMPUTE_NANOS,
         );
+        let identity = match comparison_budget {
+            ComparisonBudget::RegionalProjection(_) => {
+                serde_json::to_vec(&("regional-per-projection-budget/1", identity))
+            }
+            _ => serde_json::to_vec(&identity),
+        }
+        .map_err(bad)?;
+        let configuration_sha256 = format!("{:x}", Sha256::digest(identity));
         let namespace = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(authority, &configuration_sha256,)).map_err(bad)?)
@@ -94,7 +198,7 @@ impl Publisher {
             config: config.clone(),
             original_config: bytes.to_vec(),
             producer,
-            motion_configuration: motion_configuration.to_owned(),
+            motion_configuration,
             namespace,
             start,
             inputs: BTreeMap::new(),
@@ -103,6 +207,7 @@ impl Publisher {
             next_age: None,
             last_monotonic: None,
             invalidated: false,
+            comparison_budget,
             summary: Summary {
                 configuration_sha256,
                 original_config_sha256,
@@ -125,7 +230,67 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
-        let now = clock.now()?;
+        self.update_measured(parents, clock)
+            .map(|(_, products)| products)
+    }
+
+    /// Original clock boundary used to admit or expire parents during this update.
+    pub fn update_measured(
+        &mut self,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+    ) -> Result<(ClockReading, Vec<ProductEnvelope>), crate::BackendError> {
+        self.check_station_producers(parents)?;
+        let confirmed = (!matches!(self.comparison_budget, ComparisonBudget::LegacyRun))
+            .then(|| self.summary.clone());
+        let checked = clock.now()?;
+        let outcome = self.update_projection(parents, clock, checked);
+        if let Some(confirmed) = confirmed
+            && outcome.is_err()
+        {
+            self.summary = confirmed;
+        }
+        outcome.map(|products| (checked, products))
+    }
+
+    // Validate the complete station batch before changing leases or admitted inputs.
+    fn check_station_producers(
+        &self,
+        parents: &[ProductEnvelope],
+    ) -> Result<(), crate::BackendError> {
+        let MotionConfigurations::ByStation(stations) = &self.motion_configuration else {
+            return Ok(());
+        };
+        let mut owners = BTreeMap::new();
+        for parent in parents
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::StationGroundMotion)
+        {
+            let site = parent.payload["station_id"]
+                .as_str()
+                .and_then(|id| id.rsplit_once('.'))
+                .map(|(site, _)| site)
+                .ok_or_else(|| bad("missing original motion station"))?;
+            let id = parent.product_id.as_str();
+            if stations.get(site) != Some(&parent.producer.configuration_sha256)
+                || self
+                    .inputs
+                    .get(id)
+                    .is_some_and(|(prior, _)| prior.site_id != site)
+                || owners.insert(id, site).is_some_and(|prior| prior != site)
+            {
+                return Err(bad("original station motion producer mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    fn update_projection(
+        &mut self,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+        now: ClockReading,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
         if self.last_monotonic.is_some_and(|last| now.monotonic < last) {
             return Err(bad("processing clock regressed"));
         }
@@ -163,10 +328,16 @@ impl Publisher {
             let completed: ClockReading =
                 serde_json::from_value(parent.payload["motion_processing_completed"].clone())
                     .map_err(bad)?;
+            let site_id = motion
+                .station_id
+                .split('.')
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(".");
             if parent.payload_schema_version
                 != eew_products::ground_motion_v2::STATION_MOTION_SCHEMA
                 || motion.observation_id != parent.product_id.as_str()
-                || parent.producer.configuration_sha256.to_hex() != self.motion_configuration
+                || matches!(&self.motion_configuration, MotionConfigurations::Common(expected) if parent.producer.configuration_sha256.to_hex() != *expected)
                 || motion.available_at_utc != completed.utc.utc()
                 || parent.created_utc.unix_nanos() != motion.available_at_utc.unix_nanos()
                 || completed.monotonic > now.monotonic
@@ -183,12 +354,6 @@ impl Publisher {
             if now.monotonic >= deadline {
                 continue;
             }
-            let site_id = motion
-                .station_id
-                .split('.')
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(".");
             let input = NowcastInput {
                 site_id,
                 motion,
@@ -206,7 +371,7 @@ impl Publisher {
                 .insert(parent.product_id.as_str().to_owned(), (input, deadline));
         }
         if self.inputs.len() > direct_motion::MAX_INPUTS {
-            return Err(bad("input capacity"));
+            return Err(self.resource_refusal("input capacity"));
         }
         if self.inputs.is_empty() {
             output.extend(self.withdraw(now, "all original station motion withdrawn")?);
@@ -226,8 +391,21 @@ impl Publisher {
             .checked_mul(u64::try_from(values.len()).map_err(bad)?)
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| bad("comparison count overflow"))?;
-        if self.summary.cell_comparisons.saturating_add(comparisons) > MAX_COMPARISONS {
-            return Err(bad("run comparison capacity"));
+        let cumulative = self
+            .summary
+            .cell_comparisons
+            .checked_add(comparisons)
+            .ok_or_else(|| bad("cumulative comparison count overflow"))?;
+        match self.comparison_budget {
+            ComparisonBudget::RegionalProjection(maximum) if comparisons > maximum => {
+                return Err(self.resource_refusal("projection comparison capacity"));
+            }
+            ComparisonBudget::LegacyRun | ComparisonBudget::RecordedRun(_)
+                if cumulative > self.comparison_budget.maximum() =>
+            {
+                return Err(self.resource_refusal("run comparison capacity"));
+            }
+            _ => {}
         }
         let mut computed = Vec::new();
         for measure in [MotionMeasure::Pga, MotionMeasure::Pgv] {
@@ -250,12 +428,13 @@ impl Publisher {
             .map(|(_, d)| *d)
             .min()
             .ok_or_else(|| bad("input lease missing"))?;
-        if evaluation.monotonic < now.monotonic
-            || completed.monotonic < evaluation.monotonic
-            || completed.monotonic.nanos() - evaluation.monotonic.nanos() > MAX_COMPUTE_NANOS
+        if evaluation.monotonic < now.monotonic || completed.monotonic < evaluation.monotonic {
+            return Err(bad("computation clock, budget or input lease refused"));
+        }
+        if completed.monotonic.nanos() - evaluation.monotonic.nanos() > MAX_COMPUTE_NANOS
             || completed.monotonic >= deadline
         {
-            return Err(bad("computation clock, budget or input lease refused"));
+            return Err(self.resource_refusal("computation clock, budget or input lease refused"));
         }
         let remaining =
             i64::try_from(deadline.nanos() - completed.monotonic.nanos()).map_err(bad)?;
@@ -341,7 +520,7 @@ impl Publisher {
             })
             .min_by_key(|(_, mono)| *mono);
         self.summary.window_products += 2;
-        self.summary.cell_comparisons += comparisons;
+        self.summary.cell_comparisons = cumulative;
         self.last_monotonic = Some(completed.monotonic);
         self.active = Some(Active {
             products: current.clone(),
@@ -367,6 +546,33 @@ impl Publisher {
 
     pub fn invalidate(&mut self) {
         self.invalidated = true;
+    }
+
+    /// Close only the regional projection's last admitted published bodies.
+    /// An unsuccessful update may already have changed internal active state.
+    pub fn withdraw_published(
+        &mut self,
+        confirmed: &[ProductEnvelope],
+        now: ClockReading,
+        reason: &str,
+    ) -> Result<Vec<ProductEnvelope>, crate::BackendError> {
+        let products = super::motion::withdrawals(confirmed, now, reason)?;
+        self.retire_withdrawn()?;
+        self.summary.expiry_products = self
+            .summary
+            .expiry_products
+            .saturating_add(products.len() as u64);
+        Ok(products)
+    }
+
+    fn resource_refusal(&self, reason: &str) -> crate::BackendError {
+        if !matches!(self.comparison_budget, ComparisonBudget::LegacyRun) {
+            crate::BackendError::DevelopmentDirectMotionCapacity {
+                reason: reason.to_owned(),
+            }
+        } else {
+            bad(reason)
+        }
     }
 
     fn withdraw(
@@ -535,6 +741,194 @@ mod tests {
             UtcTimestamp::from_unix_nanos(30_020_000_000).unwrap(),
         ));
         (publisher, parent)
+    }
+
+    #[test]
+    fn regional_projection_budget_applies_to_active_inputs_in_each_refresh() {
+        let (template, original) = fixture(60_000_000_000);
+        let start = UtcTimestamp::from_unix_nanos(0).unwrap();
+        let authority = ContentHash::from_bytes([3; 32]);
+        let mut live = Publisher::new_regional_working(
+            &original.producer,
+            template.original_config(),
+            authority,
+            start,
+            &"e".repeat(64),
+            8,
+        )
+        .unwrap();
+        let mut recorded = Publisher::new_bounded_regional(
+            &original.producer,
+            template.original_config(),
+            authority,
+            start,
+            &"e".repeat(64),
+            8,
+        )
+        .unwrap();
+        assert_ne!(
+            live.summary.configuration_sha256,
+            recorded.summary.configuration_sha256
+        );
+        assert_eq!(live.original_config(), recorded.original_config());
+
+        let first = clock(20_000_000, 20_000_000);
+        for owner in [&mut live, &mut recorded] {
+            assert_eq!(
+                owner
+                    .update(std::slice::from_ref(&original), &first)
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        let next = clock(40_000_000, 40_000_000);
+        let reading = next.now().unwrap();
+        let mut revision = original;
+        revision.revision = revision.revision.next().unwrap();
+        revision.created_utc = ProtocolTimestamp::from_utc(reading.utc.utc());
+        revision.effective_utc = revision.created_utc;
+        revision.payload["available_at_utc"] = serde_json::to_value(reading.utc.utc()).unwrap();
+        revision.payload["motion_processing_completed"] = serde_json::to_value(reading).unwrap();
+        let confirmed = live.update(std::slice::from_ref(&revision), &next).unwrap();
+        assert_eq!(confirmed.len(), 2);
+        assert_eq!(live.summary.cell_comparisons, 16);
+        assert!(
+            recorded
+                .update(std::slice::from_ref(&revision), &next)
+                .unwrap_err()
+                .to_string()
+                .contains("run comparison capacity")
+        );
+
+        let mut other = revision;
+        other.product_id = OpaqueId::new("motion", "motion.other").unwrap();
+        other.revision = Revision::new(1).unwrap();
+        other.payload["observation_id"] = serde_json::json!("motion.other");
+        other.payload["station_id"] = serde_json::json!("XX.OTHER..HH");
+        assert!(
+            live.update(&[other], &next)
+                .unwrap_err()
+                .to_string()
+                .contains("projection comparison capacity")
+        );
+        assert_eq!(live.summary.cell_comparisons, 16);
+        let terminal = live
+            .withdraw_published(&confirmed, reading, "authored projection pressure")
+            .unwrap();
+        assert_eq!(terminal.len(), confirmed.len());
+        for (active, expired) in confirmed.iter().zip(terminal) {
+            assert_eq!(expired.product_id, active.product_id);
+            assert_eq!(expired.revision, active.revision.next().unwrap());
+            assert_eq!(expired.payload, active.payload);
+            assert_eq!(expired.lifecycle, Lifecycle::Expired);
+        }
+    }
+
+    #[test]
+    fn regional_motion_checks_each_station_producer_before_admission_or_withdrawal() {
+        let (template, first) = fixture(60_000_000_000);
+        let second_hash = Sha256Hex::parse(&"b".repeat(64)).unwrap();
+        let identities = MotionConfigurations::ByStation(BTreeMap::from([
+            ("XF.FIXTURE".to_owned(), first.producer.configuration_sha256),
+            ("XF.OTHER".to_owned(), second_hash),
+        ]));
+        let mut publisher = Publisher::new_regional_working(
+            &first.producer,
+            template.original_config(),
+            ContentHash::from_bytes([3; 32]),
+            UtcTimestamp::from_unix_nanos(0).unwrap(),
+            identities,
+            64,
+        )
+        .unwrap();
+        let now = clock(20_000_000, 20_000_000);
+        let mut second = first.clone();
+        second.product_id = OpaqueId::new("motion", "motion.other").unwrap();
+        second.payload["observation_id"] = serde_json::json!(second.product_id);
+        second.payload["station_id"] = serde_json::json!("XF.OTHER.00");
+        let error = publisher
+            .update(&[first.clone(), second.clone()], &now)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("station motion producer mismatch")
+        );
+        assert!(publisher.inputs.is_empty());
+        second.producer.configuration_sha256 = second_hash;
+        assert_eq!(
+            publisher
+                .update(&[first.clone(), second.clone()], &now)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(publisher.inputs.len(), 2);
+        let mut terminal = super::super::motion::withdrawals(
+            &[second],
+            now.now().unwrap(),
+            "authored station loss",
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        let correct = terminal.clone();
+        terminal.producer.configuration_sha256 = first.producer.configuration_sha256;
+        assert!(publisher.update(&[terminal], &now).is_err());
+        assert_eq!(publisher.inputs.len(), 2);
+        publisher.update(&[correct], &now).unwrap();
+        assert_eq!(publisher.inputs.len(), 1);
+        assert!(publisher.inputs.contains_key(first.product_id.as_str()));
+    }
+
+    #[test]
+    fn pressure_at_the_lease_boundary_counts_only_the_returned_terminal_grids() {
+        let (template, parent) = fixture(60_000_000_000);
+        let mut publisher = Publisher::new_bounded_regional(
+            &parent.producer,
+            template.original_config(),
+            ContentHash::from_bytes([3; 32]),
+            UtcTimestamp::from_unix_nanos(0).unwrap(),
+            &"e".repeat(64),
+            8,
+        )
+        .unwrap();
+        let confirmed = publisher
+            .update(
+                std::slice::from_ref(&parent),
+                &clock(20_000_000, 20_000_000),
+            )
+            .unwrap();
+        assert_eq!(confirmed.len(), 2);
+
+        let now = clock(30_020_000_000, 30_020_000_000);
+        let reading = now.now().unwrap();
+        let mut later = parent;
+        later.revision = later.revision.next().unwrap();
+        later.created_utc = ProtocolTimestamp::from_utc(reading.utc.utc());
+        later.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(60_020_000_000).unwrap(),
+        ));
+        later.payload["available_at_utc"] = serde_json::to_value(reading.utc.utc()).unwrap();
+        later.payload["motion_processing_completed"] = serde_json::to_value(reading).unwrap();
+        assert!(matches!(
+            publisher.update(&[later], &now),
+            Err(crate::BackendError::DevelopmentDirectMotionCapacity { .. })
+        ));
+        assert_eq!(publisher.summary.expiry_products, 0);
+        assert_eq!(publisher.summary.cell_comparisons, 8);
+        let terminal = publisher
+            .withdraw_published(&confirmed, reading, "authored cap")
+            .unwrap();
+        assert_eq!(terminal.len(), 2);
+        assert_eq!(publisher.summary.expiry_products, 2);
+        for (prior, withdrawn) in confirmed.iter().zip(&terminal) {
+            assert_eq!(withdrawn.product_id, prior.product_id);
+            assert_eq!(withdrawn.revision, prior.revision.next().unwrap());
+            assert_eq!(withdrawn.lifecycle, Lifecycle::Expired);
+            assert_eq!(withdrawn.payload, prior.payload);
+        }
     }
 
     #[test]

@@ -36,8 +36,8 @@ fn read_fdsn_sample() {
     let shz = &sta.channels[0];
     assert_eq!(shz.code, "SHZ");
     assert_eq!(shz.location_code, "00");
-    assert!((shz.dip - (-90.0)).abs() < 1e-6);
-    assert!((shz.sample_rate - 100.0).abs() < 1e-6);
+    assert!((shz.dip.unwrap() - (-90.0)).abs() < 1e-6);
+    assert!((shz.sample_rate.unwrap() - 100.0).abs() < 1e-6);
 
     // Sensor equipment
     let sensor = shz.sensor.as_ref().unwrap();
@@ -86,13 +86,13 @@ fn read_fdsn_sample() {
     // SHN — no response, different dip
     let shn = &sta.channels[1];
     assert_eq!(shn.code, "SHN");
-    assert!((shn.dip - 0.0).abs() < 1e-6);
-    assert!((shn.azimuth - 0.0).abs() < 1e-6);
+    assert!((shn.dip.unwrap() - 0.0).abs() < 1e-6);
+    assert!((shn.azimuth.unwrap() - 0.0).abs() < 1e-6);
 
     // SHE — azimuth 90
     let she = &sta.channels[2];
     assert_eq!(she.code, "SHE");
-    assert!((she.azimuth - 90.0).abs() < 1e-6);
+    assert!((she.azimuth.unwrap() - 90.0).abs() < 1e-6);
 }
 
 #[test]
@@ -131,9 +131,9 @@ fn roundtrip_fdsn() {
         assert_eq!(ch1.location_code, ch2.location_code);
         assert!((ch1.latitude - ch2.latitude).abs() < 1e-10);
         assert!((ch1.longitude - ch2.longitude).abs() < 1e-10);
-        assert!((ch1.dip - ch2.dip).abs() < 1e-10);
-        assert!((ch1.azimuth - ch2.azimuth).abs() < 1e-10);
-        assert!((ch1.sample_rate - ch2.sample_rate).abs() < 1e-10);
+        assert!((ch1.dip.unwrap() - ch2.dip.unwrap()).abs() < 1e-10);
+        assert!((ch1.azimuth.unwrap() - ch2.azimuth.unwrap()).abs() < 1e-10);
+        assert!((ch1.sample_rate.unwrap() - ch2.sample_rate.unwrap()).abs() < 1e-10);
         assert_eq!(ch1.sensor, ch2.sensor);
         assert_eq!(ch1.data_logger, ch2.data_logger);
     }

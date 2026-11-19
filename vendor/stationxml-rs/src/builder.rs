@@ -27,7 +27,7 @@
 //! assert_eq!(inv.networks[0].stations[0].channels[0].code, "SHZ");
 //! ```
 
-use chrono::{DateTime, Utc};
+use crate::datetime::UtcDateTime;
 
 use crate::inventory::*;
 
@@ -37,7 +37,7 @@ use crate::inventory::*;
 pub struct InventoryBuilder {
     source: String,
     sender: Option<String>,
-    created: Option<DateTime<Utc>>,
+    created: Option<UtcDateTime>,
     networks: Vec<Network>,
 }
 
@@ -67,7 +67,7 @@ impl InventoryBuilder {
     }
 
     /// Set the creation timestamp.
-    pub fn created(mut self, created: DateTime<Utc>) -> Self {
+    pub fn created(mut self, created: UtcDateTime) -> Self {
         self.created = Some(created);
         self
     }
@@ -100,8 +100,8 @@ impl InventoryBuilder {
 pub struct NetworkBuilder {
     code: String,
     description: Option<String>,
-    start_date: Option<DateTime<Utc>>,
-    end_date: Option<DateTime<Utc>>,
+    start_date: Option<UtcDateTime>,
+    end_date: Option<UtcDateTime>,
     stations: Vec<Station>,
 }
 
@@ -123,13 +123,13 @@ impl NetworkBuilder {
     }
 
     /// Set the start date.
-    pub fn start_date(mut self, date: DateTime<Utc>) -> Self {
+    pub fn start_date(mut self, date: UtcDateTime) -> Self {
         self.start_date = Some(date);
         self
     }
 
     /// Set the end date.
-    pub fn end_date(mut self, date: DateTime<Utc>) -> Self {
+    pub fn end_date(mut self, date: UtcDateTime) -> Self {
         self.end_date = Some(date);
         self
     }
@@ -166,9 +166,9 @@ pub struct StationBuilder {
     longitude: f64,
     elevation: f64,
     site_name: String,
-    start_date: Option<DateTime<Utc>>,
-    end_date: Option<DateTime<Utc>>,
-    creation_date: Option<DateTime<Utc>>,
+    start_date: Option<UtcDateTime>,
+    end_date: Option<UtcDateTime>,
+    creation_date: Option<UtcDateTime>,
     channels: Vec<Channel>,
 }
 
@@ -213,12 +213,12 @@ impl StationBuilder {
         self
     }
 
-    pub fn start_date(mut self, date: DateTime<Utc>) -> Self {
+    pub fn start_date(mut self, date: UtcDateTime) -> Self {
         self.start_date = Some(date);
         self
     }
 
-    pub fn end_date(mut self, date: DateTime<Utc>) -> Self {
+    pub fn end_date(mut self, date: UtcDateTime) -> Self {
         self.end_date = Some(date);
         self
     }
@@ -275,8 +275,8 @@ pub struct ChannelBuilder {
     azimuth: f64,
     dip: f64,
     sample_rate: f64,
-    start_date: Option<DateTime<Utc>>,
-    end_date: Option<DateTime<Utc>>,
+    start_date: Option<UtcDateTime>,
+    end_date: Option<UtcDateTime>,
     sensor: Option<Equipment>,
     data_logger: Option<Equipment>,
     response: Option<Response>,
@@ -343,12 +343,12 @@ impl ChannelBuilder {
         self
     }
 
-    pub fn start_date(mut self, date: DateTime<Utc>) -> Self {
+    pub fn start_date(mut self, date: UtcDateTime) -> Self {
         self.start_date = Some(date);
         self
     }
 
-    pub fn end_date(mut self, date: DateTime<Utc>) -> Self {
+    pub fn end_date(mut self, date: UtcDateTime) -> Self {
         self.end_date = Some(date);
         self
     }
@@ -439,12 +439,12 @@ mod tests {
         assert_eq!(shz.code, "SHZ");
         assert_eq!(shz.latitude, sta.latitude);
         assert_eq!(shz.longitude, sta.longitude);
-        assert_eq!(shz.dip, -90.0);
+        assert_eq!(shz.dip, Some(-90.0));
 
         let she = &sta.channels[2];
         assert_eq!(she.code, "SHE");
-        assert_eq!(she.azimuth, 90.0);
-        assert_eq!(she.dip, 0.0);
+        assert_eq!(she.azimuth, Some(90.0));
+        assert_eq!(she.dip, Some(0.0));
     }
 
     #[test]

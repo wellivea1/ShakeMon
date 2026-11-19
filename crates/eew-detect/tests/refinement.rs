@@ -13,7 +13,7 @@ use std::error::Error;
 
 use eew_detect::{
     pick::OnsetQuality,
-    refine::{Config, Refused, Window},
+    refine::{Config, Refused, Window, WindowPosition},
 };
 
 const RATE_HZ: f64 = 100.0;
@@ -143,6 +143,69 @@ fn post_onset_samples_are_reported_as_observation_wait() -> Result<(), Box<dyn E
         refinement.observation_wait_samples >= 50,
         "at least the configured post-window"
     );
+    Ok(())
+}
+
+#[test]
+fn crossing_aligned_refinement_scores_the_same_samples_with_frame_overhang()
+-> Result<(), Box<dyn Error>> {
+    let mut config = Config::unselected();
+    config.window_position = WindowPosition::CrossingAligned;
+    let crossing = 1_020;
+    let mut samples = step(1_000, 1_172, 25.0);
+    let mut early = Window::new(&config, RATE_HZ)?;
+    feed(&mut early, &samples[..1_071]);
+    let mut early_score = None;
+    let early_pick =
+        early.refine_with_assessment(&config, crossing, |score| early_score = Some(score))?;
+    let score = early_score.ok_or("missing scored window")?;
+    assert_eq!((score.first_index, score.last_index), (920, 1_070));
+    assert_eq!(early_pick.observation_wait_samples, 50);
+    assert_eq!(score.winning_index, early_pick.onset_index);
+
+    samples[1_071..].fill(-10_000.0);
+    let mut delayed = Window::new(&config, RATE_HZ)?;
+    feed(&mut delayed, &samples[..1_141]);
+    let mut delayed_score = None;
+    let delayed_pick =
+        delayed.refine_with_assessment(&config, crossing, |score| delayed_score = Some(score))?;
+    assert_eq!(delayed_score, early_score);
+    assert_eq!(delayed_pick, early_pick);
+
+    feed(&mut delayed, &samples);
+    assert_eq!(
+        delayed.refine(&config, crossing),
+        Err(Refused::LeftContextUnavailable {
+            have: 99,
+            need: 100
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn crossing_aligned_refinement_refuses_either_scored_endpoint() -> Result<(), Box<dyn Error>> {
+    let mut config = Config::unselected();
+    config.window_position = WindowPosition::CrossingAligned;
+    let crossing = 1_020;
+    for (onset, expected_split) in [(941, 940), (1_051, 1_050)] {
+        let values = (0..1_071)
+            .map(|index| {
+                let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
+                if index < onset { sign } else { 25.0 * sign }
+            })
+            .collect::<Vec<_>>();
+        let mut window = Window::new(&config, RATE_HZ)?;
+        feed(&mut window, &values);
+        let mut scored = None;
+        let outcome =
+            window.refine_with_assessment(&config, crossing, |review| scored = Some(review));
+        assert_eq!(outcome, Err(Refused::MinimumAtWindowEdge));
+        assert_eq!(
+            scored.ok_or("missing scored window")?.winning_index,
+            expected_split
+        );
+    }
     Ok(())
 }
 

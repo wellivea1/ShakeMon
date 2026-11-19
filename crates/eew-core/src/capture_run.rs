@@ -36,6 +36,8 @@ pub enum CaptureRunStopReason {
     FileCountLimit,
     /// Original transport bytes reached the registered run ceiling.
     OriginalPayloadByteLimit,
+    /// A known staged frame did not start its write after its connection stopped.
+    CaptureIntakeStopped,
     /// The flat format-1 inventory did not match the durable record count.
     StorageInventoryMismatch,
 }
@@ -124,7 +126,14 @@ pub fn preflight_capture_run(
     policy: ValidatedCaptureRunPolicy,
     monitor: &dyn CaptureStorageMonitor,
 ) -> Result<CaptureRunPreflight, CaptureRunSafetyError> {
-    let storage = CaptureStorageObservation::from_snapshot(monitor.snapshot()?, policy);
+    preflight_from_snapshot(policy, monitor.snapshot()?)
+}
+
+fn preflight_from_snapshot(
+    policy: ValidatedCaptureRunPolicy,
+    snapshot: CaptureStorageSnapshot,
+) -> Result<CaptureRunPreflight, CaptureRunSafetyError> {
+    let storage = CaptureStorageObservation::from_snapshot(snapshot, policy);
     if storage.finalized_bytes != 0
         || storage.temporary_bytes != 0
         || storage.finalized_file_count != 0
@@ -163,9 +172,44 @@ pub(crate) struct CaptureStorageCheck {
     pub stop_reason: Option<CaptureRunStopReason>,
 }
 
+enum StorageObserver {
+    Queued {
+        client: crate::PipelineClient,
+        monitor: Arc<dyn CaptureStorageMonitor>,
+        maximum_wait: std::time::Duration,
+    },
+    // Deterministic capacity/virtual-time fixtures supply their own snapshots.
+    #[cfg(test)]
+    Direct(Arc<dyn CaptureStorageMonitor>),
+}
+
+impl StorageObserver {
+    async fn snapshot(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<CaptureStorageSnapshot, CaptureError> {
+        match self {
+            Self::Queued {
+                client,
+                monitor,
+                maximum_wait,
+            } => {
+                client
+                    .snapshot_before(
+                        monitor.clone(),
+                        deadline.min(tokio::time::Instant::now() + *maximum_wait),
+                    )
+                    .await
+            }
+            #[cfg(test)]
+            Self::Direct(monitor) => monitor.snapshot(),
+        }
+    }
+}
+
 pub(crate) struct CaptureRunGuard {
     policy: ValidatedCaptureRunPolicy,
-    monitor: Arc<dyn CaptureStorageMonitor>,
+    observer: StorageObserver,
     last_capacity_state: CaptureCapacityState,
     minimum_available_bytes: u64,
     warning_observed: bool,
@@ -173,22 +217,47 @@ pub(crate) struct CaptureRunGuard {
 }
 
 impl CaptureRunGuard {
+    pub(crate) async fn start_queued(
+        policy: ValidatedCaptureRunPolicy,
+        monitor: Arc<dyn CaptureStorageMonitor>,
+        client: &crate::PipelineClient,
+        maximum_wait: std::time::Duration,
+    ) -> Result<(Self, CaptureRunPreflight), CaptureRunSafetyError> {
+        let observer = StorageObserver::Queued {
+            client: client.clone(),
+            monitor,
+            maximum_wait,
+        };
+        let deadline = tokio::time::Instant::now() + policy.max_duration();
+        let preflight = preflight_from_snapshot(policy, observer.snapshot(deadline).await?)?;
+        Ok((Self::new(policy, observer, preflight), preflight))
+    }
+
+    #[cfg(test)]
     pub(crate) fn start(
         policy: ValidatedCaptureRunPolicy,
         monitor: Arc<dyn CaptureStorageMonitor>,
     ) -> Result<(Self, CaptureRunPreflight), CaptureRunSafetyError> {
         let preflight = preflight_capture_run(policy, monitor.as_ref())?;
         Ok((
-            Self {
-                policy,
-                monitor,
-                last_capacity_state: preflight.storage.capacity_state,
-                minimum_available_bytes: preflight.storage.available_bytes,
-                warning_observed: preflight.storage.capacity_state != CaptureCapacityState::Healthy,
-                capacity_checks: 1,
-            },
+            Self::new(policy, StorageObserver::Direct(monitor), preflight),
             preflight,
         ))
+    }
+
+    fn new(
+        policy: ValidatedCaptureRunPolicy,
+        observer: StorageObserver,
+        preflight: CaptureRunPreflight,
+    ) -> Self {
+        Self {
+            policy,
+            observer,
+            last_capacity_state: preflight.storage.capacity_state,
+            minimum_available_bytes: preflight.storage.available_bytes,
+            warning_observed: preflight.storage.capacity_state != CaptureCapacityState::Healthy,
+            capacity_checks: 1,
+        }
     }
 
     pub(crate) const fn policy(&self) -> ValidatedCaptureRunPolicy {
@@ -207,12 +276,13 @@ impl CaptureRunGuard {
         self.capacity_checks
     }
 
-    pub(crate) fn check_storage(
+    pub(crate) async fn check_storage(
         &mut self,
         expected_captured_records: u64,
+        run_deadline: tokio::time::Instant,
     ) -> Result<CaptureStorageCheck, CaptureError> {
-        let observation =
-            CaptureStorageObservation::from_snapshot(self.monitor.snapshot()?, self.policy);
+        let snapshot = self.observer.snapshot(run_deadline).await?;
+        let observation = CaptureStorageObservation::from_snapshot(snapshot, self.policy);
         self.capacity_checks = self.capacity_checks.saturating_add(1);
         self.minimum_available_bytes = self
             .minimum_available_bytes
@@ -244,13 +314,14 @@ impl CaptureRunGuard {
         })
     }
 
-    pub(crate) fn project_record(
+    pub(crate) async fn project_record(
         &mut self,
         captured_records: u64,
         captured_original_payload_bytes: u64,
         payload_bytes: usize,
+        deadline: tokio::time::Instant,
     ) -> Result<CaptureStorageCheck, CaptureError> {
-        let mut check = self.check_storage(captured_records)?;
+        let mut check = self.check_storage(captured_records, deadline).await?;
         if check.stop_reason.is_some() {
             return Ok(check);
         }
@@ -398,8 +469,83 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn exact_warning_and_stop_boundaries_are_distinct() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn a_late_storage_snapshot_cannot_authorize_an_observation_after_its_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_capture::FilesystemCaptureStorage;
+        use std::{
+            sync::{
+                atomic::{AtomicUsize, Ordering},
+                mpsc,
+            },
+            time::Duration,
+        };
+        use tokio::time::Instant;
+
+        struct DelayedMonitor {
+            calls: AtomicUsize,
+            release: Mutex<mpsc::Receiver<()>>,
+            available: u64,
+        }
+        impl CaptureStorageMonitor for DelayedMonitor {
+            fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
+                let available = if self.calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                    self.release
+                        .lock()
+                        .expect("authored probe gate")
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap_or(());
+                    0
+                } else {
+                    self.available
+                };
+                Ok(CaptureStorageSnapshot::new(available, 0, 0, 0, 0))
+            }
+        }
+        let (release, gate) = mpsc::channel();
+        let policy = policy()?;
+        let monitor = Arc::new(DelayedMonitor {
+            calls: AtomicUsize::new(0),
+            release: Mutex::new(gate),
+            available: policy.required_start_available_bytes(),
+        });
+        let dir = tempfile::tempdir()?;
+        let lane = crate::GroundworkPipeline::start(
+            Arc::new(FilesystemCaptureStorage::new(dir.path())?),
+            1,
+            1024,
+        )?;
+        let (mut guard, _) =
+            CaptureRunGuard::start_queued(policy, monitor, &lane.client(), Duration::from_secs(5))
+                .await?;
+        let late = guard
+            .check_storage(0, Instant::now() + Duration::from_millis(75))
+            .await;
+        drop(release);
+        assert!(matches!(
+            late,
+            Err(CaptureError::StorageFailure {
+                operation: "capture_storage_observation",
+                ..
+            })
+        ));
+        assert_eq!(guard.capacity_checks(), 1);
+        let fresh = guard
+            .check_storage(0, Instant::now() + Duration::from_secs(5))
+            .await?;
+        assert_eq!(fresh.stop_reason, None);
+        assert_eq!(
+            fresh.observation.available_bytes,
+            policy.required_start_available_bytes()
+        );
+        assert_eq!(guard.capacity_checks(), 2);
+        assert_eq!(lane.shutdown().await?.accepted_records, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_warning_and_stop_boundaries_are_distinct()
+    -> Result<(), Box<dyn std::error::Error>> {
         let policy = policy()?;
         let monitor = Arc::new(ScriptedMonitor::new(vec![
             CaptureStorageSnapshot::new(policy.required_start_available_bytes(), 0, 0, 0, 0),
@@ -409,14 +555,22 @@ mod tests {
         ]));
         let (mut guard, _) = CaptureRunGuard::start(policy, monitor)?;
         assert_eq!(
-            guard.check_storage(0)?.observation.capacity_state,
+            guard
+                .check_storage(0, tokio::time::Instant::now())
+                .await?
+                .observation
+                .capacity_state,
             CaptureCapacityState::Healthy
         );
         assert_eq!(
-            guard.check_storage(0)?.observation.capacity_state,
+            guard
+                .check_storage(0, tokio::time::Instant::now())
+                .await?
+                .observation
+                .capacity_state,
             CaptureCapacityState::Degraded
         );
-        let stopped = guard.check_storage(0)?;
+        let stopped = guard.check_storage(0, tokio::time::Instant::now()).await?;
         assert_eq!(
             stopped.observation.capacity_state,
             CaptureCapacityState::Stop
@@ -428,8 +582,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn projected_original_finalized_and_file_budgets_stop_before_write()
+    #[tokio::test]
+    async fn projected_original_finalized_and_file_budgets_stop_before_write()
     -> Result<(), Box<dyn std::error::Error>> {
         let policy = policy()?;
 
@@ -440,7 +594,13 @@ mod tests {
         let (mut original_guard, _) = CaptureRunGuard::start(policy, original_monitor)?;
         assert_eq!(
             original_guard
-                .project_record(0, policy.max_original_payload_bytes(), 1)?
+                .project_record(
+                    0,
+                    policy.max_original_payload_bytes(),
+                    1,
+                    tokio::time::Instant::now()
+                )
+                .await?
                 .stop_reason,
             Some(CaptureRunStopReason::OriginalPayloadByteLimit)
         );
@@ -457,7 +617,10 @@ mod tests {
         ]));
         let (mut finalized_guard, _) = CaptureRunGuard::start(policy, finalized_monitor)?;
         assert_eq!(
-            finalized_guard.project_record(1, 1, 1)?.stop_reason,
+            finalized_guard
+                .project_record(1, 1, 1, tokio::time::Instant::now())
+                .await?
+                .stop_reason,
             Some(CaptureRunStopReason::FinalizedByteLimit)
         );
 
@@ -474,15 +637,21 @@ mod tests {
         let (mut file_guard, _) = CaptureRunGuard::start(policy, file_monitor)?;
         assert_eq!(
             file_guard
-                .project_record(policy.max_file_count() / 2, 1, 1)?
+                .project_record(
+                    policy.max_file_count() / 2,
+                    1,
+                    1,
+                    tokio::time::Instant::now()
+                )
+                .await?
                 .stop_reason,
             Some(CaptureRunStopReason::FileCountLimit)
         );
         Ok(())
     }
 
-    #[test]
-    fn a_temporary_object_is_always_a_fail_closed_runtime_stop()
+    #[tokio::test]
+    async fn a_temporary_object_is_always_a_fail_closed_runtime_stop()
     -> Result<(), Box<dyn std::error::Error>> {
         let policy = policy()?;
         let monitor = Arc::new(ScriptedMonitor::new(vec![
@@ -491,7 +660,10 @@ mod tests {
         ]));
         let (mut guard, _) = CaptureRunGuard::start(policy, monitor)?;
         assert_eq!(
-            guard.check_storage(0)?.stop_reason,
+            guard
+                .check_storage(0, tokio::time::Instant::now())
+                .await?
+                .stop_reason,
             Some(CaptureRunStopReason::TemporaryObjectObserved)
         );
         Ok(())

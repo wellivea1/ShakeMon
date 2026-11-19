@@ -10,7 +10,7 @@ model scenarios. Direct station motion remains independent of source association
 | --- | --- |
 | External phase references | Retrospective provider observations, not system-made picks |
 | System phase picks | Original unselected station products with their own publication clocks |
-| Source estimate | A bounded, fixed-depth development fit with explicit assumptions |
+| Source estimate | A bounded development fit at declared depths |
 | Arrival field | Declared velocity sensitivity conditional on that source |
 | Source ground motion / MMI | A reference scenario with its own model, component basis and uncertainty limits |
 
@@ -20,6 +20,60 @@ model scenarios. Direct station motion remains independent of source association
 > JSON examples show fields to add to an existing permitted session/configuration;
 > they are not complete historical-session descriptors.
 
+## Choose a development search strategy
+
+The default `coarse_consensus_v1` strategy refines only after a coarse grid point
+passes consensus. A valid source between coarse points can therefore remain
+undiscovered even when a finer search would satisfy the same acceptance rules.
+
+To explore that case, set this field **inside the existing `fitting` object**:
+
+```json
+{
+  "search_strategy": "refine_seed_beam_v1"
+}
+```
+
+This opt-in strategy keeps at most four promising exploratory positions and
+refines them within the existing round, evaluation and deadline limits. An
+exploratory position is never a published hypothesis: the original distinct-
+station, residual and distance tests still decide acceptance. Exhausted work
+refuses the complete result rather than publishing a partially searched answer.
+
+The option reaches the existing historical external-phase, historical system-pick
+and finite live source consumers. Omitting it preserves the legacy algorithm,
+serialized configuration and interpreted configuration hash. Selecting the new
+strategy produces different configuration authority; older readers reject an
+explicit strategy field they do not understand.
+
+The bounded search is a heuristic, not exhaustive coverage. An authored off-grid
+case demonstrates the repaired search behavior; it does not establish natural-
+event accuracy, false-event rates, calibration or an operational model choice.
+
+The `revalidate_previous_fits_v1` strategy also compares the locator's own
+active fits with fresh search results. At each previous position it recomputes
+origin and residuals from currently available observations and requires enough
+originally assigned stations to fit again. It then checks for compatible new
+arrivals at that position. Both candidates compete under the same support and
+residual ranking and use the shared work budget. The event lifecycle and
+geometry checks still apply to the winning result.
+
+## Search declared depth candidates
+
+The `fitting` object can specify `additional_depths_km` alongside
+`fixed_depth_km`. Both the primary depth and each additional depth receive
+the configured horizontal search and refinement. Use up to eight unique
+depths in the inclusive 0–80 km range. The existing residual and station
+requirements apply at every depth. The locator ranks completed fits by
+station support, assigned observations and residual RMS. Equal fits favor
+the primary depth and then the order in the configuration.
+
+The evaluation limit and deadline cover the entire search across depths and
+hypotheses. A budget refusal withholds the whole result. The configuration
+pin identifies the declared depth list. A nominated depth is conditional on
+that list and the velocity model. Calibrated depth uncertainty is unavailable.
+Omit `additional_depths_km` to use the original single depth.
+
 ## Fit sources from external phases
 
 Historical-session schema 4 adds an optional `source_development` configuration.
@@ -28,7 +82,7 @@ using provider event grouping, source coordinates, quality scores or catalogue
 parameters as inferred answers. Availability is onset plus the declared delay;
 this is a retrospective modeled schedule, not captured latency. The bounded
 constant-velocity search maximizes distinct station support, then observation
-support, then minimizes residual RMS. Depth is assumed; probabilities, calibrated
+support, then minimizes residual RMS. Depth comes from the declared candidates. Probabilities, calibrated
 origin/location coverage and magnitude are unavailable. Poor station geometry or
 a fit at the search boundary retains a tentative source without arrival fields.
 
@@ -107,13 +161,24 @@ regional calibration and operational qualification remain open.
 
 An optional `ground_motion` inside either historical source configuration enables
 named original Boore–Atkinson (2008) reference scenarios for PGA, PGV and up to
-three published SA periods. It requires an explicit WNA active-crust region,
-fault style, grid (at most 256 cells), `point_surface_projection_scenario`
-distance basis and labelled uniform `reference_site` Vs30 scenario. The model
-accepts full Mw 5–8, distance below 200 km and Vs30 180–<1300 m/s; native ML,
-lower bounds, unknown geometry and incompatible inputs yield unavailable cells.
-The existing waveform ML estimate is retained unchanged, so it does not supply
-Mw for this model. Prediction children retain the original source revision,
+three published SA periods. It requires an explicit WNA active-crust region, fault style, `point_surface_projection_scenario` distance basis and labelled uniform `reference_site` Vs30 scenario.
+
+Omit `ground_motion.grid` to compute the full model footprint for each located, eligible source. On every revision the backend encloses the spherical footprint around the current epicentre, adds a margin where the regional coordinate system permits, and evaluates a 15 × 15 native grid. This includes the epicentre and fits the released 256-cell budget. A supplied `ground_motion.grid` requests the original fixed spatial scenario. The location-search grid remains independent. Example model request:
+
+```json
+{
+  "model_id": "boore-atkinson-2008-original-usgs-reference/1",
+  "region": "western_north_america_active_shallow_crust",
+  "fault_style": "unspecified",
+  "distance_basis": "point_surface_projection_scenario",
+  "reference_site": { "vs30_mps": 760.0, "label": "uniform reference rock scenario" },
+  "selected_sa_periods_s": []
+}
+```
+
+For the admitted point scenario, the original model accepts Mw 5–8, a surface-projection distance below 200 km and Vs30 from 180 to below 1300 m/s. Earthquake magnitude changes the predicted amplitudes throughout that footprint. Local ML, lower bounds, unsupported geometry and withdrawn sources yield unavailable cells. The source estimates available from the current waveform pipeline do not provide Mw for this model. The regional grid profile cannot wrap the antimeridian or represent a pole-spanning footprint. The native regional camera supports latitudes through 85°.
+
+Prediction children retain the original source revision,
 payload hash, lease and cancellation; the console shows native-grid medians,
 conditional model scatter and unknown total uncertainty. SA remains available
 in textual inspection. These whole-event GMRotI50 scenarios are separate from

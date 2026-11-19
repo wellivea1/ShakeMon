@@ -1320,7 +1320,44 @@ fn nyquist_v6_actual_product_composition_reaches_valid_canonical_frames()
             .canonical()
             .is_some_and(|values| values.validity().valid_from_output_sample_index.is_some())
     }));
+    let mut old = crate::StationMotionObserver::new(1)?;
+    let mut selected = crate::StationMotionObserver::for_nyquist_regularized_response(1)?;
+    let mut native_windows = 0;
+    let mut converted_windows = 0;
+    for frame in &frames {
+        let held = old.observe(frame)?;
+        assert!(held.pgv.peaks.is_none() && held.pga.peaks.is_none());
+        let state = selected.observe(frame)?;
+        native_windows += usize::from(state.pgv.peaks.is_some());
+        converted_windows += usize::from(state.pga.peaks.is_some());
+    }
+    assert!(native_windows > 0 && converted_windows > 0);
+    selected.reset_all();
+    let again = selected.observe(frames.last().ok_or("missing last physical frame")?)?;
+    assert!(again.pgv.peaks.is_some());
+    assert_eq!(
+        again.pga.valid_sample_count,
+        again
+            .pgv
+            .valid_sample_count
+            .saturating_sub(again.pga.conversion_history_samples.saturating_sub(1))
+    );
+    assert!(again.pga.valid_sample_count < again.pgv.valid_sample_count);
     assert_eq!(frames.len(), 40);
+    let mut legacy_magnitude = crate::WoodAndersonObserver::new(1)?;
+    let mut regional_magnitude = crate::WoodAndersonObserver::for_nyquist_regularized_response(1)?;
+    let mut observed_waveform = false;
+    for frame in &frames {
+        assert!(legacy_magnitude.observe(frame)?.samples.is_empty());
+        observed_waveform |= !regional_magnitude.observe(frame)?.samples.is_empty();
+    }
+    assert!(observed_waveform);
+    let last = frames.last().ok_or("missing last physical frame")?;
+    let group = &last.component_window().summary().group;
+    regional_magnitude.reset(group);
+    let after_retirement = regional_magnitude.observe(last)?;
+    assert!(after_retirement.samples.is_empty());
+    assert_eq!(after_retirement.reset, Some(crate::MotionReset::Initial));
     Ok(())
 }
 
@@ -1333,8 +1370,20 @@ fn station_motion_uses_actual_compensated_frames_without_picks_and_recovers_loca
     let frames =
         run_complete_anchor_watermark(&records, ResponseCorrectionProfile::CompensatedAnchorV5)?;
     let mut observer = crate::StationMotionObserver::new(1)?;
+    let mut regularized = crate::StationMotionObserver::for_nyquist_regularized_response(1)?;
     let mut published = Vec::new();
     for frame in &frames {
+        let wrong_profile = regularized.observe(frame)?;
+        if frame.canonical().is_some() {
+            assert_eq!(
+                wrong_profile.pgv.unavailable,
+                Some(crate::MotionUnavailable::UnsupportedBasis)
+            );
+            assert_eq!(
+                wrong_profile.pga.unavailable,
+                Some(crate::MotionUnavailable::UnsupportedBasis)
+            );
+        }
         published.push(observer.observe(frame)?);
     }
     assert!(

@@ -1,12 +1,19 @@
 //! Typed recorded decisions; the client does not evaluate policy or clocks.
 
 use eew_backend::decision::{DecisionLifecycleRecord, DecisionView};
-use eew_protocol::ProductEnvelope;
+use eew_protocol::{BackendMode, Lifecycle, ProductEnvelope};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegionalDecisionEnd {
+    UpstreamClosed,
+    UpstreamLost,
+}
 
 #[derive(Clone, Debug)]
 pub struct DecisionProjection {
     pub view: DecisionView,
     pub records: Vec<DecisionLifecycleRecord>,
+    pub regional_end: Option<RegionalDecisionEnd>,
 }
 pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, ()> {
     let view: DecisionView = serde_json::from_value(envelope.payload.clone()).map_err(|_| ())?;
@@ -14,11 +21,34 @@ pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, 
     let records = owner
         .as_ref()
         .map_or_else(Vec::new, |owner| owner.records().cloned().collect());
-    Ok(DecisionProjection { view, records })
+    let regional_end = match (
+        view.mode,
+        envelope.lifecycle,
+        envelope.status_reason.as_deref(),
+    ) {
+        (BackendMode::LiveShadow, Lifecycle::Final, Some("upstream_closed")) => {
+            Some(RegionalDecisionEnd::UpstreamClosed)
+        }
+        (BackendMode::LiveShadow, Lifecycle::Final, Some("upstream_lost")) => {
+            Some(RegionalDecisionEnd::UpstreamLost)
+        }
+        (BackendMode::LiveShadow, Lifecycle::Final, _) => return Err(()),
+        _ => None,
+    };
+    if regional_end.is_some()
+        && (owner.is_none() || records.iter().any(|record| !record.state.is_terminal()))
+    {
+        return Err(());
+    }
+    Ok(DecisionProjection {
+        view,
+        records,
+        regional_end,
+    })
 }
 
 #[cfg(test)]
-pub(crate) fn envelopes_for_tests() -> Vec<ProductEnvelope> {
+pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
     use eew_backend::decision::{BackendDecision, BackendDecisionSettings};
     use eew_core::{
         DecisionBasis, DecisionDraft, DecisionLifecycleCommand, DecisionLifecycleProducer,
@@ -28,7 +58,8 @@ pub(crate) fn envelopes_for_tests() -> Vec<ProductEnvelope> {
         ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp, ServerReceiptTimestamp,
     };
     use eew_protocol::{
-        BuildIdentity, Limits, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
+        BuildIdentity, Limits, OpaqueId, PRODUCT_ENVELOPE_SCHEMA, ProducerIdentity, ProductKind,
+        ProtocolTimestamp, Revision, Sha256Hex,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -43,7 +74,11 @@ pub(crate) fn envelopes_for_tests() -> Vec<ProductEnvelope> {
             MonotonicTimestamp::from_nanos(10),
         ));
         let settings = BackendDecisionSettings {
-            evidence_class: EvidenceClass::SyntheticFaultInjection,
+            evidence_class: if final_reason.is_some() {
+                EvidenceClass::ComponentOnly
+            } else {
+                EvidenceClass::SyntheticFaultInjection
+            },
             producer: DecisionLifecycleProducer {
                 software_sha256: digest(3),
                 configuration_sha256: digest(4),
@@ -63,33 +98,35 @@ pub(crate) fn envelopes_for_tests() -> Vec<ProductEnvelope> {
             clock,
         )
         .expect("owner");
-        manager
-            .submit(DecisionLifecycleCommand::Issue(DecisionDraft {
-                basis: DecisionBasis {
-                    policy_sha256: digest(5),
-                    evaluation_sha256: digest(6),
-                    policy_class: DecisionPolicyClass::Human,
-                    targets: vec![DecisionTargetRef {
-                        identity_sha256: digest(7),
-                        snapshot_sha256: digest(8),
-                    }],
-                    evidence_refs: vec![digest(9)],
-                    event_refs: vec![],
-                },
-                level: 2,
-                lease: DurationNanos::from_nanos(1000),
-            }))
-            .expect("issue");
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if manager.poll().expect("poll").is_some() {
-                    break;
+        if final_reason.is_none() {
+            manager
+                .submit(DecisionLifecycleCommand::Issue(DecisionDraft {
+                    basis: DecisionBasis {
+                        policy_sha256: digest(5),
+                        evaluation_sha256: digest(6),
+                        policy_class: DecisionPolicyClass::Human,
+                        targets: vec![DecisionTargetRef {
+                            identity_sha256: digest(7),
+                            snapshot_sha256: digest(8),
+                        }],
+                        evidence_refs: vec![digest(9)],
+                        event_refs: vec![],
+                    },
+                    level: 2,
+                    lease: DurationNanos::from_nanos(1000),
+                }))
+                .expect("issue");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if manager.poll().expect("poll").is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-        })
-        .await
-        .expect("bounded fixture");
+            })
+            .await
+            .expect("bounded fixture");
+        }
         let producer = ProducerIdentity {
             component: "eew-backend".to_owned(),
             build: BuildIdentity {
@@ -101,6 +138,28 @@ pub(crate) fn envelopes_for_tests() -> Vec<ProductEnvelope> {
             },
             configuration_sha256: Sha256Hex::from_content_hash(digest(4)),
         };
+        if let Some(reason) = final_reason {
+            let view = manager
+                .view(BackendMode::LiveShadow)
+                .expect("regional owner");
+            manager.close().await.expect("close regional owner");
+            return vec![ProductEnvelope {
+                schema_version: PRODUCT_ENVELOPE_SCHEMA.to_owned(),
+                product_id: OpaqueId::new("product", "decision.owner").expect("id"),
+                product_kind: ProductKind::DiagnosticEvent,
+                payload_schema_version: eew_backend::decision::DECISION_VIEW_SCHEMA.to_owned(),
+                revision: Revision::new(2).expect("revision"),
+                lifecycle: Lifecycle::Final,
+                created_utc: now,
+                effective_utc: now,
+                expiry_utc: None,
+                producer,
+                lineage: Vec::new(),
+                status_reason: Some(reason.to_owned()),
+                canonical_content: None,
+                payload: serde_json::to_value(view).expect("decision view"),
+            }];
+        }
         let limits = Limits {
             maximum_message_bytes: 16_777_216,
             maximum_snapshot_products: 10_000,
@@ -134,7 +193,7 @@ mod tests {
 
     #[test]
     fn decision_projection_preserves_records_and_refuses_corruption_or_qualification_inflation() {
-        let envelopes = envelopes_for_tests();
+        let envelopes = envelopes_for_tests(None);
         let valid = Projected::from_envelopes(&envelopes);
         assert_eq!(valid.decision_views().len(), 1);
         assert_eq!(valid.decision_views()[0].records.len(), 1);

@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{ClientHello, LogicalMessage, ProtocolTimestamp, Sha256Hex};
 
+pub mod capture_grant;
+
 pub const REQUEST_SCHEMA: &str = "eew.local-client.development-signed-session/1";
 pub const MESSAGE_SCHEMA: &str = "eew.local-client.development-signed-message/1";
 pub const QUALIFICATION: &str = "authenticated experimental local-message bytes; host UTC unqualified; no operator, scientific qualification, warning-delivery or protective-action authority";
@@ -230,6 +232,32 @@ pub struct ReceiveClock {
     pub utc: ProtocolTimestamp,
     pub monotonic: MonotonicTimestamp,
 }
+impl ReceiveClock {
+    /// Check the authenticated transport time window and the continuity of
+    /// receiver clocks, including after bounded decoding or queue residence.
+    pub fn validate_window(
+        self,
+        issued: ProtocolTimestamp,
+        expires: ProtocolTimestamp,
+        prior: Option<Self>,
+    ) -> Result<(), SignedError> {
+        if self.utc < issued || self.utc >= expires {
+            return Err(SignedError::Expired);
+        }
+        if let Some(prior) = prior {
+            let elapsed = self
+                .monotonic
+                .nanos()
+                .checked_sub(prior.monotonic.nanos())
+                .ok_or(SignedError::ClockDiscontinuity)?;
+            let wall = i128::from(self.utc.unix_nanos()) - i128::from(prior.utc.unix_nanos());
+            if (wall - i128::from(elapsed)).abs() > MAX_CLOCK_STEP_NANOS {
+                return Err(SignedError::ClockDiscontinuity);
+            }
+        }
+        Ok(())
+    }
+}
 #[derive(Debug)]
 pub enum VerifiedMessage {
     New(Box<LogicalMessage>),
@@ -288,20 +316,7 @@ impl SignedReceiver {
         signature::UnparsedPublicKey::new(&signature::ED25519, key.public_key)
             .verify(&bytes, &decode_hex::<64>(&message.signature_hex)?)
             .map_err(|_| SignedError::Signature)?;
-        if now.utc < message.issued_utc || now.utc >= message.expires_utc {
-            return Err(SignedError::Expired);
-        }
-        if let Some(prior) = self.last_clock {
-            let elapsed = now
-                .monotonic
-                .nanos()
-                .checked_sub(prior.monotonic.nanos())
-                .ok_or(SignedError::ClockDiscontinuity)?;
-            let wall = i128::from(now.utc.unix_nanos()) - i128::from(prior.utc.unix_nanos());
-            if (wall - i128::from(elapsed)).abs() > MAX_CLOCK_STEP_NANOS {
-                return Err(SignedError::ClockDiscontinuity);
-            }
-        }
+        now.validate_window(message.issued_utc, message.expires_utc, self.last_clock)?;
         let content = digest(&bytes);
         if sequence == self.sequence && self.last_digest == Some(content) {
             return Ok(VerifiedMessage::Duplicate);

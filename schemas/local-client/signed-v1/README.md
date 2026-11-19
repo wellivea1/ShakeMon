@@ -54,3 +54,53 @@ hello/snapshot/delta reducer reconstructs current state and preserves product
 revisions, cancellation/expiry and scientific clock meanings. Old connection
 frames cannot satisfy the new challenge. Key rotation/revocation is explicit pin
 configuration and reconnect; automated trust promotion remains open.
+
+## Headless experimental decision receiver
+
+`eewctl decision receive-shadow --trusted-key PUBLIC_HEX --output NEW_PRIVATE_JSONL`
+opens the platform-local endpoint. Use `--endpoint` for a named local test server.
+The receiver runs in its own process. Its transcript retains each fresh session
+challenge, original authenticated carrier, receipt and admission clocks, and the
+coherent logical cut. Matching original site-policy previews and evaluation
+history are validated before reporting evaluation custody. The readable cut includes
+current heads, original bounded history and its dropped-record count. Final
+cancellations and expiries can remain in history after a head retires. Decision heads retain
+their recorded audit clocks. The signed transport lease uses receiver host clocks.
+
+The default exits after the first coherent state update. Set `--maximum-updates`,
+`--maximum-sessions`, `--deadline-millis`, and `--maximum-output-bytes` for a
+bounded inspection. A disconnect withdraws session availability. Reconnect
+uses a fresh challenge and snapshot. A terminal transcript record reports the
+number of observed updates and whether the requested count was reached. A
+partial transcript from an interrupted process only attests to its retained prefix.
+
+## Relay a finalized recorded policy series
+
+Pass each original segment in order, followed by the finalization file. Each
+`--recorded-policy-file` takes a path and the SHA-256 of those exact bytes.
+
+```text
+eewd --serve --development-signing-key PRIVATE_KEY --endpoint LOCAL_ENDPOINT
+     --recorded-policy-file SEGMENT_0 SEGMENT_0_SHA256
+     --recorded-policy-file FINALIZATION FINALIZATION_SHA256
+```
+
+Enter the example as a single command. The relay checks the pins, segment and
+delivery order, policy declaration, original envelopes, evaluation custody and
+final cut count before opening the local endpoint. It accepts up to 64 segments
+plus finalization, 4096 policy cuts and 64 MiB of retained encoded snapshot
+products. Files and lines retain the recorded series limits of 64 and 8 MiB.
+
+The first signed session starts at the first policy cut. Subsequent cuts follow
+the recorded monotonic intervals. A reconnect receives the source's current
+snapshot. Each state snapshot contains the original product heads and authored
+audit clock. Its message ID identifies the zero-based cut and cumulative input
+count. During a gap a clock-only delta keeps the test transport current without
+renewing a decision lease. The host clock supplies the publication and signature
+times. The relay closes each session after its final snapshot and remains
+available for a new local receiver until stopped.
+
+The opt-in cross-process check in `eewd` consumes authored issue/update/cancel
+and expiry cases from the recorded regional producer. Build `eewctl`, set
+`EEW_TEST_SHADOW_RECEIVER` to that binary, then run
+`cargo test -p eewd --test recorded_regional signed_receiver_observes_original -- --ignored`.

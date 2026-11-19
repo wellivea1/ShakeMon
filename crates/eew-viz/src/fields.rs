@@ -43,6 +43,8 @@ impl Default for AgeThresholds {
 /// Which honesty overlays to draw, section 5.6.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FieldOptions {
+    /// Uniform cell opacity for the chosen display surface.
+    pub fill_alpha: f32,
     /// Hatch cells beyond observational support.
     pub show_extrapolation: bool,
     /// Drain chroma and hatch cells whose data has gone stale.
@@ -59,6 +61,7 @@ pub struct FieldOptions {
 impl Default for FieldOptions {
     fn default() -> Self {
         Self {
+            fill_alpha: FIELD_ALPHA,
             show_extrapolation: true,
             show_age: true,
             show_support: false,
@@ -75,6 +78,9 @@ impl Default for FieldOptions {
 /// measured colour stay saturated without sacrificing geographic orientation.
 /// The same alpha is used in the deterministic rasterizer and native painter.
 pub const FIELD_ALPHA: f32 = 0.90;
+/// Keep the face of each native field cell a single colour. Geographic
+/// linework and quality marks are painted separately above this fill.
+pub const MAP_FIELD_ALPHA: f32 = 1.0;
 /// Smallest cell dimension at which topology boundaries remain legible.
 pub const CELL_BOUNDARY_MIN_PX: f32 = 12.0;
 /// Width of an actual regular-grid cell boundary in logical pixels.
@@ -149,15 +155,25 @@ pub fn push_source_prediction(
             {
                 colour = colour.desaturate(STALENESS_DESATURATION);
             }
-            scene.push(Command::FilledRect {
+            scene.push(Command::FieldCell {
+                row,
+                column,
                 x: northwest.x + narrow_u32(column) * width,
                 y: northwest.y + narrow_u32(row) * height,
                 width,
                 height,
                 colour,
-                alpha: FIELD_ALPHA,
+                alpha: options.fill_alpha,
             });
         }
+    }
+    if options.show_cell_boundaries && width.min(height) >= CELL_BOUNDARY_MIN_PX {
+        push_cell_boundaries(scene, projection, g, width, height, |index| {
+            field
+                .cells
+                .get(index)
+                .is_some_and(|c| c.prediction.is_some())
+        });
     }
 }
 
@@ -192,12 +208,12 @@ pub fn push_direct_motion_nowcast(
     let expiry = (i128::from(frame.expiry_unix_nanos) - i128::from(frame.session_start_unix_nanos))
         as f64
         / 1e9;
-    if frame.live_timing.is_none() && clock_s >= expiry {
-        return;
-    }
     let available = (i128::from(frame.available_at_unix_nanos)
         - i128::from(frame.session_start_unix_nanos)) as f64
         / 1e9;
+    if frame.live_timing.is_none() && !(clock_s >= available && clock_s < expiry) {
+        return;
+    }
     for row in 0..frame.config.grid.rows() {
         for column in 0..frame.config.grid.columns() {
             let index = (row as usize) * (frame.config.grid.columns() as usize) + (column as usize);
@@ -226,13 +242,15 @@ pub fn push_direct_motion_nowcast(
             } else if aging {
                 colour = colour.desaturate(AGING_DESATURATION);
             }
-            scene.push(Command::FilledRect {
+            scene.push(Command::FieldCell {
+                row,
+                column,
                 x: origin.x,
                 y: origin.y,
                 width,
                 height,
                 colour,
-                alpha: FIELD_ALPHA,
+                alpha: options.fill_alpha,
             });
             if options.show_extrapolation && cell.extrapolated {
                 scene.push(Command::Hatch {
@@ -258,21 +276,17 @@ pub fn push_direct_motion_nowcast(
                     rising: false,
                 });
             }
-            if options.show_cell_boundaries && width.min(height) >= CELL_BOUNDARY_MIN_PX {
-                scene.push(Command::Polyline {
-                    points: vec![
-                        origin,
-                        Point::new(origin.x + width, origin.y),
-                        Point::new(origin.x + width, origin.y + height),
-                        Point::new(origin.x, origin.y + height),
-                        origin,
-                    ],
-                    colour: neutral::GRID_LINE,
-                    width: CELL_BOUNDARY_WIDTH_PX,
-                    dash: None,
-                });
-            }
         }
+    }
+    if options.show_cell_boundaries && width.min(height) >= CELL_BOUNDARY_MIN_PX {
+        push_cell_boundaries(
+            scene,
+            projection,
+            &frame.config.grid,
+            width,
+            height,
+            |index| frame.cells.get(index).is_some_and(|c| c.value_si.is_some()),
+        );
     }
 }
 
@@ -288,6 +302,9 @@ pub fn push_ground_motion_grid(
     measure: Measure,
     options: &FieldOptions,
 ) {
+    let Some(scale) = measure.legacy_unit_scale(&grid.measure, &grid.units) else {
+        return;
+    };
     let content = projection.grid_content(&grid.grid);
     let (cell_width, cell_height) = projection.cell_size(&grid.grid);
     // Adjacent cells share their exact edge. The rasterizer samples pixel
@@ -315,7 +332,7 @@ pub fn push_ground_motion_grid(
                 content.y + narrow_u32(row) * cell_height,
             );
 
-            let (position, _clamped) = ramp::normalise(measure, *value);
+            let (position, _clamped) = ramp::normalise(measure, *value * scale);
             let mut colour = ramp::field_colour(position);
 
             let age = grid.data_age_s.get(index).copied().unwrap_or(0.0);
@@ -327,13 +344,15 @@ pub fn push_ground_motion_grid(
                 colour = colour.desaturate(AGING_DESATURATION);
             }
 
-            scene.push(Command::FilledRect {
+            scene.push(Command::FieldCell {
+                row,
+                column,
                 x: origin.x,
                 y: origin.y,
                 width,
                 height,
                 colour,
-                alpha: FIELD_ALPHA,
+                alpha: options.fill_alpha,
             });
 
             if options.show_extrapolation && grid.extrapolated.get(index).copied().unwrap_or(false)
@@ -385,16 +404,18 @@ pub fn push_ground_motion_grid(
     // some design references. At thumbnail scales the boundaries disappear
     // before they can collapse into moire-like clutter.
     if options.show_cell_boundaries && cell_width.min(cell_height) >= CELL_BOUNDARY_MIN_PX {
-        push_cell_boundaries(scene, projection, grid, cell_width, cell_height);
+        push_cell_boundaries(
+            scene,
+            projection,
+            &grid.grid,
+            cell_width,
+            cell_height,
+            |index| {
+                grid.quality.get(index) == Some(&CellQuality::Ok)
+                    && grid.values.get(index).is_some()
+            },
+        );
     }
-}
-
-fn drawable_cell(grid: &GroundMotionGrid, row: u32, column: u32) -> bool {
-    if row >= grid.grid.rows() || column >= grid.grid.columns() {
-        return false;
-    }
-    let index = (row as usize) * (grid.grid.columns() as usize) + (column as usize);
-    grid.quality.get(index) == Some(&CellQuality::Ok) && grid.values.get(index).is_some()
 }
 
 /// Emits each visible regular-grid edge exactly once, coalescing adjacent
@@ -402,20 +423,22 @@ fn drawable_cell(grid: &GroundMotionGrid, row: u32, column: u32) -> bool {
 fn push_cell_boundaries(
     scene: &mut Scene,
     projection: &DisplayTransform,
-    grid: &GroundMotionGrid,
+    grid: &eew_products::grid::Grid,
     cell_width: f32,
     cell_height: f32,
+    available: impl Fn(usize) -> bool,
 ) {
-    let content = projection.grid_content(&grid.grid);
-    let rows = grid.grid.rows();
-    let columns = grid.grid.columns();
-
+    let content = projection.grid_content(grid);
+    let rows = grid.rows();
+    let columns = grid.columns();
+    let drawable_cell =
+        |row: u32, col: u32| available(row as usize * columns as usize + col as usize);
     for edge_row in 0..=rows {
         let mut run_start = None;
         for column in 0..=columns {
             let active = column < columns
-                && ((edge_row > 0 && drawable_cell(grid, edge_row - 1, column))
-                    || (edge_row < rows && drawable_cell(grid, edge_row, column)));
+                && ((edge_row > 0 && drawable_cell(edge_row - 1, column))
+                    || (edge_row < rows && drawable_cell(edge_row, column)));
             if active && run_start.is_none() {
                 run_start = Some(column);
             } else if !active && let Some(start) = run_start.take() {
@@ -437,8 +460,8 @@ fn push_cell_boundaries(
         let mut run_start = None;
         for row in 0..=rows {
             let active = row < rows
-                && ((edge_column > 0 && drawable_cell(grid, row, edge_column - 1))
-                    || (edge_column < columns && drawable_cell(grid, row, edge_column)));
+                && ((edge_column > 0 && drawable_cell(row, edge_column - 1))
+                    || (edge_column < columns && drawable_cell(row, edge_column)));
             if active && run_start.is_none() {
                 run_start = Some(row);
             } else if !active && let Some(start) = run_start.take() {
@@ -499,6 +522,30 @@ mod tests {
         }
     }
     #[test]
+    fn legacy_field_respects_quantity_and_converts_only_explicit_units() {
+        let mut grid = motion_grid(ProductKind::SourcePrediction, vec![100.0; 16]);
+        let draw = |grid: &GroundMotionGrid, measure| {
+            let mut scene = blank();
+            push_ground_motion_grid(
+                &mut scene,
+                &projection(),
+                grid,
+                measure,
+                &FieldOptions::default(),
+            );
+            scene
+        };
+        let cgs = draw(&grid, Measure::Pga);
+        assert!(!cgs.commands().is_empty());
+        assert!(draw(&grid, Measure::Pgv).commands().is_empty());
+        grid.units = "m/s²".to_owned();
+        grid.values.fill(1.0);
+        assert_eq!(cgs.commands(), draw(&grid, Measure::Pga).commands());
+        grid.units.clear();
+        assert!(draw(&grid, Measure::Pga).commands().is_empty());
+    }
+
+    #[test]
     fn a_field_draws_one_cell_per_supported_value() {
         let mut scene = blank();
         push_ground_motion_grid(
@@ -512,7 +559,7 @@ mod tests {
             scene
                 .commands()
                 .iter()
-                .filter(|command| matches!(command, Command::FilledRect { .. }))
+                .filter(|command| matches!(command, Command::FieldCell { .. }))
                 .count(),
             16
         );
@@ -545,7 +592,7 @@ mod tests {
             .commands()
             .iter()
             .filter_map(|command| match command {
-                Command::FilledRect {
+                Command::FieldCell {
                     x,
                     y,
                     width,
@@ -600,7 +647,7 @@ mod tests {
             scene
                 .commands()
                 .iter()
-                .filter(|command| matches!(command, Command::FilledRect { .. }))
+                .filter(|command| matches!(command, Command::FieldCell { .. }))
                 .count(),
             14,
             "two cells must stay unpainted"
@@ -688,7 +735,7 @@ mod tests {
         );
 
         match scene.commands().first() {
-            Some(Command::FilledRect { alpha, .. }) => {
+            Some(Command::FieldCell { alpha, .. }) => {
                 assert_eq!(*alpha, FIELD_ALPHA);
                 assert!(*alpha < 1.0, "an opaque field would erase map context");
                 assert!(
@@ -800,7 +847,7 @@ mod tests {
 
         match scene.commands() {
             [
-                Command::FilledRect { colour, .. },
+                Command::FieldCell { colour, .. },
                 Command::Hatch { rising, .. },
                 ..,
             ] => {

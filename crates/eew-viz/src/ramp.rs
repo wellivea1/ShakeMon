@@ -78,6 +78,25 @@ impl Measure {
         }
     }
 
+    /// Multiplier from an explicitly identified legacy grid into this ramp's
+    /// centimetre-based units. Unknown units and other measures cannot be painted.
+    #[must_use]
+    pub fn legacy_unit_scale(self, label: &str, units: &str) -> Option<f64> {
+        match self {
+            Self::Pga if label.eq_ignore_ascii_case("PGA") => match units {
+                "cm/s^2" | "cm/s²" => Some(1.0),
+                "m/s^2" | "m/s²" => Some(100.0),
+                _ => None,
+            },
+            Self::Pgv if label.eq_ignore_ascii_case("PGV") => match units {
+                "cm/s" => Some(1.0),
+                "m/s" => Some(100.0),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Unit label shown in the legend.
     #[must_use]
     pub const fn units(self) -> &'static str {

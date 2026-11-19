@@ -20,8 +20,11 @@ use eew_protocol::{
 };
 
 use crate::{
-    BackendError, archive::ArchiveRead, historical::VerifiedSession, identity,
-    scenario::BundledScenario,
+    BackendError,
+    archive::ArchiveRead,
+    historical::VerifiedSession,
+    identity,
+    scenario::{BundledScenario, DemoExtent},
 };
 
 mod lifecycle_view;
@@ -329,6 +332,31 @@ impl BackendService {
         )
     }
 
+    /// Opens a bundled replay with an explicit spatial edition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the replay or its ephemeral site registry cannot open.
+    pub fn new_with_demo_extent(
+        service_instance_id: &str,
+        stream_epoch: &str,
+        producer: ProducerIdentity,
+        origin: ProtocolTimestamp,
+        limits: Limits,
+        extent: DemoExtent,
+    ) -> Result<Self, BackendError> {
+        let sites = crate::site::SiteRegistry::ephemeral(limits.maximum_monitored_sites)?;
+        Self::open_bundled(
+            (service_instance_id, stream_epoch),
+            producer,
+            origin,
+            limits,
+            sites,
+            Arc::new(SystemClock::new()),
+            extent,
+        )
+    }
+
     /// Opens a service with an injected backend-publication clock.
     ///
     /// # Errors
@@ -398,6 +426,26 @@ impl BackendService {
         sites: crate::site::SiteRegistry,
         publication_clock: Arc<dyn Clock>,
     ) -> Result<Self, BackendError> {
+        Self::open_bundled(
+            (service_instance_id, stream_epoch),
+            producer,
+            origin,
+            limits,
+            sites,
+            publication_clock,
+            DemoExtent::RegionalV2,
+        )
+    }
+
+    fn open_bundled(
+        (service_instance_id, stream_epoch): (&str, &str),
+        producer: ProducerIdentity,
+        origin: ProtocolTimestamp,
+        limits: Limits,
+        sites: crate::site::SiteRegistry,
+        publication_clock: Arc<dyn Clock>,
+        extent: DemoExtent,
+    ) -> Result<Self, BackendError> {
         if sites.maximum_sites() != limits.maximum_monitored_sites {
             return Err(crate::site::SiteRegistryError::CapacityMismatch {
                 registry_maximum: sites.maximum_sites(),
@@ -414,7 +462,7 @@ impl BackendService {
             stream_epoch.clone(),
             limits.journal_capacity as usize,
         )?;
-        let scenario = BundledScenario::build(&producer, origin)?;
+        let scenario = BundledScenario::with_extent(&producer, origin, extent)?;
         let feed_producer = producer.clone();
         let mut service = Self {
             service_instance_id,
@@ -559,6 +607,17 @@ impl BackendService {
             modes: vec![BackendMode::OfflineDemo, BackendMode::ArchiveReplay],
             limits: self.limits,
         };
+        if self.session.as_ref().is_some_and(|s| {
+            s.verified
+                .descriptor()
+                .files
+                .iter()
+                .any(|f| f.kind == crate::historical::ReferenceKind::ReviewedJmaIntensities)
+        }) {
+            capabilities
+                .product_schema_versions
+                .push(eew_products::jma_bulletin::SCHEMA.to_owned());
+        }
         if self.mode == BackendMode::LiveShadow {
             capabilities.modes = vec![BackendMode::LiveShadow];
             capabilities

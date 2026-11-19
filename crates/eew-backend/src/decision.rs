@@ -22,7 +22,17 @@ use tokio::sync::oneshot;
 
 mod continuation;
 mod view;
-pub use view::{DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope};
+pub use view::{
+    DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope,
+    REGIONAL_DECISION_EPOCH_PREFIX, regional_decision_declaration,
+};
+
+pub const CONDITIONAL_SOURCE_DECLARATION_SCHEMA: &str =
+    "eew.development-regional.conditional-source-policy/1";
+pub const CONDITIONAL_SOURCE_CUT_SCHEMA: &str =
+    "eew.development-regional.conditional-source-policy-cut/1";
+pub const CONDITIONAL_SOURCE_CONTROL_SCHEMA: &str =
+    "eew.regional-conditional-source-policy-control/1";
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -562,6 +572,38 @@ impl BackendDecision {
                 .try_submit(command, self.clock.as_ref())?,
         );
         Ok(())
+    }
+    /// Prepare a lease against the exact submission stamp after evidence storage.
+    pub fn submit_measured(
+        &mut self,
+        prepare: impl FnOnce(eew_core::ClockReading) -> Option<DecisionLifecycleCommand>,
+    ) -> Result<bool, BackendDecisionError> {
+        if self.faulted {
+            return Err(BackendDecisionError::NeedsRecovery);
+        }
+        if self.pending.is_some() {
+            return Err(BackendDecisionError::Busy);
+        }
+        let at = self
+            .clock
+            .now()
+            .map_err(eew_core::DecisionLifecycleError::from)
+            .map_err(DecisionLifecycleLedgerError::from)?;
+        if self
+            .owner
+            .last_processed_monotonic()
+            .is_some_and(|last| at.monotonic < last)
+        {
+            return Err(DecisionLifecycleLedgerError::from(
+                eew_core::DecisionLifecycleError::ClockMovedBackwards,
+            )
+            .into());
+        }
+        let Some(command) = prepare(at) else {
+            return Ok(false);
+        };
+        self.pending = Some(self.worker.client.try_submit_at(command, at)?);
+        Ok(true)
     }
     /// Nonblocking whole-cache adoption after commit and acknowledgement.
     pub fn poll(&mut self) -> Result<Option<DecisionLifecycleCommitReceipt>, BackendDecisionError> {

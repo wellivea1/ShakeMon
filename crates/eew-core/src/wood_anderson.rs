@@ -1,4 +1,4 @@
-//! Causal finite-history Wood–Anderson waveform model on admitted /5 frames.
+//! Causal finite-history Wood–Anderson waveform model on admitted physical frames.
 //!
 //! This is an explicit 201-tap truncation of a 50 Hz bilinear response, not the
 //! study's offline preprocessing. Outputs are simulated trace displacement in
@@ -11,10 +11,13 @@ use eew_domain::{ContentHash, UtcTimestamp};
 use sha2::{Digest, Sha256};
 
 use crate::station_motion::{
-    MotionReset, MotionUnavailable, PhysicalAdmission, StationMotionError, admit_physical,
+    MotionReset, MotionUnavailable, PhysicalAdmission, StationMotionError, admit_response,
     coefficient_hash, convert, grid_time,
 };
-use crate::{CanonicalZneVector, ComponentGroupKey, DetectorInputFrame, PhysicalUnit};
+use crate::{
+    CanonicalZneVector, ComponentGroupKey, DetectorInputFrame, PhysicalUnit,
+    ResponseCorrectionProfile,
+};
 
 mod coefficients;
 #[cfg(test)]
@@ -45,16 +48,38 @@ struct Stream {
 
 #[derive(Clone, Debug)]
 pub struct WoodAndersonObserver {
+    response_profile: ResponseCorrectionProfile,
     maximum_groups: usize,
     streams: BTreeMap<ComponentGroupKey, Stream>,
 }
 
 impl WoodAndersonObserver {
     pub fn new(maximum_groups: usize) -> Result<Self, StationMotionError> {
+        Self::with_expected_response(
+            maximum_groups,
+            ResponseCorrectionProfile::CompensatedAnchorV5,
+        )
+    }
+
+    /// Observes only canonical frames from the explicitly selected /6 correction.
+    pub fn for_nyquist_regularized_response(
+        maximum_groups: usize,
+    ) -> Result<Self, StationMotionError> {
+        Self::with_expected_response(
+            maximum_groups,
+            ResponseCorrectionProfile::NyquistRegularizedV6,
+        )
+    }
+
+    fn with_expected_response(
+        maximum_groups: usize,
+        response_profile: ResponseCorrectionProfile,
+    ) -> Result<Self, StationMotionError> {
         if !(1..=2048).contains(&maximum_groups) {
             return Err(StationMotionError::InvalidCapacity);
         }
         Ok(Self {
+            response_profile,
             maximum_groups,
             streams: BTreeMap::new(),
         })
@@ -69,6 +94,16 @@ impl WoodAndersonObserver {
         ContentHash::from_bytes(hash.finalize().into())
     }
 
+    /// Discards all causal histories after transport continuity loss.
+    pub fn reset_all(&mut self) {
+        self.streams.clear();
+    }
+
+    /// Clears the named instrument's history when its metadata is retired.
+    pub fn reset(&mut self, group: &ComponentGroupKey) {
+        let _old = self.streams.remove(group);
+    }
+
     /// Failed numeric/grid input leaves state intact; unsupported input resets
     /// only its own group. No sample before complete valid history is emitted.
     pub fn observe(
@@ -76,10 +111,10 @@ impl WoodAndersonObserver {
         frame: &DetectorInputFrame,
     ) -> Result<WoodAndersonFrame, StationMotionError> {
         let group = &frame.component_window().summary().group;
-        let input = match admit_physical(frame)? {
+        let input = match admit_response(frame, self.response_profile)? {
             PhysicalAdmission::Ready(input) => input,
             PhysicalAdmission::Unavailable { reason, reset } => {
-                let _old = self.streams.remove(group);
+                self.reset(group);
                 return Ok(WoodAndersonFrame {
                     samples: Vec::new(),
                     output_start_utc: None,

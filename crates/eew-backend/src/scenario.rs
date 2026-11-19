@@ -24,7 +24,7 @@ use eew_products::{
     },
     geometry::GeoPoint,
     grid::Grid,
-    ground_motion::{GroundMotionGrid, StationObservation},
+    ground_motion::StationObservation,
     phase_pick::{
         ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily,
         PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
@@ -59,12 +59,48 @@ pub const NAME: &str = "Bundled finite-fault demo";
 /// from an observation.
 pub const EVIDENCE_CLASS: &str = "synthetic_reference";
 
-/// Grid resolution along each axis.
-const CELLS: u32 = 30;
-/// Half-extent of the displayed region, in degrees.
-const HALF_EXTENT_DEG: f64 = 1.5;
 const CENTRE_LAT_DEG: f64 = 35.80;
 const CENTRE_LON_DEG: f64 = -117.60;
+
+/// Spatial edition of the authored replay. The original remains reproducible
+/// for archived deterministic traces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoExtent {
+    /// Original 30 × 30 grid used in frozen traces.
+    ReferenceV1,
+    /// Regional grid covering all reportable cells of the 300 km demo.
+    RegionalV2,
+}
+
+impl DemoExtent {
+    /// Both editions sample the same 0.1-degree cell lattice.
+    fn grid(self) -> Result<Grid, BackendError> {
+        let (id, rows, columns) = match self {
+            Self::ReferenceV1 => ("bundled-demo-30x30", 30, 30),
+            Self::RegionalV2 => ("bundled-demo-regional-v2", 58, 70),
+        };
+        const CELL_DEGREES: f64 = 0.1;
+        let half_lat = f64::from(rows) * CELL_DEGREES / 2.0;
+        let half_lon = f64::from(columns) * CELL_DEGREES / 2.0;
+        Grid::new(
+            id,
+            CENTRE_LAT_DEG - half_lat,
+            CENTRE_LAT_DEG + half_lat,
+            CENTRE_LON_DEG - half_lon,
+            CENTRE_LON_DEG + half_lon,
+            rows,
+            columns,
+        )
+        .map_err(|_| BackendError::ScenarioUnavailable { part: "grid" })
+    }
+
+    const fn coverage_radius_km(self) -> f64 {
+        match self {
+            Self::ReferenceV1 => 165.0,
+            Self::RegionalV2 => 300.0,
+        }
+    }
+}
 
 /// One scripted publication: when it happens and what it says.
 #[derive(Clone, Debug)]
@@ -93,16 +129,15 @@ impl BundledScenario {
         producer: &ProducerIdentity,
         origin: ProtocolTimestamp,
     ) -> Result<Self, BackendError> {
-        let grid = Grid::new(
-            "bundled-demo-30x30",
-            CENTRE_LAT_DEG - HALF_EXTENT_DEG,
-            CENTRE_LAT_DEG + HALF_EXTENT_DEG,
-            CENTRE_LON_DEG - HALF_EXTENT_DEG,
-            CENTRE_LON_DEG + HALF_EXTENT_DEG,
-            CELLS,
-            CELLS,
-        )
-        .map_err(|_| BackendError::ScenarioUnavailable { part: "grid" })?;
+        Self::with_extent(producer, origin, DemoExtent::RegionalV2)
+    }
+
+    pub(crate) fn with_extent(
+        producer: &ProducerIdentity,
+        origin: ProtocolTimestamp,
+        extent: DemoExtent,
+    ) -> Result<Self, BackendError> {
+        let grid = extent.grid()?;
 
         let fault = RectangularFault::new(
             GeoPoint::new(35.77, -117.60, 8.0)
@@ -302,7 +337,7 @@ impl BundledScenario {
             });
         }
 
-        let motion = motion_grid(&grid, &hypocenter)?;
+        let motion = crate::demo_stations::motion(&grid, &hypocenter, extent.coverage_radius_km())?;
         schedule.push(ScheduledProduct {
             at_ns: 5_000_000_000,
             operation: Operation::Upsert,
@@ -597,11 +632,6 @@ fn stations(grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
     crate::demo_stations::build(grid)
 }
 
-/// The demo's ground-motion grid.
-fn motion_grid(grid: &Grid, hypocenter: &GeoPoint) -> Result<GroundMotionGrid, BackendError> {
-    crate::demo_stations::motion(grid, hypocenter)
-}
-
 /// The product that says which historical session is open.
 ///
 /// Published when a session is verified, so a console can show what it is
@@ -858,6 +888,72 @@ mod tests {
             assert_eq!(left.at_ns, right.at_ns);
             assert_eq!(left.envelope, right.envelope);
         }
+    }
+
+    #[test]
+    fn default_shaking_field_covers_the_whole_authored_region_on_the_reference_lattice() {
+        use eew_products::{
+            geometry::great_circle_km,
+            ground_motion::{CellQuality, GroundMotionGrid},
+        };
+        let scenario = BundledScenario::build(&producer(), origin()).unwrap();
+        let scheduled = scenario.due_through(DURATION_NS);
+        let payload = &scheduled
+            .iter()
+            .find(|item| item.envelope.product_kind == ProductKind::GroundMotionGrid)
+            .unwrap()
+            .envelope
+            .payload;
+        let field: GroundMotionGrid = serde_json::from_value(payload.clone()).unwrap();
+        let grid = &field.grid;
+        let old = super::DemoExtent::ReferenceV1.grid().unwrap();
+        let source_payload = &scheduled
+            .iter()
+            .find(|item| item.envelope.product_kind == ProductKind::SourceRevision)
+            .unwrap()
+            .envelope
+            .payload;
+        let revision: eew_products::source::SourceRevision =
+            serde_json::from_value(source_payload.clone()).unwrap();
+        let source = revision.geometry.hypocenter().unwrap();
+        let legacy = crate::demo_stations::motion(&old, source, 165.0).unwrap();
+        assert_eq!((grid.rows(), grid.columns()), (58, 70));
+        let mut reported_beyond = [false; 4];
+        for row in 0..grid.rows() {
+            for col in 0..grid.columns() {
+                let index = (row * grid.columns() + col) as usize;
+                let center = grid.cell_center(row, col).unwrap();
+                let distance = great_circle_km(source, &center);
+                let reported = field.quality[index] == CellQuality::Ok;
+                if row == 0 || row + 1 == grid.rows() || col == 0 || col + 1 == grid.columns() {
+                    assert!(distance > 300.0 && !reported, "clipped edge at {row},{col}");
+                }
+                let lat = center.latitude_deg();
+                let lon = center.longitude_deg();
+                if let Some((r, c)) = old.cell_containing(lat, lon) {
+                    let original = old.cell_center(r, c).unwrap();
+                    assert!(great_circle_km(&center, &original) < 1e-8);
+                    let previous = (r * old.columns() + c) as usize;
+                    assert!((legacy.values[previous] - field.values[index]).abs() < 1e-8);
+                    if distance <= 165.0 {
+                        assert_eq!(field.quality[index], legacy.quality[previous]);
+                    }
+                }
+                if reported && distance > 165.0 {
+                    assert!(distance <= 300.0 && field.extrapolated[index]);
+                    assert_eq!(field.support_count[index], 0);
+                    for (seen, outside) in reported_beyond.iter_mut().zip([
+                        lat > old.max_latitude_deg(),
+                        lat < old.min_latitude_deg(),
+                        lon < old.min_longitude_deg(),
+                        lon > old.max_longitude_deg(),
+                    ]) {
+                        *seen |= outside;
+                    }
+                }
+            }
+        }
+        assert_eq!(reported_beyond, [true; 4]);
     }
 
     #[test]

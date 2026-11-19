@@ -29,7 +29,7 @@
 //! has a minimum -- which is why the refusals below matter more than the
 //! successes.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{detector::ThresholdBasis, pick::OnsetQuality};
 
@@ -37,6 +37,30 @@ use crate::{detector::ThresholdBasis, pick::OnsetQuality};
 pub const METHOD: &str = "aic-maeda";
 /// This implementation's version.
 pub const METHOD_VERSION: &str = "eew-detect/aic-maeda/1";
+const CROSSING_ALIGNED_METHOD_VERSION: &str = "eew-detect/aic-maeda/2";
+
+/// Which samples the AIC decision scores once right context is available.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPosition {
+    #[default]
+    LatestRetained,
+    CrossingAligned,
+}
+
+impl WindowPosition {
+    fn is_latest(&self) -> bool {
+        *self == Self::LatestRetained
+    }
+
+    #[must_use]
+    pub const fn method_version(self) -> &'static str {
+        match self {
+            Self::LatestRetained => METHOD_VERSION,
+            Self::CrossingAligned => CROSSING_ALIGNED_METHOD_VERSION,
+        }
+    }
+}
 
 /// How much signal to look at, and how it was chosen.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -69,6 +93,9 @@ pub struct Config {
     /// How these values were arrived at.
     pub basis: ThresholdBasis,
     pub version: String,
+    /// Use an exact crossing-relative interval with one second of spare retention.
+    #[serde(skip_serializing_if = "WindowPosition::is_latest")]
+    pub window_position: WindowPosition,
 }
 
 impl Config {
@@ -82,6 +109,7 @@ impl Config {
             minimum_segment_samples: 20,
             basis: ThresholdBasis::Unselected,
             version: "unselected/1".to_owned(),
+            window_position: WindowPosition::LatestRetained,
         }
     }
 
@@ -144,6 +172,21 @@ pub struct Refinement {
     pub variance_ratio: f64,
 }
 
+/// Exact sample indices and winning statistic used by a scored window.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ScoredWindow {
+    pub first_index: u64,
+    pub last_index: u64,
+    pub first_search_index: u64,
+    pub last_search_index: u64,
+    pub winning_index: u64,
+    pub criterion: f64,
+    pub before_variance: f64,
+    pub following_variance: f64,
+    /// Criterion, before variance and following variance.
+    pub numeric_bits_le: [[u8; 8]; 3],
+}
+
 /// Why refinement produced nothing.
 ///
 /// A first-class outcome, not an error. Section 5.1's transparency requirement
@@ -156,6 +199,9 @@ pub enum Refused {
     /// Not enough signal on one side of the crossing yet.
     #[error("the refinement window holds {have} of the {need} samples it needs")]
     WindowIncomplete { have: usize, need: usize },
+    /// The requested left context is outside the current continuity.
+    #[error("the refinement window cannot recover {need} pre-crossing samples from {have}")]
+    LeftContextUnavailable { have: usize, need: usize },
     /// One of the two segments has no variance to speak of.
     #[error("a segment has no variance, so there is no change to locate")]
     DegenerateVariance,
@@ -186,6 +232,7 @@ pub struct Window {
     latest_index: u64,
     capacity_pre: usize,
     capacity_post: usize,
+    position: WindowPosition,
 }
 
 impl Window {
@@ -204,11 +251,22 @@ impl Window {
             clippy::cast_sign_loss,
             reason = "validated positive durations at a validated positive rate"
         )]
-        let (capacity_pre, capacity_post) = (
+        let (capacity_pre, capacity_post, frame_overhang) = (
             (config.pre_seconds * sample_rate_hz).ceil() as usize,
             (config.post_seconds * sample_rate_hz).ceil() as usize,
+            sample_rate_hz.ceil() as usize,
         );
-        let capacity = capacity_pre.saturating_add(capacity_post).max(3);
+        let nominal = capacity_pre
+            .checked_add(capacity_post)
+            .ok_or(ConfigError::UnusableWindow)?
+            .max(3);
+        let capacity = match config.window_position {
+            WindowPosition::LatestRetained => nominal,
+            WindowPosition::CrossingAligned => nominal
+                .checked_add(frame_overhang)
+                .and_then(|size| size.checked_add(1))
+                .ok_or(ConfigError::UnusableWindow)?,
+        };
         Ok(Self {
             samples: vec![0.0; capacity],
             next: 0,
@@ -216,6 +274,7 @@ impl Window {
             latest_index: 0,
             capacity_pre,
             capacity_post,
+            position: config.window_position,
         })
     }
 
@@ -237,6 +296,12 @@ impl Window {
 
     /// Records one sample at its absolute index.
     pub fn push(&mut self, index: u64, value: f64) {
+        if self.position == WindowPosition::CrossingAligned
+            && self.filled != 0
+            && self.latest_index.checked_add(1) != Some(index)
+        {
+            self.clear();
+        }
         let slot = self.next;
         self.samples[slot] = value;
         self.next = if slot + 1 == self.samples.len() {
@@ -303,6 +368,20 @@ impl Window {
         config: &Config,
         first_crossing_index: u64,
     ) -> Result<Refinement, Refused> {
+        self.refine_with_assessment(config, first_crossing_index, |_| {})
+    }
+
+    /// Refines and records the same successful score search, even if it was
+    /// declined at a decision boundary. No assessment is sent before scoring.
+    ///
+    /// # Errors
+    /// Returns the same typed refusals as the normal refinement call.
+    pub fn refine_with_assessment(
+        &self,
+        config: &Config,
+        first_crossing_index: u64,
+        assess: impl FnOnce(ScoredWindow),
+    ) -> Result<Refinement, Refused> {
         // Enough signal after the crossing to have something to compare
         // against. This is the observation wait: until it has elapsed there is
         // no pick, and saying so is more useful than guessing early.
@@ -315,7 +394,33 @@ impl Window {
             });
         }
 
-        let ordered = self.ordered();
+        let retained = self.ordered();
+        let oldest = self.oldest_index();
+        let (ordered, start, observation_wait) = match self.position {
+            WindowPosition::LatestRetained => (retained.as_slice(), oldest, after),
+            WindowPosition::CrossingAligned => {
+                let have = usize::try_from(first_crossing_index.saturating_sub(oldest))
+                    .unwrap_or(usize::MAX);
+                let need = self.capacity_pre;
+                if have < need {
+                    return Err(Refused::LeftContextUnavailable { have, need });
+                }
+                let offset = have - need;
+                let len = self.capacity_pre + self.capacity_post + 1;
+                let window = offset
+                    .checked_add(len)
+                    .and_then(|end| retained.get(offset..end))
+                    .ok_or(Refused::WindowIncomplete {
+                        have: retained.len().saturating_sub(offset),
+                        need: len,
+                    })?;
+                (
+                    window,
+                    first_crossing_index - self.capacity_pre as u64,
+                    self.capacity_post as u64,
+                )
+            }
+        };
         if ordered.len() < 3 {
             return Err(Refused::WindowIncomplete {
                 have: ordered.len(),
@@ -330,23 +435,31 @@ impl Window {
                 need: margin * 2 + 1,
             });
         }
-        let (best, aic_at_best) =
-            minimum_aic(&ordered, margin).ok_or(Refused::DegenerateVariance)?;
-        // Constrained search, so a minimum at its boundary means the change is
-        // outside the searchable region rather than at its edge by chance.
-        if best <= margin || best + margin >= ordered.len() {
+        let minimum = minimum_aic(ordered, margin).ok_or(Refused::DegenerateVariance)?;
+        let best = minimum.split;
+        let index = |local: usize| start.saturating_add(u64::try_from(local).unwrap_or(u64::MAX));
+        assess(ScoredWindow {
+            first_index: start,
+            last_index: index(ordered.len() - 1),
+            first_search_index: index(margin),
+            last_search_index: index(ordered.len() - margin - 1),
+            winning_index: index(best),
+            criterion: minimum.score,
+            before_variance: minimum.before,
+            following_variance: minimum.after,
+            numeric_bits_le: [minimum.score, minimum.before, minimum.after].map(f64::to_le_bytes),
+        });
+        // Reject a minimum at the edge of the searchable interval. The
+        // crossing-aligned mode checks both scored endpoints. The legacy
+        // configuration retains its original lower-endpoint guard.
+        if best == margin
+            || (self.position == WindowPosition::CrossingAligned
+                && best == ordered.len() - margin - 1)
+        {
             return Err(Refused::MinimumAtWindowEdge);
         }
 
-        let before = variance(&ordered[..=best]);
-        let following = variance(&ordered[best + 1..]);
-        let (Some(before), Some(following)) = (before, following) else {
-            return Err(Refused::DegenerateVariance);
-        };
-        if before <= 0.0 || following <= 0.0 {
-            return Err(Refused::DegenerateVariance);
-        }
-        let ratio = following / before;
+        let ratio = minimum.after / minimum.before;
         if ratio < config.minimum_variance_ratio {
             return Err(Refused::InsufficientSeparation {
                 ratio,
@@ -354,9 +467,7 @@ impl Window {
             });
         }
 
-        let onset_index = self
-            .oldest_index()
-            .saturating_add(u64::try_from(best).unwrap_or(u64::MAX));
+        let onset_index = index(best);
         let shift_samples = i64::try_from(onset_index)
             .unwrap_or(i64::MAX)
             .saturating_sub(i64::try_from(first_crossing_index).unwrap_or(i64::MAX));
@@ -364,8 +475,8 @@ impl Window {
         Ok(Refinement {
             onset_index,
             shift_samples,
-            quality: quality_of(&ordered, best, aic_at_best),
-            observation_wait_samples: after,
+            quality: quality_of(ordered, best, minimum.score),
+            observation_wait_samples: observation_wait,
             variance_ratio: ratio,
         })
     }
@@ -396,8 +507,16 @@ fn variance(segment: &[f64]) -> Option<f64> {
 /// the interior. A split with no variance on either side is skipped rather than
 /// scored: `ln(0)` is negative infinity, and a criterion that rewarded silence
 /// would put every onset at the quietest sample in the window.
-fn minimum_aic(samples: &[f64], margin: usize) -> Option<(usize, f64)> {
-    let mut best: Option<(usize, f64)> = None;
+#[derive(Clone, Copy)]
+struct AicMinimum {
+    split: usize,
+    score: f64,
+    before: f64,
+    after: f64,
+}
+
+fn minimum_aic(samples: &[f64], margin: usize) -> Option<AicMinimum> {
+    let mut best: Option<AicMinimum> = None;
     let last = samples.len().saturating_sub(margin);
     for split in margin..last {
         let (Some(before), Some(after)) = (
@@ -418,8 +537,13 @@ fn minimum_aic(samples: &[f64], margin: usize) -> Option<(usize, f64)> {
         if !value.is_finite() {
             continue;
         }
-        if best.is_none_or(|(_, current)| value < current) {
-            best = Some((split, value));
+        if best.is_none_or(|current| value < current.score) {
+            best = Some(AicMinimum {
+                split,
+                score: value,
+                before,
+                after,
+            });
         }
     }
     best

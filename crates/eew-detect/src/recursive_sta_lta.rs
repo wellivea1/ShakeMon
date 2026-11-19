@@ -318,6 +318,18 @@ impl Detector {
     /// Work is constant: a handful of multiply-adds and comparisons, with no
     /// allocation and no loop over history. That is section 5.1 property 4.
     pub fn observe(&mut self, value: f64, eligibility: Eligibility) -> Step {
+        self.observe_with_trigger_test(value, eligibility, |_| {})
+    }
+
+    /// Reports the ratio at the opening threshold comparison, including on the
+    /// sample that completes warmup. The callback runs only when this sample
+    /// actually tests the threshold, before the noise estimate can learn.
+    pub fn observe_with_trigger_test(
+        &mut self,
+        value: f64,
+        eligibility: Eligibility,
+        on_test: impl FnOnce(f64),
+    ) -> Step {
         if eligibility == Eligibility::Excluded || !value.is_finite() {
             // Nothing learned and nothing decided. An excluded sample is not a
             // quiet sample, and treating it as one would pull the background
@@ -374,6 +386,7 @@ impl Detector {
         match self.phase {
             Phase::Warmup | Phase::Debounce => {}
             Phase::Quiet => {
+                on_test(ratio);
                 if ratio >= self.config.thresholds.trigger {
                     // Property 3: this index is the onset, recorded now and not
                     // revised when the signal grows.
