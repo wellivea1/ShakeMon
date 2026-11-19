@@ -4,9 +4,9 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::ensure;
 use anyhow::{Context, Result};
-use eew_backend::live_station::nowcast::Publisher;
+use eew_backend::{BackendError, live_station::nowcast::Publisher};
 use eew_core::{Clock, ClockReading};
-use eew_domain::ContentHash;
+use eew_domain::{ContentHash, MonotonicTimestamp};
 use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind, Sha256Hex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,6 +19,8 @@ use super::{
 pub(super) const JOURNAL_NAME: &str = "regional-direct-motion.journal";
 pub(super) const CONFIG_NAME: &str = "regional-direct-motion-config.json";
 pub(super) const PROJECTION_SCHEDULE: &str = "bounded_fifo_collection/1";
+pub(super) const PUBLICATION_LEASE_REASON: &str =
+    "regional direct-motion publication missed its lease";
 
 pub(super) fn declaration(
     selection: &DirectMotionSelection,
@@ -127,6 +129,7 @@ pub(super) fn start(
             publisher,
             policy,
             input_cut: None,
+            reprojection_at: None,
         },
         started,
         clock,
@@ -139,6 +142,39 @@ pub(super) struct Motion {
     publisher: Publisher,
     policy: Option<Arc<observed_policy::Inbox>>,
     input_cut: Option<derived::GridInputCut>,
+    reprojection_at: Option<MonotonicTimestamp>,
+}
+
+impl Motion {
+    fn project(
+        &mut self,
+        parents: &[ProductEnvelope],
+        clock: &dyn Clock,
+    ) -> Result<(
+        ClockReading,
+        Vec<ProductEnvelope>,
+        Option<derived::PublicationLeaseMiss>,
+    )> {
+        self.reprojection_at = None;
+        let projection = match self.publisher.update_measured(parents, clock) {
+            Ok((checked, products)) => (checked, products, None),
+            Err(BackendError::DevelopmentDirectMotionLeaseExpired {
+                checked,
+                completed,
+                expiry,
+            }) => (
+                checked,
+                Vec::new(),
+                Some(derived::PublicationLeaseMiss {
+                    stage: derived::PublicationLeaseStage::Computation,
+                    expiry_monotonic: expiry,
+                    observed_at: completed,
+                }),
+            ),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(projection)
+    }
 }
 
 impl derived::Input for Vec<ProductEnvelope> {
@@ -158,15 +194,15 @@ impl derived::Track for Motion {
         work: Option<&Self::Input>,
         clock: &dyn Clock,
     ) -> Result<Vec<ProductEnvelope>> {
-        let (checked, products) = self
-            .publisher
-            .update_measured(work.map_or(&[], Vec::as_slice), clock)?;
+        let (checked, products, lease_miss) =
+            self.project(work.map_or(&[], Vec::as_slice), clock)?;
         self.input_cut = None;
-        if !products.is_empty() {
+        if !products.is_empty() || lease_miss.is_some() {
             self.input_cut = Some(derived::GridInputCut {
                 checked,
                 combined_sha256: work.map(|parents| batch_digest(parents)).transpose()?,
                 batches: Vec::new(),
+                lease_miss,
             });
         }
         Ok(products)
@@ -202,11 +238,12 @@ impl derived::Track for Motion {
         let combined_sha256 = Sha256Hex::from_content_hash(ContentHash::from_bytes(
             combined_digest.finalize().into(),
         ));
-        let (checked, products) = self.publisher.update_measured(&combined, clock)?;
+        let (checked, products, lease_miss) = self.project(&combined, clock)?;
         self.input_cut = Some(derived::GridInputCut {
             checked,
             combined_sha256: Some(combined_sha256),
             batches: originals,
+            lease_miss,
         });
         Ok(products)
     }
@@ -224,6 +261,24 @@ impl derived::Track for Motion {
 
     fn grid_input_cut(&self) -> Option<&derived::GridInputCut> {
         self.input_cut.as_ref()
+    }
+
+    fn retry_at(&self) -> Option<MonotonicTimestamp> {
+        self.reprojection_at
+    }
+
+    fn recover_publication_lease(
+        &mut self,
+        confirmed: &[ProductEnvelope],
+        reading: ClockReading,
+    ) -> Result<Vec<ProductEnvelope>> {
+        let (withdrawals, retry) = self.publisher.recover_regional_publication_lease(
+            confirmed,
+            reading,
+            PUBLICATION_LEASE_REASON,
+        )?;
+        self.reprojection_at = retry.then_some(reading.monotonic);
+        Ok(withdrawals)
     }
     fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
         if let Some(policy) = &self.policy {

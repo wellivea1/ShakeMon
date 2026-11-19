@@ -92,6 +92,12 @@ pub enum BackendError {
     DevelopmentSourceCapacity { reason: String },
     #[error("development direct motion track resource refusal: {reason}")]
     DevelopmentDirectMotionCapacity { reason: String },
+    #[error("development direct motion inputs reached their lease during projection")]
+    DevelopmentDirectMotionLeaseExpired {
+        checked: eew_core::ClockReading,
+        completed: eew_core::ClockReading,
+        expiry: eew_domain::MonotonicTimestamp,
+    },
     #[error("replay reconstruction: {reason}")]
     Reconstruction { reason: String },
     #[error("the bundled scenario could not build its {part}")]

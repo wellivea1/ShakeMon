@@ -76,10 +76,26 @@ pub(super) struct ProjectionBatchIdentity {
     pub(super) sha256: Sha256Hex,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PublicationLeaseStage {
+    Computation,
+    Admission,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PublicationLeaseMiss {
+    pub(super) stage: PublicationLeaseStage,
+    pub(super) expiry_monotonic: MonotonicTimestamp,
+    pub(super) observed_at: ClockReading,
+}
+
 pub(super) struct GridInputCut {
     pub(super) checked: ClockReading,
     pub(super) combined_sha256: Option<Sha256Hex>,
     pub(super) batches: Vec<ProjectionBatchIdentity>,
+    pub(super) lease_miss: Option<PublicationLeaseMiss>,
 }
 
 pub(super) trait Track: Send + 'static {
@@ -111,8 +127,15 @@ pub(super) trait Track: Send + 'static {
     fn grid_input_cut(&self) -> Option<&GridInputCut> {
         None
     }
-    fn fit_retry_at(&self) -> Option<MonotonicTimestamp> {
+    fn retry_at(&self) -> Option<MonotonicTimestamp> {
         None
+    }
+    fn recover_publication_lease(
+        &mut self,
+        _confirmed: &[ProductEnvelope],
+        _reading: ClockReading,
+    ) -> Result<Vec<ProductEnvelope>> {
+        anyhow::bail!("regional {} publication missed its lease", Self::NAME)
     }
     fn take_fit_work_transition(&mut self) -> Option<eew_backend::source::live::FitWorkTransition> {
         None
@@ -296,6 +319,7 @@ impl<Engine: Track> Run<Engine> {
             heads: BTreeMap::new(),
             processed: 0,
             admitted_products: 0,
+            recovered_publication_leases: 0,
             maximum_age: 0,
         };
         thread::Builder::new()
@@ -360,6 +384,7 @@ struct Worker<Engine> {
     heads: BTreeMap<OpaqueId, ProductEnvelope>,
     processed: u64,
     admitted_products: u64,
+    recovered_publication_leases: u64,
     maximum_age: u64,
 }
 
@@ -445,7 +470,7 @@ impl<Engine: Track> Worker<Engine> {
                 Ok(work) => Some(work),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if self.heads.is_empty() {
-                        let Some(retry_at) = self.engine.fit_retry_at() else {
+                        let Some(retry_at) = self.engine.retry_at() else {
                             continue;
                         };
                         if self.clock.now()?.monotonic < retry_at {
@@ -512,14 +537,15 @@ impl<Engine: Track> Worker<Engine> {
 
     fn publish(
         &mut self,
-        products: Vec<ProductEnvelope>,
+        mut products: Vec<ProductEnvelope>,
         offered_at: Option<ClockReading>,
         withdrawal_trigger: Option<(&'static str, &SeedLinkStationKey)>,
     ) -> Result<()> {
         let source_fit_work = self.engine.take_fit_work_transition();
         let input = self.engine.grid_input_cut();
-        let has_products = !products.is_empty();
-        if !has_products
+        let mut lease_miss = input.and_then(|cut| cut.lease_miss);
+        if products.is_empty()
+            && lease_miss.is_none()
             && input.is_none_or(|cut| cut.batches.is_empty())
             && source_fit_work.is_none()
         {
@@ -578,12 +604,30 @@ impl<Engine: Track> Worker<Engine> {
             .iter()
             .filter(|product| product.lifecycle.is_current())
         {
+            if let Some(expiry) = Engine::publication_expiry(product, &products)?
+                && reading.monotonic >= expiry
+                && lease_miss.is_none_or(|prior| expiry < prior.expiry_monotonic)
+            {
+                lease_miss = Some(PublicationLeaseMiss {
+                    stage: PublicationLeaseStage::Admission,
+                    expiry_monotonic: expiry,
+                    observed_at: reading,
+                });
+            }
+        }
+        if let Some(miss) = lease_miss {
+            let confirmed = self.heads.values().cloned().collect::<Vec<_>>();
+            products = self.engine.recover_publication_lease(&confirmed, reading)?;
             ensure!(
-                Engine::publication_expiry(product, &products)?
-                    .is_none_or(|expiry| reading.monotonic < expiry),
-                "regional {} publication missed its lease",
-                Engine::NAME
+                products
+                    .iter()
+                    .all(|product| !product.lifecycle.is_current())
+                    && product_bytes(&products)? <= PRODUCTS_BYTES,
+                "regional {} invalid publication lease recovery",
+                Engine::NAME,
             );
+            update["products"] = json!(products);
+            update["publication_lease_missed"] = json!(miss);
         }
         update["processing_clock"] = json!(reading);
         ensure!(
@@ -592,6 +636,8 @@ impl<Engine: Track> Worker<Engine> {
             Engine::NAME,
         );
         self.admitted_products += u64::try_from(products.len())?;
+        self.recovered_publication_leases += u64::from(lease_miss.is_some());
+        let has_products = !products.is_empty();
         drop(admission);
         self.engine.admitted_batch(&products);
         for product in products {
@@ -630,13 +676,16 @@ impl<Engine: Track> Worker<Engine> {
                 .ok()
         });
         let terminal_generated = terminal.is_some();
-        let result = json!({
+        let mut result = json!({
             "processing":self.engine.summary(), "failure":self.status.failure().or(failure),
             "processed_batches":self.processed, "peak_dequeued_age_nanos":self.maximum_age,
             "journal_admitted_products":self.admitted_products,
             "last_admitted_heads_before_finalization":last_admitted_heads,
             "terminal_generated":terminal_generated, "warning_capability":false,
         });
+        if self.recovered_publication_leases > 0 {
+            result["recovered_publication_leases"] = json!(self.recovered_publication_leases);
+        }
         self.journal.seal(json!({
             "record_type":"finalization","processing_clock":reading,
             "products":terminal,"projection":result,"warning_capability":false,

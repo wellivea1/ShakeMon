@@ -16,7 +16,9 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use eew_backend::{decision::BackendDecision, site::policy::HostObservedPolicy};
+use eew_backend::{
+    decision::BackendDecision, live_station::motion::withdrawals, site::policy::HostObservedPolicy,
+};
 use eew_core::{Clock, ClockError, ClockReading, DecisionLifecycleRef};
 use eew_domain::ContentHash;
 use eew_protocol::{OpaqueId, ProductEnvelope, ProductKind, Sha256Hex};
@@ -295,11 +297,13 @@ fn replay_grids(
     root: &Path,
     journal: &JournalSummary,
     maximum_epochs: Option<u8>,
+    expected_lease_misses: u64,
     schedule: &mut Schedule,
 ) -> Result<usize> {
     let mut header = false;
     let mut grouped_projection = false;
     let mut batches = 0;
+    let mut lease_misses = 0_u64;
     let mut heads = BTreeMap::<OpaqueId, ProductEnvelope>::new();
     let storage = derived::journal_storage(0, maximum_epochs);
     let layout = maximum_epochs.map(nowcast::journal_layout);
@@ -332,7 +336,13 @@ fn replay_grids(
                 "unexpected direct-motion update"
             );
             let products: Vec<ProductEnvelope> = serde_json::from_value(row["products"].take())?;
-            if products.is_empty() {
+            if let Some(miss) = row.get("publication_lease_missed") {
+                verify_publication_lease_miss(&row, miss, &products, &heads, grouped_projection)?;
+                lease_misses += 1;
+                if products.is_empty() {
+                    return Ok(());
+                }
+            } else if products.is_empty() {
                 return verify_input_only_projection(&row, grouped_projection);
             }
             for product in products {
@@ -356,7 +366,52 @@ fn replay_grids(
         },
     )?;
     ensure!(header, "missing grid journal header");
+    ensure!(
+        lease_misses == expected_lease_misses,
+        "direct-motion lease recovery count differs"
+    );
     Ok(batches)
+}
+
+fn verify_publication_lease_miss(
+    row: &Value,
+    value: &Value,
+    products: &[ProductEnvelope],
+    heads: &BTreeMap<OpaqueId, ProductEnvelope>,
+    grouped_projection: bool,
+) -> Result<()> {
+    let miss: derived::PublicationLeaseMiss = serde_json::from_value(value.clone())?;
+    let checked: ClockReading = serde_json::from_value(row["grid_input_check_clock"].clone())?;
+    let published: ClockReading = serde_json::from_value(row["processing_clock"].clone())?;
+    ensure!(
+        checked.monotonic < miss.expiry_monotonic
+            && miss.expiry_monotonic <= miss.observed_at.monotonic
+            && miss.observed_at.monotonic <= published.monotonic
+            && (miss.stage != derived::PublicationLeaseStage::Admission
+                || miss.observed_at == published),
+        "invalid direct-motion lease recovery clocks"
+    );
+    if row.get("station_motion_input_batches").is_some() {
+        verify_input_only_projection(row, grouped_projection)?;
+    } else {
+        let offered: Option<ClockReading> =
+            serde_json::from_value(row["station_admission_clock"].clone())?;
+        let input: Option<Sha256Hex> =
+            serde_json::from_value(row["station_motion_batch_sha256"].clone())?;
+        ensure!(
+            offered.is_some() == input.is_some()
+                && offered.is_none_or(|offered| offered.monotonic <= checked.monotonic)
+                && (!grouped_projection || offered.is_none()),
+            "invalid direct-motion lease recovery input"
+        );
+    }
+    let confirmed = heads.values().cloned().collect::<Vec<_>>();
+    let expected = withdrawals(&confirmed, published, nowcast::PUBLICATION_LEASE_REASON)?;
+    ensure!(
+        products == expected,
+        "direct-motion lease recovery withdrawals differ"
+    );
+    Ok(())
 }
 
 fn verify_input_only_projection(row: &Value, grouped_projection: bool) -> Result<()> {
@@ -439,9 +494,18 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
             && result["verified_direct_motion"]["journal_terminal_state"] == "closed",
         "policy replay requires a closed, accounted grid history"
     );
-    let journal: JournalSummary =
-        serde_json::from_value(result["verified_direct_motion"]["journal"].clone())?;
-    let motion_epochs = result["verified_direct_motion"]
+    let direct_motion = &result["verified_direct_motion"];
+    let journal: JournalSummary = serde_json::from_value(direct_motion["journal"].clone())?;
+    let recovered_publication_leases = direct_motion
+        .get("recovered_publication_leases")
+        .map(|value| {
+            value
+                .as_u64()
+                .context("invalid direct-motion lease recovery count")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let motion_epochs = direct_motion
         .get("journal_layout")
         .map(nowcast::journal_epochs)
         .transpose()?;
@@ -533,6 +597,7 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
             &original,
             &journal,
             motion_epochs,
+            recovered_publication_leases,
             &completed,
         );
         (schedule, completed, comparison)
@@ -570,6 +635,9 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     if completed.ledger_continuations > 0 {
         report["ledger_continuations"] = json!(completed.ledger_continuations);
     }
+    if recovered_publication_leases > 0 {
+        report["recovered_publication_leases"] = json!(recovered_publication_leases);
+    }
     Ok(report)
 }
 
@@ -579,6 +647,7 @@ fn compare_replay(
     original: &Path,
     journal: &JournalSummary,
     motion_epochs: Option<u8>,
+    recovered_publication_leases: u64,
     completed: &CompletedPolicy,
 ) -> Result<(usize, usize)> {
     compare_file(
@@ -588,7 +657,13 @@ fn compare_replay(
         MAX_OBJECT,
     )?;
     schedule.run_cut("started", &[])?;
-    let batches = replay_grids(root, journal, motion_epochs, schedule)?;
+    let batches = replay_grids(
+        root,
+        journal,
+        motion_epochs,
+        recovered_publication_leases,
+        schedule,
+    )?;
     schedule.run_expiries()?;
     schedule.run_cut("upstream_closed", &[])?;
     ensure!(
@@ -676,8 +751,41 @@ fn compare_contents(fresh: &Path, original: &Path) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::verify_input_only_projection;
+    use std::collections::BTreeMap;
+
+    use super::{verify_input_only_projection, verify_publication_lease_miss};
     use serde_json::json;
+
+    #[test]
+    fn stopped_grid_replay_checks_lease_expiry_and_original_batch_binding() {
+        let mut row = json!({
+            "station_admission_clock":{"monotonic":1,"utc":1},
+            "grid_input_check_clock":{"monotonic":2,"utc":2},
+            "processing_clock":{"monotonic":3,"utc":3},
+            "station_motion_batch_sha256":"1".repeat(64),
+        });
+        let mut miss = json!({
+            "stage":"admission",
+            "expiry_monotonic":3,
+            "observed_at":{"monotonic":3,"utc":3},
+        });
+        let heads = BTreeMap::new();
+        assert!(verify_publication_lease_miss(&row, &miss, &[], &heads, false).is_ok());
+        assert!(verify_publication_lease_miss(&row, &miss, &[], &heads, true).is_err());
+        row["station_motion_input_batches"] = json!([{
+            "offered_at":{"monotonic":1,"utc":1},"sha256":"2".repeat(64),
+        }]);
+        assert!(verify_publication_lease_miss(&row, &miss, &[], &heads, true).is_ok());
+        miss["expiry_monotonic"] = json!(4);
+        assert!(verify_publication_lease_miss(&row, &miss, &[], &heads, true).is_err());
+        miss["expiry_monotonic"] = json!(3);
+        row["processing_clock"] = json!({"monotonic":4,"utc":4});
+        assert!(verify_publication_lease_miss(&row, &miss, &[], &heads, true).is_err());
+        miss["stage"] = json!("computation");
+        assert!(verify_publication_lease_miss(&row, &miss, &[], &heads, true).is_ok());
+        miss["expiry_monotonic"] = json!(2);
+        assert!(verify_publication_lease_miss(&row, &miss, &[], &heads, true).is_err());
+    }
 
     #[test]
     fn stopped_grid_replay_accepts_only_attested_input_only_cuts() {
