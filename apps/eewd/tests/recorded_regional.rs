@@ -1506,9 +1506,10 @@ fn regional_source_recovers_after_all_receiver_entries_are_recent() -> Result<()
     let documents = STATIONS
         .iter()
         .map(|station| {
-            snapshot(&regional_fixture::metadata_with_triplet_epochs(
-                station, 49,
-            )?)
+            let xml = regional_fixture::metadata_with_triplet_epochs(station, 15)?;
+            let end = r#" endDate="2017-01-10T00:00:15Z""#;
+            assert_eq!(xml.matches(end).count(), CHANNELS.len());
+            snapshot(&xml.replace(end, ""))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let assignments = STATIONS
@@ -1527,6 +1528,8 @@ fn regional_source_recovers_after_all_receiver_entries_are_recent() -> Result<()
     )?;
 
     let mut first_failure = None;
+    let mut omitted_epoch = None;
+    let mut same_epoch_after_cut = 0;
     let mut accepted_after_cut = 0;
     let mut accepted = 0;
     for second in (0..15_u8).chain(45..49) {
@@ -1554,8 +1557,12 @@ fn regional_source_recovers_after_all_receiver_entries_are_recent() -> Result<()
                 ));
                 assert!(update.retired_groups.is_empty());
                 accepted += 1;
+                let epoch = record.metadata().epoch().epoch_sha256();
                 if second >= 45 {
                     accepted_after_cut += 1;
+                    if omitted_epoch == Some(epoch) {
+                        same_epoch_after_cut += 1;
+                    }
                 }
                 if let Err(error) = source.register_with_finalized_progress(
                     &record,
@@ -1567,6 +1574,7 @@ fn regional_source_recovers_after_all_receiver_entries_are_recent() -> Result<()
                         return Err(error.into());
                     };
                     assert!(first_failure.is_none());
+                    omitted_epoch = Some(epoch);
                     first_failure = Some((
                         second,
                         *station,
@@ -1580,9 +1588,10 @@ fn regional_source_recovers_after_all_receiver_entries_are_recent() -> Result<()
         }
     }
     assert_eq!(accepted_after_cut, 72);
+    assert_eq!(same_epoch_after_cut, 4);
     assert!(
         source.summary.onsets.scientific_path_available,
-        "source stayed unavailable after {accepted_after_cut} later accepted records; first refusal {first_failure:?}; final receiver entries {}",
+        "source stayed unavailable after {accepted_after_cut} later accepted records, including {same_epoch_after_cut} fresh records with the omitted epoch; first refusal {first_failure:?}; final receiver entries {}",
         source.summary.registered_epochs
     );
     Ok(())
