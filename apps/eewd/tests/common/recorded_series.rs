@@ -1429,6 +1429,79 @@ fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result
 }
 
 #[test]
+fn recorded_displacement_startup_is_explicit_and_has_its_own_method_identity()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let config = fixture(root, 12)?;
+    let segment = pin(&root.join("physical.json"), &config)?;
+    let path = root.join("index.jsonl");
+    index(
+        &path,
+        &[
+            segment,
+            json!({"record_type":"finish","processing_clock":config["finish_clock"]}),
+        ],
+        1,
+        64 * 1024 * 1024,
+    )?;
+    let contents = fs::read_to_string(&path)?;
+    let (header, tail) = contents.split_once('\n').ok_or("series header")?;
+    let mut header: Value = serde_json::from_str(header)?;
+    header["native_station_diagnostics"] = json!(true);
+    header["native_station_assembly"] = json!({
+        "release": "complete_triplet_or_deadline",
+        "maximum_wait_nanos": 5_000_000_000_u64,
+        "triplets":[["FDSN:XF_REG01_00_H_H_Z","FDSN:XF_REG01_00_H_H_N","FDSN:XF_REG01_00_H_H_E"]]
+    });
+    header["native_station_displacement_startup"] = json!("response_qualified");
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    assert!(run_series(&path, &root.join("missing-displacement"), producer()?).is_err());
+    header["native_station_displacement"] = json!(true);
+    let qualified_dir = root.join("qualified");
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    let qualified = run_series(&path, &qualified_dir, producer()?)?;
+    header
+        .as_object_mut()
+        .ok_or("header object")?
+        .remove("native_station_displacement_startup");
+    let fixed_dir = root.join("fixed");
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    let fixed = run_series(&path, &fixed_dir, producer()?)?;
+    assert_eq!(qualified["stations"], fixed["stations"]);
+    let method = |directory: &Path| -> Result<Value, Box<dyn Error>> {
+        let line = rows(
+            &directory.join("segment-00000000.jsonl"),
+            &["segment_header"],
+        )?
+        .into_iter()
+        .next()
+        .ok_or("segment header")?;
+        Ok(serde_json::from_str::<Value>(&line)?["native_station_displacement"].clone())
+    };
+    let fixed_method = method(&fixed_dir)?;
+    let qualified_method = method(&qualified_dir)?;
+    assert_eq!(
+        fixed_method["method"],
+        eew_core::DisplacementStartup::Fixed.identity()
+    );
+    assert_eq!(
+        fixed_method["warmup_nanos"],
+        eew_core::DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS
+    );
+    assert_eq!(
+        qualified_method["method"],
+        eew_core::DisplacementStartup::ResponseQualified.identity()
+    );
+    assert_eq!(qualified_method["startup"], "response_qualified");
+    assert_eq!(
+        qualified_method["maximum_warmup_nanos"],
+        fixed_method["warmup_nanos"]
+    );
+    Ok(())
+}
+
+#[test]
 fn selected_native_diagnostics_link_actual_frames_without_changing_original_products()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;

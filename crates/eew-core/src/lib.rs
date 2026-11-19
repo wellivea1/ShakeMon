@@ -456,7 +456,7 @@ pub use response_correction::{
     CausalResponseCorrectionDesign, CausalResponseCorrectionError,
     CausalResponseCorrectionFrequencyResponse, CausalResponseCorrectionSamples,
     CausalResponseCorrectionStatistics, DEVELOPMENT_DISPLACEMENT_IDENTITY,
-    DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS, InstrumentResponseGridError,
+    DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS, DisplacementStartup, InstrumentResponseGridError,
     MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
     ResponseCorrectionContinuity, ResponseCorrectionImplementation, ResponseCorrectionProfile,
     ResponseCorrectionResetReason, ResponseCorrectionUnavailableReason, ResponseCorrectionValidity,

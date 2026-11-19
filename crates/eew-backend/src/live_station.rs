@@ -9,7 +9,8 @@ use std::{num::NonZeroU64, sync::Arc};
 
 use eew_core::{
     AssembledComponentWindowSummary, CanonicalOrientationValidity, Clock, ComponentGroupKey,
-    DetectorInputFrame, DetectorInputFrameSummary, DetectorInputPipeline, NormalizedWaveformRecord,
+    DetectorInputFrame, DetectorInputFrameSummary, DetectorInputPipeline, DisplacementStartup,
+    NormalizedWaveformRecord,
 };
 use eew_detect::{baer_kradolfer, recursive_sta_lta};
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
@@ -605,9 +606,17 @@ impl DevelopmentStationProcessor {
 
     /// Enables the experimental native-rate diagnostic for a declared physical triplet.
     pub fn enable_displacement_observations(&mut self) -> Result<(), crate::BackendError> {
+        self.enable_displacement_observations_with_startup(DisplacementStartup::Fixed)
+    }
+
+    /// Selects a response startup policy for the experimental displacement diagnostic.
+    pub fn enable_displacement_observations_with_startup(
+        &mut self,
+        startup: DisplacementStartup,
+    ) -> Result<(), crate::BackendError> {
         if self.declared_triplet {
             self.displacement = Some(
-                displacement::Observer::new(self.pipeline.config())
+                displacement::Observer::new(self.pipeline.config(), startup)
                     .map_err(|error| failed(error.to_string()))?,
             );
         }

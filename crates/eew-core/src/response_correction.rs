@@ -16,7 +16,7 @@ use eew_ingest::{
     AdmittedChannelEpoch, AdmittedInstrumentResponse, AdmittedPoleZero,
     AdmittedResponseTransferFunction, CalibrationSupport, ResponsePoleZeroTransferFunction,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -30,7 +30,7 @@ use crate::{
     bounded_response_equalizer::{
         BoundedResponseDesignRequest, design_bounded_full_response,
         design_bounded_full_response_v2, design_bounded_full_response_v3,
-        design_bounded_full_response_v4, section_hash, validate_transient,
+        design_bounded_full_response_v4, section_hash, validate_transient_in_steps,
     },
 };
 
@@ -105,6 +105,26 @@ pub const DEVELOPMENT_DISPLACEMENT_IDENTITY: &str =
 pub const DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS: u64 = 105_000_000_000;
 const DEVELOPMENT_DISPLACEMENT_RATE_HZ: f64 = 100.0;
 const DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES: usize = 10_500;
+const DEVELOPMENT_DISPLACEMENT_MINIMUM_STARTUP_SAMPLES: usize = 3_000;
+const DEVELOPMENT_DISPLACEMENT_STARTUP_STEP_SAMPLES: usize = 100;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplacementStartup {
+    #[default]
+    Fixed,
+    ResponseQualified,
+}
+
+impl DisplacementStartup {
+    #[must_use]
+    pub const fn identity(self) -> &'static str {
+        match self {
+            Self::Fixed => DEVELOPMENT_DISPLACEMENT_IDENTITY,
+            Self::ResponseQualified => "eew-core/causal-pole-preserving-displacement-100hz/2",
+        }
+    }
+}
 const ROOT_PAIR_TOLERANCE: f64 = 1.0e-10;
 const MIN_ANCHOR_MAGNITUDE: f64 = 1.0e-300;
 
@@ -165,14 +185,6 @@ impl ResponseCorrectionImplementation {
             Self::BoundedDisplacement {
                 input_correction, ..
             } => &input_correction.residual_fir_taps,
-        }
-    }
-
-    fn minimum_startup_samples(&self) -> usize {
-        match self {
-            Self::LegacyNarrow { .. } => 0,
-            Self::BoundedFull { design } => design.minimum_startup_samples,
-            Self::BoundedDisplacement { .. } => DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES,
         }
     }
 }
@@ -347,6 +359,7 @@ impl CausalResponseCorrectionDesign {
     fn into_development_displacement(
         mut self,
         unit: PhysicalUnit,
+        startup: DisplacementStartup,
     ) -> Result<Self, ResponseCorrectionUnavailableReason> {
         let unsupported = ResponseCorrectionUnavailableReason::UnsupportedDisplacementBasis {
             unit,
@@ -389,11 +402,18 @@ impl CausalResponseCorrectionDesign {
         } else {
             (2.0 * gain, gain)
         };
-        let (startup, tail, guard) = validate_transient(
+        let minimum = match startup {
+            DisplacementStartup::Fixed => DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES,
+            DisplacementStartup::ResponseQualified => {
+                DEVELOPMENT_DISPLACEMENT_MINIMUM_STARTUP_SAMPLES
+            }
+        };
+        let (startup, tail, guard) = validate_transient_in_steps(
             &sos_sections,
             &design.residual_fir_taps,
+            minimum,
             DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES,
-            DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES,
+            DEVELOPMENT_DISPLACEMENT_STARTUP_STEP_SAMPLES,
         )
         .map_err(|detail| {
             ResponseCorrectionUnavailableReason::DisplacementTransientRejected { detail }
@@ -1290,7 +1310,7 @@ pub enum CausalResponseCorrectionError {
 pub struct CausalResponseCorrectionAnalyzer {
     config: CausalPassbandConfig,
     profile: ResponseCorrectionProfile,
-    displacement: bool,
+    displacement: Option<DisplacementStartup>,
     streams: BTreeMap<StreamKey, StreamCorrectionState>,
     design_results: BTreeMap<String, Arc<RetainedDesignResult>>,
     counters: Counters,
@@ -1307,7 +1327,7 @@ impl CausalResponseCorrectionAnalyzer {
         Self {
             config,
             profile,
-            displacement: false,
+            displacement: None,
             streams: BTreeMap::new(),
             design_results: BTreeMap::new(),
             counters: Counters::default(),
@@ -1324,6 +1344,15 @@ impl CausalResponseCorrectionAnalyzer {
         limits: CausalPassbandConfig,
         profile: ResponseCorrectionProfile,
     ) -> Result<Self, crate::CausalPassbandError> {
+        Self::development_displacement_with_startup(limits, profile, DisplacementStartup::Fixed)
+    }
+
+    /// Measures displacement using the selected startup rule for the fused response.
+    pub fn development_displacement_with_startup(
+        limits: CausalPassbandConfig,
+        profile: ResponseCorrectionProfile,
+        startup: DisplacementStartup,
+    ) -> Result<Self, crate::CausalPassbandError> {
         let config = CausalPassbandConfig::new(
             0.075,
             20.0,
@@ -1332,20 +1361,20 @@ impl CausalResponseCorrectionAnalyzer {
             limits.max_samples_per_record(),
         )?;
         let mut analyzer = Self::with_profile(config, profile);
-        analyzer.displacement = true;
+        analyzer.displacement = Some(startup);
         Ok(analyzer)
     }
 
     const fn identity(&self) -> &'static str {
-        if self.displacement {
-            DEVELOPMENT_DISPLACEMENT_IDENTITY
+        if let Some(startup) = self.displacement {
+            startup.identity()
         } else {
             self.profile.identity()
         }
     }
 
     const fn channel_schema(&self) -> &'static str {
-        if self.displacement {
+        if self.displacement.is_some() {
             "eew.causal-displacement-channel.summary/1"
         } else {
             self.profile.channel_schema()
@@ -1353,7 +1382,7 @@ impl CausalResponseCorrectionAnalyzer {
     }
 
     const fn window_schema(&self) -> &'static str {
-        if self.displacement {
+        if self.displacement.is_some() {
             "eew.causal-displacement-window.summary/1"
         } else {
             self.profile.window_schema()
@@ -1429,8 +1458,8 @@ impl CausalResponseCorrectionAnalyzer {
             Err(ResponseCorrectionUnavailableReason::MissingResponseModel)
         }
         .and_then(|design| {
-            if self.displacement {
-                design.into_development_displacement(unit)
+            if let Some(startup) = self.displacement {
+                design.into_development_displacement(unit, startup)
             } else {
                 Ok(design)
             }
@@ -1676,7 +1705,7 @@ impl CausalResponseCorrectionAnalyzer {
                 },
                 ResponseCorrectionResetReason::ComponentProcessingBasisReset,
             ))
-        } else if self.displacement
+        } else if self.displacement.is_some()
             && health.amplitude_recommendation == HealthUseRecommendation::Exclude
         {
             Some((
@@ -1871,9 +1900,12 @@ impl CausalResponseCorrectionAnalyzer {
             .checked_add(sample_count)
             .ok_or(CausalResponseCorrectionError::SampleArithmeticOverflow)?;
         let samples_after_record = state.processed_samples;
-        let required_warmup_samples =
+        let required_warmup_samples = if self.displacement.is_some() {
+            design.minimum_startup_samples
+        } else {
             duration_samples(self.config.warmup_duration_nanos(), sample_rate_hz)?
-                .max(design.implementation.minimum_startup_samples());
+                .max(design.minimum_startup_samples)
+        };
         let valid_from_sample_index =
             valid_from_sample_index(required_warmup_samples, samples_before_record, sample_count);
         let validity = ResponseCorrectionValidity {
@@ -1882,7 +1914,7 @@ impl CausalResponseCorrectionAnalyzer {
             samples_after_record,
             valid_from_sample_index,
         };
-        let output_unit = if self.displacement {
+        let output_unit = if self.displacement.is_some() {
             PhysicalUnit::Metres
         } else {
             physical.unit()
@@ -4277,6 +4309,7 @@ mod tests {
     fn development_displacement_cancels_integrator_poles_and_keeps_startup_visible()
     -> Result<(), Box<dyn Error>> {
         let mut tested = 0;
+        let mut shortened = false;
         for (family, document, _, _) in bounded_root_family_stationxmls() {
             let (unit, order) = match family {
                 "0/4" => (PhysicalUnit::MetresPerSecondSquared, 2),
@@ -4301,14 +4334,43 @@ mod tests {
             .map_err(|reason| format!("original fixture rejected: {reason:?}"))?;
             let converted = original
                 .clone()
-                .into_development_displacement(unit)
+                .into_development_displacement(unit, DisplacementStartup::Fixed)
                 .map_err(|reason| format!("displacement fixture rejected: {reason:?}"))?;
             assert_eq!(
                 converted.minimum_startup_samples,
                 DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES
             );
+            let qualified = original
+                .clone()
+                .into_development_displacement(unit, DisplacementStartup::ResponseQualified)
+                .map_err(|reason| format!("response-qualified fixture rejected: {reason:?}"))?;
+            let startup = qualified.minimum_startup_samples;
+            assert!(
+                (DEVELOPMENT_DISPLACEMENT_MINIMUM_STARTUP_SAMPLES
+                    ..=DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES)
+                    .contains(&startup)
+            );
+            assert_eq!(startup % DEVELOPMENT_DISPLACEMENT_STARTUP_STEP_SAMPLES, 0);
+            shortened |= startup < converted.minimum_startup_samples;
             let before = original.implementation.sections();
             let after = converted.implementation.sections();
+            assert_eq!(after, qualified.implementation.sections());
+            assert_eq!(
+                converted.implementation.residual_fir_taps(),
+                qualified.implementation.residual_fir_taps()
+            );
+            if startup > DEVELOPMENT_DISPLACEMENT_MINIMUM_STARTUP_SAMPLES {
+                let previous = startup - DEVELOPMENT_DISPLACEMENT_STARTUP_STEP_SAMPLES;
+                assert!(matches!(
+                    crate::bounded_response_equalizer::validate_transient(
+                        &after,
+                        qualified.implementation.residual_fir_taps(),
+                        previous,
+                        previous,
+                    ),
+                    Err(BoundedResponseCorrectionRejection::TransientValidationFailed { .. })
+                ));
+            }
             assert_eq!(before.len(), after.len());
             for (original, converted) in before.iter().zip(&after) {
                 assert_eq!(original.a0.to_bits(), converted.a0.to_bits());
@@ -4329,7 +4391,10 @@ mod tests {
             }
             if order == 1 {
                 assert!(matches!(
-                    original.into_development_displacement(PhysicalUnit::MetresPerSecondSquared),
+                    original.into_development_displacement(
+                        PhysicalUnit::MetresPerSecondSquared,
+                        DisplacementStartup::Fixed,
+                    ),
                     Err(
                         ResponseCorrectionUnavailableReason::InsufficientDisplacementDcZeros {
                             observed: 2,
@@ -4341,6 +4406,7 @@ mod tests {
             tested += 1;
         }
         assert_eq!(tested, 2);
+        assert!(shortened);
         Ok(())
     }
 

@@ -235,6 +235,12 @@ orientation. This recorded engineering mode leaves the detector and motion
 products on their existing band. Scientific P-window and magnitude calibration
 remain open.
 
+Set `"native_station_displacement_startup": "response_qualified"` with this
+option to qualify startup for each fused response. The daemon selects the first
+whole second between 30 and 105 seconds that meets the existing impulse-tail
+and guard limits. Its journal records the selected method and each channel's
+required history. The fixed 105-second policy remains the default.
+
 ### Native source diagnostics
 
 The index header can select `"native_source": {"path": "ABSOLUTE_CONFIG_PATH",

@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use eew_core::{
     CausalResponseCorrectionAnalyzer, CausalResponseCorrectionAvailability, Clock, ClockReading,
-    DetectorInputFrame, DetectorInputPipelineConfig, ResponseCorrectionImplementation,
-    ResponseCorrectionValidity,
+    DetectorInputFrame, DetectorInputPipelineConfig, DisplacementStartup,
+    ResponseCorrectionImplementation, ResponseCorrectionValidity,
 };
 use eew_domain::{ContentHash, UtcTimestamp};
 use serde::Serialize;
@@ -49,11 +49,13 @@ pub(super) struct Observer {
 impl Observer {
     pub(super) fn new(
         config: DetectorInputPipelineConfig,
+        startup: DisplacementStartup,
     ) -> Result<Self, eew_core::CausalPassbandError> {
         Ok(Self {
-            analyzer: CausalResponseCorrectionAnalyzer::development_displacement(
+            analyzer: CausalResponseCorrectionAnalyzer::development_displacement_with_startup(
                 config.response_correction(),
                 config.response_correction_profile(),
+                startup,
             )?,
             failure: None,
         })
