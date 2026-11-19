@@ -177,20 +177,36 @@ fn read_schedule(original: &Path, count: usize) -> Result<VecDeque<(OriginalCut,
     Ok(cuts)
 }
 
-fn replay_grids(root: &Path, journal: &JournalSummary, schedule: &mut Schedule) -> Result<usize> {
+fn replay_grids(
+    root: &Path,
+    journal: &JournalSummary,
+    maximum_epochs: Option<u8>,
+    schedule: &mut Schedule,
+) -> Result<usize> {
     let mut header = false;
     let mut grouped_projection = false;
     let mut batches = 0;
     let mut heads = BTreeMap::<OpaqueId, ProductEnvelope>::new();
-    journal_segments::read_closed_derived(
-        &root.join("regional-direct-motion.journal"),
+    let storage = derived::journal_storage(0, maximum_epochs);
+    let layout = maximum_epochs.map(nowcast::journal_layout);
+    journal_segments::read_closed(
+        &root.join(nowcast::JOURNAL_NAME),
         journal,
+        derived::SEGMENT_BYTES,
+        storage.encoding,
+        maximum_epochs,
         |mut row| {
             if !header {
                 ensure!(
                     row["record_type"] == "header" && row["warning_capability"] == false,
                     "invalid direct-motion journal header"
                 );
+                if let Some(layout) = &layout {
+                    ensure!(
+                        row["selection"]["journal"] == *layout,
+                        "direct-motion journal header layout differs from result"
+                    );
+                }
                 grouped_projection =
                     row["selection"]["projection_schedule"] == nowcast::PROJECTION_SCHEDULE;
                 header = true;
@@ -304,6 +320,10 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     );
     let journal: JournalSummary =
         serde_json::from_value(result["verified_direct_motion"]["journal"].clone())?;
+    let motion_epochs = result["verified_direct_motion"]
+        .get("journal_layout")
+        .map(nowcast::journal_epochs)
+        .transpose()?;
     let original = root.join(DIRECTORY);
     let declaration_bytes = read_bounded(&original.join("declaration.json"), MAX_OBJECT)?;
     let declared: Declaration = serde_json::from_slice(&declaration_bytes)?;
@@ -365,7 +385,14 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
         times,
         worker,
     };
-    let comparison = compare_replay(&mut schedule, root, &original, &journal, &completed);
+    let comparison = compare_replay(
+        &mut schedule,
+        root,
+        &original,
+        &journal,
+        motion_epochs,
+        &completed,
+    );
     let commits = schedule.worker.decisions.head().sequence;
     let checkpoint = schedule.worker.decisions.checkpoint_sha256();
     let content_objects = schedule.worker.publication.known.len();
@@ -387,6 +414,7 @@ fn compare_replay(
     root: &Path,
     original: &Path,
     journal: &JournalSummary,
+    motion_epochs: Option<u8>,
     completed: &CompletedPolicy,
 ) -> Result<usize> {
     compare_file(
@@ -396,7 +424,7 @@ fn compare_replay(
         MAX_OBJECT,
     )?;
     schedule.run_cut("started", &[])?;
-    let batches = replay_grids(root, journal, schedule)?;
+    let batches = replay_grids(root, journal, motion_epochs, schedule)?;
     schedule.run_expiries()?;
     schedule.run_cut("upstream_closed", &[])?;
     ensure!(

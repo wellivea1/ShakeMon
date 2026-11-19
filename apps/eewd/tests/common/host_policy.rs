@@ -58,25 +58,37 @@ pub(super) fn policy_selection(root: &Path) -> Result<Value, Box<dyn Error>> {
 #[tokio::test]
 async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Result<(), Box<dyn Error>>
 {
-    run_authored(false, None).await
+    run_authored(false, None, None).await
 }
 
 #[tokio::test]
 async fn unacknowledged_policy_commit_never_publishes_a_timed_revision()
 -> Result<(), Box<dyn Error>> {
-    run_authored(true, None).await
+    run_authored(true, None, None).await
 }
 
 #[tokio::test]
 async fn bounded_projection_replays_original_batches_and_preserves_issue_and_expiry()
 -> Result<(), Box<dyn Error>> {
-    run_authored(false, Some(500)).await
+    run_authored(false, Some(500), None).await
 }
 
-async fn run_authored(ack_fault: bool, interval_millis: Option<u64>) -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn scoped_direct_motion_journal_replays_the_signed_policy_source()
+-> Result<(), Box<dyn Error>> {
+    run_authored(false, None, Some(2)).await
+}
+
+async fn run_authored(
+    ack_fault: bool,
+    interval_millis: Option<u64>,
+    journal_epochs: Option<u8>,
+) -> Result<(), Box<dyn Error>> {
     let temporary = TempDir::new()?;
     let destination = if ack_fault {
         "EEW_HOST_POLICY_ACK_FAULT_TEST_DIRECTORY"
+    } else if journal_epochs.is_some() {
+        "EEW_HOST_POLICY_SCOPED_MOTION_TEST_DIRECTORY"
     } else if interval_millis.is_some() {
         "EEW_HOST_POLICY_CADENCED_TEST_DIRECTORY"
     } else {
@@ -118,6 +130,9 @@ async fn run_authored(ack_fault: bool, interval_millis: Option<u64>) -> Result<(
     )?;
     grid["maximum_cell_comparisons"] = json!(100_000);
     config["verified_direct_motion"] = grid;
+    if let Some(maximum) = journal_epochs {
+        config["verified_direct_motion_journal_maximum_epochs"] = json!(maximum);
+    }
     if let Some(interval_millis) = interval_millis {
         config["verified_direct_motion_interval_millis"] = json!(interval_millis);
     }
@@ -379,6 +394,23 @@ async fn run_authored(ack_fault: bool, interval_millis: Option<u64>) -> Result<(
     assert_eq!(summary["grid_batches"], original["processed_batches"]);
     assert_eq!(summary["terminal_cut_sha256"], original["last_cut_sha256"]);
     assert_eq!(summary["ledger_commits"], view.acknowledged_head.sequence);
+    if let Some(maximum) = journal_epochs {
+        let direct = &result["verified_direct_motion"];
+        assert_eq!(direct["journal_layout"]["maximum_epochs"], maximum);
+        assert_eq!(direct["journal_layout"]["encoding"], "gzip_compact_epoch");
+        assert_eq!(direct["journal_terminal_state"], "closed");
+        let mut changed = result.clone();
+        changed["verified_direct_motion"]["journal_layout"]["budget_scope"] = json!("run");
+        let changed = serde_json::to_vec(&changed)?;
+        let changed_path = run.join("changed-motion-layout.json");
+        fs::write(&changed_path, &changed)?;
+        let pin = eew_domain::ContentHash::from_bytes(Sha256::digest(&changed).into());
+        assert!(
+            eewd::development_regional::replay_observed_policy(&changed_path, pin)
+                .await
+                .is_err_and(|error| error.to_string().contains("journal layout"))
+        );
+    }
     let wrong = eew_domain::ContentHash::from_bytes([0; 32]);
     assert!(
         eewd::development_regional::replay_observed_policy(&path, wrong)

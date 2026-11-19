@@ -181,6 +181,13 @@ admitted grids while station processing continues. The run reports an
 unconfirmed terminal state if the clock or grid journal cannot confirm closure.
 Data-age qualification, warnings and protective action remain disabled.
 
+Set `verified_direct_motion_journal_maximum_epochs` to an integer from 2
+through 16 to give the live direct-motion journal bounded epoch rotation.
+Each epoch applies the stored, decoded and restored byte budgets and seals
+its original grid updates before rotation. The direct-motion result records
+the selected journal layout. Policy replay checks that layout against the
+sealed grid header and restores the exact original updates in order.
+
 Each emitted grid update records `grid_input_check_clock`, the publisher's
 original input lease and expiry check. `station_motion_batch_sha256` identifies
 the ordered station-motion envelopes supplied on that call. It is the SHA-256

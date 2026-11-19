@@ -119,23 +119,6 @@ impl Prefix {
     }
 }
 
-/// Consume the finalized JSONL segments written by a regional derived-product worker.
-pub(super) fn read_closed_derived(
-    directory: &Path,
-    journal: &JournalSummary,
-    observe: impl FnMut(Value) -> Result<()>,
-) -> Result<()> {
-    read_closed(
-        directory,
-        journal,
-        super::derived::SEGMENT_BYTES,
-        Encoding::Jsonl,
-        None,
-        observe,
-    )?;
-    Ok(())
-}
-
 /// Read the closed data segments and return their separately sealed final row.
 pub(super) fn read_closed(
     directory: &Path,
@@ -433,8 +416,8 @@ pub(super) fn start(
     if let Some(maximum) = maximum_epochs {
         validate_epochs(maximum)?;
         ensure!(
-            encoding.is_gzip() && checkpoint.is_some(),
-            "journal epochs require gzip checkpoint storage"
+            encoding.is_gzip() && (checkpoint.is_some() || encoding.has_epoch_budget()),
+            "journal epochs require gzip checkpoint storage or scoped epoch budgets"
         );
     }
     ensure!(

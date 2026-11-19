@@ -6,7 +6,7 @@ use eew_core::{Clock, ClockError};
 use eew_domain::ContentHash;
 use eew_protocol::ProductEnvelope;
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::sync::Mutex;
 
 struct Samples(Mutex<VecDeque<ClockReading>>);
@@ -19,6 +19,70 @@ impl Clock for Samples {
             .ok_or(ClockError::Overflow)
     }
 }
+fn grid_rows(run: &Path, direct: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
+    let legacy = run.join("regional-direct-motion.jsonl");
+    let journal = &direct["journal"];
+    if direct.get("journal_layout").is_none() {
+        return journal_rows(&legacy, journal, Some(8 * 1024 * 1024));
+    }
+
+    let directory = legacy.with_extension("journal");
+    let state = &journal["segments"];
+    assert_eq!(state["completed_epochs"], json!([]));
+    assert_eq!(state["terminal_confirmed"], true);
+    assert_eq!(state["suffix_outcome_unknown"], false);
+    let mut rows = Vec::new();
+    let mut stored_bytes = 0;
+    let receipts = state["completed_segments"]
+        .as_array()
+        .ok_or("grid receipts")?;
+    for (index, receipt) in receipts.iter().enumerate() {
+        let name = receipt["file"].as_str().ok_or("grid segment name")?;
+        let bytes = fs::read(directory.join("epoch-0000").join(name))?;
+        assert_eq!(receipt["file_bytes"], bytes.len());
+        assert_eq!(
+            receipt["file_sha256"],
+            format!("{:x}", Sha256::digest(&bytes))
+        );
+        let body_length: usize = serde_json::from_value(receipt["event_bytes"].clone())?;
+        let (body, footer) = bytes.split_at(body_length);
+        assert_eq!(
+            receipt["event_bytes_sha256"],
+            format!("{:x}", Sha256::digest(body))
+        );
+        let mut decoded = Vec::new();
+        flate2::read::MultiGzDecoder::new(body).read_to_end(&mut decoded)?;
+        assert_eq!(
+            receipt["decoded_events"],
+            json!({"bytes": decoded.len(), "sha256": format!("{:x}", Sha256::digest(&decoded))})
+        );
+        assert_eq!(receipt["restored_events"], receipt["decoded_events"]);
+        let mut seal_bytes = Vec::new();
+        flate2::read::MultiGzDecoder::new(footer).read_to_end(&mut seal_bytes)?;
+        let seal: Value = serde_json::from_slice(&seal_bytes)?;
+        assert_eq!(seal["record_type"], "segment_seal");
+        assert_eq!(seal["ordinal"], index);
+        assert_eq!(seal["first_event_ordinal"], rows.len());
+        let start = rows.len();
+        for line in std::str::from_utf8(&decoded)?.lines() {
+            rows.push(serde_json::from_str(line)?);
+        }
+        assert_eq!(seal["event_count"], rows.len() - start);
+        assert_eq!(seal["event_count"], receipt["event_count"]);
+        stored_bytes += bytes.len();
+    }
+    assert_eq!(state["confirmed_event_count"], rows.len());
+    let terminal = fs::read(directory.join("finalization.jsonl"))?;
+    let row: Value = serde_json::from_slice(&terminal)?;
+    assert_eq!(
+        row["segmented_journal"]["confirmed_data_bytes"],
+        stored_bytes
+    );
+    assert_eq!(journal["bytes_written"], stored_bytes + terminal.len());
+    rows.push(row);
+    Ok(rows)
+}
+
 pub(super) fn replay(
     run: &Path,
     result: &Value,
@@ -39,11 +103,7 @@ pub(super) fn replay(
             inputs.entry(hash).or_default().push_back(motion);
         }
     }
-    let rows = journal_rows(
-        &run.join("regional-direct-motion.jsonl"),
-        &result["verified_direct_motion"]["journal"],
-        Some(8 * 1024 * 1024),
-    )?;
+    let rows = grid_rows(run, &result["verified_direct_motion"])?;
     let header = rows.first().ok_or("grid header")?;
     let started: ClockReading = serde_json::from_value(header["started_at"].clone())?;
     let select = &header["selection"];

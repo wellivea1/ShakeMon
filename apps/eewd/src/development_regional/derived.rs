@@ -46,6 +46,22 @@ pub(super) fn declaration(directory: &str) -> Value {
     })
 }
 
+pub(super) fn journal_storage(
+    minimum_free_bytes: u64,
+    maximum_epochs: Option<u8>,
+) -> JournalStoragePolicy {
+    JournalStoragePolicy {
+        encoding: if maximum_epochs.is_some() {
+            journal_segments::Encoding::GzipCompactEpoch
+        } else {
+            journal_segments::Encoding::Jsonl
+        },
+        maximum_epochs,
+        minimum_free_bytes,
+        segment_bytes: Some(SEGMENT_BYTES),
+    }
+}
+
 pub(super) trait Input: Send + 'static {
     fn accounted_bytes(&self) -> Result<usize>;
     fn withdrawal_trigger(&self) -> Option<(&'static str, &SeedLinkStationKey)> {
@@ -233,7 +249,7 @@ pub(super) struct Run<Engine: Track> {
 impl<Engine: Track> Run<Engine> {
     pub(super) fn start(
         root: &Path,
-        minimum_free_bytes: u64,
+        storage: JournalStoragePolicy,
         engine: Engine,
         started: ClockReading,
         clock: Arc<AuthorityClock>,
@@ -246,12 +262,6 @@ impl<Engine: Track> Run<Engine> {
             stop,
             leases: Mutex::new(Vec::new()),
         });
-        let storage = JournalStoragePolicy {
-            encoding: journal_segments::Encoding::Jsonl,
-            maximum_epochs: None,
-            minimum_free_bytes,
-            segment_bytes: Some(SEGMENT_BYTES),
-        };
         let (journal, writer) = start_selected_journal(
             &root.join(Engine::JOURNAL_FILE),
             storage,

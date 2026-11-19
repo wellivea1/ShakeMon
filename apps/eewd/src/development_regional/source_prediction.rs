@@ -113,7 +113,7 @@ pub(super) fn start(
     };
     Run::start(
         root,
-        minimum_free,
+        derived::journal_storage(minimum_free, None),
         engine,
         started,
         clock,

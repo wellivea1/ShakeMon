@@ -104,6 +104,8 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_direct_motion_interval_millis: Option<u64>,
     #[serde(default)]
+    verified_direct_motion_journal_maximum_epochs: Option<u8>,
+    #[serde(default)]
     verified_observed_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
     verified_station_assembly: Option<PhysicalAssembly>,
@@ -2312,6 +2314,14 @@ pub async fn run_with_options(
         "verified displacement requires declared triplets and pinned response preparation"
     );
     let projection_interval = config.verified_direct_motion_interval_millis;
+    let direct_journal_epochs = config.verified_direct_motion_journal_maximum_epochs;
+    if let Some(maximum) = direct_journal_epochs {
+        ensure!(
+            config.verified_direct_motion.is_some(),
+            "direct-motion journal epochs require verified direct motion"
+        );
+        journal_segments::validate_epochs(maximum)?;
+    }
     ensure!(
         projection_interval.is_none_or(|millis| {
             config.verified_direct_motion.is_some() && (1..=500).contains(&millis)
@@ -2736,7 +2746,7 @@ pub async fn run_with_options(
     }
     if let Some((selection, bytes)) = &direct_config {
         header["verified_direct_motion"] =
-            nowcast::declaration(selection, bytes, projection_interval);
+            nowcast::declaration(selection, bytes, projection_interval, direct_journal_epochs);
     }
     if let Some((selection, bytes)) = &source_config {
         header["verified_source"] = source::declaration(selection, bytes);
@@ -2792,7 +2802,7 @@ pub async fn run_with_options(
                 crate::regional_station::motion_configurations(&summaries, has_verified_triplets)?;
             nowcast::start(
                 run_directory,
-                minimum_free,
+                derived::journal_storage(minimum_free, direct_journal_epochs),
                 &producer,
                 selection,
                 bytes,
@@ -3209,12 +3219,16 @@ pub async fn run_with_options(
             "warning_capability":false});
     }
     if let Some(finish) = direct_finish {
-        result["verified_direct_motion"] = finish.await.unwrap_or_else(|_| {
+        let mut direct = finish.await.unwrap_or_else(|_| {
             json!({
                 "failure":"regional direct motion finalization outcome unknown",
                 "journal_terminal_state":"unconfirmed","warning_capability":false,
             })
         });
+        if let Some(maximum) = direct_journal_epochs {
+            direct["journal_layout"] = nowcast::journal_layout(maximum);
+        }
+        result["verified_direct_motion"] = direct;
     }
     if let Some(run) = regional_policy {
         let direct = &result["verified_direct_motion"];

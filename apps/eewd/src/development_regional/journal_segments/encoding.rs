@@ -117,7 +117,16 @@ impl Encoding {
         segment_bytes: usize,
         maximum_epochs: Option<u8>,
     ) -> Value {
-        let mut layout = self.selection("regional.journal", segment_bytes);
+        self.segmented_selection("regional.journal", segment_bytes, maximum_epochs)
+    }
+
+    pub(in crate::development_regional) fn segmented_selection(
+        self,
+        directory: &str,
+        segment_bytes: usize,
+        maximum_epochs: Option<u8>,
+    ) -> Value {
+        let mut layout = self.selection(directory, segment_bytes);
         if let Some(maximum) = maximum_epochs {
             layout["schema_version"] = json!(self.epoch_layout_schema());
             layout["maximum_epochs"] = json!(maximum);
