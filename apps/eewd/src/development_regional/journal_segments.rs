@@ -27,7 +27,7 @@ use tokio::sync::oneshot;
 
 use super::{
     Authority, JOURNAL_QUEUE_CAPACITY, Journal, JournalSummary, JournalWork, MAX_JOURNAL_BYTES,
-    MAX_JOURNAL_LINE_BYTES, checkpoint, spawn_journal_writer,
+    MAX_JOURNAL_LINE_BYTES, checkpoint, observe_event_queue_age, spawn_journal_writer,
 };
 
 pub(super) const SCHEMA: &str = "eew.development-regional.journal-segment/1";
@@ -443,6 +443,7 @@ impl Writer {
     ) -> JournalSummary {
         let mut failure = None;
         let mut discarded = 0_u64;
+        let mut peak_event_queue_age_nanos = None;
         let mut last_checkpoint = Instant::now();
         loop {
             let work = match queue.recv_timeout(Duration::from_millis(100)) {
@@ -451,15 +452,14 @@ impl Writer {
                 Err(_) => break,
             };
             let acknowledge = match work {
-                Some(JournalWork::Event(_)) if failure.is_some() => {
-                    discarded += 1;
-                    None
-                }
-                Some(JournalWork::Event(event)) => {
-                    if let Err(error) = self.append(&event).and_then(|()| {
+                Some(JournalWork::Event { value, queued_at }) => {
+                    observe_event_queue_age(&mut peak_event_queue_age_nanos, queued_at);
+                    if failure.is_some() {
+                        discarded += 1;
+                    } else if let Err(error) = self.append(&value).and_then(|()| {
                         checkpoint
                             .as_mut()
-                            .map_or(Ok(()), |writer| writer.observe(&event))
+                            .map_or(Ok(()), |writer| writer.observe(&value))
                     }) {
                         discarded += 1;
                         authority.fail("regional segmented journal append failed");
@@ -517,6 +517,7 @@ impl Writer {
         JournalSummary {
             lines_written: self.confirmed_events + u64::from(terminal_confirmed),
             bytes_written: self.confirmed_bytes,
+            peak_event_queue_age_nanos,
             failure,
             sha256: None,
             segments: Some(Summary {
@@ -843,7 +844,16 @@ mod tests {
         let mut logical = Vec::new();
         for value in &original {
             logical.extend(line(value)?);
-            journal.emit(value.clone());
+            let queued_at = Instant::now()
+                .checked_sub(Duration::from_millis(25))
+                .context("fixture queue time")?;
+            journal
+                .sender
+                .try_send(JournalWork::Event {
+                    value: value.clone(),
+                    queued_at,
+                })
+                .map_err(|_| anyhow::anyhow!("fixture event could not be queued"))?;
         }
         journal.seal(json!({"record_type":"finalization"}));
         drop(journal);
@@ -862,6 +872,7 @@ mod tests {
         )?;
         assert_eq!(closed_events, original);
         assert_eq!(terminal["record_type"], "finalization");
+        assert!(summary.peak_event_queue_age_nanos >= Some(25_000_000));
         let segments = summary.segments.context("gzip journal summary")?;
         assert!(segments.terminal_confirmed && !segments.suffix_outcome_unknown);
         assert_eq!(segments.completed_segments.len(), 1);
@@ -956,7 +967,7 @@ mod tests {
         journal.emit(json!({"sequence":1}));
         journal.emit(json!({"sequence":2}));
         journal.seal(json!({"record_type":"finalization"}));
-        assert!(matches!(receiver.try_recv()?, JournalWork::Event(_)));
+        assert!(matches!(receiver.try_recv()?, JournalWork::Event { .. }));
         assert!(receiver.try_recv().is_err());
         assert!(journal.authority.failure().is_some());
         let terminal = journal.terminal.as_ref().context("terminal storage")?;

@@ -784,8 +784,8 @@ their declared formats.
 
 The /2 segment seal and receipt identify the stored event bytes and the exact
 decoded JSONL byte count and SHA-256, including newlines. The file digest covers
-the stored seal as well. Compression applies on the journal writer thread.
-The segment and aggregate storage limits apply to stored bytes. Each decoded
+the stored seal as well. The journal writer compresses each new member
+at level 3. The segment and aggregate storage limits apply to stored bytes. Each decoded
 line is at most 8 MiB and the primary run admits at most 256 MiB of decoded
 data events. A /3 checkpoint verifies the compressed segment prefix before
 restoring native progress. Earlier stream and plain segment checkpoints remain
@@ -798,6 +798,9 @@ terminal record. Queue pressure, exhausted space, an oversized event or an
 unconfirmed write remain visible as a failure or unknown suffix. The terminal
 record has a reserved queue slot and records the confirmed prefix and any
 observed drops. The daemon retains the ordinary run-level `result.json`.
+When the writer dequeues events, its journal summary includes
+`journal.peak_event_queue_age_nanos`. This host-monotonic duration covers
+queue admission through dequeue. Storage I/O for that event follows dequeue.
 
 A `segment_seal` records ordinal, event count, byte length and SHA-256 of the
 exact JSONL event bytes that precede it. Completed files are promoted

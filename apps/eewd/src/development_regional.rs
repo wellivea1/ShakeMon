@@ -278,7 +278,14 @@ impl Journal {
                 .fail("regional journal finalized; late result withheld");
             return false;
         }
-        if self.sender.try_send(JournalWork::Event(value)).is_err() {
+        if self
+            .sender
+            .try_send(JournalWork::Event {
+                value,
+                queued_at: Instant::now(),
+            })
+            .is_err()
+        {
             self.authority
                 .fail("regional journal unavailable or queue capacity exhausted");
             return false;
@@ -329,14 +336,21 @@ impl Journal {
 }
 
 enum JournalWork {
-    Event(Value),
+    Event { value: Value, queued_at: Instant },
     Confirm(oneshot::Sender<()>),
+}
+
+fn observe_event_queue_age(peak: &mut Option<u64>, queued_at: Instant) {
+    let age_nanos = u64::try_from(queued_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    *peak = (*peak).max(Some(age_nanos));
 }
 
 #[derive(Deserialize, Serialize)]
 struct JournalSummary {
     lines_written: u64,
     bytes_written: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peak_event_queue_age_nanos: Option<u64>,
     failure: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
@@ -510,6 +524,7 @@ fn start_journal(
         let mut summary = JournalSummary {
             lines_written: 0,
             bytes_written: 0,
+            peak_event_queue_age_nanos: None,
             failure: None,
             sha256: None,
             segments: None,
@@ -528,7 +543,10 @@ fn start_journal(
                     Err(_) => break,
                 };
                 let (value, acknowledge) = match work {
-                    Some(JournalWork::Event(value)) => (Some(value), None),
+                    Some(JournalWork::Event { value, queued_at }) => {
+                        observe_event_queue_age(&mut summary.peak_event_queue_age_nanos, queued_at);
+                        (Some(value), None)
+                    }
                     Some(JournalWork::Confirm(acknowledge)) => (None, Some(acknowledge)),
                     None => (None, None),
                 };
@@ -3226,6 +3244,7 @@ mod tests {
             JournalSummary {
                 lines_written: 0,
                 bytes_written: 0,
+                peak_event_queue_age_nanos: None,
                 failure: None,
                 sha256: None,
                 segments: None,
