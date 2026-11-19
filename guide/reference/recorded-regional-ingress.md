@@ -216,6 +216,19 @@ consume the same output budget as deliveries. This option observes the
 unselected native methods and leaves their scientific configuration and original
 product envelopes intact.
 
+With declared physical triplets and station diagnostics selected, set
+`"native_station_displacement": true` to measure 0.075–20 Hz displacement on
+the native 100 Hz grid. The separate branch uses the admitted instrument
+response and integrates in the same stable sections. It requires 105 seconds
+of uninterrupted history and withholds peaks during startup. Gaps, basis
+changes, and amplitude exclusions clear affected history. The frame row
+records output sample bounds, the original capture and response identities,
+the displacement coefficient and value digests, validity, the processing
+clock, and the valid channel peak in metres. Axes retain their metadata
+orientation. This recorded engineering mode leaves the detector and motion
+products on their existing band. Scientific P-window and magnitude calibration
+remain open.
+
 ### Native source diagnostics
 
 The index header can select `"native_source": {"path": "ABSOLUTE_CONFIG_PATH",

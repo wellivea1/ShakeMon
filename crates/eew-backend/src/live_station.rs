@@ -25,6 +25,7 @@ type StationProcessorFor<D> = StationProcessor<D, fn(f64) -> Result<D, StationEr
 pub use eew_detect::refine::WindowPosition as RefinementWindowPosition;
 pub use eew_station::StationProcessorConfig;
 
+pub mod displacement;
 pub mod motion;
 pub mod nowcast;
 pub mod vertical_counts;
@@ -65,6 +66,8 @@ pub struct StationFrameObservation {
     pub canonical_validity: Option<CanonicalOrientationValidity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical_stages: Option<PhysicalStageObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub displacement: Option<displacement::Observation>,
     pub valid_samples_offered: u64,
     pub station_frame_diagnostics: StationFrameDiagnostics,
     pub resets: Vec<FrameResetReason>,
@@ -257,6 +260,7 @@ pub struct DevelopmentStationProcessor {
     declared_triplet: bool,
     last_input_observation: Option<(eew_core::ClockReading, eew_core::ComponentInputObservation)>,
     frame_observations: Option<Vec<StationFrameObservation>>,
+    displacement: Option<displacement::Observer>,
 }
 
 impl DevelopmentStationProcessor {
@@ -456,6 +460,7 @@ impl DevelopmentStationProcessor {
             declared_triplet,
             last_input_observation: None,
             frame_observations: None,
+            displacement: None,
             summary: Summary {
                 configuration_sha256: digest,
                 records_consumed: 0,
@@ -598,6 +603,17 @@ impl DevelopmentStationProcessor {
         self.frame_observations.get_or_insert_default();
     }
 
+    /// Enables the experimental native-rate diagnostic for a declared physical triplet.
+    pub fn enable_displacement_observations(&mut self) -> Result<(), crate::BackendError> {
+        if self.declared_triplet {
+            self.displacement = Some(
+                displacement::Observer::new(self.pipeline.config())
+                    .map_err(|error| failed(error.to_string()))?,
+            );
+        }
+        Ok(())
+    }
+
     /// Takes observations from the most recent completed frame batch.
     pub fn take_frame_observations(&mut self) -> Vec<StationFrameObservation> {
         self.frame_observations
@@ -697,6 +713,9 @@ impl DevelopmentStationProcessor {
         }
         self.pipeline = DetectorInputPipeline::new(development_input_config()?);
         self.processor = self.processor.fresh()?;
+        if let Some(displacement) = &mut self.displacement {
+            displacement.reset();
+        }
         if let Some(motion) = self.motion.as_mut() {
             motion.invalidate()?;
         }
@@ -791,6 +810,9 @@ impl DevelopmentStationProcessor {
         let result = self.pipeline.reset_preserving_closed_progress();
         let discarded = self.admit(result)?;
         self.processor = self.processor.fresh()?;
+        if let Some(displacement) = &mut self.displacement {
+            displacement.reset();
+        }
         if let Some(motion) = self.motion.as_mut() {
             motion.summary.failure = None;
         }
@@ -975,6 +997,10 @@ impl DevelopmentStationProcessor {
                     physical_stages: self
                         .declared_triplet
                         .then(|| PhysicalStageObservation::from_frame(&frame)),
+                    displacement: self
+                        .displacement
+                        .as_mut()
+                        .map(|observer| observer.observe(&frame, clock)),
                     valid_samples_offered: self.processor.statistics().samples_observed
                         - samples_before,
                     station_frame_diagnostics: diagnostics.clone(),

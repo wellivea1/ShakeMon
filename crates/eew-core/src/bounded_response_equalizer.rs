@@ -1627,7 +1627,7 @@ impl SectionState {
     }
 }
 
-fn validate_transient(
+pub(crate) fn validate_transient(
     sections: &[SecondOrderSectionCoefficients],
     taps: &[f64],
     minimum_startup_samples: usize,
@@ -1718,7 +1718,7 @@ fn bounded_index_as_f64(index: usize) -> f64 {
     f64::from(u32::try_from(index).unwrap_or(u32::MAX))
 }
 
-fn section_hash(sections: &[SecondOrderSectionCoefficients]) -> ContentHash {
+pub(crate) fn section_hash(sections: &[SecondOrderSectionCoefficients]) -> ContentHash {
     let mut hasher = Sha256::new();
     hasher.update(b"eew-bounded-full-response-sos-v1\0");
     hasher.update((sections.len() as u64).to_be_bytes());

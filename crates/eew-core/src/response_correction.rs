@@ -30,7 +30,7 @@ use crate::{
     bounded_response_equalizer::{
         BoundedResponseDesignRequest, design_bounded_full_response,
         design_bounded_full_response_v2, design_bounded_full_response_v3,
-        design_bounded_full_response_v4,
+        design_bounded_full_response_v4, section_hash, validate_transient,
     },
 };
 
@@ -100,6 +100,11 @@ pub const CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY: &str =
     "scipy.signal.butter+bilinear_zpk+zpk2sos+sosfilt+lfilter+sosfreqz/1.18.0";
 pub const RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES: usize = 0;
 pub const MAX_CORRECTION_RESPONSE_STAGES: usize = 16;
+pub const DEVELOPMENT_DISPLACEMENT_IDENTITY: &str =
+    "eew-core/causal-pole-preserving-displacement-100hz/1";
+pub const DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS: u64 = 105_000_000_000;
+const DEVELOPMENT_DISPLACEMENT_RATE_HZ: f64 = 100.0;
+const DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES: usize = 10_500;
 const ROOT_PAIR_TOLERANCE: f64 = 1.0e-10;
 const MIN_ANCHOR_MAGNITUDE: f64 = 1.0e-300;
 
@@ -130,6 +135,14 @@ pub enum ResponseCorrectionImplementation {
     BoundedFull {
         design: Box<BoundedFullResponseCorrectionDesign>,
     },
+    BoundedDisplacement {
+        input_correction: Box<BoundedFullResponseCorrectionDesign>,
+        sos_sections: Vec<SecondOrderSectionCoefficients>,
+        sos_sha256: ContentHash,
+        integration_order: u8,
+        transient_tail_mass_fraction: f64,
+        transient_guard_mass_fraction: f64,
+    },
 }
 
 impl ResponseCorrectionImplementation {
@@ -141,6 +154,7 @@ impl ResponseCorrectionImplementation {
                 ..
             } => vec![*correction_high_pass, *low_pass],
             Self::BoundedFull { design } => design.sos_sections.clone(),
+            Self::BoundedDisplacement { sos_sections, .. } => sos_sections.clone(),
         }
     }
 
@@ -148,6 +162,9 @@ impl ResponseCorrectionImplementation {
         match self {
             Self::LegacyNarrow { .. } => &[1.0],
             Self::BoundedFull { design } => &design.residual_fir_taps,
+            Self::BoundedDisplacement {
+                input_correction, ..
+            } => &input_correction.residual_fir_taps,
         }
     }
 
@@ -155,6 +172,7 @@ impl ResponseCorrectionImplementation {
         match self {
             Self::LegacyNarrow { .. } => 0,
             Self::BoundedFull { design } => design.minimum_startup_samples,
+            Self::BoundedDisplacement { .. } => DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES,
         }
     }
 }
@@ -213,6 +231,18 @@ pub enum InstrumentResponseGridError {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ResponseCorrectionUnavailableReason {
+    DisplacementAmplitudeExcluded,
+    UnsupportedDisplacementBasis {
+        unit: PhysicalUnit,
+        sample_rate_hz: f64,
+    },
+    InsufficientDisplacementDcZeros {
+        observed: usize,
+        required: usize,
+    },
+    DisplacementTransientRejected {
+        detail: BoundedResponseCorrectionRejection,
+    },
     ComponentProcessingBasisUnavailable {
         reset_count: usize,
     },
@@ -314,6 +344,72 @@ pub enum ResponseCorrectionUnavailableReason {
 }
 
 impl CausalResponseCorrectionDesign {
+    fn into_development_displacement(
+        mut self,
+        unit: PhysicalUnit,
+    ) -> Result<Self, ResponseCorrectionUnavailableReason> {
+        let unsupported = ResponseCorrectionUnavailableReason::UnsupportedDisplacementBasis {
+            unit,
+            sample_rate_hz: self.sample_rate_hz,
+        };
+        if self.sample_rate_hz.to_bits() != DEVELOPMENT_DISPLACEMENT_RATE_HZ.to_bits() {
+            return Err(unsupported);
+        }
+        let integration_order = match unit {
+            PhysicalUnit::MetresPerSecond => 1_u8,
+            PhysicalUnit::MetresPerSecondSquared => 2,
+            PhysicalUnit::Metres => return Err(unsupported),
+        };
+        let ResponseCorrectionImplementation::BoundedFull { design } = self.implementation else {
+            return Err(unsupported);
+        };
+        let mut sos_sections = design.sos_sections.clone();
+        let mut origin_sections = sos_sections.iter_mut().filter(|section| {
+            section.b0 != 0.0
+                && section.b0.to_bits() == section.b2.to_bits()
+                && (-2.0 * section.b0).to_bits() == section.b1.to_bits()
+        });
+        let selected = origin_sections.next();
+        let observed = 2 * (origin_sections.count() + usize::from(selected.is_some()));
+        let required = usize::from(integration_order) + 1;
+        let selected = selected.filter(|_| observed >= required).ok_or(
+            ResponseCorrectionUnavailableReason::InsufficientDisplacementDcZeros {
+                observed,
+                required,
+            },
+        )?;
+
+        // Cancel only exact numerator zeros at z=1. Trapezoidal integration
+        // then replaces each cancelled (1-z^-1) by (1+z^-1)/(2 f_s).
+        // At least one remaining zero rejects a constant offset.
+        let gain = selected.b0 / (2.0 * self.sample_rate_hz).powi(i32::from(integration_order));
+        selected.b0 = gain;
+        (selected.b1, selected.b2) = if integration_order == 1 {
+            (0.0, -gain)
+        } else {
+            (2.0 * gain, gain)
+        };
+        let (startup, tail, guard) = validate_transient(
+            &sos_sections,
+            &design.residual_fir_taps,
+            DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES,
+            DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES,
+        )
+        .map_err(|detail| {
+            ResponseCorrectionUnavailableReason::DisplacementTransientRejected { detail }
+        })?;
+        self.minimum_startup_samples = startup;
+        self.implementation = ResponseCorrectionImplementation::BoundedDisplacement {
+            input_correction: design,
+            sos_sha256: section_hash(&sos_sections),
+            sos_sections,
+            integration_order,
+            transient_tail_mass_fraction: tail,
+            transient_guard_mass_fraction: guard,
+        };
+        Ok(self)
+    }
+
     pub fn for_response(
         config: CausalPassbandConfig,
         sample_rate_hz: f64,
@@ -803,9 +899,11 @@ impl CausalResponseCorrectionDesign {
                 analog_poles,
                 ..
             } => (analog_zeros.to_vec(), analog_poles.to_vec()),
-            ResponseCorrectionImplementation::BoundedFull { design } => {
-                (design.analog_zeros.clone(), design.analog_poles.clone())
-            }
+            ResponseCorrectionImplementation::BoundedFull { design }
+            | ResponseCorrectionImplementation::BoundedDisplacement {
+                input_correction: design,
+                ..
+            } => (design.analog_zeros.clone(), design.analog_poles.clone()),
         };
         crate::bounded_response_equalizer::normalized_instrument_response_grid(
             crate::bounded_response_equalizer::InstrumentResponseGridRequest {
@@ -1192,6 +1290,7 @@ pub enum CausalResponseCorrectionError {
 pub struct CausalResponseCorrectionAnalyzer {
     config: CausalPassbandConfig,
     profile: ResponseCorrectionProfile,
+    displacement: bool,
     streams: BTreeMap<StreamKey, StreamCorrectionState>,
     design_results: BTreeMap<String, Arc<RetainedDesignResult>>,
     counters: Counters,
@@ -1208,6 +1307,7 @@ impl CausalResponseCorrectionAnalyzer {
         Self {
             config,
             profile,
+            displacement: false,
             streams: BTreeMap::new(),
             design_results: BTreeMap::new(),
             counters: Counters::default(),
@@ -1217,6 +1317,47 @@ impl CausalResponseCorrectionAnalyzer {
     #[must_use]
     pub const fn config(&self) -> CausalPassbandConfig {
         self.config
+    }
+
+    /// Separate native-rate physical measurement on the fixed development band.
+    pub fn development_displacement(
+        limits: CausalPassbandConfig,
+        profile: ResponseCorrectionProfile,
+    ) -> Result<Self, crate::CausalPassbandError> {
+        let config = CausalPassbandConfig::new(
+            0.075,
+            20.0,
+            DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS,
+            limits.max_tracked_streams(),
+            limits.max_samples_per_record(),
+        )?;
+        let mut analyzer = Self::with_profile(config, profile);
+        analyzer.displacement = true;
+        Ok(analyzer)
+    }
+
+    const fn identity(&self) -> &'static str {
+        if self.displacement {
+            DEVELOPMENT_DISPLACEMENT_IDENTITY
+        } else {
+            self.profile.identity()
+        }
+    }
+
+    const fn channel_schema(&self) -> &'static str {
+        if self.displacement {
+            "eew.causal-displacement-channel.summary/1"
+        } else {
+            self.profile.channel_schema()
+        }
+    }
+
+    const fn window_schema(&self) -> &'static str {
+        if self.displacement {
+            "eew.causal-displacement-window.summary/1"
+        } else {
+            self.profile.window_schema()
+        }
     }
 
     /// Derives an immutable design at the declared metadata sample rate.
@@ -1287,6 +1428,13 @@ impl CausalResponseCorrectionAnalyzer {
         } else {
             Err(ResponseCorrectionUnavailableReason::MissingResponseModel)
         }
+        .and_then(|design| {
+            if self.displacement {
+                design.into_development_displacement(unit)
+            } else {
+                Ok(design)
+            }
+        })
         .map(Arc::new);
         // Design requests are separate from per-delivery-path filter history.
         if self.can_retain_design(source) {
@@ -1478,8 +1626,8 @@ impl CausalResponseCorrectionAnalyzer {
             .collect();
         bump(&mut self.counters.input_windows)?;
         let summary = CausalResponseCorrectionComponentWindowSummary {
-            schema_version: self.profile.window_schema(),
-            correction_identity: self.profile.identity(),
+            schema_version: self.window_schema(),
+            correction_identity: self.identity(),
             config: self.config,
             health_assessed_window: health.clone(),
             channels: channel_summaries,
@@ -1521,32 +1669,33 @@ impl CausalResponseCorrectionAnalyzer {
         let (mut continuity, reset_existing) =
             correction_continuity(component, self.streams.get(&key), sample_rate_hz);
 
-        if !channel.continuous_processing_eligible() {
+        let unavailable = if !channel.continuous_processing_eligible() {
+            Some((
+                ResponseCorrectionUnavailableReason::ComponentProcessingBasisUnavailable {
+                    reset_count: channel.processing().reset_reasons.len(),
+                },
+                ResponseCorrectionResetReason::ComponentProcessingBasisReset,
+            ))
+        } else if self.displacement
+            && health.amplitude_recommendation == HealthUseRecommendation::Exclude
+        {
+            Some((
+                ResponseCorrectionUnavailableReason::DisplacementAmplitudeExcluded,
+                ResponseCorrectionResetReason::PhysicalInputUnavailable,
+            ))
+        } else {
+            None
+        };
+        if let Some((reason, reset)) = unavailable {
             if had_state {
-                self.clear_unavailable_state(
-                    &key,
-                    true,
-                    &mut continuity,
-                    ResponseCorrectionResetReason::ComponentProcessingBasisReset,
-                )?;
+                self.clear_unavailable_state(&key, true, &mut continuity, reset)?;
             } else {
-                continuity = append_reset_reason(
-                    continuity,
-                    ResponseCorrectionResetReason::ComponentProcessingBasisReset,
-                );
+                continuity = append_reset_reason(continuity, reset);
             }
             bump(&mut self.counters.input_records)?;
             bump(&mut self.counters.unavailable_records)?;
             return Ok(unavailable_channel(
-                self.profile,
-                record,
-                health,
-                continuity,
-                ResponseCorrectionUnavailableReason::ComponentProcessingBasisUnavailable {
-                    reset_count: channel.processing().reset_reasons.len(),
-                },
-                None,
-                None,
+                self, record, health, continuity, reason, None, None,
             ));
         }
 
@@ -1571,7 +1720,7 @@ impl CausalResponseCorrectionAnalyzer {
                 bump(&mut self.counters.input_records)?;
                 bump(&mut self.counters.unavailable_records)?;
                 return Ok(unavailable_channel(
-                    self.profile,
+                    self,
                     record,
                     health,
                     continuity,
@@ -1590,7 +1739,7 @@ impl CausalResponseCorrectionAnalyzer {
                 bump(&mut self.counters.input_records)?;
                 bump(&mut self.counters.unavailable_records)?;
                 return Ok(unavailable_channel(
-                    self.profile,
+                    self,
                     record,
                     health,
                     continuity,
@@ -1657,7 +1806,7 @@ impl CausalResponseCorrectionAnalyzer {
                 bump(&mut self.counters.input_records)?;
                 bump(&mut self.counters.unavailable_records)?;
                 return Ok(unavailable_channel(
-                    self.profile,
+                    self,
                     record,
                     health,
                     continuity,
@@ -1733,9 +1882,14 @@ impl CausalResponseCorrectionAnalyzer {
             samples_after_record,
             valid_from_sample_index,
         };
+        let output_unit = if self.displacement {
+            PhysicalUnit::Metres
+        } else {
+            physical.unit()
+        };
         let output_hash = value_hash(
             b"eew-response-correction-output-sample-bits-v1\0",
-            physical.unit(),
+            output_unit,
             &output,
             Some(&design),
         );
@@ -1746,10 +1900,10 @@ impl CausalResponseCorrectionAnalyzer {
             .response_sha256()
             .ok_or(CausalResponseCorrectionError::WindowSummaryMismatch)?;
         let corrected = CausalResponseCorrectionSamples {
-            unit: physical.unit(),
+            unit: output_unit,
             values: output,
             basis: CausalResponseCorrectionBasis {
-                method_identity: self.profile.identity(),
+                method_identity: self.identity(),
                 independent_reference_identity: CAUSAL_RESPONSE_CORRECTION_REFERENCE_IDENTITY,
                 config: self.config,
                 design: design.as_ref().clone(),
@@ -1769,6 +1923,9 @@ impl CausalResponseCorrectionAnalyzer {
                     ResponseCorrectionImplementation::BoundedFull { .. } => {
                         "fourth_order_highpass+fourth_order_lowpass_frequency_dependent_phase_plus_seven_sample_equalization_delay_with_bounded_residual"
                     }
+                    ResponseCorrectionImplementation::BoundedDisplacement { .. } => {
+                        "causal_band_limited_displacement_with_frequency_dependent_phase_and_original_equalization_delay"
+                    }
                 },
                 initialization: "zero_state_after_visible_reset_with_post_reset_warmup",
             },
@@ -1786,17 +1943,15 @@ impl CausalResponseCorrectionAnalyzer {
                 .map_err(|_| CausalResponseCorrectionError::SampleArithmeticOverflow)?,
         )?;
         let summary = CausalResponseCorrectionChannelSummary {
-            schema_version: self.profile.channel_schema(),
-            correction_identity: self.profile.identity(),
+            schema_version: self.channel_schema(),
+            correction_identity: self.identity(),
             capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
             health_level: health.level,
             detection_recommendation: health.detection_recommendation,
             amplitude_recommendation: health.amplitude_recommendation,
-            availability: CausalResponseCorrectionAvailability::Available {
-                unit: physical.unit(),
-            },
+            availability: CausalResponseCorrectionAvailability::Available { unit: output_unit },
             design: Some(design.as_ref().clone()),
             validity: Some(validity),
             input_sample_count: sample_count,
@@ -1840,7 +1995,7 @@ impl CausalResponseCorrectionAnalyzer {
 }
 
 fn unavailable_channel(
-    profile: ResponseCorrectionProfile,
+    analyzer: &CausalResponseCorrectionAnalyzer,
     record: &NormalizedWaveformRecord,
     health: &crate::ChannelWaveformHealthSummary,
     continuity: ResponseCorrectionContinuity,
@@ -1850,8 +2005,8 @@ fn unavailable_channel(
 ) -> CausalResponseCorrectionChannel {
     CausalResponseCorrectionChannel {
         summary: CausalResponseCorrectionChannelSummary {
-            schema_version: profile.channel_schema(),
-            correction_identity: profile.identity(),
+            schema_version: analyzer.channel_schema(),
+            correction_identity: analyzer.identity(),
             capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
@@ -4116,6 +4271,77 @@ mod tests {
             &odd_full_response_stationxml(),
             ResponseCorrectionProfile::CompensatedAnchorV5,
         )
+    }
+
+    #[test]
+    fn development_displacement_cancels_integrator_poles_and_keeps_startup_visible()
+    -> Result<(), Box<dyn Error>> {
+        let mut tested = 0;
+        for (family, document, _, _) in bounded_root_family_stationxmls() {
+            let (unit, order) = match family {
+                "0/4" => (PhysicalUnit::MetresPerSecondSquared, 2),
+                "2/4" => (PhysicalUnit::MetresPerSecond, 1),
+                _ => continue,
+            };
+            let snapshot = admitted_response(&document)?;
+            let response = snapshot.catalog().epochs()[0]
+                .instrument_response()
+                .ok_or("missing fixture response")?;
+            let analyzer = CausalResponseCorrectionAnalyzer::development_displacement(
+                test_config()?,
+                ResponseCorrectionProfile::CompensatedAnchorV5,
+            )?;
+            let original = CausalResponseCorrectionDesign::for_response_with_profile(
+                analyzer.config(),
+                100.0,
+                1.0,
+                response,
+                ResponseCorrectionProfile::CompensatedAnchorV5,
+            )
+            .map_err(|reason| format!("original fixture rejected: {reason:?}"))?;
+            let converted = original
+                .clone()
+                .into_development_displacement(unit)
+                .map_err(|reason| format!("displacement fixture rejected: {reason:?}"))?;
+            assert_eq!(
+                converted.minimum_startup_samples,
+                DEVELOPMENT_DISPLACEMENT_WARMUP_SAMPLES
+            );
+            let before = original.implementation.sections();
+            let after = converted.implementation.sections();
+            assert_eq!(before.len(), after.len());
+            for (original, converted) in before.iter().zip(&after) {
+                assert_eq!(original.a0.to_bits(), converted.a0.to_bits());
+                assert_eq!(original.a1.to_bits(), converted.a1.to_bits());
+                assert_eq!(original.a2.to_bits(), converted.a2.to_bits());
+            }
+            assert_close(converted.response_at(0.0)?.magnitude, 0.0, 0.0);
+            for frequency in [0.075, 0.2, 1.0, 3.0, 20.0] {
+                let input = original.response_at(frequency)?;
+                let output = converted.response_at(frequency)?;
+                let trapezoidal =
+                    (200.0 * (std::f64::consts::PI * frequency / 100.0).tan()).powi(-order);
+                assert_close(output.magnitude / input.magnitude, trapezoidal, 1.0e-9);
+                let phase = output.phase_radians - input.phase_radians
+                    + std::f64::consts::FRAC_PI_2 * f64::from(order);
+                assert_close(phase.sin(), 0.0, 1.0e-9);
+                assert!(phase.cos() > 0.0);
+            }
+            if order == 1 {
+                assert!(matches!(
+                    original.into_development_displacement(PhysicalUnit::MetresPerSecondSquared),
+                    Err(
+                        ResponseCorrectionUnavailableReason::InsufficientDisplacementDcZeros {
+                            observed: 2,
+                            required: 3
+                        }
+                    )
+                ));
+            }
+            tested += 1;
+        }
+        assert_eq!(tested, 2);
+        Ok(())
     }
 
     fn full_response_streaming_check(

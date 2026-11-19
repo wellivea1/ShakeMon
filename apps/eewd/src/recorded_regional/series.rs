@@ -45,6 +45,8 @@ enum IndexEntry {
         #[serde(default)]
         native_station_diagnostics: bool,
         #[serde(default)]
+        native_station_displacement: bool,
+        #[serde(default)]
         native_station_assembly: Option<Box<PhysicalAssembly>>,
         #[serde(default)]
         qualified_vertical_counts: super::vertical_counts::Selection,
@@ -141,6 +143,7 @@ pub fn run_series_from_reader(
         minimum_free_bytes,
         allow_cold_failover,
         native_station_diagnostics,
+        native_station_displacement,
         native_station_assembly,
         qualified_vertical_counts,
         native_source,
@@ -159,6 +162,11 @@ pub fn run_series_from_reader(
     ensure!(
         maximum_segments > 0 && maximum_output_bytes > 0,
         "recorded series requires positive output bounds"
+    );
+    ensure!(
+        !native_station_displacement
+            || (native_station_assembly.is_some() && native_station_diagnostics),
+        "recorded displacement requires declared physical triplets and station diagnostics"
     );
     let count_selection = qualified_vertical_counts.resolve()?;
     ensure!(
@@ -277,6 +285,9 @@ pub fn run_series_from_reader(
                     if native_station_diagnostics {
                         new_host.runtime.enable_frame_observations();
                     }
+                    if native_station_displacement {
+                        new_host.runtime.enable_displacement_observations()?;
+                    }
                     if let Some(selection) = &native_station_motion {
                         new_host
                             .runtime
@@ -390,6 +401,13 @@ pub fn run_series_from_reader(
                 }
                 if native_station_diagnostics {
                     header["native_station_diagnostics"] = json!(true);
+                }
+                if native_station_displacement {
+                    header["native_station_displacement"] = json!({
+                        "method": eew_core::DEVELOPMENT_DISPLACEMENT_IDENTITY,
+                        "warmup_nanos": eew_core::DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS,
+                        "warning_capability": false,
+                    });
                 }
                 if let Some(source) = &host.source {
                     header["native_source"] = source.declaration().clone();
@@ -526,6 +544,9 @@ pub fn run_series_from_reader(
                 }
                 if native_station_diagnostics {
                     summary["native_station_diagnostics"] = json!(true);
+                }
+                if native_station_displacement {
+                    summary["native_station_displacement"] = json!(true);
                 }
                 if let Some(selection) = &native_station_motion {
                     summary["native_station_motion"] = json!({"authority":selection.authority});

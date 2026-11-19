@@ -298,6 +298,13 @@ impl RegionalStationRuntime {
         }
     }
 
+    pub(crate) fn enable_displacement_observations(&mut self) -> Result<()> {
+        for station in self.stations.values_mut() {
+            station.processor.enable_displacement_observations()?;
+        }
+        Ok(())
+    }
+
     /// Select independently observed motion once for a fresh recorded series.
     pub fn enable_recorded_motion(
         &mut self,
