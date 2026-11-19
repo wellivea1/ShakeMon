@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use eew_capture::CaptureReceipt;
 use eew_domain::{
     ContentHash, EndpointId, MonotonicTimestamp, ProviderId, TransportSessionId, UtcTimestamp,
 };
@@ -20,7 +21,7 @@ use thiserror::Error;
 use crate::sample_grid::{GridSampleRate, SampleGrid, SampleSpan, WindowIndex};
 use crate::{
     MAX_SAMPLE_RATE_RELATIVE_ERROR, NonPhysicalReason, NormalizedWaveformRecord,
-    PhysicalSampleState, PhysicalUnit, WaveformNormalizationSummary,
+    PhysicalSampleState, PhysicalUnit, VerifiedCaptureHandoff, WaveformNormalizationSummary,
     normalization::sample_rates_match,
 };
 
@@ -704,6 +705,16 @@ struct StreamContinuityState {
     response_sha256: Option<ContentHash>,
     sample_rate_hz: f64,
     transport_session: TransportSessionId,
+    last_verified_capture: Option<Arc<CaptureReceipt>>,
+}
+
+struct ChannelContinuity {
+    sample_continuity: SampleContinuity,
+    metadata_continuity: MetadataContinuity,
+    response_continuity: ResponseContinuity,
+    rate_continuity: RateContinuity,
+    session_continuity: SessionContinuity,
+    verified_capture_handoff: Option<VerifiedCaptureHandoff>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1025,6 +1036,8 @@ pub struct ComponentSliceBoundarySummary {
     pub response_continuity: ResponseContinuity,
     pub rate_continuity: RateContinuity,
     pub session_continuity: SessionContinuity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_capture_handoff: Option<VerifiedCaptureHandoff>,
     pub encoding_changed: bool,
     pub processing_reset_required: bool,
 }
@@ -1208,6 +1221,19 @@ pub enum ComponentQualityReason {
     },
 }
 
+pub(crate) fn component_grid_rate(
+    observed_hz: f64,
+) -> Result<GridSampleRate, ComponentAssemblyError> {
+    let rounded = observed_hz.round();
+    if !observed_hz.is_finite() || (observed_hz - rounded).abs() > 1e-9 || rounded <= 0.0 {
+        return Err(ComponentAssemblyError::UnsupportedSampleRate { observed_hz });
+    }
+    let hertz = integral_hertz(rounded)
+        .ok_or(ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
+    GridSampleRate::new(hertz)
+        .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })
+}
+
 /// A whole-number sample rate as an integer, or `None` if it will not fit.
 ///
 /// The caller has already established that the value is finite, positive and
@@ -1270,6 +1296,8 @@ pub struct ComponentRecordSummary {
     pub response_continuity: ResponseContinuity,
     pub rate_continuity: RateContinuity,
     pub session_continuity: SessionContinuity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_capture_handoff: Option<VerifiedCaptureHandoff>,
     pub processing: ComponentChannelProcessingSummary,
 }
 
@@ -2037,14 +2065,7 @@ impl ComponentAssembler {
     ) -> Result<(SampleGrid, Vec<crate::sample_grid::WindowCoverage>), ComponentAssemblyError> {
         let admitted = record.admitted_miniseed();
         let observed_hz = admitted.effective_sample_rate_hz();
-        let rounded = observed_hz.round();
-        if !observed_hz.is_finite() || (observed_hz - rounded).abs() > 1e-9 || rounded <= 0.0 {
-            return Err(ComponentAssemblyError::UnsupportedSampleRate { observed_hz });
-        }
-        let hertz = integral_hertz(rounded)
-            .ok_or(ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
-        let rate = GridSampleRate::new(hertz)
-            .map_err(|_| ComponentAssemblyError::UnsupportedSampleRate { observed_hz })?;
+        let rate = component_grid_rate(observed_hz)?;
 
         let start = admitted.start_time_utc();
         let grid = SampleGrid::anchored_at(start, rate);
@@ -2760,6 +2781,11 @@ fn build_channel_processing<'a>(
         let encoding_changed =
             previous.admitted_miniseed().encoding() != current.admitted_miniseed().encoding();
         let previous_id = previous.input_record_id().to_owned();
+        let verified_capture_handoff = handoff_for(
+            previous.verified_seedlink_capture().map(Arc::as_ref),
+            current,
+            &sample_continuity,
+        );
         let current_id = current.input_record_id().to_owned();
 
         if let SampleContinuity::Gap { duration_nanos, .. } = sample_continuity {
@@ -2800,7 +2826,10 @@ fn build_channel_processing<'a>(
                 },
             );
         }
-        if matches!(session_continuity, SessionContinuity::Changed { .. }) {
+        let unresolved_session_change =
+            matches!(session_continuity, SessionContinuity::Changed { .. })
+                && verified_capture_handoff.is_none();
+        if unresolved_session_change {
             reset_reasons.push(
                 ComponentProcessingResetReason::TransportSessionTransitionInsideWindow {
                     previous_capture_record_id: previous_id.clone(),
@@ -2820,7 +2849,7 @@ fn build_channel_processing<'a>(
             || !matches!(metadata_continuity, MetadataContinuity::Unchanged)
             || !matches!(response_continuity, ResponseContinuity::Unchanged)
             || !matches!(rate_continuity, RateContinuity::Unchanged)
-            || !matches!(session_continuity, SessionContinuity::Unchanged)
+            || unresolved_session_change
             || encoding_changed;
         within_window_boundaries.push(ComponentSliceBoundarySummary {
             previous_capture_record_id: previous_id,
@@ -2830,6 +2859,7 @@ fn build_channel_processing<'a>(
             response_continuity,
             rate_continuity,
             session_continuity,
+            verified_capture_handoff,
             encoding_changed,
             processing_reset_required,
         });
@@ -2939,6 +2969,24 @@ fn session_relation(
     }
 }
 
+fn handoff_for(
+    previous_capture: Option<&CaptureReceipt>,
+    current: &NormalizedWaveformRecord,
+    sample_continuity: &SampleContinuity,
+) -> Option<VerifiedCaptureHandoff> {
+    if !matches!(
+        sample_continuity,
+        SampleContinuity::Contiguous | SampleContinuity::ContiguousWithinPrecision { .. }
+    ) {
+        return None;
+    }
+    let previous = previous_capture?;
+    current
+        .verified_capture_handoff()
+        .filter(|proof| proof.matches_previous_capture(previous))
+        .cloned()
+}
+
 impl ComponentAssembler {
     fn assemble_window(
         &mut self,
@@ -3032,13 +3080,14 @@ impl ComponentAssembler {
             // The existing fields describe the boundary from the preceding
             // emitted window to this one. Every additional boundary inside this
             // window is retained separately in `processing` above.
-            let (
+            let ChannelContinuity {
                 sample_continuity,
                 metadata_continuity,
                 response_continuity,
                 rate_continuity,
                 session_continuity,
-            ) = self.continuity_for(
+                verified_capture_handoff,
+            } = self.continuity_for(
                 &representative,
                 last_record,
                 window_start_utc,
@@ -3072,6 +3121,7 @@ impl ComponentAssembler {
                 response_continuity,
                 rate_continuity,
                 session_continuity,
+                verified_capture_handoff,
                 processing: processing.clone(),
             });
             channels.push(ComponentChannelWindow {
@@ -3135,16 +3185,7 @@ impl ComponentAssembler {
         window_end_exclusive: UtcTimestamp,
         timing_precision: TimingPrecision,
         update: bool,
-    ) -> Result<
-        (
-            SampleContinuity,
-            MetadataContinuity,
-            ResponseContinuity,
-            RateContinuity,
-            SessionContinuity,
-        ),
-        ComponentAssemblyError,
-    > {
+    ) -> Result<ChannelContinuity, ComponentAssemblyError> {
         let key = stream_key(first_record);
         let start = window_start;
         let end = window_end_exclusive;
@@ -3197,15 +3238,28 @@ impl ComponentAssembler {
                     current: first_session.as_str().to_owned(),
                 }
             };
-            (sample, metadata, response, rate_state, session_state)
+            let handoff = handoff_for(
+                previous.last_verified_capture.as_deref(),
+                first_record,
+                &sample,
+            );
+            ChannelContinuity {
+                sample_continuity: sample,
+                metadata_continuity: metadata,
+                response_continuity: response,
+                rate_continuity: rate_state,
+                session_continuity: session_state,
+                verified_capture_handoff: handoff,
+            }
         } else {
-            (
-                SampleContinuity::FirstObserved,
-                MetadataContinuity::FirstObserved,
-                ResponseContinuity::FirstObserved,
-                RateContinuity::FirstObserved,
-                SessionContinuity::FirstObserved,
-            )
+            ChannelContinuity {
+                sample_continuity: SampleContinuity::FirstObserved,
+                metadata_continuity: MetadataContinuity::FirstObserved,
+                response_continuity: ResponseContinuity::FirstObserved,
+                rate_continuity: RateContinuity::FirstObserved,
+                session_continuity: SessionContinuity::FirstObserved,
+                verified_capture_handoff: None,
+            }
         };
         let should_update = update
             && self
@@ -3224,6 +3278,7 @@ impl ComponentAssembler {
                     response_sha256: tail_epoch.response_sha256(),
                     sample_rate_hz: last_record.admitted_miniseed().effective_sample_rate_hz(),
                     transport_session: last_record.raw_transport().identity().session().clone(),
+                    last_verified_capture: last_record.verified_seedlink_capture().cloned(),
                 },
             );
         }
@@ -3588,6 +3643,7 @@ fn evaluate_continuity(
             ref previous,
             ref current,
         } = component.session_continuity
+            && component.verified_capture_handoff.is_none()
         {
             reasons.push(ComponentQualityReason::TransportSessionTransition {
                 canonical_source: source,

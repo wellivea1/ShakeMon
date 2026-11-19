@@ -7,31 +7,32 @@
 
 use std::{collections::BTreeMap, error::Error, sync::Arc};
 
-use eew_capture::{CaptureWriter, FilesystemCaptureStorage};
+use eew_capture::{CaptureWriter, FilesystemCaptureStorage, verify_manifest_file};
 
 use eew_domain::{
-    DurationNanos, EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp,
-    TransportSessionId, UtcTimestamp,
+    DurationNanos, EndpointId, MonotonicTimestamp, ProviderId, RawTransportRecord,
+    ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
 };
 use eew_ingest::{
-    AdmittedStationXmlSnapshot, MiniSeedLimits, StationXmlLimits, StationXmlSnapshotProvenance,
-    TimingPrecisionBasis, admit_stationxml,
+    AdmittedStationXmlSnapshot, MiniSeedLimits, SeedLinkProtocol, StationXmlLimits,
+    StationXmlSnapshotProvenance, TimingPrecisionBasis, admit_stationxml,
 };
 
 use crate::{
-    ArchiveOrigin, CanonicalOrientationConfig, CanonicalZneVector, CausalArchiveReplayLimits,
-    CausalResamplingConfig, Clock, ComponentAssemblyConfig, ComponentCoherenceConfig,
-    ComponentCoherenceContinuity, ComponentInputDisposition, ComponentRole, DetectorInputFrame,
-    DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError,
-    DetectorInputTimingError, ExpectedStream, ExpectedStreamIdentity, ExpectedStreamRegistry,
-    HealthContinuity, HealthResetReason, ManualClock, NormalizedWaveformRecord, PhysicalUnit,
-    ResamplingContinuity, ResamplingResetReason, ResponseCorrectionContinuity,
-    ResponseCorrectionProfile, ResponseCorrectionResetReason, SampleContinuity, SessionContinuity,
-    WaveformHealthConfig,
+    ArchiveOrigin, CanonicalOrientationConfig, CanonicalZneVector, CaptureHandoffRefusal,
+    CausalArchiveReplayLimits, CausalResamplingConfig, Clock, ComponentAssemblyConfig,
+    ComponentCoherenceConfig, ComponentCoherenceContinuity, ComponentInputDisposition,
+    ComponentRole, DetectorInputFrame, DetectorInputPipeline, DetectorInputPipelineConfig,
+    DetectorInputPipelineError, DetectorInputTimingError, ExpectedStream, ExpectedStreamIdentity,
+    ExpectedStreamRegistry, HealthContinuity, HealthResetReason, ManualClock,
+    NormalizedWaveformRecord, PhysicalUnit, ResamplingContinuity, ResamplingResetReason,
+    ResponseCorrectionContinuity, ResponseCorrectionProfile, ResponseCorrectionResetReason,
+    SampleContinuity, SessionContinuity, WaveformHealthConfig,
     chain_invariance_tests::{
         CHANNELS, filter_config, normalized_record, snapshot, source_waveform,
     },
-    normalize_archive_record, plan_causal_archive_replay, run_coverage_watermark_replay,
+    normalize_archive_record, normalize_verified_seedlink_capture, plan_causal_archive_replay,
+    run_coverage_watermark_replay,
 };
 
 #[derive(Clone, Debug)]
@@ -663,6 +664,224 @@ fn transport_session_reset_is_provenance_only_and_explicit() -> Result<(), Box<d
     );
     assert!(all_channels_have_session_reset_without_timing_fault(
         station_frames[2]
+    ));
+    Ok(())
+}
+
+fn verify_test_seedlink_inputs(
+    metadata: &AdmittedStationXmlSnapshot,
+    inputs: &[Arc<NormalizedWaveformRecord>],
+) -> Result<Vec<Arc<NormalizedWaveformRecord>>, Box<dyn Error>> {
+    let temporary = tempfile::tempdir()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(temporary.path())?);
+    let writer = CaptureWriter::new(storage.clone());
+    let mut verified_inputs = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let waveform = input.admitted_miniseed();
+        let station = format!(
+            "{}_{}",
+            waveform.source().network(),
+            waveform.source().station()
+        );
+        let mut bytes = b"SE3D".to_vec();
+        bytes.extend_from_slice(&u32::try_from(waveform.raw_record().len())?.to_le_bytes());
+        bytes.extend_from_slice(
+            &input
+                .raw_transport()
+                .identity()
+                .sequence()
+                .get()
+                .to_le_bytes(),
+        );
+        bytes.push(u8::try_from(station.len())?);
+        bytes.extend_from_slice(station.as_bytes());
+        bytes.extend_from_slice(waveform.raw_record());
+        let raw = RawTransportRecord::new(input.raw_transport().clone(), bytes)?;
+        let receipt = writer.capture(&raw)?;
+        let verified = verify_manifest_file(storage.as_ref(), &receipt.manifest_file)?;
+        verified_inputs.push(Arc::new(normalize_verified_seedlink_capture(
+            &verified,
+            SeedLinkProtocol::V4,
+            &[metadata],
+        )?));
+    }
+    Ok(verified_inputs)
+}
+
+#[test]
+fn verified_capture_handoff_preserves_native_history_and_both_session_ids()
+-> Result<(), Box<dyn Error>> {
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(500);
+
+    for (prior_spans, successor_spans) in [
+        (
+            &[(0, 100), (100, 100), (200, 100)][..],
+            &[(300, 100), (400, 100)][..],
+        ),
+        (
+            &[(0, 100), (100, 100), (200, 50)][..],
+            &[(250, 50), (300, 100), (400, 100)][..],
+        ),
+    ] {
+        let mut spans = prior_spans.to_vec();
+        spans.extend_from_slice(successor_spans);
+        let mut inputs =
+            records_at_spans(&metadata, "CHN01", &waveform, prior_spans, "capture-a", 1)?;
+        inputs.extend(records_at_spans(
+            &metadata,
+            "CHN01",
+            &waveform,
+            successor_spans,
+            "capture-b",
+            100,
+        )?);
+        let mut inputs = verify_test_seedlink_inputs(&metadata, &inputs)?;
+        let first_successor = prior_spans.len() * CHANNELS.len();
+        for index in first_successor..first_successor + CHANNELS.len() {
+            let previous = inputs[index - CHANNELS.len()].clone();
+            let current = Arc::make_mut(&mut inputs[index]);
+            let prior_id = previous.input_record_id();
+            let current_summary = current.summary();
+            let proof = current.verify_capture_handoff(&previous)?;
+            assert_eq!(proof.previous_capture_record_id(), prior_id);
+            assert_eq!(current.summary(), current_summary);
+        }
+        let baseline_inputs =
+            records_at_spans(&metadata, "CHN01", &waveform, &spans, "uninterrupted", 1)?;
+        let baseline = run_product(&verify_test_seedlink_inputs(&metadata, &baseline_inputs)?)?;
+        let frames = run_product(&inputs)?;
+        let matched = canonical_run(&frames, "CHN01")?;
+        let continuous = canonical_run(&baseline, "CHN01")?;
+        assert_runs_match(&continuous, &matched, "verified handoff");
+        for (left, right) in continuous.values.iter().zip(&matched.values) {
+            assert_eq!(left.z_up.to_bits(), right.z_up.to_bits());
+            assert_eq!(left.north.to_bits(), right.north.to_bits());
+            assert_eq!(left.east.to_bits(), right.east.to_bits());
+        }
+        assert!(!matched.values.is_empty());
+
+        let observed = station_frames(&frames, "CHN01");
+        let observed_handoff = observed
+            .iter()
+            .flat_map(|frame| {
+                frame
+                    .response_correction()
+                    .summary()
+                    .health_assessed_window
+                    .component_window
+                    .components
+                    .iter()
+            })
+            .filter(|component| {
+                let cross_window = component.verified_capture_handoff.is_some()
+                    && matches!(&component.session_continuity,
+                        SessionContinuity::Changed { previous, current }
+                            if previous == "capture-a" && current == "capture-b");
+                let within_window =
+                    component
+                        .processing
+                        .within_window_boundaries
+                        .iter()
+                        .any(|boundary| {
+                            boundary.verified_capture_handoff.is_some()
+                                && !boundary.processing_reset_required
+                                && matches!(&boundary.session_continuity,
+                            SessionContinuity::Changed { previous, current }
+                                if previous == "capture-a" && current == "capture-b")
+                        });
+                cross_window || within_window
+            })
+            .count();
+        assert_eq!(observed_handoff, CHANNELS.len());
+    }
+    Ok(())
+}
+
+#[test]
+fn capture_handoff_refuses_unverified_or_discontinuous_predecessors() -> Result<(), Box<dyn Error>>
+{
+    let metadata = snapshot("CHN01")?;
+    let waveform = source_waveform(400);
+    let fixtures = [
+        (100, 100, "HHZ", "capture-a"),
+        (0, 100, "HHZ", "capture-a"),
+        (100, 150, "HHZ", "capture-a"),
+        (100, 100, "HHN", "capture-a"),
+        (100, 100, "HHZ", "capture-b"),
+        (200, 100, "HHZ", "capture-b"),
+    ];
+    let mut inputs = Vec::new();
+    for (index, (start, len, channel, session)) in fixtures.into_iter().enumerate() {
+        inputs.push(normalized_record(
+            &metadata,
+            "CHN01",
+            channel,
+            start,
+            &waveform[start..start + len],
+            u64::try_from(index)? + 1,
+            session,
+        )?);
+    }
+    let actual = verify_test_seedlink_inputs(&metadata, &inputs)?;
+    let mut current = actual[5].as_ref().clone();
+    for (prior, expected) in [
+        (&inputs[0], CaptureHandoffRefusal::UnverifiedCapture),
+        (&actual[1], CaptureHandoffRefusal::SampleDiscontinuity),
+        (&actual[2], CaptureHandoffRefusal::SampleDiscontinuity),
+        (&actual[3], CaptureHandoffRefusal::SourceChanged),
+        (&actual[4], CaptureHandoffRefusal::CaptureOrder),
+    ] {
+        assert_eq!(current.verify_capture_handoff(prior), Err(expected));
+        assert!(current.verified_capture_handoff().is_none());
+    }
+    let altered = {
+        let bytes = std::str::from_utf8(metadata.raw_document())?
+            .replace("chain-invariance", "other-fixture");
+        assert_ne!(bytes.as_bytes(), metadata.raw_document());
+        admit_stationxml(
+            bytes.as_bytes(),
+            metadata.provenance().clone(),
+            StationXmlLimits::default(),
+        )?
+    };
+    let altered_previous = verify_test_seedlink_inputs(&altered, &[actual[0].clone()])?;
+    assert_eq!(
+        current.verify_capture_handoff(&altered_previous[0]),
+        Err(CaptureHandoffRefusal::MetadataChanged),
+    );
+    current.verify_capture_handoff(&actual[0])?;
+
+    // A transport identity with different verified manifest bytes cannot
+    // satisfy a proof bound to the actual immutable predecessor.
+    let mut changed_waveform = waveform[100..200].to_vec();
+    changed_waveform[0] += 1;
+    let replacement = normalized_record(
+        &metadata,
+        "CHN01",
+        "HHZ",
+        100,
+        &changed_waveform,
+        1,
+        "capture-a",
+    )?;
+    let replacement = verify_test_seedlink_inputs(&metadata, &[replacement])?.remove(0);
+    assert_eq!(replacement.input_record_id(), actual[0].input_record_id());
+    assert_ne!(
+        replacement.input_payload_sha256(),
+        actual[0].input_payload_sha256()
+    );
+    let frames = run_product(&[replacement, Arc::new(current)])?;
+    let components = &frames[1]
+        .response_correction()
+        .summary()
+        .health_assessed_window
+        .component_window
+        .components;
+    assert!(components[0].verified_capture_handoff.is_none());
+    assert!(matches!(
+        components[0].session_continuity,
+        SessionContinuity::Changed { .. }
     ));
     Ok(())
 }

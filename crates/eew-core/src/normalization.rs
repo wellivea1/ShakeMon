@@ -22,6 +22,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::{CaptureHandoffRefusal, VerifiedCaptureHandoff};
+
 /// Relative numerical tolerance used only to compare two independently parsed
 /// representations of the same declared sample rate.
 pub const MAX_SAMPLE_RATE_RELATIVE_ERROR: f64 = 1.0e-9;
@@ -240,6 +242,7 @@ pub struct NormalizedWaveformRecord {
     admitted_miniseed: AdmittedMiniSeedRecord,
     metadata: JoinedChannelMetadata,
     physical: PhysicalSampleState,
+    verified_capture_handoff: Option<Arc<VerifiedCaptureHandoff>>,
 }
 
 /// One immutable, once-stamped input shared by science and capture admission.
@@ -269,7 +272,10 @@ impl PreparedRawInput {
 
 #[derive(Clone, Debug, PartialEq)]
 enum CaptureBinding {
-    Verified(Arc<CaptureReceipt>),
+    Verified {
+        receipt: Arc<CaptureReceipt>,
+        seedlink_verified: bool,
+    },
     Uncommitted(Arc<CaptureFormatV1ObjectPlan>),
 }
 
@@ -282,6 +288,23 @@ pub enum CaptureStateAtNormalization {
 }
 
 impl NormalizedWaveformRecord {
+    /// Marks the first verified successor record of one channel after the
+    /// caller has checked authority, queue drain and the planned grant boundary.
+    /// The record keeps its original transport identity and capture binding.
+    pub fn verify_capture_handoff(
+        &mut self,
+        previous: &Self,
+    ) -> Result<&VerifiedCaptureHandoff, CaptureHandoffRefusal> {
+        let proof = VerifiedCaptureHandoff::between(previous, self)?;
+        Ok(self.verified_capture_handoff.insert(Arc::new(proof)))
+    }
+
+    /// Evidence for the exact pair of captures examined at a planned handoff.
+    #[must_use]
+    pub fn verified_capture_handoff(&self) -> Option<&VerifiedCaptureHandoff> {
+        self.verified_capture_handoff.as_deref()
+    }
+
     #[must_use]
     pub const fn normalizer_identity(&self) -> &'static str {
         self.normalizer_identity
@@ -295,15 +318,25 @@ impl NormalizedWaveformRecord {
     #[must_use]
     pub fn capture(&self) -> Option<&CaptureReceipt> {
         match &self.capture {
-            CaptureBinding::Verified(receipt) => Some(receipt),
+            CaptureBinding::Verified { receipt, .. } => Some(receipt),
             CaptureBinding::Uncommitted(_) => None,
+        }
+    }
+
+    pub(crate) fn verified_seedlink_capture(&self) -> Option<&Arc<CaptureReceipt>> {
+        match &self.capture {
+            CaptureBinding::Verified {
+                receipt,
+                seedlink_verified: true,
+            } => Some(receipt),
+            _ => None,
         }
     }
 
     #[must_use]
     pub const fn capture_state(&self) -> CaptureStateAtNormalization {
         match &self.capture {
-            CaptureBinding::Verified(_) => CaptureStateAtNormalization::VerifiedCapture,
+            CaptureBinding::Verified { .. } => CaptureStateAtNormalization::VerifiedCapture,
             CaptureBinding::Uncommitted(_) => CaptureStateAtNormalization::UncommittedInputPlan,
         }
     }
@@ -314,7 +347,7 @@ impl NormalizedWaveformRecord {
     #[must_use]
     pub fn input_record_id(&self) -> &str {
         match &self.capture {
-            CaptureBinding::Verified(receipt) => &receipt.record_id,
+            CaptureBinding::Verified { receipt, .. } => &receipt.record_id,
             CaptureBinding::Uncommitted(plan) => plan.record_id(),
         }
     }
@@ -323,7 +356,7 @@ impl NormalizedWaveformRecord {
     #[must_use]
     pub fn input_payload_sha256(&self) -> &str {
         match &self.capture {
-            CaptureBinding::Verified(receipt) => &receipt.payload_sha256,
+            CaptureBinding::Verified { receipt, .. } => &receipt.payload_sha256,
             CaptureBinding::Uncommitted(plan) => plan.payload_sha256(),
         }
     }
@@ -388,16 +421,16 @@ impl NormalizedWaveformRecord {
             transport_arrival_monotonic: self.raw_transport.arrival_monotonic(),
             capture_record_id: self.input_record_id().to_owned(),
             capture_chunk_id: match &self.capture {
-                CaptureBinding::Verified(receipt) => receipt.chunk_id.clone(),
+                CaptureBinding::Verified { receipt, .. } => receipt.chunk_id.clone(),
                 CaptureBinding::Uncommitted(plan) => plan.chunk_id().to_owned(),
             },
             capture_payload_sha256: self.input_payload_sha256().to_owned(),
             capture_manifest_sha256: match &self.capture {
-                CaptureBinding::Verified(receipt) => receipt.manifest_sha256.clone(),
+                CaptureBinding::Verified { receipt, .. } => receipt.manifest_sha256.clone(),
                 CaptureBinding::Uncommitted(plan) => plan.manifest_sha256().to_owned(),
             },
             capture_payload_size_bytes: match &self.capture {
-                CaptureBinding::Verified(receipt) => receipt.payload_size_bytes,
+                CaptureBinding::Verified { receipt, .. } => receipt.payload_size_bytes,
                 CaptureBinding::Uncommitted(plan) => plan.payload_size_bytes(),
             },
             miniseed_payload_sha256: self.admitted_miniseed.raw_sha256().to_hex(),
@@ -684,10 +717,13 @@ pub fn normalize_verified_seedlink_capture(
     snapshots: &[&AdmittedStationXmlSnapshot],
 ) -> Result<NormalizedWaveformRecord, NormalizationError> {
     let admitted = admit_seedlink_input(capture.record(), protocol)?;
-    normalize_admitted_waveform(
+    normalize_with_capture_binding(
         admitted,
         capture.record().metadata().clone(),
-        capture.receipt().clone(),
+        CaptureBinding::Verified {
+            receipt: Arc::new(capture.receipt().clone()),
+            seedlink_verified: true,
+        },
         snapshots,
     )
 }
@@ -798,7 +834,10 @@ pub(crate) fn normalize_admitted_waveform(
     normalize_with_capture_binding(
         admitted,
         raw_transport,
-        CaptureBinding::Verified(Arc::new(capture)),
+        CaptureBinding::Verified {
+            receipt: Arc::new(capture),
+            seedlink_verified: false,
+        },
         snapshots,
     )
 }
@@ -830,6 +869,7 @@ fn normalize_with_capture_binding(
             epoch: epoch.clone(),
         },
         physical,
+        verified_capture_handoff: None,
     })
 }
 
