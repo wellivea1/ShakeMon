@@ -239,7 +239,10 @@ Set `"native_station_displacement_startup": "response_qualified"` with this
 option to qualify startup for each fused response. The daemon selects the first
 whole second between 30 and 105 seconds that meets the existing impulse-tail
 and guard limits. Its journal records the selected method and each channel's
-required history. The fixed 105-second policy remains the default.
+required history. Both startup policies exclude a short outlier run from the
+peak while it is pending confirmation at frame completion. When present,
+`peak_end_exclusive_sample_index` bounds that peak's input in addition to the
+filter's `valid_from_sample_index`. The fixed 105-second policy is the default.
 
 ### Native source diagnostics
 
