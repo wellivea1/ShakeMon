@@ -3652,8 +3652,11 @@ async fn regional_source_reoffers_unchanged_receiver_epochs_after_saturation()
             for (left, right) in left.iter().zip(right) {
                 tokio::try_join!(first.write_all(left), second.write_all(right))?;
                 sent += 2;
-                progress.wait(&station_journal, sent).await?;
+                if batch != INITIAL_SECONDS {
+                    progress.wait(&station_journal, sent).await?;
+                }
             }
+            progress.wait(&station_journal, sent).await?;
         }
         assert_eq!(sent, 342);
         stop.send_replace(true);

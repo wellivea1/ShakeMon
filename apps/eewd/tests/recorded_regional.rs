@@ -1599,7 +1599,7 @@ fn regional_source_recovers_after_all_receiver_entries_are_recent() -> Result<()
                         assert!(refused_epoch.replace(epoch).is_none());
                     }
                     None => {}
-                    other => panic!("unexpected receiver transition {other:?}"),
+                    other => return Err(format!("unexpected receiver transition {other:?}").into()),
                 }
             }
         }
