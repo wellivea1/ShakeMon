@@ -2940,6 +2940,165 @@ async fn verified_physical_triplet_releases_complete_input_and_expires_during_so
 }
 
 #[tokio::test]
+async fn registered_vertical_count_history_crosses_only_proved_capture_handoffs()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    for verified_handoff in [false, true] {
+        let root = TempDir::new()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let path = descriptor(root.path(), listener.local_addr()?.port(), 1)?;
+        let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        config["format"] = json!("mini_seed2");
+        config["connections"]
+            .as_array_mut()
+            .ok_or("connections")?
+            .truncate(1);
+        config["connections"][0]["profiles"]
+            .as_array_mut()
+            .ok_or("profiles")?
+            .truncate(1);
+        config["stations"] = json!([{"network":"CI","station":"PASC","selected_connection":"a"}]);
+        let profile = &mut config["connections"][0]["profiles"][0];
+        let profile_path = profile["path"].as_str().ok_or("profile path")?;
+        let profile_text = fs::read_to_string(profile_path)?
+            .replace("network = \"XF\"", "network = \"CI\"")
+            .replace("station = \"REG01\"", "station = \"PASC\"")
+            .replace("max_records = 18", "max_records = 6")
+            .replace("max_duration_millis = 5000", "max_duration_millis = 15000");
+        fs::write(profile_path, &profile_text)?;
+        profile["sha256"] = json!(format!("{:x}", Sha256::digest(profile_text.as_bytes())));
+        let metadata = &mut config["metadata"][0];
+        let xml_path = metadata["path"].as_str().ok_or("StationXML path")?;
+        let xml = fs::read_to_string(xml_path)?
+            .replace("Network code=\"XF\"", "Network code=\"CI\"")
+            .replace("Station code=\"REG01\"", "Station code=\"PASC\"");
+        fs::write(xml_path, &xml)?;
+        metadata["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
+
+        let source = "FDSN:CI_PASC_00_H_H_Z";
+        if verified_handoff {
+            config["verified_capture_handoff_wait_millis"] = json!(4300);
+        }
+        config["verified_vertical_counts"] = json!({
+            "sources":[source],
+            "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":5_000_000_000_u64},
+        });
+        config["verified_station_assembly"] = json!({
+            "maximum_wait_nanos": 5_000_000_000_u64,
+            "release":"complete_triplet_or_deadline",
+            "triplets":[["FDSN:CI_PASC_00_H_H_E","FDSN:CI_PASC_00_H_H_N",source]],
+        });
+        fs::write(&path, serde_json::to_vec(&config)?)?;
+        attach_capture_successor(&path, 0, None)?;
+
+        let mut packets = Vec::new();
+        for second in 0..3_u8 {
+            for channel in CHANNELS {
+                packets.push(regional_fixture::qualified_count_packet(
+                    channel,
+                    second,
+                    u64::try_from(packets.len())? + 1,
+                )?);
+            }
+        }
+        packets.push(regional_fixture::qualified_count_packet("HHZ", 3, 10)?);
+        let peer = tokio::spawn(async move {
+            for cohort in [&packets[..6], &packets[6..]] {
+                let (mut flow, _) = listener.accept().await?;
+                negotiate(&mut flow).await?;
+                for wire in cohort {
+                    flow.write_all(wire).await?;
+                }
+                assert_eq!(flow.read(&mut [0]).await?, 0);
+            }
+            Ok::<_, PeerError>(())
+        });
+        let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+        let (_stop, shutdown) = watch::channel(false);
+        let result = tokio::time::timeout(
+            Duration::from_secs(25),
+            eewd::development_regional::run_selected(
+                &path,
+                &context,
+                producer()?,
+                Arc::new(SystemClock::new()),
+                shutdown,
+                true,
+            ),
+        )
+        .await??;
+        peer.await?.map_err(|error| error.to_string())?;
+        assert_eq!(result["status"], "stopped", "{result}");
+        assert_eq!(result["capture_successors_complete"], true);
+
+        let rows = fs::read_to_string(root.path().join("runs/a/regional.jsonl"))?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let input_frames: Vec<_> = rows
+            .iter()
+            .filter(|row| row["record_type"] == "qualified_vertical_count_update")
+            .flat_map(|row| row["update"]["frames"].as_array().into_iter().flatten())
+            .collect();
+        assert_eq!(input_frames.len(), 4);
+        let before = &input_frames[1]["input"];
+        let after = &input_frames[2]["input"];
+        assert_ne!(
+            before["basis"]["waveform_session_id"],
+            after["basis"]["waveform_session_id"]
+        );
+        assert_eq!(
+            before["output_end_exclusive_utc"],
+            after["output_start_utc"]
+        );
+        assert!(result["stations"][0]["qualified_vertical_counts"]["failure"].is_null());
+        if verified_handoff {
+            let proof = &after["verified_capture_handoff"];
+            assert!(proof.is_object(), "{after:#}");
+            assert_eq!(
+                proof["previous_capture_record_id"],
+                before["source_ownership"]["capture_record_id"]
+            );
+            assert_eq!(
+                proof["current_capture_record_id"],
+                after["source_ownership"]["capture_record_id"]
+            );
+            assert_eq!(
+                after["pipeline_identity"],
+                eew_core::QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY
+            );
+            assert_eq!(after["continuity"]["state"], "continuous");
+            assert_eq!(
+                before["validity"]["samples_after_frame"],
+                after["validity"]["samples_before_frame"]
+            );
+            assert_eq!(
+                before["basis"]["first_sample_anchor"],
+                after["basis"]["first_sample_anchor"]
+            );
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row["record_type"] == "qualified_vertical_count_handoff_reset")
+            );
+        } else {
+            assert!(after.get("verified_capture_handoff").is_none());
+            assert_eq!(
+                after["pipeline_identity"],
+                eew_core::QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
+            );
+            assert_eq!(after["validity"]["samples_before_frame"], 0);
+            assert_ne!(
+                before["basis"]["first_sample_anchor"],
+                after["basis"]["first_sample_anchor"]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;

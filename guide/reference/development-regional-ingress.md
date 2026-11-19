@@ -624,6 +624,12 @@ records the result and the original proof bindings. Native assembly deadlines
 and product expiry keep using the ordinary processing clock throughout. This
 option verifies recorded sample adjacency in the loopback development mode.
 
+A registered qualified-count lane can carry its filter and first-sample anchor
+when its source is in the proved triplet and its next conditioned sample is
+exactly adjacent to the last sample it processed. The count frame retains the
+original session and capture binding. Missing proof, a sample-time difference,
+or a changed count basis uses the existing reset behavior.
+
 An operator can publish already pinned profile bytes while the daemon runs.
 The successor entry includes a `deferred` registration for its wait and storage limits.
 

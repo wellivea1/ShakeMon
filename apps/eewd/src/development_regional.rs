@@ -2935,7 +2935,17 @@ pub async fn run_with_options(
                         )?)
                     })
                     .transpose()?;
-                vertical_counts::Lane::new(source, producer.clone(), assembly, closed).map(Box::new)
+                let verified_handoffs = grant_handoff
+                    .as_ref()
+                    .is_some_and(|handoff| handoff.selects(source));
+                vertical_counts::Lane::new(
+                    source,
+                    producer.clone(),
+                    assembly,
+                    closed,
+                    verified_handoffs,
+                )
+                .map(Box::new)
             })
             .transpose()?;
         let worker = StationWorker {

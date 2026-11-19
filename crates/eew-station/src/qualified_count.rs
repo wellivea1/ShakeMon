@@ -36,6 +36,8 @@ pub const QUALIFIED_COUNT_ANCHORED_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/qualified-count-frame-to-candidate/2";
 pub const QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/qualified-count-frame-to-candidate/3";
+pub const QUALIFIED_COUNT_HANDOFF_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/4";
 
 /// Caller-owned resource configuration. Scientific detector configuration is
 /// still supplied by the detector factory and carries its own identity and
@@ -47,6 +49,8 @@ pub struct QualifiedCountStationProcessorConfig {
     initialization: QualifiedCountInitialization,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     development_profile97: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    verified_regional_handoffs: bool,
 }
 
 impl QualifiedCountStationProcessorConfig {
@@ -61,6 +65,7 @@ impl QualifiedCountStationProcessorConfig {
             max_tracked_streams,
             initialization: QualifiedCountInitialization::ZeroState,
             development_profile97: false,
+            verified_regional_handoffs: false,
         })
     }
 
@@ -70,6 +75,9 @@ impl QualifiedCountStationProcessorConfig {
         initialization: QualifiedCountInitialization,
     ) -> Self {
         self.initialization = initialization;
+        if initialization.is_zero_state() {
+            self.verified_regional_handoffs = false;
+        }
         self
     }
 
@@ -81,8 +89,19 @@ impl QualifiedCountStationProcessorConfig {
         self
     }
 
+    /// Accepts only the anchored regional input with exact capture-handoff checks.
+    #[must_use]
+    pub const fn with_verified_regional_handoffs(mut self) -> Self {
+        self.initialization = QualifiedCountInitialization::FirstSampleAnchor;
+        self.development_profile97 = true;
+        self.verified_regional_handoffs = true;
+        self
+    }
+
     const fn input_pipeline_identity(self) -> &'static str {
-        if self.development_profile97 {
+        if self.verified_regional_handoffs {
+            eew_core::QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY
+        } else if self.development_profile97 {
             eew_core::QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
         } else {
             self.initialization.pipeline_identity()
@@ -90,7 +109,9 @@ impl QualifiedCountStationProcessorConfig {
     }
 
     const fn processor_identity(self) -> &'static str {
-        if self.development_profile97 {
+        if self.verified_regional_handoffs {
+            QUALIFIED_COUNT_HANDOFF_STATION_PROCESSOR_IDENTITY
+        } else if self.development_profile97 {
             QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY
         } else if self.initialization.is_zero_state() {
             QUALIFIED_COUNT_STATION_PROCESSOR_IDENTITY

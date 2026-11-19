@@ -63,6 +63,10 @@ impl StationHandoff {
         }
     }
 
+    pub(super) fn selects(&self, source: &str) -> bool {
+        self.sources.iter().any(|selected| selected == source)
+    }
+
     fn channel_index(&self, record: &NormalizedWaveformRecord) -> Option<usize> {
         let source = record.admitted_miniseed().source().source().canonical();
         self.sources.iter().position(|selected| selected == source)
@@ -326,7 +330,9 @@ impl StationWorker {
                 }
                 return Ok(());
             }
-            if let Some(lane) = &mut self.vertical_counts {
+            if let Some(lane) = &mut self.vertical_counts
+                && !lane.can_carry_handoff_state()
+            {
                 let reset = lane.reset(false);
                 self.journal.emit(json!({
                     "record_type": "qualified_vertical_count_handoff_reset",
