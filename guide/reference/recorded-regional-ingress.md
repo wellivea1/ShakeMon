@@ -216,6 +216,12 @@ consume the same output budget as deliveries. This option observes the
 unselected native methods and leaves their scientific configuration and original
 product envelopes intact.
 
+Channel health combines miniSEED 2 quality flags from records that supply samples
+to the assembled window. A set flag takes precedence over a clear flag. A missing
+miniSEED 2 flag remains unavailable when any contributing record is miniSEED 3
+and none sets the flag. The noise baseline credits only the duration of covered
+samples and excludes faulted windows.
+
 With declared physical triplets and station diagnostics selected, set
 `"native_station_displacement": true` to measure 0.075–20 Hz displacement on
 the native 100 Hz grid. The separate branch uses the admitted instrument
