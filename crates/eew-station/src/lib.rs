@@ -37,6 +37,7 @@
 mod diagnostics;
 pub mod envelope;
 mod qualified_count;
+mod secondary_s;
 
 pub use diagnostics::{
     DeclinedPick, DeferredPick, DetectorObservationRange, DetectorSampleObservation,
@@ -120,6 +121,9 @@ pub struct StationProcessorConfig {
     /// Assess rolling covariance through the last sample scored by the refiner.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub phase_polarization_at_refinement_end: bool,
+    /// Assess optional secondary S proposals during a sustained vertical trigger.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub secondary_s_during_trigger: bool,
 }
 
 impl StationProcessorConfig {
@@ -139,6 +143,7 @@ impl StationProcessorConfig {
             phase_history_window_nanos: None,
             phase_energy_window: None,
             phase_polarization_at_refinement_end: false,
+            secondary_s_during_trigger: false,
         }
     }
 
@@ -166,6 +171,15 @@ impl StationProcessorConfig {
             return Err(StationError::UnusableRefinementConfiguration {
                 detail: "refinement-end polarization requires crossing-aligned refinement"
                     .to_owned(),
+            });
+        }
+        if self.secondary_s_during_trigger
+            && (self.phase_history_window_nanos.is_none()
+                || self.phase_energy_window != Some(refine::WindowPosition::CrossingAligned)
+                || !self.phase_polarization_at_refinement_end)
+        {
+            return Err(StationError::UnusableRefinementConfiguration {
+                detail: "secondary S proposals require bounded phase history, crossing-aligned energy and refinement-end polarization".to_owned(),
             });
         }
         if !(1..=MAX_TRACKED_STATIONS).contains(&self.max_tracked_stations) {
@@ -471,6 +485,7 @@ struct TimedCrossing {
     phase: Phase,
     latest_sample_utc: UtcTimestamp,
     first_crossing_utc: UtcTimestamp,
+    secondary_s: bool,
 }
 
 /// Per-sample energy, retained only as far back as refinement can reach.
@@ -625,6 +640,7 @@ struct StationState<D> {
     unit: Option<PhysicalUnit>,
     metadata_epoch: Option<String>,
     history: Option<ArrivalEpisode>,
+    held_s: secondary_s::HeldTrigger,
     pending: Vec<PendingCandidate>,
     last_reset: FrameResetReason,
 }
@@ -946,6 +962,7 @@ where
 
         // Only the intersected valid suffix reaches any scientific state.
         let mut crossings = Vec::new();
+        let mut secondary = Vec::new();
         {
             let station = self
                 .stations
@@ -1014,7 +1031,24 @@ where
                         phase: step.phase,
                         latest_sample_utc: source_time,
                         first_crossing_utc: station.energy.time_at(onset.first_crossing_index)?,
+                        secondary_s: false,
                     });
+                }
+                if self.config.secondary_s_during_trigger
+                    && let Some(proposal) = station.held_s.observe(
+                        &station.energy,
+                        station.refinement.capacities(),
+                        index,
+                        step.phase == Phase::Triggered
+                            && eligibility == Eligibility::Eligible
+                            && station.detector.characteristic_value().is_some(),
+                        &self.config.s_thresholds,
+                        u64::from(rate_hz),
+                    )
+                    && let Some(draft) =
+                        station.assess_secondary_s(proposal, source_time, &self.config)?
+                {
+                    secondary.push(draft);
                 }
                 station.sample_index = station.sample_index.saturating_add(1);
                 bump(&mut self.counters.samples_observed)?;
@@ -1046,6 +1080,31 @@ where
         }
 
         outcome.picks = self.refine_pending(&group, outcome.diagnostics.as_mut())?;
+        for draft in secondary {
+            if outcome
+                .picks
+                .iter()
+                .any(|pick| pick.onset_utc == draft.onset_utc)
+            {
+                continue;
+            }
+            let candidate =
+                self.build_candidate(&group, &stream, frame, draft.crossing, eligibility)?;
+            let witness = PendingCandidate {
+                candidate_id: candidate.candidate_id.clone(),
+                first_crossing_index: draft.crossing.onset.first_crossing_index,
+                first_crossing_utc: draft.crossing.first_crossing_utc,
+                sample_rate_hz: f64::from(rate_hz),
+            };
+            outcome.picks.push(build_pick(
+                &witness,
+                draft.onset_utc,
+                &draft.determination,
+                &self.config.refinement,
+            ));
+            outcome.candidates.push(candidate);
+            bump(&mut self.counters.candidates)?;
+        }
         let completed = clock.now()?;
         if completed.utc.utc() < started.utc.utc() {
             return Err(StationTimingError::UtcBoundaryReversed {
@@ -1132,8 +1191,14 @@ where
         let onset = crossing.onset;
         let phase = crossing.phase;
         let component_summary = frame.component_window().summary();
-        let candidate_id =
+        let mut candidate_id =
             candidate_identity(stream, first_crossing_utc, onset.first_crossing_value)?;
+        if crossing.secondary_s {
+            let mut hasher = Sha256::new();
+            hasher.update(b"eew-station/secondary-s/1\0");
+            hasher.update(candidate_id.as_bytes());
+            candidate_id = format!("{:x}", hasher.finalize());
+        }
 
         let mut reasons = station.detector.eligibility_reasons();
         match component_summary.eligibility {
@@ -1151,12 +1216,22 @@ where
             schema_version: DETECTION_CANDIDATE_SCHEMA.to_owned(),
             candidate_id,
             stream: stream.clone(),
-            detector: DetectorIdentity {
-                detector: station.detector.detector().to_owned(),
-                detector_version: station.detector.detector_version().to_owned(),
-                configuration_sha256: station.configuration_sha256.clone(),
-                threshold_version: station.detector.threshold_version().to_owned(),
-                threshold_basis: Some(station.detector.threshold_basis()),
+            detector: if crossing.secondary_s {
+                DetectorIdentity {
+                    detector: "horizontal-energy-growth-during-vertical-trigger".to_owned(),
+                    detector_version: "eew-station/secondary-s/1".to_owned(),
+                    configuration_sha256: station.configuration_sha256.clone(),
+                    threshold_version: self.config.s_thresholds.version.clone(),
+                    threshold_basis: Some(self.config.s_thresholds.basis),
+                }
+            } else {
+                DetectorIdentity {
+                    detector: station.detector.detector().to_owned(),
+                    detector_version: station.detector.detector_version().to_owned(),
+                    configuration_sha256: station.configuration_sha256.clone(),
+                    threshold_version: station.detector.threshold_version().to_owned(),
+                    threshold_basis: Some(station.detector.threshold_basis()),
+                }
             },
             first_sample_utc,
             latest_sample_utc,
@@ -1420,6 +1495,27 @@ struct Determination {
     threshold_version: String,
 }
 
+impl Determination {
+    fn from_s(
+        config: &StationProcessorConfig,
+        family: PhaseFamily,
+        support: s_pick::Support,
+    ) -> Self {
+        Self {
+            family,
+            picker: s_pick::PICKER,
+            picker_version: s_pick::PICKER_VERSION,
+            refinement: support.refinement,
+            quality: support.quality,
+            polarity: Polarity::NotSupported,
+            evidence: support.evidence,
+            phase_criteria: support.phase_criteria,
+            threshold_basis: config.s_thresholds.basis,
+            threshold_version: config.s_thresholds.version.clone(),
+        }
+    }
+}
+
 /// Asks the P path first, then the S path, and only for the right arrivals.
 ///
 /// The two paths are not alternatives to try until one says yes. The P path
@@ -1491,24 +1587,12 @@ fn determine(
                     });
                 }
             };
-            Ok(Determination {
-                family: if matches!(s, s_pick::Outcome::S(_)) {
-                    PhaseFamily::S
-                } else {
-                    PhaseFamily::Indeterminate
-                },
-                picker: s_pick::PICKER,
-                picker_version: s_pick::PICKER_VERSION,
-                refinement: support.refinement,
-                quality: support.quality,
-                // The S path measures no first motion, and says so rather than
-                // reporting `Undetermined`, which would mean it looked.
-                polarity: Polarity::NotSupported,
-                evidence: support.evidence,
-                phase_criteria: support.phase_criteria,
-                threshold_basis: config.s_thresholds.basis,
-                threshold_version: config.s_thresholds.version.clone(),
-            })
+            let family = if matches!(s, s_pick::Outcome::S(_)) {
+                PhaseFamily::S
+            } else {
+                PhaseFamily::Indeterminate
+            };
+            Ok(Determination::from_s(config, family, support))
         }
         p_pick::Outcome::Rejected(reason) => Err(PickRefusal::P { reason }),
     }
@@ -1646,6 +1730,7 @@ impl<D: CandidateDetector> StationState<D> {
             unit: None,
             metadata_epoch: None,
             history: None,
+            held_s: secondary_s::HeldTrigger::default(),
             pending: Vec::new(),
             last_reset: FrameResetReason::FirstFrame,
         })
@@ -1739,6 +1824,7 @@ impl<D: CandidateDetector> StationState<D> {
         // next arrival is the first one this stream has seen, which is what
         // makes it eligible to be a P again.
         self.history = None;
+        self.held_s = secondary_s::HeldTrigger::default();
         self.last_reset = reason;
     }
 }
