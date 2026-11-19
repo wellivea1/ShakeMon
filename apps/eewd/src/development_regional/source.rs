@@ -8,7 +8,7 @@ use eew_backend::{
     station_motion::MagnitudeWaveformWindow,
 };
 use eew_core::{Clock, ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord};
-use eew_domain::MonotonicTimestamp;
+use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
@@ -94,7 +94,7 @@ pub(super) struct MagnitudeBatch {
 
 #[derive(Clone)]
 pub(super) struct Work {
-    record: Option<Arc<NormalizedWaveformRecord>>,
+    receiver: Option<(Arc<NormalizedWaveformRecord>, Option<UtcTimestamp>)>,
     products: Vec<ProductEnvelope>,
     retirements: Vec<ComponentGroupRetirement>,
     station: SeedLinkStationKey,
@@ -111,7 +111,7 @@ pub(super) enum Reset {
 pub(super) fn offer(
     dispatch: &Dispatch,
     station: &SeedLinkStationKey,
-    record: Option<Arc<NormalizedWaveformRecord>>,
+    receiver: Option<(Arc<NormalizedWaveformRecord>, Option<UtcTimestamp>)>,
     products: &[ProductEnvelope],
     retirements: &[(ComponentGroupRetirement, usize)],
     reset: Option<Reset>,
@@ -126,13 +126,13 @@ pub(super) fn offer(
     if reset.is_some()
         || magnitude.failed
         || !magnitude.windows.is_empty()
-        || record.is_some()
+        || receiver.is_some()
         || !retirements.is_empty()
         || products.clone().next().is_some()
     {
         dispatch.offer(Work {
             station: station.clone(),
-            record,
+            receiver,
             products: products.cloned().collect(),
             retirements: retirements
                 .iter()
@@ -258,15 +258,19 @@ pub(super) struct Source {
 
 impl derived::Input for Work {
     fn accounted_bytes(&self) -> Result<usize> {
-        let record_bytes = self.record.as_ref().map_or(0, |record| {
-            // Overestimate the original and physical sample storage at eight
-            // bytes per value. The StationXML allocation is independently bounded.
-            record
-                .admitted_miniseed()
-                .raw_record()
-                .len()
-                .saturating_add(record.original_samples().len().saturating_mul(16))
-        });
+        let record_bytes = self
+            .receiver
+            .as_ref()
+            .map_or(0, |(record, prior_finalized)| {
+                // Overestimate the original and physical sample storage at eight
+                // bytes per value. The StationXML allocation is independently bounded.
+                record
+                    .admitted_miniseed()
+                    .raw_record()
+                    .len()
+                    .saturating_add(record.original_samples().len().saturating_mul(16))
+                    .saturating_add(prior_finalized.map_or(0, |_| size_of::<UtcTimestamp>()))
+            });
         let magnitude_bytes =
             self.magnitude
                 .windows
@@ -311,12 +315,13 @@ impl derived::Track for Source {
                 .publisher
                 .reset_stations(std::slice::from_ref(&work.station), clock)?);
         }
-        if let Some(record) = &work.record {
+        if let Some((record, prior_finalized)) = &work.receiver {
             ensure!(
                 record.capture().is_some(),
                 "regional source epoch requires verified raw custody"
             );
-            self.publisher.register(record, clock)?;
+            self.publisher
+                .register_with_finalized_progress(record, *prior_finalized, clock)?;
         }
         if work.magnitude.failed {
             self.publisher

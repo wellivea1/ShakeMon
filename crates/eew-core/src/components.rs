@@ -755,6 +755,9 @@ pub struct ComponentInputObservation {
     /// late or duplicate record already has its own disposition.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_prefix: Option<ClosedComponentPrefix>,
+    /// Prior finalized sample start used in this accepted record's lateness check.
+    #[serde(skip)]
+    pub prior_finalized_start_utc: Option<UtcTimestamp>,
 }
 
 /// Why an assembled interval was emitted.
@@ -1831,6 +1834,7 @@ impl ComponentAssembler {
                     record_start_utc,
                     disposition: ComponentInputDisposition::OutsideDeclaredTriplet,
                     closed_prefix: None,
+                    prior_finalized_start_utc: None,
                 },
                 emitted,
             });
@@ -1848,6 +1852,7 @@ impl ComponentAssembler {
                     record_start_utc,
                     disposition: ComponentInputDisposition::Duplicate,
                     closed_prefix: None,
+                    prior_finalized_start_utc: None,
                 },
                 emitted,
             });
@@ -1908,6 +1913,7 @@ impl ComponentAssembler {
                     canonical_source,
                     record_start_utc,
                     closed_prefix: None,
+                    prior_finalized_start_utc: None,
                     disposition: ComponentInputDisposition::Late {
                         finalized_through_start_utc: finalized
                             .map(|window| window.selected_start_utc)
@@ -2049,6 +2055,7 @@ impl ComponentAssembler {
                 record_start_utc,
                 disposition: ComponentInputDisposition::AcceptedPending,
                 closed_prefix,
+                prior_finalized_start_utc: finalized.map(|window| window.selected_start_utc),
             },
             emitted,
         })

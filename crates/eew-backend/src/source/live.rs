@@ -81,6 +81,7 @@ struct Epoch {
     registered: ClockReading,
     normalization: serde_json::Value,
     regional_group: Option<ComponentGroupKey>,
+    outside_finalized_sample_horizon: bool,
 }
 struct Candidate {
     product: ProductEnvelope,
@@ -544,6 +545,17 @@ impl Publisher {
         record: &NormalizedWaveformRecord,
         clock: &dyn Clock,
     ) -> Result<(), crate::BackendError> {
+        self.register_with_finalized_progress(record, None, clock)
+    }
+
+    /// Register an accepted record with the earlier sample cut used by its
+    /// station assembler to reject closed waveform windows.
+    pub fn register_with_finalized_progress(
+        &mut self,
+        record: &NormalizedWaveformRecord,
+        prior_finalized_start_utc: Option<UtcTimestamp>,
+        clock: &dyn Clock,
+    ) -> Result<(), crate::BackendError> {
         if self.disabled {
             return Ok(());
         }
@@ -561,20 +573,56 @@ impl Publisher {
             if existing.regional_group == regional_group {
                 return Ok(());
             }
-        } else if self.epochs.len() >= MAX_EPOCHS {
+        }
+        let registered = clock.now()?;
+        if let Some(group) = &regional_group {
+            self.retire_ended_receiver_epochs(
+                group,
+                prior_finalized_start_utc,
+                registered.utc.utc(),
+            );
+        }
+        if self.epochs.len() >= MAX_EPOCHS && !self.epochs.contains_key(&key) {
             return Err(capacity("live source metadata capacity"));
         }
         self.epochs.insert(
             key,
             Epoch {
                 admitted: epoch.clone(),
-                registered: clock.now()?,
+                registered,
                 normalization: serde_json::to_value(record.summary()).map_err(error)?,
                 regional_group,
+                outside_finalized_sample_horizon: false,
             },
         );
         self.summary.registered_epochs = self.epochs.len();
         Ok(())
+    }
+
+    fn retire_ended_receiver_epochs(
+        &mut self,
+        group: &ComponentGroupKey,
+        prior_finalized_start_utc: Option<UtcTimestamp>,
+        now_utc: UtcTimestamp,
+    ) {
+        let horizon = i128::from(self.summary.config.source.observation_window_nanos);
+        // Host UTC alone cannot retire receiver evidence on a forward step.
+        // Retain the independently finalized sample bound across later arrivals.
+        let oldest_sample_onset =
+            prior_finalized_start_utc.map(|cut| i128::from(cut.unix_nanos()) - horizon);
+        let oldest_host_onset = i128::from(now_utc.unix_nanos()) - horizon;
+        self.epochs.retain(|_, epoch| {
+            let Some(end) = epoch.admitted.end_utc().map(|end| end.unix_nanos()) else {
+                return true;
+            };
+            if epoch.regional_group.as_ref() == Some(group) {
+                epoch.outside_finalized_sample_horizon |=
+                    oldest_sample_onset.is_some_and(|cut| end <= cut);
+            }
+            // Existing candidate and pick witnesses keep their original leases.
+            // A new observation still needs the exact original receiver epoch.
+            !(epoch.outside_finalized_sample_horizon && end <= oldest_host_onset)
+        });
     }
 
     /// Retire receiver context tied to the station's exact closed metadata

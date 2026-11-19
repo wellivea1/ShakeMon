@@ -179,11 +179,17 @@ impl Track {
         let clock = ManualClock::new(reading.utc, reading.monotonic);
         let result = (|| {
             if let Some(record) = record
-                && update.input_observation.as_ref().is_some_and(|item| {
-                    matches!(item.disposition, ComponentInputDisposition::AcceptedPending)
-                })
+                && let Some(input) = &update.input_observation
+                && matches!(
+                    input.disposition,
+                    ComponentInputDisposition::AcceptedPending
+                )
             {
-                self.source.register(record, &clock)?;
+                self.source.register_with_finalized_progress(
+                    record,
+                    input.prior_finalized_start_utc,
+                    &clock,
+                )?;
             }
             self.source
                 .update_station(station, &update.products, &clock)
