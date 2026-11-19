@@ -298,9 +298,26 @@ impl RegionalStationRuntime {
         }
     }
 
-    pub(crate) fn enable_displacement_observations(&mut self) -> Result<()> {
+    pub(crate) fn enable_displacement_observations(
+        &mut self,
+        startup: eew_core::DisplacementStartup,
+    ) -> Result<()> {
         for station in self.stations.values_mut() {
-            station.processor.enable_displacement_observations()?;
+            station
+                .processor
+                .enable_displacement_observations_with_startup(startup)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn enable_prepared_displacement_observations(
+        &mut self,
+        startup: eew_core::DisplacementStartup,
+    ) -> Result<()> {
+        for station in self.stations.values_mut() {
+            station
+                .processor
+                .enable_prepared_displacement_observations(startup)?;
         }
         Ok(())
     }

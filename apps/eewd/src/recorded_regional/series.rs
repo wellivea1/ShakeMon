@@ -47,6 +47,8 @@ enum IndexEntry {
         #[serde(default)]
         native_station_displacement: bool,
         #[serde(default)]
+        native_station_displacement_startup: eew_core::DisplacementStartup,
+        #[serde(default)]
         native_station_assembly: Option<Box<PhysicalAssembly>>,
         #[serde(default)]
         qualified_vertical_counts: super::vertical_counts::Selection,
@@ -144,6 +146,7 @@ pub fn run_series_from_reader(
         allow_cold_failover,
         native_station_diagnostics,
         native_station_displacement,
+        native_station_displacement_startup,
         native_station_assembly,
         qualified_vertical_counts,
         native_source,
@@ -167,6 +170,11 @@ pub fn run_series_from_reader(
         !native_station_displacement
             || (native_station_assembly.is_some() && native_station_diagnostics),
         "recorded displacement requires declared physical triplets and station diagnostics"
+    );
+    ensure!(
+        native_station_displacement
+            || native_station_displacement_startup == eew_core::DisplacementStartup::Fixed,
+        "displacement startup requires selected native displacement"
     );
     let count_selection = qualified_vertical_counts.resolve()?;
     ensure!(
@@ -286,7 +294,9 @@ pub fn run_series_from_reader(
                         new_host.runtime.enable_frame_observations();
                     }
                     if native_station_displacement {
-                        new_host.runtime.enable_displacement_observations()?;
+                        new_host.runtime.enable_displacement_observations(
+                            native_station_displacement_startup,
+                        )?;
                     }
                     if let Some(selection) = &native_station_motion {
                         new_host
@@ -403,11 +413,22 @@ pub fn run_series_from_reader(
                     header["native_station_diagnostics"] = json!(true);
                 }
                 if native_station_displacement {
-                    header["native_station_displacement"] = json!({
-                        "method": eew_core::DEVELOPMENT_DISPLACEMENT_IDENTITY,
-                        "warmup_nanos": eew_core::DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS,
-                        "warning_capability": false,
-                    });
+                    let method = native_station_displacement_startup.identity();
+                    let warmup = eew_core::DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS;
+                    header["native_station_displacement"] =
+                        match native_station_displacement_startup {
+                            eew_core::DisplacementStartup::Fixed => json!({
+                                "method": method,
+                                "warmup_nanos": warmup,
+                                "warning_capability": false,
+                            }),
+                            eew_core::DisplacementStartup::ResponseQualified => json!({
+                                "method": method,
+                                "startup": native_station_displacement_startup,
+                                "maximum_warmup_nanos": warmup,
+                                "warning_capability": false,
+                            }),
+                        };
                 }
                 if let Some(source) = &host.source {
                     header["native_source"] = source.declaration().clone();

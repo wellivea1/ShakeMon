@@ -216,6 +216,12 @@ consume the same output budget as deliveries. This option observes the
 unselected native methods and leaves their scientific configuration and original
 product envelopes intact.
 
+Channel health combines miniSEED 2 quality flags from records that supply samples
+to the assembled window. A set flag takes precedence over a clear flag. A missing
+miniSEED 2 flag remains unavailable when any contributing record is miniSEED 3
+and none sets the flag. The noise baseline credits only the duration of covered
+samples and excludes faulted windows.
+
 With declared physical triplets and station diagnostics selected, set
 `"native_station_displacement": true` to measure 0.075–20 Hz displacement on
 the native 100 Hz grid. The separate branch uses the admitted instrument
@@ -228,6 +234,15 @@ clock, and the valid channel peak in metres. Axes retain their metadata
 orientation. This recorded engineering mode leaves the detector and motion
 products on their existing band. Scientific P-window and magnitude calibration
 remain open.
+
+Set `"native_station_displacement_startup": "response_qualified"` with this
+option to qualify startup for each fused response. The daemon selects the first
+whole second between 30 and 105 seconds that meets the existing impulse-tail
+and guard limits. Its journal records the selected method and each channel's
+required history. Both startup policies exclude a short outlier run from the
+peak while it is pending confirmation at frame completion. When present,
+`peak_end_exclusive_sample_index` bounds that peak's input in addition to the
+filter's `valid_from_sample_index`. The fixed 105-second policy is the default.
 
 ### Native source diagnostics
 

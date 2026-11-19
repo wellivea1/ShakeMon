@@ -1633,6 +1633,22 @@ pub(crate) fn validate_transient(
     minimum_startup_samples: usize,
     requested_startup_samples: usize,
 ) -> Result<(usize, f64, f64), BoundedResponseCorrectionRejection> {
+    validate_transient_in_steps(
+        sections,
+        taps,
+        minimum_startup_samples,
+        requested_startup_samples,
+        requested_startup_samples.saturating_sub(minimum_startup_samples),
+    )
+}
+
+pub(crate) fn validate_transient_in_steps(
+    sections: &[SecondOrderSectionCoefficients],
+    taps: &[f64],
+    minimum_startup_samples: usize,
+    requested_startup_samples: usize,
+    step_samples: usize,
+) -> Result<(usize, f64, f64), BoundedResponseCorrectionRejection> {
     if minimum_startup_samples >= FULL_RESPONSE_TRANSIENT_SAMPLES
         || FULL_RESPONSE_TRANSIENT_GUARD_SAMPLES >= FULL_RESPONSE_TRANSIENT_SAMPLES
     {
@@ -1682,7 +1698,23 @@ pub(crate) fn validate_transient(
         && requested_startup_samples > minimum_startup_samples
         && requested_startup_samples < FULL_RESPONSE_TRANSIENT_SAMPLES
     {
-        startup_samples = requested_startup_samples;
+        let span = requested_startup_samples - minimum_startup_samples;
+        let step = step_samples.max(1);
+        let startup_at =
+            |index: usize| minimum_startup_samples + span.min(index.saturating_mul(step));
+        let mut first = 1;
+        let mut last = span.div_ceil(step);
+        // The absolute impulse mass beyond an index is non-increasing.
+        while first < last {
+            let middle = first + (last - first) / 2;
+            let tail = absolute[startup_at(middle)..].iter().sum::<f64>() / total;
+            if tail <= FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION {
+                last = middle;
+            } else {
+                first = middle + 1;
+            }
+        }
+        startup_samples = startup_at(first);
         tail_fraction = absolute[startup_samples..].iter().sum::<f64>() / total;
     }
     if tail_fraction > FULL_RESPONSE_MAX_TRANSIENT_TAIL_FRACTION

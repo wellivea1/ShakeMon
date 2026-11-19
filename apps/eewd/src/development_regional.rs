@@ -46,9 +46,9 @@ use eew_capture::{
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
-    GroundworkPipeline, MAX_CONFIGURATION_BYTES, SeedLinkCaptureEvent, SeedLinkIngressConnection,
-    ValidatedConfig, ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
-    run_development_regional_seedlink_capture_buffered,
+    GroundworkPipeline, MAX_CONFIGURATION_BYTES, ResponsePreparationCache, SeedLinkCaptureEvent,
+    SeedLinkIngressConnection, ValidatedConfig, ValidatedSeedLinkProvider,
+    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_domain::UtcTimestamp;
@@ -109,6 +109,8 @@ pub struct RegionalConfig {
     #[serde(default)]
     verified_station_diagnostics: bool,
     #[serde(default)]
+    verified_station_displacement: Option<eew_core::DisplacementStartup>,
+    #[serde(default)]
     verified_vertical_counts: Option<vertical_counts::Selection>,
     #[serde(default)]
     verified_journal_encoding: journal_segments::Encoding,
@@ -126,6 +128,15 @@ pub struct RegionalConfig {
     verified_conditional_source_policy: Option<crate::recorded_regional::PolicySelection>,
     #[serde(default)]
     verified_standbys: Vec<failover::Replacement>,
+}
+
+fn displacement_declaration(startup: eew_core::DisplacementStartup) -> Value {
+    json!({
+        "method": startup.identity(),
+        "startup": startup,
+        "response_epoch_preparation": "pinned_before_intake",
+        "warning_capability": false,
+    })
 }
 
 impl RegionalConfig {
@@ -673,6 +684,7 @@ struct StationWorker {
     direct_motion: Option<nowcast::Dispatch>,
     source: Option<source::Dispatch>,
     source_local_magnitude: bool,
+    full_frame_diagnostics: bool,
     offered_receiver_epochs: BTreeMap<String, (eew_domain::ContentHash, eew_domain::ContentHash)>,
     reported_motion_failure: bool,
     checkpoint_progress: Option<Value>,
@@ -730,6 +742,38 @@ impl StationWorker {
         } else {
             progress.clone()
         }
+    }
+
+    fn add_frame_observations(
+        &self,
+        event: &mut Value,
+        frames: &[eew_backend::live_station::StationFrameObservation],
+    ) -> Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        if self.full_frame_diagnostics {
+            event["frame_observations"] = json!(frames);
+        } else {
+            let displacement = frames
+                .iter()
+                .filter_map(|frame| {
+                    frame.displacement.as_ref().map(|observation| {
+                        json!({
+                            "sample_start_utc": frame.components.record_start_utc,
+                            "sample_end_exclusive_utc": frame.components.record_end_exclusive_utc,
+                            "displacement": observation,
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            if displacement.is_empty() {
+                return Ok(());
+            }
+            event["displacement_observations"] = json!(displacement);
+        }
+        event["frame_observations_completed_at"] = json!(self.clock.now()?);
+        Ok(())
     }
 
     fn checkpoint_snapshot(&mut self) -> Option<Value> {
@@ -1204,10 +1248,7 @@ impl StationWorker {
             self.journal.emit(json!({"record_type":"metadata_group_retired","network":self.key.network(),"station":self.key.station(),"closed_progress":retirement,"pending_refinements_discarded":discarded}));
         }
         let mut event = json!({"record_type":"station_delivery", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "normalization":normalization, "generation":self.observed_generation, "processing_started_at":started, "queue_residence_nanos":queue_age, "receipt_to_processing_nanos":receipt_to_processing, "sequence":admission.sequence, "disposition":update.disposition, "failure":update.failure, "products":update.products});
-        if !update.frame_observations.is_empty() {
-            event["frame_observations_completed_at"] = json!(self.clock.now()?);
-            event["frame_observations"] = json!(update.frame_observations);
-        }
+        self.add_frame_observations(&mut event, &update.frame_observations)?;
         if let Some(reading) = update.assembly_started_at {
             event["assembly_started_at"] = json!(reading);
         }
@@ -1311,10 +1352,7 @@ impl StationWorker {
                     if let Some(reading) = update.assembly_started_at {
                         event["assembly_started_at"] = json!(reading);
                     }
-                    if !update.frame_observations.is_empty() {
-                        event["frame_observations_completed_at"] = json!(self.clock.now()?);
-                        event["frame_observations"] = json!(update.frame_observations);
-                    }
+                    self.add_frame_observations(&mut event, &update.frame_observations)?;
                     if let Some(snapshot) = snapshot {
                         event["checkpoint_station"] = snapshot;
                     }
@@ -1744,6 +1782,9 @@ fn prepare(
         if config.verified_station_diagnostics {
             start["verified_station_diagnostics"] = json!(true);
         }
+        if let Some(startup) = config.verified_station_displacement {
+            start["verified_station_displacement"] = displacement_declaration(startup);
+        }
         if options.station_motion {
             start["verified_station_motion"] = json!(true);
         }
@@ -2087,6 +2128,14 @@ pub async fn run_with_options(
             || has_verified_triplets,
         "regional response preparation requires declared physical triplets"
     );
+    ensure!(
+        config.verified_station_displacement.is_none()
+            || (has_verified_triplets
+                && config
+                    .verified_station_response_preparation_utc_nanos
+                    .is_some()),
+        "verified displacement requires declared triplets and pinned response preparation"
+    );
     let projection_interval = config.verified_direct_motion_interval_millis;
     ensure!(
         projection_interval.is_none_or(|millis| {
@@ -2269,8 +2318,14 @@ pub async fn run_with_options(
                 runtime.restore_closed_progress(&key, progress)?;
             }
         }
-        if config.verified_station_diagnostics {
+        let displacement = config
+            .verified_station_displacement
+            .filter(|_| triplets.contains_key(&key));
+        if config.verified_station_diagnostics || displacement.is_some() {
             runtime.enable_frame_observations();
+        }
+        if let Some(startup) = displacement {
+            runtime.enable_prepared_displacement_observations(startup)?;
         }
         if let Some(authority) = &motion_authority {
             runtime.enable_journal_motion(authority, started_at.utc.utc())?;
@@ -2287,11 +2342,13 @@ pub async fn run_with_options(
         if let Some(sample_utc) = config.verified_station_response_preparation_utc_nanos {
             let pinned_snapshots = snapshots.clone();
             let preparation_started_at = clock.now()?;
-            let (prepared, channels) = observe_owned_io(
+            let (prepared, channels, reused_designs) = observe_owned_io(
                 "regional station response preparation",
                 RESPONSE_PREPARATION_TIMEOUT,
                 move || {
                     let mut channels = Vec::new();
+                    // Each declared triplet needs up to three designs per family.
+                    let mut cache = ResponsePreparationCache::new(6 * triplets.len());
                     for (key, selection) in &triplets {
                         channels.extend(
                             runtimes
@@ -2302,10 +2359,11 @@ pub async fn run_with_options(
                                     selection,
                                     &pinned_snapshots,
                                     sample_utc,
+                                    &mut cache,
                                 )?,
                         );
                     }
-                    Ok((runtimes, channels))
+                    Ok((runtimes, channels, cache.reused_designs()))
                 },
             )
             .await?;
@@ -2314,6 +2372,7 @@ pub async fn run_with_options(
                 "sample_utc_nanos": sample_utc,
                 "started_at": preparation_started_at,
                 "completed_at": clock.now()?,
+                "reused_designs": reused_designs,
                 "channels": channels,
             }))
         } else {
@@ -2488,6 +2547,9 @@ pub async fn run_with_options(
     }
     if config.verified_station_diagnostics {
         header["verified_station_diagnostics"] = json!(true);
+    }
+    if let Some(startup) = config.verified_station_displacement {
+        header["verified_station_displacement"] = displacement_declaration(startup);
     }
     if let Some(authority) = &motion_authority {
         header["verified_station_motion"] = json!({"authority":authority,"input":"verified original capture","publication":"station generation and ordered journal acceptance","clock":"finite host UTC and monotonic processing, source accuracy unknown"});
@@ -2713,6 +2775,7 @@ pub async fn run_with_options(
             direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
             source: regional_source.as_ref().map(|run| run.dispatch().clone()),
             source_local_magnitude,
+            full_frame_diagnostics: config.verified_station_diagnostics,
             offered_receiver_epochs: BTreeMap::new(),
             reported_motion_failure: false,
             checkpoint_progress: initial_snapshot
@@ -2879,6 +2942,9 @@ pub async fn run_with_options(
     }
     if config.verified_station_diagnostics {
         result["verified_station_diagnostics"] = json!(true);
+    }
+    if let Some(startup) = config.verified_station_displacement {
+        result["verified_station_displacement"] = displacement_declaration(startup);
     }
     if let Some(mut shadow_result) = shadow_result {
         shadow_result["selection"] = json!(shadow_selection);

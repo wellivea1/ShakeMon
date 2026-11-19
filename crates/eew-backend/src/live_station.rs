@@ -9,7 +9,8 @@ use std::{num::NonZeroU64, sync::Arc};
 
 use eew_core::{
     AssembledComponentWindowSummary, CanonicalOrientationValidity, Clock, ComponentGroupKey,
-    DetectorInputFrame, DetectorInputFrameSummary, DetectorInputPipeline, NormalizedWaveformRecord,
+    DetectorInputFrame, DetectorInputFrameSummary, DetectorInputPipeline, DisplacementStartup,
+    NormalizedWaveformRecord,
 };
 use eew_detect::{baer_kradolfer, recursive_sta_lta};
 use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
@@ -568,6 +569,16 @@ impl DevelopmentStationProcessor {
             .map_err(|error| failed(error.to_string()))
     }
 
+    pub fn prepare_response_with_cache(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+        cache: &mut eew_core::ResponsePreparationCache,
+    ) -> Result<eew_core::ResponseDesignPreparation, crate::BackendError> {
+        self.pipeline
+            .prepare_response_with_cache(epoch, cache)
+            .map_err(|error| failed(error.to_string()))
+    }
+
     pub fn enable_source(
         &mut self,
         bytes: &[u8],
@@ -605,13 +616,58 @@ impl DevelopmentStationProcessor {
 
     /// Enables the experimental native-rate diagnostic for a declared physical triplet.
     pub fn enable_displacement_observations(&mut self) -> Result<(), crate::BackendError> {
+        self.enable_displacement_observations_with_startup(DisplacementStartup::Fixed)
+    }
+
+    /// Selects a response startup policy for the experimental displacement diagnostic.
+    pub fn enable_displacement_observations_with_startup(
+        &mut self,
+        startup: DisplacementStartup,
+    ) -> Result<(), crate::BackendError> {
         if self.declared_triplet {
             self.displacement = Some(
-                displacement::Observer::new(self.pipeline.config())
+                displacement::Observer::new(self.pipeline.config(), startup)
                     .map_err(|error| failed(error.to_string()))?,
             );
         }
         Ok(())
+    }
+
+    /// Enables displacement diagnostics without designing responses in station intake.
+    pub fn enable_prepared_displacement_observations(
+        &mut self,
+        startup: DisplacementStartup,
+    ) -> Result<(), crate::BackendError> {
+        self.enable_displacement_observations_with_startup(startup)?;
+        if let Some(displacement) = &mut self.displacement {
+            displacement.require_prepared_responses();
+        }
+        Ok(())
+    }
+
+    /// Prepares the optional displacement diagnostic for an exact admitted epoch.
+    pub fn prepare_displacement_response(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+    ) -> Result<Option<eew_core::ResponseDesignPreparation>, crate::BackendError> {
+        self.displacement
+            .as_mut()
+            .map(|displacement| displacement.prepare_response(epoch, None))
+            .transpose()
+            .map_err(|error| failed(error.to_string()))
+    }
+
+    /// Shares the design calculation during bounded preparation.
+    pub fn prepare_displacement_response_with_cache(
+        &mut self,
+        epoch: &eew_ingest::AdmittedChannelEpoch,
+        cache: &mut eew_core::ResponsePreparationCache,
+    ) -> Result<Option<eew_core::ResponseDesignPreparation>, crate::BackendError> {
+        self.displacement
+            .as_mut()
+            .map(|displacement| displacement.prepare_response(epoch, Some(cache)))
+            .transpose()
+            .map_err(|error| failed(error.to_string()))
     }
 
     /// Takes observations from the most recent completed frame batch.

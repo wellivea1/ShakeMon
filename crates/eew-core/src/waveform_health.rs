@@ -1,8 +1,8 @@
-//! Bounded causal waveform-health observations over normalized records.
+//! Bounded causal waveform-health observations over assembled channel windows.
 //!
 //! This layer never changes samples. It combines exact miniSEED data-quality
 //! flags, encoding-representable rail contact, exact-value runs, a causal
-//! trailing Hampel-style spike check, and a bounded prior-record digital-noise
+//! trailing Hampel-style spike check, and a bounded prior-window digital-noise
 //! baseline. Every unavailable diagnostic remains explicit.
 
 use std::{
@@ -16,9 +16,10 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
-    AssembledComponentWindow, AssembledComponentWindowSummary, ComponentEligibility,
-    ComponentRecordSummary, MetadataContinuity, NormalizedWaveformRecord, RateContinuity,
-    ResponseContinuity, SampleContinuity, SessionContinuity,
+    AssembledComponentWindow, AssembledComponentWindowSummary, ComponentChannelWindow,
+    ComponentEligibility, ComponentRecordSummary, GridSampleRate, MetadataContinuity,
+    NormalizedWaveformRecord, RateContinuity, ResponseContinuity, SampleContinuity,
+    SessionContinuity,
 };
 
 pub const WAVEFORM_HEALTH_ANALYZER_IDENTITY: &str = "eew-core/causal-waveform-health/2";
@@ -737,8 +738,9 @@ impl WaveformHealthAnalyzer {
         let record = channel
             .representative()
             .ok_or(WaveformHealthError::ComponentCountMismatch)?;
+        let data_quality_flags = data_quality_flags(channel);
         if !channel.continuous_processing_eligible() {
-            return self.unavailable_channel(record, component);
+            return self.unavailable_channel(record, component, data_quality_flags);
         }
         // The channel's counts for this window, concatenated across every
         // record that contributed to it.
@@ -782,7 +784,6 @@ impl WaveformHealthAnalyzer {
         }
         let maximum_spike_samples =
             duration_samples(self.config.spike_max_duration_nanos, sample_rate)?.max(1);
-        let data_quality_flags = data_quality_flags(record);
         let (saturation, clipping, stuck) = rail_and_run_assessments(
             record,
             &window_samples,
@@ -799,7 +800,11 @@ impl WaveformHealthAnalyzer {
             self.config.spike_mad_multiplier,
             discarded_pending,
         )?;
-        let record_duration_nanos = record_duration_nanos(record)?;
+        let rate = GridSampleRate::new(component.processing.timing_basis.sample_rate_hz)
+            .map_err(|_| WaveformHealthError::TimeArithmeticOverflow)?;
+        let covered_nanos =
+            u64::try_from(i64::from(channel.covered_samples()) * rate.period_nanos())
+                .map_err(|_| WaveformHealthError::TimeArithmeticOverflow)?;
         let preliminary_fault = flag_set(data_quality_flags.amplifier_saturation)
             || flag_set(data_quality_flags.digitizer_clipping)
             || flag_set(data_quality_flags.spikes)
@@ -811,7 +816,7 @@ impl WaveformHealthAnalyzer {
         let noise = noise_assessment(
             &window_samples,
             state,
-            record_duration_nanos,
+            covered_nanos,
             preliminary_fault,
             self.config,
         )?;
@@ -862,6 +867,7 @@ impl WaveformHealthAnalyzer {
         &mut self,
         record: &NormalizedWaveformRecord,
         component: &ComponentRecordSummary,
+        data_quality_flags: DataQualityFlagAssessment,
     ) -> Result<ChannelWaveformHealthSummary, WaveformHealthError> {
         let key = stream_key(record);
         let encoding = record.admitted_miniseed().encoding();
@@ -886,7 +892,7 @@ impl WaveformHealthAnalyzer {
                 reason:
                     WaveformHealthUnavailableReason::ComponentContinuousProcessingContractRejected,
             },
-            data_quality_flags: data_quality_flags(record),
+            data_quality_flags,
             saturation: EncodingRailAssessment::Unavailable {
                 reason: RailUnavailableReason::ContinuousComponentInputUnavailable,
             },
@@ -1130,32 +1136,37 @@ fn reset_reason_order(reason: &HealthResetReason) -> u8 {
     }
 }
 
-fn data_quality_flags(record: &NormalizedWaveformRecord) -> DataQualityFlagAssessment {
-    if record.admitted_miniseed().version() == MiniSeedVersion::V3 {
-        return DataQualityFlagAssessment {
-            amplifier_saturation: DataQualityFlagState::UnavailableInMiniSeed3,
-            digitizer_clipping: DataQualityFlagState::UnavailableInMiniSeed3,
-            spikes: DataQualityFlagState::UnavailableInMiniSeed3,
-            questionable_time_tag: DataQualityFlagState::UnavailableInMiniSeed3,
-        };
+fn data_quality_flags(channel: &ComponentChannelWindow) -> DataQualityFlagAssessment {
+    let mut flags = 0;
+    let mut contains_miniseed3 = false;
+    let mut covered_end = 0;
+    for slice in channel.slices() {
+        // Slices are ordered by window index and use first-owner sample placement.
+        let end = u64::from(slice.window_first_index()) + u64::from(slice.count());
+        if end <= covered_end {
+            continue;
+        }
+        covered_end = end;
+        let record = slice.record().admitted_miniseed();
+        match record.version() {
+            MiniSeedVersion::V2 => flags |= record.timing_quality().data_quality_flags,
+            MiniSeedVersion::V3 => contains_miniseed3 = true,
+        }
     }
-    let flags = record
-        .admitted_miniseed()
-        .timing_quality()
-        .data_quality_flags;
+    let flag_state = |mask| {
+        if flags & mask != 0 {
+            DataQualityFlagState::Set
+        } else if contains_miniseed3 {
+            DataQualityFlagState::UnavailableInMiniSeed3
+        } else {
+            DataQualityFlagState::Clear
+        }
+    };
     DataQualityFlagAssessment {
-        amplifier_saturation: flag_state(flags, DQ_AMPLIFIER_SATURATION),
-        digitizer_clipping: flag_state(flags, DQ_DIGITIZER_CLIPPING),
-        spikes: flag_state(flags, DQ_SPIKES),
-        questionable_time_tag: flag_state(flags, DQ_QUESTIONABLE_TIME),
-    }
-}
-
-fn flag_state(flags: u8, mask: u8) -> DataQualityFlagState {
-    if flags & mask == 0 {
-        DataQualityFlagState::Clear
-    } else {
-        DataQualityFlagState::Set
+        amplifier_saturation: flag_state(DQ_AMPLIFIER_SATURATION),
+        digitizer_clipping: flag_state(DQ_DIGITIZER_CLIPPING),
+        spikes: flag_state(DQ_SPIKES),
+        questionable_time_tag: flag_state(DQ_QUESTIONABLE_TIME),
     }
 }
 
@@ -1457,12 +1468,12 @@ fn trailing_mad_ratio(
 fn noise_assessment(
     samples: &MiniSeedSamples,
     state: &mut StreamHealthState,
-    record_duration_nanos: u64,
-    faulted_record: bool,
+    covered_nanos: u64,
+    faulted_window: bool,
     config: WaveformHealthConfig,
 ) -> Result<CausalNoiseState, WaveformHealthError> {
     let feature = sample_standard_deviation(samples)?;
-    if faulted_record {
+    if faulted_window {
         return Ok(CausalNoiseState::Unavailable {
             reason: NoiseUnavailableReason::FaultedRecordExcludedFromBaseline,
         });
@@ -1531,7 +1542,7 @@ fn noise_assessment(
             state,
             NoiseEntry {
                 standard_deviation: stored,
-                duration_nanos: record_duration_nanos,
+                duration_nanos: covered_nanos,
             },
             config.noise_baseline_max_records,
         )?;
@@ -1803,19 +1814,6 @@ const fn level_rank(level: WaveformHealthLevel) -> u8 {
         WaveformHealthLevel::Degraded => 2,
         WaveformHealthLevel::Ineligible => 3,
     }
-}
-
-fn record_duration_nanos(record: &NormalizedWaveformRecord) -> Result<u64, WaveformHealthError> {
-    let start = record.admitted_miniseed().start_time_utc().unix_nanos();
-    let end = record
-        .admitted_miniseed()
-        .expected_next_sample_time_utc()
-        .unix_nanos();
-    u64::try_from(
-        end.checked_sub(start)
-            .ok_or(WaveformHealthError::TimeArithmeticOverflow)?,
-    )
-    .map_err(|_| WaveformHealthError::TimeArithmeticOverflow)
 }
 
 fn duration_samples(duration_nanos: u64, rate_hz: f64) -> Result<usize, WaveformHealthError> {
@@ -2156,6 +2154,140 @@ mod tests {
                 .reasons
                 .contains(&WaveformHealthReason::QuestionableTimeTag)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_health_includes_flags_from_later_sample_owners() -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("FLAGS", &[("HHZ", 100.0)])?;
+        for (first_version, first_flags, saturation, spike_flag) in [
+            (
+                MiniSeedVersion::V2,
+                DQ_AMPLIFIER_SATURATION,
+                DataQualityFlagState::Set,
+                DataQualityFlagState::Clear,
+            ),
+            (
+                MiniSeedVersion::V3,
+                0,
+                DataQualityFlagState::UnavailableInMiniSeed3,
+                DataQualityFlagState::UnavailableInMiniSeed3,
+            ),
+        ] {
+            let first = normalized_record(
+                &metadata,
+                "FLAGS",
+                "HHZ",
+                3,
+                0,
+                100.0,
+                integer_samples(baseline_pattern(50)),
+                1,
+                "session-a",
+                first_version,
+                first_flags,
+            )?;
+            let later = normalized_record(
+                &metadata,
+                "FLAGS",
+                "HHZ",
+                3,
+                500_000_000,
+                100.0,
+                integer_samples(baseline_pattern(50)),
+                2,
+                "session-a",
+                MiniSeedVersion::V2,
+                DQ_DIGITIZER_CLIPPING | DQ_QUESTIONABLE_TIME,
+            )?;
+            let mut assembler = assembler(10)?;
+            assert!(
+                assembler
+                    .ingest(&later, MonotonicTimestamp::from_nanos(1))?
+                    .into_emitted()
+                    .is_empty()
+            );
+            assert!(
+                assembler
+                    .ingest(&first, MonotonicTimestamp::from_nanos(2))?
+                    .into_emitted()
+                    .is_empty()
+            );
+            let windows = assembler.finish()?;
+            assert_eq!(windows.len(), 1);
+            let input = &windows[0];
+            assert!(input.channels()[0].is_complete());
+            assert_eq!(input.channels()[0].slices().len(), 2);
+            assert_eq!(input.channels()[0].representative(), Some(first.as_ref()));
+            let mut analyzer = WaveformHealthAnalyzer::new(test_config(8)?);
+            let summary = analyzer.assess_window(input)?;
+            let channel = &summary.channels[0];
+            assert_eq!(
+                channel.data_quality_flags,
+                DataQualityFlagAssessment {
+                    amplifier_saturation: saturation,
+                    digitizer_clipping: DataQualityFlagState::Set,
+                    spikes: spike_flag,
+                    questionable_time_tag: DataQualityFlagState::Set,
+                }
+            );
+            assert_eq!(
+                channel.detection_recommendation,
+                HealthUseRecommendation::Exclude
+            );
+            assert_eq!(
+                channel.amplitude_recommendation,
+                HealthUseRecommendation::Exclude
+            );
+            assert!(matches!(
+                channel.noise,
+                CausalNoiseState::Unavailable {
+                    reason: NoiseUnavailableReason::FaultedRecordExcludedFromBaseline
+                }
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn waveform_health_credits_only_covered_sample_time_to_noise_warmup()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("COVER", &[("HHZ", 100.0)])?;
+        let record = normalized_record(
+            &metadata,
+            "COVER",
+            "HHZ",
+            3,
+            500_000_000,
+            100.0,
+            integer_samples(baseline_pattern(200)),
+            1,
+            "session-a",
+            MiniSeedVersion::V3,
+            0,
+        )?;
+        let mut assembler = assembler(10)?;
+        let mut windows = assembler
+            .ingest(&record, MonotonicTimestamp::from_nanos(1))?
+            .into_emitted();
+        windows.extend(assembler.finish()?);
+        let mut analyzer = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let mut covered = Vec::new();
+        let mut prior = Vec::new();
+        for window in &windows {
+            covered.push(window.channels()[0].covered_samples());
+            let summary = analyzer.assess_window(window)?;
+            let CausalNoiseState::Warmup {
+                prior_clean_exposure_nanos,
+                ..
+            } = summary.channels[0].noise
+            else {
+                return Err("expected prior clean exposure during noise warmup".into());
+            };
+            prior.push(prior_clean_exposure_nanos);
+        }
+        assert_eq!(covered, [50, 100, 50]);
+        assert_eq!(prior, [0, 500_000_000, 1_500_000_000]);
         Ok(())
     }
 

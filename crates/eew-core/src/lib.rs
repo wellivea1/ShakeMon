@@ -456,11 +456,11 @@ pub use response_correction::{
     CausalResponseCorrectionDesign, CausalResponseCorrectionError,
     CausalResponseCorrectionFrequencyResponse, CausalResponseCorrectionSamples,
     CausalResponseCorrectionStatistics, DEVELOPMENT_DISPLACEMENT_IDENTITY,
-    DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS, InstrumentResponseGridError,
+    DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS, DisplacementStartup, InstrumentResponseGridError,
     MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
     ResponseCorrectionContinuity, ResponseCorrectionImplementation, ResponseCorrectionProfile,
     ResponseCorrectionResetReason, ResponseCorrectionUnavailableReason, ResponseCorrectionValidity,
-    ResponseDesignPreparation, ResponseRoot,
+    ResponseDesignPreparation, ResponsePreparationCache, ResponseRoot,
 };
 pub use rt0_control::{
     MAX_RT0_CONTROL_ARTIFACT_BYTES, MAX_RT0_RAW_OBJECTS, MAX_RT0_RESULT_EVIDENCE_REFERENCES,
