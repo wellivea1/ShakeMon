@@ -302,8 +302,9 @@ recreates the original segments, acknowledgements and cuts.
 At most seven decision ledger segments can serve one publication. The final
 generation is reserved for explicit clock retirement after the producer stops.
 The retirement command verifies and stages the sealed ancestors along with
-the latest published ledger prefix. Station and source state continue on
-their own paths during a live decision ledger continuation.
+the latest published ledger prefix. A publication-wide lock blocks clock
+retirement throughout live rollover, including while the old ledger writer
+is closed. Station and source state continue on their own paths.
 All outputs are experimental diagnostics with warning capability disabled.
 
 ### Replay a stopped policy

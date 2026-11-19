@@ -156,6 +156,7 @@ impl EpochWriter {
 
 struct Worker {
     publication: Publication,
+    _live_writer: std::fs::File,
     epochs: Option<EpochWriter>,
     policy: HostObservedPolicy,
     decisions: Option<BackendDecision>,
@@ -216,6 +217,7 @@ impl Worker {
             epochs,
         } = origin;
         let mut publication = Publication::new(root, DIRECTORY, minimum_free)?;
+        let live_writer = recovery::reserve_live_writer(&publication.root)?;
         let config = publication.retain(original)?;
         ensure!(
             publication.retain(&serde_json::to_vec(policy.profile())?)? == policy.policy_sha256()
@@ -273,6 +275,7 @@ impl Worker {
         let worker = Worker {
             policy,
             publication,
+            _live_writer: live_writer,
             epochs: epochs.map(|layout| EpochWriter {
                 layout,
                 active: None,

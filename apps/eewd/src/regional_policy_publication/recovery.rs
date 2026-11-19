@@ -10,7 +10,7 @@ use eew_protocol::BackendMode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,6 +23,36 @@ const SCHEMA: &str = "eew.development-regional.observed-policy-clock-recovery/2"
 const STAGED: &str = "published-predecessor-decisions";
 const STAGED_ANCESTORS: &str = "published-predecessor-ancestors";
 const RETIRED: &str = "retired-predecessor-decisions";
+const LIVE_WRITER_LOCK: &str = ".eew-observed-policy.lock";
+
+pub(crate) fn reserve_live_writer(publication: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(publication.join(LIVE_WRITER_LOCK))?;
+    file.try_lock()
+        .context("regional policy publication already has a writer")?;
+    Ok(file)
+}
+
+fn stopped_predecessor_guard(publication: &Path) -> Result<Option<File>> {
+    let path = publication.join(LIVE_WRITER_LOCK);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        // Older publications are guarded by their original ledger writer lock.
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.file_type().is_file() && metadata.len() == 0,
+        "invalid regional policy writer lock"
+    );
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.try_lock()
+        .context("regional policy predecessor is still running")?;
+    Ok(Some(file))
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +138,7 @@ impl Predecessor {
         software_sha256: ContentHash,
         clock: Arc<dyn Clock>,
     ) -> Result<Retirement> {
+        let _stopped = stopped_predecessor_guard(&self.root)?;
         let staged = publication.join(STAGED);
         let successor = publication.join(RETIRED);
         let generation = self.ledger_generation;
@@ -195,6 +226,25 @@ impl Predecessor {
         };
         retirement.verify(publication, self.pin, &self.view, generation)?;
         Ok(retirement)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_live_publication_blocks_clock_retirement_across_ledger_segments() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        assert!(stopped_predecessor_guard(root.path())?.is_none());
+        let writer = reserve_live_writer(root.path())?;
+        assert!(stopped_predecessor_guard(root.path()).is_err());
+        drop(writer);
+        let stopped = stopped_predecessor_guard(root.path())?.context("missing writer lock")?;
+        assert!(stopped_predecessor_guard(root.path()).is_err());
+        drop(stopped);
+        assert!(stopped_predecessor_guard(root.path())?.is_some());
+        Ok(())
     }
 }
 
