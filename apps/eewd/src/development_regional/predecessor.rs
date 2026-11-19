@@ -316,6 +316,7 @@ pub(super) fn load(
                     | checkpoint::GZIP_SEGMENTED_SCHEMA
                     | checkpoint::EPOCH_SCHEMA
                     | checkpoint::COMPACT_EPOCH_SCHEMA
+                    | checkpoint::SCOPED_EPOCH_SCHEMA
             )
         ),
         "predecessor requires a native working-state result"
@@ -328,6 +329,7 @@ pub(super) fn load(
                 | checkpoint::GZIP_SEGMENTED_SCHEMA
                 | checkpoint::EPOCH_SCHEMA
                 | checkpoint::COMPACT_EPOCH_SCHEMA
+                | checkpoint::SCOPED_EPOCH_SCHEMA
         )
     );
     ensure!(

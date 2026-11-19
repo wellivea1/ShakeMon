@@ -793,6 +793,11 @@ async fn killed_compact_gzip_daemon_recovers_verified_checkpoint() -> Result<(),
 }
 
 #[tokio::test]
+async fn killed_scoped_gzip_daemon_recovers_verified_checkpoint() -> Result<(), Box<dyn Error>> {
+    interrupted_checkpoint_case(2, false, true, RecoveryJournal::GzipCompactEpoch, false).await
+}
+
+#[tokio::test]
 async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
@@ -1126,6 +1131,7 @@ enum RecoveryJournal {
     Segmented,
     Gzip,
     GzipCompact,
+    GzipCompactEpoch,
 }
 
 async fn interrupted_checkpoint_case(
@@ -1135,11 +1141,9 @@ async fn interrupted_checkpoint_case(
     journal: RecoveryJournal,
     raw_epochs: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let compact = journal == RecoveryJournal::GzipCompact;
-    let gzip = matches!(
-        journal,
-        RecoveryJournal::Gzip | RecoveryJournal::GzipCompact
-    );
+    let scoped = journal == RecoveryJournal::GzipCompactEpoch;
+    let compact = scoped || journal == RecoveryJournal::GzipCompact;
+    let gzip = compact || journal == RecoveryJournal::Gzip;
     let segment_bytes = (journal != RecoveryJournal::Plain).then_some(64 * 1024);
     let root = TempDir::new()?;
     let a = Arc::new(TcpListener::bind("127.0.0.1:0").await?);
@@ -1148,7 +1152,11 @@ async fn interrupted_checkpoint_case(
     if gzip || raw_epochs {
         let mut cfg: Value = serde_json::from_slice(&fs::read(&original)?)?;
         if compact {
-            cfg["verified_journal_encoding"] = json!("gzip_compact");
+            cfg["verified_journal_encoding"] = if scoped {
+                json!("gzip_compact_epoch")
+            } else {
+                json!("gzip_compact")
+            };
             cfg["verified_journal_maximum_epochs"] = json!(4);
         } else if gzip {
             cfg["verified_journal_encoding"] = json!("gzip");
@@ -1317,7 +1325,9 @@ async fn interrupted_checkpoint_case(
         let snapshot: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(
             snapshot["schema_version"],
-            if compact {
+            if scoped {
+                "eew.development-regional.checkpoint/6"
+            } else if compact {
                 "eew.development-regional.checkpoint/5"
             } else if gzip {
                 "eew.development-regional.checkpoint/3"

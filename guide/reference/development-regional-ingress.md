@@ -862,6 +862,21 @@ The 64 MiB stored quota and terminal reserve apply. Each event is bounded by
 restored event data. Compact checkpoints use /5. Earlier gzip, plain segment
 and unsegmented checkpoints remain readable.
 
+Select `"verified_journal_encoding": "gzip_compact_epoch"` to budget each
+sealed epoch separately. The writer keeps the same segment format and
+terminal reserve. It seals the current epoch before the next event would
+cross its stored, decoded, restored or segment-count limit. Data in each
+epoch shares a 56 MiB allowance with its manifest, with 64 KiB reserved
+for the manifest. Decoded and restored limits are 256 and 512 MiB per epoch.
+The configured epoch count bounds total retained data. Filesystem free-space
+checks apply throughout the run.
+
+This mode writes journal layout /3 and checkpoint /6. A sealed epoch may
+contain 1 to 63 segments. Ordinals and exact byte identities continue
+through every epoch. The reader verifies each epoch's budgets and the
+manifest chain before accepting checkpoint progress. Station processors and
+their clocks continue through journal rotation.
+
 ### Rollover of the primary gzip journal
 
 With gzip segmentation and `--regional-checkpoint`, the descriptor may set
