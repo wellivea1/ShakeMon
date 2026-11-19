@@ -18,10 +18,11 @@ use eew_protocol::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -33,7 +34,8 @@ use tokio::{
 
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_LINE: u64 = 8 * 1024 * 1024;
-const MAX_RETAINED: usize = 64 * 1024 * 1024;
+const MAX_CUTS: usize = 4096;
+const MAX_SNAPSHOT_PRODUCT_BYTES: usize = 64 * 1024 * 1024;
 const NOMINAL: &str = "eew.product.nominal-site-motion/1";
 const IO_DEADLINE: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -43,10 +45,72 @@ struct Cut {
     clock: ClockReading,
     after: u64,
     sequence: Sequence,
-    products: Vec<ProductEnvelope>,
+    products: Vec<ProductLocation>,
+}
+
+#[derive(Clone, Copy)]
+struct ProductLocation {
+    row: usize,
+    index: usize,
+}
+
+struct PolicyRow {
+    input: usize,
+    offset: u64,
+    length: usize,
+    sha256: [u8; 32],
+}
+
+#[derive(Default)]
+struct RecordedProducts {
+    // Retain open handles so replay follows the verified input even if its
+    // path is replaced. The row digest detects writes through another handle.
+    files: Vec<Mutex<File>>,
+    rows: Vec<PolicyRow>,
+}
+
+impl RecordedProducts {
+    fn read(&self, locations: &[ProductLocation]) -> Result<Vec<ProductEnvelope>> {
+        let mut rows = BTreeMap::<usize, Vec<(usize, usize)>>::new();
+        for (order, product) in locations.iter().enumerate() {
+            rows.entry(product.row)
+                .or_default()
+                .push((order, product.index));
+        }
+        let mut ordered = vec![None; locations.len()];
+        for (index, products) in rows {
+            let row = &self.rows[index];
+            let mut bytes = vec![0; row.length];
+            {
+                let mut file = self.files[row.input]
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("recorded policy input lock poisoned"))?;
+                file.seek(SeekFrom::Start(row.offset))?;
+                file.read_exact(&mut bytes)
+                    .context("read pinned policy row")?;
+            }
+            ensure!(
+                <[u8; 32]>::from(Sha256::digest(&bytes)) == row.sha256,
+                "recorded policy row changed after verification"
+            );
+            #[derive(serde::Deserialize)]
+            struct Batch {
+                products: Vec<Option<ProductEnvelope>>,
+            }
+            let mut batch: Batch = serde_json::from_slice(&bytes)?;
+            for (order, product) in products {
+                ordered[order] = batch.products.get_mut(product).and_then(Option::take);
+            }
+        }
+        ordered
+            .into_iter()
+            .collect::<Option<_>>()
+            .context("missing pinned policy product")
+    }
 }
 struct Timeline {
     cuts: Vec<Cut>,
+    recorded: Arc<RecordedProducts>,
     instance: OpaqueId,
     epoch: OpaqueId,
     caps: Capabilities,
@@ -90,9 +154,10 @@ impl Timeline {
         let mut store =
             ProductStore::new(RevisionJournal::new(instance.clone(), epoch.clone(), 1)?);
         let mut cuts: Vec<Cut> = Vec::new();
+        let mut recorded = RecordedProducts::default();
+        let mut product_locations = BTreeMap::new();
         let mut declaration: Option<Value> = None;
         let mut after = 0;
-        let mut retained = 0_usize;
         let mut buffer = Vec::new();
         for (index, pair) in inputs.chunks_exact(2).enumerate() {
             let final_file = index + 1 == inputs.len() / 2;
@@ -116,6 +181,7 @@ impl Timeline {
                 if read == 0 {
                     break;
                 }
+                let offset = bytes;
                 bytes += u64::try_from(read)?;
                 ensure!(
                     bytes <= MAX_FILE
@@ -176,7 +242,9 @@ impl Timeline {
                             !products.is_empty() && products.len() <= 32,
                             "invalid policy batch size"
                         );
-                        for p in products {
+                        ensure!(cuts.len() < MAX_CUTS, "recorded policy cut capacity");
+                        let row = recorded.rows.len();
+                        for (position, p) in products.into_iter().enumerate() {
                             ensure!(
                                 matches!(
                                     (p.product_kind, p.payload_schema_version.as_str()),
@@ -197,17 +265,33 @@ impl Timeline {
                                 Lifecycle::Cancelled => Operation::Cancel,
                                 Lifecycle::Expired => Operation::Expire,
                             };
+                            let id = p.product_id.clone();
                             store.apply(op, p)?;
+                            product_locations.insert(
+                                id,
+                                ProductLocation {
+                                    row,
+                                    index: position,
+                                },
+                            );
                         }
-                        validate_policy(&store, clock)?;
-                        let products: Vec<_> = store.products().into_iter().cloned().collect();
-                        retained = retained
-                            .checked_add(serde_json::to_vec(&products)?.len())
-                            .context("policy byte count overflow")?;
+                        let product_array_bytes = store.encoded_product_bytes() + store.len() + 1;
                         ensure!(
-                            retained <= MAX_RETAINED && cuts.len() < 4096,
-                            "recorded policy replay exceeds its bounded working set"
+                            product_array_bytes <= MAX_SNAPSHOT_PRODUCT_BYTES,
+                            "recorded policy snapshot exceeds its working set"
                         );
+                        validate_policy(&store, clock)?;
+                        let products = store
+                            .products()
+                            .iter()
+                            .map(|product| product_locations[&product.product_id])
+                            .collect();
+                        recorded.rows.push(PolicyRow {
+                            input: index,
+                            offset,
+                            length: read,
+                            sha256: Sha256::digest(&buffer).into(),
+                        });
                         cuts.push(Cut {
                             clock,
                             after,
@@ -253,6 +337,7 @@ impl Timeline {
                 terminal && format!("{:x}", digest.finalize()) == pair[1],
                 "incomplete input or recorded file SHA-256 mismatch"
             );
+            recorded.files.push(Mutex::new(input.into_inner()));
         }
         ensure!(!cuts.is_empty(), "no recorded policy updates");
         let caps = Capabilities {
@@ -275,6 +360,7 @@ impl Timeline {
         };
         Ok(Self {
             cuts,
+            recorded: Arc::new(recorded),
             instance,
             epoch,
             caps,
@@ -357,6 +443,13 @@ impl Timeline {
         let mut ordinal = 0_u64;
         loop {
             let cut = &self.cuts[index];
+            let products = if heartbeat {
+                Vec::new()
+            } else {
+                let recorded = self.recorded.clone();
+                let locations = cut.products.clone();
+                tokio::task::spawn_blocking(move || recorded.read(&locations)).await??
+            };
             let at = self.clock.now()?;
             let now = ProtocolTimestamp::from_utc(at.utc.utc());
             let publication = Some(BackendPublication::host_unqualified(now, at.monotonic));
@@ -406,7 +499,7 @@ impl Timeline {
                     earliest_journal_sequence_available: cut.sequence,
                     clock,
                     capabilities: self.caps.clone(),
-                    products: cut.products.clone(),
+                    products,
                     qualification: Some(QUALIFICATION.to_owned()),
                 };
                 snapshot.validate(self.caps.limits)?;
@@ -572,32 +665,38 @@ mod tests {
         )?;
         let products = policy.update(Vec::new(), reading)?;
         ensure!(!products.is_empty());
+        let retained = products.last().context("no policy product")?;
         let mut segment = vec![
             json!({"record_type":"segment_header","schema_version":"eew.recorded-regional-series/1","segment":0,"first_delivery_index":0,
                 "warning_capability":false,"native_observed_policy":selected}),
             json!({"record_type":"native_observed_policy_update","warning_capability":false,"processing_clock":reading,"after_delivery_count":0,
                 "products":products}),
+            json!({"record_type":"native_observed_policy_update","warning_capability":false,"processing_clock":reading,"after_delivery_count":0,
+                "products":[retained]}),
             json!({"record_type":"segment_consumed","deliveries":0,"next_delivery_index":0}),
         ];
         let mut finalization = vec![
             json!({"record_type":"finalization","segments":1,"deliveries":0,"schema_version":"eew.recorded-regional-series/1",
-            "experimental":true,"warning_capability":false,"native_observed_policy":{"declaration":selected,"cuts":1}}),
+            "experimental":true,"warning_capability":false,"native_observed_policy":{"declaration":selected,"cuts":2}}),
         ];
         let path = root.path().join("part.jsonl");
         let tail = root.path().join("finish.jsonl");
         let mut inputs = write_input(&path, &segment)?;
         inputs.extend(write_input(&tail, &finalization)?);
         let mut replay = Timeline::load(&inputs, None)?;
-        assert_eq!(replay.cuts.len(), 1);
+        assert_eq!(replay.cuts.len(), 2);
         assert_eq!(replay.cuts[0].clock, reading);
         assert_eq!(replay.cuts[0].after, 0);
-        assert_eq!(replay.cuts[0].products.len(), products.len());
         let expected: std::collections::BTreeMap<_, _> = products
             .into_iter()
             .map(|p| (p.product_id.clone(), p))
             .collect();
-        for p in &replay.cuts[0].products {
-            assert_eq!(expected.get(&p.product_id), Some(p));
+        for cut in &replay.cuts {
+            let snapshot = replay.recorded.read(&cut.products)?;
+            assert_eq!(snapshot.len(), expected.len());
+            for p in snapshot {
+                assert_eq!(expected.get(&p.product_id), Some(&p));
+            }
         }
         let mut wrong = inputs.clone();
         wrong[1] = "0".repeat(64);
@@ -605,24 +704,29 @@ mod tests {
         wrong = inputs.clone();
         wrong.rotate_left(2);
         assert!(Timeline::load(&wrong, None).is_err());
-        finalization[0]["native_observed_policy"]["cuts"] = json!(2);
+        finalization[0]["native_observed_policy"]["cuts"] = json!(3);
         inputs.splice(2..4, write_input(&tail, &finalization)?);
         assert!(Timeline::load(&inputs, None).is_err());
-        finalization[0]["native_observed_policy"]["cuts"] = json!(1);
+        finalization[0]["native_observed_policy"]["cuts"] = json!(2);
         inputs.splice(2..4, write_input(&tail, &finalization)?);
         segment[1]["after_delivery_count"] = json!(1);
         inputs.splice(0..2, write_input(&path, &segment)?);
         assert!(Timeline::load(&inputs, None).is_err());
+        let changed = replay.recorded.read(&replay.cuts[0].products);
+        assert!(changed.is_err_and(|error| error.to_string().contains("row changed")));
         segment[1]["after_delivery_count"] = json!(0);
+        let original_segment = segment.clone();
         segment[1]["products"]
             .as_array_mut()
             .context("products")?
             .retain(|p| p["payload_schema_version"] != EVALUATIONS_SCHEMA);
         inputs.splice(0..2, write_input(&path, &segment)?);
         assert!(Timeline::load(&inputs, None).is_err());
+        write_input(&path, &original_segment)?;
 
         // Hold the session open after the first snapshot while the next cut
         // is still in the future.
+        replay.cuts.truncate(1);
         replay.cuts.push(Cut {
             clock: ClockReading {
                 monotonic: MonotonicTimestamp::from_nanos(60_000_000_000),
