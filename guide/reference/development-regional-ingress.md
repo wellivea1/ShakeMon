@@ -377,10 +377,13 @@ the limiting budget and earliest monotonic retry time. The worker continues
 admitting bounded input and retries with the still-eligible observations when
 work ages out, including during quiet input. The journal records resumption.
 Each fit also respects `fitting.maximum_evaluations` and the computation
-deadline. An over-limit fit with a fresh window, other source resource
-refusals, and computation deadline failures close the track.
-Successful fit counts cover the full run. An aborted search against the
-remaining window allowance spends that allowance before the next attempt.
+deadline. A search that consumes the full per-fit limit in regional mode
+withdraws current products and records a `fit_evaluations` deferral. It
+charges the full allowance and retries after the current observation window.
+Fitting deadlines, a whole-window budget smaller than the per-fit limit
+that is exhausted on an initial search, and structural resource refusals
+close the track. Successful fit counts cover the full run. An aborted search
+against the remaining window allowance spends that allowance before retry.
 When input fails an availability check, the source summary separates
 pre-reset products, elapsed monotonic processing windows and onset times
 that fall ahead of host UTC or outside the configured onset-age window.

@@ -169,6 +169,9 @@ pub enum SourceError {
     InvalidObservation(&'static str),
     #[error("source observation/work capacity exceeded")]
     CapacityExceeded,
+    /// The numerical search reached its configured evaluation limit.
+    #[error("source observation/work capacity exceeded")]
+    EvaluationBudgetExceeded,
     #[error("source computation deadline exceeded; no partial result")]
     DeadlineExceeded,
     #[error("source time calculation is outside the supported range")]
@@ -213,7 +216,7 @@ fn inferred_origins(
             .checked_add(1)
             .ok_or(SourceError::CapacityExceeded)?;
         if *evaluations > config.maximum_evaluations {
-            return Err(SourceError::CapacityExceeded);
+            return Err(SourceError::EvaluationBudgetExceeded);
         }
         let surface_arc_km = great_circle_km(&position, &observation.receiver);
         if surface_arc_km > config.maximum_distance_km {
@@ -711,7 +714,7 @@ pub fn associate(
     observations: &[Observation],
     config: &SourceConfig,
 ) -> Result<AssociationResult, SourceError> {
-    associate_impl(observations, config, &[], None)
+    associate_with_previous(observations, config, &[], None)
 }
 
 /// Same scientific operator, with cooperative grid/refinement deadline refusal.
@@ -720,7 +723,7 @@ pub fn associate_with_deadline(
     config: &SourceConfig,
     deadline: Instant,
 ) -> Result<AssociationResult, SourceError> {
-    associate_impl(observations, config, &[], Some(deadline))
+    associate_with_previous(observations, config, &[], Some(deadline))
 }
 
 /// Compare fresh fits with candidates from the locator's own active fits.
@@ -733,6 +736,25 @@ pub fn associate_with_deadline(
 /// # Errors
 /// Invalid configuration or exhausted work returns no partial result.
 pub fn associate_with_previous(
+    observations: &[Observation],
+    config: &SourceConfig,
+    previous: &[&LocatedHypothesis],
+    deadline: Option<Instant>,
+) -> Result<AssociationResult, SourceError> {
+    associate_with_evaluation_budget_detail(observations, config, previous, deadline).map_err(
+        |failure| match failure {
+            SourceError::EvaluationBudgetExceeded => SourceError::CapacityExceeded,
+            other => other,
+        },
+    )
+}
+
+/// As above, preserving evaluation-budget exhaustion separately from invalid
+/// input size or other capacity failures for a bounded caller retry.
+///
+/// # Errors
+/// Invalid configuration, deadlines and exhausted work return no partial fit.
+pub fn associate_with_evaluation_budget_detail(
     observations: &[Observation],
     config: &SourceConfig,
     previous: &[&LocatedHypothesis],

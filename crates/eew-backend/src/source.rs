@@ -439,7 +439,12 @@ impl<'a> Run<'a> {
             } else {
                 Vec::new()
             };
-        eew_source::associate_with_previous(&self.observations, fitting, &previous, deadline)
+        eew_source::associate_with_evaluation_budget_detail(
+            &self.observations,
+            fitting,
+            &previous,
+            deadline,
+        )
     }
 
     fn new(
