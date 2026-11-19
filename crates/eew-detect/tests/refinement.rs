@@ -22,6 +22,36 @@ fn window() -> Result<Window, Box<dyn Error>> {
     Ok(Window::new(&Config::unselected(), RATE_HZ)?)
 }
 
+#[test]
+fn impossible_scored_capacity_is_terminal_in_both_window_modes() -> Result<(), Box<dyn Error>> {
+    for (position, maximum) in [
+        (WindowPosition::LatestRetained, 38),
+        (WindowPosition::CrossingAligned, 39),
+    ] {
+        let mut config = Config::unselected();
+        config.window_position = position;
+        let mut window = Window::new(&config, 25.0)?;
+        let refused = Err(Refused::InsufficientWindowCapacity {
+            maximum,
+            required: 41,
+        });
+        assert_eq!(window.refine(&config, 50), refused);
+        for index in 0..=63_u32 {
+            window.push(u64::from(index), f64::from(index));
+        }
+        assert_eq!(window.refine(&config, 50), refused);
+        config.minimum_segment_samples = usize::MAX;
+        assert_eq!(
+            window.refine(&config, 50),
+            Err(Refused::InsufficientWindowCapacity {
+                maximum,
+                required: usize::MAX,
+            })
+        );
+    }
+    Ok(())
+}
+
 /// Deterministic pseudo-noise in [-1, 1).
 fn noise(seed: u64, count: usize) -> Vec<f64> {
     let mut state = seed;

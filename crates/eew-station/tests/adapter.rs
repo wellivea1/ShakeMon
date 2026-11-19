@@ -1585,6 +1585,59 @@ fn late_timing_failures_remove_new_station_state_and_allow_exact_retry()
 }
 
 #[test]
+fn impossible_refinement_capacity_keeps_processing_later_candidates() -> Result<(), Box<dyn Error>>
+{
+    use eew_detect::{
+        p_pick::Rejected,
+        refine::{Refused, WindowPosition},
+    };
+    use eew_station::PickRefusal;
+
+    let produced = validity_frames(1_000_000)?;
+    let mut config = StationProcessorConfig::unselected();
+    config.max_pending_candidates = 1;
+    config.refinement.window_position = WindowPosition::CrossingAligned;
+    config.refinement.minimum_segment_samples = 38;
+    let mut processor = StationProcessor::new(config, |rate_hz| {
+        Ok(ValidityProbe {
+            rate_hz,
+            configuration_error: false,
+            observed_bits: Rc::new(RefCell::new(Vec::new())),
+            seen: 0,
+            last_reset: ResetReason::FirstObservation,
+            emissions: Some(vec![(55, 55), (105, 105), (155, 155)]),
+        })
+    })?;
+    let clock = manual_clock()?;
+    let mut count = 0;
+    for frame in &produced {
+        let outcome = processor.observe_with_diagnostics(frame, &clock)?;
+        let diagnostics = outcome.diagnostics().ok_or("diagnostic absent")?;
+        assert!(diagnostics.deferred_picks.is_empty());
+        assert!(outcome.picks().is_empty());
+        assert_eq!(diagnostics.declined_picks.len(), outcome.candidates().len());
+        for (declined, candidate) in diagnostics.declined_picks.iter().zip(outcome.candidates()) {
+            assert_eq!(declined.candidate_id, candidate.candidate_id);
+            assert_eq!(
+                declined.refusal,
+                PickRefusal::P {
+                    reason: Rejected::OnsetNotRefined {
+                        detail: Refused::InsufficientWindowCapacity {
+                            maximum: 76,
+                            required: 77,
+                        },
+                    },
+                }
+            );
+            count += 1;
+        }
+        assert_eq!(processor.statistics().pending_candidates, 0);
+    }
+    assert_eq!(count, 3);
+    Ok(())
+}
+
+#[test]
 fn pending_capacity_failure_rolls_back_the_entire_frame() -> Result<(), Box<dyn Error>> {
     let produced = validity_frames(1_000_000)?;
     let frame = produced
