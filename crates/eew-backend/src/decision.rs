@@ -419,6 +419,57 @@ pub struct BackendDecision {
     lease_clock_faulted: bool,
 }
 impl BackendDecision {
+    /// Check the durable control and ledger evidence for a publication from a
+    /// fresh, same-process writer. The caller supplies the previously verified
+    /// published head when the cut advances beyond the startup recovery.
+    pub fn verify_fresh_publication(
+        root: &Path,
+        view: &DecisionView,
+        previous: Option<DecisionLifecycleLedgerHead>,
+        revisions: &[DecisionLifecycleRecord],
+    ) -> Result<(), BackendDecisionError> {
+        let root = resolve_root(root)?;
+        let registration = read_registration(&root)?;
+        let registration_bytes =
+            serde_json::to_vec(&registration).map_err(DecisionLifecycleLedgerError::from)?;
+        if registration.continuation.is_some()
+            || control_hash(&registration_bytes) != view.registration_sha256
+            || registration.authority_sha256 != view.authority_sha256
+            || registration.settings != view.current_writer
+        {
+            return Err(BackendDecisionError::InvalidControl);
+        }
+        let previous_head = previous.unwrap_or(registration.genesis);
+        let head = view.acknowledged_head;
+        if previous_head.sequence.checked_add(1) != Some(head.sequence)
+            || head.sequence > registration.settings.max_commits as u64
+        {
+            return Err(BackendDecisionError::InvalidControl);
+        }
+        // Fresh writers acknowledge the startup recovery at ordinal one.
+        // Every later publication advancement must acknowledge exactly one commit.
+        let ordinal = usize::try_from(previous_head.sequence)
+            .map_err(|_| BackendDecisionError::InvalidControl)?;
+        let expected = Acknowledgement {
+            schema_version: ACK_SCHEMA.to_owned(),
+            ordinal,
+            previous_head,
+            head,
+        };
+        let bytes = read_control(&root.join(format!("ack-{ordinal:04}.json")))?;
+        if bytes != serde_json::to_vec(&expected).map_err(DecisionLifecycleLedgerError::from)? {
+            return Err(BackendDecisionError::InvalidControl);
+        }
+        DecisionLifecycleLedger::verify_publication_commit(
+            &root.join("ledger"),
+            previous_head,
+            head,
+            view.checkpoint_sha256,
+            revisions,
+        )?;
+        Ok(())
+    }
+
     pub fn read_snapshot(
         root: impl Into<PathBuf>,
         registration_sha256: ContentHash,
