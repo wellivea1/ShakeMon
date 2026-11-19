@@ -227,6 +227,10 @@ fn previous_fit_is_recomputed_with_current_support_and_shared_limits() -> Result
         Err(SourceError::CapacityExceeded)
     );
     assert_eq!(
+        eew_source::associate_with_evaluation_budget_detail(&inputs, &capped, &[previous], None),
+        Err(SourceError::EvaluationBudgetExceeded)
+    );
+    assert_eq!(
         associate_with_previous(
             &inputs,
             &config,

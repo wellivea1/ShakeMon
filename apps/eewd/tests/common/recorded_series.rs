@@ -1349,6 +1349,33 @@ fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result
         aligned_polarization["stations"][0]["processing"]["configuration_sha256"],
         aligned_energy["stations"][0]["processing"]["configuration_sha256"]
     );
+    header["native_station_assembly"]["secondary_s_during_trigger"] = json!(true);
+    fs::write(&path, format!("{header}\n{tail}"))?;
+    let secondary_s = run_series(&path, &root.join("secondary-s"), producer()?)?;
+    assert_eq!(
+        secondary_s["native_station_assembly"],
+        header["native_station_assembly"]
+    );
+    assert_eq!(
+        secondary_s["stations"][0]["processing"]["records_consumed"],
+        36
+    );
+    assert_eq!(secondary_s["warning_capability"], false);
+    assert_ne!(
+        secondary_s["stations"][0]["processing"]["configuration_sha256"],
+        aligned_polarization["stations"][0]["processing"]["configuration_sha256"]
+    );
+    let mut no_episode = header.clone();
+    no_episode["native_station_assembly"]
+        .as_object_mut()
+        .ok_or("native station assembly")?
+        .remove("phase_history_window_nanos");
+    fs::write(&path, format!("{no_episode}\n{tail}"))?;
+    assert!(run_series(&path, &root.join("secondary-s-no-episode"), producer()?).is_err());
+    header["native_station_assembly"]
+        .as_object_mut()
+        .ok_or("native station assembly")?
+        .remove("secondary_s_during_trigger");
     header["native_station_assembly"]
         .as_object_mut()
         .ok_or("native station assembly")?

@@ -79,6 +79,17 @@ The rolling weighting and warmup are unchanged. The station retains enough
 covariance history to cover the refiner's bounded frame overhang. Diagnostics
 record the cutoff index alongside the scored bounds.
 
+Set `secondary_s_during_trigger` to `true` for the experimental secondary S
+picker on declared triplets. This mode requires bounded phase history,
+crossing-aligned energy and refinement-end polarization. It compares
+horizontal and vertical energy before and after a candidate boundary inside
+one sustained vertical trigger. The existing vertical AIC refiner and S
+thresholds assess the proposal after the full post-boundary window. A
+secondary pick needs an earlier refined native onset already available to the
+station. Successful assessments publish a candidate and S pick together.
+The candidate identifies the secondary detector, and the mode is part of
+the station's producer configuration pin.
+
 Set `verified_station_diagnostics` to `true` to include frame observations and their completion clocks in the ordered station journal. Each observed native input carries the exact assembly admission clock. Observations identify the original component inputs, release reason, calibration stages, valid samples and available canonical-vector digest. A delivery withheld across a worker generation change retains its capture receipt and the stage where processing stopped. These rows count toward the existing journal bounds. The station's source and observed-motion consumers bind the configured producers for that station. Cold restart requires matching triplets, release rules, waits and response generations. It restores verified closed progress with fresh filter history.
 
 Set `verified_station_displacement` to `"response_qualified"` or `"fixed"` to
@@ -366,10 +377,13 @@ the limiting budget and earliest monotonic retry time. The worker continues
 admitting bounded input and retries with the still-eligible observations when
 work ages out, including during quiet input. The journal records resumption.
 Each fit also respects `fitting.maximum_evaluations` and the computation
-deadline. An over-limit fit with a fresh window, other source resource
-refusals, and computation deadline failures close the track.
-Successful fit counts cover the full run. An aborted search against the
-remaining window allowance spends that allowance before the next attempt.
+deadline. A search that consumes the full per-fit limit in regional mode
+withdraws current products and records a `fit_evaluations` deferral. It
+charges the full allowance and retries after the current observation window.
+Fitting deadlines, a whole-window budget smaller than the per-fit limit
+that is exhausted on an initial search, and structural resource refusals
+close the track. Successful fit counts cover the full run. An aborted search
+against the remaining window allowance spends that allowance before retry.
 When input fails an availability check, the source summary separates
 pre-reset products, elapsed monotonic processing windows and onset times
 that fall ahead of host UTC or outside the configured onset-age window.
