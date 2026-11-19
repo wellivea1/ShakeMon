@@ -669,8 +669,29 @@ pub(super) async fn run(
         ) {
             return Ok((results, false));
         }
-        for route in routes.values() {
-            route.continuity.break_continuity(&id, false, &authority);
+        let fenced = tokio::time::timeout(
+            DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+            fence_routes(
+                &routes,
+                &id,
+                &authority,
+                super::grant_handoff::Cut {
+                    previous,
+                    next: ordinal,
+                    observed_at: started_at,
+                },
+            ),
+        )
+        .await;
+        if !matches!(fenced, Ok(Ok(()))) || *authority.stop.borrow() {
+            withheld(
+                &journal,
+                &id,
+                ordinal,
+                total,
+                "station_grant_fence_unconfirmed_or_stopping",
+            );
+            return Ok((results, false));
         }
         let next = match next {
             SuccessorPlan::Ready(grant) => *grant,
@@ -789,6 +810,36 @@ async fn drain_routes(routes: &BTreeMap<String, StationRoute>) -> Result<()> {
         accepted
             .await
             .context("regional grant drain acknowledgement lost")?;
+    }
+    Ok(())
+}
+
+async fn fence_routes(
+    routes: &BTreeMap<String, StationRoute>,
+    connection: &str,
+    authority: &Authority,
+    cut: super::grant_handoff::Cut,
+) -> Result<()> {
+    let mut acknowledgements = Vec::new();
+    for route in routes.values() {
+        if !route.grant_handoff || route.continuity.selected_connection != connection {
+            route
+                .continuity
+                .break_continuity(connection, false, authority);
+            continue;
+        }
+        let (ack, accepted) = oneshot::channel();
+        route
+            .sender
+            .send(StationMessage::GrantHandoff(cut, ack))
+            .await
+            .context("regional station closed before grant fence")?;
+        acknowledgements.push(accepted);
+    }
+    for accepted in acknowledgements {
+        accepted
+            .await
+            .context("regional station grant fence not acknowledged")?;
     }
     Ok(())
 }

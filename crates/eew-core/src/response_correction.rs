@@ -2448,10 +2448,10 @@ fn correction_continuity(
         SessionContinuity::FirstObserved => {
             reasons.push(ResponseCorrectionResetReason::AssemblerFirstObservation);
         }
-        SessionContinuity::Unchanged => {}
-        SessionContinuity::Changed { .. } => {
+        SessionContinuity::Changed { .. } if component.verified_capture_handoff.is_none() => {
             reasons.push(ResponseCorrectionResetReason::TransportSessionChanged);
         }
+        SessionContinuity::Unchanged | SessionContinuity::Changed { .. } => {}
     }
     reasons.sort_by_key(reset_reason_order);
     reasons.dedup();

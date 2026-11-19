@@ -39,7 +39,7 @@ pub const MAX_SPIKE_WINDOW_SAMPLES: usize = 4_095;
 const DQ_AMPLIFIER_SATURATION: u8 = 0b0000_0001;
 const DQ_DIGITIZER_CLIPPING: u8 = 0b0000_0010;
 const DQ_SPIKES: u8 = 0b0000_0100;
-const DQ_QUESTIONABLE_TIME: u8 = 0b1000_0000;
+pub(crate) const DQ_QUESTIONABLE_TIME: u8 = 0b1000_0000;
 
 /// Validated fixed bounds and registered thresholds.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -1098,10 +1098,10 @@ fn continuity(
         SessionContinuity::FirstObserved => {
             reasons.push(HealthResetReason::AssemblerFirstObservation);
         }
-        SessionContinuity::Unchanged => {}
-        SessionContinuity::Changed { .. } => {
+        SessionContinuity::Changed { .. } if component.verified_capture_handoff.is_none() => {
             reasons.push(HealthResetReason::TransportSessionChanged);
         }
+        SessionContinuity::Unchanged | SessionContinuity::Changed { .. } => {}
     }
     if previous.encoding != encoding {
         reasons.push(HealthResetReason::EncodingChanged);

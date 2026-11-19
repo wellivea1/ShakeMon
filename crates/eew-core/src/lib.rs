@@ -12,6 +12,7 @@ mod archive_replay;
 mod archive_replay_tests;
 mod bounded_response_equalizer;
 mod capture_exposure_ingress;
+mod capture_handoff;
 mod capture_run;
 mod capture_storage_topology;
 mod capture_tee;
@@ -154,6 +155,7 @@ pub use capture_exposure_ingress::{
     ExposureTrackedCaptureResolution, ExposureTrackedCaptureShutdown,
     ExposureTrackedCaptureTeeIngress, minimum_acquisition_exposure_events,
 };
+pub use capture_handoff::{CaptureHandoffRefusal, VerifiedCaptureHandoff};
 pub use capture_run::{
     CaptureCapacityState, CaptureRunPreflight, CaptureRunSafetyError, CaptureRunStopReason,
     CaptureStorageObservation, preflight_capture_run,

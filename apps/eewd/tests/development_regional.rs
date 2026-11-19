@@ -4995,6 +4995,309 @@ async fn capture_successor_keeps_station_owner_and_scopes_the_grant_cut()
     Ok(())
 }
 
+#[tokio::test]
+async fn verified_capture_handoffs_gate_every_selected_channel_and_recover_scoped()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    for (mode, expected_refusal) in [
+        ("verified", None),
+        (
+            "gap",
+            Some("handoff records are separated by a sample gap or overlap"),
+        ),
+        (
+            "epoch",
+            Some("handoff metadata snapshot, epoch or response changed"),
+        ),
+        ("deadline", Some("successor_evidence_deadline")),
+        ("capacity", Some("successor_evidence_capacity")),
+    ] {
+        let root = TempDir::new()?;
+        let a = TcpListener::bind("127.0.0.1:0").await?;
+        let b = TcpListener::bind("127.0.0.1:0").await?;
+        let (station_a, station_b) = (STATIONS[0], STATIONS[1]);
+        let xml = metadata("2000", "Authored station handoff proof");
+        let path = pooled_descriptor(
+            root.path(),
+            a.local_addr()?.port(),
+            b.local_addr()?.port(),
+            &[station_a, station_b],
+            &xml,
+        )?;
+        replace_profile_limits(&path, "max_records = 18", "max_records = 6")?;
+        replace_profile_limits(
+            &path,
+            "max_duration_millis = 5000",
+            "max_duration_millis = 20000",
+        )?;
+        replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 12000")?;
+        attach_capture_successor(&path, 0, None)?;
+        if mode == "epoch" {
+            select_source_receiver_transition(
+                root.path(),
+                &path,
+                &xml,
+                "2017-01-10T00:00:02Z",
+                "authored fixture",
+            )?;
+        }
+        let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        config
+            .as_object_mut()
+            .ok_or("descriptor object")?
+            .remove("verified_source");
+        config["verified_capture_handoff_wait_millis"] =
+            json!(if mode == "deadline" { 1600 } else { 3500 });
+        config["verified_station_diagnostics"] = json!(true);
+        if mode == "capacity" {
+            config["station_queue_capacity"] = json!(32);
+            let pin =
+                &mut config["connections"][0]["verified_capture_successors"][0]["profiles"][0];
+            let profile_path = pin["path"].as_str().ok_or("successor profile")?;
+            let revised =
+                fs::read_to_string(profile_path)?.replace("max_records = 4", "max_records = 15");
+            fs::write(profile_path, &revised)?;
+            pin["sha256"] = json!(format!("{:x}", Sha256::digest(revised.as_bytes())));
+        }
+        let triplets = [station_a, station_b].map(|station| {
+            CHANNELS.map(|channel| format!("FDSN:XF_{station}_00_H_H_{}", &channel[2..]))
+        });
+        config["verified_station_assembly"] = json!({
+            "maximum_wait_nanos": 2_000_000_000_u64,
+            "release": "complete_triplet_or_deadline",
+            "triplets": triplets,
+        });
+        fs::write(&path, serde_json::to_vec(&config)?)?;
+        let journal = root.path().join("runs/a/regional.jsonl");
+        let a_journal = journal.clone();
+        let b_journal = journal.clone();
+        let a_frames = frames(&[station_a], 2)?;
+        let b_frames = frames(&[station_b], 2)?;
+        let first_second = if mode == "gap" { 3 } else { 2 };
+        let successor = if mode == "capacity" {
+            let mut packets = (0..13_u8)
+                .map(|offset| frame(station_a, CHANNELS[0], 2 + offset, 7 + u64::from(offset), 0))
+                .collect::<Result<Vec<_>, _>>()?;
+            packets.push(frame(station_a, CHANNELS[1], 2, 20, 0)?);
+            packets.push(frame(station_a, CHANNELS[2], 2, 21, 0)?);
+            packets
+        } else {
+            vec![
+                frame(station_a, CHANNELS[0], first_second, 7, 0)?,
+                frame(station_a, CHANNELS[1], 2, 8, 0)?,
+                frame(station_a, CHANNELS[2], 2, 9, 0)?,
+                frame(station_a, CHANNELS[0], first_second + 1, 10, 0)?,
+            ]
+        };
+        let successor_count = successor.len();
+
+        let a_peer = tokio::spawn(async move {
+            let (mut first, _) = a.accept().await?;
+            negotiate(&mut first).await?;
+            for frame in a_frames {
+                first.write_all(&frame).await?;
+            }
+            assert_eq!(first.read(&mut [0]).await?, 0);
+            let (mut second, _) = a.accept().await?;
+            negotiate(&mut second).await?;
+            second.write_all(&successor[0]).await?;
+            wait_for_grant_journal(&a_journal, |row| {
+                row["record_type"] == "station_delivery"
+                    && row["connection"] == "b"
+                    && row["normalization"]["transport_sequence"] == 6
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            if mode == "deadline" {
+                wait_for_grant_journal(&a_journal, |row| {
+                    row["record_type"] == "station_grant_handoff"
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            for frame in &successor[1..] {
+                second.write_all(frame).await?;
+            }
+            assert_eq!(second.read(&mut [0]).await?, 0);
+            Ok::<_, PeerError>(())
+        });
+        let b_peer = tokio::spawn(async move {
+            let (mut stream, _) = b.accept().await?;
+            negotiate(&mut stream).await?;
+            for frame in &b_frames[..3] {
+                stream.write_all(frame).await?;
+            }
+            wait_for_grant_journal(&b_journal, |row| {
+                row["record_type"] == "capture_event"
+                    && row["connection"] == "a"
+                    && row["capture_event"]["event"] == "frame_received"
+                    && row["capture_event"]["wire_sequence"] == 7
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            for frame in &b_frames[3..] {
+                stream.write_all(frame).await?;
+            }
+            assert_eq!(stream.read(&mut [0]).await?, 0);
+            Ok::<_, PeerError>(())
+        });
+
+        let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+        let (_stop, shutdown) = watch::channel(false);
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            eewd::development_regional::run_selected(
+                &path,
+                &context,
+                producer()?,
+                Arc::new(SystemClock::new()),
+                shutdown,
+                true,
+            ),
+        )
+        .await??;
+        a_peer.await?.map_err(|error| error.to_string())?;
+        b_peer.await?.map_err(|error| error.to_string())?;
+        assert_eq!(result["status"], "stopped", "{mode}: {result:#}");
+        assert_eq!(result["capture_successors_complete"], true, "{mode}");
+        let rows = fs::read_to_string(&journal)?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let cut = rows
+            .iter()
+            .position(|row| row["record_type"] == "capture_grant_boundary")
+            .ok_or("grant cut")?;
+        let decision = rows
+            .iter()
+            .position(|row| row["record_type"] == "station_grant_handoff")
+            .ok_or("station handoff outcome")?;
+        assert!(cut < decision, "{mode}");
+        let outcome = &rows[decision];
+        assert_eq!(outcome["refusal"], json!(expected_refusal), "{mode}");
+        assert_eq!(outcome["prior_generation"], 0, "{mode}");
+        assert_eq!(outcome["successor_generation"], 1, "{mode}");
+        let admitted: Vec<_> = rows
+            .iter()
+            .filter(|row| {
+                row["record_type"] == "station_delivery"
+                    && row["connection"] == "a"
+                    && row["capture_grant_ordinal"] == 1
+            })
+            .collect();
+        assert_eq!(admitted.len(), successor_count, "{mode}");
+        if mode == "capacity" {
+            assert_eq!(outcome["retained_packets"], 12);
+        }
+        if mode == "deadline" {
+            assert_eq!(outcome["retained_packets"], 1);
+        }
+        for pair in admitted.windows(2) {
+            assert!(
+                pair[0]["processing_started_at"]["monotonic"].as_u64()
+                    <= pair[1]["processing_started_at"]["monotonic"].as_u64(),
+                "{mode}: processing clocks must stay ordered across the retained batch"
+            );
+        }
+        assert_eq!(
+            admitted[0]["normalization"]["transport_sequence"], 7,
+            "{mode}"
+        );
+        assert!(
+            rows[..decision].iter().all(|row| {
+                row["record_type"] != "station_delivery" || row["capture_grant_ordinal"] != 1
+            }),
+            "{mode}: successor released before proof or reset"
+        );
+        for (row, station, processed, resets) in [
+            (
+                "a",
+                station_a,
+                6 + successor_count,
+                u64::from(expected_refusal.is_some()),
+            ),
+            ("b", station_b, 6, 0),
+        ] {
+            let station_result = result["stations"]
+                .as_array()
+                .ok_or("stations")?
+                .iter()
+                .find(|entry| entry["station"] == station)
+                .ok_or("station result")?;
+            assert_eq!(
+                station_result["counters"]["processed_records"], processed,
+                "{mode}/{row}"
+            );
+            assert_eq!(
+                station_result["counters"]["generation_resets"], resets,
+                "{mode}/{row}"
+            );
+            assert_eq!(station_result["counters"]["queue_drops"], 0, "{mode}/{row}");
+        }
+        if matches!(mode, "verified" | "deadline") {
+            assert!(
+                rows[cut + 1..decision]
+                    .iter()
+                    .any(|row| row["record_type"] == "station_delivery"
+                        && row["connection"] == "b"
+                        && row["generation"] == 0),
+                "{mode}"
+            );
+        }
+        let proofs = outcome["proved_channels"]
+            .as_array()
+            .ok_or("handoff proof bindings")?;
+        if mode == "verified" {
+            assert_eq!(proofs.len(), 3);
+            assert!(
+                admitted[..3]
+                    .iter()
+                    .all(|row| row["handoff_hold_nanos"].is_u64())
+            );
+            for channel in proofs {
+                let proof = &channel["proof"];
+                assert!(
+                    rows[..cut]
+                        .iter()
+                        .any(|row| row["record_type"] == "station_delivery"
+                            && row["capture"]["manifest_sha256"]
+                                == proof["previous_capture_manifest_sha256"])
+                );
+                assert!(admitted.iter().any(|row| row["capture"]["manifest_sha256"]
+                    == proof["current_capture_manifest_sha256"]));
+            }
+            let frame_components = admitted
+                .iter()
+                .flat_map(|row| row["frame_observations"].as_array().into_iter().flatten())
+                .flat_map(|frame| {
+                    frame["components"]["components"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                });
+            assert_eq!(
+                frame_components
+                    .filter(
+                        |component| component["verified_capture_handoff"].is_object()
+                            && component["session_continuity"]["state"] == "changed"
+                    )
+                    .count(),
+                3
+            );
+        } else {
+            assert!(proofs.is_empty(), "{mode}");
+        }
+        for (directory, count) in [("a", 6), ("a-successor", successor_count), ("b", 6)] {
+            let storage = FilesystemCaptureStorage::open_existing(
+                root.path().join("runs").join(directory).join("raw"),
+            )?;
+            assert_eq!(verify_capture_directory(&storage)?.len(), count, "{mode}");
+        }
+    }
+    Ok(())
+}
+
 async fn verify_closed_grant_restart(
     root: &Path,
     descriptor: &Path,

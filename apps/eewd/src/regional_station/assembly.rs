@@ -114,6 +114,10 @@ impl PhysicalAssembly {
 }
 
 impl StationTriplet {
+    pub(crate) fn sources(&self) -> &[String; 3] {
+        self.triplet.sources()
+    }
+
     pub(crate) fn processor(
         &self,
         producer: ProducerIdentity,
