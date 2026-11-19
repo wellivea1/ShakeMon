@@ -6,7 +6,7 @@ use eew_capture::{
 use serde::Serialize;
 use thiserror::Error;
 
-use crate::ValidatedCaptureRunPolicy;
+use crate::{ValidatedCaptureRunPolicy, pipeline::StorageObservationError};
 
 /// Capacity state derived from one exact storage observation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -187,22 +187,30 @@ impl StorageObserver {
     async fn snapshot(
         &self,
         deadline: tokio::time::Instant,
-    ) -> Result<CaptureStorageSnapshot, CaptureError> {
+    ) -> Result<CaptureStorageSnapshot, StorageObservationError> {
         match self {
             Self::Queued {
                 client,
                 monitor,
                 maximum_wait,
             } => {
-                client
-                    .snapshot_before(
-                        monitor.clone(),
-                        deadline.min(tokio::time::Instant::now() + *maximum_wait),
-                    )
-                    .await
+                let observation_deadline = tokio::time::Instant::now() + *maximum_wait;
+                let result = client
+                    .snapshot_before(monitor.clone(), deadline.min(observation_deadline))
+                    .await;
+                // A shorter observation timeout is a probe failure. Only
+                // the caller knows what its own expired deadline means.
+                match result {
+                    Err(error @ StorageObservationError::Deadline)
+                        if observation_deadline < deadline =>
+                    {
+                        Err(error.into_capture_error().into())
+                    }
+                    result => result,
+                }
             }
             #[cfg(test)]
-            Self::Direct(monitor) => monitor.snapshot(),
+            Self::Direct(monitor) => monitor.snapshot().map_err(Into::into),
         }
     }
 }
@@ -229,7 +237,11 @@ impl CaptureRunGuard {
             maximum_wait,
         };
         let deadline = tokio::time::Instant::now() + policy.max_duration();
-        let preflight = preflight_from_snapshot(policy, observer.snapshot(deadline).await?)?;
+        let snapshot = observer
+            .snapshot(deadline)
+            .await
+            .map_err(StorageObservationError::into_capture_error)?;
+        let preflight = preflight_from_snapshot(policy, snapshot)?;
         Ok((Self::new(policy, observer, preflight), preflight))
     }
 
@@ -280,7 +292,7 @@ impl CaptureRunGuard {
         &mut self,
         expected_captured_records: u64,
         run_deadline: tokio::time::Instant,
-    ) -> Result<CaptureStorageCheck, CaptureError> {
+    ) -> Result<CaptureStorageCheck, StorageObservationError> {
         let snapshot = self.observer.snapshot(run_deadline).await?;
         let observation = CaptureStorageObservation::from_snapshot(snapshot, self.policy);
         self.capacity_checks = self.capacity_checks.saturating_add(1);
@@ -320,7 +332,7 @@ impl CaptureRunGuard {
         captured_original_payload_bytes: u64,
         payload_bytes: usize,
         deadline: tokio::time::Instant,
-    ) -> Result<CaptureStorageCheck, CaptureError> {
+    ) -> Result<CaptureStorageCheck, StorageObservationError> {
         let mut check = self.check_storage(captured_records, deadline).await?;
         if check.stop_reason.is_some() {
             return Ok(check);
@@ -489,7 +501,7 @@ mod tests {
         }
         impl CaptureStorageMonitor for DelayedMonitor {
             fn snapshot(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
-                let available = if self.calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                let available = if matches!(self.calls.fetch_add(1, Ordering::AcqRel), 1 | 2) {
                     self.release
                         .lock()
                         .expect("authored probe gate")
@@ -515,19 +527,31 @@ mod tests {
             1,
             1024,
         )?;
-        let (mut guard, _) =
-            CaptureRunGuard::start_queued(policy, monitor, &lane.client(), Duration::from_secs(5))
-                .await?;
+        let (mut guard, _) = CaptureRunGuard::start_queued(
+            policy,
+            monitor,
+            &lane.client(),
+            Duration::from_millis(250),
+        )
+        .await?;
         let late = guard
             .check_storage(0, Instant::now() + Duration::from_millis(75))
             .await;
+        release.send(())?;
+        assert!(matches!(late, Err(StorageObservationError::Deadline)));
+
+        let timed_out = guard
+            .check_storage(0, Instant::now() + Duration::from_secs(5))
+            .await;
         drop(release);
         assert!(matches!(
-            late,
-            Err(CaptureError::StorageFailure {
-                operation: "capture_storage_observation",
-                ..
-            })
+            timed_out,
+            Err(StorageObservationError::Capture(
+                CaptureError::StorageFailure {
+                    operation: "capture_storage_observation",
+                    ..
+                }
+            ))
         ));
         assert_eq!(guard.capacity_checks(), 1);
         let fresh = guard
