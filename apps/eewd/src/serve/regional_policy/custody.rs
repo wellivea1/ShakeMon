@@ -15,7 +15,7 @@ use eew_backend::{
         CONDITIONAL_SOURCE_CUT_SCHEMA as CUT, CONDITIONAL_SOURCE_DECLARATION_SCHEMA as DECLARATION,
         DECISION_VIEW_SCHEMA, DecisionView,
     },
-    site::policy::{HostSourceAssessment, HostSourcePolicy},
+    site::policy::{HostObservedPolicy, HostSourceAssessment, HostSourcePolicy},
 };
 use eew_core::{
     ClockReading, DecisionLifecycleLedgerHead, DecisionLifecycleOwner, DecisionLifecycleRecord,
@@ -26,12 +26,16 @@ use eew_protocol::{
     ProducerIdentity, ProductEnvelope, ProductKind, ProtocolTimestamp, Revision, Sequence,
     Sha256Hex,
 };
+use eewd::regional_policy_publication::{
+    EPOCHED_OBSERVED_POLICY, LEGACY_OBSERVED_POLICY, MAX_CUTS_PER_EPOCH, PublicationEpochs,
+    validate_publication_epochs,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const DECLARATION_BYTES: u64 = 16 * 1024;
-const MAX_CUTS: u64 = 512;
+const MAX_CUTS: u64 = MAX_CUTS_PER_EPOCH as u64;
 const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CONTENT_OBJECTS: usize = 4_096;
 const MAX_PUBLICATION_BYTES: u64 = 64 * 1024 * 1024;
@@ -53,6 +57,7 @@ struct Declaration {
     maximum_object_bytes: u64,
     maximum_content_objects: usize,
     maximum_publication_bytes: u64,
+    publication_epochs: Option<PublicationEpochs>,
     warning_capability: bool,
 }
 
@@ -163,6 +168,40 @@ struct Acknowledged {
     finalized: bool,
 }
 
+#[derive(Default)]
+struct EpochReader {
+    active: Option<ActiveEpoch>,
+    verified_prefix: BTreeSet<ContentHash>,
+}
+
+struct ActiveEpoch {
+    index: u64,
+    directory: PathBuf,
+    bytes: u64,
+    content: BTreeSet<ContentHash>,
+}
+
+impl EpochReader {
+    fn enter(&mut self, index: u64, directory: PathBuf) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|epoch| epoch.index == index)
+        {
+            return;
+        }
+        let next = ActiveEpoch {
+            index,
+            directory,
+            bytes: 0,
+            content: BTreeSet::new(),
+        };
+        if let Some(old) = self.active.replace(next) {
+            self.verified_prefix.extend(old.content);
+        }
+    }
+}
+
 pub(super) struct Chain {
     root: PathBuf,
     declaration: Declaration,
@@ -172,6 +211,7 @@ pub(super) struct Chain {
     previous: Option<Acknowledged>,
     last_gap_scan: Option<Instant>,
     source_policy: Option<HostSourcePolicy>,
+    epochs: Option<EpochReader>,
 }
 
 impl Chain {
@@ -190,14 +230,19 @@ impl Chain {
             "regional decision declaration hash mismatch"
         );
         let declaration: Declaration = serde_json::from_slice(&bytes)?;
+        let layout = declaration.publication_epochs;
+        validate_publication_epochs(&declaration.schema_version, layout)?;
         ensure!(
             matches!(
                 declaration.schema_version.as_str(),
-                "eew.development-regional.observed-policy/1" | DECLARATION
+                LEGACY_OBSERVED_POLICY | EPOCHED_OBSERVED_POLICY | DECLARATION
             ) && !declaration.warning_capability
                 && !declaration.authority.is_empty()
                 && declaration.authority.len() <= 256
-                && (1..=MAX_CUTS).contains(&declaration.maximum_cuts)
+                && layout.map_or_else(
+                    || (1..=MAX_CUTS).contains(&declaration.maximum_cuts),
+                    |epochs| epochs.maximum_cuts() == declaration.maximum_cuts,
+                )
                 && (1..=MAX_OBJECT_BYTES).contains(&declaration.maximum_object_bytes)
                 && (1..=MAX_CONTENT_OBJECTS).contains(&declaration.maximum_content_objects)
                 && (1..=MAX_PUBLICATION_BYTES).contains(&declaration.maximum_publication_bytes),
@@ -213,11 +258,17 @@ impl Chain {
             previous: None,
             last_gap_scan: None,
             source_policy: None,
+            epochs: layout.map(|_| EpochReader::default()),
         };
         if chain.declaration.schema_version == DECLARATION {
             let bytes = chain.read_content(config).await?;
             chain.source_policy =
                 Some(HostSourcePolicy::new(&bytes, chain.declaration.started_at)?);
+        } else if layout.is_some() {
+            let bytes = chain.read_content(config).await?;
+            let policy = HostObservedPolicy::new(&bytes, chain.declaration.started_at)?;
+            chain.read_content(policy.policy_sha256()).await?;
+            chain.read_content(policy.target().snapshot_sha256).await?;
         } else {
             chain.verify_content(config).await?;
         }
@@ -228,7 +279,47 @@ impl Chain {
         if self.content.contains(&hash) {
             return Ok(());
         }
-        self.read_content(hash).await?;
+        let Some(reader) = &mut self.epochs else {
+            self.read_content(hash).await?;
+            return Ok(());
+        };
+        let active = reader
+            .active
+            .as_mut()
+            .context("regional policy epoch is unavailable")?;
+        if active.content.contains(&hash) {
+            return Ok(());
+        }
+        let name = format!("{hash}.bin");
+        let bytes = read_epoch_object(
+            &active.directory,
+            Path::new("content"),
+            &name,
+            self.declaration.maximum_object_bytes,
+        )
+        .await?;
+        if let Some(bytes) = bytes {
+            ensure!(
+                digest(&bytes) == hash,
+                "regional decision content hash mismatch"
+            );
+            ensure!(
+                active.content.len() < self.declaration.maximum_content_objects,
+                "regional decision epoch content count exceeded"
+            );
+            charge(
+                &mut active.bytes,
+                bytes.len(),
+                self.declaration.maximum_publication_bytes,
+            )?;
+            active.content.insert(hash);
+        } else {
+            // Expiry can repeat the basis of an issue from a previous epoch.
+            ensure!(
+                reader.verified_prefix.contains(&hash),
+                "missing regional decision epoch content"
+            );
+        }
         Ok(())
     }
 
@@ -249,22 +340,14 @@ impl Chain {
                 self.content.len() < self.declaration.maximum_content_objects,
                 "regional decision content count exceeded"
             );
-            self.charge(bytes.len())?;
+            charge(
+                &mut self.bytes,
+                bytes.len(),
+                self.declaration.maximum_publication_bytes,
+            )?;
             self.content.insert(hash);
         }
         Ok(bytes)
-    }
-
-    fn charge(&mut self, bytes: usize) -> Result<()> {
-        self.bytes = self
-            .bytes
-            .checked_add(u64::try_from(bytes)?)
-            .context("regional decision byte count overflow")?;
-        ensure!(
-            self.bytes <= self.declaration.maximum_publication_bytes,
-            "regional decision publication byte bound"
-        );
-        Ok(())
     }
 
     pub(super) async fn next(
@@ -272,19 +355,38 @@ impl Chain {
         producer: &ProducerIdentity,
     ) -> Result<Option<Publication>> {
         let name = format!("cut-{:08}.json", self.next_ordinal);
-        let Some(bytes) = read(
-            &self.root.join(&name),
-            self.declaration.maximum_object_bytes,
-        )
-        .await?
-        else {
+        let layout = self.declaration.publication_epochs;
+        let scope = layout.map(|epochs| epochs.cut_root(&self.root, self.next_ordinal));
+        let bytes = if let Some(directory) = &scope {
+            read_epoch_object(
+                directory,
+                Path::new(""),
+                &name,
+                self.declaration.maximum_object_bytes,
+            )
+            .await?
+        } else {
+            read(
+                &self.root.join(&name),
+                self.declaration.maximum_object_bytes,
+            )
+            .await?
+        };
+        let Some(bytes) = bytes else {
             if self
                 .last_gap_scan
                 .is_none_or(|last| last.elapsed() >= GAP_SCAN_INTERVAL)
             {
                 let root = self.root.clone();
                 let expected = self.next_ordinal;
-                tokio::task::spawn_blocking(move || check_gap(&root, expected)).await??;
+                tokio::task::spawn_blocking(move || {
+                    if let Some(layout) = layout {
+                        check_epoch_gap(&root, layout, expected)
+                    } else {
+                        check_gap(&root, expected)
+                    }
+                })
+                .await??;
                 self.last_gap_scan = Some(Instant::now());
             }
             return Ok(None);
@@ -415,7 +517,23 @@ impl Chain {
         let at = ProtocolTimestamp::from_utc(cut.evaluation_clock.utc.utc());
         let created_utc = previous.map_or(at, |previous| previous.created_utc);
 
-        self.charge(bytes.len())?;
+        let charged = if let (Some(reader), Some(layout), Some(directory)) =
+            (&mut self.epochs, layout, scope)
+        {
+            reader.enter(layout.epoch_index(self.next_ordinal), directory);
+            &mut reader
+                .active
+                .as_mut()
+                .context("regional policy epoch is unavailable")?
+                .bytes
+        } else {
+            &mut self.bytes
+        };
+        charge(
+            charged,
+            bytes.len(),
+            self.declaration.maximum_publication_bytes,
+        )?;
         if conditional {
             self.verify_source_cut(&cut).await?;
         }
@@ -765,6 +883,84 @@ fn read_file(path: &Path, maximum: u64) -> Result<Option<Vec<u8>>> {
         "regional decision artifact length changed"
     );
     Ok(Some(bytes))
+}
+
+fn charge(counter: &mut u64, bytes: usize, maximum: u64) -> Result<()> {
+    let next = counter
+        .checked_add(u64::try_from(bytes)?)
+        .context("regional decision byte count overflow")?;
+    ensure!(next <= maximum, "regional decision publication byte bound");
+    *counter = next;
+    Ok(())
+}
+
+fn directory_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.file_type().is_dir(),
+                "regional decision epoch is not a directory"
+            );
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn read_epoch_object(
+    root: &Path,
+    relative: &Path,
+    name: &str,
+    maximum: u64,
+) -> Result<Option<Vec<u8>>> {
+    let root = root.to_path_buf();
+    let directory = root.join(relative);
+    let path = directory.join(name);
+    tokio::task::spawn_blocking(move || {
+        if !directory_exists(&root)? || (directory != root && !directory_exists(&directory)?) {
+            return Ok(None);
+        }
+        read_file(&path, maximum)
+    })
+    .await?
+}
+
+fn check_epoch_gap(root: &Path, layout: PublicationEpochs, expected: u64) -> Result<()> {
+    let wanted = layout.epoch_index(expected);
+    let active = layout.cut_root(root, expected);
+    if directory_exists(&active)? {
+        check_gap(&active, expected)?;
+    }
+    for (index, entry) in fs::read_dir(root)?.enumerate() {
+        ensure!(
+            index < usize::from(layout.maximum_epochs()) + 16,
+            "regional decision publication directory entry bound"
+        );
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(ordinal) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("epoch-"))
+            .filter(|digits| digits.len() == 4 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        ensure!(
+            ordinal < u64::from(layout.maximum_epochs()) && entry.file_type()?.is_dir(),
+            "regional decision epoch is outside the declared bounds"
+        );
+        if ordinal > wanted {
+            ensure!(
+                active
+                    .join(format!("cut-{expected:08}.json"))
+                    .try_exists()?,
+                "regional decision cut {expected} is missing before observed epoch {ordinal}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn check_gap(root: &Path, expected: u64) -> Result<()> {

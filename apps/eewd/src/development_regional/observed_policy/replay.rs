@@ -6,7 +6,13 @@ use super::{
 use crate::development_regional::{
     Authority, JournalSummary, MAX_RESULT_BYTES, derived, journal_segments, nowcast,
 };
-use crate::recorded_regional::read_bounded;
+use crate::{
+    recorded_regional::read_bounded,
+    regional_policy_publication::{
+        EPOCHED_OBSERVED_POLICY, LEGACY_OBSERVED_POLICY, PublicationEpochs,
+        validate_publication_epochs,
+    },
+};
 use anyhow::{Context, Result, ensure};
 use eew_backend::{decision::BackendDecision, site::policy::HostObservedPolicy};
 use eew_core::{Clock, ClockError, ClockReading};
@@ -16,6 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
+    fs,
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -29,6 +36,7 @@ struct CompletedPolicy {
     cuts: usize,
     decision_revisions: usize,
     last_cut_sha256: Sha256Hex,
+    declaration_sha256: Option<Sha256Hex>,
     terminal: String,
     failure: Option<String>,
     warning_capability: bool,
@@ -36,9 +44,11 @@ struct CompletedPolicy {
 
 #[derive(Deserialize)]
 struct Declaration {
+    schema_version: String,
     authority: String,
     started_at: ClockReading,
     original_config_sha256: Sha256Hex,
+    publication_epochs: Option<PublicationEpochs>,
 }
 
 #[derive(Deserialize)]
@@ -151,15 +161,34 @@ impl Schedule {
     }
 }
 
-fn read_schedule(original: &Path, count: usize) -> Result<VecDeque<(OriginalCut, ContentHash)>> {
+fn read_schedule(
+    original: &Path,
+    count: usize,
+    epochs: Option<PublicationEpochs>,
+) -> Result<VecDeque<(OriginalCut, ContentHash)>> {
+    let maximum = epochs.map_or(MAX_CUTS as u64, PublicationEpochs::maximum_cuts);
     ensure!(
-        (2..=MAX_CUTS).contains(&count),
+        (2..=maximum).contains(&(count as u64)),
         "invalid stopped policy cut count"
     );
     let mut cuts = VecDeque::with_capacity(count);
     let mut bytes = 0;
+    let mut active = 0;
     for ordinal in 1..=count {
-        let file = read_bounded(&original.join(format!("cut-{ordinal:08}.json")), MAX_OBJECT)?;
+        let directory = if let Some(layout) = epochs {
+            let index = layout.epoch_index(ordinal as u64);
+            if index != active {
+                active = index;
+                bytes = 0;
+            }
+            PublicationEpochs::epoch_root(original, index)
+        } else {
+            original.to_path_buf()
+        };
+        let file = read_bounded(
+            &directory.join(format!("cut-{ordinal:08}.json")),
+            MAX_OBJECT,
+        )?;
         bytes += file.len();
         ensure!(
             bytes <= MAX_PUBLICATION,
@@ -327,6 +356,20 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     let original = root.join(DIRECTORY);
     let declaration_bytes = read_bounded(&original.join("declaration.json"), MAX_OBJECT)?;
     let declared: Declaration = serde_json::from_slice(&declaration_bytes)?;
+    ensure!(
+        matches!(
+            declared.schema_version.as_str(),
+            LEGACY_OBSERVED_POLICY | EPOCHED_OBSERVED_POLICY
+        ),
+        "unsupported observed policy declaration"
+    );
+    let epochs = declared.publication_epochs;
+    validate_publication_epochs(&declared.schema_version, epochs)?;
+    let declaration_hash = epochs.map(|_| digest(&declaration_bytes));
+    ensure!(
+        completed.declaration_sha256.map(Sha256Hex::content_hash) == declaration_hash,
+        "policy declaration differs from pinned result"
+    );
     let config_id = declared.original_config_sha256.content_hash();
     let config = read_bounded(
         &original
@@ -367,7 +410,7 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
             leases: Mutex::default(),
         }),
     });
-    let pending = read_schedule(&original, completed.cuts)?;
+    let pending = read_schedule(&original, completed.cuts, epochs)?;
     ensure!(
         pending.back().map(|(_, hash)| *hash) == Some(completed.last_cut_sha256.content_hash()),
         "terminal policy cut differs from pinned result"
@@ -378,6 +421,7 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
         original: &config,
         started: declared.started_at,
         software,
+        epochs,
     };
     let (worker, _) = Worker::open(fresh.path(), 0, policy, origin, clock, Arc::default())?;
     let mut schedule = Schedule {
@@ -395,9 +439,8 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     );
     let commits = schedule.worker.decisions.head().sequence;
     let checkpoint = schedule.worker.decisions.checkpoint_sha256();
-    let content_objects = schedule.worker.publication.known.len();
     let closed = schedule.worker.decisions.close().await;
-    let batches = comparison?;
+    let (batches, content_objects) = comparison?;
     closed?;
     Ok(json!({
         "result_sha256":expected.to_hex(), "original_producer_software_sha256":software.to_hex(),
@@ -416,7 +459,7 @@ fn compare_replay(
     journal: &JournalSummary,
     motion_epochs: Option<u8>,
     completed: &CompletedPolicy,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     compare_file(
         &schedule.worker.publication.root,
         original,
@@ -464,15 +507,29 @@ fn compare_replay(
             )?;
         }
     }
-    for hash in &worker.publication.known {
-        compare_file(
-            &worker.publication.root,
-            original,
-            &format!("content/{}.bin", hash.to_hex()),
-            MAX_OBJECT,
-        )?;
+    let fresh = &worker.publication.root;
+    let mut objects = compare_contents(fresh, original)?;
+    if let Some(epochs) = &worker.epochs {
+        let last = epochs.layout.epoch_index(completed.cuts as u64);
+        for index in 0..=last {
+            objects += compare_contents(
+                &PublicationEpochs::epoch_root(fresh, index),
+                &PublicationEpochs::epoch_root(original, index),
+            )?;
+        }
     }
-    Ok(batches)
+    Ok((batches, objects))
+}
+
+fn compare_contents(fresh: &Path, original: &Path) -> Result<usize> {
+    let mut count = 0;
+    for file in fs::read_dir(fresh.join("content"))? {
+        let name = file?.file_name();
+        let name = name.to_str().context("invalid policy content name")?;
+        compare_file(fresh, original, &format!("content/{name}"), MAX_OBJECT)?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 #[cfg(test)]

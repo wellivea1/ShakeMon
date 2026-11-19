@@ -457,3 +457,37 @@ async fn signed_recovery(
         .context("idle signed peer did not release its session")???;
     Ok(())
 }
+
+#[test]
+fn epoch_gap_refuses_later_scope_without_the_expected_cut() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let layout: PublicationEpochs = serde_json::from_value(json!({
+        "maximum_epochs":3,
+        "cuts_per_epoch":2,
+    }))?;
+    let first = PublicationEpochs::epoch_root(root.path(), 0);
+    let second = PublicationEpochs::epoch_root(root.path(), 1);
+    fs::create_dir(&first)?;
+    assert!(check_epoch_gap(root.path(), layout, 2).is_ok());
+    fs::create_dir(&second)?;
+    fs::write(second.join("cut-00000003.json"), b"later cut")?;
+    assert!(
+        check_epoch_gap(root.path(), layout, 2)
+            .err()
+            .context("future epoch concealed a missing cut")?
+            .to_string()
+            .contains("cut 2 is missing")
+    );
+    fs::write(first.join("cut-00000002.json"), b"just promoted")?;
+    assert!(check_epoch_gap(root.path(), layout, 2).is_ok());
+    assert!(check_epoch_gap(root.path(), layout, 5).is_ok());
+    fs::create_dir(PublicationEpochs::epoch_root(root.path(), 3))?;
+    assert!(
+        check_epoch_gap(root.path(), layout, 5)
+            .err()
+            .context("accepted extra epoch directory")?
+            .to_string()
+            .contains("outside the declared bounds")
+    );
+    Ok(())
+}

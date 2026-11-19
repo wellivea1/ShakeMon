@@ -3,7 +3,12 @@ mod replay;
 pub use replay::replay_observed_policy;
 
 use super::{AuthorityClock, derived, nowcast};
-use crate::recorded_regional::read_bounded;
+use crate::{
+    recorded_regional::read_bounded,
+    regional_policy_publication::{
+        EPOCHED_OBSERVED_POLICY, LEGACY_OBSERVED_POLICY, MAX_CUTS_PER_EPOCH, PublicationEpochs,
+    },
+};
 use anyhow::{Context, Result, ensure};
 use eew_backend::{
     decision::{BackendDecision, BackendDecisionSettings},
@@ -36,7 +41,7 @@ const UPSTREAM_PENDING: u8 = 0;
 const UPSTREAM_CLOSED: u8 = 1;
 const UPSTREAM_LOST: u8 = 2;
 const DIRECTORY: &str = "regional-observed-policy";
-pub(super) const MAX_CUTS: usize = 512;
+pub(super) const MAX_CUTS: usize = MAX_CUTS_PER_EPOCH as usize;
 pub(super) const MAX_OBJECT: usize = 4 * 1024 * 1024;
 pub(super) const MAX_CONTENT: usize = 4096;
 pub(super) const MAX_PUBLICATION: usize = 64 * 1024 * 1024;
@@ -54,7 +59,10 @@ pub(super) struct Publication {
 }
 impl Publication {
     pub(super) fn new(root: &Path, directory: &str, minimum_free: u64) -> Result<Self> {
-        let root = root.join(directory);
+        Self::create(root.join(directory), minimum_free)
+    }
+
+    fn create(root: PathBuf, minimum_free: u64) -> Result<Self> {
         fs::create_dir(&root)?;
         let content = root.join("content");
         fs::create_dir(&content)?;
@@ -66,20 +74,25 @@ impl Publication {
             minimum_free,
         })
     }
-    pub(super) fn write(&mut self, name: &str, data: &[u8], content: bool) -> Result<()> {
+    fn check_write(&self, length: usize) -> Result<usize> {
         let next = self
             .bytes
-            .checked_add(data.len())
+            .checked_add(length)
             .context("policy publication overflow")?;
         ensure!(
-            data.len() <= MAX_OBJECT && next <= MAX_PUBLICATION,
+            length <= MAX_OBJECT && next <= MAX_PUBLICATION,
             "policy publication byte limit"
         );
         ensure!(
             fs4::available_space(&self.root)?
-                >= self.minimum_free.saturating_add(u64::try_from(data.len())?),
+                >= self.minimum_free.saturating_add(u64::try_from(length)?),
             "policy free space floor"
         );
+        Ok(next)
+    }
+
+    pub(super) fn write(&mut self, name: &str, data: &[u8], content: bool) -> Result<()> {
+        let next = self.check_write(data.len())?;
         let mut object =
             ImmutableObjectWriter::create(if content { &self.content } else { &self.root }, name)?;
         object.write(data)?;
@@ -106,8 +119,38 @@ impl Publication {
     }
 }
 
+struct EpochWriter {
+    layout: PublicationEpochs,
+    active: Option<(u64, Publication)>,
+    completed_bytes: usize,
+}
+
+impl EpochWriter {
+    fn enter(&mut self, root: &Publication, ordinal: u64) -> Result<()> {
+        let index = self.layout.epoch_index(ordinal);
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(current, _)| *current == index)
+        {
+            return Ok(());
+        }
+        let directory = PublicationEpochs::epoch_root(&root.root, index);
+        let next = Publication::create(directory, root.minimum_free)?;
+        if let Some((_, previous)) = self.active.replace((index, next)) {
+            self.completed_bytes += previous.bytes;
+        }
+        Ok(())
+    }
+
+    fn bytes(&self) -> usize {
+        self.completed_bytes + self.active.as_ref().map_or(0, |(_, store)| store.bytes)
+    }
+}
+
 struct Worker {
     publication: Publication,
+    epochs: Option<EpochWriter>,
     policy: HostObservedPolicy,
     decisions: BackendDecision,
     clock: Arc<AuthorityClock>,
@@ -125,6 +168,14 @@ struct PolicyOrigin<'a> {
     original: &'a [u8],
     started: ClockReading,
     software: ContentHash,
+    epochs: Option<PublicationEpochs>,
+}
+
+pub(super) struct Configuration {
+    pub authority: String,
+    pub original: Vec<u8>,
+    pub policy: HostObservedPolicy,
+    pub epochs: Option<PublicationEpochs>,
 }
 
 impl Worker {
@@ -141,6 +192,7 @@ impl Worker {
             original,
             started,
             software,
+            epochs,
         } = origin;
         let mut publication = Publication::new(root, DIRECTORY, minimum_free)?;
         let config = publication.retain(original)?;
@@ -179,10 +231,19 @@ impl Worker {
             epoch,
             clock.clone(),
         )?;
-        let declaration = json!({"schema_version":"eew.development-regional.observed-policy/1","authority":authority,
+        let schema = if epochs.is_some() {
+            EPOCHED_OBSERVED_POLICY
+        } else {
+            LEGACY_OBSERVED_POLICY
+        };
+        let maximum_cuts = epochs.map_or(MAX_CUTS as u64, PublicationEpochs::maximum_cuts);
+        let mut declaration = json!({"schema_version":schema,"authority":authority,
             "original_config_sha256":config.to_hex(),"registration_sha256":decisions.registration_sha256().to_hex(),
-            "started_at":started,"warning_capability":false,"maximum_cuts":MAX_CUTS,"maximum_object_bytes":MAX_OBJECT,
+            "started_at":started,"warning_capability":false,"maximum_cuts":maximum_cuts,"maximum_object_bytes":MAX_OBJECT,
             "maximum_content_objects":MAX_CONTENT,"maximum_publication_bytes":MAX_PUBLICATION});
+        if let Some(layout) = epochs {
+            declaration["publication_epochs"] = json!(layout);
+        }
         publication.write(
             "declaration.json",
             &serde_json::to_vec(&declaration)?,
@@ -191,6 +252,11 @@ impl Worker {
         let worker = Worker {
             policy,
             publication,
+            epochs: epochs.map(|layout| EpochWriter {
+                layout,
+                active: None,
+                completed_bytes: 0,
+            }),
             decisions,
             clock,
             authority: authority.to_owned(),
@@ -203,6 +269,13 @@ impl Worker {
             status,
         };
         Ok((worker, declaration))
+    }
+
+    fn cut_store(&mut self) -> &mut Publication {
+        self.epochs
+            .as_mut()
+            .and_then(|writer| writer.active.as_mut())
+            .map_or(&mut self.publication, |(_, store)| store)
     }
 
     fn live(&self) -> Option<&DecisionLifecycleRecord> {
@@ -225,14 +298,22 @@ impl Worker {
         parents: &[ProductEnvelope],
         admitted: Option<ClockReading>,
     ) -> Result<bool> {
-        ensure!(self.ordinal < MAX_CUTS, "policy cut limit");
+        let ordinal = self.ordinal + 1;
+        let maximum = self
+            .epochs
+            .as_ref()
+            .map_or(MAX_CUTS as u64, |writer| writer.layout.maximum_cuts());
+        ensure!(ordinal as u64 <= maximum, "policy cut limit");
+        if let Some(epochs) = &mut self.epochs {
+            epochs.enter(&self.publication, ordinal as u64)?;
+        }
         let reading = self.clock.now()?;
         ensure!(
             admitted.is_none_or(|at| at.monotonic <= reading.monotonic),
             "policy admission clock moved backwards"
         );
         let (reference, evaluation) = self.policy.assess(parents, reading)?;
-        let reference_hash = self.publication.retain(&serde_json::to_vec(&reference)?)?;
+        let reference_hash = self.cut_store().retain(&serde_json::to_vec(&reference)?)?;
         ensure!(
             reference_hash == evaluation.reference_payload_sha256,
             "policy reference identity differs"
@@ -243,7 +324,7 @@ impl Worker {
             for parent in parents {
                 let bytes = serde_json::to_vec(&parent.payload)?;
                 if digest(&bytes) == id {
-                    self.publication.retain(&bytes)?;
+                    self.cut_store().retain(&bytes)?;
                     found = true;
                     break;
                 }
@@ -253,7 +334,7 @@ impl Worker {
         }
         evidence.sort_unstable();
         evidence.dedup();
-        let evaluation_hash = self.publication.retain(&serde_json::to_vec(&evaluation)?)?;
+        let evaluation_hash = self.cut_store().retain(&serde_json::to_vec(&evaluation)?)?;
         let basis = DecisionBasis {
             policy_class: self.policy.profile().policy_class,
             policy_sha256: self.policy.policy_sha256(),
@@ -262,6 +343,9 @@ impl Worker {
             evidence_refs: evidence,
             event_refs: vec![],
         };
+        if self.epochs.is_some() {
+            self.cut_store().check_write(MAX_OBJECT)?;
+        }
         let live = self.live().cloned();
         let level = self
             .policy
@@ -288,7 +372,6 @@ impl Worker {
             view.data.is_some(),
             "policy checkpoint exceeds publication bound"
         );
-        let ordinal = self.ordinal + 1;
         let bytes = serde_json::to_vec(&json!({
             "schema_version":"eew.development-regional.observed-policy-cut/2","authority":self.authority,
             "ordinal":ordinal,"previous_cut_sha256":self.previous,"trigger":trigger,
@@ -297,7 +380,7 @@ impl Worker {
             "evaluation_sha256":evaluation_hash.to_hex(),"reference_payload_sha256":reference_hash.to_hex(),
             "decision_view":view,"decision_revisions":revisions,"warning_capability":false
         }))?;
-        self.publication
+        self.cut_store()
             .write(&format!("cut-{ordinal:08}.json"), &bytes, false)?;
         self.previous = Some(digest(&bytes).to_hex());
         self.ordinal = ordinal;
@@ -455,28 +538,31 @@ impl Run {
     pub fn start(
         root: &Path,
         minimum_free: u64,
-        authority: &str,
-        original: &[u8],
-        policy: HostObservedPolicy,
+        configuration: Configuration,
         started: ClockReading,
         clock: Arc<AuthorityClock>,
     ) -> Result<Self> {
         let (dispatch, inputs) = derived::Dispatch::channel("observed-policy", clock.clone());
         let origin = PolicyOrigin {
-            authority,
-            original,
+            authority: &configuration.authority,
+            original: &configuration.original,
             started,
             software: crate::current_binary_hash()?,
+            epochs: configuration.epochs,
         };
         let (mut worker, declaration) = Worker::open(
             root,
             minimum_free,
-            policy,
+            configuration.policy,
             origin,
             clock,
             dispatch.status.clone(),
         )?;
         let terminal = worker.terminal.clone();
+        let declaration_hash = configuration
+            .epochs
+            .map(|_| serde_json::to_vec(&declaration).map(|bytes| digest(&bytes)))
+            .transpose()?;
         worker.cut("started", &[], None)?;
         let (send, done) = oneshot::channel();
         thread::Builder::new()
@@ -487,13 +573,18 @@ impl Run {
                     worker.status.fail(error.to_string());
                 }
                 let end = outcome.unwrap_or("unconfirmed");
-                let summary = json!({
+                let bytes =
+                    worker.publication.bytes + worker.epochs.as_ref().map_or(0, EpochWriter::bytes);
+                let mut summary = json!({
                     "terminal": end, "failure": worker.status.failure(),
                     "cuts": worker.ordinal, "decision_revisions": worker.revisions,
                     "processed_batches": worker.processed_batches,
-                    "last_cut_sha256": worker.previous, "publication_bytes": worker.publication.bytes,
+                    "last_cut_sha256": worker.previous, "publication_bytes": bytes,
                     "warning_capability": false
                 });
+                if let Some(hash) = declaration_hash {
+                    summary["declaration_sha256"] = json!(hash.to_hex());
+                }
                 send.send(summary).unwrap_or(());
             })?;
         Ok(Self {

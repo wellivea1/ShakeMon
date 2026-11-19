@@ -19,7 +19,7 @@ impl Clock for Samples {
             .ok_or(ClockError::Overflow)
     }
 }
-fn grid_rows(run: &Path, direct: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
+pub(super) fn grid_rows(run: &Path, direct: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
     let legacy = run.join("regional-direct-motion.jsonl");
     let journal = &direct["journal"];
     if direct.get("journal_layout").is_none() {
