@@ -2224,10 +2224,15 @@ pub async fn run_with_options(
         ensure!(
             options.journal_segment_bytes.is_some()
                 && options.checkpoint
-                && config.verified_journal_encoding == journal_segments::Encoding::Gzip,
+                && config.verified_journal_encoding.is_gzip(),
             "verified journal epochs require gzip segments and a confirmed checkpoint"
         );
     }
+    ensure!(
+        config.verified_journal_encoding != journal_segments::Encoding::GzipCompact
+            || config.verified_journal_maximum_epochs.is_some(),
+        "compact gzip verified journals require explicit journal epochs"
+    );
     if let Some(segment_bytes) = options.journal_segment_bytes {
         ensure!(
             options.checkpoint || predecessor.is_none(),

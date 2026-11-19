@@ -25,6 +25,7 @@ use super::{
 
 pub(super) const SCHEMA: &str = "eew.development-regional.checkpoint/1";
 pub(super) const EPOCH_SCHEMA: &str = "eew.development-regional.checkpoint/4";
+pub(super) const COMPACT_EPOCH_SCHEMA: &str = "eew.development-regional.checkpoint/5";
 pub(super) const GRANT_JOURNAL_SCHEMA: &str = "eew.development-regional/6";
 pub(super) const GZIP_SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/3";
 pub(super) const SEGMENTED_SCHEMA: &str = "eew.development-regional.checkpoint/2";
@@ -143,12 +144,20 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
         grant_roots: grant_roots.as_ref(),
         ..ObservedPrefix::default()
     };
-    if snapshot["schema_version"] == EPOCH_SCHEMA {
+    if matches!(
+        snapshot["schema_version"].as_str(),
+        Some(EPOCH_SCHEMA | COMPACT_EPOCH_SCHEMA)
+    ) {
+        let encoding = if snapshot["schema_version"] == COMPACT_EPOCH_SCHEMA {
+            journal_segments::Encoding::GzipCompact
+        } else {
+            journal_segments::Encoding::Gzip
+        };
         let prefix: journal_segments::EpochPrefix =
             serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
                 .context("checkpoint journal epoch index")?;
-        let layout = prefix.layout();
-        prefix.verify(root, |event| {
+        let layout = prefix.layout(encoding);
+        prefix.verify(root, encoding, |event| {
             observed.observe(event, snapshot, Some(&layout))
         })?;
     } else if matches!(

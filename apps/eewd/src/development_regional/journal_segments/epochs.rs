@@ -12,6 +12,7 @@ use std::{
 
 pub(in crate::development_regional) const LAYOUT_SCHEMA: &str =
     "eew.development-regional.journal-epochs/1";
+pub(super) const COMPACT_LAYOUT_SCHEMA: &str = "eew.development-regional.journal-epochs/2";
 const MANIFEST_SCHEMA: &str = "eew.development-regional.journal-epoch-manifest/1";
 pub(super) const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MANIFEST: &str = "manifest.json";
@@ -101,14 +102,20 @@ pub(in crate::development_regional) struct EpochPrefix {
     segments: Vec<Receipt>,
 }
 impl EpochPrefix {
-    pub fn layout(&self) -> Value {
-        Encoding::Gzip.primary_selection(self.data_segment_bytes, Some(self.maximum_epochs))
+    pub fn layout(&self, encoding: Encoding) -> Value {
+        encoding.primary_selection(self.data_segment_bytes, Some(self.maximum_epochs))
     }
-    pub fn verify(&self, root: &Path, mut observe: impl FnMut(Value) -> Result<()>) -> Result<()> {
+    pub fn verify(
+        &self,
+        root: &Path,
+        encoding: Encoding,
+        mut observe: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
         verify_progress(
             &directory(&root.join("regional.jsonl")),
             self.data_segment_bytes,
             self.maximum_epochs,
+            encoding,
             &self.completed_epochs,
             &self.segments,
             &mut observe,
@@ -121,6 +128,7 @@ pub(super) fn verify_progress(
     root: &Path,
     segment_bytes: usize,
     maximum_epochs: u8,
+    encoding: Encoding,
     completed_epochs: &[ManifestRef],
     segments: &[Receipt],
     observe: &mut impl FnMut(Value) -> Result<()>,
@@ -165,7 +173,7 @@ pub(super) fn verify_progress(
             &manifest.segments,
             &folder,
             segment_bytes,
-            Encoding::Gzip,
+            encoding,
             observe,
         )?;
         previous = Some(&reference.sha256);
@@ -175,7 +183,7 @@ pub(super) fn verify_progress(
         fs::symlink_metadata(&active)?.is_dir(),
         "checkpoint active journal epoch directory"
     );
-    progress.verify(segments, &active, segment_bytes, Encoding::Gzip, observe)?;
+    progress.verify(segments, &active, segment_bytes, encoding, observe)?;
     Ok(progress)
 }
 
@@ -199,6 +207,7 @@ mod tests {
             directory,
             encoding: Encoding::Gzip,
             decoded_bytes: 0,
+            restored_bytes: 0,
             minimum_free_bytes: 0,
             segment_bytes: MIN_SEGMENT_BYTES,
             segments: Vec::new(),
@@ -229,7 +238,7 @@ mod tests {
         events(&mut writer, 0..2 * MAX_DATA_SEGMENTS + 1)?;
         let final_prefix = prefix(&writer)?;
         let mut seen = Vec::new();
-        final_prefix.verify(root, |row| {
+        final_prefix.verify(root, Encoding::Gzip, |row| {
             seen.push(row["sequence"].as_u64().context("sequence")?);
             Ok(())
         })?;
@@ -252,10 +261,14 @@ mod tests {
         let corrupt = serde_json::to_vec(&manifest)?;
         assert_eq!(corrupt.len(), bytes.len());
         fs::write(&second, &corrupt)?;
-        assert!(final_prefix.verify(root, |_| Ok(())).is_err());
+        assert!(
+            final_prefix
+                .verify(root, Encoding::Gzip, |_| Ok(()))
+                .is_err()
+        );
         let mut corrupted = prefix(&writer)?;
         corrupted.completed_epochs[1].sha256 = hash(&corrupt);
-        assert!(corrupted.verify(root, |_| Ok(())).is_err());
+        assert!(corrupted.verify(root, Encoding::Gzip, |_| Ok(())).is_err());
         fs::write(&second, &bytes)?;
         let mut state = json!({"record_type":"finalization"});
         let data_and_indexes = writer.confirmed_bytes;
@@ -306,6 +319,55 @@ mod tests {
     }
 
     #[test]
+    fn compact_epoch_verifies_original_bytes_and_refuses_changed_receipts() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path();
+        let mut writer = writer(root, 2)?;
+        writer.encoding = Encoding::GzipCompact;
+        let expected = super::super::compact::tests::motion_event(-0.0);
+        for _ in 0..=MAX_DATA_SEGMENTS {
+            writer.append(&expected)?;
+            writer.close_segment()?;
+        }
+        assert_eq!(writer.epochs.as_ref().context("epochs")?.sealed.len(), 1);
+        let verified = prefix(&writer)?;
+        let mut observed = 0;
+        verified.verify(root, Encoding::GzipCompact, |event| {
+            assert_eq!(super::super::line(&event)?, super::super::line(&expected)?);
+            observed += 1;
+            Ok(())
+        })?;
+        assert_eq!(observed, MAX_DATA_SEGMENTS + 1);
+        assert!(verified.verify(root, Encoding::Gzip, |_| Ok(())).is_err());
+
+        let last = &mut writer.segments[0];
+        let saved = last
+            .restored_events
+            .take()
+            .context("original event receipt")?;
+        let decoded = last
+            .decoded_events
+            .as_ref()
+            .context("decoded event receipt")?;
+        assert!(decoded.bytes < saved.bytes);
+        last.restored_events = Some(super::super::DecodedEvents {
+            bytes: saved.bytes,
+            sha256: "0".repeat(64),
+        });
+        let altered = prefix(&writer)?;
+        assert!(
+            format!(
+                "{:#}",
+                altered
+                    .verify(root, Encoding::GzipCompact, |_| Ok(()))
+                    .unwrap_err()
+            )
+            .contains("restored event identity")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn manifest_storage_and_maximum_epochs_refuse_before_new_data() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut writer = writer(root.path(), 2)?;
@@ -345,7 +407,7 @@ mod tests {
         );
         assert_eq!(writer.confirmed_events, 63);
         let mut count = 0;
-        previous.verify(root.path(), |_| {
+        previous.verify(root.path(), Encoding::Gzip, |_| {
             count += 1;
             Ok(())
         })?;
