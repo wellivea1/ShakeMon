@@ -197,7 +197,7 @@ impl Fixture {
         self.events
             .try_iter()
             .filter_map(|message| match message {
-                JournalWork::Event(event) => Some(event),
+                JournalWork::Event { value, .. } => Some(value),
                 JournalWork::Confirm(_) => None,
             })
             .collect()

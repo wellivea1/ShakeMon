@@ -275,6 +275,7 @@ mod tests {
         let summary = super::super::JournalSummary {
             lines_written: writer.confirmed_events + 1,
             bytes_written: writer.confirmed_bytes,
+            peak_event_queue_age_nanos: None,
             failure: None,
             sha256: None,
             segments: Some(super::super::Summary {

@@ -14,6 +14,8 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
 };
 
+const JOURNAL_GZIP_LEVEL: u32 = 3;
+
 pub(super) const MAX_DECODED_EVENT_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
@@ -78,7 +80,7 @@ impl Encoding {
         match self {
             Self::Jsonl => Ok(Cow::Borrowed(source)),
             Self::Gzip => {
-                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::new(JOURNAL_GZIP_LEVEL));
                 encoder.write_all(source)?;
                 Ok(Cow::Owned(encoder.finish()?))
             }
@@ -132,5 +134,27 @@ impl<R: Read> Read for HashingReader<'_, R> {
         let count = self.inner.read(buf)?;
         self.digest.update(&buf[..count]);
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_members_written_with_both_compression_levels() -> Result<()> {
+        let previous_row = b"{\"kind\":\"earlier event\"}\n";
+        let current_row = b"{\"kind\":\"later event\"}\n";
+        let mut previous = GzEncoder::new(Vec::new(), Compression::fast());
+        previous.write_all(previous_row)?;
+        let mut members = previous.finish()?;
+        members.extend_from_slice(&Encoding::Gzip.encode(current_row)?);
+
+        let mut restored = Vec::new();
+        Encoding::Gzip
+            .reader(members.as_slice())
+            .read_to_end(&mut restored)?;
+        assert_eq!(restored, [previous_row.as_slice(), current_row].concat());
+        Ok(())
     }
 }
