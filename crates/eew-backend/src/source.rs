@@ -127,6 +127,9 @@ pub struct SourceRunSummary {
     /// Original regional parents withheld during witness capacity recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub witness_capacity_refusals: Option<u64>,
+    /// Verified receiver offers withheld during regional registry recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_capacity_refusals: Option<u64>,
     pub out_of_scope_observations: usize,
     pub updates: usize,
     pub evaluations: u64,

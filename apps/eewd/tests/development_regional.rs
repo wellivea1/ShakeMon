@@ -3447,7 +3447,7 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
         .ok_or("connection profiles")?
         .truncate(1);
 
-    let xml = regional_fixture::metadata_with_triplet_epochs(STATIONS[0], SECONDS)?;
+    let xml = regional_fixture::metadata_with_triplet_epochs(STATIONS[0], SECONDS, false)?;
     fs::write(root.path().join("metadata.xml"), &xml)?;
     config["metadata"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
     let source_config = root.path().join("source.json");
@@ -3555,6 +3555,158 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
     assert_eq!(
         late["input_observation"]["disposition"]["disposition"],
         "late"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn regional_source_reoffers_unchanged_receiver_epochs_after_saturation()
+-> Result<(), Box<dyn Error>> {
+    use eew_core::{Clock, ManualClock};
+    use eew_domain::{DurationNanos, MonotonicTimestamp};
+    use std::time::Duration;
+
+    const INITIAL_SECONDS: usize = 15;
+    const PACKET_STEP: DurationNanos = DurationNanos::from_nanos(250_000_000);
+    let root = TempDir::new()?;
+    let a = TcpListener::bind("127.0.0.1:0").await?;
+    let b = TcpListener::bind("127.0.0.1:0").await?;
+    let path = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut documents = Vec::new();
+    for station in STATIONS {
+        let xml = regional_fixture::metadata_with_triplet_epochs(station, 15, true)?;
+        let xml_path = root.path().join(format!("{station}-epochs.xml"));
+        fs::write(&xml_path, &xml)?;
+        let mut entry = config["metadata"][0].clone();
+        entry["path"] = json!(xml_path);
+        entry["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
+        documents.push(entry);
+    }
+    config["metadata"] = json!(documents);
+    let source_config = root.path().join("source.json");
+    let source_bytes = serde_json::to_vec(&regional_fixture::source_config())?;
+    fs::write(&source_config, &source_bytes)?;
+    config["verified_source"] = json!({
+        "path": source_config, "sha256": format!("{:x}", Sha256::digest(&source_bytes)),
+        "authority": "authored.regional.receiver-saturation",
+    });
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    for (old, new) in [
+        ("max_records = 18", "max_records = 180"),
+        ("max_file_count = 64", "max_file_count = 512"),
+        (
+            "max_original_payload_bytes = 32768",
+            "max_original_payload_bytes = 1048576",
+        ),
+        (
+            "max_finalized_bytes = 1048576",
+            "max_finalized_bytes = 4194304",
+        ),
+        ("max_duration_millis = 5000", "max_duration_millis = 60000"),
+    ] {
+        replace_profile_limits(&path, old, new)?;
+    }
+
+    let clock = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_484_006_425_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    ));
+    let peer_clock = clock.clone();
+    let station_journal = root.path().join("runs/a/regional.jsonl");
+    let source_journal = root.path().join("runs/a/regional-source.journal");
+    let input_a = frames(&STATIONS[..3], 19)?;
+    let input_b = frames(&STATIONS[3..], 19)?;
+    let per_batch = (STATIONS.len() / 2) * CHANNELS.len();
+    let (stop, shutdown) = watch::channel(false);
+    let peer = tokio::spawn(async move {
+        let ((mut first, _), (mut second, _)) = tokio::try_join!(a.accept(), b.accept())?;
+        tokio::try_join!(negotiate(&mut first), negotiate(&mut second))?;
+        let mut progress = StationDeliveryProgress::default();
+        let mut sent = 0;
+        for (batch, (left, right)) in input_a
+            .chunks_exact(per_batch)
+            .zip(input_b.chunks_exact(per_batch))
+            .enumerate()
+        {
+            if batch == INITIAL_SECONDS {
+                let deferred = wait_for_source_work(&source_journal, "deferred").await?;
+                assert_eq!(deferred["source_fit_work"]["limit"], "receiver_epochs");
+                let cut = deferred["source_fit_work"]["retry_at_monotonic"]
+                    .as_u64()
+                    .ok_or("receiver retry time")?;
+                assert_eq!(cut, 33_750_000_000);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let before = peer_clock.now()?.monotonic.nanos();
+                peer_clock.advance(DurationNanos::from_nanos(
+                    cut.checked_sub(before + 1)
+                        .ok_or("receiver cut already due")?,
+                ))?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                peer_clock.advance(DurationNanos::from_nanos(1))?;
+                let resumed = wait_for_source_work(&source_journal, "resumed").await?;
+                assert_eq!(resumed["processing_clock"]["monotonic"], cut);
+            } else {
+                peer_clock.advance(PACKET_STEP)?;
+            }
+            for (left, right) in left.iter().zip(right) {
+                tokio::try_join!(first.write_all(left), second.write_all(right))?;
+                sent += 2;
+                progress.wait(&station_journal, sent).await?;
+            }
+        }
+        assert_eq!(sent, 342);
+        stop.send_replace(true);
+        let mut a_buffer = [0];
+        let mut b_buffer = [0];
+        let closed = tokio::time::timeout(Duration::from_secs(7), async {
+            tokio::try_join!(first.read(&mut a_buffer), second.read(&mut b_buffer))
+        })
+        .await??;
+        assert_eq!(closed, (0, 0));
+        Ok::<_, PeerError>(())
+    });
+
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let result = eewd::development_regional::run_with_options(
+        &path,
+        &context,
+        producer()?,
+        clock,
+        shutdown,
+        eewd::development_regional::RegionalRunOptions {
+            working_retirement: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    if let Err(error) = peer.await? {
+        return Err(format!(
+            "{error}; connections {}; source {}",
+            result["connections"], result["verified_source"]
+        )
+        .into());
+    }
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(result["connections"][0]["read_back_verified_records"], 171);
+    assert_eq!(result["connections"][1]["read_back_verified_records"], 171);
+    for station in result["stations"].as_array().ok_or("stations")? {
+        assert_eq!(station["counters"]["generation_resets"], 0);
+        assert_eq!(station["counters"]["processed_records"], 57);
+    }
+    let source = &result["verified_source"];
+    assert_eq!(source["journal_terminal_state"], "closed", "{source:#}");
+    assert!(source["failure"].is_null());
+    assert_eq!(source["refused_batches"], 0);
+    assert_eq!(source["unprocessed_accepted_batches"], 0);
+    assert_eq!(
+        source["processing"]["source"]["receiver_capacity_refusals"],
+        14
+    );
+    assert_eq!(source["processing"]["registered_epochs"], 18);
+    assert_eq!(
+        source["processing"]["onsets"]["scientific_path_available"],
+        true
     );
     Ok(())
 }

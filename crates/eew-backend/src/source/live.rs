@@ -135,6 +135,7 @@ pub enum FitWorkLimit {
     Observations,
     CandidateWitnesses,
     PickWitnesses,
+    ReceiverEpochs,
 }
 
 impl FitWorkLimit {
@@ -145,6 +146,7 @@ impl FitWorkLimit {
             Self::Observations => "regional source observation capacity",
             Self::CandidateWitnesses => "regional source candidate witness capacity",
             Self::PickWitnesses => "regional source original pick witness capacity",
+            Self::ReceiverEpochs => "regional source receiver epoch capacity",
         }
     }
 }
@@ -237,6 +239,8 @@ pub struct Publisher {
     fit_retry: Option<FitRetry>,
     omitted_observation_deadline: Option<MonotonicTimestamp>,
     witness_recovery: Option<FitRetry>,
+    receiver_retry: Option<FitRetry>,
+    receiver_reoffer_at: Option<MonotonicTimestamp>,
     fit_work_transition: Option<FitWorkTransition>,
     epochs: BTreeMap<(String, ContentHash), Epoch>,
     last_monotonic: Option<MonotonicTimestamp>,
@@ -524,6 +528,8 @@ impl Publisher {
             fit_retry: None,
             omitted_observation_deadline: None,
             witness_recovery: None,
+            receiver_retry: None,
+            receiver_reoffer_at: None,
             fit_work_transition: None,
             epochs: BTreeMap::new(),
             last_monotonic: None,
@@ -559,6 +565,14 @@ impl Publisher {
         if self.disabled {
             return Ok(());
         }
+        let recovery_clock = if self.receiver_retry.is_some() {
+            let reading = clock.now()?;
+            self.check_publication_clock(reading.monotonic)?;
+            self.reopen_receiver_registry(reading.monotonic);
+            Some(reading)
+        } else {
+            None
+        };
         let epoch = record.metadata().epoch();
         let key = (epoch.source().canonical().to_owned(), epoch.epoch_sha256());
         let regional_group = self
@@ -574,7 +588,10 @@ impl Publisher {
                 return Ok(());
             }
         }
-        let registered = clock.now()?;
+        if self.receiver_retry.is_some() {
+            return self.refuse_receiver_capacity();
+        }
+        let registered = recovery_clock.map_or_else(|| clock.now(), Ok)?;
         if let Some(group) = &regional_group {
             self.retire_ended_receiver_epochs(
                 group,
@@ -583,7 +600,19 @@ impl Publisher {
             );
         }
         if self.epochs.len() >= MAX_EPOCHS && !self.epochs.contains_key(&key) {
-            return Err(capacity("live source metadata capacity"));
+            if regional_group.is_none() {
+                return Err(capacity("live source metadata capacity"));
+            }
+            let cut = observation_deadline(
+                registered.monotonic,
+                self.summary.config.source.observation_window_nanos,
+            )?;
+            self.receiver_retry = Some(FitRetry {
+                limit: FitWorkLimit::ReceiverEpochs,
+                retry_at_monotonic: cut,
+            });
+            self.receiver_reoffer_at = Some(cut);
+            return self.refuse_receiver_capacity();
         }
         self.epochs.insert(
             key,
@@ -597,6 +626,41 @@ impl Publisher {
         );
         self.summary.registered_epochs = self.epochs.len();
         Ok(())
+    }
+
+    /// Latest admission cut. The live station owners can reoffer their current
+    /// receiver metadata on accepted waveforms at or after this cut.
+    pub fn receiver_reoffer_at(&self) -> Option<MonotonicTimestamp> {
+        self.receiver_reoffer_at
+    }
+
+    fn refuse_receiver_capacity(&mut self) -> Result<(), crate::BackendError> {
+        let count = self
+            .state
+            .output
+            .summary
+            .receiver_capacity_refusals
+            .get_or_insert(0);
+        *count = count
+            .checked_add(1)
+            .ok_or_else(|| error("source receiver capacity refusal count overflow"))?;
+        Ok(())
+    }
+
+    fn reopen_receiver_registry(&mut self, now: MonotonicTimestamp) {
+        // Wait for the deferral update to withdraw current source products,
+        // even when the first update after the refusal is already due.
+        if self
+            .receiver_retry
+            .is_some_and(|retry| self.fit_retry == Some(retry) && now >= retry.retry_at_monotonic)
+        {
+            self.epochs.clear();
+            self.summary.registered_epochs = 0;
+            if let Some(waveforms) = &mut self.state.regional_magnitude {
+                waveforms.clear();
+            }
+            self.receiver_retry = None;
+        }
     }
 
     fn retire_ended_receiver_epochs(
@@ -756,6 +820,12 @@ impl Publisher {
         produced: MonotonicTimestamp,
         now: MonotonicTimestamp,
     ) -> Result<bool, crate::BackendError> {
+        if self.receiver_retry.is_some()
+            || self.receiver_reoffer_at.is_some_and(|cut| produced < cut)
+        {
+            self.refuse_availability(AvailabilityRefusal::BeforeSourceRecovery);
+            return Ok(false);
+        }
         let recovering = self
             .witness_recovery
             .is_some_and(|cut| now < cut.retry_at_monotonic);
@@ -1098,6 +1168,21 @@ impl Publisher {
         self.update_source(&[], clock, stations, None)
     }
 
+    fn check_publication_clock(
+        &self,
+        reading: MonotonicTimestamp,
+    ) -> Result<(), crate::BackendError> {
+        if let Some(last) = self.last_monotonic
+            && reading < last
+        {
+            return Err(crate::BackendError::PublicationClockMovedBackwards {
+                previous_nanos: last.nanos(),
+                observed_nanos: reading.nanos(),
+            });
+        }
+        Ok(())
+    }
+
     fn update_source(
         &mut self,
         parents: &[ProductEnvelope],
@@ -1131,15 +1216,7 @@ impl Publisher {
             .map(|(station, authority)| (*station, authority));
         let began = Instant::now();
         let started = clock.now()?;
-        if self
-            .last_monotonic
-            .is_some_and(|last| started.monotonic < last)
-        {
-            return Err(crate::BackendError::PublicationClockMovedBackwards {
-                previous_nanos: self.last_monotonic.map_or(0, |last| last.nanos()),
-                observed_nanos: started.monotonic.nanos(),
-            });
-        }
+        self.check_publication_clock(started.monotonic)?;
         self.state.actual_clock = Some(started);
         let at = u64::try_from(
             started
@@ -1150,6 +1227,7 @@ impl Publisher {
                 .ok_or_else(|| error("live source UTC overflow"))?,
         )
         .map_err(error)?;
+        self.reopen_receiver_registry(started.monotonic);
         if self.invalidated {
             if let Some(waveforms) = &mut self.state.regional_magnitude {
                 waveforms.clear();
@@ -1159,9 +1237,9 @@ impl Publisher {
             self.state.inputs.clear();
             self.candidates.clear();
             // The source intake cut also gates late parents after invalidation.
-            self.fit_retry = self
-                .fit_retry
-                .filter(|retry| Some(*retry) == self.witness_recovery);
+            self.fit_retry = self.fit_retry.filter(|retry| {
+                Some(*retry) == self.witness_recovery || retry.limit == FitWorkLimit::ReceiverEpochs
+            });
             self.omitted_observation_deadline = None;
             self.invalidated = false;
             if self.withdrawal_already_published {
@@ -1294,10 +1372,10 @@ impl Publisher {
             .omitted_observation_deadline
             .filter(|deadline| started.monotonic < *deadline);
         let mut fitted = false;
-        if let Some(retry) = self
-            .witness_recovery
-            .filter(|cut| started.monotonic < cut.retry_at_monotonic)
-        {
+        if let Some(retry) = self.receiver_retry.or_else(|| {
+            self.witness_recovery
+                .filter(|cut| started.monotonic < cut.retry_at_monotonic)
+        }) {
             self.defer_fit(retry, at)?;
         } else if let Some(retry_at_monotonic) = self.omitted_observation_deadline {
             self.defer_fit(
@@ -2217,6 +2295,89 @@ mod tests {
         assert!(publisher.state.active.values().all(|track| {
             track.fit.observation_ids == (5..9).map(|id| format!("{id:064x}")).collect::<Vec<_>>()
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn regional_receiver_pause_closes_source_and_fences_pre_cut_parents()
+    -> Result<(), Box<dyn Error>> {
+        use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+
+        let config = fixture_config()?;
+        let start = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(start),
+            MonotonicTimestamp::from_nanos(0),
+        );
+        let mut publisher = Publisher::new_regional(
+            &crate::test_support::producer(),
+            &serde_json::to_vec(&config)?,
+            "regional.receiver-deferral",
+            start,
+        )?;
+        let initial_lease = config.source.observation_window_nanos;
+        add_fixture_p_support(&mut publisher, 1, start, initial_lease)?;
+        publisher.state.actual_clock = Some(clock.now()?);
+        let FitAttempt::Complete(fit) =
+            publisher.fit_observations(clock.now()?.monotonic, Instant::now() + COMPUTE_BUDGET)?
+        else {
+            return Err("fixture source fit deferred".into());
+        };
+        assert_eq!(fit.hypotheses.len(), 1);
+        publisher.state.revise(fit.hypotheses, 0)?;
+        let heads = publisher.update(&[], &clock)?;
+        assert_eq!(heads.len(), 4);
+
+        clock.advance(DurationNanos::from_nanos(1))?;
+        let cut = MonotonicTimestamp::from_nanos(initial_lease + 1);
+        let retry = FitRetry {
+            limit: FitWorkLimit::ReceiverEpochs,
+            retry_at_monotonic: cut,
+        };
+        publisher.receiver_retry = Some(retry);
+        publisher.receiver_reoffer_at = Some(cut);
+        let closed = publisher.update(&[], &clock)?;
+        assert_eq!(
+            publisher.take_fit_work_transition(),
+            Some(FitWorkTransition::Deferred(retry))
+        );
+        assert_eq!(closed.len(), heads.len());
+        for head in &heads {
+            assert!(closed.iter().any(|terminal| {
+                terminal.product_id == head.product_id
+                    && Some(terminal.revision) == head.revision.next()
+                    && terminal.lifecycle == Lifecycle::Cancelled
+            }));
+        }
+
+        clock.advance(DurationNanos::from_nanos(initial_lease - 1))?;
+        assert!(publisher.update(&[], &clock)?.is_empty());
+        assert_eq!(publisher.fit_retry(), Some(retry));
+        let before = clock.now()?.monotonic;
+        assert!(!publisher.regional_witness_room(
+            FitWorkLimit::CandidateWitnesses,
+            false,
+            before,
+            before
+        )?);
+        clock.advance(DurationNanos::from_nanos(1))?;
+        assert!(publisher.update(&[], &clock)?.is_empty());
+        assert_eq!(
+            publisher.take_fit_work_transition(),
+            Some(FitWorkTransition::Resumed)
+        );
+        assert!(!publisher.regional_witness_room(
+            FitWorkLimit::PickWitnesses,
+            false,
+            before,
+            cut
+        )?);
+        assert!(publisher.regional_witness_room(FitWorkLimit::PickWitnesses, false, cut, cut)?);
+        assert_eq!(
+            publisher.availability_refusals.before_source_recovery,
+            Some(2)
+        );
+        assert!(publisher.state.observations.is_empty());
         Ok(())
     }
 
