@@ -1494,3 +1494,96 @@ fn source_receiver_epochs_remain_bounded_inside_one_metadata_document() -> Resul
     assert_eq!(source.summary.registered_epochs, 32 * CHANNELS.len());
     Ok(())
 }
+
+#[test]
+#[ignore = "authored capacity audit across six simultaneous receiver triplets"]
+fn regional_source_recovers_after_all_receiver_entries_are_recent() -> Result<(), Box<dyn Error>> {
+    use eew_backend::source::live::Publisher;
+
+    let root = TempDir::new()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.path())?);
+    let mut ingress = connection("a", storage.root())?.ingress()?;
+    let documents = STATIONS
+        .iter()
+        .map(|station| {
+            snapshot(&regional_fixture::metadata_with_triplet_epochs(
+                station, 49,
+            )?)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let assignments = STATIONS
+        .iter()
+        .map(|station| SeedLinkStationKey::new("XF", *station).map(|key| (key, "a".to_owned())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let producer = producer()?;
+    let mut native =
+        RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?;
+    let config = serde_json::to_vec(&regional_fixture::source_config())?;
+    let mut source = Publisher::new_regional(
+        &producer,
+        &config,
+        "authored.regional.receiver-all-recent",
+        clock(0)?.utc.utc(),
+    )?;
+
+    let mut first_failure = None;
+    let mut accepted_after_cut = 0;
+    let mut accepted = 0;
+    for second in (0..15_u8).chain(45..49) {
+        let reading = clock(u64::from(second) * 1_000_000_000)?;
+        let clock = ManualClock::new(reading.utc, reading.monotonic);
+        for (station, document) in STATIONS.iter().zip(&documents) {
+            for (channel_index, channel) in CHANNELS.iter().enumerate() {
+                let sequence = u64::from(second) * 3 + u64::try_from(channel_index)? + 1;
+                let wire = frame(station, channel, second, sequence, 0)?;
+                let captured = capture(
+                    &storage,
+                    "a",
+                    station,
+                    sequence,
+                    wire,
+                    "authored-all-recent",
+                )?;
+                let record = Arc::new(ingress.admit_verified(&captured, &[document])?.record);
+                let update = native.ingest("a", record.clone(), &clock)?;
+                assert!(update.failure.is_none());
+                let input = update.input_observation.ok_or("station input")?;
+                assert!(matches!(
+                    input.disposition,
+                    eew_core::ComponentInputDisposition::AcceptedPending
+                ));
+                assert!(update.retired_groups.is_empty());
+                accepted += 1;
+                if second >= 45 {
+                    accepted_after_cut += 1;
+                }
+                if let Err(error) = source.register_with_finalized_progress(
+                    &record,
+                    input.prior_finalized_start_utc,
+                    &clock,
+                ) {
+                    let eew_backend::BackendError::DevelopmentSourceCapacity { reason } = error
+                    else {
+                        return Err(error.into());
+                    };
+                    assert!(first_failure.is_none());
+                    first_failure = Some((
+                        second,
+                        *station,
+                        *channel,
+                        accepted,
+                        source.summary.registered_epochs,
+                    ));
+                    source.disable_after_capacity(&reason, reading)?;
+                }
+            }
+        }
+    }
+    assert_eq!(accepted_after_cut, 72);
+    assert!(
+        source.summary.onsets.scientific_path_available,
+        "source stayed unavailable after {accepted_after_cut} later accepted records; first refusal {first_failure:?}; final receiver entries {}",
+        source.summary.registered_epochs
+    );
+    Ok(())
+}
