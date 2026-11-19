@@ -384,6 +384,106 @@ async fn restarted_observer_keeps_the_pinned_cut_and_accepts_forward_progress()
 }
 
 #[tokio::test]
+async fn interrupted_observer_reverifies_its_pinned_signed_prefix() -> Result<(), TestError> {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir()?;
+    let mut listener = Listener::bind(temp.path())?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let public = signer.public_key_hex();
+    let prior = temp.path().join("prior.jsonl");
+    let first = receiver(&listener.endpoint, &public, &prior, 2, 2)?;
+    for ordinal in [3, 4] {
+        regional_snapshot(&mut listener, &signer, ordinal).await?;
+    }
+    let output = tokio::task::spawn_blocking(move || first.wait_with_output()).await??;
+    assert!(output.status.success(), "{output:?}");
+    let prior_bytes = std::fs::read(&prior)?;
+    let footer = prior_bytes[..prior_bytes.len() - 1]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .ok_or("prior transcript footer")?
+        + 1;
+    let partial = b"{\"record_type\":\"authenticated_message\",";
+    let mut interrupted_bytes = prior_bytes[..footer].to_vec();
+    interrupted_bytes.extend_from_slice(partial);
+    let interrupted = temp.path().join("interrupted.jsonl");
+    std::fs::write(&interrupted, &interrupted_bytes)?;
+    let digest = format!("{:x}", Sha256::digest(&interrupted_bytes));
+
+    let forged = temp.path().join("forged.jsonl");
+    let mut altered = rows(&prior)?;
+    altered.pop().ok_or("terminal row")?;
+    let signed = altered
+        .iter_mut()
+        .find(|row| row["record_type"] == "authenticated_message")
+        .ok_or("signed row")?;
+    signed["wire"]["signature_hex"] = Value::String("0".repeat(128));
+    let mut forged_bytes = Vec::new();
+    for row in altered {
+        serde_json::to_writer(&mut forged_bytes, &row)?;
+        forged_bytes.push(b'\n');
+    }
+    std::fs::write(&forged, &forged_bytes)?;
+    let forged_digest = format!("{:x}", Sha256::digest(&forged_bytes));
+    let refused = temp.path().join("refused.jsonl");
+    let wrong_pin = "0".repeat(64);
+    for (input, pin, reason) in [
+        (&interrupted, &wrong_pin, "transcript SHA-256 mismatch"),
+        (&forged, &forged_digest, "signature"),
+    ] {
+        let child = receiver_command(&listener.endpoint, &public, &refused, 1, 1)
+            .arg("--recover-interrupted")
+            .arg("--resume-from")
+            .arg(input)
+            .args(["--resume-sha256", pin])
+            .spawn()?;
+        let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+        assert!(!output.status.success());
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains(reason), "{text}");
+        assert!(!refused.exists());
+    }
+
+    let resumed = temp.path().join("resumed.jsonl");
+    let child = receiver_command(&listener.endpoint, &public, &resumed, 1, 2)
+        .arg("--recover-interrupted")
+        .arg("--resume-from")
+        .arg(&interrupted)
+        .args(["--resume-sha256", &digest])
+        .spawn()?;
+    for ordinal in [3, 5] {
+        regional_snapshot(&mut listener, &signer, ordinal).await?;
+    }
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(output.status.success(), "{output:?}");
+    let received = rows(&resumed)?;
+    let recovered = &received[0]["recovered_interrupted_prefix"];
+    assert_eq!(received[0]["resumed_transcript_sha256"], digest);
+    assert_eq!(recovered["authenticated_cut"], 4);
+    assert_eq!(recovered["reverified_signed_messages"], 4);
+    assert_eq!(recovered["withheld_tail_bytes"], partial.len());
+    assert_eq!(recovered["closure"], "unconfirmed");
+    assert!(
+        received
+            .iter()
+            .any(|row| row["reason"] == "same-authority logical cut moved backwards")
+    );
+    assert!(
+        received
+            .iter()
+            .any(|row| row["adopted"] == true && row["logical_sequence"] == 5)
+    );
+    assert_eq!(std::fs::read(&interrupted)?, interrupted_bytes);
+    Ok(())
+}
+
+#[tokio::test]
 async fn independent_receiver_adopts_only_acknowledged_decision_revisions() -> Result<(), TestError>
 {
     use eew_backend::decision::{BackendDecision, BackendDecisionSettings};
