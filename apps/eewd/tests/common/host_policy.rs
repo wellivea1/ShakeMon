@@ -499,7 +499,7 @@ async fn run_authored(
     );
     if let Some(span) = policy_epoch_cuts {
         assert!(earlier_basis_objects > 0);
-        relay_refuses_missing_acknowledgement(&publication, span, cuts)?;
+        relay_refuses_missing_acknowledgement(&publication, span, cuts).await?;
     }
     let view = final_view.ok_or("missing final cut")?;
     let snapshot = BackendDecision::read_snapshot(
@@ -649,7 +649,7 @@ fn copy_content(source: &Path, target: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn relay_refuses_missing_acknowledgement(
+async fn relay_refuses_missing_acknowledgement(
     original: &Path,
     cuts_per_epoch: u64,
     cut_count: u64,
@@ -689,23 +689,43 @@ fn relay_refuses_missing_acknowledgement(
         .map_err(|_| "generate relay test key")?;
     let key_file = copy.join("private-key.pkcs8");
     fs::write(&key_file, key.as_ref())?;
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
-        .args(["--serve", "--regional-observed-policy"])
-        .arg(copy)
-        .arg(format!("{:x}", Sha256::digest(declaration)))
-        .arg("--development-signing-key")
-        .arg(&key_file)
-        // An existing regular file prevents binding if custody regresses.
-        .arg("--endpoint")
-        .arg(&key_file)
-        .output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    #[cfg(windows)]
+    let endpoint = format!(
+        r"\\.\pipe\eewd-regional-ack-test-{}",
+        copy.file_name()
+            .ok_or("relay test endpoint")?
+            .to_string_lossy()
+    );
+    #[cfg(not(windows))]
+    let endpoint = copy.join("relay.sock");
+    let log_path = copy.join("relay.log");
+    let log = fs::File::create(&log_path)?;
+    let mut process = InterruptedDaemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .args(["--serve", "--regional-observed-policy"])
+            .arg(copy)
+            .arg(format!("{:x}", Sha256::digest(declaration)))
+            .arg("--development-signing-key")
+            .arg(&key_file)
+            .arg("--endpoint")
+            .arg(endpoint)
+            .stdout(std::process::Stdio::from(log.try_clone()?))
+            .stderr(std::process::Stdio::from(log))
+            .spawn()?,
+    );
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = process.0.try_wait()? {
+                return Ok::<_, std::io::Error>(status);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let logs = fs::read_to_string(log_path)?;
     assert!(
-        !output.status.success()
-            && (stdout.contains("durable decision acknowledgement")
-                || stderr.contains("durable decision acknowledgement")),
-        "{stdout}\n{stderr}"
+        !status.success() && logs.contains("durable decision acknowledgement"),
+        "{logs}"
     );
     Ok(())
 }
