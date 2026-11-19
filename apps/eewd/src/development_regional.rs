@@ -672,6 +672,7 @@ struct StationWorker {
     vertical_counts: Option<Box<vertical_counts::Lane>>,
     direct_motion: Option<nowcast::Dispatch>,
     source: Option<source::Dispatch>,
+    source_local_magnitude: bool,
     offered_receiver_epochs: BTreeMap<String, (eew_domain::ContentHash, eew_domain::ContentHash)>,
     reported_motion_failure: bool,
     checkpoint_progress: Option<Value>,
@@ -772,10 +773,51 @@ impl StationWorker {
         Ok(admitted)
     }
 
+    fn stage_magnitude(
+        &mut self,
+        update: &RegionalStationUpdate,
+        row: &mut Value,
+    ) -> Result<source::MagnitudeBatch> {
+        if !self.source_local_magnitude {
+            return Ok(source::MagnitudeBatch::default());
+        }
+        let windows = self.runtime.take_local_magnitude_waveforms(&self.key);
+        if let Some(failure) = update.failure.as_ref().or(update.motion_failure.as_ref()) {
+            row["local_magnitude_failure"] = json!(failure);
+            return Ok(source::MagnitudeBatch {
+                failed: true,
+                ..Default::default()
+            });
+        }
+        match windows {
+            Ok(windows) => {
+                if !windows.is_empty() {
+                    let witnesses = windows
+                        .iter()
+                        .map(|window| window.station_journal_witness(&update.products))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    row["local_magnitude_waveforms"] = json!(witnesses);
+                }
+                Ok(source::MagnitudeBatch {
+                    windows,
+                    failed: false,
+                })
+            }
+            Err(reason) => {
+                row["local_magnitude_failure"] = json!(reason);
+                Ok(source::MagnitudeBatch {
+                    failed: true,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
     fn offer_source(
         &mut self,
         record: Option<Arc<eew_core::NormalizedWaveformRecord>>,
         update: &RegionalStationUpdate,
+        magnitude: source::MagnitudeBatch,
     ) {
         let Some(source) = &self.source else {
             return;
@@ -809,6 +851,7 @@ impl StationWorker {
             &update.products,
             &update.retired_groups,
             reset,
+            magnitude,
         );
     }
 
@@ -927,6 +970,7 @@ impl StationWorker {
                     &[],
                     &[],
                     Some(source::Reset::SelectedGenerationChanged),
+                    source::MagnitudeBatch::default(),
                 );
             }
         }
@@ -1170,6 +1214,14 @@ impl StationWorker {
         if self.working_retirement {
             event["input_observation"] = json!(update.input_observation);
         }
+        let magnitude = self.stage_magnitude(&update, &mut event)?;
+        if self.source_local_magnitude
+            && self.generation.load(Ordering::Acquire) != self.observed_generation
+        {
+            self.withhold_stale_delivery(&delivery, "before_magnitude_admission");
+            self.reset_if_needed()?;
+            return Ok(());
+        }
         if let Some(snapshot) = self.checkpoint_snapshot() {
             event["checkpoint_station"] = snapshot;
         }
@@ -1190,7 +1242,7 @@ impl StationWorker {
                     update.disposition,
                 );
             }
-            self.offer_source(Some(record), &update);
+            self.offer_source(Some(record), &update, magnitude);
         }
         Ok(())
     }
@@ -1236,8 +1288,18 @@ impl StationWorker {
                 for (retirement, discarded) in &update.retired_groups {
                     self.journal.emit(json!({"record_type":"metadata_group_retired","network":self.key.network(),"station":self.key.station(),"closed_progress":retirement,"pending_refinements_discarded":discarded}));
                 }
+                let mut magnitude_fields = Value::Null;
+                let magnitude = self.stage_magnitude(&update, &mut magnitude_fields)?;
+                if self.source_local_magnitude
+                    && self.generation.load(Ordering::Acquire) != generation
+                {
+                    self.counters.stale_generation_withheld += 1;
+                    self.reset_if_needed()?;
+                    return Ok(());
+                }
                 let snapshot = self.checkpoint_snapshot();
                 if finish
+                    || !magnitude_fields.is_null()
                     || !update.products.is_empty()
                     || !update.frame_observations.is_empty()
                     || (!update.retired_groups.is_empty() && self.source.is_some())
@@ -1260,8 +1322,14 @@ impl StationWorker {
                         self.reported_motion_failure = true;
                         event["motion_failure"] = json!(reason);
                     }
+                    if let Value::Object(fields) = magnitude_fields {
+                        event
+                            .as_object_mut()
+                            .context("station journal event is not an object")?
+                            .extend(fields);
+                    }
                     if self.publish(event, &update.products)? {
-                        self.offer_source(None, &update);
+                        self.offer_source(None, &update, magnitude);
                     }
                 }
             }
@@ -2044,6 +2112,15 @@ pub async fn run_with_options(
         config.verified_source_sites.is_none() || source_config.is_some(),
         "verified source sites require a verified regional source"
     );
+    let source_local_magnitude = config
+        .verified_source
+        .as_ref()
+        .is_some_and(|source| source.local_magnitude);
+    ensure!(
+        !source_local_magnitude
+            || (options.station_motion && has_verified_triplets && !options.shadow_dsp),
+        "verified local magnitude requires declared physical triplets and verified station motion"
+    );
     let source_sites = config
         .verified_source_sites
         .as_ref()
@@ -2197,6 +2274,9 @@ pub async fn run_with_options(
         }
         if let Some(authority) = &motion_authority {
             runtime.enable_journal_motion(authority, started_at.utc.utc())?;
+        }
+        if source_local_magnitude && triplets.contains_key(&key) {
+            runtime.enable_local_magnitude_waveforms()?;
         }
         ensure!(
             runtimes.insert(key, runtime).is_none(),
@@ -2632,6 +2712,7 @@ pub async fn run_with_options(
             vertical_counts: count_lane,
             direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
             source: regional_source.as_ref().map(|run| run.dispatch().clone()),
+            source_local_magnitude,
             offered_receiver_epochs: BTreeMap::new(),
             reported_motion_failure: false,
             checkpoint_progress: initial_snapshot

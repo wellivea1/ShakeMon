@@ -318,14 +318,14 @@ impl RegionalStationRuntime {
         Ok(())
     }
 
-    pub(crate) fn enable_recorded_local_magnitude(&mut self) -> Result<()> {
+    pub(crate) fn enable_local_magnitude_waveforms(&mut self) -> Result<()> {
         for station in self.stations.values_mut() {
             station.processor.enable_local_magnitude_waveforms()?;
         }
         Ok(())
     }
 
-    pub(crate) fn take_recorded_magnitude_waveforms(
+    pub(crate) fn take_local_magnitude_waveforms(
         &mut self,
         station: &SeedLinkStationKey,
     ) -> Result<Vec<eew_backend::station_motion::MagnitudeWaveformWindow>, String> {

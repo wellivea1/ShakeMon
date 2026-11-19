@@ -89,7 +89,15 @@ impl derived::Input for Work {
 }
 
 pub(super) fn offer(dispatch: &Dispatch, source: &BTreeMap<OpaqueId, ProductEnvelope>) {
-    dispatch.offer(Work(source.values().cloned().collect()));
+    dispatch.offer(Work(
+        source
+            .values()
+            .filter(|product| {
+                product.payload_schema_version != eew_backend::source::live::SOURCE_MAGNITUDE_SCHEMA
+            })
+            .cloned()
+            .collect(),
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -187,7 +195,10 @@ impl derived::Track for References {
         Ok(changes)
     }
 
-    fn publication_expiry(product: &ProductEnvelope) -> Result<Option<MonotonicTimestamp>> {
+    fn publication_expiry(
+        product: &ProductEnvelope,
+        _batch: &[ProductEnvelope],
+    ) -> Result<Option<MonotonicTimestamp>> {
         Ok(arrival::regional_expiry(product)?)
     }
 

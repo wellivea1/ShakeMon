@@ -70,7 +70,11 @@ impl derived::Input for Work {
 pub(super) fn offer(dispatch: &Dispatch, products: &[ProductEnvelope]) {
     let revisions: Vec<_> = products
         .iter()
-        .filter(|product| product.product_kind == ProductKind::SourceRevision)
+        .filter(|product| {
+            product.product_kind == ProductKind::SourceRevision
+                && product.payload_schema_version
+                    != eew_backend::source::live::SOURCE_MAGNITUDE_SCHEMA
+        })
         .cloned()
         .collect();
     if !revisions.is_empty() {
@@ -194,7 +198,10 @@ impl derived::Track for Forecasts {
         Ok(output)
     }
 
-    fn publication_expiry(product: &ProductEnvelope) -> Result<Option<MonotonicTimestamp>> {
+    fn publication_expiry(
+        product: &ProductEnvelope,
+        _batch: &[ProductEnvelope],
+    ) -> Result<Option<MonotonicTimestamp>> {
         Ok(Some(prediction::regional_expiry(product)?))
     }
 

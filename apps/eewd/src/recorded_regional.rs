@@ -630,7 +630,7 @@ impl RecordedHost {
             return Ok(());
         };
         if source.local_magnitude_enabled() {
-            let mut windows = self.runtime.take_recorded_magnitude_waveforms(station);
+            let mut windows = self.runtime.take_local_magnitude_waveforms(station);
             if let Some(failure) = update.failure.as_ref().or(update.motion_failure.as_ref()) {
                 windows = Err(failure.clone());
             }

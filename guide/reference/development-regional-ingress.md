@@ -293,6 +293,25 @@ The revising source owner releases terminal working records after constructing
 their final product batch. The journal retains terminal revisions and the
 allocator continues issuing unique event identities.
 
+With declared physical triplets and `--regional-station-motion`, set
+`"local_magnitude": true` inside `verified_source` to enable provisional local
+magnitude for those instruments. The station owner runs the same causal
+Wood–Anderson kernel and 90-second rolling source history as the recorded
+regional adapter. It adds sample counts, processing clocks and digests to
+the ordered station journal alongside the original motion revision. The
+waveform values stay in bounded process memory. Only a verified station batch
+admitted to that journal can supply the source worker.
+
+The source revision retains the development ML scale and the companion
+magnitude product binds its exact source parent and original motion inputs.
+Both share the source's monotonic lease. Station loss withdraws affected
+sources and clears their station waveform histories. A scoped waveform failure
+retires only that station's magnitude evidence. Independent motion, picks,
+and unaffected stations continue. Site references and forecasts consume the
+source and arrival products. A forecast model requiring Mw withholds values
+on a development ML source. The mode uses the existing unqualified host and
+sample clock boundaries and carries no warning authority.
+
 Add `"verified_source_sites": {"path": "ABSOLUTE_SITE_SNAPSHOT_PATH",
 "sha256": "ORIGINAL_SITE_SNAPSHOT_SHA256"}` alongside `verified_source` to
 project conditional P/S arrivals at private nominal sites. The file contains

@@ -3210,11 +3210,24 @@ async fn verified_regional_source_keeps_simultaneous_disjoint_hypotheses_on_loss
     authored_regional_source_run(&stations, &receivers, AuthoredSourceCase::DisjointLoss).await
 }
 
+#[tokio::test]
+#[ignore = "explicit authored local magnitude and provider loss through verified regional ingress"]
+async fn verified_regional_source_local_magnitude_uses_admitted_waveforms_and_withdraws_on_loss()
+-> Result<(), Box<dyn Error>> {
+    authored_regional_source_run(
+        &STATIONS,
+        &AUTHORED_SOURCE_RECEIVERS,
+        AuthoredSourceCase::LocalMagnitude,
+    )
+    .await
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthoredSourceCase {
     Loss,
     DisjointLoss,
     WorkRecovery,
+    LocalMagnitude,
 }
 
 #[expect(
@@ -3237,6 +3250,7 @@ async fn authored_regional_source_run(
     const PACKET_BATCH_STEP: DurationNanos = DurationNanos::from_nanos(250_000_000);
     let disjoint_clusters = case == AuthoredSourceCase::DisjointLoss;
     let work_recovery = case == AuthoredSourceCase::WorkRecovery;
+    let local_magnitude = case == AuthoredSourceCase::LocalMagnitude;
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -3304,6 +3318,20 @@ async fn authored_regional_source_run(
         "path":source_path,"sha256":format!("{:x}",Sha256::digest(source_bytes)),
         "authority":"authored.regional.source.loopback",
     });
+    if local_magnitude {
+        descriptor["verified_source"]["local_magnitude"] = json!(true);
+        let triplets: Vec<_> = stations
+            .iter()
+            .map(|station| {
+                ["Z", "N", "E"].map(|component| format!("FDSN:XF_{station}_00_H_H_{component}"))
+            })
+            .collect();
+        descriptor["verified_station_assembly"] = json!({
+            "maximum_wait_nanos": 500_000_000_u64,
+            "release": "precision_aligned_triplet_or_deadline",
+            "triplets": triplets,
+        });
+    }
     let forecast_request = if !work_recovery {
         let mut grid = source_config["source"]["fitting"]["grid"].clone();
         grid["rows"] = json!(5);
@@ -3462,6 +3490,7 @@ async fn authored_regional_source_run(
         shutdown,
         eewd::development_regional::RegionalRunOptions {
             working_retirement: true,
+            station_motion: local_magnitude,
             ..Default::default()
         },
     )
@@ -3527,6 +3556,11 @@ async fn authored_regional_source_run(
         "{source:#}"
     );
     let station = fs::read_to_string(station_journal)?;
+    let magnitude = if local_magnitude {
+        Some(verify_admitted_magnitude_waveforms(&station, &rows)?)
+    } else {
+        None
+    };
     let station_picks: BTreeMap<_, _> = station
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
@@ -3595,7 +3629,10 @@ async fn authored_regional_source_run(
                     assert!(lost_cluster || belongs_to(second), "{product:?}");
                     event_clusters.insert(product.product_id.clone(), lost_cluster);
                 }
-                if product.product_kind == ProductKind::SourceRevision {
+                if product.product_kind == ProductKind::SourceRevision
+                    && product.payload_schema_version
+                        != eew_backend::source::live::SOURCE_MAGNITUDE_SCHEMA
+                {
                     source_revisions += 1;
                     let mut picks = 0;
                     for pin in &product.lineage {
@@ -3686,6 +3723,7 @@ async fn authored_regional_source_run(
             "site_arrival_evidence":site_evidence,
             "source_prediction_evidence":forecast_evidence,
             "conditional_policy_evidence":policy_evidence,
+            "local_magnitude_evidence":magnitude,
             "clock_boundary":"authored receipt UTC and monotonic schedule; actual localhost transport",
             "scripted_loss_monotonic_nanos":scripted_loss_nanos,
             "provider_contacted":false,"warning_capability":false,
@@ -3786,6 +3824,167 @@ fn verify_conditional_policy_trajectory(
         json!({"paired_assessments": paired, "magnitude_refusals_with_lead": magnitude_refusals,
         "scored_assessments": 0}),
     )
+}
+
+fn verify_admitted_magnitude_waveforms(
+    station_journal: &str,
+    source_journal: &[Value],
+) -> Result<Value, Box<dyn Error>> {
+    use eew_backend::source::live::{SOURCE_MAGNITUDE_SCHEMA, regional_publication_expiry};
+    use eew_protocol::ProductEnvelope;
+    use std::collections::BTreeMap;
+
+    let mut witnesses = BTreeMap::new();
+    let mut usable_windows = 0;
+    for line in station_journal.lines() {
+        let row: Value = serde_json::from_str(line)?;
+        assert!(row.get("local_magnitude_failure").is_none());
+        for witness in row["local_magnitude_waveforms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let parent = row["products"]
+                .as_array()
+                .ok_or("motion products")?
+                .iter()
+                .find(|parent| {
+                    parent["product_id"] == witness["motion_product_id"]
+                        && parent["revision"] == witness["motion_revision"]
+                        && parent["product_kind"] == "station_ground_motion"
+                        && parent["lifecycle"] == "active"
+                })
+                .ok_or("magnitude witness has no exact motion parent in its journal cut")?;
+            let digest = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&parent["payload"])?)
+            );
+            assert_eq!(witness["motion_payload_sha256"], digest);
+            let key = (
+                parent["product_id"]
+                    .as_str()
+                    .ok_or("motion identity")?
+                    .to_owned(),
+                parent["revision"].as_u64().ok_or("motion revision")?,
+            );
+            usable_windows +=
+                usize::from(witness["sample_count"].as_u64().ok_or("sample count")? > 0);
+            assert!(witnesses.insert(key, witness.clone()).is_none());
+        }
+    }
+    assert!(!witnesses.is_empty() && usable_windows > 0);
+    let mut available = 0;
+    let mut withdrawn = false;
+    let mut original_inputs = 0;
+    for row in source_journal {
+        let products = row["products"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|value| serde_json::from_value::<ProductEnvelope>(value.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for magnitude in products
+            .iter()
+            .filter(|p| p.payload_schema_version == SOURCE_MAGNITUDE_SCHEMA)
+        {
+            if row["record_type"] == "finalization" {
+                continue;
+            }
+            let parent = products
+                .iter()
+                .find(|p| {
+                    magnitude.payload["source_product_id"] == p.product_id.as_str()
+                        && magnitude.revision == p.revision
+                })
+                .ok_or("magnitude companion's source parent absent")?;
+            let parent_digest =
+                format!("{:x}", Sha256::digest(serde_json::to_vec(&parent.payload)?));
+            assert_eq!(
+                magnitude.lineage[0]
+                    .sha256
+                    .ok_or("source payload pin")?
+                    .to_hex(),
+                parent_digest
+            );
+            assert_eq!(magnitude.lifecycle, parent.lifecycle);
+            assert_eq!(magnitude.expiry_utc, parent.expiry_utc);
+            assert_eq!(magnitude.payload["estimate"], parent.payload["magnitude"]);
+            assert_eq!(
+                regional_publication_expiry(magnitude, &products)?.nanos(),
+                parent.payload["live_timing"]["expiry_monotonic"]
+                    .as_u64()
+                    .ok_or("source lease")?
+            );
+            assert!(regional_publication_expiry(magnitude, &[]).is_err());
+            if magnitude.lifecycle.is_current()
+                && magnitude.payload["estimate"]["value"].is_number()
+            {
+                assert_eq!(
+                    magnitude.payload["estimate"]["scale"],
+                    "ML_hutton_boore1987_development"
+                );
+                available += 1;
+            }
+            withdrawn |= !magnitude.lifecycle.is_current()
+                && row["withdrawal_trigger"] == "selected_station_generation_changed";
+            for station in magnitude.payload["stations"]
+                .as_array()
+                .ok_or("magnitude stations")?
+            {
+                for input in station["inputs"]
+                    .as_array()
+                    .ok_or("station waveform references")?
+                {
+                    let key = (
+                        input["motion_product_id"]
+                            .as_str()
+                            .ok_or("reference identity")?
+                            .to_owned(),
+                        input["motion_revision"]
+                            .as_u64()
+                            .ok_or("reference revision")?,
+                    );
+                    let witness = witnesses
+                        .get(&key)
+                        .ok_or("source used an unadmitted waveform")?;
+                    assert_eq!(
+                        input["waveform_values_sha256"],
+                        witness["waveform_values_sha256"]
+                    );
+                    assert_eq!(
+                        input["motion_payload_sha256"],
+                        witness["motion_payload_sha256"]
+                    );
+                    assert_eq!(
+                        input["coefficient_bits_sha256"],
+                        witness["coefficient_bits_sha256"]
+                    );
+                    assert!(
+                        witness["waveform_ready_monotonic"]
+                            .as_u64()
+                            .ok_or("waveform availability")?
+                            <= row["processing_clock"]["monotonic"]
+                                .as_u64()
+                                .ok_or("source cut clock")?
+                    );
+                    original_inputs += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        available > 0,
+        "source never acquired two usable magnitude stations"
+    );
+    assert!(withdrawn, "lost source's magnitude must be withdrawn");
+    assert!(original_inputs > 0);
+    Ok(json!({
+        "admitted_waveform_witnesses": witnesses.len(),
+        "windows_with_waveform_values": usable_windows,
+        "available_magnitude_revisions": available,
+        "original_waveform_references_verified": original_inputs,
+        "withdrawn_after_loss": withdrawn,
+    }))
 }
 
 fn verify_source_prediction_trajectory(

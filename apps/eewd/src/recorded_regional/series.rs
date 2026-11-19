@@ -283,7 +283,7 @@ pub fn run_series_from_reader(
                             .enable_recorded_motion(&selection.authority, start.utc.utc())?;
                     }
                     if local_magnitude {
-                        new_host.runtime.enable_recorded_local_magnitude()?;
+                        new_host.runtime.enable_local_magnitude_waveforms()?;
                     }
                     if let Some((selection, bytes)) = &source_config {
                         new_host.source = Some(source::Track::new(

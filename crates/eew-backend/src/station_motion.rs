@@ -95,6 +95,61 @@ pub struct MagnitudeWaveformWindow {
 }
 
 impl MagnitudeWaveformWindow {
+    /// Accounts for the in-process samples and the original typed motion support.
+    pub fn accounted_payload_bytes(&self) -> Result<usize, BackendError> {
+        Ok(serde_json::to_vec(&self.motion)
+            .map_err(failed)?
+            .len()
+            .saturating_add(
+                self.waveform
+                    .samples
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<eew_core::CanonicalZneVector>()),
+            )
+            .saturating_add(self.site_id.len())
+            .saturating_add(std::mem::size_of::<Self>()))
+    }
+
+    /// The journal witness excludes samples and binds the exact motion parent
+    /// returned in the same admitted station cut.
+    pub fn station_journal_witness(
+        &self,
+        products: &[ProductEnvelope],
+    ) -> Result<serde_json::Value, BackendError> {
+        let parent = products
+            .iter()
+            .find(|product| {
+                product.product_kind == ProductKind::StationGroundMotion
+                    && product.lifecycle.is_current()
+                    && product.product_id.as_str() == self.motion.observation_id
+                    && product.revision.get() == self.motion_revision
+            })
+            .ok_or_else(|| {
+                failed("magnitude waveform lacks its original station motion in the admission cut")
+            })?;
+        let actual_hash = ContentHash::from_bytes(
+            Sha256::digest(serde_json::to_vec(&parent.payload).map_err(failed)?).into(),
+        );
+        if actual_hash != self.motion_payload_sha256 {
+            return Err(failed("magnitude waveform station motion digest changed"));
+        }
+        Ok(serde_json::json!({
+            "station_id":self.site_id,
+            "instrument_group_sha256":self.instrument_group.to_hex(),
+            "waveform_ready_monotonic":self.at_ns,
+            "motion_product_id":parent.product_id,
+            "motion_revision":parent.revision,
+            "motion_payload_sha256":self.motion_payload_sha256.to_hex(),
+            "waveform_values_sha256":self.waveform.output_values_sha256.to_hex(),
+            "coefficient_bits_sha256":self.waveform.coefficient_bits_sha256.map(|digest| digest.to_hex()),
+            "output_start_utc":self.waveform.output_start_utc,
+            "output_end_exclusive_utc":self.waveform.output_end_exclusive_utc,
+            "sample_count":self.waveform.samples.len(),
+            "unavailable":self.waveform.unavailable,
+            "reset":self.waveform.reset,
+        }))
+    }
+
     pub(crate) fn new(
         group: &eew_core::ComponentGroupKey,
         at_ns: u64,

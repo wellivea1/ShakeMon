@@ -18,7 +18,7 @@ use eew_products::{
     arrival::Phase,
     detection::DetectionCandidate,
     geometry::GeoPoint,
-    local_magnitude::{SOURCE_MAGNITUDE_SCHEMA, SourceMagnitudeObservation},
+    local_magnitude::SourceMagnitudeObservation,
     phase_pick::{PhaseFamily, PhasePick, PickState},
     source_v2::{LiveSourceTiming, SourceRevisionV2},
 };
@@ -33,6 +33,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::{Duration, Instant},
 };
+
+pub use eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA;
 
 pub const MAX_CONFIG_BYTES: usize = 65_536;
 pub const MAX_PRODUCTS: usize = 2_000;
@@ -1509,6 +1511,37 @@ impl Publisher {
             .saturating_add(u64::try_from(products.len()).unwrap_or(u64::MAX));
         Ok(products)
     }
+}
+
+/// Returns the actual source lease for an item in an ordered regional cut.
+/// The magnitude companion uses the exact same-cut source revision as its
+/// monotonic lease authority. Its historical payload schema remains intact.
+pub fn regional_publication_expiry(
+    product: &ProductEnvelope,
+    batch: &[ProductEnvelope],
+) -> Result<MonotonicTimestamp, crate::BackendError> {
+    let parent = if product.payload_schema_version == SOURCE_MAGNITUDE_SCHEMA {
+        let id = product.payload["source_product_id"]
+            .as_str()
+            .ok_or_else(|| error("magnitude source identity missing"))?;
+        let parent = batch
+            .iter()
+            .find(|parent| {
+                parent.product_kind == ProductKind::SourceRevision
+                    && parent.payload_schema_version == SourceRevisionV2::LIVE_SCHEMA
+                    && parent.product_id.as_str() == id
+                    && parent.revision == product.revision
+                    && parent.lifecycle == product.lifecycle
+            })
+            .ok_or_else(|| error("magnitude lease has no source parent in same cut"))?;
+        if parent.created_utc != product.created_utc || parent.expiry_utc != product.expiry_utc {
+            return Err(error("magnitude lease differs from source parent"));
+        }
+        parent
+    } else {
+        product
+    };
+    serde_json::from_value(parent.payload["live_timing"]["expiry_monotonic"].clone()).map_err(error)
 }
 
 fn matches_publication_clock(

@@ -101,7 +101,10 @@ pub(super) trait Track: Send + 'static {
     fn take_fit_work_transition(&mut self) -> Option<eew_backend::source::live::FitWorkTransition> {
         None
     }
-    fn publication_expiry(product: &ProductEnvelope) -> Result<Option<MonotonicTimestamp>> {
+    fn publication_expiry(
+        product: &ProductEnvelope,
+        _batch: &[ProductEnvelope],
+    ) -> Result<Option<MonotonicTimestamp>> {
         Ok(Some(serde_json::from_value(
             product.payload["live_timing"]["expiry_monotonic"].clone(),
         )?))
@@ -566,7 +569,7 @@ impl<Engine: Track> Worker<Engine> {
             .filter(|product| product.lifecycle.is_current())
         {
             ensure!(
-                Engine::publication_expiry(product)?
+                Engine::publication_expiry(product, &products)?
                     .is_none_or(|expiry| reading.monotonic < expiry),
                 "regional {} publication missed its lease",
                 Engine::NAME

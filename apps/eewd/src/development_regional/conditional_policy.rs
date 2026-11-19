@@ -211,7 +211,8 @@ impl derived::Track for Assessments {
                         && self.evaluated.get(&id) == Some(&(f.revision, arrival.revision))
                 })
             });
-            let live = Self::publication_expiry(&current)?.is_some_and(|t| t > reading.monotonic)
+            let live = Self::publication_expiry(&current, &[])?
+                .is_some_and(|t| t > reading.monotonic)
                 && current.expiry_utc.is_some_and(|t| t > utc);
             if still_selected && live {
                 self.heads.insert(id, current);
@@ -298,7 +299,10 @@ impl derived::Track for Assessments {
         Ok(output)
     }
 
-    fn publication_expiry(product: &ProductEnvelope) -> Result<Option<MonotonicTimestamp>> {
+    fn publication_expiry(
+        product: &ProductEnvelope,
+        _batch: &[ProductEnvelope],
+    ) -> Result<Option<MonotonicTimestamp>> {
         Ok(serde_json::from_value(
             product.payload["valid_until_monotonic"].clone(),
         )?)

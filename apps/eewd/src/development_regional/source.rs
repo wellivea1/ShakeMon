@@ -3,8 +3,12 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
-use eew_backend::{live_station::motion, site::policy::PolicyRule, source::live::Publisher};
+use eew_backend::{
+    live_station::motion, site::policy::PolicyRule, source::live::Publisher,
+    station_motion::MagnitudeWaveformWindow,
+};
 use eew_core::{Clock, ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord};
+use eew_domain::MonotonicTimestamp;
 use eew_ingest::SeedLinkStationKey;
 use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
@@ -26,6 +30,12 @@ pub(super) fn declaration(selection: &SourceSelection, bytes: &[u8]) -> Value {
     value["input"] = json!(
         "verified selected station epochs and original candidate and pick revisions admitted to the ordered station journal"
     );
+    if selection.local_magnitude {
+        value["local_magnitude"] = json!(true);
+        value["magnitude_input"] = json!(
+            "causal waveform witnesses and their original motion products in the admitted station batch"
+        );
+    }
     value
 }
 
@@ -76,6 +86,12 @@ impl Run {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct MagnitudeBatch {
+    pub(super) windows: Vec<MagnitudeWaveformWindow>,
+    pub(super) failed: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct Work {
     record: Option<Arc<NormalizedWaveformRecord>>,
@@ -83,6 +99,7 @@ pub(super) struct Work {
     retirements: Vec<ComponentGroupRetirement>,
     station: SeedLinkStationKey,
     reset: Option<Reset>,
+    magnitude: MagnitudeBatch,
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +115,7 @@ pub(super) fn offer(
     products: &[ProductEnvelope],
     retirements: &[(ComponentGroupRetirement, usize)],
     reset: Option<Reset>,
+    magnitude: MagnitudeBatch,
 ) {
     let products = products.iter().filter(|product| {
         matches!(
@@ -106,6 +124,8 @@ pub(super) fn offer(
         )
     });
     if reset.is_some()
+        || magnitude.failed
+        || !magnitude.windows.is_empty()
         || record.is_some()
         || !retirements.is_empty()
         || products.clone().next().is_some()
@@ -119,6 +139,7 @@ pub(super) fn offer(
                 .map(|(closed, _)| closed.clone())
                 .collect(),
             reset,
+            magnitude,
         });
     }
 }
@@ -142,7 +163,12 @@ pub(super) fn start(
     let publisher = if station_scoped {
         header["station_detector_configurations"] =
             json!(crate::regional_station::station_detector_pins(&bindings));
-        Publisher::new_regional_station_scoped(
+        let make_publisher = if selection.local_magnitude {
+            Publisher::new_regional_station_scoped_with_local_magnitude
+        } else {
+            Publisher::new_regional_station_scoped
+        };
+        make_publisher(
             &producer,
             bytes,
             &selection.authority,
@@ -241,9 +267,19 @@ impl derived::Input for Work {
                 .len()
                 .saturating_add(record.original_samples().len().saturating_mul(16))
         });
+        let magnitude_bytes =
+            self.magnitude
+                .windows
+                .iter()
+                .try_fold(0_usize, |total, window| {
+                    Ok::<_, eew_backend::BackendError>(
+                        total.saturating_add(window.accounted_payload_bytes()?),
+                    )
+                })?;
         Ok(record_bytes
             .saturating_add(derived::product_bytes(&self.products)?)
-            .saturating_add(serde_json::to_vec(&self.retirements)?.len()))
+            .saturating_add(serde_json::to_vec(&self.retirements)?.len())
+            .saturating_add(magnitude_bytes))
     }
 
     fn withdrawal_trigger(&self) -> Option<(&'static str, &SeedLinkStationKey)> {
@@ -282,9 +318,29 @@ impl derived::Track for Source {
             );
             self.publisher.register(record, clock)?;
         }
+        if work.magnitude.failed {
+            self.publisher
+                .retire_regional_magnitude_station(&work.station);
+        }
+        if !work.magnitude.windows.is_empty() {
+            self.publisher.admit_regional_magnitude_waveforms(
+                &work.station,
+                work.magnitude.windows.clone(),
+                clock.now()?,
+            )?;
+        }
         Ok(self
             .publisher
             .update_station(&work.station, &work.products, clock)?)
+    }
+
+    fn publication_expiry(
+        product: &ProductEnvelope,
+        batch: &[ProductEnvelope],
+    ) -> Result<Option<MonotonicTimestamp>> {
+        Ok(Some(
+            eew_backend::source::live::regional_publication_expiry(product, batch)?,
+        ))
     }
 
     fn withdraw(
