@@ -577,6 +577,14 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         directory.join("content").join(format!("{forecast}.bin")),
         b"changed authored forecast",
     )?;
+    #[cfg(windows)]
+    let refusal_endpoint = format!("{endpoint}-tampered");
+    #[cfg(unix)]
+    let refusal_endpoint = path
+        .join("bad.sock")
+        .to_str()
+        .context("tamper-check socket path")?
+        .to_owned();
     let refusal_log = path.join("refusal.log");
     let log = fs::File::create(&refusal_log)?;
     let mut refusal = ChildGuard(
@@ -584,7 +592,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
             .args([
                 "--serve",
                 "--endpoint",
-                &endpoint,
+                &refusal_endpoint,
                 "--development-signing-key",
             ])
             .arg(key)
