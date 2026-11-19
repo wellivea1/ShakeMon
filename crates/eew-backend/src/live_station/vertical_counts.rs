@@ -110,6 +110,7 @@ pub struct Station {
     producer: ProducerIdentity,
     selection: Option<CountAssembly>,
     regional: bool,
+    verified_handoffs: bool,
     assembler: ComponentAssembler,
     health: WaveformHealthAnalyzer,
     input: QualifiedCountDetectorInputAnalyzer,
@@ -124,7 +125,7 @@ impl Station {
         vertical: &'static str,
         producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
-        Self::build(vertical, producer, None, false)
+        Self::build(vertical, producer, None, false, false)
     }
 
     pub fn with_assembly(
@@ -132,7 +133,7 @@ impl Station {
         producer: ProducerIdentity,
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
-        Self::build(vertical, producer, Some(selection), false)
+        Self::build(vertical, producer, Some(selection), false, false)
     }
 
     pub fn with_verified_regional_assembly(
@@ -141,7 +142,16 @@ impl Station {
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
         selection.validate_verified_regional()?;
-        Self::build(vertical, producer, Some(selection), true)
+        Self::build(vertical, producer, Some(selection), true, false)
+    }
+
+    pub fn with_verified_regional_handoff_assembly(
+        vertical: &'static str,
+        producer: ProducerIdentity,
+        selection: CountAssembly,
+    ) -> Result<Self, crate::BackendError> {
+        selection.validate_verified_regional()?;
+        Self::build(vertical, producer, Some(selection), true, true)
     }
 
     fn build(
@@ -149,6 +159,7 @@ impl Station {
         mut producer: ProducerIdentity,
         selection: Option<CountAssembly>,
         regional: bool,
+        verified_handoffs: bool,
     ) -> Result<Self, crate::BackendError> {
         let configured = selection.unwrap_or_default();
         if !SOURCES.contains(&vertical) {
@@ -163,6 +174,14 @@ impl Station {
             .map_err(fail)?
             .with_initialization(QualifiedCountInitialization::FirstSampleAnchor)
             .with_development_profile97();
+        let (cfg, station) = if verified_handoffs {
+            (
+                cfg.with_verified_regional_handoffs(),
+                station.with_verified_regional_handoffs(),
+            )
+        } else {
+            (cfg, station)
+        };
         let extended_wait = (regional
             && configured.release == CountRelease::CompleteChannelOrDeadline
             && configured.maximum_wait_nanos > eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS)
@@ -182,7 +201,12 @@ impl Station {
                 }
             }
         };
-        let (component, identity) = if regional {
+        let (component, identity) = if verified_handoffs {
+            (
+                "eew-backend/verified-regional-qualified-vertical",
+                "eew-backend/verified-regional-qualified-vertical/2",
+            )
+        } else if regional {
             (
                 "eew-backend/verified-regional-qualified-vertical",
                 "eew-backend/verified-regional-qualified-vertical/1",
@@ -225,6 +249,7 @@ impl Station {
             producer,
             selection,
             regional,
+            verified_handoffs,
             assembler,
             health: WaveformHealthAnalyzer::new(base.waveform_health()),
             input: QualifiedCountDetectorInputAnalyzer::new(cfg),
@@ -255,6 +280,7 @@ impl Station {
             self.producer.clone(),
             self.selection,
             self.regional,
+            self.verified_handoffs,
         )?;
         if !replacement {
             std::mem::swap(&mut self.assembler, &mut fresh.assembler);

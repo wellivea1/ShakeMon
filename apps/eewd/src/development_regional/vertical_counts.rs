@@ -94,6 +94,7 @@ pub(super) struct Lane {
     processor: Station,
     cold_floor: Option<UtcTimestamp>,
     failure: Option<String>,
+    verified_handoffs: bool,
     counters: Counters,
 }
 
@@ -103,14 +104,25 @@ impl Lane {
         producer: ProducerIdentity,
         assembly: CountAssembly,
         cold_floor: Option<UtcTimestamp>,
+        verified_handoffs: bool,
     ) -> Result<Self> {
+        let processor = if verified_handoffs {
+            Station::with_verified_regional_handoff_assembly(source, producer, assembly)?
+        } else {
+            Station::with_verified_regional_assembly(source, producer, assembly)?
+        };
         Ok(Self {
             source,
-            processor: Station::with_verified_regional_assembly(source, producer, assembly)?,
+            processor,
             cold_floor,
             failure: None,
+            verified_handoffs,
             counters: Counters::default(),
         })
+    }
+
+    pub fn can_carry_handoff_state(&self) -> bool {
+        self.verified_handoffs && self.failure.is_none()
     }
 
     pub fn ingest(

@@ -42,7 +42,7 @@ use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::vertical_counts::CountAssembly;
 use eew_capture::{
     CaptureError, CaptureReceipt, CaptureStorage,
-    verify_capture_directory_count_bounded_with_progress, verify_manifest_file,
+    verify_capture_directory_count_concurrent_with_progress, verify_manifest_file,
 };
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
@@ -471,7 +471,7 @@ async fn reconcile_raw_capture(
 ) -> Result<usize, RawReadBackError> {
     let (verified, mut progress) = watch::channel(());
     let mut completion = spawn_owned_io("regional raw read-back", move || {
-        verify_capture_directory_count_bounded_with_progress(storage.as_ref(), limit, || {
+        verify_capture_directory_count_concurrent_with_progress(storage.as_ref(), limit, || {
             verified.send(()).unwrap_or(());
         })
     })
@@ -2103,6 +2103,7 @@ async fn run_connection(
     };
     let mut verified_count = None;
     let mut read_back_withheld = None;
+    let mut read_back_clocks = None;
     if pipeline.is_some() {
         let limit = usize::try_from(
             first
@@ -2110,12 +2111,16 @@ async fn run_connection(
                 .context("regional capture policy")?
                 .max_records(),
         )?;
+        let read_back_started_at = group.grant.as_ref().map(|_| clock.now()).transpose()?;
         let verified = reconcile_raw_capture(
             group.storage.clone(),
             limit,
             DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
         )
         .await;
+        if let Some(started) = read_back_started_at {
+            read_back_clocks = Some(json!({"started_at":started,"completed_at":clock.now()?}));
+        }
         match verified {
             Ok(count) => {
                 verified_count = Some(count);
@@ -2151,6 +2156,9 @@ async fn run_connection(
     let mut summary = json!({"connection":group.id, "failure":failure, "original_profiles":group.original_profiles, "observations":observations, "acquisition":acquisition.ok(), "pipeline":pipeline, "read_back_verified_records":verified_count, "unresolved_complete_frames":unresolved});
     if let Some(grant) = &group.grant {
         summary["capture_grant"] = json!(grant);
+    }
+    if let Some(readings) = read_back_clocks {
+        summary["capture_read_back"] = readings;
     }
     if let Some(reason) = read_back_withheld {
         summary["read_back_unconfirmed_reason"] = json!(reason);
@@ -2935,7 +2943,17 @@ pub async fn run_with_options(
                         )?)
                     })
                     .transpose()?;
-                vertical_counts::Lane::new(source, producer.clone(), assembly, closed).map(Box::new)
+                let verified_handoffs = grant_handoff
+                    .as_ref()
+                    .is_some_and(|handoff| handoff.selects(source));
+                vertical_counts::Lane::new(
+                    source,
+                    producer.clone(),
+                    assembly,
+                    closed,
+                    verified_handoffs,
+                )
+                .map(Box::new)
             })
             .transpose()?;
         let worker = StationWorker {

@@ -599,7 +599,13 @@ selected route preserves closed progress and sequence admission state and resets
 signal continuity with an unknown sample loss. Independent routes can
 continue. Every grant's `start.json` and `connection-result.json` records its
 ordinal and root. The first run directory owns the regional result and
-journal. A later run can use a complete stopped plan as its cold predecessor.
+journal. Each grant's `connection-result.json` records `capture_read_back`
+with the start and outcome clocks of directory verification when that stage
+runs. Compare the monotonic readings from the same daemon run for elapsed
+time. Up to four readers per grant verify the original manifest and chunk
+pairs. Incomplete verification withholds the successor.
+
+A later run can use a complete stopped plan as its cold predecessor.
 The daemon verifies every original grant's journal receipts, profile pins,
 clock bounds, and raw files before restoring closed station time. The restarted
 daemon can then enter a fresh loopback plan and retain frontier witnesses from
@@ -623,6 +629,12 @@ triggers a scoped reset; independently fenced packets are withheld. `station_gra
 records the result and the original proof bindings. Native assembly deadlines
 and product expiry keep using the ordinary processing clock throughout. This
 option verifies recorded sample adjacency in the loopback development mode.
+
+A registered qualified-count lane can carry its filter and first-sample anchor
+when its source is in the proved triplet and its next conditioned sample is
+exactly adjacent to the last sample it processed. The count frame retains the
+original session and capture binding. Missing proof, a sample-time difference,
+or a changed count basis uses the existing reset behavior.
 
 An operator can publish already pinned profile bytes while the daemon runs.
 The successor entry includes a `deferred` registration for its wait and storage limits.

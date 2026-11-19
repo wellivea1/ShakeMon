@@ -343,6 +343,76 @@ pub fn verify_capture_directory_count_bounded_with_progress(
     visit_capture_directory(storage, max_records, |_| record_verified())
 }
 
+/// Verifies a bounded directory using at most four scoped readers. Each lane
+/// uses the normal manifest checker and discards payload bytes after checking.
+/// Progress may be observed from any lane. Only the terminal result confirms
+/// the whole inventory, including temporary and orphan checks.
+pub fn verify_capture_directory_count_concurrent_with_progress(
+    storage: &dyn CaptureStorage,
+    max_records: usize,
+    record_verified: impl Fn() + Sync,
+) -> Result<usize, CaptureError> {
+    const READERS: usize = 4;
+
+    let names = capture_directory_names(storage, max_records)?;
+    let (manifests, mut chunks) = capture_directory_inventory(&names, max_records)?;
+    let count = manifests.len();
+    if count < READERS {
+        for name in manifests {
+            let verified = verify_manifest_file(storage, name)?;
+            chunks.remove(verified.receipt().chunk_file.as_str());
+            record_verified();
+        }
+    } else {
+        std::thread::scope(|scope| -> Result<(), CaptureError> {
+            let mut workers = Vec::with_capacity(READERS);
+            for partition in manifests.chunks(count.div_ceil(READERS)) {
+                let report = &record_verified;
+                let handle = std::thread::Builder::new()
+                    .name("capture-read-back-lane".to_owned())
+                    .spawn_scoped(scope, move || -> Result<Vec<String>, CaptureError> {
+                        let mut verified_chunks = Vec::with_capacity(partition.len());
+                        for name in partition {
+                            let verified = verify_manifest_file(storage, name)?;
+                            verified_chunks.push(verified.receipt().chunk_file.clone());
+                            report();
+                        }
+                        Ok(verified_chunks)
+                    })
+                    .map_err(|source| {
+                        CaptureError::io("start_capture_read_back", "capture directory", source)
+                    })?;
+                workers.push(handle);
+            }
+            // Join every worker before returning. A failed lane cannot leave
+            // this count confirmed, and completion never drops storage that
+            // another lane still borrows.
+            let mut failure = None;
+            for worker in workers {
+                match worker.join() {
+                    Ok(Ok(verified_chunks)) => {
+                        for name in verified_chunks {
+                            chunks.remove(name.as_str());
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        failure.get_or_insert(error);
+                    }
+                    Err(_) => {
+                        failure.get_or_insert_with(|| CaptureError::StorageFailure {
+                            operation: "join_capture_read_back",
+                            message: "capture read-back verifier panicked".to_owned(),
+                        });
+                    }
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        })?;
+    }
+    reject_orphan_chunks(&chunks)?;
+    Ok(count)
+}
+
 fn verify_capture_directory_with_limit(
     storage: &dyn CaptureStorage,
     max_records: usize,
@@ -358,19 +428,44 @@ fn visit_capture_directory(
     max_records: usize,
     mut visit: impl FnMut(VerifiedCapture),
 ) -> Result<usize, CaptureError> {
+    let names = capture_directory_names(storage, max_records)?;
+    let (manifests, mut chunks) = capture_directory_inventory(&names, max_records)?;
+    let count = manifests.len();
+    for manifest in manifests {
+        let capture = verify_manifest_file(storage, manifest)?;
+        chunks.remove(capture.receipt().chunk_file.as_str());
+        visit(capture);
+    }
+    reject_orphan_chunks(&chunks)?;
+    Ok(count)
+}
+
+fn capture_directory_names(
+    storage: &dyn CaptureStorage,
+    max_records: usize,
+) -> Result<Vec<String>, CaptureError> {
     if max_records == 0 {
         return Err(CaptureError::InvalidVerificationLimit);
     }
-    let names = storage.list_file_names()?;
-    for name in &names {
-        if name.starts_with(".eew-capture-") && name.ends_with(".tmp") {
-            return Err(CaptureError::IncompleteTemporaryWrite {
-                file_name: name.clone(),
-            });
-        }
-    }
+    storage.list_file_names()
+}
 
-    let manifests = names.iter().filter(|name| name.ends_with(MANIFEST_SUFFIX));
+fn capture_directory_inventory(
+    names: &[String],
+    max_records: usize,
+) -> Result<(Vec<&str>, BTreeSet<&str>), CaptureError> {
+    if let Some(name) = names
+        .iter()
+        .find(|name| name.starts_with(".eew-capture-") && name.ends_with(".tmp"))
+    {
+        return Err(CaptureError::IncompleteTemporaryWrite {
+            file_name: name.clone(),
+        });
+    }
+    let manifests = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| name.ends_with(MANIFEST_SUFFIX));
     let count = manifests.clone().count();
     if count > max_records {
         return Err(CaptureError::CaptureDirectoryLimitExceeded {
@@ -378,22 +473,23 @@ fn visit_capture_directory(
             maximum: max_records,
         });
     }
-    let mut chunks: BTreeSet<_> = names
-        .iter()
-        .map(String::as_str)
-        .filter(|name| name.ends_with(CHUNK_SUFFIX))
-        .collect();
-    for manifest in manifests {
-        let capture = verify_manifest_file(storage, manifest)?;
-        chunks.remove(capture.receipt().chunk_file.as_str());
-        visit(capture);
-    }
+    Ok((
+        manifests.collect(),
+        names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.ends_with(CHUNK_SUFFIX))
+            .collect(),
+    ))
+}
+
+fn reject_orphan_chunks(chunks: &BTreeSet<&str>) -> Result<(), CaptureError> {
     if let Some(chunk) = chunks.first() {
         return Err(CaptureError::OrphanChunk {
             file_name: (*chunk).to_owned(),
         });
     }
-    Ok(count)
+    Ok(())
 }
 
 /// Verifies one versioned manifest and its referenced chunk.
@@ -612,17 +708,25 @@ mod tests {
         CaptureError, CaptureFormatV1ObjectPlan, CaptureStorage, CaptureWriter,
         FilesystemCaptureStorage, MAX_CAPTURE_MANIFEST_BYTES, verify_capture_directory,
         verify_capture_directory_bounded, verify_capture_directory_count_bounded,
-        verify_capture_directory_count_bounded_with_progress, verify_manifest_bytes,
+        verify_capture_directory_count_bounded_with_progress,
+        verify_capture_directory_count_concurrent_with_progress, verify_manifest_bytes,
         verify_manifest_file,
     };
 
     fn record(payload: &[u8]) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
+        record_for_sequence(payload, 1)
+    }
+
+    fn record_for_sequence(
+        payload: &[u8],
+        sequence: u64,
+    ) -> Result<RawTransportRecord, Box<dyn std::error::Error>> {
         let identity = RecordIdentity::new(
             ProviderId::new("fixture-provider")?,
             EndpointId::new("fixture://local")?,
             TransportSessionId::new("fixture-session-1")?,
             SourceIdentity::new("FDSN:XX_TEST_00_BHZ", "FDSN:XX_TEST_00_BHZ")?,
-            RecordSequence::new(1)?,
+            RecordSequence::new(sequence)?,
         );
         let metadata = RawRecordMetadata::new(
             identity,
@@ -661,6 +765,69 @@ mod tests {
             .capture(&record(&[9, 9, 9])?)
             .expect_err("same identity with different bytes must fail");
         assert!(matches!(conflict, CaptureError::IdentityConflict { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_read_back_checks_each_manifest_and_preserves_directory_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(directory.path())?);
+        let writer = CaptureWriter::new(storage.clone());
+        let mut receipts = Vec::new();
+        for sequence in 1..=8_u8 {
+            receipts
+                .push(writer.capture(&record_for_sequence(&[sequence, 42], u64::from(sequence))?)?);
+        }
+        let progress = AtomicUsize::new(0);
+        let verify = |limit| {
+            verify_capture_directory_count_concurrent_with_progress(storage.as_ref(), limit, || {
+                progress.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        assert!(matches!(
+            verify(7),
+            Err(CaptureError::CaptureDirectoryLimitExceeded {
+                observed: 8,
+                maximum: 7
+            })
+        ));
+        assert_eq!(progress.load(Ordering::Relaxed), 0);
+
+        assert_eq!(verify(8)?, 8);
+        assert_eq!(progress.load(Ordering::Relaxed), 8);
+        assert_eq!(
+            verify_capture_directory_count_bounded(storage.as_ref(), 8)?,
+            8
+        );
+
+        storage.write_immutable("orphan.eewc", b"unreferenced")?;
+        assert!(
+            matches!(verify(8), Err(CaptureError::OrphanChunk { file_name }) if file_name == "orphan.eewc")
+        );
+        assert_eq!(progress.load(Ordering::Relaxed), 16);
+
+        storage.write_immutable(".eew-capture-unfinished.tmp", b"unconfirmed")?;
+        assert!(matches!(
+            verify(8),
+            Err(CaptureError::IncompleteTemporaryWrite { .. })
+        ));
+        assert_eq!(progress.load(Ordering::Relaxed), 16);
+        std::fs::remove_file(directory.path().join(".eew-capture-unfinished.tmp"))?;
+
+        let receipt = &receipts[3];
+        let mut corrupted = storage.read(&receipt.chunk_file)?;
+        *corrupted.last_mut().ok_or("missing capture bytes")? ^= 1;
+        std::fs::write(directory.path().join(&receipt.chunk_file), corrupted)?;
+        assert!(matches!(
+            verify(8),
+            Err(CaptureError::HashMismatch {
+                object: "chunk",
+                ..
+            })
+        ));
         Ok(())
     }
 
