@@ -714,6 +714,7 @@ struct StationWorker {
     source_local_magnitude: bool,
     full_frame_diagnostics: bool,
     offered_receiver_epochs: BTreeMap<String, (eew_domain::ContentHash, eew_domain::ContentHash)>,
+    receiver_reoffer_cut: Option<eew_domain::MonotonicTimestamp>,
     reported_motion_failure: bool,
     checkpoint_progress: Option<Value>,
     unknown_tail: Vec<predecessor::UnknownTailFloor>,
@@ -913,6 +914,15 @@ impl StationWorker {
                 })
             {
                 return false;
+            }
+            if let Some(cut) = source.receiver_reoffer_at()
+                && self.receiver_reoffer_cut != Some(cut)
+                && update
+                    .assembly_started_at
+                    .is_some_and(|reading| reading.monotonic >= cut)
+            {
+                self.offered_receiver_epochs.clear();
+                self.receiver_reoffer_cut = Some(cut);
             }
             let epoch = record.metadata().epoch();
             let witness = (epoch.snapshot_sha256(), epoch.epoch_sha256());
@@ -3026,10 +3036,11 @@ pub async fn run_with_policy_predecessor(
             station_motion: options.station_motion,
             vertical_counts: count_lane,
             direct_motion: regional_direct.as_ref().map(|run| run.dispatch.clone()),
-            source: regional_source.as_ref().map(|run| run.dispatch().clone()),
+            source: regional_source.as_ref().map(source::Run::dispatch),
             source_local_magnitude,
             full_frame_diagnostics: config.verified_station_diagnostics,
             offered_receiver_epochs: BTreeMap::new(),
+            receiver_reoffer_cut: None,
             reported_motion_failure: false,
             checkpoint_progress: initial_snapshot
                 .as_ref()

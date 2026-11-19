@@ -154,7 +154,11 @@ pub fn metadata_for_stations<'a>(
     dead_code,
     reason = "only the receiver integration tests consume this shared fixture"
 )]
-pub fn metadata_with_triplet_epochs(station: &str, seconds: u8) -> Result<String, Box<dyn Error>> {
+pub fn metadata_with_triplet_epochs(
+    station: &str,
+    seconds: u8,
+    open_final_epoch: bool,
+) -> Result<String, Box<dyn Error>> {
     let template = metadata_for_stations(
         "2000",
         "authored one-document receiver epochs",
@@ -167,11 +171,10 @@ pub fn metadata_with_triplet_epochs(station: &str, seconds: u8) -> Result<String
     let date = |seconds: u8| format!("2017-01-10T00:{:02}:{:02}Z", seconds / 60, seconds % 60);
     let mut xml = prefix.to_owned();
     for second in 0..seconds {
-        let segment = format!(
-            r#"startDate="{}" endDate="{}""#,
-            date(second),
-            date(second + 1)
-        );
+        let mut segment = format!(r#"startDate="{}""#, date(second));
+        if !open_final_epoch || second + 1 < seconds {
+            segment.push_str(&format!(r#" endDate="{}""#, date(second + 1)));
+        }
         for template in &channels {
             xml.push_str("<Channel ");
             xml.push_str(&template.replacen(r#"startDate="2016-01-01T00:00:00Z""#, &segment, 1));

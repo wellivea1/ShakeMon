@@ -1,6 +1,12 @@
 //! Finite source and arrival revisions from admitted native station picks.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::{
@@ -39,17 +45,37 @@ pub(super) fn declaration(selection: &SourceSelection, bytes: &[u8]) -> Value {
     value
 }
 
-pub(super) type Dispatch = derived::Dispatch<Work>;
+#[derive(Clone)]
+pub(super) struct Dispatch {
+    source: derived::Dispatch<Work>,
+    receiver_reoffer_at: Arc<AtomicU64>,
+}
+
+impl Dispatch {
+    pub(super) fn failed(&self) -> bool {
+        self.source.failed()
+    }
+
+    pub(super) fn receiver_reoffer_at(&self) -> Option<MonotonicTimestamp> {
+        let at = self.receiver_reoffer_at.load(Ordering::Acquire);
+        (at != 0).then(|| MonotonicTimestamp::from_nanos(at))
+    }
+}
+
 pub(super) struct Run {
     source: derived::Run<Source>,
+    receiver_reoffer_at: Arc<AtomicU64>,
     sites: Option<site_arrivals::Run>,
     prediction: Option<source_prediction::Run>,
     policy: Option<conditional_policy::Run>,
 }
 
 impl Run {
-    pub(super) fn dispatch(&self) -> &Dispatch {
-        &self.source.dispatch
+    pub(super) fn dispatch(&self) -> Dispatch {
+        Dispatch {
+            source: self.source.dispatch.clone(),
+            receiver_reoffer_at: self.receiver_reoffer_at.clone(),
+        }
     }
 
     pub(super) async fn finish(self) -> Value {
@@ -130,7 +156,7 @@ pub(super) fn offer(
         || !retirements.is_empty()
         || products.clone().next().is_some()
     {
-        dispatch.offer(Work {
+        dispatch.source.offer(Work {
             station: station.clone(),
             receiver,
             products: products.cloned().collect(),
@@ -229,11 +255,13 @@ pub(super) fn start(
             )
         })
         .transpose()?;
+    let receiver_reoffer_at = Arc::new(AtomicU64::new(0));
     let source = derived::Run::start(
         root,
         derived::journal_storage(minimum_free_bytes, None),
         Source {
             publisher,
+            receiver_reoffer_at: receiver_reoffer_at.clone(),
             sites: sites.as_ref().map(|run| run.dispatch.clone()),
             prediction: prediction.as_ref().map(|run| run.dispatch.clone()),
         },
@@ -244,6 +272,7 @@ pub(super) fn start(
     )?;
     Ok(Run {
         source,
+        receiver_reoffer_at,
         sites,
         prediction,
         policy: policy.map(|(run, _)| run),
@@ -252,6 +281,7 @@ pub(super) fn start(
 
 pub(super) struct Source {
     publisher: Publisher,
+    receiver_reoffer_at: Arc<AtomicU64>,
     sites: Option<site_arrivals::Dispatch>,
     prediction: Option<source_prediction::Dispatch>,
 }
@@ -370,7 +400,16 @@ impl derived::Track for Source {
     }
 
     fn take_fit_work_transition(&mut self) -> Option<eew_backend::source::live::FitWorkTransition> {
-        self.publisher.take_fit_work_transition()
+        use eew_backend::source::live::{FitWorkLimit, FitWorkTransition};
+
+        let transition = self.publisher.take_fit_work_transition();
+        if let Some(FitWorkTransition::Deferred(retry)) = transition
+            && retry.limit == FitWorkLimit::ReceiverEpochs
+        {
+            self.receiver_reoffer_at
+                .store(retry.retry_at_monotonic.nanos(), Ordering::Release);
+        }
+        transition
     }
 
     fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {

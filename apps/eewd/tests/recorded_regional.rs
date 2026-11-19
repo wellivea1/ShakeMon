@@ -1391,7 +1391,7 @@ fn source_receiver_epochs_remain_bounded_inside_one_metadata_document() -> Resul
     let storage = Arc::new(FilesystemCaptureStorage::new(root.path())?);
     let mut ingress = connection("a", storage.root())?.ingress()?;
     let station = STATIONS[0];
-    let xml = regional_fixture::metadata_with_triplet_epochs(station, SECONDS)?;
+    let xml = regional_fixture::metadata_with_triplet_epochs(station, SECONDS, false)?;
     let document = snapshot(&xml)?;
     assert_eq!(
         document.catalog().epochs().len(),
@@ -1492,5 +1492,122 @@ fn source_receiver_epochs_remain_bounded_inside_one_metadata_document() -> Resul
         Some(eew_core::ComponentInputDisposition::Late { .. })
     ));
     assert_eq!(source.summary.registered_epochs, 32 * CHANNELS.len());
+    Ok(())
+}
+
+#[test]
+fn regional_source_recovers_after_all_receiver_entries_are_recent() -> Result<(), Box<dyn Error>> {
+    use eew_backend::source::live::{FitRetry, FitWorkLimit, FitWorkTransition, Publisher};
+
+    let root = TempDir::new()?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.path())?);
+    let mut ingress = connection("a", storage.root())?.ingress()?;
+    let documents = STATIONS
+        .iter()
+        .map(|station| {
+            snapshot(&regional_fixture::metadata_with_triplet_epochs(
+                station, 15, true,
+            )?)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let assignments = STATIONS
+        .iter()
+        .map(|station| SeedLinkStationKey::new("XF", *station).map(|key| (key, "a".to_owned())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let producer = producer()?;
+    let mut native =
+        RegionalStationRuntime::new_with_working_retirement(assignments, producer.clone())?;
+    let config = serde_json::to_vec(&regional_fixture::source_config())?;
+    let mut source = Publisher::new_regional(
+        &producer,
+        &config,
+        "authored.regional.receiver-all-recent",
+        clock(0)?.utc.utc(),
+    )?;
+
+    let mut refused_epoch = None;
+    let mut same_epoch_after_cut = 0;
+    let mut accepted = 0;
+    let expected_retry = FitRetry {
+        limit: FitWorkLimit::ReceiverEpochs,
+        retry_at_monotonic: MonotonicTimestamp::from_nanos(44_000_000_000),
+    };
+    for second in (0..15_u8).chain(45..49) {
+        if second == 45 {
+            let before = clock(43_999_999_999)?;
+            let before = ManualClock::new(before.utc, before.monotonic);
+            assert!(source.update(&[], &before)?.is_empty());
+            assert_eq!(source.take_fit_work_transition(), None);
+            assert_eq!(source.fit_retry(), Some(expected_retry));
+            assert_eq!(source.summary.registered_epochs, 256);
+
+            let cut = clock(44_000_000_000)?;
+            let cut = ManualClock::new(cut.utc, cut.monotonic);
+            assert!(source.update(&[], &cut)?.is_empty());
+            assert_eq!(
+                source.take_fit_work_transition(),
+                Some(FitWorkTransition::Resumed)
+            );
+            assert_eq!(source.summary.registered_epochs, 0);
+            assert_eq!(
+                source.receiver_reoffer_at(),
+                Some(expected_retry.retry_at_monotonic)
+            );
+        }
+        let reading = clock(u64::from(second) * 1_000_000_000)?;
+        let clock = ManualClock::new(reading.utc, reading.monotonic);
+        for (station, document) in STATIONS.iter().zip(&documents) {
+            for (channel_index, channel) in CHANNELS.iter().enumerate() {
+                let sequence = u64::from(second) * 3 + u64::try_from(channel_index)? + 1;
+                let wire = frame(station, channel, second, sequence, 0)?;
+                let captured = capture(
+                    &storage,
+                    "a",
+                    station,
+                    sequence,
+                    wire,
+                    "authored-all-recent",
+                )?;
+                let record = Arc::new(ingress.admit_verified(&captured, &[document])?.record);
+                let update = native.ingest("a", record.clone(), &clock)?;
+                assert!(update.failure.is_none());
+                let input = update.input_observation.ok_or("station input")?;
+                assert!(matches!(
+                    input.disposition,
+                    eew_core::ComponentInputDisposition::AcceptedPending
+                ));
+                assert!(update.retired_groups.is_empty());
+                accepted += 1;
+                let epoch = record.metadata().epoch().epoch_sha256();
+                if second >= 45 && refused_epoch == Some(epoch) {
+                    same_epoch_after_cut += 1;
+                }
+                source.register_with_finalized_progress(
+                    &record,
+                    input.prior_finalized_start_utc,
+                    &clock,
+                )?;
+                assert!(source.update(&[], &clock)?.is_empty());
+                match source.take_fit_work_transition() {
+                    Some(FitWorkTransition::Deferred(retry)) => {
+                        assert_eq!(
+                            (second, *station, *channel, accepted),
+                            (14, "REG02", "HHN", 257)
+                        );
+                        assert_eq!(retry, expected_retry);
+                        assert!(!source.summary.onsets.scientific_path_available);
+                        assert!(refused_epoch.replace(epoch).is_none());
+                    }
+                    None => {}
+                    other => return Err(format!("unexpected receiver transition {other:?}").into()),
+                }
+            }
+        }
+    }
+    assert_eq!(accepted, 342);
+    assert_eq!(same_epoch_after_cut, 4);
+    assert_eq!(source.summary.source.receiver_capacity_refusals, Some(14));
+    assert_eq!(source.summary.registered_epochs, 18);
+    assert!(source.summary.onsets.scientific_path_available);
     Ok(())
 }
