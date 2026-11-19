@@ -8,9 +8,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 
+use eew_capture::CaptureReceipt;
 use eew_domain::{ContentHash, EndpointId, MonotonicTimestamp, ProviderId, UtcTimestamp};
 use eew_ingest::MiniSeedSamples;
 use serde::Serialize;
@@ -22,6 +24,7 @@ use crate::{
     ChannelWaveformHealthSummary, Clock, ClockError, ComponentOrientationClass,
     ComponentRecordSummary, HealthAssessedComponentWindowSummary, MetadataContinuity,
     RateContinuity, ResponseContinuity, SampleContinuity, SessionContinuity,
+    VerifiedCaptureHandoff,
     causal_filter::{StreamFilterState, duration_samples, valid_from_sample_index},
     detector_input_timing::timing_breakdown_from_boundaries,
 };
@@ -76,6 +79,10 @@ const QUALIFIED_FRAME_COUNTS: [u8; 6] = [1, 2, 3, 5, 6, 7];
 const MIN_QUALIFIED_RECORD_SAMPLES: usize = 4;
 const MAX_QUALIFIED_RECORD_SAMPLES: usize = 692;
 
+/// Explicit regional count scope for exact, capture-verified transport handoffs.
+pub const QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY: &str =
+    "eew-core/qualified-count-detector-input/4";
+
 /// Versioned causal initialization; the registered zero-state path is retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +114,8 @@ pub struct QualifiedCountDetectorInputConfig {
     initialization: QualifiedCountInitialization,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     development_profile97: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    verified_regional_handoffs: bool,
 }
 
 impl QualifiedCountDetectorInputConfig {
@@ -117,6 +126,7 @@ impl QualifiedCountDetectorInputConfig {
         Ok(Self {
             initialization: QualifiedCountInitialization::ZeroState,
             development_profile97: false,
+            verified_regional_handoffs: false,
             passband: CausalPassbandConfig::new(
                 QUALIFIED_COUNT_HIGH_PASS_HZ,
                 QUALIFIED_COUNT_LOW_PASS_HZ,
@@ -133,6 +143,9 @@ impl QualifiedCountDetectorInputConfig {
         initialization: QualifiedCountInitialization,
     ) -> Self {
         self.initialization = initialization;
+        if initialization.is_zero_state() {
+            self.verified_regional_handoffs = false;
+        }
         self
     }
 
@@ -144,9 +157,21 @@ impl QualifiedCountDetectorInputConfig {
         self
     }
 
+    /// Selects the anchored regional profile and authorizes exact handoffs
+    /// proven by the component assembler and this filter's last consumed input.
+    #[must_use]
+    pub const fn with_verified_regional_handoffs(mut self) -> Self {
+        self.initialization = QualifiedCountInitialization::FirstSampleAnchor;
+        self.development_profile97 = true;
+        self.verified_regional_handoffs = true;
+        self
+    }
+
     #[must_use]
     pub const fn pipeline_identity(self) -> &'static str {
-        if self.development_profile97 {
+        if self.verified_regional_handoffs {
+            QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY
+        } else if self.development_profile97 {
             QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
         } else {
             self.initialization.pipeline_identity()
@@ -344,6 +369,8 @@ pub struct QualifiedCountDetectorInputFrameSummary {
     pub input_count_bits_sha256: Option<String>,
     pub output_value_bits_sha256: Option<String>,
     pub continuity: QualifiedCountContinuity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_capture_handoff: Option<VerifiedCaptureHandoff>,
     pub availability: QualifiedCountAvailability,
     pub validity: Option<QualifiedCountValidity>,
     pub basis: Option<QualifiedCountInputBasis>,
@@ -470,6 +497,7 @@ struct StreamState {
     filter: StreamFilterState,
     basis: StreamBasis,
     next_expected_utc: UtcTimestamp,
+    last_verified_capture: Option<Arc<CaptureReceipt>>,
     anchor: Option<QualifiedCountFirstSampleAnchor>,
 }
 
@@ -483,6 +511,7 @@ struct QualifiedSlice {
     input_hash: String,
     observed_profile_id: String,
     source_ownership: QualifiedCountSourceOwnership,
+    verified_capture: Option<Arc<CaptureReceipt>>,
     output_start_utc: UtcTimestamp,
     output_end_exclusive_utc: UtcTimestamp,
 }
@@ -497,6 +526,7 @@ struct PreparedFrame {
     input_hash: Option<String>,
     output_hash: Option<String>,
     continuity: QualifiedCountContinuity,
+    verified_capture_handoff: Option<VerifiedCaptureHandoff>,
     availability: QualifiedCountAvailability,
     validity: Option<QualifiedCountValidity>,
     basis: Option<QualifiedCountInputBasis>,
@@ -726,6 +756,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                 qualified,
                 channel_health,
                 boundary_reasons,
+                handoff_proof_for_slice(component, slice_index, slice.record()),
             )?);
         }
 
@@ -776,6 +807,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                     input_count_bits_sha256: prepared.input_hash,
                     output_value_bits_sha256: prepared.output_hash,
                     continuity: prepared.continuity,
+                    verified_capture_handoff: prepared.verified_capture_handoff,
                     availability: prepared.availability,
                     validity: prepared.validity,
                     basis: prepared.basis,
@@ -791,7 +823,9 @@ impl QualifiedCountDetectorInputAnalyzer {
                     lookahead_samples: QUALIFIED_COUNT_LOOKAHEAD_SAMPLES,
                     experimental: true,
                     warning_capability: false,
-                    qualification: if self.config.development_profile97 {
+                    qualification: if self.config.verified_regional_handoffs {
+                        "qualified digital-count regional development with exact verified capture handoffs; experimental processing only; no physical amplitude or warning qualification"
+                    } else if self.config.development_profile97 {
                         "qualified digital-count development profile with +97 us header correction; experimental development only; no physical amplitude or warning qualification"
                     } else if self.config.initialization.is_zero_state() { concat!(
                         "qualified unscaled digital-count causal passband for EXP-0018 ",
@@ -813,6 +847,7 @@ impl QualifiedCountDetectorInputAnalyzer {
         mut slice: QualifiedSlice,
         health: &ChannelWaveformHealthSummary,
         mut reasons: Vec<QualifiedCountResetReason>,
+        verified_handoff: Option<&VerifiedCaptureHandoff>,
     ) -> Result<PreparedFrame, QualifiedCountDetectorInputError> {
         if slice.input.len() > self.config.max_samples_per_frame() {
             return Err(QualifiedCountDetectorInputError::SampleCapacityExceeded {
@@ -834,7 +869,19 @@ impl QualifiedCountDetectorInputAnalyzer {
         if let Some(previous) = self.last_bases.get(&slice.key) {
             reasons.extend(basis_reset_reasons(previous, &slice.basis));
         }
+        let mut matching_handoff = None;
         if let Some(previous) = self.streams.get(&slice.key) {
+            if self.config.verified_regional_handoffs
+                && previous.basis.session_id != slice.basis.session_id
+                && previous.next_expected_utc == slice.output_start_utc
+                && let (Some(proof), Some(prior)) =
+                    (verified_handoff, previous.last_verified_capture.as_deref())
+                && proof.matches_previous_capture(prior)
+            {
+                matching_handoff = Some(proof);
+                reasons
+                    .retain(|reason| *reason != QualifiedCountResetReason::TransportSessionChanged);
+            }
             if previous.next_expected_utc != slice.output_start_utc {
                 let previous_nanos = previous.next_expected_utc.unix_nanos();
                 let current_nanos = slice.output_start_utc.unix_nanos();
@@ -856,6 +903,7 @@ impl QualifiedCountDetectorInputAnalyzer {
             reasons.push(QualifiedCountResetReason::FilterStateMissing);
         }
         normalize_reasons(&mut reasons);
+        let verified_capture_handoff = matching_handoff.filter(|_| reasons.is_empty()).cloned();
 
         let continuity = if !reasons.is_empty() {
             QualifiedCountContinuity::Reset {
@@ -892,6 +940,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                     filter: StreamFilterState::new(design),
                     basis: slice.basis.clone(),
                     next_expected_utc: slice.output_start_utc,
+                    last_verified_capture: None,
                     anchor: if self.config.initialization.is_zero_state() {
                         None
                     } else {
@@ -911,6 +960,9 @@ impl QualifiedCountDetectorInputAnalyzer {
             .streams
             .get_mut(&slice.key)
             .ok_or(QualifiedCountDetectorInputError::WindowSummaryMismatch)?;
+        if verified_capture_handoff.is_some() {
+            state.basis.session_id.clone_from(&slice.basis.session_id);
+        }
         if state.filter.design() != design || state.basis != slice.basis {
             return Err(QualifiedCountDetectorInputError::WindowSummaryMismatch);
         }
@@ -926,6 +978,9 @@ impl QualifiedCountDetectorInputAnalyzer {
         let values = state.filter.process(&slice.input)?;
         let samples_after_frame = state.filter.processed_samples();
         state.next_expected_utc = slice.output_end_exclusive_utc;
+        if self.config.verified_regional_handoffs {
+            state.last_verified_capture = slice.verified_capture;
+        }
         self.last_bases
             .insert(slice.key.clone(), slice.basis.clone());
         let required_warmup_samples = duration_samples(
@@ -964,6 +1019,7 @@ impl QualifiedCountDetectorInputAnalyzer {
             input_hash: Some(slice.input_hash),
             output_hash: Some(output_hash),
             continuity,
+            verified_capture_handoff,
             availability: QualifiedCountAvailability::Available,
             validity: Some(validity),
             basis: Some(slice.public_basis),
@@ -1022,6 +1078,7 @@ impl QualifiedCountDetectorInputAnalyzer {
             } else {
                 QualifiedCountContinuity::FirstObserved
             },
+            verified_capture_handoff: None,
             availability: QualifiedCountAvailability::Unavailable { reason },
             validity: None,
             basis: None,
@@ -1162,6 +1219,7 @@ fn qualify_slice(
         public_basis,
         observed_profile_id: profile_id,
         source_ownership: ownership,
+        verified_capture: record.verified_seedlink_capture().cloned(),
         input_hash: count_input_hash(source),
         input,
         first_count,
@@ -1192,6 +1250,27 @@ fn stream_key(record: &crate::NormalizedWaveformRecord) -> StreamKey {
             .canonical()
             .to_owned(),
     }
+}
+
+fn handoff_proof_for_slice<'a>(
+    component: &'a ComponentRecordSummary,
+    slice_index: usize,
+    record: &crate::NormalizedWaveformRecord,
+) -> Option<&'a VerifiedCaptureHandoff> {
+    let proof = record.verified_capture_handoff()?;
+    if slice_index == 0 {
+        return component
+            .verified_capture_handoff
+            .as_ref()
+            .filter(|candidate| *candidate == proof);
+    }
+    component
+        .processing
+        .within_window_boundaries
+        .iter()
+        .find(|boundary| boundary.current_capture_record_id == record.input_record_id())
+        .and_then(|boundary| boundary.verified_capture_handoff.as_ref())
+        .filter(|candidate| *candidate == proof)
 }
 
 fn boundary_reasons(
@@ -2156,6 +2235,127 @@ mod tests {
             analyzer.process_window(&windows[3], &assessed[3], &clock)?,
             expected.process_window(&windows[3], &assessed[3], &clock)?
         );
+        Ok(())
+    }
+
+    fn capture_count_fixture(
+        raw: &crate::NormalizedWaveformRecord,
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        session: &str,
+    ) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
+        use eew_capture::{CaptureWriter, FilesystemCaptureStorage, verify_manifest_file};
+        use eew_domain::RawTransportRecord;
+        use eew_ingest::SeedLinkProtocol;
+
+        let source = raw.admitted_miniseed().source();
+        let station = format!("{}_{}", source.network(), source.station());
+        let metadata_raw = raw.raw_transport();
+        let identity = metadata_raw.identity();
+        let miniseed = raw.admitted_miniseed().raw_record();
+        let mut bytes = b"SE2D".to_vec();
+        bytes.extend_from_slice(&u32::try_from(miniseed.len())?.to_le_bytes());
+        bytes.extend_from_slice(&identity.sequence().get().to_le_bytes());
+        bytes.push(u8::try_from(station.len())?);
+        bytes.extend_from_slice(station.as_bytes());
+        bytes.extend_from_slice(miniseed);
+        let metadata_raw = RawRecordMetadata::new(
+            RecordIdentity::new(
+                identity.provider().clone(),
+                identity.endpoint().clone(),
+                TransportSessionId::new(session)?,
+                identity.source().clone(),
+                identity.sequence(),
+            ),
+            metadata_raw.arrival_utc(),
+            metadata_raw.arrival_monotonic(),
+            metadata_raw.evidence_class(),
+        );
+        let temporary = tempfile::TempDir::new()?;
+        let storage = Arc::new(FilesystemCaptureStorage::new(temporary.path())?);
+        let receipt = CaptureWriter::new(storage.clone())
+            .capture(&RawTransportRecord::new(metadata_raw, bytes)?)?;
+        let verified = verify_manifest_file(storage.as_ref(), &receipt.manifest_file)?;
+        Ok(Arc::new(crate::normalize_verified_seedlink_capture(
+            &verified,
+            SeedLinkProtocol::V4,
+            &[metadata],
+        )?))
+    }
+
+    #[test]
+    fn qualified_regional_count_handoff_carries_exact_filter_history_with_original_receipts()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot(2.0, "M/S", "anchor")?;
+        let samples = onset_samples();
+        let config = anchored_config()?.with_verified_regional_handoffs();
+
+        for chunk in [100, 140] {
+            let records = authored_records("DIF16", &samples[..700], chunk)?;
+            let uninterrupted = records
+                .iter()
+                .map(|record| capture_count_fixture(record, &metadata, "capture-a"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut successor = uninterrupted.clone();
+            for (input, record) in successor[2..].iter_mut().zip(&records[2..]) {
+                *input = capture_count_fixture(record, &metadata, "capture-b")?;
+            }
+            let unproved = anchored_windows_scoped(assembled(&successor)?, config)?;
+            let predecessor = successor[1].clone();
+            let proof = Arc::make_mut(&mut successor[2])
+                .verify_capture_handoff(&predecessor)?
+                .clone();
+            let verified = anchored_windows_scoped(assembled(&successor)?, config)?;
+            let reference = anchored_windows_scoped(assembled(&uninterrupted)?, config)?;
+            assert_eq!(
+                anchored_trace_scoped(&reference, QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY),
+                anchored_trace_scoped(&verified, QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY),
+                "all exact sample times, values and warmup eligibility"
+            );
+            let handoffs = verified
+                .iter()
+                .filter(|frame| frame.summary().verified_capture_handoff.is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(handoffs.len(), 1);
+            let transition = handoffs[0].summary();
+            assert_eq!(transition.verified_capture_handoff.as_ref(), Some(&proof));
+            assert_eq!(transition.continuity, QualifiedCountContinuity::Continuous);
+            assert_eq!(
+                transition
+                    .basis
+                    .as_ref()
+                    .ok_or("basis")?
+                    .waveform_session_id,
+                "capture-b"
+            );
+            assert_eq!(
+                transition.source_ownership.capture_record_id,
+                successor[2].input_record_id()
+            );
+            assert!(
+                unproved
+                    .iter()
+                    .any(|frame| matches!(&frame.summary().continuity,
+                QualifiedCountContinuity::Reset { reasons }
+                    if reasons.contains(&QualifiedCountResetReason::TransportSessionChanged)))
+            );
+            assert_ne!(
+                anchored_trace_scoped(&verified, QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY),
+                anchored_trace_scoped(&unproved, QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY),
+            );
+            let legacy = anchored_windows(assembled(&successor)?)?;
+            assert!(
+                legacy
+                    .iter()
+                    .all(|frame| frame.summary().verified_capture_handoff.is_none())
+            );
+            assert!(
+                legacy
+                    .iter()
+                    .any(|frame| matches!(&frame.summary().continuity,
+                QualifiedCountContinuity::Reset { reasons }
+                    if reasons.contains(&QualifiedCountResetReason::TransportSessionChanged)))
+            );
+        }
         Ok(())
     }
 
