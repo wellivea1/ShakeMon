@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use super::failover::{ColdFailover, Replacement};
 use super::{
     MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
-    direct_motion, hash, policy, read_bounded, record_frame_observations, source,
+    direct_motion, hash, policy, read_bounded, record_frame_observations, source, timing,
 };
 
 const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
@@ -170,6 +170,7 @@ pub fn run_series_from_reader(
     else {
         bail!("recorded series requires a first header row");
     };
+    timing::mark("series_header_received", 0);
     ensure!(
         schema_version == SERIES_SCHEMA,
         "unsupported recorded series schema"
@@ -264,6 +265,7 @@ pub fn run_series_from_reader(
                 replacements,
                 clock_advances,
             } => {
+                timing::mark("segment_received", segments);
                 ensure!(
                     segments < maximum_segments,
                     "recorded series segment capacity"
@@ -360,7 +362,9 @@ pub fn run_series_from_reader(
                 };
                 host.advance_clock(start.monotonic)?;
                 validate_losses(host, &lost_connections)?;
+                timing::mark("stationxml_started", segments);
                 let snapshots = cfg.snapshots()?;
+                timing::mark("stationxml_ready", segments);
                 let storages = cfg.capture_storages()?;
                 let sealed = !closed_capture_epochs.is_empty();
                 ensure!(
@@ -568,10 +572,13 @@ pub fn run_series_from_reader(
                     "record_type": "segment_consumed", "deliveries": cfg.deliveries.len(),
                     "next_delivery_index": host.deliveries,
                 }))?;
+                timing::mark("segment_seal_started", segments);
                 file.promote()?;
+                timing::mark("segment_sealed", segments);
                 segments += 1;
             }
             IndexEntry::Finish { processing_clock } => {
+                timing::mark("finish_received", segments);
                 ensure!(
                     index.next_entry()?.is_none(),
                     "extra recorded series entries follow finish"
@@ -602,7 +609,9 @@ pub fn run_series_from_reader(
                     summary["native_station_motion"] = json!({"authority":selection.authority});
                 }
                 file.record(&summary)?;
+                timing::mark("final_seal_started", segments);
                 file.promote()?;
+                timing::mark("final_sealed", segments);
                 return Ok(summary);
             }
         }

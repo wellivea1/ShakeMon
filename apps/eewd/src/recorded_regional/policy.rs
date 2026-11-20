@@ -9,7 +9,7 @@ use eew_protocol::{ProducerIdentity, ProductEnvelope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{RecordOutput, read_track_configuration};
+use super::{RecordOutput, read_track_configuration, timing};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,11 +76,13 @@ impl Track {
         if products.is_empty() {
             return Ok(());
         }
+        timing::mark("policy_product_ready", self.cuts);
         output.record(&json!({
             "record_type":"native_observed_policy_update",
             "processing_clock":reading, "after_delivery_count":deliveries,
             "products":products, "warning_capability":false,
         }))?;
+        timing::mark("policy_row_staged", self.cuts);
         self.cuts += 1;
         Ok(())
     }

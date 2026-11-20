@@ -11,6 +11,7 @@ mod policy;
 pub(crate) use policy::Selection as PolicySelection;
 mod series;
 mod source;
+mod timing;
 mod vertical_counts;
 pub use series::{MAX_OUTPUT_PARTS, run_series, run_series_from_reader};
 pub(crate) use source::Selection as SourceSelection;
@@ -481,6 +482,7 @@ impl RecordedHost {
             verified.receipt().manifest_sha256 == delivery.manifest_sha256,
             "capture manifest SHA-256 differs from the descriptor"
         );
+        timing::mark("capture_verified", index);
         let input_evidence = verified.record().metadata().evidence_class();
         self.evidence_class = Some(
             self.evidence_class
@@ -490,6 +492,7 @@ impl RecordedHost {
         let receipt = verified.receipt().clone();
         match connection.admit_verified(&verified, &[&snapshots[delivery.metadata_index]]) {
             Ok(admission) => {
+                timing::mark("waveform_admitted", index);
                 let normalization = admission.record.summary();
                 let overlap = matches!(
                     admission.sequence,
@@ -522,6 +525,7 @@ impl RecordedHost {
                     retained_record = (self.source.is_some() || self.vertical_counts.is_some())
                         .then(|| record.clone());
                     let update = self.runtime.ingest(&delivery.connection, record, &clock)?;
+                    timing::mark("station_processed", index);
                     if let Some(failover) = &mut self.failover {
                         failover.observe(
                             &self.runtime,
