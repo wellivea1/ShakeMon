@@ -11,7 +11,7 @@ use ring::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{ClientHello, LogicalMessage, ProtocolTimestamp, Sha256Hex};
+use crate::{ClientHello, LogicalMessage, OpaqueId, ProtocolTimestamp, Sha256Hex};
 
 pub mod capture_grant;
 
@@ -48,11 +48,21 @@ pub enum SignedError {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RecordedPolicyStart {
+    pub stream_epoch: OpaqueId,
+    /// Zero-based ordinal in the pinned recorded policy archive.
+    pub cut: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedSessionRequest {
     pub schema_version: String,
     /// Fresh client-generated 256-bit challenge, carried as lowercase hex.
     pub session_nonce: Sha256Hex,
     pub hello: ClientHello,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_policy_start: Option<RecordedPolicyStart>,
 }
 impl SignedSessionRequest {
     pub fn new(hello: ClientHello) -> Result<Self, SignedError> {
@@ -64,6 +74,7 @@ impl SignedSessionRequest {
             schema_version: REQUEST_SCHEMA.to_owned(),
             session_nonce: Sha256Hex::from_content_hash(ContentHash::from_bytes(nonce)),
             hello,
+            recorded_policy_start: None,
         };
         request.validate()?;
         Ok(request)

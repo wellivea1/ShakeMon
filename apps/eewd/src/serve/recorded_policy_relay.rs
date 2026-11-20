@@ -449,6 +449,20 @@ impl Timeline {
         )
         .await??;
         request.validate()?;
+        let selected = if let Some(requested) = &request.recorded_policy_start {
+            ensure!(
+                requested.stream_epoch == self.epoch,
+                "requested recorded policy archive does not match the pinned stream epoch"
+            );
+            let index = usize::try_from(requested.cut)?;
+            ensure!(
+                index < self.cuts.len(),
+                "requested recorded policy cut is out of range"
+            );
+            Some(index)
+        } else {
+            None
+        };
         ensure!(
             request
                 .hello
@@ -489,12 +503,22 @@ impl Timeline {
             maximum,
         )
         .await?;
-        let mut first = false;
-        let start = *self.started.get_or_init(|| {
-            first = true;
-            Instant::now()
-        });
-        let mut index = if first { 0 } else { self.current(start) };
+        let (start, mut index, origin) = if let Some(index) = selected {
+            // Exact readers have their own playback origin. They retain the
+            // original spacing and can start behind the shared live view.
+            (Instant::now(), index, self.offset(index))
+        } else {
+            let mut first = false;
+            let start = *self.started.get_or_init(|| {
+                first = true;
+                Instant::now()
+            });
+            (
+                start,
+                if first { 0 } else { self.current(start) },
+                Duration::ZERO,
+            )
+        };
         let mut heartbeat = false;
         let mut ordinal = 0_u64;
         loop {
@@ -565,8 +589,9 @@ impl Timeline {
             if index + 1 == self.cuts.len() {
                 return Ok(());
             }
+            let relative_due = self.offset(index + 1) - origin;
             let due = start
-                .checked_add(self.offset(index + 1))
+                .checked_add(relative_due)
                 .context("replay deadline overflow")?;
             let next = Instant::now() + HEARTBEAT;
             heartbeat = next < due;
@@ -679,7 +704,7 @@ mod tests {
     use super::*;
     use eew_backend::{client_hello, site::policy::RecordedObservedPolicy};
     use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
-    use eew_protocol::signed::SignedMessage;
+    use eew_protocol::signed::{RecordedPolicyStart, SignedMessage};
     use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
     use serde_json::json;
 
@@ -837,6 +862,34 @@ mod tests {
             u64::from(DEFAULT_MAX_FRAME_BYTES),
         )?;
         let request = SignedSessionRequest::new(hello)?;
+        for (epoch, cut, failure) in [
+            (
+                OpaqueId::new("stream_epoch", "recorded-policy.wrong")?,
+                0,
+                "pinned stream epoch",
+            ),
+            (replay.epoch.clone(), 2, "cut is out of range"),
+        ] {
+            let mut invalid = request.clone();
+            invalid.recorded_policy_start = Some(RecordedPolicyStart {
+                stream_epoch: epoch,
+                cut,
+            });
+            let (mut client, server) = tokio::io::duplex(4096);
+            write_frame(&mut client, &invalid, DEFAULT_MAX_FRAME_BYTES).await?;
+            assert!(
+                replay
+                    .session(server, &signer)
+                    .await
+                    .is_err_and(|error| error.to_string().contains(failure))
+            );
+            let mut byte = [0];
+            assert_eq!(
+                client.read(&mut byte).await?,
+                0,
+                "refused request sent a response"
+            );
+        }
         let (mut client, server) = tokio::io::duplex(32 * 1024);
         let worker = tokio::spawn(async move { replay.session(server, &signer).await });
         write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;

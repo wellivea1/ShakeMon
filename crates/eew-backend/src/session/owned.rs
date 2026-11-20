@@ -33,6 +33,9 @@ pub async fn serve_owned<S: AsyncRead + AsyncWrite + Unpin>(
                 reason: error.to_string(),
             })?;
         request.validate()?;
+        if request.recorded_policy_start.is_some() {
+            return Err(eew_protocol::signed::SignedError::UnsupportedMessage.into());
+        }
         (request.hello, Some(signer.session(request.session_nonce)))
     } else {
         let message: LogicalMessage =

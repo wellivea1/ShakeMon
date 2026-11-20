@@ -132,6 +132,9 @@ where
                     reason: e.to_string(),
                 })?;
             request.validate()?;
+            if request.recorded_policy_start.is_some() {
+                return Err(eew_protocol::signed::SignedError::UnsupportedMessage.into());
+            }
             signing = Some(signer.session(request.session_nonce));
             Box::new(request.hello)
         } else {

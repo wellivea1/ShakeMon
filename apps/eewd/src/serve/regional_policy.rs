@@ -86,6 +86,10 @@ impl Stream {
         .await??;
         request.validate()?;
         ensure!(
+            request.recorded_policy_start.is_none(),
+            "recorded start requires a recorded policy relay"
+        );
+        ensure!(
             request
                 .hello
                 .supported_protocol_versions

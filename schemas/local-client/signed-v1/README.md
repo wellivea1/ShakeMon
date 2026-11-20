@@ -10,7 +10,10 @@ The client sends `SignedSessionRequest` as length-prefixed JSON:
 
 - `schema_version`: `eew.local-client.development-signed-session/1`;
 - `session_nonce`: fresh CSPRNG 32-byte challenge as 64 lowercase hex digits;
-- `hello`: the existing /3 client hello, including its logical-message size bound.
+- `hello`: the existing /3 client hello, including its logical-message size bound;
+- optional `recorded_policy_start`: `{ "stream_epoch": "…", "cut": 0 }`, where
+  `cut` is a zero-based unsigned 32-bit ordinal. Only the recorded policy relay
+  accepts this selector. Omit the field for other signed endpoints.
 
 Every server message is a `SignedMessage` with schema
 `eew.local-client.development-signed-message/1`, `signature_algorithm: "ed25519"`,
@@ -104,7 +107,20 @@ logical segment to close and the supplied pins to match that list.
 
 The first signed session starts at the first policy cut. Subsequent cuts follow
 the recorded monotonic intervals. A reconnect receives the source's current
-snapshot. Each state snapshot contains the original product heads and authored
+snapshot by default. To receive every cut from a fixed position, pass
+`--recorded-policy-cut FIRST_CUT --recorded-policy-epoch ARCHIVE_EPOCH` to
+`eewctl decision receive-shadow`. Obtain the archive epoch from a verified signed
+hello, or compute `recorded-policy.` followed by the lowercase SHA-256 of
+`recorded-regional-policy-relay/1`, a zero byte, and the ordered lowercase file
+hashes as ASCII (including finalization, with no separators). Exact sessions
+start at the requested cut and retain the original spacing between subsequent
+cuts. The receiver checks the signed archive epoch and cut ordinal. On transport
+reconnect it asks for the first cut beyond the recorded transcript prefix. For
+a new receiver process, use the `cut` and `stream_epoch` from the prior footer's
+`recorded_policy_next` with the same trusted key. Requesting a cut outside the
+archive ends the session, including when the footer points past the final cut.
+
+Each state snapshot contains the original product heads and authored
 audit clock. Its message ID identifies the zero-based cut and cumulative input
 count. During a gap a clock-only delta keeps the test transport current without
 renewing a decision lease. The host clock supplies the publication and signature
