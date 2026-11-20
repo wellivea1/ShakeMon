@@ -39,6 +39,8 @@ const SUPPORTED_STATIONXML_SCHEMA_VERSIONS: [&str; 2] = ["1.1", "1.2"];
 const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/2";
 const PROVIDER_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/3";
 const COUNT_UNIT_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/4";
+const EARTHSCOPE_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/5";
+const IRIS_NAMESPACE: &str = "http://www.fdsn.org/xml/station/1/iris";
 
 /// Versioned admission semantics; released v2 parsing remains available.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -49,6 +51,8 @@ pub enum StationXmlAdmissionProfile {
     ProviderV3,
     /// Provider v3 conventions plus explicit count/COUNTS spelling normalization.
     ProviderV4,
+    /// Provider v4 conventions plus the EarthScope station network annotation.
+    ProviderV5,
 }
 
 impl StationXmlAdmissionProfile {
@@ -58,6 +62,7 @@ impl StationXmlAdmissionProfile {
             Self::LegacyV2 => PARSER_IDENTITY,
             Self::ProviderV3 => PROVIDER_PARSER_IDENTITY,
             Self::ProviderV4 => COUNT_UNIT_PARSER_IDENTITY,
+            Self::ProviderV5 => EARTHSCOPE_PARSER_IDENTITY,
         }
     }
     pub fn from_parser_identity(value: &str) -> Result<Self, StationXmlError> {
@@ -65,6 +70,7 @@ impl StationXmlAdmissionProfile {
             PARSER_IDENTITY => Ok(Self::LegacyV2),
             PROVIDER_PARSER_IDENTITY => Ok(Self::ProviderV3),
             COUNT_UNIT_PARSER_IDENTITY => Ok(Self::ProviderV4),
+            EARTHSCOPE_PARSER_IDENTITY => Ok(Self::ProviderV5),
             _ => Err(StationXmlError::InvalidMetadata {
                 field: "parser_identity",
                 reason: "unsupported StationXML admission identity",
@@ -998,6 +1004,7 @@ fn preflight_document(
     let mut depth = 0_usize;
     let mut root_seen = false;
     let mut schema_version: Option<&'static str> = None;
+    let mut iris_namespace_declared = false;
     let mut root_closed = false;
     let mut declaration_seen = false;
     let mut timestamp = None::<TimestampCapture>;
@@ -1018,10 +1025,12 @@ fn preflight_document(
                 validate_element(&start, &reader, depth, root_seen)?;
                 validate_attributes(&start, &reader)?;
                 if !root_seen {
-                    schema_version = Some(validate_root(&start, &reader)?);
+                    let (version, declared) = validate_root(&start, &reader, profile)?;
+                    schema_version = Some(version);
+                    iris_namespace_declared = declared;
                     root_seen = true;
                 } else {
-                    reject_namespace_redeclaration(&start)?;
+                    validate_nested_namespace_use(&start, depth, profile, iris_namespace_declared)?;
                     if depth == 1 {
                         root_children.observe(start.name().as_ref())?;
                     }
@@ -1053,11 +1062,13 @@ fn preflight_document(
                 validate_element(&start, &reader, depth, root_seen)?;
                 validate_attributes(&start, &reader)?;
                 if !root_seen {
-                    schema_version = Some(validate_root(&start, &reader)?);
+                    let (version, declared) = validate_root(&start, &reader, profile)?;
+                    schema_version = Some(version);
+                    iris_namespace_declared = declared;
                     root_seen = true;
                     root_closed = true;
                 } else {
-                    reject_namespace_redeclaration(&start)?;
+                    validate_nested_namespace_use(&start, depth, profile, iris_namespace_declared)?;
                     if depth == 1 {
                         root_children.observe(start.name().as_ref())?;
                     }
@@ -1236,7 +1247,8 @@ fn validate_element(
 fn validate_root(
     root: &BytesStart<'_>,
     reader: &Reader<&[u8]>,
-) -> Result<&'static str, StationXmlError> {
+    profile: StationXmlAdmissionProfile,
+) -> Result<(&'static str, bool), StationXmlError> {
     if root.name().as_ref() != b"FDSNStationXML" {
         return Err(StationXmlError::InvalidRoot {
             reason: "root name must be exactly FDSNStationXML",
@@ -1246,6 +1258,7 @@ fn validate_root(
     let mut schema_version = None::<String>;
     let mut xsi_namespace = None::<String>;
     let mut schema_location = None::<String>;
+    let mut iris_namespace_declared = false;
     let mut attributes = root.attributes();
     attributes.with_checks(true);
     for attribute in attributes {
@@ -1259,6 +1272,11 @@ fn validate_root(
             b"schemaVersion" => schema_version = Some(value),
             b"xmlns:xsi" => xsi_namespace = Some(value),
             b"xsi:schemaLocation" => schema_location = Some(value),
+            b"xmlns:iris"
+                if profile == StationXmlAdmissionProfile::ProviderV5 && value == IRIS_NAMESPACE =>
+            {
+                iris_namespace_declared = true;
+            }
             _ => {
                 return Err(StationXmlError::InvalidRoot {
                     reason: "root contains an unsupported attribute",
@@ -1302,16 +1320,33 @@ fn validate_root(
             });
         }
     }
-    Ok(admitted_schema_version)
+    Ok((admitted_schema_version, iris_namespace_declared))
 }
 
-fn reject_namespace_redeclaration(element: &BytesStart<'_>) -> Result<(), StationXmlError> {
+fn validate_nested_namespace_use(
+    element: &BytesStart<'_>,
+    depth: usize,
+    profile: StationXmlAdmissionProfile,
+    iris_namespace_declared: bool,
+) -> Result<(), StationXmlError> {
     for attribute in element.attributes() {
         let attribute = attribute.map_err(|error| invalid_xml(error.to_string()))?;
         let key = attribute.key.as_ref();
         if key == b"xmlns" || key.starts_with(b"xmlns:") {
             return Err(StationXmlError::ProhibitedConstruct {
                 construct: "nested namespace redeclaration",
+            });
+        }
+        if profile == StationXmlAdmissionProfile::ProviderV5
+            && key.contains(&b':')
+            // The decoder does not use this catalogue annotation as a source ID.
+            && !(iris_namespace_declared
+                && depth == 2
+                && element.name().as_ref() == b"Station"
+                && key == b"iris:alternateNetworkCodes")
+        {
+            return Err(StationXmlError::ProhibitedConstruct {
+                construct: "unsupported namespaced StationXML attribute",
             });
         }
     }
@@ -2578,7 +2613,11 @@ fn normalized_unit(
     // new identity maps only the explicitly declared singular spelling to our
     // existing canonical COUNTS unit; no missing or scaled unit is inferred.
     let mut unit = units.name.to_ascii_uppercase();
-    if profile == StationXmlAdmissionProfile::ProviderV4 && unit == "COUNT" {
+    if matches!(
+        profile,
+        StationXmlAdmissionProfile::ProviderV4 | StationXmlAdmissionProfile::ProviderV5
+    ) && unit == "COUNT"
+    {
         unit = "COUNTS".to_owned();
     }
     Ok(Some(unit))
@@ -2601,6 +2640,7 @@ fn epoch_hash(
         StationXmlAdmissionProfile::LegacyV2 => b"stationxml-channel-epoch-v1\0",
         StationXmlAdmissionProfile::ProviderV3 => b"stationxml-channel-epoch-v2\0",
         StationXmlAdmissionProfile::ProviderV4 => b"stationxml-channel-epoch-v3\0",
+        StationXmlAdmissionProfile::ProviderV5 => b"stationxml-channel-epoch-v4\0",
     });
     hasher.update(snapshot.as_bytes());
     hasher.update(source.canonical().as_bytes());
@@ -3467,6 +3507,126 @@ mod tests {
     }
 
     #[test]
+    fn earthscope_station_annotation_keeps_exact_source_and_calibration()
+    -> Result<(), Box<dyn Error>> {
+        let base = String::from_utf8(document(&channel(
+            "2024-01-01T00:00:00",
+            None,
+            COMPLETE_RESPONSE,
+        )))?;
+        let base = base.replace("2026-08-14T00:00:00Z", "2026-08-14T00:00:00");
+        let earthscope = base
+            .replace(
+                r#"schemaVersion="1.2""#,
+                r#"schemaVersion="1.2" xmlns:iris="http://www.fdsn.org/xml/station/1/iris""#,
+            )
+            .replace(
+                r#"<Station code="TEST""#,
+                r#"<Station code="TEST" iris:alternateNetworkCodes="_FDSN,IU""#,
+            );
+        for old in [
+            StationXmlAdmissionProfile::LegacyV2,
+            StationXmlAdmissionProfile::ProviderV3,
+            StationXmlAdmissionProfile::ProviderV4,
+        ] {
+            assert!(matches!(
+                admit_stationxml(
+                    earthscope.as_bytes(),
+                    provenance()?.with_admission_profile(old),
+                    StationXmlLimits::default()
+                ),
+                Err(StationXmlError::InvalidRoot { .. })
+            ));
+        }
+        let profile = StationXmlAdmissionProfile::ProviderV5;
+        let provider = provenance()?.with_admission_profile(profile);
+        let parse = |xml: &str| {
+            admit_stationxml(
+                xml.as_bytes(),
+                provider.clone(),
+                StationXmlLimits::default(),
+            )
+        };
+        let plain = parse(&base)?;
+        let annotated = parse(&earthscope)?;
+        assert_eq!(
+            annotated.provenance().parser_identity(),
+            profile.parser_identity()
+        );
+        assert_eq!(annotated.counts(), plain.counts());
+        let [plain_epoch] = plain.catalog().epochs() else {
+            return Err("one authored channel expected".into());
+        };
+        let [annotated_epoch] = annotated.catalog().epochs() else {
+            return Err("annotation altered the admitted channel population".into());
+        };
+        assert_eq!(
+            annotated_epoch.source().canonical(),
+            "FDSN:FR_TEST_00_H_H_Z"
+        );
+        assert_eq!(annotated_epoch.source(), plain_epoch.source());
+        assert_eq!(
+            annotated_epoch.calibration_support(),
+            &CalibrationSupport::CompleteResponse
+        );
+        assert_eq!(
+            annotated_epoch.response_sha256(),
+            plain_epoch.response_sha256()
+        );
+        assert_eq!(
+            annotated_epoch.snapshot_sha256(),
+            content_hash(earthscope.as_bytes())
+        );
+        assert_ne!(annotated_epoch.epoch_sha256(), plain_epoch.epoch_sha256());
+        Ok(())
+    }
+
+    #[test]
+    fn earthscope_namespace_refuses_unknown_processing_and_bindings() -> Result<(), Box<dyn Error>>
+    {
+        let base = String::from_utf8(document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            COMPLETE_RESPONSE,
+        )))?;
+        let bound = base.replace(
+            r#"schemaVersion="1.2""#,
+            r#"schemaVersion="1.2" xmlns:iris="http://www.fdsn.org/xml/station/1/iris""#,
+        );
+        let provider = provenance()?.with_admission_profile(StationXmlAdmissionProfile::ProviderV5);
+        let read = |xml: &str| {
+            admit_stationxml(
+                xml.as_bytes(),
+                provider.clone(),
+                StationXmlLimits::default(),
+            )
+        };
+        assert!(read(&bound).is_ok());
+        for invalid in [
+            bound.replace(IRIS_NAMESPACE, "https://example.invalid/iris"),
+            bound.replace("xmlns:iris=", "xmlns:other="),
+            base.replace(
+                r#"<Station code="TEST""#,
+                r#"<Station code="TEST" iris:alternateNetworkCodes="NEW""#,
+            ),
+            bound.replace(
+                "<Response>",
+                r#"<Response iris:alternateNetworkCodes="NEW">"#,
+            ),
+            bound.replace("<Response>", r#"<Response iris:scale="2">"#),
+            bound.replace("<Response>", r#"<Response xsi:type="Unreviewed">"#),
+            bound.replace(
+                "<Response>",
+                r#"<Response xmlns:iris="https://example.invalid/iris">"#,
+            ),
+            bound.replace("<Response>", "<Response><iris:Delay/>"),
+        ] {
+            assert!(read(&invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn required_root_children_follow_the_stationxml_schema_sequence() {
         let valid = document(&channel("2024-01-01T00:00:00Z", None, SENSITIVITY));
         let valid = String::from_utf8_lossy(&valid);
@@ -3911,7 +4071,7 @@ mod tests {
         ) {
             let outcome = std::panic::catch_unwind(|| {
                 if let Ok(provenance) = provenance() {
-                    for profile in [StationXmlAdmissionProfile::LegacyV2, StationXmlAdmissionProfile::ProviderV3, StationXmlAdmissionProfile::ProviderV4] {
+                    for profile in [StationXmlAdmissionProfile::LegacyV2, StationXmlAdmissionProfile::ProviderV3, StationXmlAdmissionProfile::ProviderV4, StationXmlAdmissionProfile::ProviderV5] {
                         let _admission = admit_stationxml(&bytes, provenance.clone().with_admission_profile(profile), StationXmlLimits::default());
                     }
                 }

@@ -238,6 +238,9 @@ pub struct HistoricalSession {
     /// like its own source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_source_url: Option<String>,
+    /// Explicit schema-6 StationXML admission identity. Omission uses legacy v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_parser_identity: Option<String>,
 }
 
 /// Input processing selection, independent of detector threshold selection.
@@ -560,6 +563,10 @@ pub enum SessionError {
         "metadata source URL at file reference {index} requires StationMetadata and session schema 6"
     )]
     InvalidFileMetadataSourceUrl { index: usize },
+    #[error(
+        "metadata parser identity requires session schema 6 and a supported StationXML identity"
+    )]
+    InvalidMetadataParserIdentity,
     #[error("development source configuration requires historical-session schema 4, 5 or 6")]
     SourceRequiresSchema4,
     #[error("explicit station processing requires historical-session schema 5 or 6")]
@@ -755,6 +762,12 @@ fn verify_cancellable(
         return Err(SessionError::UnsupportedSchema {
             observed: descriptor.schema_version.clone(),
         });
+    }
+    if let Some(identity) = &descriptor.metadata_parser_identity
+        && (descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+            || eew_ingest::StationXmlAdmissionProfile::from_parser_identity(identity).is_err())
+    {
+        return Err(SessionError::InvalidMetadataParserIdentity);
     }
     for (index, file) in descriptor.files.iter().enumerate() {
         if file.metadata_source_url.is_some()
@@ -1176,6 +1189,7 @@ mod tests {
 
     fn session(files: Vec<FileReference>, channels: Vec<String>) -> HistoricalSession {
         HistoricalSession {
+            metadata_parser_identity: None,
             station_motion_development: None,
             system_source_development: None,
             station_processing: None,

@@ -481,6 +481,7 @@ enum StationXmlAdmissionCli {
     LegacyV2,
     ProviderV3,
     ProviderV4,
+    ProviderV5,
 }
 
 impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
@@ -489,6 +490,7 @@ impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
             StationXmlAdmissionCli::LegacyV2 => Self::LegacyV2,
             StationXmlAdmissionCli::ProviderV3 => Self::ProviderV3,
             StationXmlAdmissionCli::ProviderV4 => Self::ProviderV4,
+            StationXmlAdmissionCli::ProviderV5 => Self::ProviderV5,
         }
     }
 }

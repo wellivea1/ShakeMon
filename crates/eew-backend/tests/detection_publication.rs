@@ -339,6 +339,7 @@ fn write_session_with_epoch(
     });
 
     let descriptor = HistoricalSession {
+        metadata_parser_identity: None,
         station_motion_development: None,
         system_source_development: None,
         station_processing: None,

@@ -331,6 +331,15 @@ pub fn admit_session_metadata(
 ) -> Result<SessionMetadata, BackendError> {
     let descriptor = session.descriptor().clone();
     let mut metadata = SessionMetadata::default();
+    let profile = descriptor
+        .metadata_parser_identity
+        .as_deref()
+        .map(eew_ingest::StationXmlAdmissionProfile::from_parser_identity)
+        .transpose()
+        .map_err(|error| BackendError::HistoricalSessionInvalid {
+            reason: error.to_string(),
+        })?
+        .unwrap_or_default();
     // No declared retrieval URL means no provenance, and metadata admitted
     // without provenance is metadata whose origin nobody can check. The bytes
     // are still taken, so the viewport read's own accounting is unchanged.
@@ -400,7 +409,7 @@ pub fn admit_session_metadata(
             source_url.as_str(),
         );
         let provenance = match provenance {
-            Ok(provenance) => provenance,
+            Ok(provenance) => provenance.with_admission_profile(profile),
             Err(error) => {
                 metadata.refusals.push(format!("{reference}: {error}"));
                 continue;
