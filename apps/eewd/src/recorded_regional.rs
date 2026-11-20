@@ -12,7 +12,7 @@ pub(crate) use policy::Selection as PolicySelection;
 mod series;
 mod source;
 mod vertical_counts;
-pub use series::{run_series, run_series_from_reader};
+pub use series::{MAX_OUTPUT_PARTS, run_series, run_series_from_reader};
 pub(crate) use source::Selection as SourceSelection;
 
 use std::{

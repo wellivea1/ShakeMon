@@ -87,9 +87,20 @@ eewd --serve --development-signing-key PRIVATE_KEY --endpoint LOCAL_ENDPOINT
 
 Enter the example as a single command. The relay checks the pins, segment and
 delivery order, policy declaration, original envelopes, evaluation custody and
-final cut count before opening the local endpoint. It accepts up to 64 segments
-plus finalization, 4096 policy cuts and 64 MiB of retained encoded snapshot
-products. Files and lines retain the recorded series limits of 64 and 8 MiB.
+final cut count before opening the local endpoint. It accepts up to 64 logical
+segments plus finalization, 4096 policy cuts and 64 MiB of encoded products per
+snapshot. It reads products from the verified original rows as it serves each
+snapshot. Files and lines retain the recorded series limits of 64 and 8 MiB.
+
+For high-volume recorded output, the recorded series index header can include
+`"segment_output_parts":{"maximum_files":128,"maximum_file_bytes":67108864}`.
+The writer keeps each row whole and rolls over when a part reaches its byte
+limit. The selected file count applies across the run, up to 256 parts. The
+original total byte limit and free-space reserve also apply. Journal parts use
+`segment-NNNNNNNN-part-NNNN.jsonl` and sort in input segment and part order. Pass
+each part separately with its pin, followed by `finalization.jsonl`. The
+finalization pins the exact ordered part list. The relay requires every
+logical segment to close and the supplied pins to match that list.
 
 The first signed session starts at the first policy cut. Subsequent cuts follow
 the recorded monotonic intervals. A reconnect receives the source's current
