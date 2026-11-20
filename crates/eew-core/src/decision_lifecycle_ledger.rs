@@ -304,6 +304,23 @@ impl DecisionLifecycleLedgerSnapshot {
             .and_then(|index| self.heads.get(index))
             .is_some_and(|actual| *actual == head)
     }
+
+    /// Read the original revisions at an exact commit of this verified journal.
+    /// The caller selects the applicable acknowledged prefix.
+    pub fn retained_revisions_at(
+        &self,
+        head: DecisionLifecycleLedgerHead,
+    ) -> Result<Option<Vec<DecisionLifecycleRecord>>, DecisionLifecycleLedgerError> {
+        if !self.contains_head(head) {
+            return Ok(None);
+        }
+        let bytes = read_commit(&self.root.join(name(head.sequence)))?;
+        if hash(&bytes) != head.commit_sha256 {
+            return Err(DecisionLifecycleLedgerError::Integrity);
+        }
+        let commit: Commit = serde_json::from_slice(&bytes)?;
+        Ok(Some(commit.revisions))
+    }
     #[must_use]
     pub const fn stored_bytes(&self) -> u64 {
         self.stored_bytes

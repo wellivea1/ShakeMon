@@ -57,6 +57,7 @@ mod decision_content;
 mod decision_events;
 mod development_signing;
 mod shadow_receiver;
+mod warning_opportunity;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -198,6 +199,12 @@ enum DecisionCommand {
     Inspect {
         #[command(flatten)]
         source: DecisionSource,
+        /// Optional independent event/site timing case for this acknowledged snapshot.
+        #[arg(long, requires = "warning_review_sha256")]
+        warning_review: Option<PathBuf>,
+        /// SHA-256 of the exact warning opportunity case bytes.
+        #[arg(long, requires = "warning_review")]
+        warning_review_sha256: Option<String>,
     },
     /// Verify declared raw-SHA-256 artifact bytes for all retained decision history.
     VerifyContent {
@@ -766,7 +773,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             )?,
         ),
         Command::Decision {
-            command: DecisionCommand::Inspect { source },
+            command:
+                DecisionCommand::Inspect {
+                    source,
+                    warning_review,
+                    warning_review_sha256,
+                },
         } => {
             let anchor = eew_core::DecisionLifecycleLedgerHead {
                 sequence: source.acknowledged_sequence,
@@ -814,14 +826,27 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 output["successor_registration_sha256"] =
                     serde_json::to_value(snapshot.ledger().successor_registration_sha256())?;
             }
+            let warning_review_text =
+                if let (Some(path), Some(pin)) = (warning_review, warning_review_sha256) {
+                    let (report, verdict) = warning_opportunity::inspect(path, pin, &snapshot)?;
+                    output["warning_opportunity"] = report;
+                    Some(verdict)
+                } else {
+                    None
+                };
             write_output(cli.json, &output, || {
-                format!(
+                let mut summary = format!(
                     "{RELEASE_STAGE_LABEL}; decision recorded head {}; acknowledged head {}; {} recorded decisions; unacknowledged tail: {}; current leases unevaluated",
                     snapshot.ledger().head().sequence,
                     snapshot.acknowledged_head().sequence,
                     records.len(),
                     snapshot.has_unacknowledged_tail(),
-                )
+                );
+                if let Some(verdict) = warning_review_text {
+                    summary.push_str(". ");
+                    summary.push_str(verdict);
+                }
+                summary
             })?;
             Ok(CommandStatus::Success)
         }

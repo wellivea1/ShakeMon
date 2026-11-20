@@ -103,6 +103,63 @@ anchors protect the prefix they identify; retain newer acknowledged anchors
 separately when stronger rollback detection is needed. Hashes are integrity
 anchors, not signatures. Windows directory/power-loss qualification remains open.
 
+### Review warning opportunity for one event and site
+
+Append `--warning-review CASE.json --warning-review-sha256 CASE_SHA256` to
+`decision inspect` to compare a threshold crossing, the earliest availability
+under a declared oracle and, when available, the first qualifying client
+presentation. The case is an independently prepared, hash-pinned input. The
+command checks its decision scope and reports the submitted inputs alongside
+the derived intervals.
+
+The case format is `eew.warning-opportunity-case/1`. All digests are lowercase
+hex SHA-256. The file has a 64 KiB limit.
+
+| Fields | Meaning |
+| --- | --- |
+| `schema_version`, `decision_registration_sha256`, `acknowledged_sequence`, `acknowledged_commit_sha256` | Format and exact inspected acknowledged scope |
+| `event_reference_sha256`, `event_window_utc_nanos` | Original event reference, or null when unavailable, and two ordered, inclusive UTC epoch nanosecond bounds |
+| `target_identity_sha256`, `target_snapshot_sha256`, `threshold_definition_sha256` | Exact site and site revision, with the threshold definition and its units. Use the original policy profile digest when comparing a recorded action. |
+| `evidence_class` | Evidence class of the timing case |
+| `threshold_crossing` | Timing object, or null when unavailable |
+| `oracle` | A `rule_id`, `registration_sha256` and `availability` timing object, or null when unavailable |
+| `first_action` | A `decision_commit_sequence`, its exact `decision_commit_sha256`, the `decision_evaluation_sha256` and a `presentation` timing object, or null when unavailable |
+
+Each timing object carries `basis`, `source_sha256`, `clock_identity_sha256`,
+integer `original_nanos` and optional `utc_alignment`. The alignment carries
+`reference_sha256`, signed `utc_minus_original_nanos` and unsigned
+`total_uncertainty_nanos`. Supply an uncertainty bound that includes the
+clock alignment and uncertainty of the timing reference or model. The command
+checks that the entire aligned time interval falls inside the declared event
+window. It subtracts conservative interval endpoints and preserves the original
+stamps and clock identities in the report.
+
+An actual threshold crossing uses `observed_site_threshold`. Oracle availability
+uses `recorded_packet_availability` for prospective or captured-latency evidence,
+or `capture_fitted_packet_availability` for modeled-latency evidence. Declare the
+eligible sensor and telemetry/packetization rule in the pinned registration.
+The independently observed first qualifying presentation uses
+`observed_client_presentation`. It requires a matching active revision,
+evaluation, threshold profile and site snapshot in the specified original
+acknowledged commit of the inspected journal. The action remains reviewable after
+its expiry. This comparison requires a fully acknowledged revision history.
+A decision timestamp supplies no client presentation.
+`nominal_s_arrival`, `authored_replay`, `unqualified_utc` and
+`process_monotonic` readings can be retained as inputs and yield no qualified
+interval for comparison.
+
+An oracle whose upper lead bound is zero or negative offers no advance warning
+under that rule. A strictly positive interval below three seconds remains a
+separate outcome. An avoidable processing or delivery delay requires at least
+three seconds at the lower oracle bound and less than three seconds at the upper
+actual lead bound. An independently observed action that meets the target remains
+visible even when it beats the oracle. Missing measurements, uncertain boundary
+ordering or mismatched action evidence leave the applicable verdict unresolved.
+This comparison does not assign fault to a particular software stage or infer a
+miss from a missing presentation. The caller retains custody of the referenced
+oracle, threshold, clock and presentation artifacts. The inspection verifies no
+field qualification or prospective metric eligibility.
+
 ## Verify referenced artifact bytes
 
 To check the bytes behind recorded references, use the separate read-only command:
