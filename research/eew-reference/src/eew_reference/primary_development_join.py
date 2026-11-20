@@ -23,6 +23,9 @@ MAX_RESULT_BYTES = 16 * 1_048_576
 MAX_PHASE_BYTES = 262_144
 MAX_CATALOG_BYTES = 64 * 1_048_576
 TERMS = "scedc-aws-direct-grant/2026-08-16"
+HISTORICAL_EVIDENCE_CLASS = "historical_scientific_replay"
+_LEGACY_EVIDENCE_CLASS = "historical_scientific_replay_without_latency_claim"
+JOIN_SCHEMA = "eew.primary-development-reference-exposure-join/1"
 INPUT_SCHEMAS = {
     "eew.qualified-count-candidate-development/1",
     "eew.qualified-count-candidate-development/2",
@@ -31,6 +34,24 @@ INPUT_SCHEMAS = {
 
 class ReferenceJoinError(ValueError):
     """An explicit identity, format, or exposure contradiction."""
+
+
+def _require_historical_evidence(document: JsonObject) -> None:
+    # Callers first establish the historical-only schema and development scope.
+    # Released inputs may omit the tags. Explicit tags must agree at every row.
+    pending: list[object] = [document]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if (
+                "evidence_class" in value
+                and value["evidence_class"]
+                not in (HISTORICAL_EVIDENCE_CLASS, _LEGACY_EVIDENCE_CLASS)
+            ) or value.get("prospective_metrics_eligible", False) is not False:
+                raise ReferenceJoinError("conflicting historical evidence provenance")
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
 
 
 def _object(value: object, name: str) -> JsonObject:
@@ -271,7 +292,18 @@ def _read(path: Path, expected: str, maximum: int) -> bytes:
 
 
 def _read_json(path: Path, expected: str, maximum: int) -> JsonObject:
-    return _object(json.loads(_read(path, expected, maximum)), "artifact")
+    def unique_object(pairs: list[tuple[str, Any]]) -> JsonObject:
+        result: JsonObject = {}
+        for name, value in pairs:
+            if name in result:
+                raise ReferenceJoinError(f"duplicate artifact field: {name}")
+            result[name] = value
+        return result
+
+    return _object(
+        json.loads(_read(path, expected, maximum), object_pairs_hook=unique_object),
+        "artifact",
+    )
 
 
 def _contains(ranges: object, index: int, count: int) -> bool:
@@ -432,6 +464,7 @@ def join(args: argparse.Namespace) -> JsonObject:
         or bindings.get("protected_access") is not False
     ):
         raise ReferenceJoinError("a permitted development binding is required")
+    _require_historical_evidence(bindings)
     catalog_spec = _object(bindings.get("catalog"), "catalog binding")
     catalog_hash = _string(catalog_spec.get("sha256"), "catalog identity")
     catalog = parse_catalog(
@@ -531,6 +564,7 @@ def join(args: argparse.Namespace) -> JsonObject:
         or pilot.get("receipt_sha256") != catalog_spec["receipt_sha256"]
     ):
         raise ReferenceJoinError("pilot scope/receipt differs")
+    _require_historical_evidence(pilot)
     intervals = [
         _object(row, "interval") for row in _list(pilot.get("intervals"), "intervals")
     ]
@@ -638,7 +672,9 @@ def join(args: argparse.Namespace) -> JsonObject:
                 }
             )
     return {
-        "schema_version": "eew.primary-development-reference-exposure-join/1",
+        "schema_version": JOIN_SCHEMA,
+        "evidence_class": HISTORICAL_EVIDENCE_CLASS,
+        "prospective_metrics_eligible": False,
         "development_only": True,
         "non_authoritative_tooling": True,
         "pilot_sha256": args.pilot_sha256,
@@ -689,6 +725,8 @@ def main() -> int:
         json.dumps(
             {
                 "schema_version": result["schema_version"],
+                "evidence_class": result["evidence_class"],
+                "prospective_metrics_eligible": result["prospective_metrics_eligible"],
                 "blocks": len(result["blocks"]),
                 "sha256": hashlib.sha256(encoded).hexdigest(),
             }

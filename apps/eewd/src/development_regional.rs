@@ -3188,6 +3188,8 @@ pub async fn run_with_policy_predecessor(
         "stopped"
     };
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    result["evidence_class"] = json!(eew_domain::EvidenceClass::ComponentOnly);
+    result["prospective_metrics_eligible"] = json!(false);
     if capture_successors {
         result["capture_successors_complete"] =
             json!(capture_successors_complete && status == "stopped");

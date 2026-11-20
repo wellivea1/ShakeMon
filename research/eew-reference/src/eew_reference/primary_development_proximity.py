@@ -262,8 +262,7 @@ def proximity(
     """Assign nominal proximity without modifying inputs or inferring pick truth."""
     early, late, allowance = _criteria(criteria)
     if (
-        joined.get("schema_version")
-        != "eew.primary-development-reference-exposure-join/1"
+        joined.get("schema_version") != reference.JOIN_SCHEMA
         or joined.get("source_terms_id") != reference.TERMS
         or joined.get("development_only") is not True
         or joined.get("non_authoritative_tooling") is not True
@@ -280,6 +279,7 @@ def proximity(
         raise reference.ReferenceJoinError(
             "permitted unselected development join required"
         )
+    reference._require_historical_evidence(joined)
     blocks = [
         reference._object(row, "block")
         for row in reference._list(joined.get("blocks"), "blocks")
@@ -315,6 +315,8 @@ def proximity(
             raise reference.ReferenceJoinError("overlapping source/interval blocks")
     return {
         "schema_version": RESULT_SCHEMA,
+        "evidence_class": reference.HISTORICAL_EVIDENCE_CLASS,
+        "prospective_metrics_eligible": False,
         "development_only": True,
         "non_authoritative_tooling": True,
         "source_terms_id": reference.TERMS,
@@ -368,6 +370,8 @@ def main() -> int:
         json.dumps(
             {
                 "schema_version": RESULT_SCHEMA,
+                "evidence_class": result["evidence_class"],
+                "prospective_metrics_eligible": result["prospective_metrics_eligible"],
                 "candidate_count": result["candidate_count"],
                 "sha256": hashlib.sha256(encoded).hexdigest(),
             }

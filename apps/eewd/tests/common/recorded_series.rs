@@ -481,6 +481,77 @@ fn recorded_direct_projection_closes_current_grids_without_stopping_station_moti
 }
 
 #[test]
+fn authored_recorded_clocks_cannot_publish_prospective_station_motion() -> Result<(), Box<dyn Error>>
+{
+    use eew_capture::{CaptureWriter, verify_manifest_file};
+    use eew_domain::{EvidenceClass, RawRecordMetadata, RawTransportRecord};
+
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut descriptor = fixture(root, 24)?;
+    let original = FilesystemCaptureStorage::new(root.join("raw"))?;
+    let tagged = Arc::new(FilesystemCaptureStorage::new(root.join("tagged"))?);
+    descriptor["connections"][0]["capture_directory"] = json!(tagged.root());
+    let writer = CaptureWriter::new(tagged);
+    let deliveries = descriptor["deliveries"]
+        .as_array_mut()
+        .ok_or("deliveries")?;
+    for delivery in deliveries {
+        let fixture = verify_manifest_file(
+            &original,
+            delivery["manifest_file"].as_str().ok_or("manifest file")?,
+        )?;
+        let raw = fixture.record();
+        let input = raw.metadata();
+        // Authored fixture exercises the input label and preserves sample/receipt clocks.
+        let stand_in = RawTransportRecord::new(
+            RawRecordMetadata::new(
+                input.identity().clone(),
+                input.arrival_utc(),
+                input.arrival_monotonic(),
+                EvidenceClass::Prospective,
+            ),
+            raw.payload().to_vec(),
+        )?;
+        let receipt = writer.capture(&stand_in)?;
+        delivery["manifest_file"] = json!(receipt.manifest_file);
+        delivery["manifest_sha256"] = json!(receipt.manifest_sha256);
+    }
+    let segment = pin(&root.join("descriptor.json"), &descriptor)?;
+    let plain_index = root.join("plain.jsonl");
+    let finish = json!({"record_type":"finish","processing_clock":descriptor["finish_clock"]});
+    index(&plain_index, &[segment, finish], 1, 16_777_216)?;
+    let motion_index = root.join("motion.jsonl");
+    select_motion(&plain_index, &motion_index)?;
+    let output = root.join("results");
+    let result = run_series(&motion_index, &output, producer()?)?;
+    assert_eq!(result["execution_mode"], "recorded_replay");
+    assert_eq!(result["evidence_class"], "historical_scientific_replay");
+    assert_eq!(result["prospective_metrics_eligible"], false);
+    assert_eq!(result["complete_exposure"], false);
+    let mut motion = 0;
+    for row in rows(&output.join("segment-00000000.jsonl"), &["delivery"])? {
+        let row: Value = serde_json::from_str(&row)?;
+        assert_eq!(row["normalization"]["evidence_class"], "prospective");
+        for product in row["products"].as_array().ok_or("native products")? {
+            if product["product_kind"] == "station_ground_motion" {
+                assert_eq!(
+                    product["payload"]["evidence_class"],
+                    "historical_scientific_replay"
+                );
+                assert_eq!(
+                    product["payload"]["original_input_evidence_classes"],
+                    json!(vec!["prospective"; 3])
+                );
+                motion += 1;
+            }
+        }
+    }
+    assert!(motion > 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "separate signed test receiver: set EEW_TEST_SHADOW_RECEIVER to an eewctl binary built from this source"]
 fn signed_receiver_observes_original_issue_update_cancel_and_expiry() -> Result<(), Box<dyn Error>>
 {

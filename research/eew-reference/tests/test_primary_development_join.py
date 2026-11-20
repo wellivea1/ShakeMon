@@ -215,6 +215,8 @@ def test_invalid_utc_fields_fail_explicitly(text: str) -> None:
 
 def test_join_preserves_origin_revision_difference_and_warmup(tmp_path: Path) -> None:
     result = join.join(_inputs(tmp_path))
+    assert result["evidence_class"] == join.HISTORICAL_EVIDENCE_CLASS
+    assert result["prospective_metrics_eligible"] is False
     block = result["blocks"][0]
     assert block["missing_phase_event_ids"] == []
     rows = block["nominal_references_inside_requested_interval"]
@@ -231,6 +233,42 @@ def test_join_preserves_origin_revision_difference_and_warmup(tmp_path: Path) ->
     assert block["review_plan"]["reviewed_count"] == 0
     assert block["candidate_review_inventory"][0]["review_state"] == "unreviewed"
     assert not result["accuracy_or_false_pick_rate_assessed"]
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        {"evidence_class": "prospective"},
+        {"evidence_class": "synthetic_fault_injection"},
+        {"evidence_class": None},
+        {"prospective_metrics_eligible": True},
+    ],
+)
+def test_join_refuses_conflicting_class_before_counting_nested_exposure(
+    tmp_path: Path, tags: dict[str, Any]
+) -> None:
+    args = _inputs(tmp_path)
+    pilot_path = Path(args.pilot_result)
+    pilot = json.loads(pilot_path.read_bytes())
+    pilot["evidence_class"] = "historical_scientific_replay_without_latency_claim"
+    pilot["streams"]["FDSN:CI_AAA_00_H_H_Z"]["frames"][0].update(tags)
+    args.pilot_sha256 = _write(pilot_path, pilot)
+    with pytest.raises(join.ReferenceJoinError, match="historical evidence provenance"):
+        join.join(args)
+
+
+def test_duplicate_class_cannot_hide_earlier_claim(tmp_path: Path) -> None:
+    args = _inputs(tmp_path)
+    pilot = Path(args.pilot_result)
+    data = pilot.read_bytes().replace(
+        b"{",
+        b'{"evidence_class":"prospective","evidence_class":"historical_scientific_replay",',
+        1,
+    )
+    pilot.write_bytes(data)
+    args.pilot_sha256 = hashlib.sha256(data).hexdigest()
+    with pytest.raises(join.ReferenceJoinError, match="duplicate artifact field"):
+        join.join(args)
 
 
 def test_exposure_distinguishes_dsp_health_missing_overlap_and_legacy() -> None:

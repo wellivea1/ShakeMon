@@ -407,6 +407,7 @@ pub fn run_series_from_reader(
                 let mut file = quota.open_segment(segments)?;
                 let mut header = json!({
                     "record_type": "segment_header", "schema_version": SERIES_SCHEMA, "segment": segments,
+                    "execution_mode": super::RECORDED_MODE, "prospective_metrics_eligible": false,
                     "descriptor_sha256": sha256, "first_delivery_index": host.deliveries,
                     "index_prefix_sha256": format!("{:x}", index.digest.clone().finalize()),
                     "clock_boundary": "authored processing clocks; original transport stamps retained",
@@ -657,6 +658,13 @@ fn record_connection_loss(
     cause: LossCause<'_>,
     file: &mut impl RecordOutput,
 ) -> Result<Vec<SeedLinkStationKey>> {
+    if matches!(cause, LossCause::Declared) {
+        let fault = eew_domain::EvidenceClass::SyntheticFaultInjection;
+        host.evidence_class = Some(
+            host.evidence_class
+                .map_or(fault, |current| current.max(fault)),
+        );
+    }
     let stations: Vec<_> = host
         .runtime
         .selected_stations(connection)

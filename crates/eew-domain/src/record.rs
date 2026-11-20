@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use crate::DomainError;
 use crate::{MonotonicTimestamp, RecordIdentity, ServerReceiptTimestamp};
 
-/// Evidence class attached to an input record or result.
+/// Evidence class attached to an input record or result, ordered from
+/// prospective operation to isolated component evidence.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceClass {
@@ -19,6 +20,20 @@ pub enum EvidenceClass {
     SyntheticFaultInjection,
     /// Isolated component evidence.
     ComponentOnly,
+}
+
+impl EvidenceClass {
+    /// Bounds evidence produced using an authored historical delivery schedule.
+    #[must_use]
+    pub const fn for_historical_replay(self) -> Self {
+        match self {
+            Self::Prospective
+            | Self::CapturedLatencyReplay
+            | Self::ModeledLatencyReplay
+            | Self::HistoricalScientificReplay => Self::HistoricalScientificReplay,
+            Self::SyntheticFaultInjection | Self::ComponentOnly => self,
+        }
+    }
 }
 
 /// Validated metadata attached to byte-exact raw transport payloads.

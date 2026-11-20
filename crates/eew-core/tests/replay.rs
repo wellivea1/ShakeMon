@@ -1,6 +1,10 @@
 use std::{collections::BTreeMap, error::Error, sync::Arc};
 
-use eew_capture::{CaptureWriter, FilesystemCaptureStorage, verify_capture_directory};
+use eew_capture::{
+    CaptureRunExecutionContext, CaptureRunLedgerBounds, CaptureRunLedgerError,
+    CaptureRunLedgerRegistrationV2, CaptureRunLedgerWriterV2, CaptureWriter,
+    FilesystemCaptureStorage, verify_capture_directory,
+};
 use eew_core::{
     ReplayAction, ReplayError, ReplayFault, ReplayFaultPlan, ReplayLimits, ReplayMode,
     ReplayOptions, ReplaySession, plan_capture_replay, read_canonical_input_ledger,
@@ -562,6 +566,123 @@ fn replay_evidence_never_upgrades_component_input() -> Result<(), Box<dyn Error>
         prospective.ledger.replay_evidence_class,
         EvidenceClass::CapturedLatencyReplay
     );
+    Ok(())
+}
+
+#[test]
+fn emitted_records_carry_replay_evidence_and_fail_registered_live_admission()
+-> Result<(), Box<dyn Error>> {
+    let primary = record(
+        "provider",
+        "session",
+        1,
+        80_000,
+        1,
+        b"primary",
+        EvidenceClass::Prospective,
+    )?;
+    let history = record(
+        "archive",
+        "session",
+        2,
+        80_001,
+        2,
+        b"history",
+        EvidenceClass::HistoricalScientificReplay,
+    )?;
+    let capture_dir = TempDir::new()?;
+    let storage = write_records(&capture_dir, &[primary.clone(), history.clone()])?;
+    let primary_dir = TempDir::new()?;
+    let primary_storage = write_records(&primary_dir, std::slice::from_ref(&primary))?;
+    let ids = record_ids_by_sequence(&storage)?;
+    let fault = ReplayFaultPlan::new(
+        17,
+        vec![ReplayFault::Loss {
+            fault_id: "drop-history".to_owned(),
+            record_id: ids[&2].clone(),
+        }],
+    )?;
+    let ledger_dir = TempDir::new()?;
+    let ledger_storage = Arc::new(FilesystemCaptureStorage::new(ledger_dir.path())?);
+    let registration = CaptureRunLedgerRegistrationV2::new(
+        "registered-live-structural-control",
+        CaptureRunExecutionContext::registered_live(
+            EvidenceClass::Prospective,
+            "activation-structural-control",
+            "ab".repeat(32),
+        )?,
+        CaptureRunLedgerBounds::new(8, 2, 2, 4, 1_000, 2_000)?,
+    )?;
+    let mut live = CaptureRunLedgerWriterV2::start(ledger_storage, registration)?;
+    let limits = ReplayLimits::new(10, 1_000)?;
+    for (capture, options, expected) in [
+        (
+            &primary_storage,
+            ReplayOptions::new(ReplayMode::OriginalTime, limits.clone())?,
+            EvidenceClass::CapturedLatencyReplay,
+        ),
+        (
+            &storage,
+            ReplayOptions::new(ReplayMode::Step, limits.clone())?,
+            EvidenceClass::HistoricalScientificReplay,
+        ),
+        (
+            &storage,
+            ReplayOptions::with_fault_plan(ReplayMode::accelerated(10)?, limits, fault)?,
+            EvidenceClass::SyntheticFaultInjection,
+        ),
+    ] {
+        let step = matches!(options.mode(), ReplayMode::Step);
+        let mut session = ReplaySession::new(plan_capture_replay(capture, options)?);
+        let emissions = if step {
+            let mut emissions = Vec::new();
+            while let Some(emission) = session.step()? {
+                emissions.push(emission);
+            }
+            emissions
+        } else {
+            session.advance_to(1_000)?
+        };
+        let result = session.finish()?;
+        assert_eq!(result.ledger.replay_evidence_class, expected);
+        assert_eq!(
+            result.ledger.captures[0].input_evidence_class,
+            EvidenceClass::Prospective
+        );
+        for emission in emissions {
+            let Some(record) = emission.record() else {
+                assert_eq!(emission.decision().action, ReplayAction::Drop);
+                continue;
+            };
+            let original = if record.metadata().identity().sequence().get() == 1 {
+                &primary
+            } else {
+                &history
+            };
+            assert_eq!(emission.decision().output_evidence_class, expected);
+            assert_eq!(record.metadata().evidence_class(), expected);
+            assert_eq!(record.metadata().identity(), original.metadata().identity());
+            assert_eq!(
+                record.metadata().arrival_utc(),
+                original.metadata().arrival_utc()
+            );
+            assert_eq!(
+                record.metadata().arrival_monotonic(),
+                original.metadata().arrival_monotonic()
+            );
+            assert_eq!(record.payload(), original.payload());
+            assert!(matches!(
+                live.admit(record),
+                Err(CaptureRunLedgerError::InvalidField {
+                    field: "evidence_class",
+                    ..
+                })
+            ));
+        }
+    }
+    // This is an authored class/metadata control of the capture ledger interface.
+    // It creates no field evidence for a prospective candidate.
+    live.admit(&primary)?;
     Ok(())
 }
 

@@ -110,6 +110,14 @@ was interrupted or failed. The daemon flushes and syncs the output before report
 completion; it never overwrites an existing output. The journal is a finite
 inspection artifact, not a restart checkpoint or a semantic decision ledger.
 
+New headers and finalizations declare `execution_mode: "recorded_replay"` and
+`prospective_metrics_eligible: false`. The final evidence class uses the weakest
+verified input class with an upper bound of historical scientific replay.
+Declared loss controls limit it to synthetic fault injection or weaker.
+Station motion results retain original capture classes separately from the
+class earned under the replay clock. Legacy recorded journal schemas identify
+offline replay even when they lack the explicit eligibility field.
+
 The station runtime can invalidate selected stations for one connection without
 resetting stations selected elsewhere. A failed station remains local; an observed
 processing-authority clock failure is global and latched. No regional association,

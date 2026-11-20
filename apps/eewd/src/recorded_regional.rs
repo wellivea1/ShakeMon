@@ -28,7 +28,8 @@ use anyhow::{Context, Result, ensure};
 use eew_capture::{CaptureStorage, verify_manifest_file};
 use eew_core::{ClockReading, ManualClock, SeedLinkIngressConnection};
 use eew_domain::{
-    EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
+    EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp,
+    TransportSessionId,
 };
 use eew_ingest::{
     AdmittedStationXmlSnapshot, FrameLimits, SeedLinkEndpoint, SeedLinkProtocol,
@@ -46,6 +47,7 @@ use crate::regional_station::{
 };
 
 pub const RECORDED_REGIONAL_SCHEMA: &str = "eew.recorded-regional-ingress/1";
+pub(crate) const RECORDED_MODE: &str = "recorded_replay";
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 8;
 const MAX_METADATA: usize = 64;
@@ -361,7 +363,7 @@ pub fn run_selected(
             .write(true)
             .open(output)?,
     );
-    output.record(&json!({"record_type":"header", "schema_version":output_schema, "descriptor_sha256":hash(&descriptor), "clock_boundary":"authored processing clocks; original transport clocks retained; no captured-latency claim", "provider_contacted":false, "warning_capability":false, "experimental":true}))?;
+    output.record(&json!({"record_type":"header", "schema_version":output_schema, "execution_mode":RECORDED_MODE, "prospective_metrics_eligible":false, "descriptor_sha256":hash(&descriptor), "clock_boundary":"authored processing clocks; original transport clocks retained; no captured-latency claim", "provider_contacted":false, "warning_capability":false, "experimental":true}))?;
     host.deliver(&config.deliveries, &storages, &snapshots, &mut output)?;
     let summary = host.finish(config.finish_clock, output_schema, &mut output)?;
     output.record(&summary)?;
@@ -374,6 +376,7 @@ struct RecordedHost {
     topology: Topology,
     runtime: RegionalStationRuntime,
     working_retirement: bool,
+    evidence_class: Option<EvidenceClass>,
     last_clock: Option<MonotonicTimestamp>,
     deliveries: u64,
     refused: u64,
@@ -402,6 +405,7 @@ impl RecordedHost {
             topology,
             runtime,
             working_retirement,
+            evidence_class: None,
             last_clock: None,
             deliveries: 0,
             refused: 0,
@@ -476,6 +480,12 @@ impl RecordedHost {
         ensure!(
             verified.receipt().manifest_sha256 == delivery.manifest_sha256,
             "capture manifest SHA-256 differs from the descriptor"
+        );
+        let input_evidence = verified.record().metadata().evidence_class();
+        self.evidence_class = Some(
+            self.evidence_class
+                .map_or(input_evidence, |current| current.max(input_evidence))
+                .for_historical_replay(),
         );
         let receipt = verified.receipt().clone();
         match connection.admit_verified(&verified, &[&snapshots[delivery.metadata_index]]) {
@@ -706,7 +716,7 @@ impl RecordedHost {
         let cursors: Vec<_> = self.topology.connections.iter().flat_map(|(id, (_, connection))| {
             connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
         }).collect();
-        let mut result = json!({"record_type":"finalization", "schema_version":output_schema, "deliveries":self.deliveries, "refused":self.refused, "equivalent_redundant":self.redundant, "transport_overlaps_withheld":self.overlaps, "stations":self.runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false});
+        let mut result = json!({"record_type":"finalization", "schema_version":output_schema, "execution_mode":RECORDED_MODE, "evidence_class":self.evidence_class.unwrap_or(EvidenceClass::ComponentOnly), "prospective_metrics_eligible":false, "complete_exposure":false, "deliveries":self.deliveries, "refused":self.refused, "equivalent_redundant":self.redundant, "transport_overlaps_withheld":self.overlaps, "stations":self.runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false});
         if let Some(source) = &self.source {
             result["native_source"] = json!(source.summary());
         }

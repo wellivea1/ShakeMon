@@ -18,6 +18,36 @@ struct Fixture {
 }
 
 #[tokio::test]
+async fn stopped_policy_replay_refuses_prospective_run_metadata() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("result.json");
+    for (name, value) in [
+        ("execution_mode", json!("registered_live")),
+        ("evidence_class", json!("prospective")),
+        ("prospective_metrics_eligible", json!(true)),
+    ] {
+        let mut result = json!({
+            "schema_version":"eew.development-regional.result/1",
+            "status":"stopped",
+            "warning_capability":false,
+        });
+        result[name] = value;
+        let bytes = serde_json::to_vec(&result)?;
+        fs::write(&path, &bytes)?;
+        let error = replay_observed_policy(&path, digest(&bytes))
+            .await
+            .err()
+            .context("contradictory evidence metadata was accepted")?;
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting regional development evidence provenance")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires the original authored grid prefix specified by EEW_TEST_GRID_GAP_INPUT"]
 async fn held_consumer_retracts_and_reissues_across_a_sealed_grid_gap() -> Result<()> {
     let input = std::env::var_os("EEW_TEST_GRID_GAP_INPUT").context("authored grid prefix")?;
@@ -155,6 +185,9 @@ async fn held_consumer_retracts_and_reissues_across_a_sealed_grid_gap() -> Resul
     let data = serde_json::to_vec(&result)?;
     fs::write(&path, &data)?;
     let replayed = replay_observed_policy(&path, digest(&data)).await?;
+    assert_eq!(replayed["execution_mode"], "recorded_replay");
+    assert_eq!(replayed["evidence_class"], "component_only");
+    assert_eq!(replayed["prospective_metrics_eligible"], false);
     assert_eq!(replayed["terminal_cut_sha256"], observed["last_cut_sha256"]);
     assert_eq!(replayed["omitted_grid_batches"], 17);
     if let Some(path) = std::env::var_os("EEW_TEST_GRID_GAP_OUTPUT") {
