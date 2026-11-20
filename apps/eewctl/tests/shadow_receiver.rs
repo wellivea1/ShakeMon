@@ -182,7 +182,7 @@ async fn recorded_receiver_retries_the_next_cut_after_disconnect_and_refuses_wro
             .ok_or("missing exact request")?;
         assert_eq!(selection.cut, requested);
         assert_eq!(selection.stream_epoch, epoch);
-        assert!(nonces.insert(request.session_nonce.as_str().to_owned()));
+        assert!(nonces.insert(request.session_nonce.to_hex()));
         let mut sender = signer.session(request.session_nonce);
         let receipt = SystemClock::new().now()?;
         let now = ProtocolTimestamp::from_utc(receipt.utc.utc());
