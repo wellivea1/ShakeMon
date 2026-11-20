@@ -134,6 +134,22 @@ and closed-window progress across segment boundaries. Pinned metadata and
 capture roots can vary by segment. Station assignments and connection identities,
 including their exact subscriptions, must agree throughout the series.
 
+The series reopens each declared StationXML file at each segment boundary.
+When every metadata pin and the file bytes match an admitted snapshot from
+the previous segment, it reuses the parsed snapshot. Different provenance or
+content pins require a new admission. A change to bytes under the same pin
+refuses the segment and leaves any earlier sealed files available.
+
+For local service timing, set `RUST_LOG=eewd::recorded_regional::timing=debug`
+before running the replay. The JSON trace goes to the daemon's normal tracing
+stream. It identifies when the daemon parses an index row, verifies metadata
+and the capture, admits normalized input, completes station processing, stages
+a policy row and completes immutable journal promotion. Segment and delivery
+ordinals start at zero. Policy ordinals count emitted policy cuts. The trace
+preserves elapsed time on the daemon's process clock and a separate local host
+UTC mark for pairing with an uploader. Replay availability and historical
+sample clocks stay in the original journals.
+
 ```sh
 cargo run -p eewd -- --recorded-regional PRIVATE_INDEX.jsonl --recorded-regional-series --recorded-regional-output NEW_DIRECTORY
 ```

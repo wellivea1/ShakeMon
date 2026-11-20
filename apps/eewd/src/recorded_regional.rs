@@ -106,7 +106,7 @@ pub struct Station {
     pub station: String,
     pub selected_connection: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
     pub path: PathBuf,
@@ -309,29 +309,45 @@ pub(crate) fn load_snapshots(metadata: &[Metadata]) -> Result<Vec<AdmittedStatio
     let mut total_bytes = 0_usize;
     metadata
         .iter()
-        .map(|metadata| {
-            let bytes = read_bounded(&metadata.path, limits.config().max_document_bytes)?;
-            total_bytes = total_bytes
-                .checked_add(bytes.len())
-                .context("metadata byte accounting overflow")?;
-            ensure!(
-                total_bytes <= MAX_METADATA_TOTAL_BYTES,
-                "combined metadata exceeds 64 MiB"
-            );
-            ensure!(hash(&bytes) == metadata.sha256, "metadata SHA-256 mismatch");
-            let profile =
-                StationXmlAdmissionProfile::from_parser_identity(&metadata.parser_identity)?;
-            let provenance = StationXmlSnapshotProvenance::new(
-                ProviderId::new(&metadata.provider_id)?,
-                EndpointId::new(&metadata.endpoint_id)?,
-                TransportSessionId::new(&metadata.session_id)?,
-                metadata.retrieved_at,
-                &metadata.source_url,
-            )?
-            .with_admission_profile(profile);
-            Ok(admit_stationxml(&bytes, provenance, limits)?)
+        .map(|pin| {
+            let bytes = read_snapshot_bytes(pin, limits, &mut total_bytes)?;
+            admit_snapshot(pin, limits, &bytes)
         })
         .collect()
+}
+
+fn read_snapshot_bytes(
+    pin: &Metadata,
+    limits: StationXmlLimits,
+    total_bytes: &mut usize,
+) -> Result<Vec<u8>> {
+    let bytes = read_bounded(&pin.path, limits.config().max_document_bytes)?;
+    *total_bytes = total_bytes
+        .checked_add(bytes.len())
+        .context("metadata byte accounting overflow")?;
+    ensure!(
+        *total_bytes <= MAX_METADATA_TOTAL_BYTES,
+        "combined metadata exceeds 64 MiB"
+    );
+    Ok(bytes)
+}
+
+fn admit_snapshot(
+    pin: &Metadata,
+    limits: StationXmlLimits,
+    bytes: &[u8],
+) -> Result<AdmittedStationXmlSnapshot> {
+    ensure!(hash(bytes) == pin.sha256, "metadata SHA-256 mismatch");
+    let profile = StationXmlAdmissionProfile::from_parser_identity(&pin.parser_identity)?;
+    let provenance = StationXmlSnapshotProvenance::new(
+        ProviderId::new(&pin.provider_id)?,
+        EndpointId::new(&pin.endpoint_id)?,
+        TransportSessionId::new(&pin.session_id)?,
+        pin.retrieved_at,
+        &pin.source_url,
+    )?
+    .with_admission_profile(profile);
+    Ok(admit_stationxml(bytes, provenance, limits)?)
 }
 
 /// Produces a fresh JSONL file, retaining each original normalization and native
@@ -452,7 +468,12 @@ impl RecordedHost {
         output: &mut impl RecordOutput,
     ) -> Result<()> {
         for delivery in deliveries {
-            self.deliver_one(delivery, storages, snapshots, output)?;
+            self.deliver_one(
+                delivery,
+                storages,
+                &snapshots[delivery.metadata_index],
+                output,
+            )?;
         }
         Ok(())
     }
@@ -461,7 +482,7 @@ impl RecordedHost {
         &mut self,
         delivery: &Delivery,
         storages: &BTreeMap<String, Box<dyn CaptureStorage>>,
-        snapshots: &[AdmittedStationXmlSnapshot],
+        snapshot: &AdmittedStationXmlSnapshot,
         output: &mut impl RecordOutput,
     ) -> Result<()> {
         self.advance_clock(delivery.processing_clock.monotonic)?;
@@ -490,7 +511,7 @@ impl RecordedHost {
                 .for_historical_replay(),
         );
         let receipt = verified.receipt().clone();
-        match connection.admit_verified(&verified, &[&snapshots[delivery.metadata_index]]) {
+        match connection.admit_verified(&verified, &[snapshot]) {
             Ok(admission) => {
                 timing::mark("waveform_admitted", index);
                 let normalization = admission.record.summary();

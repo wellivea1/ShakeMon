@@ -8,12 +8,13 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use eew_capture::ImmutableObjectWriter;
 use eew_core::{ClockReading, ManualClock};
-use eew_ingest::SeedLinkStationKey;
+use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkStationKey, StationXmlLimits};
 use eew_protocol::ProducerIdentity;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,8 +22,9 @@ use sha2::{Digest, Sha256};
 
 use super::failover::{ColdFailover, Replacement};
 use super::{
-    MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
-    direct_motion, hash, policy, read_bounded, record_frame_observations, source, timing,
+    MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, Metadata, RecordOutput, RecordedHost,
+    RecordedRegionalConfig, admit_snapshot, direct_motion, hash, policy, read_bounded,
+    read_snapshot_bytes, record_frame_observations, source, timing,
 };
 
 const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
@@ -104,6 +106,34 @@ struct OutputParts {
 struct ClockAdvance {
     after_delivery_count: usize,
     processing_clock: ClockReading,
+}
+
+#[derive(Default)]
+struct SegmentSnapshots(Vec<(Metadata, Arc<AdmittedStationXmlSnapshot>)>);
+
+impl SegmentSnapshots {
+    fn load(&mut self, metadata: &[Metadata]) -> Result<Vec<Arc<AdmittedStationXmlSnapshot>>> {
+        self.0.retain(|(pin, _)| metadata.contains(pin));
+        let limits = StationXmlLimits::default();
+        let mut total_bytes = 0;
+        metadata
+            .iter()
+            .map(|pin| {
+                let bytes = read_snapshot_bytes(pin, limits, &mut total_bytes)?;
+                if let Some((_, snapshot)) = self.0.iter().find(|(candidate, _)| candidate == pin) {
+                    // An exact byte match reuses the original verified digest and admission.
+                    ensure!(
+                        bytes == snapshot.raw_document(),
+                        "metadata SHA-256 mismatch"
+                    );
+                    return Ok(Arc::clone(snapshot));
+                }
+                let snapshot = Arc::new(admit_snapshot(pin, limits, &bytes)?);
+                self.0.push((pin.clone(), Arc::clone(&snapshot)));
+                Ok(snapshot)
+            })
+            .collect()
+    }
 }
 
 struct SeriesIndex<Input> {
@@ -250,6 +280,7 @@ pub fn run_series_from_reader(
     let mut segments = 0_u64;
     let mut closed_epoch_mode = None;
     let mut previous_epochs = BTreeMap::new();
+    let mut stationxml = SegmentSnapshots::default();
     loop {
         match index
             .next_entry()?
@@ -363,7 +394,7 @@ pub fn run_series_from_reader(
                 host.advance_clock(start.monotonic)?;
                 validate_losses(host, &lost_connections)?;
                 timing::mark("stationxml_started", segments);
-                let snapshots = cfg.snapshots()?;
+                let snapshots = stationxml.load(&cfg.metadata)?;
                 timing::mark("stationxml_ready", segments);
                 let storages = cfg.capture_storages()?;
                 let sealed = !closed_capture_epochs.is_empty();
@@ -540,7 +571,12 @@ pub fn run_series_from_reader(
                             &mut file,
                         )?;
                     }
-                    host.deliver_one(delivery, &storages, &snapshots, &mut file)?;
+                    host.deliver_one(
+                        delivery,
+                        &storages,
+                        &snapshots[delivery.metadata_index],
+                        &mut file,
+                    )?;
                     while let Some(advance) =
                         advances.next_if(|advance| advance.after_delivery_count <= index + 1)
                     {

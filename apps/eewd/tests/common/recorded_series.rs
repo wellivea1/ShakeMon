@@ -2358,6 +2358,74 @@ fn daemon_consumes_a_paced_series_pipe_and_requires_a_terminal_row() -> Result<(
         first_bytes
     );
     assert!(!partial_output.join("finalization.jsonl").exists());
+
+    let changed_output = root.join("changed-stationxml");
+    let mut changed = daemon(Path::new("-"), &changed_output)?;
+    let mut pipe = changed.0.stdin.take().ok_or("changed metadata pipe")?;
+    pipe.write_all(lines[0])?;
+    pipe.write_all(lines[1])?;
+    pipe.flush()?;
+    let unchanged_segment = changed_output.join("segment-00000000.jsonl");
+    until(|| Ok(unchanged_segment.is_file().then_some(())))?;
+    let metadata_path = whole["metadata"][0]["path"]
+        .as_str()
+        .ok_or("metadata path")?;
+    let original_xml = fs::read_to_string(metadata_path)?;
+    let changed_xml = original_xml.replace("Authored", "Modified");
+    assert_ne!(changed_xml, original_xml);
+    assert_eq!(changed_xml.len(), original_xml.len());
+    fs::write(metadata_path, changed_xml)?;
+    pipe.write_all(lines[2])?;
+    drop(pipe);
+    assert!(!until(|| changed.0.try_wait())?.success());
+    let refusal = fs::read_to_string(changed_output.with_extension("stdout.txt"))?;
+    assert!(refusal.contains("metadata SHA-256 mismatch"), "{refusal}");
+    assert_eq!(fs::read(unchanged_segment)?, first_bytes);
+    assert!(!changed_output.join("segment-00000001.jsonl").exists());
+    assert!(!changed_output.join("finalization.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn repeated_stationxml_bytes_keep_each_declared_retrieval_provenance() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut first = fixture(root, 3)?;
+    let deliveries = first["deliveries"].as_array().ok_or("deliveries")?.clone();
+    let mut second = first.clone();
+    first["deliveries"] = json!(deliveries[..1]);
+    second["deliveries"] = json!(deliveries[1..]);
+    second["metadata"][0]["session_id"] = json!("second-metadata-session");
+    second["metadata"][0]["retrieved_at"] = json!(clock(10_000)?.utc);
+    let path = root.join("index.jsonl");
+    index(
+        &path,
+        &[
+            pin(&root.join("first.json"), &first)?,
+            pin(&root.join("second.json"), &second)?,
+            json!({"record_type":"finish","processing_clock":second["finish_clock"]}),
+        ],
+        2,
+        8 * 1024 * 1024,
+    )?;
+    let output = root.join("series");
+    let result = run_series(&path, &output, producer()?)?;
+    assert_eq!(result["refused"], 0);
+    for (ordinal, descriptor) in [(0, first), (1, second)] {
+        let file = output.join(format!("segment-{ordinal:08}.jsonl"));
+        for line in rows(&file, &["delivery"])? {
+            let record: Value = serde_json::from_str(&line)?;
+            assert_eq!(
+                record["normalization"]["metadata_session_id"],
+                descriptor["metadata"][0]["session_id"]
+            );
+            assert_eq!(
+                record["normalization"]["metadata_retrieved_utc"],
+                descriptor["metadata"][0]["retrieved_at"]
+            );
+        }
+    }
     Ok(())
 }
 
