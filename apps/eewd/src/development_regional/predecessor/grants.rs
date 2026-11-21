@@ -32,6 +32,7 @@ pub(super) fn read<'a>(
     primary: &Path,
     result: &'a Value,
     previous: &RegionalConfig,
+    verified: &dyn Fn(),
 ) -> Result<GrantRoutes<'a>> {
     ensure!(
         result["capture_successors_complete"] == true
@@ -247,6 +248,7 @@ pub(super) fn read<'a>(
                 "capture grant predecessor has excess or duplicate raw receipts"
             );
         }
+        verified();
         Ok(())
     };
     let journal: JournalSummary = serde_json::from_value(result["journal"].clone())?;

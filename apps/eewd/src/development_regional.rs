@@ -514,6 +514,21 @@ async fn wait_for_raw_progress<T>(
     }
 }
 
+async fn observe_predecessor<T: Send + 'static>(
+    stall_timeout: Duration,
+    operation: impl FnOnce(&dyn Fn()) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (verified, progress) = watch::channel(());
+    let completion = spawn_owned_io("regional predecessor verification", move || {
+        operation(&|| verified.send(()).unwrap_or(()))
+    })
+    .map_err(RawReadBackError::WorkerStart);
+    let result = async { wait_for_raw_progress(completion?, progress, stall_timeout).await };
+    result
+        .await
+        .map_err(|error| anyhow::anyhow!("regional predecessor verification: {error}"))?
+}
+
 async fn observe_closed_progress_witnesses<T: Send + 'static>(
     authority: &Arc<Authority>,
     stall_timeout: Duration,
@@ -2406,7 +2421,7 @@ pub async fn run_with_policy_predecessor(
     let working_retirement = options.working_retirement;
     let predecessor = &options.predecessor;
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
-    let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
+    let config = Arc::new(serde_json::from_slice::<RegionalConfig>(&descriptor)?);
     validate_shape(&config)?;
     let capture_successors = capture_grants::configured(&config.connections);
     ensure!(
@@ -2549,10 +2564,27 @@ pub async fn run_with_policy_predecessor(
         );
         journal_segments::validate(segment_bytes)?;
     }
-    let restored = predecessor
-        .as_ref()
-        .map(|input| predecessor::load(input, &config, context, &producer, options.checkpoint))
-        .transpose()?;
+    let restored = if let Some(input) = predecessor.as_ref().cloned() {
+        let current = config.clone();
+        let context = context.clone();
+        let producer = producer.clone();
+        let allow_checkpoint = options.checkpoint;
+        Some(
+            observe_predecessor(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, move |verified| {
+                predecessor::load(
+                    &input,
+                    &current,
+                    &context,
+                    &producer,
+                    allow_checkpoint,
+                    verified,
+                )
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
     let predecessor_provenance = restored.as_ref().map(|restored| &restored.provenance);
     let snapshots: Arc<[AdmittedStationXmlSnapshot]> = load_snapshots(&config.metadata)?.into();
     let (stop, _) = watch::channel(false);
@@ -3778,6 +3810,68 @@ mod tests {
             lease_retained,
             "late witness worker dropped its storage authority"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_predecessor_read_returns_unknown_and_retains_its_checkpoint_lease() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        drop(checkpoint::acquire_owner(root.path(), true)?);
+        let predecessor = root.path().to_path_buf();
+        let (release, blocked) = synchronous::channel::<()>();
+        let (entered, started) = synchronous::channel();
+        let (completed, observed) = synchronous::channel();
+        let owner = thread::spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let result = runtime.block_on(observe_predecessor(
+                Duration::from_millis(100),
+                move |verified| {
+                    let lease = checkpoint::acquire_owner(&predecessor, false)?;
+                    verified();
+                    entered.send(())?;
+                    let _released = blocked.recv();
+                    Ok(lease)
+                },
+            ));
+            drop(runtime);
+            completed.send(result)?;
+            Ok(())
+        });
+
+        let worker_started = started.recv_timeout(Duration::from_secs(3)).is_ok();
+        let startup = observed.recv_timeout(Duration::from_secs(3));
+        let lease_retained = checkpoint::acquire_owner(root.path(), false).is_err();
+        // Always release the authored storage fault before checking the outcome.
+        drop(release);
+        owner
+            .join()
+            .map_err(|_| anyhow::anyhow!("runtime owner panicked"))??;
+
+        assert!(worker_started);
+        assert!(
+            lease_retained,
+            "late predecessor read lost its checkpoint owner"
+        );
+        let Err(error) = startup? else {
+            anyhow::bail!("a stalled predecessor was admitted");
+        };
+        assert_eq!(
+            error.to_string(),
+            "regional predecessor verification: regional raw read-back stalled; outcome unknown"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if checkpoint::acquire_owner(root.path(), false).is_ok() {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "late verifier did not release its checkpoint owner"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         Ok(())
     }
 

@@ -116,7 +116,11 @@ pub(super) struct VerifiedPrefix {
     pub owner: Arc<File>,
 }
 
-pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPrefix> {
+pub(super) fn verify_prefix(
+    root: &Path,
+    snapshot: &Value,
+    verified: &dyn Fn(),
+) -> Result<VerifiedPrefix> {
     let owner = acquire_owner(root, false)?;
     let grant_roots: Option<GrantRoots> = snapshot
         .get("capture_grant_roots")
@@ -145,6 +149,11 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
         grant_roots: grant_roots.as_ref(),
         ..ObservedPrefix::default()
     };
+    let mut observe = |event: Value, layout: Option<&Value>| -> Result<()> {
+        observed.observe(event, snapshot, layout)?;
+        verified();
+        Ok(())
+    };
     if matches!(
         snapshot["schema_version"].as_str(),
         Some(EPOCH_SCHEMA | COMPACT_EPOCH_SCHEMA | SCOPED_EPOCH_SCHEMA)
@@ -158,9 +167,7 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
             serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
                 .context("checkpoint journal epoch index")?;
         let layout = prefix.layout(encoding);
-        prefix.verify(root, encoding, |event| {
-            observed.observe(event, snapshot, Some(&layout))
-        })?;
+        prefix.verify(root, encoding, |event| observe(event, Some(&layout)))?;
     } else if matches!(
         snapshot["schema_version"].as_str(),
         Some(SEGMENTED_SCHEMA | GZIP_SEGMENTED_SCHEMA)
@@ -174,11 +181,10 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
             serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
                 .context("checkpoint segmented journal index")?;
         let layout = encoding.selection("regional.journal", prefix.data_segment_bytes);
-        prefix.verify(root, encoding, |event| {
-            observed.observe(event, snapshot, Some(&layout))
-        })?;
+        prefix.verify(root, encoding, |event| observe(event, Some(&layout)))?;
     } else {
-        verify_stream_prefix(root, snapshot, &mut observed)?;
+        let prefix: Prefix = serde_json::from_value(snapshot["confirmed_journal_prefix"].clone())?;
+        read_flat(root, &prefix, false, |event| observe(event, None))?;
     }
     ensure!(
         json!(observed.stations.values().collect::<Vec<_>>()) == snapshot["stations"],
@@ -203,17 +209,6 @@ pub(super) fn read_event_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> 
         "checkpoint journal prefix line is incomplete or oversized"
     );
     Ok(amount)
-}
-
-fn verify_stream_prefix(
-    root: &Path,
-    snapshot: &Value,
-    observed: &mut ObservedPrefix<'_>,
-) -> Result<()> {
-    let prefix: Prefix = serde_json::from_value(snapshot["confirmed_journal_prefix"].clone())?;
-    read_flat(root, &prefix, false, |event| {
-        observed.observe(event, snapshot, None)
-    })
 }
 
 pub(super) fn read_flat(
