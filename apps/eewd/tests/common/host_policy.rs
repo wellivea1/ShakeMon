@@ -98,7 +98,9 @@ async fn scoped_direct_motion_journal_replays_the_signed_policy_source()
 #[tokio::test]
 async fn scoped_policy_publication_preserves_original_revisions_across_epochs()
 -> Result<(), Box<dyn Error>> {
-    run_authored(AuthoredStop::Complete, Some(500), Some(2), Some(1)).await
+    // A slow authored peer can service both a grid and an expiry before the
+    // next input. Keep the rotation check distinct from total-cut exhaustion.
+    run_authored(AuthoredStop::Complete, Some(500), Some(2), Some(4)).await
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
