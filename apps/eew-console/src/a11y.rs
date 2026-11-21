@@ -89,6 +89,50 @@ mod tests {
     }
 
     #[test]
+    fn the_status_rail_exposes_the_refusal_that_kept_the_backend_unavailable() {
+        use crate::client::{BackendView, Connection};
+
+        let pin = crate::backend_trust_arguments(
+            ["--trusted-backend-key", "malformed-pin"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect_err("malformed public key refused");
+        let version = "The peer selected an unsupported protocol version.";
+        for (connection, failure, earlier_error) in [
+            (
+                Connection::BackendFailed {
+                    detail: pin.clone(),
+                },
+                pin.as_str(),
+                None,
+            ),
+            (
+                Connection::Incompatible {
+                    detail: version.to_owned(),
+                },
+                version,
+                Some("an earlier command error".to_owned()),
+            ),
+        ] {
+            let label = connection.label().to_lowercase();
+            let backend = BackendView {
+                connection,
+                last_command_error: earlier_error,
+                ..BackendView::default()
+            };
+            let projected = crate::projection::Projected::default();
+            let text = readable(&super::tree_of(|ui| {
+                crate::panels::status_rail(ui, &backend, &projected);
+            }));
+            assert!(text.contains(&label), "{text}");
+            assert!(text.contains(&failure.to_lowercase()), "{text}");
+            assert!(!text.contains("an earlier command error"), "{text}");
+            assert!(!text.contains("malformed-pin"), "{text}");
+        }
+    }
+
+    #[test]
     fn live_lineage_and_pipeline_cannot_claim_a_bundled_replay() {
         let backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),

@@ -530,15 +530,15 @@ fn frame_report_argument() -> Option<usize> {
 fn backend_trust_arguments(
     arguments: impl Iterator<Item = String>,
 ) -> Result<Option<Vec<eew_protocol::signed::TrustedBackendKey>>, String> {
+    const PIN_FORMAT: &str =
+        "--trusted-backend-key requires a 64-character lowercase hexadecimal Ed25519 public key";
     let mut arguments = arguments;
     let mut keys = Vec::new();
     while let Some(argument) = arguments.next() {
         if argument == "--trusted-backend-key" {
-            let value = arguments
-                .next()
-                .ok_or("--trusted-backend-key requires lowercase public-key hex")?;
+            let value = arguments.next().ok_or(PIN_FORMAT)?;
             let key = eew_protocol::signed::TrustedBackendKey::from_hex(&value)
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| PIN_FORMAT.to_owned())?;
             if keys.len() >= 8 || keys.contains(&key) {
                 return Err("at most eight distinct backend key pins are supported".to_owned());
             }
