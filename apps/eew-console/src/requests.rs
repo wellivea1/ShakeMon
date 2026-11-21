@@ -10,6 +10,7 @@ pub(crate) struct UiRequests {
     session_command: Option<OpaqueId>,
     recovery: Option<(RecoveryKey, Option<OpaqueId>)>,
     viewport_key: Option<ViewportKey>,
+    viewport_generation: u64,
     viewports: BTreeMap<String, Option<OpaqueId>>,
     pub(crate) failure: Option<&'static str>,
 }
@@ -125,6 +126,7 @@ impl UiRequests {
 
     /// Retain per-channel admission, so one full queue cannot suppress the
     /// unadmitted portion or cause already-admitted channels to be duplicated.
+    /// A new connection may retry requests whose outcome was interrupted.
     pub(crate) fn viewports(
         &mut self,
         client: &BackendClient,
@@ -132,7 +134,11 @@ impl UiRequests {
         channels: &[String],
         window: (i64, i64),
         points: u32,
+        has_viewport: impl Fn(&str) -> bool,
     ) -> bool {
+        let Some(generation) = backend.coherent_replay_generation() else {
+            return false;
+        };
         let key = ViewportKey {
             service: backend.service_instance_id.clone(),
             epoch: backend.stream_epoch.clone(),
@@ -142,18 +148,32 @@ impl UiRequests {
         if self.viewport_key.as_ref() != Some(&key) {
             self.viewport_key = Some(key);
             self.viewports.clear();
+        } else if self.viewport_generation != generation {
+            self.viewports.retain(|source, command| {
+                match command.as_ref().and_then(|id| backend.delivery(id)) {
+                    Some(Phase::Acknowledged(CommandStatus::Completed)) => has_viewport(source),
+                    Some(Phase::Acknowledged(
+                        CommandStatus::Failed | CommandStatus::Rejected | CommandStatus::Superseded,
+                    )) => true,
+                    _ => false,
+                }
+            });
         }
+        self.viewport_generation = generation;
         self.viewports.retain(|source, _| channels.contains(source));
         let mut retry = false;
         for source in channels {
             let command = self.viewports.entry(source.clone()).or_default();
             if command.is_none() {
-                *command = client.request(Request::Viewport {
-                    canonical_source: source.clone(),
-                    start_unix_nanos: window.0,
-                    end_exclusive_unix_nanos: window.1,
-                    maximum_points: points,
-                });
+                *command = client.request_from(
+                    backend,
+                    Request::Viewport {
+                        canonical_source: source.clone(),
+                        start_unix_nanos: window.0,
+                        end_exclusive_unix_nanos: window.1,
+                        maximum_points: points,
+                    },
+                );
                 retry |= command.is_none();
             } else if command.as_ref().is_some_and(|id| {
                 matches!(

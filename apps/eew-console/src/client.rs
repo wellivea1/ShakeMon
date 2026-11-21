@@ -160,10 +160,15 @@ pub enum Request {
 }
 
 impl Request {
-    fn moves_replay(&self) -> bool {
+    fn uses_replay_frame(&self) -> bool {
         matches!(
             self,
-            Self::Play | Self::Pause | Self::StepForward(_) | Self::SeekTo(_) | Self::Reset
+            Self::Play
+                | Self::Pause
+                | Self::StepForward(_)
+                | Self::SeekTo(_)
+                | Self::Reset
+                | Self::Viewport { .. }
         )
     }
 }
@@ -173,7 +178,7 @@ impl Request {
 pub struct BackendView {
     pub mode: Option<eew_protocol::BackendMode>,
     pub connection: Connection,
-    /// Local identity of the connection and stream behind replay controls.
+    /// Local identity of the connection and stream behind replay requests.
     pub(crate) replay_generation: u64,
     /// Verified development sender fingerprint; no operator/science qualification.
     pub authentication_sha256: Option<eew_protocol::Sha256Hex>,
@@ -233,7 +238,7 @@ impl Default for BackendView {
 }
 
 impl BackendView {
-    fn replay_control_generation(&self) -> Option<u64> {
+    pub(crate) fn coherent_replay_generation(&self) -> Option<u64> {
         self.connection
             .is_current()
             .then_some(self.replay_generation)
@@ -425,10 +430,10 @@ impl BackendClient {
         self.request_from(&self.view(), request)
     }
 
-    /// Binds a replay control to the frame it was derived from.
+    /// Binds a replay request to the frame it was derived from.
     pub(crate) fn request_from(&self, frame: &BackendView, request: Request) -> Option<OpaqueId> {
-        let replay_generation = if request.moves_replay() {
-            Some(frame.replay_control_generation()?)
+        let replay_generation = if request.uses_replay_frame() {
+            Some(frame.coherent_replay_generation()?)
         } else {
             None
         };
@@ -694,9 +699,9 @@ async fn session(
                     Some("Signed regional decision observation is read-only.")
                 } else if queued
                     .replay_generation
-                    .is_some_and(|generation| view.replay_control_generation() != Some(generation))
+                    .is_some_and(|generation| view.coherent_replay_generation() != Some(generation))
                 {
-                    Some("The replay changed before its control could be sent.")
+                    Some("The replay changed before its request could be sent.")
                 } else {
                     None
                 };
@@ -1633,7 +1638,7 @@ mod tests {
         let (restored, connection) = observed();
         assert_eq!(restored, expired);
         assert!(connection.is_current());
-        let prior_generation = view.lock().expect("view").replay_control_generation();
+        let prior_generation = view.lock().expect("view").coherent_replay_generation();
 
         old.stream_epoch = OpaqueId::new("test", "epoch.reopened").expect("fresh epoch");
         apply(old, &mut reconnect).expect("a new epoch owns its own sequence");
@@ -1641,7 +1646,7 @@ mod tests {
         assert_eq!(new_scope, issued);
         assert!(connection.is_current());
         assert_ne!(
-            view.lock().expect("view").replay_control_generation(),
+            view.lock().expect("view").coherent_replay_generation(),
             prior_generation
         );
     }
@@ -1811,6 +1816,14 @@ mod tests {
         };
         let original_frame = client.view();
         let pending = client.request(Request::Play).expect("accepted before loss");
+        let pending_viewport = client
+            .request(Request::Viewport {
+                canonical_source: "XX.TEST.--.HHZ".to_owned(),
+                start_unix_nanos: 0,
+                end_exclusive_unix_nanos: 1_000_000_000,
+                maximum_points: 128,
+            })
+            .expect("viewport accepted before loss");
         record_session_loss(&view, "original pipe closed".to_owned());
         let held_click = client.request(Request::SeekTo(7_000_000_000));
 
@@ -1876,7 +1889,7 @@ mod tests {
                 "only a control from the restored replay belongs on this connection"
             );
             assert!(held_click.is_none());
-            for refused in [pending, late_click] {
+            for refused in [pending, pending_viewport, late_click] {
                 assert_eq!(
                     client.view().delivery(&refused),
                     Some(&super::delivery::Phase::Failed)

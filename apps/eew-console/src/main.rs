@@ -2148,6 +2148,7 @@ impl Console {
             channels,
             self.waveform_window(),
             nanos_points(width),
+            |source| self.projected.viewport(source).is_some(),
         ) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }

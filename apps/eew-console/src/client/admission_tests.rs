@@ -93,11 +93,23 @@ fn partial_viewport_admission_retries_only_missing_channels() {
         "desired.C".to_owned(),
     ];
     let mut intents = UiRequests::default();
-    assert!(intents.viewports(&client, &client.view(), &channels, (100, 200), 128));
+    assert!(
+        intents.viewports(&client, &client.view(), &channels, (100, 200), 128, |_| {
+            false
+        })
+    );
     incoming.try_recv().unwrap().unwrap();
     incoming.try_recv().unwrap().unwrap();
-    assert!(!intents.viewports(&client, &client.view(), &channels, (100, 200), 128));
-    assert!(!intents.viewports(&client, &client.view(), &channels, (100, 200), 128));
+    assert!(
+        !intents.viewports(&client, &client.view(), &channels, (100, 200), 128, |_| {
+            false
+        })
+    );
+    assert!(
+        !intents.viewports(&client, &client.view(), &channels, (100, 200), 128, |_| {
+            false
+        })
+    );
     let mut desired = Vec::new();
     while let Some(queued) = incoming.try_recv().unwrap() {
         if let Request::Viewport {
@@ -110,6 +122,86 @@ fn partial_viewport_admission_retries_only_missing_channels() {
     }
     desired.sort();
     assert_eq!(desired, channels);
+}
+
+#[test]
+fn an_interrupted_waveform_request_is_readmitted_after_coherent_reconnect() {
+    let (client, incoming) = client();
+    let mut intents = UiRequests::default();
+    let channels = [
+        "interrupted".to_owned(),
+        "available".to_owned(),
+        "rejected".to_owned(),
+    ];
+    let window = (100, 200);
+    let has_viewport = |source: &str| source == "available";
+    assert!(!intents.viewports(
+        &client,
+        &client.view(),
+        &channels,
+        window,
+        128,
+        has_viewport
+    ));
+    for (source, phase) in [
+        ("interrupted", delivery::Phase::Sent),
+        (
+            "available",
+            delivery::Phase::Acknowledged(CommandStatus::Completed),
+        ),
+        (
+            "rejected",
+            delivery::Phase::Acknowledged(CommandStatus::Rejected),
+        ),
+    ] {
+        let request = incoming.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            request.request,
+            Request::Viewport { canonical_source, .. } if canonical_source == source
+        ));
+        delivery::record(
+            Arc::make_mut(&mut client.view.lock().unwrap()),
+            request.id,
+            phase,
+        );
+    }
+    record_session_loss(&client.view, "waveform pipe closed".to_owned());
+    assert!(!intents.viewports(
+        &client,
+        &client.view(),
+        &channels,
+        window,
+        128,
+        has_viewport
+    ));
+    assert!(incoming.try_recv().unwrap().is_none());
+
+    mark_snapshot_compatible(Arc::make_mut(&mut client.view.lock().unwrap()));
+    assert!(!intents.viewports(
+        &client,
+        &client.view(),
+        &channels,
+        window,
+        128,
+        has_viewport
+    ));
+    let retried = incoming
+        .try_recv()
+        .unwrap()
+        .expect("the lost waveform request must be retried on a coherent connection");
+    assert!(matches!(
+        retried.request,
+        Request::Viewport { canonical_source, .. } if canonical_source == "interrupted"
+    ));
+    assert!(!intents.viewports(
+        &client,
+        &client.view(),
+        &channels,
+        window,
+        128,
+        has_viewport
+    ));
+    assert!(incoming.try_recv().unwrap().is_none());
 }
 
 #[test]
