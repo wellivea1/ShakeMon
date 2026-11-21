@@ -1055,7 +1055,7 @@ impl Console {
     ///
     /// Every branch is reachable from `BINDINGS`, and the exhaustive match is
     /// what keeps a new action from being added without a way to trigger it.
-    fn apply(&mut self, action: Action) {
+    fn apply(&mut self, ctx: &egui::Context, action: Action) {
         if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow)
             && matches!(
                 action,
@@ -1135,6 +1135,7 @@ impl Console {
                 self.selected_station_observation = None;
             }
             Action::ToggleShortcuts => self.shortcuts_visible = !self.shortcuts_visible,
+            Action::ToggleFullscreen => toggle_fullscreen(ctx),
         }
     }
 
@@ -1145,8 +1146,14 @@ impl Console {
             ctx.request_repaint();
         }
         for action in pressed {
-            self.apply(action);
+            self.apply(ctx, action);
         }
+    }
+}
+
+fn toggle_fullscreen(ctx: &egui::Context) {
+    if let Some(fullscreen) = ctx.input(|input| input.viewport().fullscreen) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
     }
 }
 
@@ -1158,20 +1165,34 @@ fn pressed_actions(ctx: &egui::Context, canvas: Option<egui::Id>) -> Vec<Action>
         BINDINGS
             .iter()
             .filter(|binding| {
-                if !canvas_or_unfocused && binding.action != Action::ToggleShortcuts {
+                if !canvas_or_unfocused
+                    && !matches!(
+                        binding.action,
+                        Action::ToggleShortcuts | Action::ToggleFullscreen
+                    )
+                {
                     return false;
                 }
-                let Some(binding) = parse_binding(binding.keys) else {
+                let Some(parsed) = parse_binding(binding.keys) else {
                     return false;
                 };
-                let shift_matches = binding
+                let shift_matches = parsed
                     .shift
                     .is_none_or(|shift| input.modifiers.shift == shift);
+                let pressed = if binding.action == Action::ToggleFullscreen {
+                    input.events.iter().any(|event| {
+                        matches!(event, egui::Event::Key {
+                        key, pressed: true, repeat: false, ..
+                    } if *key == parsed.key)
+                    })
+                } else {
+                    input.key_pressed(parsed.key)
+                };
                 shift_matches
-                    && input.modifiers.ctrl == binding.control
+                    && input.modifiers.ctrl == parsed.control
                     && !input.modifiers.alt
                     && !input.modifiers.mac_cmd
-                    && input.key_pressed(binding.key)
+                    && pressed
             })
             .map(|binding| binding.action)
             .collect()
@@ -1209,6 +1230,7 @@ fn parse_binding(keys: &str) -> Option<ParsedBinding> {
         "End" => egui::Key::End,
         "Esc" => egui::Key::Escape,
         "F1" => egui::Key::F1,
+        "F11" => egui::Key::F11,
         "+" => egui::Key::Plus,
         "\u{2212}" => egui::Key::Minus,
         single => egui::Key::from_name(single)?,
@@ -1524,6 +1546,7 @@ mod binding_tests {
         for (focused, key, expected) in [
             (control, egui::Key::Space, vec![]),
             (control, egui::Key::F1, vec![Action::ToggleShortcuts]),
+            (control, egui::Key::F11, vec![Action::ToggleFullscreen]),
             (canvas, egui::Key::Space, vec![Action::PlayPause]),
         ] {
             let mut actions = Vec::new();
@@ -1545,6 +1568,47 @@ mod binding_tests {
             }
             assert_eq!(actions, expected);
         }
+    }
+
+    #[test]
+    fn fullscreen_shortcut_uses_reported_window_state_and_ignores_held_key() {
+        let ctx = egui::Context::default();
+        let frame = |fullscreen, pressed, expected| {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .expect("root viewport")
+                .fullscreen = fullscreen;
+            input.events.push(egui::Event::Key {
+                key: egui::Key::F11,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let output = ctx.run(input, |ctx| {
+                for action in pressed_actions(ctx, None) {
+                    assert_eq!(action, Action::ToggleFullscreen);
+                    toggle_fullscreen(ctx);
+                }
+            });
+            let mut commands = output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    egui::ViewportCommand::Fullscreen(state) => Some(*state),
+                    _ => None,
+                });
+            assert_eq!(commands.next(), expected);
+            assert_eq!(commands.next(), None);
+        };
+        frame(Some(false), true, Some(true));
+        frame(Some(true), true, None);
+        frame(Some(true), false, None);
+        frame(Some(true), true, Some(false));
+        frame(Some(false), false, None);
+        frame(None, true, None);
     }
 
     #[test]
@@ -1838,7 +1902,7 @@ impl Console {
                     },
                 );
                 if let Some(action) = event.action {
-                    self.apply(action);
+                    self.apply(ctx, action);
                 }
                 if event.scrubbed {
                     // Scrubbing pauses first, so a drag does not race the frame

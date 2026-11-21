@@ -82,8 +82,9 @@ Forward and backward navigation do not yet establish complete historical policy
 equivalence. See [replay behavior and limits](historical-replay.md#playback-and-seeking)
 if you are comparing policy previews across navigation paths.
 
-Press **F1** for the current shortcuts. Use the existing keyboard-accessible
-selectors when a target is difficult to pick on the map.
+Press **F1** for the current shortcuts. Press **F11** to enter fullscreen and
+press it again to restore the window. Use the keyboard-accessible selectors when
+a target is difficult to pick on the map.
 
 ## Keep sites private
 
