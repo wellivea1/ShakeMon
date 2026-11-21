@@ -216,4 +216,7 @@ pub struct View {
     pub version: u64,
     pub health: Health,
     pub products: Arc<[ProductEnvelope]>,
+    /// Exact negotiated session used to evaluate current delivery. Retained
+    /// channels can still witness earlier sessions.
+    pub active_transport_session: Option<Arc<str>>,
 }

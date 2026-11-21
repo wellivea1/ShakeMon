@@ -1147,6 +1147,10 @@ fn exercise_live_station_bridge(
     let mut view = View {
         version: 0,
         products: Arc::from([]),
+        active_transport_session: channels
+            .iter()
+            .max_by_key(|c| c.receipt_monotonic)
+            .map(|c| Arc::from(c.transport_session.as_str())),
         health: Health {
             observed: clock.now()?,
             schema_version: if source.is_some() {
@@ -2974,6 +2978,10 @@ fn live_source_saved_site_arrivals_use_actual_pipeline_and_deletion_preserves_na
     let view = View {
         version: 0,
         products: Arc::from(prefix.clone()),
+        active_transport_session: channels
+            .iter()
+            .max_by_key(|c| c.receipt_monotonic)
+            .map(|c| Arc::from(c.transport_session.as_str())),
         health: Health {
             schema_version: eew_backend::live_station::view::SOURCE_SCHEMA.to_owned(),
             input_mode: InputMode::InjectedFixture,

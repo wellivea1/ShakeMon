@@ -3,7 +3,7 @@ use super::{
     DELTA_SCHEMA, Delta, Limits, MonotonicTimestamp, Operation, PROTOCOL_VERSION, ProducerIdentity,
     ProductStore, ProtocolTimestamp, Revision, RevisionJournal, identity,
 };
-use crate::live_station::view::{Health, InputMode, View};
+use crate::live_station::view::{InputMode, View};
 use eew_protocol::ProductEnvelope;
 use sha2::{Digest, Sha256};
 
@@ -41,7 +41,7 @@ impl BackendService {
         };
         let observed = self.publication_clock.now()?;
         let feed = feed(
-            &source.latest.health,
+            &source.latest,
             observed.monotonic,
             source.receiver.has_changed().is_err(),
         );
@@ -118,11 +118,7 @@ impl BackendService {
             return Err(invalid("live consumer and backend clock epochs disagree"));
         }
         let now = ProtocolTimestamp::from_utc(observed.utc.utc());
-        let feed = feed(
-            &latest.health,
-            observed.monotonic,
-            receiver.has_changed().is_err(),
-        );
+        let feed = feed(&latest, observed.monotonic, receiver.has_changed().is_err());
         let next_feed = self
             .feed_revision
             .next()
@@ -208,7 +204,9 @@ impl BackendService {
             if !latest.products.starts_with(&source.latest.products)
                 || (latest.version == source.latest.version
                     && (latest.health != source.latest.health
-                        || latest.products != source.latest.products))
+                        || latest.products != source.latest.products
+                        || latest.active_transport_session
+                            != source.latest.active_transport_session))
             {
                 return Err(invalid("live view rewrote retained state"));
             }
@@ -266,7 +264,7 @@ impl BackendService {
             return Err(invalid("live consumer and backend clock epochs disagree"));
         }
         let feed = feed(
-            &latest.health,
+            &latest,
             observed.monotonic,
             source.receiver.has_changed().is_err(),
         );
@@ -442,6 +440,15 @@ fn bounds(
 
 fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
     view.health.validate()?;
+    if (view.health.transport_link == crate::LinkState::Connected)
+        != view.active_transport_session.is_some()
+        || view
+            .active_transport_session
+            .as_ref()
+            .is_some_and(|session| session.is_empty() || session.len() > 1024)
+    {
+        return Err(invalid("invalid active live transport session"));
+    }
     if view.products.len() != view.health.retained_products {
         return Err(invalid("live native product count mismatch"));
     }
@@ -623,7 +630,8 @@ fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
     Ok(())
 }
 
-fn feed(health: &Health, now: MonotonicTimestamp, closed: bool) -> crate::FeedHealth {
+fn feed(view: &View, now: MonotonicTimestamp, closed: bool) -> crate::FeedHealth {
+    let health = &view.health;
     let link_state = if health.finished
         || closed
         || health.failure_category.is_some()
@@ -639,9 +647,11 @@ fn feed(health: &Health, now: MonotonicTimestamp, closed: bool) -> crate::FeedHe
                 .channels
                 .iter()
                 .filter(|c| {
-                    now.nanos()
-                        .checked_sub(c.receipt_monotonic.nanos())
-                        .is_some_and(|age| age <= health.receipt_stale_after_nanos)
+                    view.active_transport_session.as_deref() == Some(c.transport_session.as_str())
+                        && now
+                            .nanos()
+                            .checked_sub(c.receipt_monotonic.nanos())
+                            .is_some_and(|age| age <= health.receipt_stale_after_nanos)
                 })
                 .count(),
         )

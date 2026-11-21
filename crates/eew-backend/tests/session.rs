@@ -320,6 +320,7 @@ async fn live_station_signed_idle_update_and_reconnect_preserve_background_state
     let mut view = View {
         version: 0,
         products: Arc::from([]),
+        active_transport_session: None,
         health: Health {
             observed: clock.now()?,
             schema_version: SCHEMA.to_owned(),

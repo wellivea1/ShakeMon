@@ -176,24 +176,14 @@ async fn run_with_transport<
         .map(|station| {
             station
                 .lock()
-                .map(|station| (station.loss_signal(), station.link_signal()))
+                .map(|station| (station.loss_signal(), station.link_observer()))
                 .map_err(|_| anyhow::anyhow!("station state poisoned"))
         })
         .transpose()?;
     let capture = raw
         .run(clock.as_ref(), shutdown, |event| {
-            if let Some((_, link)) = &loss {
-                let value = match event {
-                    SeedLinkCaptureEvent::ConnectionAttempted { .. }
-                    | SeedLinkCaptureEvent::ReconnectScheduled { .. } => Some(0),
-                    SeedLinkCaptureEvent::Connected { .. } => Some(1),
-                    SeedLinkCaptureEvent::TransportFailure { .. }
-                    | SeedLinkCaptureEvent::StorageProbeFailure { .. } => Some(2),
-                    _ => None,
-                };
-                if let Some(value) = value {
-                    link.store(value, std::sync::atomic::Ordering::Release);
-                }
+            if let Some((_, observe_link)) = &loss {
+                observe_link(event);
             }
             if matches!(
                 event,

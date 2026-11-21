@@ -45,6 +45,7 @@ fn fixture() -> Result<(super::BackendService, ManualClock, View), Box<dyn Error
     let view = View {
         version: 0,
         products: Arc::from([]),
+        active_transport_session: Some(Arc::from("authored.1")),
         health: Health {
             observed: clock.now()?,
             schema_version: SCHEMA.to_owned(),
@@ -204,6 +205,57 @@ fn live_station_failures_withhold_current_delivery_and_keep_original_receipts()
         assert_eq!(health.processing.failure, view.health.processing.failure);
         assert!(service.poll_development_live_station()?.is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn live_station_reconnect_requires_a_receipt_from_the_new_transport_session()
+-> Result<(), Box<dyn Error>> {
+    let (mut service, _, mut view) = fixture()?;
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+    service.attach_development_live_station(receiver)?;
+    let initial: crate::FeedHealth = serde_json::from_value(service.feed.payload.clone())?;
+    assert_eq!(initial.stations.delivering, 1);
+
+    // The watch can coalesce the reconnecting cut. The latest channel witness is
+    // still from the prior connection and is within the monotonic silence bound.
+    const NEW_SESSION: &str = "authored.2";
+    view.version += 2;
+    view.health.known_loss_events += 1;
+    view.active_transport_session = Some(Arc::from(NEW_SESSION));
+    sender.send_replace(Arc::new(view.clone()));
+    service
+        .poll_development_live_station()?
+        .ok_or("missing reconnected cut")?;
+    let reconnected: crate::FeedHealth = serde_json::from_value(service.feed.payload.clone())?;
+    assert_eq!(reconnected.link_state, crate::LinkState::Connected);
+    assert_eq!(reconnected.stations.delivering, 0);
+    assert_eq!(reconnected.stations.silent, 1);
+    assert_eq!(reconnected.newest_data_utc, initial.newest_data_utc);
+    let snapshot = service.snapshot();
+    let station = snapshot
+        .products
+        .iter()
+        .find(|product| product.product_kind == ProductKind::StationState)
+        .ok_or("missing station health")?;
+    let health: Health = serde_json::from_value(station.payload.clone())?;
+    assert_eq!(health.channels, view.health.channels);
+    assert!(station.payload.get("active_transport_session").is_none());
+
+    view.version += 1;
+    view.health.channels[0].transport_session = NEW_SESSION.to_owned();
+    view.health.channels[0].capture_record_id = "capture.2".to_owned();
+    sender.send_replace(Arc::new(view));
+    service
+        .poll_development_live_station()?
+        .ok_or("missing first new-session receipt cut")?;
+    let active: crate::FeedHealth = serde_json::from_value(service.feed.payload.clone())?;
+    assert_eq!(active.link_state, crate::LinkState::Connected);
+    assert_eq!(active.stations.delivering, 1);
+    assert_eq!(active.stations.silent, 0);
+    assert_eq!(active.clock_quality, crate::ClockQuality::HostUnqualified);
+    assert_eq!(active.latency_basis, crate::LatencyBasis::Unavailable);
+    assert!(!active.warning_capability);
     Ok(())
 }
 
