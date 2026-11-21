@@ -78,6 +78,10 @@ Play, pause, step, seek and reset act through the background service. Revisions
 appear at their declared availability times, and expiry remains part of replay.
 The controls are withheld in development live-shadow mode.
 
+If a running replay stops receiving clock updates, the console labels the held
+position **Last observed**. A confirmed pause keeps its recorded position while
+the service stays connected.
+
 Forward and backward navigation do not yet establish complete historical policy
 equivalence. See [replay behavior and limits](historical-replay.md#playback-and-seeking)
 if you are comparing policy previews across navigation paths.

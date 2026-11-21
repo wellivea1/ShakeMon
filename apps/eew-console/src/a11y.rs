@@ -442,6 +442,7 @@ mod tests {
                 Transport {
                     clock_s: &mut clock,
                     playing: false,
+                    last_observed: false,
                     duration_s: 40.0,
                     caption: "bundled deterministic scenario",
                 },
@@ -564,35 +565,45 @@ mod tests {
     /// pointer, and the scrubber is not an anonymous slider.
     #[test]
     fn the_transport_row_is_fully_named() {
-        let mut clock = 12.0_f64;
-        let update = tree_of(|ui| {
-            panels::transport(
-                ui,
-                Transport {
-                    clock_s: &mut clock,
-                    playing: false,
-                    duration_s: 40.0,
-                    caption: "bundled deterministic scenario",
-                },
-            );
-        });
-        let found = controls(&update);
-
-        let buttons = found
-            .iter()
-            .filter(|(role, _)| *role == accesskit::Role::Button)
-            .count();
-        assert!(
-            buttons >= 7,
-            "expected the seven transport buttons, found {buttons}: {found:?}"
-        );
-        assert!(
-            found
+        for last_observed in [false, true] {
+            let mut clock = 12.0_f64;
+            let update = tree_of(|ui| {
+                panels::transport(
+                    ui,
+                    Transport {
+                        clock_s: &mut clock,
+                        playing: last_observed,
+                        last_observed,
+                        duration_s: 40.0,
+                        caption: "bundled deterministic scenario",
+                    },
+                );
+            });
+            let found = controls(&update);
+            let buttons = found
                 .iter()
-                .any(|(role, label)| *role == accesskit::Role::Slider
-                    && label.contains("replay position")),
-            "the scrubber must be a named slider: {found:?}"
-        );
+                .filter(|(role, _)| *role == accesskit::Role::Button)
+                .count();
+            assert!(
+                buttons >= 7,
+                "expected the seven transport buttons, found {buttons}: {found:?}"
+            );
+            let label = if last_observed {
+                "last observed replay position"
+            } else {
+                "replay position"
+            };
+            assert!(
+                found.iter().any(|(role, name)| *role == accesskit::Role::Slider && name.starts_with(label)),
+                "the scrubber must be a named slider: {found:?}"
+            );
+            let text = readable(&update);
+            assert_eq!(text.contains("last observed"), last_observed, "{text}");
+            assert!(
+                text.contains("t+12.00"),
+                "retained position unavailable: {text}"
+            );
+        }
     }
 
     /// Section 10: the inspector is the map's complete textual equivalent, so
@@ -1152,6 +1163,7 @@ mod tests {
                         Transport {
                             clock_s: clock,
                             playing: false,
+                            last_observed: false,
                             duration_s: 40.0,
                             caption: "bundled deterministic scenario",
                         },

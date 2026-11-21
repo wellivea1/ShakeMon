@@ -1256,6 +1256,7 @@ impl eframe::App for Console {
             None => backend,
         };
         let display_now = std::time::Instant::now();
+        let replay_clock_stale = self.backend.replay_clock_stale_at(display_now);
         self.projection_cache
             .refresh(&self.backend, display_now, &mut self.projected);
         if let Some(delay) = self.projection_cache.repaint_after(display_now) {
@@ -1364,7 +1365,8 @@ impl eframe::App for Console {
         // is stale when the console is not following the backend, or when the
         // backend says its own input is not current: an alert drawn over either
         // must not read as a live one.
-        let feed_stale = !self.backend.connection.is_current()
+        let feed_stale = replay_clock_stale
+            || !self.backend.connection.is_current()
             || self
                 .projected
                 .feed()
@@ -1417,16 +1419,13 @@ impl eframe::App for Console {
         // nothing. Repainting merely because a backend is connected burned
         // about four percent of a core doing nothing, which planning document
         // 14 section 11 forbids.
-        if self.backend.is_playing()
-            && self.backend.connection.is_current()
-            && self.backend.may_animate()
-        {
+        if self.backend.may_animate_at(display_now) {
             ctx.request_repaint();
         }
 
         self.disclaimer(ctx);
-        self.app_bar(ctx);
-        self.transport(ctx);
+        self.app_bar(ctx, replay_clock_stale);
+        self.transport(ctx, replay_clock_stale);
         self.nav_rail(ctx);
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
@@ -1719,7 +1718,7 @@ impl Console {
             });
     }
 
-    fn app_bar(&mut self, ctx: &egui::Context) {
+    fn app_bar(&mut self, ctx: &egui::Context, replay_clock_stale: bool) {
         egui::TopBottomPanel::top("app_bar")
             .exact_height(chrome::APP_BAR_H)
             .frame(
@@ -1816,7 +1815,11 @@ impl Console {
                         // complete.
                         let _replay_metric = panels::app_bar_metric(
                             ui,
-                            "clock",
+                            if replay_clock_stale {
+                                "last observed"
+                            } else {
+                                "clock"
+                            },
                             &if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
                                 "unqualified".to_owned()
                             } else {
@@ -1825,7 +1828,7 @@ impl Console {
                                     eew_viz::format::replay_clock,
                                 )
                             },
-                            None,
+                            replay_clock_stale.then_some(status::WARN),
                         );
                         ui.add_space(rhythm::CONTROL_GAP);
                         let _product_metric = panels::app_bar_metric(
@@ -1849,7 +1852,7 @@ impl Console {
             });
     }
 
-    fn transport(&mut self, ctx: &egui::Context) {
+    fn transport(&mut self, ctx: &egui::Context, replay_clock_stale: bool) {
         egui::TopBottomPanel::bottom("timeline")
             .exact_height(chrome::TIMELINE_H)
             .frame(
@@ -1897,6 +1900,7 @@ impl Console {
                     panels::Transport {
                         clock_s: &mut scrub_s,
                         playing: self.backend.is_playing(),
+                        last_observed: replay_clock_stale,
                         duration_s,
                         caption: &caption,
                     },

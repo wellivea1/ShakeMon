@@ -641,8 +641,10 @@ fn measure_matches(label: &str, measure: Measure) -> bool {
 pub struct Transport<'a> {
     /// The replay position, which the scrubber writes to directly.
     pub clock_s: &'a mut f64,
-    /// Whether the clock is advancing, which decides the play caption.
+    /// Whether the last reported clock was running, which decides the play caption.
     pub playing: bool,
+    /// Whether the position is retained from a preceding clock observation.
+    pub last_observed: bool,
     /// Length of the replay.
     pub duration_s: f64,
     /// A one-line statement of what the replay is, shown beneath the scrubber.
@@ -698,6 +700,9 @@ pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
         }
 
         ui.add_space(rhythm::SECTION_GAP);
+        if state.last_observed {
+            chip(ui, "Last observed", Tone::Warn);
+        }
         ui.label(
             RichText::new(format::replay_clock(*state.clock_s))
                 .font(FontId::new(HERO_CLOCK_PT, FontFamily::Monospace)),
@@ -727,7 +732,12 @@ pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
             true,
             *state.clock_s,
             format!(
-                "replay position, seconds after origin, of {:.0}",
+                "{}replay position, seconds after origin, of {:.0}",
+                if state.last_observed {
+                    "last observed "
+                } else {
+                    ""
+                },
                 state.duration_s
             ),
         )
@@ -2751,6 +2761,7 @@ mod tests {
                         Transport {
                             clock_s: &mut clock_s,
                             playing: false,
+                            last_observed: false,
                             duration_s: 900.0,
                             caption: "Historical development replay",
                         },
@@ -2784,6 +2795,7 @@ mod tests {
                     Transport {
                         clock_s: &mut clock_s,
                         playing: false,
+                        last_observed: false,
                         duration_s: 900.0,
                         caption: "Historical development replay",
                     },

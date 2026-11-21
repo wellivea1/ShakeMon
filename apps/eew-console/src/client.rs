@@ -167,10 +167,8 @@ pub struct BackendView {
     pub authentication_sha256: Option<eew_protocol::Sha256Hex>,
     /// Every product the backend currently holds, as envelopes.
     pub products: Arc<[eew_protocol::ProductEnvelope]>,
-    /// The backend's clock as of the last message.
+    /// The backend's clock as of the last applied state message.
     pub clock: Option<ClockState>,
-    /// When that clock was received, for deciding whether it may be animated.
-    pub received_at: Instant,
     /// The journal position the console has applied.
     pub sequence: u64,
     /// The stream this position is a position in.
@@ -194,6 +192,7 @@ pub struct BackendView {
     /// explicitly retains unavailable publication/delivery boundaries.
     pub latest_message_transit: Option<MessageTransitTiming>,
     pub latest_publication_monotonic: Option<eew_domain::MonotonicTimestamp>,
+    /// Local monotonic receipt of the last applied snapshot or delta.
     pub publication_received_at: Instant,
 }
 
@@ -205,7 +204,6 @@ impl Default for BackendView {
             authentication_sha256: None,
             products: Arc::from([]),
             clock: None,
-            received_at: Instant::now(),
             sequence: 0,
             stream_epoch: None,
             service_instance_id: None,
@@ -261,14 +259,32 @@ impl BackendView {
     /// anything against it would be inventing scientific time.
     #[must_use]
     pub fn may_animate(&self) -> bool {
+        self.may_animate_at(Instant::now())
+    }
+
+    pub(crate) fn may_animate_at(&self, now: Instant) -> bool {
         let Some(clock) = self.clock else {
             return false;
         };
         if !self.connection.is_current() {
             return false;
         }
-        let elapsed = self.received_at.elapsed().as_nanos();
-        u64::try_from(elapsed).is_ok_and(|elapsed| clock.may_animate_after(elapsed))
+        now.checked_duration_since(self.publication_received_at)
+            .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
+            .is_some_and(|elapsed| clock.may_animate_after(elapsed))
+    }
+
+    /// A retained replay position whose current clock state cannot be established.
+    pub(crate) fn replay_clock_stale_at(&self, now: Instant) -> bool {
+        matches!(
+            self.mode,
+            Some(eew_protocol::BackendMode::OfflineDemo | eew_protocol::BackendMode::ArchiveReplay)
+        ) && self.clock.is_some_and(|clock| {
+            clock.replay_position_ns.is_some()
+                && (!self.connection.is_current()
+                    || clock.state == ClockRunState::Stalled
+                    || (clock.state == ClockRunState::Running && !self.may_animate_at(now)))
+        })
     }
 }
 
@@ -952,10 +968,14 @@ fn apply_message(
             );
         }
         LogicalMessage::Delta(delta) => {
+            let follows_applied_cut = delta.previous_sequence == reducer.applied_sequence();
             let message_id = delta.message_id.clone();
             let generated_utc = delta.generated_utc;
             let backend_publication = delta.backend_publication.clone();
             match reducer.apply_delta(&delta) {
+                // The reducer accepts an idempotent resend without applying its
+                // clock. A receipt for that resend cannot refresh this cut.
+                Ok(()) if !follows_applied_cut => return Ok(()),
                 Ok(()) => {
                     let backend_publication = backend_publication.ok_or_else(|| {
                         "the delta has no backend publication boundary".to_owned()
@@ -1173,7 +1193,6 @@ fn publish(
         view.sequence = reducer.applied_sequence().get();
     }
     view.clock = reducer.clock();
-    view.received_at = Instant::now();
     view.service_instance_id = Some(service_instance_id.as_str().to_owned());
     if let Some(transit) = transit {
         view.latest_message_transit = Some(transit);
@@ -2011,6 +2030,106 @@ mod tests {
     }
 
     #[test]
+    fn a_command_reply_does_not_revive_an_old_running_replay_clock() {
+        let service = OpaqueId::new("test", "service.test").expect("valid ID");
+        let stream = OpaqueId::new("test", "stream.test").expect("valid ID");
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let mut reducer = eew_protocol::ClientReducer::new(client_limits());
+        let mut start = snapshot(&service, &stream);
+        start.clock = clock(ClockRunState::Running, 7_000_000_000, 250_000_000);
+        apply_message(
+            LogicalMessage::Snapshot(Box::new(start)),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("initial snapshot");
+
+        let old = Instant::now() - std::time::Duration::from_secs(2);
+        {
+            let mut guard = view.lock().expect("view");
+            let view = Arc::make_mut(&mut guard);
+            view.publication_received_at = old;
+            assert!(!view.may_animate());
+        }
+        apply_message(
+            LogicalMessage::CommandResult(Box::new(command_result(1))),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("otherwise valid command receipt");
+        {
+            let held = view.lock().expect("view");
+            assert_eq!(held.position_s(), Some(7.0));
+            assert_eq!(held.publication_received_at, old);
+            assert!(held.replay_clock_stale_at(Instant::now()));
+            assert!(
+                !held.may_animate(),
+                "a response without a clock cannot restore freshness"
+            );
+        }
+
+        let mut paused = snapshot(&service, &stream);
+        paused.clock = clock(ClockRunState::Paused, 7_000_000_000, 0);
+        apply_message(
+            LogicalMessage::Snapshot(Box::new(paused)),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("fresh pause");
+        let held = view.lock().expect("view");
+        assert!(held.publication_received_at > old);
+        assert!(!held.replay_clock_stale_at(
+            held.publication_received_at + std::time::Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn a_retransmitted_delta_does_not_refresh_its_old_replay_clock() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/local-client/v3/conformance-vectors.json"
+        ))
+        .expect("authored conformance vectors");
+        let instance = |id| {
+            vectors["fixtures"]
+                .as_array()
+                .expect("fixtures")
+                .iter()
+                .find(|fixture| fixture["id"] == id)
+                .expect("known fixture")["instance"]
+                .clone()
+        };
+        let snapshot: Snapshot = serde_json::from_value(instance("snapshot")).expect("snapshot");
+        let mut delta: Delta = serde_json::from_value(instance("delta-upsert")).expect("delta");
+        delta.clock = clock(ClockRunState::Running, 7_000_000_000, 250_000_000);
+        let service = snapshot.service_instance_id.clone();
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let mut reducer = eew_protocol::ClientReducer::new(snapshot.capabilities.limits);
+        for message in [
+            LogicalMessage::Snapshot(Box::new(snapshot)),
+            LogicalMessage::Delta(Box::new(delta.clone())),
+        ] {
+            apply_message(message, &mut reducer, &view, &service).expect("new state");
+        }
+
+        let old = Instant::now() - std::time::Duration::from_secs(2);
+        Arc::make_mut(&mut view.lock().expect("view")).publication_received_at = old;
+        apply_message(
+            LogicalMessage::Delta(Box::new(delta)),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("idempotent resend");
+        let held = view.lock().expect("view");
+        assert_eq!(held.publication_received_at, old);
+        assert_eq!(held.position_s(), Some(7.0));
+        assert!(held.replay_clock_stale_at(Instant::now()));
+    }
+
+    #[test]
     fn a_console_with_no_clock_reports_no_position_rather_than_zero() {
         let view = BackendView::default();
         // Zero is a position. "The backend has not said" is not, and showing
@@ -2053,7 +2172,7 @@ mod tests {
         let view = BackendView {
             connection: Connection::Compatible,
             clock: Some(clock(ClockRunState::Running, 0, 0)),
-            received_at: Instant::now(),
+            publication_received_at: Instant::now(),
             ..BackendView::default()
         };
         // Zero uncertainty: by the time this is read, any elapsed time at all
