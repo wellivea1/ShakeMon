@@ -49,6 +49,9 @@ pub fn regional_successor_declaration(
 
 /// A regional relay epoch is this prefix followed by the declaration SHA-256.
 pub const REGIONAL_DECISION_EPOCH_PREFIX: &str = "regional-policy.";
+/// Publication interval for an idle signed regional decision relay.
+pub const REGIONAL_DECISION_HEARTBEAT_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(2);
 
 /// Reads the declaration pin carried by a regional shadow relay's stream epoch.
 ///

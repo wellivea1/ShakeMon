@@ -27,8 +27,9 @@ mod view;
 pub use view::{
     DECISION_VIEW_SCHEMA, DecisionView, DecisionViewData, DecisionViewScope,
     REGIONAL_CLOCK_RECOVERY_LINEAGE, REGIONAL_CLOCK_RECOVERY_REASON,
-    REGIONAL_DECISION_EPOCH_PREFIX, REGIONAL_SUCCESSOR_LINEAGE, is_regional_clock_recovery,
-    regional_decision_declaration, regional_successor_declaration,
+    REGIONAL_DECISION_EPOCH_PREFIX, REGIONAL_DECISION_HEARTBEAT_INTERVAL,
+    REGIONAL_SUCCESSOR_LINEAGE, is_regional_clock_recovery, regional_decision_declaration,
+    regional_successor_declaration,
 };
 
 pub const CONDITIONAL_SOURCE_DECLARATION_SCHEMA: &str =

@@ -57,8 +57,22 @@ pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnve
 }
 
 #[cfg(test)]
-pub(crate) fn expired_envelopes_for_tests() -> Vec<ProductEnvelope> {
-    decision_envelopes_for_tests(None, true)
+pub(crate) fn expired_envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
+    decision_envelopes_for_tests(final_reason, true)
+}
+
+#[cfg(test)]
+async fn wait_for_commit(manager: &mut eew_backend::decision::BackendDecision) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if manager.poll().expect("poll").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("bounded fixture");
 }
 
 #[cfg(test)]
@@ -115,7 +129,7 @@ fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec
             clock.clone(),
         )
         .expect("owner");
-        if final_reason.is_none() {
+        if final_reason.is_none() || expire {
             manager
                 .submit(DecisionLifecycleCommand::Issue(DecisionDraft {
                     basis: DecisionBasis {
@@ -133,16 +147,7 @@ fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec
                     lease: DurationNanos::from_nanos(1000),
                 }))
                 .expect("issue");
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if manager.poll().expect("poll").is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                }
-            })
-            .await
-            .expect("bounded fixture");
+            wait_for_commit(&mut manager).await;
         }
         let producer = ProducerIdentity {
             component: "eew-backend".to_owned(),
@@ -156,6 +161,13 @@ fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec
             configuration_sha256: Sha256Hex::from_content_hash(digest(4)),
         };
         if let Some(reason) = final_reason {
+            if expire {
+                clock
+                    .advance(DurationNanos::from_nanos(1000))
+                    .expect("lease boundary");
+                manager.submit_expiry_if_due().expect("submit expiry");
+                wait_for_commit(&mut manager).await;
+            }
             let view = manager
                 .view(BackendMode::LiveShadow)
                 .expect("regional owner");

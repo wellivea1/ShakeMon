@@ -87,6 +87,12 @@ options, the existing protected-local /3 connection remains available. See the
 Development signatures do not qualify a clock, model or operator, and enable no
 network endpoint, external warning delivery or protective action.
 
+The signed regional decision relay publishes an idle heartbeat every two
+seconds. After eight seconds without a validated regional state message, the
+console marks the link disconnected, retains its last recorded decision cut and
+retries. Decision expiry belongs to the recorded owner. An ordinary paused
+archive has no periodic publication requirement.
+
 ## Private replay checkpoints
 
 > [!CAUTION]
