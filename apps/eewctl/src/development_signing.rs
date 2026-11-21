@@ -1,11 +1,11 @@
 //! Local development Ed25519 key generation and configuration signing.
 use crate::{CommandStatus, read_bounded_file, write_output};
 use anyhow::{Context, Result};
-use eew_backend::live_station::nowcast;
+use eew_backend::{live_station::nowcast, source::live as live_source};
 use eew_core::{ConfigValidationContext, ValidatedConfig};
 use eew_protocol::{
     Sha256Hex,
-    signed::{DevelopmentSigner, application_config, direct_nowcast_config},
+    signed::{DevelopmentSigner, application_config, direct_nowcast_config, source_fitting_config},
 };
 use ring::{
     rand::SystemRandom,
@@ -75,6 +75,28 @@ fn load_key(path: &Path) -> Result<DevelopmentSigner> {
         4096,
         "development key",
     )?)?)
+}
+
+pub(super) fn sign_source_fitting(
+    json: bool,
+    input: &Path,
+    signing_key: &Path,
+    output: &Path,
+) -> Result<CommandStatus> {
+    let original = read_bounded_file(
+        input,
+        live_source::MAX_CONFIG_BYTES,
+        "source-fitting configuration",
+    )?;
+    let _validated = live_source::decode_configuration(&original)?;
+    let signer = load_key(signing_key)?;
+    publish_signature(
+        json,
+        "source-fitting JSON",
+        output,
+        source_fitting_config::sign(&signer, &original),
+        signer.identity(),
+    )
 }
 
 fn publish_signature(

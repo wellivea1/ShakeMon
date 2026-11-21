@@ -3,6 +3,7 @@ use std::{error::Error, process::Command};
 
 use eew_protocol::signed::{
     application_config::TrustedConfigurationKey, direct_nowcast_config::TrustedDirectNowcastKey,
+    source_fitting_config::TrustedSourceFittingKey,
 };
 
 #[test]
@@ -155,6 +156,68 @@ fn config_sign_direct_nowcast_validates_and_signs_the_exact_json() -> Result<(),
     std::fs::remove_file(&output)?;
     let mut invalid: serde_json::Value = serde_json::from_slice(original)?;
     invalid["radius_km"] = 1000.0.into();
+    std::fs::write(&config, serde_json::to_vec(&invalid)?)?;
+    assert!(!run()?.status.success());
+    assert!(!output.exists());
+    Ok(())
+}
+
+#[test]
+fn config_sign_source_fitting_uses_the_live_validator_and_source_scope()
+-> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let signing_key = directory.path().join("private.pkcs8");
+    let config = directory.path().join("source.json");
+    let output = directory.path().join("source.sig");
+    let key = Command::new(env!("CARGO_BIN_EXE_eewctl"))
+        .args(["--json", "development-signing-key", "--output"])
+        .arg(&signing_key)
+        .output()?;
+    assert!(
+        key.status.success(),
+        "{}",
+        String::from_utf8_lossy(&key.stderr)
+    );
+    let public: serde_json::Value = serde_json::from_slice(&key.stdout)?;
+    let public_hex = public["public_key_hex"]
+        .as_str()
+        .ok_or("missing public key")?;
+    let trust = TrustedSourceFittingKey::from_hex(public_hex)?;
+    let original = include_bytes!("../../../tests/fixtures/source-fitting-config.json");
+    std::fs::write(&config, original)?;
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_eewctl"))
+            .args(["--json", "config", "sign-source-fitting", "--input"])
+            .arg(&config)
+            .arg("--signing-key")
+            .arg(&signing_key)
+            .arg("--output")
+            .arg(&output)
+            .output()
+    };
+    let signed = run()?;
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&signed.stdout)?;
+    let signature = std::fs::read(&output)?;
+    assert_eq!(
+        receipt["configuration_sha256"],
+        trust.verify(original, &signature)?.to_hex()
+    );
+    assert_eq!(receipt["signer_sha256"], public["key_sha256"]);
+    assert!(
+        TrustedDirectNowcastKey::from_hex(public_hex)?
+            .verify(original, &signature)
+            .is_err()
+    );
+    assert!(!run()?.status.success());
+    assert_eq!(std::fs::read(&output)?, signature);
+    std::fs::remove_file(&output)?;
+    let mut invalid: serde_json::Value = serde_json::from_slice(original)?;
+    invalid["source"]["availability_delay_nanos"] = serde_json::json!(1);
     std::fs::write(&config, serde_json::to_vec(&invalid)?)?;
     assert!(!run()?.status.success());
     assert!(!output.exists());

@@ -138,6 +138,14 @@ struct Cli {
     #[arg(long, requires_all = ["serve", "development_live_shadow"])]
     development_source: Option<PathBuf>,
 
+    /// Require a detached source-fitting JSON signature with an independent key pin.
+    #[arg(long, requires_all = ["development_source", "trusted_source_key"])]
+    source_signature: Option<PathBuf>,
+
+    /// Independently pinned source-fitting Ed25519 public key in lowercase hex.
+    #[arg(long, requires = "source_signature")]
+    trusted_source_key: Option<String>,
+
     /// Serve the local console backend. Optional development live shadow attaches
     /// finite station processing to this same background daemon.
     #[arg(long)]
@@ -417,12 +425,17 @@ async fn run(cli: Cli) -> Result<()> {
             live_config,
             cli.development_station_motion,
             cli.development_direct_nowcast
-                .map(|configuration| serve::DirectNowcastInput {
+                .map(|configuration| serve::ScientificJsonInput {
                     configuration,
                     signature: cli.direct_nowcast_signature,
                     public_key: cli.trusted_direct_nowcast_key,
                 }),
-            cli.development_source,
+            cli.development_source
+                .map(|configuration| serve::ScientificJsonInput {
+                    configuration,
+                    signature: cli.source_signature,
+                    public_key: cli.trusted_source_key,
+                }),
         )
         .await;
     }
@@ -876,6 +889,18 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn source_signature_requires_its_own_key_and_the_enabled_source_consumer() {
+        let mode = ["eewd", "--serve", "--development-live-shadow"];
+        let source = ["--development-source", "source.json"];
+        let signature = ["--source-signature", "source.sig"];
+        let key = ["--trusted-source-key", "authored-key"];
+        assert!(Cli::try_parse_from([mode.as_slice(), &signature, &key].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &source, &signature].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &source, &key].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &source, &signature, &key].concat()).is_ok());
     }
 
     #[test]

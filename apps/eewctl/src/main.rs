@@ -281,6 +281,15 @@ enum ConfigCommand {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Sign valid live source-fitting JSON with a local development key.
+    SignSourceFitting {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1054,6 +1063,14 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     output,
                 },
         } => development_signing::sign_direct_nowcast(cli.json, input, signing_key, output),
+        Command::Config {
+            command:
+                ConfigCommand::SignSourceFitting {
+                    input,
+                    signing_key,
+                    output,
+                },
+        } => development_signing::sign_source_fitting(cli.json, input, signing_key, output),
         Command::Config {
             command: ConfigCommand::Validate,
         } => {

@@ -16,6 +16,7 @@ use crate::{ClientHello, LogicalMessage, OpaqueId, ProtocolTimestamp, Sha256Hex}
 pub mod application_config;
 pub mod capture_grant;
 pub mod direct_nowcast_config;
+pub mod source_fitting_config;
 
 pub const REQUEST_SCHEMA: &str = "eew.local-client.development-signed-session/1";
 pub const MESSAGE_SCHEMA: &str = "eew.local-client.development-signed-message/1";

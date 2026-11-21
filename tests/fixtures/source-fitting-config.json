@@ -1,0 +1,36 @@
+{
+  "source": {
+    "fitting": {
+      "model": {
+        "model_id": "authored-source-km-s",
+        "p_velocity_km_s": 6.0,
+        "s_velocity_km_s": 3.5,
+        "fractional_uncertainty": 0.1
+      },
+      "grid": {
+        "grid_id": "authored-source-grid",
+        "crs": "EPSG:4326",
+        "min_latitude_deg": 33.9,
+        "max_latitude_deg": 34.1,
+        "min_longitude_deg": -118.05,
+        "max_longitude_deg": -117.95,
+        "rows": 9,
+        "columns": 9
+      },
+      "fixed_depth_km": 10.0,
+      "residual_tolerance_s": 0.3,
+      "minimum_stations": 4,
+      "maximum_hypotheses": 4,
+      "maximum_observations": 64,
+      "maximum_distance_km": 200.0,
+      "refinement_rounds": 2,
+      "maximum_evaluations": 200000
+    },
+    "availability_delay_nanos": 0,
+    "observation_window_nanos": 30000000000,
+    "event_lease_nanos": 15000000000,
+    "maximum_updates": 64,
+    "maximum_total_evaluations": 2000000
+  },
+  "indeterminate_phase": "exclude"
+}
