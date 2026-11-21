@@ -836,6 +836,19 @@ including on acquisition error, and reconcile durable counts by read-back.
 
 The regional result distinguishes connection-local failures from a global
 `authority_failure`, station counters/runtime summaries and journal outcome.
+Use the connection's capture accounting for received, excluded and independently
+verified raw inputs. The station's `maximum_receipt_to_verified_dispatch_nanos`
+is the longest observed interval from original receipt through verified dispatch
+among its dequeued, reverified captures. This host-clock interval includes raw
+capture and verification ahead of the station queue. The station's
+`journal_admitted_assembly_dispositions` counts accepted pending, late,
+duplicate and outside-triplet outcomes for its working-state input rows.
+Queue drops and stale-generation withholding remain separately counted. The
+stage-specific fields appear after the corresponding observations. For earlier
+results, subtract `queue_residence_nanos` from `receipt_to_processing_nanos`
+within one retained station delivery row. Use that row's
+`input_observation.disposition` when present.
+
 `stopped` describes a successfully recorded finite stop, including exhausted
 transport retries with explicit unknown disconnect loss. `failed` describes an
 application, persistence, authority or drain failure. Missing result or journal

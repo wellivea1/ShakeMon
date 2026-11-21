@@ -1696,6 +1696,7 @@ fn assert_checkpoint_delivery_dispositions(
         let wire_station = format!("XF_{name}");
         let mut old_late = 0;
         let mut fresh_late = 0;
+        let mut fresh_accepted = 0;
         let mut fresh_deadline = None;
         for (index, &second) in seconds.iter().enumerate() {
             let sample_start = FIXTURE_START_UTC + i64::from(second) * SECOND;
@@ -1751,6 +1752,7 @@ fn assert_checkpoint_delivery_dispositions(
                     fresh_late += 1;
                 } else {
                     assert_eq!(disposition["disposition"], "accepted_pending");
+                    fresh_accepted += 1;
                 }
             }
         }
@@ -1760,6 +1762,25 @@ fn assert_checkpoint_delivery_dispositions(
             old_late + fresh_late,
             "{name} restored frontier={old_late} fresh processing deadline={fresh_late}"
         );
+        let counters = &station["counters"];
+        assert!(counters["maximum_receipt_to_verified_dispatch_nanos"].is_u64());
+        if old_late + fresh_late + fresh_accepted == 0 {
+            assert!(
+                counters
+                    .get("journal_admitted_assembly_dispositions")
+                    .is_none()
+            );
+        } else {
+            assert_eq!(
+                counters["journal_admitted_assembly_dispositions"],
+                json!({
+                    "accepted_pending": fresh_accepted,
+                    "late": old_late + fresh_late,
+                    "duplicate": 0,
+                    "outside_declared_triplet": 0,
+                }),
+            );
+        }
     }
     assert!(captures.is_empty(), "unexpected captured fixture frames");
     assert!(
@@ -6227,6 +6248,10 @@ async fn capture_successor_stays_unstarted_after_a_scoped_storage_stop()
         .ok_or("connection a")?;
     assert_eq!(a["acquisition"]["termination"], "run_safety");
     assert_eq!(a["read_back_verified_records"], 1);
+    assert_eq!(a["observations"]["received_frames"], 2);
+    assert_eq!(a["observations"]["captured_frames"], 1);
+    assert_eq!(a["observations"]["excluded_frames"], 1);
+    assert_eq!(a["unresolved_complete_frames"], 0);
     let healthy = result["stations"]
         .as_array()
         .ok_or("stations")?
@@ -6852,6 +6877,32 @@ async fn run_daemon_case(
         &result["journal"],
         journal_segment_bytes,
     )?;
+    for station in result["stations"].as_array().ok_or("station results")? {
+        if station["selected_connection"] != "b" {
+            continue;
+        }
+        let mut maximum = None;
+        for row in lines.iter().filter(|row| {
+            row["record_type"] == "station_delivery" && row["station"] == station["station"]
+        }) {
+            let receipt = row["normalization"]["transport_arrival_monotonic"]
+                .as_u64()
+                .ok_or("receipt monotonic time")?;
+            let processing = row["processing_started_at"]["monotonic"]
+                .as_u64()
+                .ok_or("processing monotonic time")?;
+            let queue = row["queue_residence_nanos"]
+                .as_u64()
+                .ok_or("actual queue time")?;
+            let dispatch = processing.checked_sub(queue).ok_or("dispatch time")?;
+            maximum = maximum.max(dispatch.checked_sub(receipt));
+        }
+        assert!(maximum.is_some());
+        assert_eq!(
+            station["counters"]["maximum_receipt_to_verified_dispatch_nanos"],
+            json!(maximum)
+        );
+    }
     if journal_segment_bytes.is_some() {
         assert!(
             result["journal"]["segments"]["completed_segments"]

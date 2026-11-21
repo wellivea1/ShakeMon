@@ -801,8 +801,45 @@ struct StationCounters {
     queue_drops: u64,
     maximum_queue_residence_nanos: u64,
     maximum_receipt_to_processing_nanos: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maximum_receipt_to_verified_dispatch_nanos: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_admitted_assembly_dispositions: Option<AssemblyDispositions>,
     #[serde(skip_serializing_if = "is_zero")]
     unknown_tail_withheld: u64,
+}
+
+impl StationCounters {
+    fn observe_verified_dispatch(&mut self, receipt_to_processing: u64, queue_residence: u64) {
+        // Both intervals belong to the same receipt. Removing queue residence
+        // gives the host interval through verified raw dispatch.
+        self.maximum_receipt_to_verified_dispatch_nanos = self
+            .maximum_receipt_to_verified_dispatch_nanos
+            .max(receipt_to_processing.checked_sub(queue_residence));
+    }
+
+    fn observe_assembly_disposition(&mut self, disposition: &ComponentInputDisposition) {
+        let counts = self
+            .journal_admitted_assembly_dispositions
+            .get_or_insert_with(AssemblyDispositions::default);
+        let count = match disposition {
+            ComponentInputDisposition::AcceptedPending => &mut counts.accepted_pending,
+            ComponentInputDisposition::Late { .. } => &mut counts.late,
+            ComponentInputDisposition::Duplicate => &mut counts.duplicate,
+            ComponentInputDisposition::OutsideDeclaredTriplet => {
+                &mut counts.outside_declared_triplet
+            }
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
+#[derive(Default, Serialize)]
+struct AssemblyDispositions {
+    accepted_pending: u64,
+    late: u64,
+    duplicate: u64,
+    outside_declared_triplet: u64,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -1251,6 +1288,8 @@ impl StationWorker {
             .nanos()
             .checked_sub(verified.record().metadata().arrival_monotonic().nanos())
             .context("regional receipt clock regression")?;
+        self.counters
+            .observe_verified_dispatch(receipt_to_processing, queue_age);
         self.counters.maximum_receipt_to_processing_nanos = self
             .counters
             .maximum_receipt_to_processing_nanos
@@ -1503,6 +1542,12 @@ impl StationWorker {
             event["motion_failure"] = json!(reason);
         }
         if self.publish(event, &update.products)? {
+            if self.working_retirement
+                && let Some(input) = &update.input_observation
+            {
+                self.counters
+                    .observe_assembly_disposition(&input.disposition);
+            }
             if delivery.connection == self.selected
                 && update.failure.is_none()
                 && let Some(handoff) = &mut self.grant_handoff
@@ -3963,6 +4008,43 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn station_health_observes_same_receipt_dispatch_and_typed_assembly() -> Result<()> {
+        let mut counters = StationCounters::default();
+        assert!(
+            json!(counters)
+                .get("maximum_receipt_to_verified_dispatch_nanos")
+                .is_none()
+        );
+        assert!(
+            json!(counters)
+                .get("journal_admitted_assembly_dispositions")
+                .is_none()
+        );
+
+        counters.observe_verified_dispatch(191_000_000, 1_000_000);
+        counters.observe_verified_dispatch(300_000_000, 240_000_000);
+        let closed_start = UtcTimestamp::from_unix_nanos(1_484_006_403_000_000_000)?;
+        counters.observe_assembly_disposition(&ComponentInputDisposition::AcceptedPending);
+        counters.observe_assembly_disposition(&ComponentInputDisposition::Late {
+            finalized_through_start_utc: closed_start,
+        });
+        counters.observe_assembly_disposition(&ComponentInputDisposition::Duplicate);
+        counters.observe_assembly_disposition(&ComponentInputDisposition::Late {
+            finalized_through_start_utc: closed_start,
+        });
+        let report = json!(counters);
+        assert_eq!(
+            report["maximum_receipt_to_verified_dispatch_nanos"],
+            190_000_000
+        );
+        assert_eq!(
+            report["journal_admitted_assembly_dispositions"],
+            json!({"accepted_pending":1, "late":2, "duplicate":1, "outside_declared_triplet":0})
+        );
         Ok(())
     }
 
