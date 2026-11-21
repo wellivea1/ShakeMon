@@ -336,6 +336,7 @@ pub(super) fn start(
             receiver_reoffer_at: receiver_reoffer_at.clone(),
             sites: sites.as_ref().map(|run| run.dispatch.clone()),
             prediction: prediction.as_ref().map(|run| run.dispatch.clone()),
+            conditional_event_custody: policy.is_some(),
         },
         started,
         clock,
@@ -356,6 +357,7 @@ pub(super) struct Source {
     receiver_reoffer_at: Arc<AtomicU64>,
     sites: Option<site_arrivals::Dispatch>,
     prediction: Option<source_prediction::Dispatch>,
+    conditional_event_custody: bool,
 }
 
 impl derived::Input for Work {
@@ -492,7 +494,7 @@ impl derived::Track for Source {
 
     fn admitted_batch(&self, products: &[ProductEnvelope]) {
         if let Some(prediction) = &self.prediction {
-            source_prediction::offer(prediction, products);
+            source_prediction::offer(prediction, products, self.conditional_event_custody);
         }
     }
 

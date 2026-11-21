@@ -4451,7 +4451,7 @@ async fn authored_regional_source_run(
             )
         })
         .transpose()?;
-    let policy_evidence = verify_conditional_policy_trajectory(root.path(), source)?;
+    let policy_evidence = verify_conditional_policy_trajectory(root.path(), source, &rows)?;
     println!(
         "{}",
         json!({
@@ -4477,6 +4477,7 @@ async fn authored_regional_source_run(
 fn verify_conditional_policy_trajectory(
     root: &Path,
     source: &Value,
+    source_rows: &[Value],
 ) -> Result<Value, Box<dyn Error>> {
     use eew_protocol::ProductEnvelope;
     use std::collections::BTreeMap;
@@ -4523,6 +4524,18 @@ fn verify_conditional_policy_trajectory(
             }
         }
     }
+    let mut original_events = BTreeMap::new();
+    for (index, row) in source_rows.iter().enumerate() {
+        for raw in row["products"].as_array().into_iter().flatten() {
+            let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
+            let pin = eewd::source_event::envelope_pin(&product)?;
+            original_events.insert(pin.sha256.ok_or("event digest")?, (index, product));
+        }
+    }
+    assert_eq!(
+        source["predictions"]["processing"]["unmatched_event_revisions"],
+        0
+    );
     let mut paired = 0_u64;
     let mut magnitude_refusals = 0;
     for row in policy_rows {
@@ -4540,6 +4553,26 @@ fn verify_conditional_policy_trajectory(
             let source_digest = content["source_envelope_sha256"]
                 .as_str()
                 .ok_or("source hash")?;
+            let [_, _, source_pin, hypothesis_pin] = product.lineage.as_slice() else {
+                return Err("conditional assessment is missing event emission pins".into());
+            };
+            let source_hash = source_pin.sha256.ok_or("missing original source pin")?;
+            let hypothesis_hash = hypothesis_pin
+                .sha256
+                .ok_or("missing original hypothesis pin")?;
+            let (source_index, source_original) = &original_events[&source_hash];
+            let (hypothesis_index, hypothesis_original) = &original_events[&hypothesis_hash];
+            assert_eq!(source_hash.to_hex(), source_digest);
+            assert_eq!(source_index, hypothesis_index);
+            assert_eq!(
+                *source_pin,
+                eewd::source_event::envelope_pin(source_original)?
+            );
+            assert_eq!(
+                *hypothesis_pin,
+                eewd::source_event::envelope_pin(hypothesis_original)?
+            );
+            eewd::source_event::match_revision(source_original, hypothesis_original)?;
             assert_eq!(field.payload["measure"]["measure"], "pga");
             assert!(
                 arrival.payload["sources"]

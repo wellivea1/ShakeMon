@@ -36,6 +36,10 @@ pub const CONDITIONAL_SOURCE_DECLARATION_SCHEMA: &str =
     "eew.development-regional.conditional-source-policy/1";
 pub const CONDITIONAL_SOURCE_CUT_SCHEMA: &str =
     "eew.development-regional.conditional-source-policy-cut/1";
+pub const CONDITIONAL_SOURCE_EVENT_DECLARATION_SCHEMA: &str =
+    "eew.development-regional.conditional-source-policy/2";
+pub const CONDITIONAL_SOURCE_EVENT_CUT_SCHEMA: &str =
+    "eew.development-regional.conditional-source-policy-cut/2";
 pub const CONDITIONAL_SOURCE_CONTROL_SCHEMA: &str =
     "eew.regional-conditional-source-policy-control/1";
 

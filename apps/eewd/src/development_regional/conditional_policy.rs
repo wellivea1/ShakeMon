@@ -17,6 +17,7 @@ use eew_protocol::{
 use serde_json::{Value, json};
 
 use super::{AuthorityClock, conditional_decisions, derived, hash};
+use crate::source_event;
 
 const CONFIG_NAME: &str = "regional-conditional-source-policy.json";
 const JOURNAL_NAME: &str = "regional-conditional-source-policy.journal";
@@ -28,8 +29,14 @@ pub(super) struct Configuration {
 }
 
 #[derive(Clone)]
+pub(super) struct ForecastParent {
+    forecast: ProductEnvelope,
+    event: Arc<source_event::Emission>,
+}
+
+#[derive(Clone)]
 pub(super) enum Work {
-    Forecasts(Vec<ProductEnvelope>),
+    Forecasts(Vec<ForecastParent>),
     Arrivals(Option<Box<ProductEnvelope>>),
     ParentClosed,
 }
@@ -37,7 +44,12 @@ pub(super) enum Work {
 impl derived::Input for Work {
     fn accounted_bytes(&self) -> Result<usize> {
         match self {
-            Self::Forecasts(heads) => derived::product_bytes(heads),
+            Self::Forecasts(heads) => heads.iter().try_fold(0_usize, |bytes, head| {
+                Ok(bytes
+                    .saturating_add(serde_json::to_vec(&head.forecast)?.len())
+                    .saturating_add(serde_json::to_vec(&head.event.source)?.len())
+                    .saturating_add(serde_json::to_vec(&head.event.hypothesis)?.len()))
+            }),
             Self::Arrivals(Some(head)) => {
                 derived::product_bytes(std::slice::from_ref(head.as_ref()))
             }
@@ -54,12 +66,22 @@ pub(super) struct Parents {
 }
 
 impl Parents {
-    pub(super) fn forecasts(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {
+    pub(super) fn forecasts(
+        &self,
+        heads: &BTreeMap<OpaqueId, ProductEnvelope>,
+        originals: &BTreeMap<OpaqueId, (Revision, Arc<source_event::Emission>)>,
+    ) {
         self.dispatch.offer(Work::Forecasts(
             heads
                 .values()
                 .filter(|head| head.payload["measure"] == self.measure)
-                .cloned()
+                .filter_map(|head| {
+                    let (revision, event) = originals.get(&head.product_id)?;
+                    (*revision == head.revision).then(|| ForecastParent {
+                        forecast: head.clone(),
+                        event: event.clone(),
+                    })
+                })
                 .collect(),
         ));
     }
@@ -170,7 +192,7 @@ pub(super) fn start(
 pub(super) struct Assessments {
     policy: HostSourcePolicy,
     producer: ProducerIdentity,
-    forecasts: Vec<ProductEnvelope>,
+    forecasts: Vec<ForecastParent>,
     arrivals: Option<Box<ProductEnvelope>>,
     evaluated: BTreeMap<OpaqueId, (Revision, Revision)>,
     heads: BTreeMap<OpaqueId, ProductEnvelope>,
@@ -201,14 +223,14 @@ impl derived::Track for Assessments {
         let reading = clock.now()?;
         let utc = ProtocolTimestamp::from_utc(reading.utc.utc());
         self.evaluated
-            .retain(|id, _| self.forecasts.iter().any(|f| f.product_id == *id));
+            .retain(|id, _| self.forecasts.iter().any(|f| f.forecast.product_id == *id));
         let mut output = Vec::new();
         let old = std::mem::take(&mut self.heads);
         for (id, current) in old {
             let still_selected = self.arrivals.as_ref().is_some_and(|arrival| {
                 self.forecasts.iter().any(|f| {
-                    f.product_id == id
-                        && self.evaluated.get(&id) == Some(&(f.revision, arrival.revision))
+                    f.forecast.product_id == id
+                        && self.evaluated.get(&id) == Some(&(f.forecast.revision, arrival.revision))
                 })
             });
             let live = Self::publication_expiry(&current, &[])?
@@ -229,7 +251,7 @@ impl derived::Track for Assessments {
             }
         }
         if let Some(arrivals) = &self.arrivals {
-            for forecast in &self.forecasts {
+            for ForecastParent { forecast, event } in &self.forecasts {
                 let version = (forecast.revision, arrivals.revision);
                 if self.evaluated.get(&forecast.product_id) == Some(&version) {
                     continue;
@@ -280,6 +302,8 @@ impl derived::Track for Assessments {
                     lineage: vec![
                         parent(forecast, assessment.forecast_envelope_sha256),
                         parent(arrivals, assessment.arrival_envelope_sha256),
+                        source_event::envelope_pin(&event.source)?,
+                        source_event::envelope_pin(&event.hypothesis)?,
                     ],
                     producer: self.producer.clone(),
                     status_reason: expiry
@@ -311,7 +335,7 @@ impl derived::Track for Assessments {
     fn admitted_batch(&self, products: &[ProductEnvelope]) {
         let mut changes = BTreeMap::new();
         for product in products {
-            let [forecast, _] = product.lineage.as_slice() else {
+            let [forecast, _, _, _] = product.lineage.as_slice() else {
                 self.decisions
                     .status
                     .fail("conditional decision assessment parent pins differ");
@@ -321,7 +345,7 @@ impl derived::Track for Assessments {
                 let parent = self
                     .forecasts
                     .iter()
-                    .find(|item| item.product_id == forecast.id);
+                    .find(|item| item.forecast.product_id == forecast.id);
                 let Some((forecast, arrivals)) = parent.zip(self.arrivals.as_ref()) else {
                     self.decisions
                         .status
@@ -329,8 +353,9 @@ impl derived::Track for Assessments {
                     return;
                 };
                 Some(Box::new(conditional_decisions::Parents {
-                    forecast: forecast.clone(),
+                    forecast: forecast.forecast.clone(),
                     arrivals: arrivals.as_ref().clone(),
+                    event: forecast.event.clone(),
                 }))
             } else {
                 None

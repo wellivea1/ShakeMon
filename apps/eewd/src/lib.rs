@@ -12,6 +12,7 @@ pub mod recorded_regional;
 pub mod regional_policy_publication;
 pub mod regional_station;
 pub mod rt0_logging;
+pub mod source_event;
 
 /// Content identity of the executable producing durable decision revisions.
 pub fn current_binary_hash() -> anyhow::Result<eew_domain::ContentHash> {
