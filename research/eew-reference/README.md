@@ -330,6 +330,69 @@ separately merged execution binding, and an outside-Git no-clobber output.
 
 ## Gates
 
+### Prospective WT-6 scorecard
+
+Use the scorecard to count zero or negative warning times for one frozen,
+registered prospective run. Supply the four original files and the SHA-256
+identities retained by the reviewers. Keep scope, run, outcomes, and the fresh
+output path outside Git worktrees. The registration may live in the project’s
+private registration directory.
+
+```bash
+uv run --offline --locked python -m eew_reference.prospective_scorecard \
+  --registration /absolute/private/registration.json --registration-sha256 "$registration_pin" \
+  --scope /absolute/run/scope.json --scope-sha256 "$scope_pin" \
+  --run /absolute/run/sealed-run.json --run-sha256 "$run_pin" \
+  --outcomes /absolute/adjudication/outcomes.json --outcomes-sha256 "$outcomes_pin" \
+  --output /absolute/report/new-wt6-scorecard.json
+```
+
+| Input | What it binds |
+| --- | --- |
+| `eew.gate-registration/1` | Frozen WT-6 class S registration for the prospective-only `eew-prospective-wt6` v1 workflow. The two registered slice IDs are `all_evaluated_sites` and `opportunity_conditioned_sites`. |
+| `eew.prospective-wt6-scope/1` | The registration's corpus manifest digest pins the exposure, monitored site roster, threshold, oracle, clock assessment and uncertainty bound, matching margins, capture activation, provider/station inventory, and separate custody identities. |
+| `eew.prospective-wt6-run/1` | The run custodian seals the candidate identities, registration and scope pins, complete monitor evidence for each enrolled site, and observed reference-client presentations. |
+| `eew.prospective-wt6-outcomes/1` | The outcome adjudicator binds the registration and exact sealed run. The outcome census includes one case per independently adjudicated event and enrolled site. First outcome access follows the run seal. |
+
+All timing records retain an observation role, evidence class, clock assessment
+digest, original clock ID and nanosecond stamp, UTC offset, total uncertainty,
+and source digest. Presentations require `observed_client_presentation`.
+Adjudication uses `adjudicated_event_origin`, `observed_site_threshold`, and,
+when available, `recorded_packet_availability` under the registered oracle.
+The registered clock assessment must cover those conversions. The command
+rejects unknown or mixed provenance, authored timing, ambiguous match windows,
+and incomplete monitoring or site census before counting. This profile
+requires uninterrupted coverage of every registered site across the exposure.
+It accepts up to 64 sites, 4,096 presentations, and 4,096 event/site outcomes.
+
+The scorecard associates presentations by site and the frozen margins around
+independently adjudicated origin time. It uses the first observed presentation
+for measured lead time. It reports threshold opportunities, measured
+nonpositive and positive leads, sign-uncertain cases, and cases without an
+observed presentation. The definite-sign denominator includes every measured
+positive and nonpositive lead. The opportunity-conditioned slice requires
+the entire oracle-lead interval to be at least three seconds. Cases without
+enough evidence for that condition retain their disposition in the detailed
+output. Presentations outside adjudicated windows have a separate count.
+
+Reviewers supply the identity of the canonical registration committed before
+access, independently retain the other file identities, and verify the original
+activation, inventory, monitor evidence, clock assessment, oracle and
+adjudication before scoring. The command verifies the four pinned files and
+their chain of custody declarations. Referenced observations and claims of
+real field operation require that separate review. The result records a
+sentinel comparison in `eew.prospective-wt6-scorecard/1`. A formal gate result,
+public qualification and false-alert rates each require their own evidence.
+
+For a controlled exercise, set `controlled_fixture` to true in scope, run,
+and outcomes and add `--exercise`. Output carries
+`synthetic_fault_injection` and `exercise_counts`. The CLI tests contain the
+exact four document shapes and an example with a late presentation, an
+uncertain lead sign, and a missing presentation. Run them with
+`uv run --offline --locked --all-extras pytest tests/test_prospective_scorecard.py`.
+
+### Reference quality checks
+
 The automated reference-quality environment pins CPython 3.14.7 in
 `.python-version`, uv 0.11.17 in CI, and every package artifact in `uv.lock`.
 Populate that exact environment once while network access is available:

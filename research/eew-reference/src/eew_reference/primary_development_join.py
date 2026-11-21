@@ -292,6 +292,10 @@ def _read(path: Path, expected: str, maximum: int) -> bytes:
 
 
 def _read_json(path: Path, expected: str, maximum: int) -> JsonObject:
+    return _parse_artifact(_read(path, expected, maximum))
+
+
+def _parse_artifact(data: bytes) -> JsonObject:
     def unique_object(pairs: list[tuple[str, Any]]) -> JsonObject:
         result: JsonObject = {}
         for name, value in pairs:
@@ -301,7 +305,7 @@ def _read_json(path: Path, expected: str, maximum: int) -> JsonObject:
         return result
 
     return _object(
-        json.loads(_read(path, expected, maximum), object_pairs_hook=unique_object),
+        json.loads(data, object_pairs_hook=unique_object),
         "artifact",
     )
 
