@@ -110,6 +110,20 @@ dependencies and development dependencies for the selected workspace. The output
 directory must exist and each filename must be new.
 [CycloneDX 1.6 JSON specification](https://cyclonedx.org/docs/1.6/json/).
 
+Use uv 0.11.17 and the Python interpreter pinned in the reference workspace to
+generate its locked offline research dependency inventory.
+
+```sh
+cargo xtask provenance python-sbom --output target/python-reference.cdx.json
+```
+
+The CycloneDX 1.5 output preserves uv’s dependency graph across all extras and
+groups, records the original `uv.lock` and `pyproject.toml` digests, and lists
+the locked URLs and expected SHA-256 values for wheels and source distributions.
+The export uses the lock metadata without downloading distributions. Python
+build-isolation dependencies and license review remain outside this inventory.
+[uv export documentation](https://docs.astral.sh/uv/concepts/projects/export/).
+
 Retain the exact source revision and output digests with the review. A complete
-release review still requires artifact-specific inventories, Python and other
+release review still requires artifact-specific inventories, other release
 inputs, notice and source obligations, and signed provenance.

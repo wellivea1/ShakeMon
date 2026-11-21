@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -10,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{
     CargoLock, CargoMetadata, CargoPackage, TaskError, cargo_metadata, sha256_bytes, slash_path,
-    validate_sha256,
+    validate_sha256, write_sbom_new,
 };
 
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -54,7 +53,7 @@ pub(super) fn run(
     let manifest = relative_path(&root, &workspace.join("Cargo.toml"))?;
     let lock_path = relative_path(&root, &lock_path)?;
     let sbom = cyclonedx(&root, &manifest, &lock_path, &lock_bytes, lock, &metadata)?;
-    write_new(&root.join(output), &sbom)
+    write_sbom_new(&root.join(output), &sbom)
 }
 
 fn cyclonedx(
@@ -251,26 +250,6 @@ fn read(path: &Path) -> Result<Vec<u8>, TaskError> {
     fs::read(path).map_err(|source| error(format!("could not read {}: {source}", path.display())))
 }
 
-fn write_new(path: &Path, sbom: &Value) -> Result<(), TaskError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| error("SBOM output must be a file"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|source| error(format!("could not stage {}: {source}", path.display())))?;
-    serde_json::to_writer_pretty(&mut temp, sbom)
-        .map_err(|source| error(format!("could not encode SBOM: {source}")))?;
-    temp.write_all(b"\n")
-        .and_then(|()| temp.as_file().sync_all())
-        .map_err(|source| error(format!("could not write {}: {source}", path.display())))?;
-    temp.persist_noclobber(path).map_err(|source| {
-        error(format!(
-            "could not create SBOM {}: {source}",
-            path.display()
-        ))
-    })?;
-    Ok(())
-}
-
 fn error(message: impl Into<String>) -> TaskError {
     TaskError::Provenance(message.into())
 }
@@ -279,7 +258,7 @@ fn error(message: impl Into<String>) -> TaskError {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{CRATES_IO, WORKSPACE_REF, canonicalize, cyclonedx, write_new};
+    use super::{CRATES_IO, WORKSPACE_REF, canonicalize, cyclonedx, write_sbom_new};
     use crate::provenance::{CargoLock, CargoMetadata};
     use serde_json::json;
     use std::{fs, path::Path};
@@ -405,8 +384,8 @@ checksum = "{checksum}"
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("locked.cdx.json");
         let first = json!({"version": 1});
-        write_new(&path, &first).unwrap();
-        assert!(write_new(&path, &json!({"version": 2})).is_err());
+        write_sbom_new(&path, &first).unwrap();
+        assert!(write_sbom_new(&path, &json!({"version": 2})).is_err());
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap(),
             first

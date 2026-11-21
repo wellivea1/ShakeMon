@@ -15,6 +15,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::TaskError;
 
 mod cargo_sbom;
+mod python_sbom;
 
 const CURATED_SCHEMA: &str = "eew.provenance-curated-records/1";
 const INVENTORY_SCHEMA: &str = "eew.provenance-inventory/2";
@@ -26,7 +27,7 @@ const INVENTORY_SCOPE: &str = "GPL-3.0-only project workspace, locked Rust and P
 const PYPI_REGISTRY: &str = "https://pypi.org/simple";
 const PYPI_FILE_PREFIX: &str = "https://files.pythonhosted.org/packages/";
 const MAX_PYTHON_LOCK_PACKAGES: usize = 256;
-const MAX_PYTHON_SDIST_SIZE_BYTES: u64 = 1_073_741_824;
+const MAX_PYTHON_ARTIFACT_SIZE_BYTES: u64 = 1_073_741_824;
 
 pub(crate) fn run(
     root: &Path,
@@ -35,6 +36,9 @@ pub(crate) fn run(
     let first = arguments.next();
     if first.as_deref() == Some(OsStr::new("cargo-sbom")) {
         return cargo_sbom::run(root, arguments);
+    }
+    if first.as_deref() == Some(OsStr::new("python-sbom")) {
+        return python_sbom::run(root, arguments);
     }
     let output_argument = match (first, arguments.next(), arguments.next()) {
         (Some(flag), Some(path), None) if flag == OsStr::new("--output") => PathBuf::from(path),
@@ -82,13 +86,7 @@ pub(crate) fn run(
             python_lock_path.display()
         ))
     })?;
-    let python_lock: UvLock =
-        toml::from_str(std::str::from_utf8(&python_lock_bytes).map_err(|source| {
-            TaskError::Provenance(format!("{PYTHON_LOCK_PATH} is not valid UTF-8: {source}"))
-        })?)
-        .map_err(|source| {
-            TaskError::Provenance(format!("could not parse {PYTHON_LOCK_PATH}: {source}"))
-        })?;
+    let python_lock = UvLock::parse(&python_lock_bytes)?;
     let metadata = cargo_metadata(root, &[])?;
     let generated_at_utc = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -433,10 +431,7 @@ fn cargo_records(
     Ok(records)
 }
 
-fn python_records(
-    lock: &UvLock,
-    observed_at_utc: &str,
-) -> Result<Vec<ProvenanceRecord>, TaskError> {
+fn python_registry_packages(lock: &UvLock) -> Result<Vec<&UvLockPackage>, TaskError> {
     if lock.version != 1 || lock.revision != 3 {
         return Err(TaskError::Provenance(format!(
             "unsupported {PYTHON_LOCK_PATH} format: version {}, revision {}",
@@ -457,7 +452,7 @@ fn python_records(
     }
 
     let mut editable_workspace_packages = 0_usize;
-    let mut records = Vec::new();
+    let mut registry = Vec::new();
     for package in &lock.package {
         match (
             package.source.registry.as_deref(),
@@ -465,9 +460,10 @@ fn python_records(
         ) {
             (None, Some(".")) if package.name == "eew-reference" => {
                 editable_workspace_packages += 1;
-                if package.sdist.is_some() {
+                if package.sdist.is_some() || !package.wheels.is_empty() {
                     return Err(TaskError::Provenance(
-                        "the editable eew-reference package must not declare an sdist".to_owned(),
+                        "the editable eew-reference package must not declare distribution archives"
+                            .to_owned(),
                     ));
                 }
                 continue;
@@ -494,32 +490,25 @@ fn python_records(
                 package.name
             )));
         }
-        let sdist = package.sdist.as_ref().ok_or_else(|| {
-            TaskError::Provenance(format!(
-                "{PYTHON_LOCK_PATH} package `{}@{}` has no source distribution",
-                package.name, package.version
-            ))
-        })?;
-        if !sdist.url.starts_with(PYPI_FILE_PREFIX) {
-            return Err(TaskError::Provenance(format!(
-                "{PYTHON_LOCK_PATH} package `{}@{}` has an unsupported sdist URL `{}`",
-                package.name, package.version, sdist.url
-            )));
-        }
-        if sdist.size == 0 || sdist.size > MAX_PYTHON_SDIST_SIZE_BYTES {
-            return Err(TaskError::Provenance(format!(
-                "{PYTHON_LOCK_PATH} package `{}@{}` has invalid sdist size {}",
-                package.name, package.version, sdist.size
-            )));
-        }
+        registry.push(package);
+    }
+    if editable_workspace_packages != 1 {
+        return Err(TaskError::Provenance(format!(
+            "{PYTHON_LOCK_PATH} must contain exactly one editable eew-reference package; found {editable_workspace_packages}"
+        )));
+    }
+    Ok(registry)
+}
+
+fn python_records(
+    lock: &UvLock,
+    observed_at_utc: &str,
+) -> Result<Vec<ProvenanceRecord>, TaskError> {
+    let mut records = Vec::new();
+    for package in python_registry_packages(lock)? {
+        let sdist = package.source_distribution()?;
         let record_id = format!("python-pypi:{}@{}", package.name, package.version);
-        let checksum = sdist.hash.strip_prefix("sha256:").ok_or_else(|| {
-            TaskError::Provenance(format!(
-                "{PYTHON_LOCK_PATH} package `{}@{}` has a non-SHA-256 sdist hash",
-                package.name, package.version
-            ))
-        })?;
-        validate_sha256(&record_id, "package_checksum_sha256", checksum)?;
+        let checksum = sdist.validated_sha256(&record_id, "source distribution")?;
 
         records.push(ProvenanceRecord {
             id: record_id,
@@ -561,11 +550,6 @@ fn python_records(
         });
     }
 
-    if editable_workspace_packages != 1 {
-        return Err(TaskError::Provenance(format!(
-            "{PYTHON_LOCK_PATH} must contain exactly one editable eew-reference package; found {editable_workspace_packages}"
-        )));
-    }
     Ok(records)
 }
 
@@ -907,6 +891,27 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+fn write_sbom_new(path: &Path, sbom: &serde_json::Value) -> Result<(), TaskError> {
+    let format_error = TaskError::Provenance;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format_error("SBOM output must be a file".to_owned()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|source| format_error(format!("could not stage {}: {source}", path.display())))?;
+    serde_json::to_writer_pretty(&mut temp, sbom)
+        .map_err(|source| format_error(format!("could not encode SBOM: {source}")))?;
+    temp.write_all(b"\n")
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(|source| format_error(format!("could not write {}: {source}", path.display())))?;
+    temp.persist_noclobber(path).map_err(|source| {
+        format_error(format!(
+            "could not create SBOM {}: {source}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
 fn write_new_atomically(path: &Path, contents: &[u8]) -> Result<(), TaskError> {
     if path.exists() {
         return Err(TaskError::Provenance(format!(
@@ -1057,12 +1062,36 @@ struct UvLock {
     package: Vec<UvLockPackage>,
 }
 
+impl UvLock {
+    fn parse(bytes: &[u8]) -> Result<Self, TaskError> {
+        let text = std::str::from_utf8(bytes).map_err(|source| {
+            TaskError::Provenance(format!("{PYTHON_LOCK_PATH} is not valid UTF-8: {source}"))
+        })?;
+        toml::from_str(text).map_err(|source| {
+            TaskError::Provenance(format!("could not parse {PYTHON_LOCK_PATH}: {source}"))
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct UvLockPackage {
     name: String,
     version: String,
     source: UvLockSource,
     sdist: Option<UvArtifact>,
+    #[serde(default)]
+    wheels: Vec<UvArtifact>,
+}
+
+impl UvLockPackage {
+    fn source_distribution(&self) -> Result<&UvArtifact, TaskError> {
+        self.sdist.as_ref().ok_or_else(|| {
+            TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{}@{}` has no source distribution",
+                self.name, self.version
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1077,6 +1106,30 @@ struct UvArtifact {
     url: String,
     hash: String,
     size: u64,
+}
+
+impl UvArtifact {
+    fn validated_sha256(&self, package: &str, kind: &str) -> Result<&str, TaskError> {
+        if !self.url.starts_with(PYPI_FILE_PREFIX) || self.url.len() == PYPI_FILE_PREFIX.len() {
+            return Err(TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{package}` has unsupported {kind} URL `{}`",
+                self.url
+            )));
+        }
+        if self.size == 0 || self.size > MAX_PYTHON_ARTIFACT_SIZE_BYTES {
+            return Err(TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{package}` has invalid {kind} size {}",
+                self.size
+            )));
+        }
+        let checksum = self.hash.strip_prefix("sha256:").ok_or_else(|| {
+            TaskError::Provenance(format!(
+                "{PYTHON_LOCK_PATH} package `{package}` has a non-SHA-256 {kind} hash"
+            ))
+        })?;
+        validate_sha256(package, kind, checksum)?;
+        Ok(checksum)
+    }
 }
 
 #[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -1285,7 +1338,7 @@ mod tests {
         assert!(python_records(&invalid_hash, "2026-08-26T00:00:00Z").is_err());
     }
 
-    fn sample_uv_lock() -> UvLock {
+    pub(super) fn sample_uv_lock() -> UvLock {
         UvLock {
             version: 1,
             revision: 3,
@@ -1304,6 +1357,7 @@ mod tests {
                         hash: format!("sha256:{}", "a".repeat(64)),
                         size: 42,
                     }),
+                    wheels: Vec::new(),
                 },
                 UvLockPackage {
                     name: "eew-reference".to_owned(),
@@ -1313,6 +1367,7 @@ mod tests {
                         editable: Some(".".to_owned()),
                     },
                     sdist: None,
+                    wheels: Vec::new(),
                 },
             ],
         }
