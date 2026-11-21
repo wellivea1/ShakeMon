@@ -108,12 +108,14 @@ anchors, not signatures. Windows directory/power-loss qualification remains open
 Append `--warning-review CASE.json --warning-review-sha256 CASE_SHA256` to
 `decision inspect` to compare a threshold crossing, the earliest availability
 under a declared oracle and, when available, the first qualifying client
-presentation. The case is an independently prepared, hash-pinned input. The
-command checks its decision scope and reports the submitted inputs alongside
-the derived intervals.
+presentation or continuous observation without a presentation. The case is an
+independently prepared, hash-pinned input. The command checks its decision scope
+and reports the submitted inputs alongside the derived intervals.
 
-The case format is `eew.warning-opportunity-case/1`. All digests are lowercase
-hex SHA-256. The file has a 64 KiB limit.
+Use `eew.warning-opportunity-case/1` for presentation timing. Version
+`eew.warning-opportunity-case/2` accepts `client_no_action_observation` in
+place of `first_action`. Set `first_action` to null in that case. All digests
+are lowercase hex SHA-256. The file has a 64 KiB limit.
 
 | Fields | Meaning |
 | --- | --- |
@@ -124,6 +126,7 @@ hex SHA-256. The file has a 64 KiB limit.
 | `threshold_crossing` | Timing object, or null when unavailable |
 | `oracle` | A `rule_id`, `registration_sha256` and `availability` timing object, or null when unavailable |
 | `first_action` | A `decision_commit_sequence`, its exact `decision_commit_sha256`, the `decision_evaluation_sha256` and a `presentation` timing object, or null when unavailable |
+| `client_no_action_observation` | Version /2 only. A single client observation for the named site, threshold and event window, described below. |
 
 Each timing object carries `basis`, `source_sha256`, `clock_identity_sha256`,
 integer `original_nanos` and optional `utc_alignment`. The alignment carries
@@ -148,17 +151,32 @@ A decision timestamp supplies no client presentation.
 `process_monotonic` readings can be retained as inputs and yield no qualified
 interval for comparison.
 
+For `client_no_action_observation`, submit the `observed_client_no_action`
+basis, the monitored `client_identity_sha256`, the trace's `source_sha256`,
+one `clock_identity_sha256`, its `original_interval_nanos` as two ordered
+endpoints, `utc_alignment` and `continuity` (`continuous` or `incomplete`).
+Use `continuous` only when the referenced trace establishes that an independent
+observer continuously monitored this client's presentation for the named case
+and saw no qualifying action. If the observer has a gap, use `incomplete`.
+The same alignment and uncertainty bound apply to both endpoints. The latest
+possible observation start must fall at or before the event window start, and
+the earliest possible observation end must reach the latest possible threshold
+crossing. The inspected history must be fully acknowledged and its evidence
+class must match the case as `prospective` or `captured_latency_replay`.
+
 An oracle whose upper lead bound is zero or negative offers no advance warning
 under that rule. A strictly positive interval below three seconds remains a
 separate outcome. An avoidable processing or delivery delay requires at least
 three seconds at the lower oracle bound and less than three seconds at the upper
 actual lead bound. An independently observed action that meets the target remains
-visible even when it beats the oracle. Missing measurements, uncertain boundary
-ordering or mismatched action evidence leave the applicable verdict unresolved.
-This comparison does not assign fault to a particular software stage or infer a
-miss from a missing presentation. The caller retains custody of the referenced
-oracle, threshold, clock and presentation artifacts. The inspection verifies no
-field qualification or prospective metric eligibility.
+visible even when it beats the oracle. With a complete no-action observation
+and at least three seconds at the lower oracle bound, the review reports no
+client action despite the declared opportunity. Actual lead remains unavailable.
+Missing measurements, uncertain boundary ordering and incomplete coverage leave
+the applicable verdict unresolved. Stage attribution and field qualification
+require additional evidence. The caller retains custody of the referenced
+oracle, threshold, clock and client observation artifacts. The review records the
+case's declared evidence class and leaves prospective metric eligibility disabled.
 
 ## Verify referenced artifact bytes
 

@@ -1,4 +1,4 @@
-//! Offline site timing interpretation of an independently submitted oracle case.
+//! Offline site timing interpretation of independently submitted observations.
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::decision::BackendDecisionSnapshot;
@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
 const CASE_SCHEMA: &str = "eew.warning-opportunity-case/1";
+const COVERAGE_CASE_SCHEMA: &str = "eew.warning-opportunity-case/2";
 const MAX_CASE_BYTES: u64 = 64 * 1024;
 const REQUIRED_LEAD_NANOS: i64 = 3_000_000_000;
 
@@ -29,6 +30,8 @@ struct Case {
     threshold_crossing: Option<Timing>,
     oracle: Option<Oracle>,
     first_action: Option<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_no_action_observation: Option<NoActionObservation>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -48,6 +51,25 @@ struct Oracle {
     availability: Option<Timing>,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NoActionObservation {
+    basis: Basis,
+    client_identity_sha256: Sha256Hex,
+    source_sha256: Sha256Hex,
+    clock_identity_sha256: Sha256Hex,
+    original_interval_nanos: [i64; 2],
+    utc_alignment: Option<UtcAlignment>,
+    continuity: ObservationContinuity,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ObservationContinuity {
+    Continuous,
+    Incomplete,
+}
+
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Basis {
@@ -55,6 +77,7 @@ enum Basis {
     RecordedPacketAvailability,
     CaptureFittedPacketAvailability,
     ObservedClientPresentation,
+    ObservedClientNoAction,
     NominalSArrival,
     AuthoredReplay,
     UnqualifiedUtc,
@@ -90,19 +113,83 @@ impl Timing {
         if self.basis != expected {
             return None;
         }
-        let alignment = self.utc_alignment.as_ref()?;
-        let nominal = self
-            .original_nanos
-            .checked_add(alignment.utc_minus_original_nanos)?;
-        let radius = i64::try_from(alignment.total_uncertainty_nanos).ok()?;
+        let aligned = self.utc_alignment.as_ref()?.align(self.original_nanos)?;
+        (aligned.lower_nanos >= window[0].unix_nanos()
+            && aligned.upper_nanos <= window[1].unix_nanos())
+        .then_some(aligned)
+    }
+}
+
+impl UtcAlignment {
+    fn align(&self, original_nanos: i64) -> Option<Interval> {
+        let nominal = original_nanos.checked_add(self.utc_minus_original_nanos)?;
+        let radius = i64::try_from(self.total_uncertainty_nanos).ok()?;
         let lower_nanos = nominal.checked_sub(radius)?;
         let upper_nanos = nominal.checked_add(radius)?;
-        (lower_nanos >= window[0].unix_nanos() && upper_nanos <= window[1].unix_nanos()).then_some(
-            Interval {
-                lower_nanos,
-                upper_nanos,
-            },
-        )
+        UtcTimestamp::from_unix_nanos(lower_nanos).ok()?;
+        UtcTimestamp::from_unix_nanos(upper_nanos).ok()?;
+        Some(Interval {
+            lower_nanos,
+            upper_nanos,
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum NoActionCoverage {
+    DecisionScopeUnqualified,
+    SiteThresholdUnqualified,
+    ObservationIncomplete,
+    ObservationBasisUnqualified,
+    ObservationClockUnqualified,
+    ObservationDoesNotCoverWindow {
+        start_utc: Interval,
+        end_utc: Interval,
+    },
+    CompleteThroughThreshold {
+        start_utc: Interval,
+        end_utc: Interval,
+    },
+}
+
+impl NoActionObservation {
+    fn assess(
+        &self,
+        client_scope_qualified: bool,
+        event_start: UtcTimestamp,
+        threshold: Option<Interval>,
+    ) -> NoActionCoverage {
+        if !client_scope_qualified {
+            return NoActionCoverage::DecisionScopeUnqualified;
+        }
+        let Some(threshold) = threshold else {
+            return NoActionCoverage::SiteThresholdUnqualified;
+        };
+        if self.continuity != ObservationContinuity::Continuous {
+            return NoActionCoverage::ObservationIncomplete;
+        }
+        if self.basis != Basis::ObservedClientNoAction {
+            return NoActionCoverage::ObservationBasisUnqualified;
+        }
+        let [start, end] = self.original_interval_nanos;
+        if start >= end {
+            return NoActionCoverage::ObservationClockUnqualified;
+        }
+        let Some((start_utc, end_utc)) = self
+            .utc_alignment
+            .as_ref()
+            .and_then(|alignment| alignment.align(start).zip(alignment.align(end)))
+        else {
+            return NoActionCoverage::ObservationClockUnqualified;
+        };
+        if start_utc.upper_nanos <= event_start.unix_nanos()
+            && end_utc.lower_nanos >= threshold.upper_nanos
+        {
+            NoActionCoverage::CompleteThroughThreshold { start_utc, end_utc }
+        } else {
+            NoActionCoverage::ObservationDoesNotCoverWindow { start_utc, end_utc }
+        }
     }
 }
 
@@ -120,6 +207,7 @@ enum Verdict {
     NoAdvanceWarningUnderOracle,
     OpportunityBelowRequiredLead,
     AvoidableProcessingOrDeliveryDelay,
+    NoClientActionDespiteOracleOpportunity,
     TimelyAction,
     InsufficientEvidence,
 }
@@ -131,6 +219,9 @@ impl Verdict {
             Self::OpportunityBelowRequiredLead => "oracle opportunity below the required lead",
             Self::AvoidableProcessingOrDeliveryDelay => {
                 "avoidable processing or delivery delay under the declared oracle"
+            }
+            Self::NoClientActionDespiteOracleOpportunity => {
+                "the declared client observation covers the threshold with no action despite oracle opportunity"
             }
             Self::TimelyAction => "observed client action met the required lead",
             Self::InsufficientEvidence => "insufficient timing evidence",
@@ -145,6 +236,7 @@ enum Inconclusive {
     SiteThresholdUnavailableOrUnqualified,
     OracleAvailabilityUnavailableOrUnqualified,
     ClientPresentationUnavailableOrUnqualified,
+    ClientNoActionCoverageUnavailableOrUnqualified,
     TimingUncertaintyOverlapsBoundary,
 }
 
@@ -154,15 +246,18 @@ struct Assessment {
     insufficient_reason: Option<Inconclusive>,
     oracle_opportunity: Option<Interval>,
     actual_lead: Option<Interval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_no_action_coverage: Option<NoActionCoverage>,
 }
 
-fn assess(case: &Case, action_bound_to_run: bool) -> Assessment {
+fn assess(case: &Case, action_bound_to_run: bool, client_scope_qualified: bool) -> Assessment {
     if case.event_reference_sha256.is_none() {
         return Assessment {
             verdict: Verdict::InsufficientEvidence,
             insufficient_reason: Some(Inconclusive::EventReferenceUnavailable),
             oracle_opportunity: None,
             actual_lead: None,
+            client_no_action_coverage: None,
         };
     }
     let window = case.event_window_utc_nanos;
@@ -194,6 +289,10 @@ fn assess(case: &Case, action_bound_to_run: bool) -> Assessment {
                 .utc_interval(Basis::ObservedClientPresentation, window)
         });
     let actual_lead = threshold.zip(actual_time).map(|(t, a)| lead(t, a));
+    let client_no_action_coverage = case
+        .client_no_action_observation
+        .as_ref()
+        .map(|observation| observation.assess(client_scope_qualified, window[0], threshold));
 
     let (verdict, insufficient_reason) = match (oracle_opportunity, actual_lead) {
         // Preserve an observed success even if the reference rule was slower.
@@ -212,6 +311,15 @@ fn assess(case: &Case, action_bound_to_run: bool) -> Assessment {
         {
             (Verdict::AvoidableProcessingOrDeliveryDelay, None)
         }
+        (Some(oracle), None)
+            if oracle.lower_nanos >= REQUIRED_LEAD_NANOS
+                && matches!(
+                    client_no_action_coverage,
+                    Some(NoActionCoverage::CompleteThroughThreshold { .. })
+                ) =>
+        {
+            (Verdict::NoClientActionDespiteOracleOpportunity, None)
+        }
         _ => {
             let reason = if threshold.is_none() {
                 Inconclusive::SiteThresholdUnavailableOrUnqualified
@@ -220,7 +328,11 @@ fn assess(case: &Case, action_bound_to_run: bool) -> Assessment {
             } else if oracle_opportunity.is_some_and(|o| o.lower_nanos >= REQUIRED_LEAD_NANOS)
                 && actual_lead.is_none()
             {
-                Inconclusive::ClientPresentationUnavailableOrUnqualified
+                if client_no_action_coverage.is_some() {
+                    Inconclusive::ClientNoActionCoverageUnavailableOrUnqualified
+                } else {
+                    Inconclusive::ClientPresentationUnavailableOrUnqualified
+                }
             } else {
                 Inconclusive::TimingUncertaintyOverlapsBoundary
             };
@@ -232,6 +344,7 @@ fn assess(case: &Case, action_bound_to_run: bool) -> Assessment {
         insufficient_reason,
         oracle_opportunity,
         actual_lead,
+        client_no_action_coverage,
     }
 }
 
@@ -268,8 +381,19 @@ pub(super) fn inspect(
     );
     let case: Case = serde_json::from_slice(&bytes).context("decode warning opportunity case")?;
     ensure!(
-        case.schema_version == CASE_SCHEMA,
+        matches!(
+            case.schema_version.as_str(),
+            CASE_SCHEMA | COVERAGE_CASE_SCHEMA
+        ),
         "unsupported warning opportunity case schema"
+    );
+    ensure!(
+        case.client_no_action_observation.is_none() || case.schema_version == COVERAGE_CASE_SCHEMA,
+        "a client no-action observation requires warning opportunity case schema /2"
+    );
+    ensure!(
+        !(case.first_action.is_some() && case.client_no_action_observation.is_some()),
+        "a warning opportunity case must choose an action or a no-action observation"
     );
     let head = snapshot.acknowledged_head();
     ensure!(
@@ -283,14 +407,16 @@ pub(super) fn inspect(
         "warning opportunity event window is empty or reversed"
     );
 
-    let action_bound_to_run = if let Some(action) = &case.first_action
-        && case.event_reference_sha256.is_some()
-        && action.decision_commit_sequence <= head.sequence
+    let client_scope_qualified = case.evidence_class == snapshot.ledger().owner().evidence_class()
         && matches!(
             case.evidence_class,
             EvidenceClass::Prospective | EvidenceClass::CapturedLatencyReplay
         )
-        && !snapshot.has_retained_unacknowledged_tail()
+        && !snapshot.has_retained_unacknowledged_tail();
+    let action_bound_to_run = if let Some(action) = &case.first_action
+        && case.event_reference_sha256.is_some()
+        && action.decision_commit_sequence <= head.sequence
+        && client_scope_qualified
     {
         let commit = DecisionLifecycleLedgerHead {
             sequence: action.decision_commit_sequence,
@@ -303,7 +429,7 @@ pub(super) fn inspect(
     } else {
         false
     };
-    let assessment = assess(&case, action_bound_to_run);
+    let assessment = assess(&case, action_bound_to_run, client_scope_qualified);
     let text = assessment.verdict.text();
     Ok((
         serde_json::json!({
@@ -372,6 +498,7 @@ mod tests {
                 decision_evaluation_sha256: pin(11),
                 presentation: time(action_seconds, Basis::ObservedClientPresentation),
             }),
+            client_no_action_observation: None,
         })
     }
 
@@ -388,7 +515,7 @@ mod tests {
             (20, 16, true, Verdict::TimelyAction),
             (14, 19, false, Verdict::InsufficientEvidence),
         ] {
-            let observed = assess(&case(oracle, action)?, bound);
+            let observed = assess(&case(oracle, action)?, bound, true);
             assert_eq!(observed.verdict, verdict);
             assert_eq!(
                 observed.oracle_opportunity.map(|lead| lead.lower_nanos),
@@ -422,7 +549,7 @@ mod tests {
             .context("oracle alignment")?
             .total_uncertainty_nanos = 40;
 
-        let outcome = assess(&case, true);
+        let outcome = assess(&case, true, true);
         assert_eq!(
             outcome.oracle_opportunity,
             Some(Interval {
@@ -454,7 +581,7 @@ mod tests {
             .and_then(|availability| availability.utc_alignment.as_mut())
             .context("oracle clock alignment")?
             .total_uncertainty_nanos = 1;
-        let assessment = assess(&near_boundary, false);
+        let assessment = assess(&near_boundary, false, true);
         assert_eq!(
             assessment.oracle_opportunity,
             Some(Interval {
@@ -473,14 +600,14 @@ mod tests {
     fn missing_nominal_authored_and_out_of_window_boundaries_cannot_imply_failure() -> Result<()> {
         let mut case = case(14, 21)?;
         case.threshold_crossing = None;
-        let observed = assess(&case, true);
+        let observed = assess(&case, true, true);
         assert_eq!(observed.verdict, Verdict::InsufficientEvidence);
         assert_eq!(
             observed.insufficient_reason,
             Some(Inconclusive::SiteThresholdUnavailableOrUnqualified)
         );
         case.threshold_crossing = Some(time(20, Basis::NominalSArrival));
-        assert_eq!(assess(&case, true).oracle_opportunity, None);
+        assert_eq!(assess(&case, true, true).oracle_opportunity, None);
         case.threshold_crossing = Some(time(20, Basis::ObservedSiteThreshold));
         for basis in [
             Basis::AuthoredReplay,
@@ -488,7 +615,7 @@ mod tests {
             Basis::UnqualifiedUtc,
         ] {
             case.first_action.as_mut().context("action")?.presentation = time(21, basis);
-            let observed = assess(&case, true);
+            let observed = assess(&case, true, true);
             assert_eq!(observed.verdict, Verdict::InsufficientEvidence);
             assert_eq!(observed.actual_lead, None);
         }
@@ -496,24 +623,27 @@ mod tests {
             time(25, Basis::ObservedClientPresentation);
         let oracle = case.oracle.as_mut().context("oracle")?;
         oracle.availability = Some(time(61, Basis::RecordedPacketAvailability));
-        assert_eq!(assess(&case, true).oracle_opportunity, None);
+        assert_eq!(assess(&case, true, true).oracle_opportunity, None);
         case.oracle.as_mut().context("oracle")?.availability =
             Some(time(14, Basis::AuthoredReplay));
-        assert_eq!(assess(&case, true).verdict, Verdict::InsufficientEvidence);
+        assert_eq!(
+            assess(&case, true, true).verdict,
+            Verdict::InsufficientEvidence
+        );
         case.oracle.as_mut().context("oracle")?.availability =
             Some(time(14, Basis::RecordedPacketAvailability));
         case.evidence_class = EvidenceClass::HistoricalScientificReplay;
-        assert_eq!(assess(&case, false).oracle_opportunity, None);
+        assert_eq!(assess(&case, false, false).oracle_opportunity, None);
         case.evidence_class = EvidenceClass::ModeledLatencyReplay;
         case.oracle.as_mut().context("oracle")?.availability =
             Some(time(20, Basis::CaptureFittedPacketAvailability));
         assert_eq!(
-            assess(&case, false).verdict,
+            assess(&case, false, false).verdict,
             Verdict::NoAdvanceWarningUnderOracle
         );
         case.event_reference_sha256 = None;
         assert_eq!(
-            assess(&case, false).insufficient_reason,
+            assess(&case, false, false).insufficient_reason,
             Some(Inconclusive::EventReferenceUnavailable)
         );
         Ok(())

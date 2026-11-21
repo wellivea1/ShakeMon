@@ -467,6 +467,11 @@ async fn warning_review_uses_pinned_case_and_acknowledged_site_without_mutation(
 
     let delayed = report(&case)?;
     assert_eq!(delayed["acknowledged_site_evaluation_matches"], true);
+    assert!(
+        delayed["assessment"]
+            .get("client_no_action_coverage")
+            .is_none()
+    );
     assert_eq!(
         delayed["assessment"]["verdict"],
         "avoidable_processing_or_delivery_delay"
@@ -511,6 +516,199 @@ async fn warning_review_uses_pinned_case_and_acknowledged_site_without_mutation(
     let changed_scope = review(&case, None)?;
     assert!(!changed_scope.status.success() && changed_scope.stdout.is_empty());
     assert_eq!(retained(&fixture.root())?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn warning_review_distinguishes_covered_no_action_from_unknown_and_no_advance()
+-> Result<(), Box<dyn Error>> {
+    const SECOND: i64 = 1_000_000_000;
+    // Authored control for an acknowledged decision and a declared no-action observation.
+    let fixture =
+        full_fixture_with_evidence_class(false, EvidenceClass::CapturedLatencyReplay, false)
+            .await?;
+    let original = retained(&fixture.root())?;
+    let path = fixture.temp.path().join("warning-coverage-case.json");
+    let alignment = |offset| {
+        json!({
+            "reference_sha256":digest(13).to_hex(), "utc_minus_original_nanos":offset,
+            "total_uncertainty_nanos":20,
+        })
+    };
+    let timing = |basis, seconds| {
+        json!({
+            "basis":basis, "original_nanos":seconds * SECOND,
+            "source_sha256":digest(11).to_hex(), "clock_identity_sha256":digest(12).to_hex(),
+            "utc_alignment":alignment(0),
+        })
+    };
+    let mut case = json!({
+        "schema_version":"eew.warning-opportunity-case/2",
+        "decision_registration_sha256":fixture.registration.to_hex(),
+        "acknowledged_sequence":fixture.head.sequence,
+        "acknowledged_commit_sha256":fixture.head.commit_sha256.to_hex(),
+        "evidence_class":"captured_latency_replay",
+        "event_reference_sha256":digest(14).to_hex(),
+        "event_window_utc_nanos":[SECOND, 60 * SECOND],
+        "target_identity_sha256":digest(7).to_hex(),
+        "target_snapshot_sha256":digest(8).to_hex(),
+        "threshold_definition_sha256":digest(5).to_hex(),
+        "threshold_crossing":timing("observed_site_threshold", 20_i64),
+        "oracle":{
+            "rule_id":"four-independent-p-arrivals/1",
+            "registration_sha256":digest(16).to_hex(),
+            "availability":timing("recorded_packet_availability", 15_i64),
+        },
+        "first_action":null,
+        "client_no_action_observation":{
+            "basis":"observed_client_no_action", "client_identity_sha256":digest(17).to_hex(),
+            "source_sha256":digest(18).to_hex(), "clock_identity_sha256":digest(19).to_hex(),
+            "original_interval_nanos":[-20, 19 * SECOND + 40],
+            "utc_alignment":alignment(SECOND), "continuity":"continuous",
+        },
+    });
+    let review = |case: &Value, anchor| -> Result<Output, Box<dyn Error>> {
+        let bytes = serde_json::to_vec(case)?;
+        fs::write(&path, &bytes)?;
+        let sha = ContentHash::from_bytes(Sha256::digest(bytes).into());
+        Ok(
+            inspect_command(&fixture.root(), fixture.registration, anchor, true)?
+                .arg("--warning-review")
+                .arg(&path)
+                .args(["--warning-review-sha256", &sha.to_hex()])
+                .output()?,
+        )
+    };
+    let report = |case: &Value, anchor| -> Result<Value, Box<dyn Error>> {
+        let result = review(case, anchor)?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output: Value = serde_json::from_slice(&result.stdout)?;
+        let warning = &output["warning_opportunity"];
+        assert_eq!(warning["inputs_as_submitted"], *case);
+        for flag in [
+            "acknowledged_site_evaluation_matches",
+            "reference_artifacts_independently_verified",
+            "prospective_metrics_eligible",
+            "warning_capability",
+        ] {
+            assert_eq!(warning[flag], false, "{flag}");
+        }
+        assert_eq!(output["protective_action_capability"], false);
+        assert!(warning["assessment"]["actual_lead"].is_null());
+        Ok(warning["assessment"].clone())
+    };
+
+    let covered = report(&case, fixture.head)?;
+    assert_eq!(
+        covered["verdict"],
+        "no_client_action_despite_oracle_opportunity"
+    );
+    let coverage = &covered["client_no_action_coverage"];
+    assert_eq!(coverage["status"], "complete_through_threshold");
+    assert_eq!(coverage["start_utc"]["upper_nanos"], SECOND);
+    assert_eq!(coverage["end_utc"]["lower_nanos"], 20 * SECOND + 20);
+
+    for (field, value, status) in [
+        (
+            "original_interval_nanos",
+            json!([-19, 19 * SECOND + 40]),
+            "observation_does_not_cover_window",
+        ),
+        (
+            "original_interval_nanos",
+            json!([-20, 19 * SECOND + 39]),
+            "observation_does_not_cover_window",
+        ),
+        (
+            "original_interval_nanos",
+            json!([1, 0]),
+            "observation_clock_unqualified",
+        ),
+        (
+            "original_interval_nanos",
+            json!([i64::MIN, i64::MAX]),
+            "observation_clock_unqualified",
+        ),
+        ("continuity", json!("incomplete"), "observation_incomplete"),
+        (
+            "basis",
+            json!("authored_replay"),
+            "observation_basis_unqualified",
+        ),
+        (
+            "utc_alignment",
+            Value::Null,
+            "observation_clock_unqualified",
+        ),
+    ] {
+        let mut invalid = case.clone();
+        invalid["client_no_action_observation"][field] = value;
+        let result = report(&invalid, fixture.head)?;
+        assert_eq!(result["verdict"], "insufficient_evidence", "{field}");
+        assert_eq!(
+            result["insufficient_reason"], "client_no_action_coverage_unavailable_or_unqualified",
+            "{field}"
+        );
+        assert_eq!(
+            result["client_no_action_coverage"]["status"], status,
+            "{field}"
+        );
+    }
+    let mut wrong_scope = case.clone();
+    wrong_scope["evidence_class"] = json!("prospective");
+    let mismatch = report(&wrong_scope, fixture.head)?;
+    assert_eq!(mismatch["verdict"], "insufficient_evidence");
+    assert_eq!(
+        mismatch["client_no_action_coverage"]["status"],
+        "decision_scope_unqualified"
+    );
+    let mut absent_threshold = case.clone();
+    absent_threshold["threshold_crossing"] = Value::Null;
+    let missing = report(&absent_threshold, fixture.head)?;
+    assert_eq!(missing["verdict"], "insufficient_evidence");
+    assert_eq!(
+        missing["client_no_action_coverage"]["status"],
+        "site_threshold_unqualified"
+    );
+    let mut tail = case.clone();
+
+    case["oracle"]["availability"] = timing("recorded_packet_availability", 21_i64);
+    let no_advance = report(&case, fixture.head)?;
+    assert_eq!(no_advance["verdict"], "no_advance_warning_under_oracle");
+    assert_eq!(
+        no_advance["client_no_action_coverage"]["status"],
+        "complete_through_threshold"
+    );
+
+    let mut conflicting = case.clone();
+    conflicting["first_action"] = json!({
+        "decision_commit_sequence":fixture.issue.sequence,
+        "decision_commit_sha256":fixture.issue.commit_sha256.to_hex(),
+        "decision_evaluation_sha256":digest(6).to_hex(),
+        "presentation":timing("observed_client_presentation", 16_i64),
+    });
+    let conflict = review(&conflicting, fixture.head)?;
+    assert!(!conflict.status.success() && conflict.stdout.is_empty());
+    case["schema_version"] = json!("eew.warning-opportunity-case/1");
+    let legacy = review(&case, fixture.head)?;
+    assert!(!legacy.status.success() && legacy.stdout.is_empty());
+    assert_eq!(retained(&fixture.root())?, original);
+
+    fs::remove_file(fixture.root().join("ack-0002.json"))?;
+    let original_tail = retained(&fixture.root())?;
+    tail["acknowledged_sequence"] = json!(fixture.before.sequence);
+    tail["acknowledged_commit_sha256"] = json!(fixture.before.commit_sha256.to_hex());
+    let unacknowledged = report(&tail, fixture.before)?;
+    assert_eq!(
+        unacknowledged["client_no_action_coverage"]["status"],
+        "decision_scope_unqualified"
+    );
+    assert_eq!(unacknowledged["verdict"], "insufficient_evidence");
+    assert_eq!(retained(&fixture.root())?, original_tail);
     Ok(())
 }
 
