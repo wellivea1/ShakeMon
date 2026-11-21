@@ -38,8 +38,11 @@ To review the Sites workspace, add `--screenshot-view sites` (or `map-sites`
 for its map inspector), select an existing
 backend-published site with `--screenshot-site SITE_ID`, and choose
 `--screenshot-site-tab overview|arrivals|motion|policy|review|details`.
-Capture selection does not edit the site registry. Details screenshots include
-exact private coordinates; use authored site fixtures for shareable UI reviews.
+Default captures omit monitored sites, their map markers and derived site
+products. Add `--screenshot-include-private-sites` to capture a selected site
+or a site tab. The receipt's `monitored_site_data` field identifies the chosen
+scope. Captures with this option may contain exact coordinates and private
+labels. Capture selection leaves the site registry intact.
 The capture destination also accepts `map`, `products`, `stations`, `waveforms`
 and `lineage`. Add `--screenshot-focus navigation` to review that destination's
 keyboard focus ring in the actual viewport. This requests UI focus, not a
@@ -51,8 +54,9 @@ the screenshot request. The same 30-second capture deadline applies.
 
 ### Inspect recorded decisions in a renderer readback
 
-Use `--screenshot-view decisions` to capture the local decision section of
-**Products** directly. This path uses the existing screenshot output and a
+Use `--screenshot-view decisions --screenshot-include-private-sites` to
+capture the local decision section of **Products**, which can include
+site-linked revision identifiers. This path uses the existing screenshot output and a
 coherent local connection, so it can inspect a paused cut without waiting for
 playback or map loading. For an authored decision fixture, see [local
 ledgers](ledgers.md#try-a-synthetic-decision).
@@ -71,5 +75,5 @@ of a diagnostic view. Physical display timing, client warning action and
 qualified warning lead remain unavailable.
 
 > [!CAUTION]
-> A Sites **Details** capture includes exact private coordinates. Use authored
-> fixtures for images you intend to share.
+> Private-site captures may contain location and decision details. Use authored
+> sites and decisions when sharing these captures.

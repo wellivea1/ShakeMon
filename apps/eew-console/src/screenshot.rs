@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use eew_protocol::{ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -24,6 +25,80 @@ pub(crate) fn argument(name: &str) -> Option<String> {
     None
 }
 
+const INCLUDE_PRIVATE_SITES: &str = "--screenshot-include-private-sites";
+
+pub(crate) fn include_private_sites(arguments: &[String]) -> Result<bool, &'static str> {
+    let captures = arguments
+        .iter()
+        .position(|argument| argument == "--screenshot")
+        .and_then(|position| arguments.get(position + 1))
+        .is_some_and(|path| !path.starts_with("--"));
+    let count = arguments
+        .iter()
+        .filter(|arg| arg.as_str() == INCLUDE_PRIVATE_SITES)
+        .count();
+    if count > 1 || (count == 1 && !captures) {
+        return Err("--screenshot-include-private-sites requires one screenshot output path");
+    }
+    let expects_private_data = arguments
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--screenshot-site" | "--screenshot-site-tab"))
+        || arguments
+            .windows(2)
+            .any(|pair| pair[0] == "--screenshot-view" && pair[1] == "decisions");
+    if captures && expects_private_data && count == 0 {
+        return Err(
+            "capturing site details or decision rows requires --screenshot-include-private-sites",
+        );
+    }
+    Ok(count == 1)
+}
+
+type ProductSet = Arc<[ProductEnvelope]>;
+
+#[derive(Default)]
+struct ShareableProducts {
+    last: Option<(ProductSet, ProductSet)>,
+}
+
+impl ShareableProducts {
+    fn view(&mut self, mut backend: Arc<BackendView>) -> Arc<BackendView> {
+        if let Some((source, visible)) = &self.last
+            && Arc::ptr_eq(source, &backend.products)
+        {
+            if !Arc::ptr_eq(visible, &backend.products) {
+                Arc::make_mut(&mut backend).products = Arc::clone(visible);
+            }
+            return backend;
+        }
+
+        let original = Arc::clone(&backend.products);
+        let visible = if original.iter().all(is_shareable_product) {
+            Arc::clone(&original)
+        } else {
+            original
+                .iter()
+                .filter(|product| is_shareable_product(product))
+                .cloned()
+                .collect()
+        };
+        self.last = Some((original, Arc::clone(&visible)));
+        if !Arc::ptr_eq(&visible, &backend.products) {
+            Arc::make_mut(&mut backend).products = visible;
+        }
+        backend
+    }
+}
+
+fn is_shareable_product(product: &ProductEnvelope) -> bool {
+    !matches!(
+        product.product_kind,
+        ProductKind::MonitoredSiteState
+            | ProductKind::SiteImpact
+            | ProductKind::ExperimentalDecision
+    ) && product.payload_schema_version != eew_backend::decision::DECISION_VIEW_SCHEMA
+}
+
 pub(crate) struct Capture {
     path: PathBuf,
     started: Instant,
@@ -32,6 +107,7 @@ pub(crate) struct Capture {
     connection: Option<String>,
     saw_disconnect: bool,
     decision_focus: bool,
+    shareable_products: Option<ShareableProducts>,
     pending: Option<Request>,
 }
 
@@ -75,7 +151,7 @@ impl Request {
 }
 
 impl Capture {
-    pub(crate) fn from_arguments() -> Option<Self> {
+    pub(crate) fn from_arguments(include_private_sites: bool) -> Option<Self> {
         argument("--screenshot").map(|path| Self {
             path: path.into(),
             started: Instant::now(),
@@ -84,8 +160,20 @@ impl Capture {
             connection: argument("--screenshot-connection"),
             saw_disconnect: false,
             decision_focus: argument("--screenshot-view").as_deref() == Some("decisions"),
+            shareable_products: (!include_private_sites).then(ShareableProducts::default),
             pending: None,
         })
+    }
+
+    pub(crate) const fn omits_private_sites(&self) -> bool {
+        self.shareable_products.is_some()
+    }
+
+    pub(crate) fn backend_view(&mut self, backend: Arc<BackendView>) -> Arc<BackendView> {
+        match &mut self.shareable_products {
+            Some(products) => products.view(backend),
+            None => backend,
+        }
     }
 
     pub(crate) const fn decision_focus(&self) -> bool {
@@ -150,6 +238,11 @@ impl Capture {
                     "mode": requested.and_then(|v| v.mode),
                     "replay_position_s": requested.and_then(|v| v.position_s()),
                     "product_count": requested.map(|v| v.products.len()),
+                },
+                "monitored_site_data": if self.omits_private_sites() {
+                    "omitted"
+                } else {
+                    "may_include_exact_coordinates"
                 },
                 "evidence_class": "inspection/demo; actual native wgpu viewport"});
             if self.decision_focus {
@@ -284,8 +377,90 @@ mod tests {
             connection: Some(condition.to_owned()),
             saw_disconnect: false,
             decision_focus: false,
+            shareable_products: Some(ShareableProducts::default()),
             pending: None,
         }
+    }
+
+    #[test]
+    fn private_screenshot_options_require_an_explicit_capture() {
+        let check = |arguments: &[&str]| {
+            include_private_sites(
+                &arguments
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(check(&["--screenshot", "map.png"]), Ok(false));
+        assert!(check(&[INCLUDE_PRIVATE_SITES]).is_err());
+        assert!(check(&["--screenshot", INCLUDE_PRIVATE_SITES]).is_err());
+        assert!(
+            check(&[
+                "--screenshot",
+                INCLUDE_PRIVATE_SITES,
+                "--screenshot",
+                "map.png"
+            ])
+            .is_err()
+        );
+        assert!(check(&["--screenshot", "map.png", "--screenshot-site", "site.one"]).is_err());
+        assert!(check(&["--screenshot", "view.png", "--screenshot-view", "decisions"]).is_err());
+        assert_eq!(
+            check(&[
+                "--screenshot",
+                "private.png",
+                "--screenshot-site",
+                "site.one",
+                INCLUDE_PRIVATE_SITES
+            ]),
+            Ok(true),
+        );
+    }
+
+    #[test]
+    fn shareable_capture_omits_private_products_without_mutating_the_client() {
+        let science = crate::projection::bundled_envelopes_for_tests(0);
+        assert!(!science.is_empty());
+        let mut products = science.clone();
+        for kind in [
+            ProductKind::MonitoredSiteState,
+            ProductKind::SiteImpact,
+            ProductKind::ExperimentalDecision,
+            ProductKind::DiagnosticEvent,
+        ] {
+            let mut private = science[0].clone();
+            private.product_kind = kind;
+            private.payload = json!({"site": "private home", "latitude": 35.12345});
+            if kind == ProductKind::DiagnosticEvent {
+                private.payload_schema_version =
+                    eew_backend::decision::DECISION_VIEW_SCHEMA.to_owned();
+            }
+            products.push(private);
+        }
+        let original = Arc::new(BackendView {
+            products: products.into(),
+            sequence: 7,
+            ..BackendView::default()
+        });
+        let mut capture = capture("lost");
+        let shareable = capture.backend_view(Arc::clone(&original));
+        assert_eq!(shareable.products.as_ref(), science.as_slice());
+        assert_eq!(shareable.sequence, 7);
+        assert_eq!(original.products.len(), science.len() + 4);
+        let next = Arc::new(BackendView {
+            sequence: 8,
+            ..original.as_ref().clone()
+        });
+        let next = capture.backend_view(next);
+        assert_eq!(next.sequence, 8);
+        assert!(Arc::ptr_eq(&shareable.products, &next.products));
+
+        capture.shareable_products = None;
+        assert!(Arc::ptr_eq(
+            &original,
+            &capture.backend_view(Arc::clone(&original))
+        ));
     }
 
     #[test]

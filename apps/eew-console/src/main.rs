@@ -71,6 +71,15 @@ fn main() -> eframe::Result<()> {
             error,
         )))
     })?;
+    let include_private_sites = screenshot::include_private_sites(
+        &std::env::args().skip(1).collect::<Vec<_>>(),
+    )
+    .map_err(|error| {
+        eframe::Error::AppCreation(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error,
+        )))
+    })?;
     let context_glyph_review = context_glyph_review_argument();
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a
@@ -111,7 +120,12 @@ fn main() -> eframe::Result<()> {
             let app: Box<dyn eframe::App> = if context_glyph_review {
                 Box::new(ContextGlyphReview::new(&cc.egui_ctx))
             } else {
-                Box::new(Console::new(&cc.egui_ctx, backend_endpoint()?, size[0]))
+                Box::new(Console::new(
+                    &cc.egui_ctx,
+                    backend_endpoint()?,
+                    size[0],
+                    include_private_sites,
+                ))
             };
             Ok(app)
         }),
@@ -660,7 +674,12 @@ impl Console {
     /// The context rather than nothing: the connection worker uses it to ask
     /// for a frame when the backend says something, which is what lets a paused
     /// console draw nothing at all until there is something to draw.
-    fn new(context: &egui::Context, endpoint: String, initial_width: f32) -> Self {
+    fn new(
+        context: &egui::Context,
+        endpoint: String,
+        initial_width: f32,
+        include_private_sites: bool,
+    ) -> Self {
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -671,7 +690,7 @@ impl Console {
             projected: projection::Projected::default(),
             projection_cache: projection::cache::ProjectionCache::default(),
             frame_report: frame_report_argument().map(FrameReport::new),
-            screenshot: screenshot::Capture::from_arguments(),
+            screenshot: screenshot::Capture::from_arguments(include_private_sites),
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
             requests: requests::UiRequests::new(session_argument()),
@@ -1209,7 +1228,11 @@ impl eframe::App for Console {
         // The backend's answer for this frame, taken once so every panel in it
         // draws the same state. Reading it twice could show a status strip and
         // a map that disagree by one delta.
-        self.backend = self.client.view();
+        let backend = self.client.view();
+        self.backend = match self.screenshot.as_mut() {
+            Some(capture) => capture.backend_view(backend),
+            None => backend,
+        };
         let display_now = std::time::Instant::now();
         self.projection_cache
             .refresh(&self.backend, display_now, &mut self.projected);
@@ -1886,6 +1909,10 @@ impl Console {
                 }),
                 View::Waveforms => self.waveforms(ui),
                 View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
+                    if console.capture_omits_private_sites() {
+                        theme::note(ui, "Monitored sites are hidden in this capture.");
+                        return;
+                    }
                     if let Some(outbound) = site_ui::workspace(
                         ui,
                         &mut console.site_ui,
@@ -1901,6 +1928,12 @@ impl Console {
                 }),
             });
         decision_rows
+    }
+
+    fn capture_omits_private_sites(&self) -> bool {
+        self.screenshot
+            .as_ref()
+            .is_some_and(screenshot::Capture::omits_private_sites)
     }
 
     fn padded_scroll(
