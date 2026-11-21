@@ -645,6 +645,8 @@ pub struct Transport<'a> {
     pub playing: bool,
     /// Whether the position is retained from a preceding clock observation.
     pub last_observed: bool,
+    /// Whether the displayed replay can accept controls.
+    pub controls_enabled: bool,
     /// Length of the replay.
     pub duration_s: f64,
     /// A one-line statement of what the replay is, shown beneath the scrubber.
@@ -672,29 +674,24 @@ pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
     let panel_width = ui.available_width();
 
     ui.horizontal(|ui| {
-        for (caption, action) in [
-            (glyphs::RESET, Action::JumpStart),
-            (glyphs::BACK_LARGE, Action::StepBackLarge),
-            (glyphs::BACK_SMALL, Action::StepBackSmall),
-        ] {
-            if ui.button(caption).clicked() {
-                event.action = Some(action);
-            }
-        }
-        let caption = if state.playing {
+        let playback = if state.playing {
             glyphs::PAUSE
         } else {
             glyphs::PLAY
         };
-        if ui.button(caption).clicked() {
-            event.action = Some(Action::PlayPause);
-        }
         for (caption, action) in [
+            (glyphs::RESET, Action::JumpStart),
+            (glyphs::BACK_LARGE, Action::StepBackLarge),
+            (glyphs::BACK_SMALL, Action::StepBackSmall),
+            (playback, Action::PlayPause),
             (glyphs::FORWARD_SMALL, Action::StepForwardSmall),
             (glyphs::FORWARD_LARGE, Action::StepForwardLarge),
             (glyphs::END, Action::JumpEnd),
         ] {
-            if ui.button(caption).clicked() {
+            if ui
+                .add_enabled(state.controls_enabled, egui::Button::new(caption))
+                .clicked()
+            {
                 event.action = Some(action);
             }
         }
@@ -720,8 +717,10 @@ pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
     // The track spans the bar: a scrubber a fifth of the width cannot be aimed
     // at one second of a forty-second replay.
     ui.spacing_mut().slider_width = (panel_width - rhythm::SECTION_GAP).max(MIN_TRACK_W);
-    let scrubber =
-        ui.add(egui::Slider::new(state.clock_s, 0.0..=state.duration_s).show_value(false));
+    let scrubber = ui.add_enabled(
+        state.controls_enabled,
+        egui::Slider::new(state.clock_s, 0.0..=state.duration_s).show_value(false),
+    );
     // Named on the node rather than on screen. `Slider::text` would give the
     // scrubber an accessible name by *drawing* a caption beside it, which
     // overflowed the bar; the hero clock above already states the position, so
@@ -729,7 +728,7 @@ pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
     // cannot see it.
     scrubber.widget_info(|| {
         egui::WidgetInfo::slider(
-            true,
+            scrubber.enabled(),
             *state.clock_s,
             format!(
                 "{}replay position, seconds after origin, of {:.0}",
@@ -2737,6 +2736,7 @@ mod tests {
                             clock_s: &mut clock_s,
                             playing: false,
                             last_observed: false,
+                            controls_enabled: true,
                             duration_s: 900.0,
                             caption: "Historical development replay",
                         },
@@ -2771,6 +2771,7 @@ mod tests {
                         clock_s: &mut clock_s,
                         playing: false,
                         last_observed: false,
+                        controls_enabled: true,
                         duration_s: 900.0,
                         caption: "Historical development replay",
                     },

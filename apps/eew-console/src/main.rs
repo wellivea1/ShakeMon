@@ -1038,16 +1038,19 @@ impl Console {
         // advances by stepping every frame, and a step that paused would stop
         // the replay it was asked to advance.
         if self.backend.is_playing() {
-            self.client.request(client::Request::Pause);
+            self.client
+                .request_from(&self.backend, client::Request::Pause);
         }
         if delta_s >= 0.0 {
-            self.client.request(client::Request::StepForward(step_ns));
+            self.client
+                .request_from(&self.backend, client::Request::StepForward(step_ns));
         } else {
             // Backwards is a seek, because only the backend knows where the
             // position is: subtracting locally would be computing replay time.
-            self.client.request(client::Request::SeekTo(nanos(
-                self.clock_s() - delta_s.abs(),
-            )));
+            self.client.request_from(
+                &self.backend,
+                client::Request::SeekTo(nanos(self.clock_s() - delta_s.abs())),
+            );
         }
     }
 
@@ -1076,9 +1079,11 @@ impl Console {
                 // its clock is doing, so a request that is refused leaves the
                 // control showing the truth rather than the intent.
                 if self.backend.is_playing() {
-                    self.client.request(client::Request::Pause);
+                    self.client
+                        .request_from(&self.backend, client::Request::Pause);
                 } else {
-                    self.client.request(client::Request::Play);
+                    self.client
+                        .request_from(&self.backend, client::Request::Play);
                 }
             }
             Action::StepBackSmall => self.step(-0.1),
@@ -1086,15 +1091,18 @@ impl Console {
             Action::StepBackLarge => self.step(-1.0),
             Action::StepForwardLarge => self.step(1.0),
             Action::JumpStart => {
-                self.client.request(client::Request::Reset);
+                self.client
+                    .request_from(&self.backend, client::Request::Reset);
             }
             // The end of the replay is the backend's to know. Asking for a
             // position past it is answered by clamping there, which is one
             // round trip instead of a duration this process would have to
             // learn and keep in step.
             Action::JumpEnd => {
-                self.client
-                    .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR)));
+                self.client.request_from(
+                    &self.backend,
+                    client::Request::SeekTo(nanos(SECONDS_PER_HOUR)),
+                );
             }
             Action::MapPanNorth
             | Action::MapPanSouth
@@ -1280,7 +1288,9 @@ impl eframe::App for Console {
         let replay_end = self.replay_duration_s();
         let mut active_capture_ready = false;
         if let Some(report) = self.frame_report.as_mut() {
-            report.prepare(&self.backend, |request| self.client.request(request));
+            report.prepare(&self.backend, |request| {
+                self.client.request_from(&self.backend, request)
+            });
             let ready = report.ready(&self.backend, replay_end) && context_ready;
             active_capture_ready = ready && !self.projected.arrival_fields().is_empty();
             if report.record(
@@ -1901,6 +1911,7 @@ impl Console {
                         clock_s: &mut scrub_s,
                         playing: self.backend.is_playing(),
                         last_observed: replay_clock_stale,
+                        controls_enabled: self.backend.connection.is_current(),
                         duration_s,
                         caption: &caption,
                     },
@@ -1911,8 +1922,11 @@ impl Console {
                 if event.scrubbed {
                     // Scrubbing pauses first, so a drag does not race the frame
                     // loop's steps for the same position.
-                    self.client.request(client::Request::Pause);
-                    self.client.request(client::Request::SeekTo(nanos(scrub_s)));
+                    self.client.request_from(&self.backend, client::Request::Pause);
+                    self.client.request_from(
+                        &self.backend,
+                        client::Request::SeekTo(nanos(scrub_s)),
+                    );
                 }
             });
     }

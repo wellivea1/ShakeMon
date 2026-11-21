@@ -443,6 +443,7 @@ mod tests {
                     clock_s: &mut clock,
                     playing: false,
                     last_observed: false,
+                    controls_enabled: true,
                     duration_s: 40.0,
                     caption: "bundled deterministic scenario",
                 },
@@ -565,7 +566,7 @@ mod tests {
     /// pointer, and the scrubber is not an anonymous slider.
     #[test]
     fn the_transport_row_is_fully_named() {
-        for last_observed in [false, true] {
+        for (last_observed, controls_enabled) in [(false, true), (true, true), (true, false)] {
             let mut clock = 12.0_f64;
             let update = tree_of(|ui| {
                 panels::transport(
@@ -574,6 +575,7 @@ mod tests {
                         clock_s: &mut clock,
                         playing: last_observed,
                         last_observed,
+                        controls_enabled,
                         duration_s: 40.0,
                         caption: "bundled deterministic scenario",
                     },
@@ -597,6 +599,12 @@ mod tests {
                 found.iter().any(|(role, name)| *role == accesskit::Role::Slider && name.starts_with(label)),
                 "the scrubber must be a named slider: {found:?}"
             );
+            assert!(update.nodes.iter().all(|(_, node)| {
+                !matches!(
+                    node.role(),
+                    accesskit::Role::Button | accesskit::Role::Slider
+                ) || node.is_disabled() != controls_enabled
+            }));
             let text = readable(&update);
             assert_eq!(text.contains("last observed"), last_observed, "{text}");
             assert!(
@@ -1164,6 +1172,7 @@ mod tests {
                             clock_s: clock,
                             playing: false,
                             last_observed: false,
+                            controls_enabled: true,
                             duration_s: 40.0,
                             caption: "bundled deterministic scenario",
                         },

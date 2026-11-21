@@ -172,10 +172,17 @@ impl Console {
                                 .session()
                                 .is_some_and(|s| s["jma_bulletin"].is_object())
                         {
-                            if ui.button("View final JMA bulletin").clicked() {
-                                self.client.request(client::Request::SeekTo(crate::nanos(
-                                    self.replay_duration_s(),
-                                )));
+                            if ui
+                                .add_enabled(
+                                    self.backend.connection.is_current(),
+                                    egui::Button::new("View final JMA bulletin"),
+                                )
+                                .clicked()
+                            {
+                                self.client.request_from(
+                                    &self.backend,
+                                    client::Request::SeekTo(crate::nanos(self.replay_duration_s())),
+                                );
                             }
                             if self.projected.dominant().is_none() {
                                 return;
