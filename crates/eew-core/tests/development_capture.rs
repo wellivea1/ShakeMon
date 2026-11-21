@@ -168,6 +168,21 @@ async fn real_socket_composition_reconnects_resumes_and_preserves_unqualified_ti
     assert_eq!(result.observations.received_frames, 4);
     assert_eq!(result.observations.skipped_overlaps, 1);
     assert_eq!(result.observations.decoded_frames, 3);
+    let stream_evidence = result
+        .stream_admission
+        .as_ref()
+        .ok_or("missing stream admission")?;
+    assert_eq!(stream_evidence.streams.len(), 1);
+    let stream = &stream_evidence.streams[0];
+    assert_eq!(stream.canonical_source, "FDSN:FR_ABJF_00_H_H_Z");
+    assert_eq!(stream.configured_selector, "00_HHZ.D");
+    assert_eq!(stream.admitted_waveform_frames, 3);
+    assert_eq!(stream.unavailable_waveform_frames, 0);
+    let last = stream
+        .last_admitted
+        .as_ref()
+        .ok_or("missing last frame witness")?;
+    assert!(last.sample_start_utc.is_some());
     assert!(result.provider_contact_attempted);
     assert!(!result.data_age_qualified && !result.complete_exposure);
     let summary = result.acquisition.as_ref().ok_or("missing acquisition")?;
@@ -187,6 +202,12 @@ async fn real_socket_composition_reconnects_resumes_and_preserves_unqualified_ti
     );
     let raw = FilesystemCaptureStorage::open_existing(config.capture_directory())?;
     let records = verify_capture_directory(&raw)?;
+    assert!(records.iter().any(
+        |record| record.receipt().record_id == last.capture_record_id
+            && record.receipt().payload_sha256 == last.payload_sha256
+            && record.record().metadata().identity().session().as_str()
+                == last.transport_session_id
+    ));
     assert!(records.iter().all(
         |record| record.record().metadata().identity().source().canonical()
             == "SEEDLINK:FR_ABJF:00_HHZ.D"
@@ -225,6 +246,15 @@ async fn malformed_payload_and_identity_disagreement_are_captured_but_not_admitt
     assert_eq!(result.read_back_verified_records, Some(3));
     assert_eq!(result.observations.waveform_unavailable_frames, 3);
     assert_eq!(result.observations.decoded_frames, 0);
+    let stream_evidence = result
+        .stream_admission
+        .as_ref()
+        .ok_or("missing stream admission")?;
+    assert_eq!(stream_evidence.streams[0].admitted_waveform_frames, 0);
+    assert_eq!(stream_evidence.streams[0].unavailable_waveform_frames, 0);
+    assert!(stream_evidence.streams[0].last_admitted.is_none());
+    assert_eq!(stream_evidence.undecodable_source_frames, 1);
+    assert_eq!(stream_evidence.outside_configured_stream_frames, 2);
     assert_eq!(result.unresolved_complete_frames, 0);
     Ok(())
 }

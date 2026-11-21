@@ -82,6 +82,22 @@ not a confirmed loss or successful capture. Unknown loss at disconnects remains
 explicit. Retention is operator-owned; there is no automatic deletion or public
 redistribution.
 
+Inspect a finalized local run without reopening a provider connection.
+
+```sh
+cargo run -p eewctl -- provider support --run-directory RUN_DIRECTORY --json
+```
+
+The view reads the bounded `start.json` and `result.json` diagnostics. Each
+configured FDSN channel shows observed waveform admissions and refusals, plus
+the last admitted frame's capture and session identities. Undecodable, unrouted
+and out-of-subscription frames stay outside the channel counts. Transport or
+storage failures retain their run scope. Older results without stream diagnostics
+report unavailable evidence. The view reports declared retention and the
+presence of operator references while keeping their text private. Normalization,
+fixture coverage, scientific support and independent rights review require their
+own evidence.
+
 ## Add pinned StationXML metadata
 
 The daemon also supports optional bounded StationXML refresh through

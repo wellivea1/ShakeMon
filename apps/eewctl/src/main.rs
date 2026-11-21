@@ -56,6 +56,7 @@ mod capture_grant;
 mod decision_content;
 mod decision_events;
 mod development_signing;
+mod provider_support;
 mod shadow_receiver;
 mod warning_opportunity;
 
@@ -324,6 +325,11 @@ enum ProviderCommand {
     },
     /// Classify one schema-3 application run without mutation or provider contact.
     Inspect,
+    /// Inspect per-stream admission from a finalized finite development run.
+    Support {
+        #[arg(long)]
+        run_directory: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1289,6 +1295,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 },
             )
         }
+        Command::Provider {
+            command: ProviderCommand::Support { run_directory },
+        } => provider_support::run(cli.json, run_directory),
         Command::Waveform {
             command:
                 WaveformCommand::Normalize {
