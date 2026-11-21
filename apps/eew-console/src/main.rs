@@ -1440,7 +1440,7 @@ impl eframe::App for Console {
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
         }
-        let viewport_decision_rows = self.body(ctx);
+        let viewport_decision_rows = self.body(ctx, replay_clock_stale);
         let viewport_decision_rows = if self.system_visible || self.shortcuts_visible {
             None
         } else {
@@ -1946,7 +1946,11 @@ impl Console {
             });
     }
 
-    fn body(&mut self, ctx: &egui::Context) -> Option<Vec<serde_json::Value>> {
+    fn body(
+        &mut self,
+        ctx: &egui::Context,
+        replay_clock_stale: bool,
+    ) -> Option<Vec<serde_json::Value>> {
         let mut decision_rows = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
@@ -1989,7 +1993,7 @@ impl Console {
                         console.pinned = None;
                     }
                 }),
-                View::Waveforms => self.waveforms(ui),
+                View::Waveforms => self.waveforms(ui, replay_clock_stale),
                 View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
                     if console.capture_omits_private_sites() {
                         theme::note(ui, "Monitored sites are hidden in this capture.");
@@ -2044,7 +2048,7 @@ impl Console {
     /// whatever the console happens to have drawn before. A console that
     /// requested channels of its own choosing would be asking about material
     /// that may not exist in the open session.
-    fn waveforms(&mut self, ui: &mut egui::Ui) {
+    fn waveforms(&mut self, ui: &mut egui::Ui, replay_clock_stale: bool) {
         let channels = self.projected.session_channels();
 
         if channels.is_empty() {
@@ -2091,19 +2095,7 @@ impl Console {
 
         let markers =
             waveform_view::project_markers(self.projected.detections(), self.projected.picks());
-        let cursor = self.backend.clock.and_then(|clock| {
-            clock
-                .replay_position_ns
-                .and_then(|position| i64::try_from(position).ok())
-                .map(|position| {
-                    traces.first().map_or(position, |trace| {
-                        trace
-                            .viewport
-                            .requested_start_unix_nanos
-                            .saturating_add(position)
-                    })
-                })
-        });
+        let cursor = waveform_view::replay_cursor(&self.backend, replay_clock_stale);
         let footer = self.projected.session().map(|session| {
             let evidence = session
                 .get("evidence_class")

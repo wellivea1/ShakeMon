@@ -26,6 +26,7 @@ use eew_viz::{
 };
 
 use crate::{
+    client::BackendView,
     projection::StationProduct,
     theme::{self, paint},
 };
@@ -194,14 +195,28 @@ impl MarkerProjection {
         trace: &Trace<'_>,
         cursor_unix_nanos: Option<i64>,
     ) -> Vec<&'a WaveformMarker> {
+        let Some(cursor) = cursor_unix_nanos else {
+            return Vec::new();
+        };
         self.markers
             .iter()
             .filter(|marker| marker_is_on_trace(marker, trace))
-            .filter(|marker| {
-                cursor_unix_nanos.is_none_or(|cursor| marker.available_unix_nanos <= cursor)
-            })
+            .filter(|marker| marker.available_unix_nanos <= cursor)
             .collect()
     }
+}
+
+/// The backend's current archive data time on the waveform's UTC axis.
+pub(crate) fn replay_cursor(backend: &BackendView, replay_clock_stale: bool) -> Option<i64> {
+    let clock = backend.clock?;
+    if replay_clock_stale
+        || !backend.connection.is_current()
+        || backend.mode != Some(eew_protocol::BackendMode::ArchiveReplay)
+        || clock.state == eew_protocol::ClockRunState::Stalled
+    {
+        return None;
+    }
+    clock.data_time_utc.map(|time| time.utc().unix_nanos())
 }
 
 /// Projects current detections and picks onto exact current-schema contributor
@@ -356,6 +371,9 @@ pub fn marker_status_text(
     traces: &[Trace<'_>],
     cursor_unix_nanos: Option<i64>,
 ) -> String {
+    let Some(cursor) = cursor_unix_nanos else {
+        return "Replay data time unavailable. Waveform cursor and station markers are withheld. Station observations. No event association. No warning capability.".to_owned();
+    };
     let mut lane_marks = 0_usize;
     let mut future_marks = 0_usize;
     let mut records = BTreeSet::new();
@@ -368,7 +386,7 @@ pub fn marker_status_text(
             .iter()
             .filter(|marker| marker_is_on_trace(marker, trace))
         {
-            if cursor_unix_nanos.is_some_and(|cursor| marker.available_unix_nanos > cursor) {
+            if marker.available_unix_nanos > cursor {
                 future_marks += 1;
                 continue;
             }
@@ -379,14 +397,17 @@ pub fn marker_status_text(
         }
     }
 
-    let mut status = if lane_marks == 0 {
-        "No exact station marker is available in these lanes at this replay position.".to_owned()
+    let mut status = format!("Replay data time {}. ", utc_label(cursor));
+    if lane_marks == 0 {
+        status.push_str(
+            "No exact station marker is available in these lanes at this replay position.",
+        );
     } else {
-        format!(
+        status.push_str(&format!(
             "{lane_marks} exact lane mark(s) from {} current station product(s).",
             records.len()
-        )
-    };
+        ));
+    }
     if future_marks > 0 {
         status.push_str(&format!(
             " {future_marks} lane mark(s) withheld until their backend publication time."
@@ -433,7 +454,9 @@ pub fn lane_accessible_label(
         trace.viewport.gaps.len()
     );
     let visible = projection.visible_for(trace, cursor_unix_nanos);
-    if visible.is_empty() {
+    if cursor_unix_nanos.is_none() {
+        label.push_str(" Replay data time unavailable. Station markers are withheld.");
+    } else if visible.is_empty() {
         label.push_str(
             " No exact detection or phase-pick marker is visible at this replay position.",
         );
@@ -661,10 +684,15 @@ pub fn show(
                     .filter(|marker| matches!(marker.kind, MarkerKind::Detection { .. }))
                     .count();
                 let picks = visible.len().saturating_sub(detections);
+                let marker_count = if cursor.is_some() {
+                    format!("{detections} crossing \u{b7} {picks} pick onset")
+                } else {
+                    "Markers withheld".to_owned()
+                };
                 painter.text(
                     egui::pos2(available.min.x + 8.0, top + 52.0),
                     egui::Align2::LEFT_TOP,
-                    format!("{detections} crossing \u{b7} {picks} pick onset"),
+                    marker_count,
                     FontId::new(theme::SMALL_PT, FontFamily::Proportional),
                     paint(if visible.is_empty() {
                         neutral::TEXT_TERTIARY
@@ -1208,9 +1236,13 @@ fn ratio_usize(value: usize) -> f64 {
 mod tests {
     use super::{
         MarkerKind, MarkerNotice, MarkerProjection, Trace, build, extremes, interact_lanes,
-        lane_accessible_label, lane_top, marker_status_text, project_markers, required_height,
+        lane_accessible_label, lane_top, marker_status_text, project_markers, replay_cursor,
+        required_height,
     };
-    use crate::projection::StationProduct;
+    use crate::{
+        client::{BackendView, Connection},
+        projection::StationProduct,
+    };
     use eew_backend::{EnvelopeColumn, GapSpan, Reduction, Representation, WaveformViewport};
     use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
     use eew_products::{
@@ -1228,7 +1260,10 @@ mod tests {
             StationUtcBoundaries,
         },
     };
-    use eew_protocol::{Lifecycle, OpaqueId, ProtocolTimestamp, Revision};
+    use eew_protocol::{
+        BackendMode, ClockRunState, ClockState, Lifecycle, OpaqueId, ProtocolTimestamp, Rate,
+        Revision,
+    };
     use eew_viz::{
         layout::Rect,
         raster::{Command, Frame, rasterize},
@@ -1617,6 +1652,14 @@ mod tests {
             viewport: &viewport,
         };
 
+        assert!(
+            projection.visible_for(&trace, None).is_empty(),
+            "retained markers have no replay visibility without an authoritative data time"
+        );
+        let unavailable = lane_accessible_label(&trace, &projection, None);
+        assert!(unavailable.contains("Replay data time unavailable"));
+        assert!(!unavailable.contains("candidate.exact"));
+
         // Both retained evidence instants are earlier than 550 ms, but neither
         // product has been published then.
         assert!(
@@ -1624,7 +1667,32 @@ mod tests {
                 .visible_for(&trace, Some(ORIGIN + 550_000_000))
                 .is_empty()
         );
-        let candidate_only = projection.visible_for(&trace, Some(ORIGIN + 650_000_000));
+        let clock = ClockState {
+            state: ClockRunState::Paused,
+            observed_at_utc: ProtocolTimestamp::from_utc(utc(0)),
+            data_time_utc: Some(ProtocolTimestamp::from_utc(utc(650_000_000))),
+            replay_position_ns: Some(800_000_000),
+            clock_uncertainty_ns: 0,
+            rate: Rate::ORIGINAL,
+        };
+        let backend = BackendView {
+            mode: Some(BackendMode::ArchiveReplay),
+            connection: Connection::Compatible,
+            clock: Some(clock),
+            ..BackendView::default()
+        };
+        let cursor = replay_cursor(&backend, false);
+        assert_eq!(cursor, Some(ORIGIN + 650_000_000));
+        assert_eq!(replay_cursor(&backend, true), None);
+        let relative_only = BackendView {
+            clock: Some(ClockState {
+                data_time_utc: None,
+                ..clock
+            }),
+            ..backend
+        };
+        assert_eq!(replay_cursor(&relative_only, false), None);
+        let candidate_only = projection.visible_for(&trace, cursor);
         assert_eq!(candidate_only.len(), 1);
         assert!(matches!(
             candidate_only[0].kind,
@@ -1633,7 +1701,7 @@ mod tests {
         let both = projection.visible_for(&trace, Some(ORIGIN + 750_000_000));
         assert_eq!(both.len(), 2);
         assert!(
-            marker_status_text(&projection, &[trace], Some(ORIGIN + 650_000_000))
+            marker_status_text(&projection, &[trace], cursor)
                 .contains("1 lane mark(s) withheld until their backend publication time")
         );
     }

@@ -31,6 +31,8 @@ In **Waveforms**, scroll the channel lanes while session provenance stays below
 the plot. Tab moves focus through the original channels; Space selects the focused
 channel. **Open waveform** from an observation reveals that exact channel when its
 trace is available. You can then scroll elsewhere without losing the selection.
+The waveform cursor and station markers follow the backend's replay data time.
+When that time is unavailable, the raw traces remain available for inspection.
 
 ## Inspect the map without changing the science
 
