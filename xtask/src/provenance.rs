@@ -14,6 +14,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::TaskError;
 
+mod cargo_sbom;
+
 const CURATED_SCHEMA: &str = "eew.provenance-curated-records/1";
 const INVENTORY_SCHEMA: &str = "eew.provenance-inventory/2";
 const CURATED_PATH: &str = "internal/provenance/curated-records-v1.json";
@@ -30,7 +32,11 @@ pub(crate) fn run(
     root: &Path,
     mut arguments: impl Iterator<Item = OsString>,
 ) -> Result<(), TaskError> {
-    let output_argument = match (arguments.next(), arguments.next(), arguments.next()) {
+    let first = arguments.next();
+    if first.as_deref() == Some(OsStr::new("cargo-sbom")) {
+        return cargo_sbom::run(root, arguments);
+    }
+    let output_argument = match (first, arguments.next(), arguments.next()) {
         (Some(flag), Some(path), None) if flag == OsStr::new("--output") => PathBuf::from(path),
         _ => {
             return Err(TaskError::Provenance(
@@ -67,11 +73,7 @@ pub(crate) fn run(
             cargo_lock_path.display()
         ))
     })?;
-    let cargo_lock: CargoLock =
-        toml::from_str(std::str::from_utf8(&cargo_lock_bytes).map_err(|source| {
-            TaskError::Provenance(format!("Cargo.lock is not valid UTF-8: {source}"))
-        })?)
-        .map_err(|source| TaskError::Provenance(format!("could not parse Cargo.lock: {source}")))?;
+    let cargo_lock = CargoLock::parse(&cargo_lock_bytes)?;
     let cargo_checksums = cargo_lock.checksums()?;
     let python_lock_path = root.join(PYTHON_LOCK_PATH);
     let python_lock_bytes = fs::read(&python_lock_path).map_err(|source| {
@@ -87,7 +89,7 @@ pub(crate) fn run(
         .map_err(|source| {
             TaskError::Provenance(format!("could not parse {PYTHON_LOCK_PATH}: {source}"))
         })?;
-    let metadata = cargo_metadata(root)?;
+    let metadata = cargo_metadata(root, &[])?;
     let generated_at_utc = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|source| TaskError::Provenance(format!("could not format UTC time: {source}")))?;
@@ -316,10 +318,11 @@ fn validate_output_path(root: &Path, requested: &Path) -> Result<PathBuf, TaskEr
     Ok(output)
 }
 
-fn cargo_metadata(root: &Path) -> Result<CargoMetadata, TaskError> {
+fn cargo_metadata(root: &Path, options: &[&str]) -> Result<CargoMetadata, TaskError> {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
     let output = Command::new(&cargo)
         .args(["metadata", "--format-version", "1", "--locked"])
+        .args(options)
         .current_dir(root)
         .output()
         .map_err(|source| {
@@ -954,6 +957,7 @@ fn write_new_atomically(path: &Path, contents: &[u8]) -> Result<(), TaskError> {
 struct CargoMetadata {
     packages: Vec<CargoPackage>,
     workspace_members: Vec<String>,
+    workspace_root: PathBuf,
     resolve: Option<CargoResolve>,
 }
 
@@ -968,6 +972,13 @@ struct CargoPackage {
     manifest_path: PathBuf,
     repository: Option<String>,
     description: Option<String>,
+    #[serde(default)]
+    targets: Vec<CargoTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoTarget {
+    kind: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -998,6 +1009,15 @@ struct CargoLock {
 }
 
 impl CargoLock {
+    fn parse(bytes: &[u8]) -> Result<Self, TaskError> {
+        let text = std::str::from_utf8(bytes).map_err(|source| {
+            TaskError::Provenance(format!("Cargo.lock is not valid UTF-8: {source}"))
+        })?;
+        toml::from_str(text).map_err(|source| {
+            TaskError::Provenance(format!("could not parse Cargo.lock: {source}"))
+        })
+    }
+
     fn checksums(self) -> Result<BTreeMap<LockPackageKey, String>, TaskError> {
         let mut checksums = BTreeMap::new();
         for package in self.package {
