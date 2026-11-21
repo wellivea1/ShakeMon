@@ -339,6 +339,9 @@ enum ProviderCommand {
         /// Local discovery receipt with the original file hash and retrieval provenance.
         #[arg(long)]
         discovery_receipt: PathBuf,
+        /// Optional original station list from a specific ShakeMap product in the detail.
+        #[arg(long)]
+        shakemap_stationlist: Option<PathBuf>,
     },
 }
 
@@ -1313,8 +1316,14 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 ProviderCommand::AgencyEvent {
                     comcat_detail,
                     discovery_receipt,
+                    shakemap_stationlist,
                 },
-        } => agency_event::run(cli.json, comcat_detail, discovery_receipt),
+        } => agency_event::run(
+            cli.json,
+            comcat_detail,
+            discovery_receipt,
+            shakemap_stationlist.as_deref(),
+        ),
         Command::Waveform {
             command:
                 WaveformCommand::Normalize {

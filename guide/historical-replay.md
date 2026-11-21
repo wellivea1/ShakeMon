@@ -66,6 +66,14 @@ origin, reported origin, catalog update, product update, and retrieval clocks
 distinct. Separate agency issue and effective times are unavailable from this
 origin metadata. The command leaves replay and alert state untouched.
 
+Add `--shakemap-stationlist "ABSOLUTE_PATH_TO_STATIONLIST_JSON"` to inspect a
+retained station list alongside its event detail. The original bytes must match
+the content length and SHA-256 of a unique ShakeMap revision in the retained
+detail, and the station list must identify the same event. The inspection counts
+macroseismic rows and identifies their PGA and PGV summaries that match values
+derived from reported intensity. Measured instrumental amplitudes require
+separate admission, even when the list contains rows of other types.
+
 ### External phase references
 
 Historical-session schema 3 additionally accepts SHA-256-pinned

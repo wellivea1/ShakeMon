@@ -12,6 +12,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::{CommandStatus, read_bounded_file, write_output};
 
+mod stationlist;
+
 const MAX_DETAIL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DISCOVERY_BYTES: usize = 128 * 1024;
 
@@ -74,7 +76,12 @@ struct OriginProperties {
     parameters_public_id: Option<String>,
 }
 
-pub(super) fn run(json: bool, detail_path: &Path, discovery_path: &Path) -> Result<CommandStatus> {
+pub(super) fn run(
+    json: bool,
+    detail_path: &Path,
+    discovery_path: &Path,
+    stationlist_path: Option<&Path>,
+) -> Result<CommandStatus> {
     let filename = detail_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -158,7 +165,10 @@ pub(super) fn run(json: bool, detail_path: &Path, discovery_path: &Path) -> Resu
         }));
     }
 
-    let result = json!({
+    let stationlist = stationlist_path
+        .map(|path| stationlist::inspect(path, &detail_bytes, &detail.id))
+        .transpose()?;
+    let mut result = json!({
         "schema_version": "eewctl.provider.comcat-origin/1",
         "evidence_role": "retrospective_agency_reference",
         "provenance": {
@@ -182,6 +192,9 @@ pub(super) fn run(json: bool, detail_path: &Path, discovery_path: &Path) -> Resu
         "agency_effective_utc": null,
         "warning_capability": false,
     });
+    if let Some(stationlist) = &stationlist {
+        result["shakemap_stationlist"] = serde_json::to_value(stationlist)?;
+    }
     write_output(json, &result, || {
         let mut lines = format!(
             "USGS ComCat event {} · retrospective agency reference\n\
@@ -210,6 +223,9 @@ pub(super) fn run(json: bool, detail_path: &Path, discovery_path: &Path) -> Resu
         lines.push_str(
             "\nSeparate agency issue and effective times unavailable. Warning capability disabled.",
         );
+        if let Some(stationlist) = &stationlist {
+            lines.push_str(&format!("\n{stationlist}"));
+        }
         lines
     })?;
     Ok(CommandStatus::Success)
