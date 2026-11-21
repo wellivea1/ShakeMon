@@ -78,8 +78,8 @@ pub use format_v2_owner::{
 pub use manifest::{
     CaptureFormatV1ObjectPlan, CaptureReceipt, CaptureWriter, MANIFEST_FORMAT_VERSION,
     MAX_CAPTURE_MANIFEST_BYTES, VerifiedCapture, verify_capture_directory,
-    verify_capture_directory_bounded, verify_capture_directory_count_bounded,
-    verify_capture_directory_count_bounded_with_progress,
+    verify_capture_directory_bounded, verify_capture_directory_bounded_with_progress,
+    verify_capture_directory_count_bounded, verify_capture_directory_count_bounded_with_progress,
     verify_capture_directory_count_concurrent_with_progress, verify_manifest_bytes,
     verify_manifest_file,
 };

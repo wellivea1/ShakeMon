@@ -474,16 +474,25 @@ async fn reconcile_raw_capture(
     limit: usize,
     stall_timeout: Duration,
 ) -> Result<usize, RawReadBackError> {
-    let (verified, mut progress) = watch::channel(());
-    let mut completion = spawn_owned_io("regional raw read-back", move || {
+    let (verified, progress) = watch::channel(());
+    let completion = spawn_owned_io("regional raw read-back", move || {
         verify_capture_directory_count_concurrent_with_progress(storage.as_ref(), limit, || {
             verified.send(()).unwrap_or(());
         })
     })
     .map_err(RawReadBackError::WorkerStart)?;
+    wait_for_raw_progress(completion, progress, stall_timeout)
+        .await?
+        .map_err(Into::into)
+}
 
-    // A large grant can take longer than one interval while records are still
-    // verifying. A stalled worker retains its original storage owner.
+async fn wait_for_raw_progress<T>(
+    mut completion: oneshot::Receiver<T>,
+    mut progress: watch::Receiver<()>,
+    stall_timeout: Duration,
+) -> Result<T, RawReadBackError> {
+    // Verified work renews the wait when a healthy scan exceeds one interval.
+    // A confirmed result requires the worker's complete output.
     let deadline = tokio::time::sleep(stall_timeout);
     tokio::pin!(deadline);
     let mut progress_open = true;
@@ -492,9 +501,7 @@ async fn reconcile_raw_capture(
             biased;
             () = &mut deadline => return Err(RawReadBackError::Stalled),
             result = &mut completion => {
-                return result
-                    .map_err(|_| RawReadBackError::WorkerLost)?
-                    .map_err(RawReadBackError::from);
+                return result.map_err(|_| RawReadBackError::WorkerLost);
             }
             advanced = progress.changed(), if progress_open => {
                 if advanced.is_ok() {
@@ -503,6 +510,32 @@ async fn reconcile_raw_capture(
                     progress_open = false;
                 }
             }
+        }
+    }
+}
+
+async fn observe_closed_progress_witnesses<T: Send + 'static>(
+    authority: &Arc<Authority>,
+    stall_timeout: Duration,
+    operation: impl FnOnce(&dyn Fn()) -> Result<T> + Send + 'static,
+) -> Option<T> {
+    let lease = authority.clone();
+    let (verified, progress) = watch::channel(());
+    let result = async {
+        let completion = spawn_owned_io("regional closed progress witness", move || {
+            // The current and predecessor leases must outlive detached reads.
+            let _lease = lease;
+            operation(&|| verified.send(()).unwrap_or(()))
+        })
+        .map_err(RawReadBackError::WorkerStart)?;
+        wait_for_raw_progress(completion, progress, stall_timeout).await?
+    }
+    .await;
+    match result {
+        Ok(witnesses) => Some(witnesses),
+        Err(error) => {
+            authority.fail(format!("regional closed progress witness: {error}"));
+            None
         }
     }
 }
@@ -3219,21 +3252,30 @@ pub async fn run_with_policy_predecessor(
         let unknown_tail = restored
             .as_ref()
             .map_or_else(Vec::new, |restored| restored.unknown_tail.clone());
-        let outcome = tokio::task::spawn_blocking(move || {
-            let witnesses =
-                predecessor::retain_witnesses(&summaries, &capture_sources, &metadata, &inherited)?;
-            let unknown =
-                predecessor::retain_unknown_witnesses(&unknown_tail, &witnesses, &metadata)?;
-            Ok::<_, anyhow::Error>((witnesses, unknown))
-        })
-        .await;
-        match outcome {
-            Ok(Ok((witnesses, unknown))) => {
-                closed_progress_witnesses = witnesses;
-                unknown_tail_witnesses = unknown;
-            }
-            Ok(Err(error)) => authority.fail(format!("regional closed progress witness: {error}")),
-            Err(_) => authority.fail("regional closed progress witness outcome unknown"),
+        if let Some((witnesses, unknown)) = observe_closed_progress_witnesses(
+            &authority,
+            DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+            move |verified| {
+                let witnesses = predecessor::retain_witnesses(
+                    &summaries,
+                    &capture_sources,
+                    &metadata,
+                    &inherited,
+                    verified,
+                )?;
+                let unknown = predecessor::retain_unknown_witnesses(
+                    &unknown_tail,
+                    &witnesses,
+                    &metadata,
+                    verified,
+                )?;
+                Ok((witnesses, unknown))
+            },
+        )
+        .await
+        {
+            closed_progress_witnesses = witnesses;
+            unknown_tail_witnesses = unknown;
         }
     }
     let shadow_result = if let Some(finish) = shadow_finish {
@@ -3680,6 +3722,62 @@ mod tests {
         })
         .await?;
         assert_eq!(error.unconfirmed_reason(), Some("no_verified_progress"));
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_checkpoint_witness_does_not_hold_runtime_or_publish_a_late_result() -> Result<()> {
+        let authority = authority();
+        let worker_authority = Arc::downgrade(&authority);
+        let (release, blocked) = synchronous::channel::<()>();
+        let (entered, started) = synchronous::channel();
+        let (completion, observed) = synchronous::channel();
+        let (finished, returned) = synchronous::channel();
+        let owner = thread::spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let result = runtime.block_on(observe_closed_progress_witnesses(
+                &authority,
+                Duration::from_millis(100),
+                move |verified| {
+                    verified();
+                    entered.send(())?;
+                    let _released = blocked.recv();
+                    Ok("authored witness returned after its deadline")
+                },
+            ));
+            completion.send((result, authority.failure()))?;
+            drop(runtime);
+            drop(authority);
+            finished.send(())?;
+            Ok(())
+        });
+
+        let worker_started = started.recv_timeout(Duration::from_secs(3)).is_ok();
+        let finalization = observed.recv_timeout(Duration::from_secs(3));
+        let runtime_returned = returned.recv_timeout(Duration::from_secs(3)).is_ok();
+        let lease_retained = worker_authority.upgrade().is_some();
+        // Release the authored fault even on the unbounded predecessor.
+        drop(release);
+        owner
+            .join()
+            .map_err(|_| anyhow::anyhow!("runtime owner panicked"))??;
+
+        assert!(worker_started);
+        let (witnesses, failure) = finalization?;
+        assert!(witnesses.is_none());
+        assert_eq!(
+            failure.as_deref(),
+            Some(
+                "regional closed progress witness: regional raw read-back stalled; outcome unknown"
+            )
+        );
+        assert!(runtime_returned, "witness read blocked runtime shutdown");
+        assert!(
+            lease_retained,
+            "late witness worker dropped its storage authority"
+        );
         Ok(())
     }
 

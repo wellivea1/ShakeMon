@@ -843,7 +843,11 @@ retaining bounded original raw witnesses across quiet runs. The additional
 `--regional-checkpoint` option emits v5 execution records and writes confirmed
 journal-prefix checkpoints. It restores confirmed frontiers into cold science
 and explicitly withholds captured input whose prior outcome is unknown; it does
-not replay an interrupted tail. The default v1 path above remains.
+not replay an interrupted tail. Final restart results require a complete raw
+witness scan. If witness verification stalls for five seconds, the run records
+an unknown outcome and the worker keeps its storage leases until it returns.
+Recovery can still verify the last confirmed journal-prefix checkpoint. The
+default v1 path above remains.
 
 ## Optional provisional DSP
 

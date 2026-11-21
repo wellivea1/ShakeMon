@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
 use eew_capture::{
     CaptureReceiptReference, VerifiedCapture, verify_capture_directory_bounded,
-    verify_manifest_file,
+    verify_capture_directory_bounded_with_progress, verify_manifest_file,
 };
 use eew_core::{
     ComponentGroupKey, ComponentGroupRetirement, ConfigValidationContext, NormalizedWaveformRecord,
@@ -237,12 +237,20 @@ fn verify_raw(
     directory: &std::path::Path,
     receipt: &CaptureReceiptReference,
 ) -> Result<VerifiedCapture> {
+    verify_raw_with_progress(directory, receipt, &|| {})
+}
+
+fn verify_raw_with_progress(
+    directory: &std::path::Path,
+    receipt: &CaptureReceiptReference,
+    verified: &dyn Fn(),
+) -> Result<VerifiedCapture> {
     ensure!(
         directory.is_absolute(),
         "frontier witness raw directory must be absolute"
     );
     let expected = receipt.clone().into_capture_receipt()?;
-    let storage = super::raw_epochs::open_recorded(directory)
+    let storage = super::raw_epochs::open_recorded_with_progress(directory, verified)
         .context("frontier witness raw capture unavailable or corrupt")?;
     let capture = verify_manifest_file(storage.as_ref(), &expected.manifest_file)
         .context("frontier witness raw capture unavailable or corrupt")?;
@@ -250,6 +258,7 @@ fn verify_raw(
         capture.receipt() == &expected,
         "frontier witness capture receipt differs"
     );
+    verified();
     Ok(capture)
 }
 
@@ -279,7 +288,15 @@ impl ClosedProgressWitness {
         &self,
         snapshots: &[&AdmittedStationXmlSnapshot],
     ) -> Result<ComponentGroupRetirement> {
-        let capture = verify_raw(&self.raw_directory, &self.capture)?;
+        self.verify_with_progress(snapshots, &|| {})
+    }
+
+    fn verify_with_progress(
+        &self,
+        snapshots: &[&AdmittedStationXmlSnapshot],
+        verified: &dyn Fn(),
+    ) -> Result<ComponentGroupRetirement> {
+        let capture = verify_raw_with_progress(&self.raw_directory, &self.capture, verified)?;
         prove_coverage(&self.frontier, &capture, snapshots)?
             .context("frontier witness has no verified raw-coverage witness")
     }
@@ -1275,6 +1292,7 @@ pub(super) fn retain_witnesses(
     sources: &[CaptureSource],
     snapshots: &[AdmittedStationXmlSnapshot],
     inherited: &[ClosedProgressWitness],
+    verified: &dyn Fn(),
 ) -> Result<Vec<ClosedProgressWitness>> {
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
     let mut wanted = BTreeMap::new();
@@ -1310,7 +1328,7 @@ pub(super) fn retain_witnesses(
             .get(&encoded)
             .is_some_and(|(_, frontier)| frontier == &witness.frontier)
         {
-            witness.verify(&snapshot_refs)?;
+            witness.verify_with_progress(&snapshot_refs, verified)?;
             wanted.remove(&encoded);
             witnesses.push(witness.clone());
         }
@@ -1322,11 +1340,17 @@ pub(super) fn retain_witnesses(
         {
             continue;
         }
-        let storage = super::raw_epochs::open_recorded(&source.raw_directory)?;
-        for capture in verify_capture_directory_bounded(storage.as_ref(), source.maximum)? {
-            let Ok(record) =
-                normalize_verified_seedlink_capture(&capture, SeedLinkProtocol::V4, &snapshot_refs)
-            else {
+        let storage =
+            super::raw_epochs::open_recorded_with_progress(&source.raw_directory, verified)?;
+        for capture in verify_capture_directory_bounded_with_progress(
+            storage.as_ref(),
+            source.maximum,
+            verified,
+        )? {
+            let normalized =
+                normalize_verified_seedlink_capture(&capture, SeedLinkProtocol::V4, &snapshot_refs);
+            verified();
+            let Ok(record) = normalized else {
                 continue;
             };
             let group = serde_json::to_string(&serde_json::to_value(
@@ -1357,6 +1381,7 @@ pub(super) fn retain_unknown_witnesses(
     floors: &[UnknownTailFloor],
     witnesses: &[ClosedProgressWitness],
     snapshots: &[AdmittedStationXmlSnapshot],
+    verified: &dyn Fn(),
 ) -> Result<Vec<RawCaptureWitness>> {
     if floors.is_empty() {
         return Ok(Vec::new());
@@ -1364,7 +1389,7 @@ pub(super) fn retain_unknown_witnesses(
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
     let progress = witnesses
         .iter()
-        .map(|witness| witness.verify(&snapshot_refs))
+        .map(|witness| witness.verify_with_progress(&snapshot_refs, verified))
         .collect::<Result<Vec<_>>>()?;
     Ok(floors
         .iter()
