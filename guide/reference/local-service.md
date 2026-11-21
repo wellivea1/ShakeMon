@@ -25,6 +25,12 @@ before explicitly removing a stale socket. Normal shutdown removes only the
 socket created by that daemon instance. Windows keeps its local named-pipe
 default; endpoint accept failures stop the daemon with an error.
 
+During reconnect, the console keeps the last coherent cut for inspection. A
+snapshot for the same service and stream epoch must retain that sequence and
+product state or advance the sequence. A lower sequence or conflicting product
+state leaves the last cut in place and the connection unavailable. A new service
+or stream epoch has its own sequence.
+
 The daemon drains admitted durable site writes before closing its execution owner.
 A site-write acknowledgement timeout leaves storage marked uncertain until restart
 and read-back; it does not cancel a filesystem operation. Uninterruptible filesystem

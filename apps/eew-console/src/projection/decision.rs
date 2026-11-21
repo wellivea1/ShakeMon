@@ -53,6 +53,16 @@ pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, 
 
 #[cfg(test)]
 pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
+    decision_envelopes_for_tests(final_reason, false)
+}
+
+#[cfg(test)]
+pub(crate) fn expired_envelopes_for_tests() -> Vec<ProductEnvelope> {
+    decision_envelopes_for_tests(None, true)
+}
+
+#[cfg(test)]
+fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec<ProductEnvelope> {
     use eew_backend::decision::{
         BackendDecision, BackendDecisionSettings, REGIONAL_CLOCK_RECOVERY_LINEAGE,
         REGIONAL_CLOCK_RECOVERY_REASON,
@@ -102,7 +112,7 @@ pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnve
             settings,
             digest(1),
             digest(2),
-            clock,
+            clock.clone(),
         )
         .expect("owner");
         if final_reason.is_none() {
@@ -192,6 +202,25 @@ pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnve
         )
         .expect("service");
         service.attach_decisions(manager).expect("attach");
+        if expire {
+            clock
+                .advance(DurationNanos::from_nanos(1000))
+                .expect("lease boundary");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if service
+                        .drive_lifecycle()
+                        .expect("poll lease expiry")
+                        .is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("bounded expiry");
+        }
         let mut envelopes = service.snapshot().products;
         envelopes.retain(|envelope| {
             envelope.payload_schema_version == eew_backend::decision::DECISION_VIEW_SCHEMA

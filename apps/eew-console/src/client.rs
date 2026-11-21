@@ -36,7 +36,7 @@ use eew_protocol::{
     ClockState, Command, CommandArguments, CommandResult, CommandStatus, CommandType,
     DeleteMonitoredSite, Limits, LogicalMessage, MessageTransitTiming, MonitoredSiteDraft,
     OpaqueId, PROTOCOL_VERSION, ProductEnvelope, ProductKind, ProtocolTimestamp, Recovery,
-    ReducerState, ReplaceMonitoredSite, Sequence, Sha256Hex,
+    ReducerState, ReplaceMonitoredSite, Sequence, Sha256Hex, Snapshot,
 };
 use tokio::io::AsyncRead;
 
@@ -897,6 +897,7 @@ fn apply_message(
 ) -> Result<(), String> {
     match message {
         LogicalMessage::Snapshot(snapshot) => {
+            validate_snapshot_continuity(&snapshot, service_instance_id, view)?;
             let qualification = snapshot.qualification.clone();
             let mode = snapshot.mode;
             let epoch = snapshot.stream_epoch.as_str().to_owned();
@@ -1053,6 +1054,48 @@ fn apply_message(
         | LogicalMessage::Command(_) => {
             return Err("the backend sent a message only a client may send".to_owned());
         }
+    }
+    Ok(())
+}
+
+fn validate_snapshot_continuity(
+    snapshot: &Snapshot,
+    service: &OpaqueId,
+    view: &SharedView,
+) -> Result<(), String> {
+    if snapshot.service_instance_id != *service {
+        return Err("a snapshot came from a different service instance".to_owned());
+    }
+    // The reconnect reducer starts empty, but the console still holds its last
+    // validated cut. Publication clocks and message identities may change.
+    let prior = view
+        .lock()
+        .map(|view| Arc::clone(&view))
+        .map_err(|_| "the current console view is unavailable".to_owned())?;
+    if prior.service_instance_id.as_deref() != Some(service.as_str())
+        || prior.stream_epoch.as_deref() != Some(snapshot.stream_epoch.as_str())
+    {
+        return Ok(());
+    }
+    let sequence = snapshot.sequence.get();
+    let same_products = || {
+        // The reducer publishes products in identity order. Snapshot senders
+        // may serialize the same set in a different order.
+        snapshot.products.len() == prior.products.len()
+            && snapshot.products.iter().all(|product| {
+                prior
+                    .products
+                    .binary_search_by(|old| old.product_id.cmp(&product.product_id))
+                    .ok()
+                    .and_then(|index| prior.products.get(index))
+                    == Some(product)
+            })
+    };
+    if sequence < prior.sequence || (sequence == prior.sequence && !same_products()) {
+        return Err(
+            "a snapshot conflicts with the last observed cut for this service and stream"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -1431,6 +1474,76 @@ mod tests {
             products: Vec::new(),
             qualification: Some("experimental test fixture".to_owned()),
         }
+    }
+
+    #[test]
+    fn reconnect_does_not_replace_expired_decision_with_an_old_same_stream_view() {
+        use crate::projection::{
+            Projected, decision_envelopes_for_tests, expired_decision_envelopes_for_tests,
+        };
+        use eew_core::DecisionLifecycleState;
+        use eew_protocol::ClientReducer;
+
+        let service = OpaqueId::new("test", "service.decision").expect("valid ID");
+        let stream = OpaqueId::new("test", "epoch.decision").expect("valid epoch");
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let apply = |snapshot, reducer: &mut ClientReducer| {
+            apply_message(
+                LogicalMessage::Snapshot(Box::new(snapshot)),
+                reducer,
+                &view,
+                &service,
+            )
+        };
+        let observed = || {
+            let view = view.lock().expect("shared client view");
+            let projected = Projected::from_envelopes(&view.products);
+            (
+                projected.decision_views()[0].records[0].clone(),
+                view.connection.clone(),
+            )
+        };
+        let mut old = snapshot(&service, &stream);
+        old.sequence = Sequence::new(1);
+        old.products = decision_envelopes_for_tests(None);
+        let mut terminal = snapshot(&service, &stream);
+        terminal.sequence = Sequence::new(2);
+        terminal.products = expired_decision_envelopes_for_tests();
+        let mut initial = ClientReducer::new(client_limits());
+        apply(old.clone(), &mut initial).expect("initial acknowledged decision");
+        let (issued, connection) = observed();
+        assert_eq!(issued.state, DecisionLifecycleState::Active);
+        assert!(connection.is_current());
+        apply(terminal.clone(), &mut initial).expect("terminal cut");
+        let (expired, connection) = observed();
+        assert_eq!(expired.identity.decision_id, issued.identity.decision_id);
+        assert_eq!(expired.state, DecisionLifecycleState::Expired);
+        assert!(connection.is_current());
+        record_session_loss(&view, "authored disconnect".to_owned());
+
+        let mut reconnect = ClientReducer::new(client_limits());
+        assert!(apply(old.clone(), &mut reconnect).is_err());
+        let mut conflicting = old.clone();
+        conflicting.sequence = terminal.sequence;
+        assert!(apply(conflicting, &mut reconnect).is_err());
+        let mut mislabeled = old.clone();
+        mislabeled.service_instance_id = OpaqueId::new("test", "service.other").expect("other ID");
+        assert!(apply(mislabeled, &mut reconnect).is_err());
+        let (last, connection) = observed();
+        assert_eq!(last, expired);
+        assert!(!connection.is_current());
+
+        terminal.backend_publication = Some(publication(20));
+        apply(terminal, &mut reconnect).expect("same terminal cut can reconnect");
+        let (restored, connection) = observed();
+        assert_eq!(restored, expired);
+        assert!(connection.is_current());
+
+        old.stream_epoch = OpaqueId::new("test", "epoch.reopened").expect("fresh epoch");
+        apply(old, &mut reconnect).expect("a new epoch owns its own sequence");
+        let (new_scope, connection) = observed();
+        assert_eq!(new_scope, issued);
+        assert!(connection.is_current());
     }
 
     #[test]

@@ -15,9 +15,12 @@ use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
 
 mod decision;
 mod site_policy;
-#[cfg(test)]
-pub(crate) use decision::envelopes_for_tests as decision_envelopes_for_tests;
 pub use decision::{DecisionProjection, RegionalDecisionEnd};
+#[cfg(test)]
+pub(crate) use decision::{
+    envelopes_for_tests as decision_envelopes_for_tests,
+    expired_envelopes_for_tests as expired_decision_envelopes_for_tests,
+};
 use eew_products::{
     arrival::ArrivalField,
     detection::DetectionCandidate,
