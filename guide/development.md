@@ -126,8 +126,9 @@ cargo xtask provenance python-sbom --output target/python-reference.cdx.json
 The CycloneDX 1.5 output preserves uv’s dependency graph across all extras and
 groups, records the original `uv.lock` and `pyproject.toml` digests, and lists
 the locked URLs and expected SHA-256 values for wheels and source distributions.
-The export uses the lock metadata without downloading distributions. Python
-build-isolation dependencies and license review remain outside this inventory.
+The export uses the lock metadata without downloading distributions. Isolated
+build requirements have exact versions in `pyproject.toml`. Artifact hash
+verification and license review require separate release evidence.
 [uv export documentation](https://docs.astral.sh/uv/concepts/projects/export/).
 
 Retain the exact source revision and output digests with the review. A complete
