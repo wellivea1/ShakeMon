@@ -624,36 +624,36 @@ fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
 }
 
 fn feed(health: &Health, now: MonotonicTimestamp, closed: bool) -> crate::FeedHealth {
-    let delivering =
-        if health.finished || closed || health.transport_link != crate::LinkState::Connected {
-            0
-        } else {
-            u32::try_from(
-                health
-                    .channels
-                    .iter()
-                    .filter(|c| {
-                        now.nanos()
-                            .checked_sub(c.receipt_monotonic.nanos())
-                            .is_some_and(|age| age <= health.receipt_stale_after_nanos)
-                    })
-                    .count(),
-            )
-            .unwrap_or(u32::MAX)
-        };
+    let link_state = if health.finished
+        || closed
+        || health.failure_category.is_some()
+        || health.processing.failure.is_some()
+    {
+        crate::LinkState::Lost
+    } else {
+        health.transport_link
+    };
+    let delivering = if link_state == crate::LinkState::Connected {
+        u32::try_from(
+            health
+                .channels
+                .iter()
+                .filter(|c| {
+                    now.nanos()
+                        .checked_sub(c.receipt_monotonic.nanos())
+                        .is_some_and(|age| age <= health.receipt_stale_after_nanos)
+                })
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    } else {
+        0
+    };
     let named = u32::try_from(health.configured_sources.len()).unwrap_or(u32::MAX);
     crate::FeedHealth {
         schema_version: crate::FEED_HEALTH_SCHEMA.to_owned(),
         feed_id: "development.station".to_owned(),
-        link_state: if health.finished
-            || closed
-            || health.failure_category.is_some()
-            || health.processing.failure.is_some()
-        {
-            crate::LinkState::Lost
-        } else {
-            health.transport_link
-        },
+        link_state,
         source_kind: match health.input_mode {
             InputMode::DevelopmentProvider => crate::SourceKind::LiveStream,
             InputMode::InjectedFixture => crate::SourceKind::BundledFixture,

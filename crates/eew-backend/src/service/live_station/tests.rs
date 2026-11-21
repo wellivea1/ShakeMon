@@ -150,6 +150,64 @@ fn live_station_stale_receipts_and_closed_owner_remain_explicit() -> Result<(), 
 }
 
 #[test]
+fn live_station_failures_withhold_current_delivery_and_keep_original_receipts()
+-> Result<(), Box<dyn Error>> {
+    for processor_failed in [false, true] {
+        let (mut service, _, mut view) = fixture()?;
+        let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+        service.attach_development_live_station(receiver)?;
+        let initial: crate::FeedHealth = serde_json::from_value(service.feed.payload.clone())?;
+        assert_eq!(initial.link_state, crate::LinkState::Connected);
+        assert_eq!(initial.stations.delivering, 1);
+        assert!(initial.newest_data_utc.is_some());
+
+        view.version += 1;
+        if processor_failed {
+            view.health.processing.failure = Some("authored_processing_failure".to_owned());
+        } else {
+            view.health.failure_category = Some("station_output_persistence".to_owned());
+        }
+        sender.send_replace(Arc::new(view.clone()));
+        service
+            .poll_development_live_station()?
+            .ok_or("missing failure cut")?;
+        let snapshot = service.snapshot();
+        let product = snapshot
+            .products
+            .iter()
+            .find(|product| product.product_kind == ProductKind::FeedHealth)
+            .ok_or("missing feed health")?;
+        let failed: crate::FeedHealth = serde_json::from_value(product.payload.clone())?;
+        assert_eq!(failed.link_state, crate::LinkState::Lost);
+        assert_eq!(
+            failed.stations,
+            crate::StationCensus {
+                named: 1,
+                delivering: 0,
+                degraded: 0,
+                silent: 1,
+            }
+        );
+        assert_eq!(failed.newest_data_utc, initial.newest_data_utc);
+        assert_eq!(failed.clock_quality, crate::ClockQuality::HostUnqualified);
+        assert_eq!(failed.latency_basis, crate::LatencyBasis::Unavailable);
+        assert!(!failed.warning_capability);
+        let station = snapshot
+            .products
+            .iter()
+            .find(|product| product.product_kind == ProductKind::StationState)
+            .ok_or("missing station health")?;
+        let health: Health = serde_json::from_value(station.payload.clone())?;
+        assert_eq!(health.channels, view.health.channels);
+        assert_eq!(health.transport_link, crate::LinkState::Connected);
+        assert_eq!(health.failure_category, view.health.failure_category);
+        assert_eq!(health.processing.failure, view.health.processing.failure);
+        assert!(service.poll_development_live_station()?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn live_station_refused_attachment_and_changed_view_are_atomic() -> Result<(), Box<dyn Error>> {
     let (mut service, _, mut view) = fixture()?;
     let before = service.snapshot();
