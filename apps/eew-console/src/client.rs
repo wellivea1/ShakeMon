@@ -25,7 +25,9 @@ use std::{
 use eew_backend::{
     DEFAULT_MAX_FRAME_BYTES, client_hello,
     decision::{DECISION_VIEW_SCHEMA, regional_decision_declaration},
-    read_frame, write_frame,
+    read_frame,
+    session::HANDSHAKE_TIMEOUT,
+    write_frame,
 };
 use eew_protocol::signed::{
     ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
@@ -530,25 +532,33 @@ async fn session(
         .push(DECISION_VIEW_SCHEMA.to_owned());
     let authentication_clock = Arc::new(AuthenticationClock::new());
     let mut receiver = None;
-    if let Some(keys) = keys {
-        let request = SignedSessionRequest::new(hello).map_err(|e| e.to_string())?;
-        receiver = Some(
-            SignedReceiver::new(keys, request.session_nonce, DEFAULT_MAX_FRAME_BYTES)
-                .map_err(|e| e.to_string())?,
-        );
-        write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES)
+    let exchange = async {
+        if let Some(keys) = keys {
+            let request = SignedSessionRequest::new(hello).map_err(|e| e.to_string())?;
+            receiver = Some(
+                SignedReceiver::new(keys, request.session_nonce, DEFAULT_MAX_FRAME_BYTES)
+                    .map_err(|e| e.to_string())?,
+            );
+            write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else {
+            write_frame(
+                &mut stream,
+                &LogicalMessage::ClientHello(Box::new(hello)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
             .await
             .map_err(|e| e.to_string())?;
-    } else {
-        write_frame(
-            &mut stream,
-            &LogicalMessage::ClientHello(Box::new(hello)),
-            DEFAULT_MAX_FRAME_BYTES,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    let server = read_authenticated(&mut stream, &mut receiver, &authentication_clock).await?;
+        }
+        read_authenticated(&mut stream, &mut receiver, &authentication_clock).await
+    };
+    let server = tokio::select! {
+        () = requests.closed() => return Err("the console closed the connection".to_owned()),
+        result = tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange) => {
+            result.map_err(|_| "timed out waiting for the backend hello".to_owned())??
+        }
+    };
     let (service_instance_id, mut stream_epoch, regional_declaration) = match server.message {
         LogicalMessage::ServerHello(hello) => {
             hello.validate().map_err(|error| error.to_string())?;
@@ -1604,6 +1614,85 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    fn local_test_listener(
+        directory: &std::path::Path,
+    ) -> (String, tokio::net::windows::named_pipe::NamedPipeServer) {
+        let endpoint = format!(
+            r"\\.\pipe\eew-console-test-{}-{}",
+            std::process::id(),
+            directory.file_name().expect("temp name").to_string_lossy()
+        );
+        let listener = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&endpoint)
+            .expect("local listener");
+        (endpoint, listener)
+    }
+
+    #[cfg(unix)]
+    fn local_test_listener(directory: &std::path::Path) -> (String, tokio::net::UnixListener) {
+        let socket = directory.join("decision.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("local listener");
+        (socket.to_string_lossy().into_owned(), listener)
+    }
+
+    #[tokio::test]
+    async fn silent_local_peer_cannot_leave_console_hello_pending_forever() {
+        use super::{Wake, queue, session};
+        use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame};
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let directory = tempfile::tempdir().expect("local endpoint directory");
+        let (endpoint, listener) = local_test_listener(directory.path());
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let (_commands, mut requests) = queue::channel(Arc::clone(&view));
+        let wake = Wake::new(egui::Context::default());
+        let waiting = session(
+            &endpoint,
+            &view,
+            &mut requests,
+            "console.silent.test",
+            &wake,
+            None,
+        );
+        let peer = async {
+            #[cfg(windows)]
+            let mut wire = {
+                listener.connect().await.expect("connect");
+                listener
+            };
+            #[cfg(unix)]
+            let (mut wire, _) = listener.accept().await.expect("connect");
+            let message: LogicalMessage = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .expect("client hello sent to the silent peer");
+            assert!(matches!(message, LogicalMessage::ClientHello(_)));
+            let mut next = [0u8; 1];
+            let read = wire.read(&mut next).await;
+            assert!(
+                matches!(read, Ok(0))
+                    || read
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe),
+                "expected the client to close the silent connection: {read:?}"
+            );
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(waiting, peer)
+        })
+        .await
+        .expect("the initial client attempt must end on its own deadline");
+        let error = result.expect_err("silent peer must report a hello timeout");
+        assert!(error.contains("waiting for the backend hello"), "{error}");
+        record_session_loss(&view, error.clone());
+        let view = view.lock().expect("view");
+        assert!(matches!(view.connection, Connection::Disconnected { .. }));
+        assert_eq!(view.last_command_error.as_deref(), Some(error.as_str()));
+    }
+
     #[tokio::test]
     async fn signed_regional_session_adopts_final_state_and_keeps_commands_local() {
         use super::{QueuedRequest, Wake, now_timestamp, queue, session};
@@ -1620,30 +1709,7 @@ mod tests {
         use std::time::Duration;
 
         let directory = tempfile::tempdir().expect("local endpoint directory");
-        #[cfg(windows)]
-        let (endpoint, listener) = {
-            let endpoint = format!(
-                r"\\.\pipe\eew-console-regional-{}-{}",
-                std::process::id(),
-                directory
-                    .path()
-                    .file_name()
-                    .expect("temp name")
-                    .to_string_lossy()
-            );
-            let listener = tokio::net::windows::named_pipe::ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&endpoint)
-                .expect("local listener");
-            (endpoint, listener)
-        };
-        #[cfg(unix)]
-        let (endpoint, listener) = {
-            let socket = directory.path().join("decision.sock");
-            let listener = tokio::net::UnixListener::bind(&socket).expect("local listener");
-            (socket.to_string_lossy().into_owned(), listener)
-        };
+        let (endpoint, listener) = local_test_listener(directory.path());
 
         let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("test key");
         let signer = DevelopmentSigner::from_pkcs8(key.as_ref()).expect("signer");

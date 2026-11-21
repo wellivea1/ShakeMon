@@ -25,6 +25,10 @@ before explicitly removing a stale socket. Normal shutdown removes only the
 socket created by that daemon instance. Windows keeps its local named-pipe
 default; endpoint accept failures stop the daemon with an error.
 
+The ordinary local endpoint serves one console at a time. After opening the
+endpoint, the console has five seconds to exchange the initial hello. If the
+peer stays silent, the console ends that attempt, shows a disconnect and retries.
+
 During reconnect, the console keeps the last coherent cut for inspection. A
 snapshot for the same service and stream epoch must retain that sequence and
 product state or advance the sequence. A lower sequence or conflicting product
