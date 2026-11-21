@@ -42,6 +42,30 @@ A schema-6 session can include one SHA-256-pinned file of kind `reviewed_jma_int
 
 In **Map**, choose **View final JMA bulletin** to move to the end of the historical replay. The map fits the reporting stations and the reviewed epicentre. The colour key uses the JMA scale. Click a station or enter its code in the inspector to read its class and coordinates. Rewinding before the end removes the retrospective layer. This presentation has no assumed live availability times for the station reports.
 
+### Archived agency origin inspection
+
+If your permitted local archive has an original USGS ComCat FDSN event GeoJSON
+detail and its discovery receipt, inspect the archived origin metadata offline:
+
+```sh
+cargo run -p eewctl -- --json provider agency-event \
+  --comcat-detail "ABSOLUTE_PATH_TO_DETAIL" \
+  --discovery-receipt "ABSOLUTE_PATH_TO_DISCOVERY_JSON"
+```
+
+The discovery JSON is an array of retrieval entries. The matching entry carries
+the original filename, requested and final USGS FDSN event query URL, HTTP status,
+size, SHA-256, and UTC retrieval timestamp. The URLs must identify the FDSN
+event query for the reported ComCat event. The inspector checks the retained
+bytes against the local record. Archive use and distribution rights are
+determined separately.
+
+The result labels each source/code/update-time revision as retrospective agency
+reference evidence. It preserves agency event identifiers and keeps the catalog
+origin, reported origin, catalog update, product update, and retrieval clocks
+distinct. Separate agency issue and effective times are unavailable from this
+origin metadata. The command leaves replay and alert state untouched.
+
 ### External phase references
 
 Historical-session schema 3 additionally accepts SHA-256-pinned

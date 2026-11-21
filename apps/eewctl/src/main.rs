@@ -52,6 +52,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!("../../../tests/fixtures/synthetic-t
 const FIXTURE_UTC_NANOS: i64 = 1_800_000_000_000_000_000;
 const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
 
+mod agency_event;
 mod capture_grant;
 mod decision_content;
 mod decision_events;
@@ -329,6 +330,15 @@ enum ProviderCommand {
     Support {
         #[arg(long)]
         run_directory: PathBuf,
+    },
+    /// Inspect retrospective agency origin revisions in a retained USGS ComCat GeoJSON detail.
+    AgencyEvent {
+        /// Original USGS FDSN event GeoJSON detail file.
+        #[arg(long)]
+        comcat_detail: PathBuf,
+        /// Local discovery receipt with the original file hash and retrieval provenance.
+        #[arg(long)]
+        discovery_receipt: PathBuf,
     },
 }
 
@@ -1298,6 +1308,13 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
         Command::Provider {
             command: ProviderCommand::Support { run_directory },
         } => provider_support::run(cli.json, run_directory),
+        Command::Provider {
+            command:
+                ProviderCommand::AgencyEvent {
+                    comcat_detail,
+                    discovery_receipt,
+                },
+        } => agency_event::run(cli.json, comcat_detail, discovery_receipt),
         Command::Waveform {
             command:
                 WaveformCommand::Normalize {
