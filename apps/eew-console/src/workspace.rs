@@ -20,7 +20,7 @@ impl Console {
             .show(ctx, |ui| {
                 panels::external_reference(ui, &self.projected);
                 panels::status_rail(ui, &self.backend, &self.projected);
-                if let Some(id) = panels::alerts(ui, &mut self.alerts, &self.presentations) {
+                if let Some(id) = panels::alerts(ui, &self.alerts, &self.presentations) {
                     self.alerts.acknowledge(&id);
                 }
             });

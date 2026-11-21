@@ -70,7 +70,13 @@ For conditional source forecasts, the backend can generate an event-centred grid
 
 The bundled regional demo computes PGA at the centres of a 58-row by 70-column grid at 0.1° spacing. It publishes an authored shaking footprint out to 300 km. Centres beyond 110 km are extrapolated, centres beyond 135 km carry a stale age, and a sector east-southeast of the source has missing coverage beyond 110 km. All four grid edges lie outside the footprint. The map shows the geographic context beyond it. The earlier 30-by-30 reference replay retains its original 165 km limit. A direct-motion field samples eligible station inputs at the centres of its configured grid. The radius, age, clipping and input-quality rules can leave adjacent centres without a value. A purple or cyan arrival band belongs to the separate S or P timing layer.
 
-**System status** in the app bar opens the connection details, input health, processing history and local alert preferences from any view. The map uses an offline Natural Earth basemap and adds shaded relief, major roads and place names across the western US from 31–43°N and 125–112°W. These layers provide geographic context for the native product grids. [Cartographic sources and coverage](../assets/map-context/western-us/README.md)
+**System status** in the app bar opens the connection details, input health,
+processing history and local decision review from any view. Desktop
+notifications, sound and speech are unavailable in this build.
+
+The map uses an offline Natural Earth basemap and adds shaded relief, major
+roads and place names across the western US from 31–43°N and 125–112°W. These
+layers provide geographic context for the native product grids. [Cartographic sources and coverage](../assets/map-context/western-us/README.md)
 
 ## Use replay controls
 

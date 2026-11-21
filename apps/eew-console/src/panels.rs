@@ -1353,15 +1353,12 @@ fn pipeline_stage(ui: &mut Ui, stage: &str, state: &str) {
     });
 }
 
-/// Local alerts, and the local preferences that govern them.
+/// Local decision presentation and delivery availability.
 ///
-/// Campaign section 9.3. Everything on this panel is presentation: whether a
-/// notification appears, whether a sound plays, whether the user has
-/// acknowledged one. None of it issues, updates, downgrades, cancels, or
-/// expires a decision, and there is no control here that could.
+/// Campaign section 9.3. Acknowledgement affects local presentation.
 pub fn alerts(
     ui: &mut Ui,
-    router: &mut crate::alerts::Router,
+    router: &crate::alerts::Router,
     presentations: &[crate::alerts::Presentation],
 ) -> Option<eew_protocol::OpaqueId> {
     use crate::alerts::Gate;
@@ -1377,6 +1374,10 @@ pub fn alerts(
              applicable C3 decision profile pass.",
         );
     }
+    note(
+        ui,
+        "Desktop notifications, sound and speech are unavailable in this build.",
+    );
 
     let mut acknowledged = None;
     if presentations.is_empty() {
@@ -1417,32 +1418,6 @@ pub fn alerts(
         ui.add_space(rhythm::LABEL_GAP);
     }
 
-    section(ui, "Alert preferences");
-    let mut preferences = router.preferences();
-    let mut changed = false;
-    changed |= ui
-        .checkbox(
-            &mut preferences.desktop_notifications,
-            "Desktop notifications",
-        )
-        .changed();
-    changed |= ui.checkbox(&mut preferences.audio, "Sound").changed();
-    changed |= ui.checkbox(&mut preferences.snoozed, "Snooze").changed();
-    changed |= ui
-        .add(egui::Slider::new(&mut preferences.volume_percent, 0..=100).text("Volume"))
-        .changed();
-    if changed {
-        // The actions are dropped rather than applied: no audio is delivered in
-        // this build. Calling through anyway keeps the router's state correct
-        // for the day it is, instead of a second code path appearing then.
-        let _silenced = router.set_preferences(preferences);
-    }
-    // A visible equivalent is always present, so a user who cannot hear the
-    // sound is not relying on it.
-    note(
-        ui,
-        "Every alert is shown here whether or not it is audible.",
-    );
     acknowledged
 }
 

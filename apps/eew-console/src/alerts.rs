@@ -95,7 +95,6 @@ impl Gate {
 /// All of it presentation. None of it changes what a decision says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Preferences {
-    pub desktop_notifications: bool,
     pub audio: bool,
     /// Zero silences without disabling: a muted alert still presents visibly.
     pub volume_percent: u8,
@@ -106,7 +105,6 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            desktop_notifications: true,
             audio: false,
             volume_percent: 60,
             // Never snoozed by default. A console that started silent would
@@ -185,16 +183,12 @@ impl Router {
         self.gate
     }
 
-    #[must_use]
-    pub const fn preferences(&self) -> Preferences {
-        self.preferences
-    }
-
     /// Changes local presentation preferences.
     ///
     /// Returns the actions that follow: disabling audio stops what is playing.
     /// It never changes what a decision says, only what this machine does about
     /// it.
+    #[cfg(test)]
     pub fn set_preferences(&mut self, preferences: Preferences) -> Vec<Action> {
         let silence = !preferences.audio || preferences.snoozed;
         self.preferences = preferences;
@@ -506,6 +500,26 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action, Action::StartAudio { .. }))
         );
+
+        let shown = std::slice::from_ref(present(&actions)[0]);
+        let tree = crate::a11y::tree_of(|ui| {
+            crate::panels::alerts(ui, &router, shown);
+        });
+        assert!(
+            tree.nodes.iter().all(|(_, node)| !matches!(
+                node.role(),
+                accesskit::Role::CheckBox | accesskit::Role::Slider
+            )),
+            "the shipped panel offers output controls without a delivery consumer"
+        );
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.label().into_iter().chain(node.value()).any(|text| {
+                text.contains("Desktop notifications, sound and speech are unavailable")
+            })
+        }));
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.role() == accesskit::Role::Button && node.label() == Some("Acknowledge")
+        }));
     }
 
     #[test]
@@ -651,7 +665,7 @@ mod tests {
         assert_eq!(marked, vec![Action::Present(stale)]);
         let shown = present(&marked)[0];
         let tree = crate::a11y::tree_of(|ui| {
-            crate::panels::alerts(ui, &mut router, std::slice::from_ref(shown));
+            crate::panels::alerts(ui, &router, std::slice::from_ref(shown));
         });
         assert!(tree.nodes.iter().any(|(_, node)| {
             node.label()
@@ -803,10 +817,6 @@ mod tests {
             Preferences {
                 audio: true,
                 snoozed: true,
-                ..Preferences::default()
-            },
-            Preferences {
-                desktop_notifications: false,
                 ..Preferences::default()
             },
         ] {
