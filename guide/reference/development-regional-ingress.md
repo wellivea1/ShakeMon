@@ -357,6 +357,21 @@ With `--regional-working-state`, the descriptor can include
 existing system-source configuration and its explicit phase policy. The
 original bytes are retained in the primary run directory.
 
+For an authenticated source input, sign the JSON with
+`eewctl config sign-source-fitting` and use its detached signature together with
+an independently pinned public key when starting the regional run.
+
+```sh
+eewd --development-regional DESCRIPTOR_JSON --regional-working-state --regional-source-signature SOURCE_SIG --trusted-regional-source-key PUBLIC_KEY_HEX
+```
+
+The `verified_source` SHA-256 pin still applies. The daemon verifies both the
+digest and the source signature before preparing provider intake. It retains the
+verified JSON as `regional-source-config.json` and the detached signature as
+`regional-source-config.sig`. The source declarations record the signature and
+signer digests for authenticated runs. The configured model and its content
+identity are derived from the original JSON. [Source-fitting signature format](../live-development.md#add-development-source-and-arrival-products).
+
 The independent source worker admits receiver epochs only from selected,
 verified captures and takes original native candidate and pick revisions after
 ordered station journal admission. Its bounded queue and

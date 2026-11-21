@@ -69,6 +69,14 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
     development_regional: Option<PathBuf>,
 
+    /// Require a detached signature for the selected regional verified_source input.
+    #[arg(long, requires_all = ["development_regional", "regional_working_state", "trusted_regional_source_key"])]
+    regional_source_signature: Option<PathBuf>,
+
+    /// Independently pinned regional source-fitting Ed25519 public key in lowercase hex.
+    #[arg(long, requires = "regional_source_signature")]
+    trusted_regional_source_key: Option<String>,
+
     /// Run bounded station DSP on provisional regional inputs and retain its private diagnostics.
     #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
     regional_shadow_dsp: bool,
@@ -294,7 +302,21 @@ async fn run(cli: Cli) -> Result<()> {
         let producer = serve::development_producer()?;
         let observed_policy_predecessor =
             serve::policy_predecessor(&cli.regional_policy_predecessor, &producer).await?;
-        let result = eewd::development_regional::run_with_policy_predecessor(
+        let source_signature = cli
+            .regional_source_signature
+            .map(|path| -> Result<_> {
+                let key = cli
+                    .trusted_regional_source_key
+                    .as_deref()
+                    .context("regional source signature requires its pinned public key")?;
+                let trusted_key =
+                    eew_protocol::signed::source_fitting_config::TrustedSourceFittingKey::from_hex(
+                        key,
+                    )?;
+                Ok(eewd::development_regional::SourceSignature { path, trusted_key })
+            })
+            .transpose()?;
+        let result = eewd::development_regional::run_with_admission(
             path,
             &context,
             producer,
@@ -320,7 +342,10 @@ async fn run(cli: Cli) -> Result<()> {
                     })
                     .transpose()?,
             },
-            observed_policy_predecessor,
+            eewd::development_regional::RegionalRunAdmission {
+                observed_policy_predecessor,
+                source_signature,
+            },
         )
         .await;
         interrupt.abort();

@@ -23,6 +23,7 @@ mod source;
 mod standby;
 mod vertical_counts;
 pub use predecessor::PredecessorInput;
+pub use source::SourceSignature;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -2472,10 +2473,46 @@ pub async fn run_with_policy_predecessor(
     context: &ConfigValidationContext,
     producer: ProducerIdentity,
     clock: Arc<dyn Clock>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     options: RegionalRunOptions,
     observed_policy_predecessor: Option<crate::regional_policy_publication::recovery::Predecessor>,
 ) -> Result<Value> {
+    run_with_admission(
+        path,
+        context,
+        producer,
+        clock,
+        shutdown,
+        options,
+        RegionalRunAdmission {
+            observed_policy_predecessor,
+            source_signature: None,
+        },
+    )
+    .await
+}
+
+/// Independent inputs supplied by the caller of a finite regional run.
+#[derive(Default)]
+pub struct RegionalRunAdmission {
+    pub observed_policy_predecessor:
+        Option<crate::regional_policy_publication::recovery::Predecessor>,
+    pub source_signature: Option<SourceSignature>,
+}
+
+pub async fn run_with_admission(
+    path: &Path,
+    context: &ConfigValidationContext,
+    producer: ProducerIdentity,
+    clock: Arc<dyn Clock>,
+    mut shutdown: watch::Receiver<bool>,
+    options: RegionalRunOptions,
+    admission: RegionalRunAdmission,
+) -> Result<Value> {
+    let RegionalRunAdmission {
+        observed_policy_predecessor,
+        source_signature,
+    } = admission;
     let working_retirement = options.working_retirement;
     let predecessor = &options.predecessor;
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
@@ -2552,11 +2589,7 @@ pub async fn run_with_policy_predecessor(
         config.verified_source.is_none() || working_retirement,
         "verified regional source requires native working-state mode"
     );
-    let source_config = config
-        .verified_source
-        .as_ref()
-        .map(|selection| selection.read().map(|bytes| (selection, bytes)))
-        .transpose()?;
+    let source_config = source::admit(config.verified_source.as_ref(), source_signature.as_ref())?;
     ensure!(
         config.verified_source_sites.is_none() || source_config.is_some(),
         "verified source sites require a verified regional source"
@@ -2861,8 +2894,8 @@ pub async fn run_with_policy_predecessor(
     if let Some((_, bytes)) = &direct_config {
         primary.write_immutable(nowcast::CONFIG_NAME, bytes)?;
     }
-    if let Some((_, bytes)) = &source_config {
-        primary.write_immutable(source::CONFIG_NAME, bytes)?;
+    if let Some((_, source)) = &source_config {
+        source.retain(primary.as_ref())?;
     }
     // Retain original metadata bytes alongside their pinned descriptor provenance.
     for (index, metadata) in config.metadata.iter().enumerate() {
@@ -2993,8 +3026,8 @@ pub async fn run_with_policy_predecessor(
         header["verified_direct_motion"] =
             nowcast::declaration(selection, bytes, projection_interval, direct_journal_epochs);
     }
-    if let Some((selection, bytes)) = &source_config {
-        header["verified_source"] = source::declaration(selection, bytes);
+    if let Some((selection, configuration)) = &source_config {
+        header["verified_source"] = source::declaration(selection, configuration);
     }
     if !config.verified_standbys.is_empty() {
         header["verified_standbys"] = json!(config.verified_standbys);
@@ -3057,7 +3090,7 @@ pub async fn run_with_policy_predecessor(
             )
         })
         .transpose()?;
-    let regional_source = if let Some((selection, bytes)) = &source_config {
+    let regional_source = if let Some((selection, configuration)) = &source_config {
         let bindings = crate::regional_station::station_detector_bindings(
             runtimes
                 .values()
@@ -3068,7 +3101,7 @@ pub async fn run_with_policy_predecessor(
             minimum_free,
             producer.clone(),
             selection,
-            bytes,
+            configuration,
             started_at,
             bindings,
             has_verified_triplets,
