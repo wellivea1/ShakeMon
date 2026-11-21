@@ -16,6 +16,7 @@ use crate::TaskError;
 
 mod cargo_sbom;
 mod python_sbom;
+mod source_tar;
 
 const CURATED_SCHEMA: &str = "eew.provenance-curated-records/1";
 const INVENTORY_SCHEMA: &str = "eew.provenance-inventory/2";
@@ -39,6 +40,9 @@ pub(crate) fn run(
     }
     if first.as_deref() == Some(OsStr::new("python-sbom")) {
         return python_sbom::run(root, arguments);
+    }
+    if first.as_deref() == Some(OsStr::new("verify-source-tar")) {
+        return source_tar::run(root, arguments);
     }
     let output_argument = match (first, arguments.next(), arguments.next()) {
         (Some(flag), Some(path), None) if flag == OsStr::new("--output") => PathBuf::from(path),

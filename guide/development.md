@@ -133,3 +133,16 @@ build-isolation dependencies and license review remain outside this inventory.
 Retain the exact source revision and output digests with the review. A complete
 release review still requires artifact-specific inventories, other release
 inputs, notice and source obligations, and signed provenance.
+
+To verify an existing unprefixed Git source tar, supply the full commit object ID
+and the original tar file.
+
+```sh
+cargo xtask provenance verify-source-tar COMMIT --archive PATH_TO_SOURCE_TAR
+```
+
+Use `--archive -` to read from a binary-safe pipe. The verifier compares the
+original bytes with the local `git archive --format=tar` export for that commit,
+including Git's configured export attributes. It returns the matched tar SHA-256,
+length, commit, tree, and Git version. Review distribution rights, notices, and
+release signatures separately.
