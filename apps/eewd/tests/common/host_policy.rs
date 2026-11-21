@@ -270,6 +270,19 @@ async fn run_authored(
             if s + 1 < usize::from(SECONDS) {
                 progress.wait(&journal, (s + 1) * 3).await?;
             }
+            if s == 0 && stop == AuthoredStop::KillBeforeAcknowledgement {
+                // The first triplet has PGV but still needs PGA conversion
+                // history. Let cadence publish that grid before sending the
+                // triplets that can issue a PGA decision.
+                let pre_issue = cut_directory(&peer_publication, 2, policy_epoch_cuts)
+                    .join("cut-00000002.json");
+                tokio::time::timeout(Duration::from_secs(6), async {
+                    while !pre_issue.is_file() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+            }
             if s + 2 == usize::from(SECONDS) {
                 if stop.interrupted() {
                     let path = match stop {
@@ -745,13 +758,11 @@ fn check_interrupted(
     policy_epoch_cuts: Option<u64>,
 ) -> Result<(), Box<dyn Error>> {
     let first = cut_directory(publication, 1, policy_epoch_cuts);
-    let started: Value = serde_json::from_slice(&fs::read(first.join("cut-00000001.json"))?)?;
+    let started_bytes = fs::read(first.join("cut-00000001.json"))?;
+    let started: Value = serde_json::from_slice(&started_bytes)?;
     assert_eq!(started["trigger"], "started");
-    assert!(
-        !cut_directory(publication, 2, policy_epoch_cuts)
-            .join("cut-00000002.json")
-            .exists()
-    );
+    assert_eq!(started["ordinal"], 1);
+    assert_eq!(started["decision_revisions"], json!([]));
     let view: DecisionView = serde_json::from_value(started["decision_view"].clone())?;
     assert_eq!(view.acknowledged_head.sequence, 2);
     assert_eq!(
@@ -761,13 +772,55 @@ fn check_interrupted(
             .len(),
         0
     );
+    let before_ack = stop == AuthoredStop::KillBeforeAcknowledgement;
+    if before_ack {
+        let maximum = policy_epoch_cuts.map_or(512, |count| count * 16);
+        let mut last = 1;
+        let mut previous_sha256 = format!("{:x}", Sha256::digest(started_bytes));
+        for ordinal in 2..=maximum {
+            let path = cut_directory(publication, ordinal, policy_epoch_cuts)
+                .join(format!("cut-{ordinal:08}.json"));
+            let bytes = match fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            assert_eq!(ordinal, last + 1, "published prefix has a gap");
+            let cut: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(cut["ordinal"], ordinal);
+            assert_eq!(cut["previous_cut_sha256"], previous_sha256);
+            if ordinal == 2 {
+                assert_eq!(cut["trigger"], "grid");
+            }
+            assert_eq!(cut["decision_revisions"], json!([]));
+            let current: DecisionView = serde_json::from_value(cut["decision_view"].clone())?;
+            assert_eq!(current.registration_sha256, view.registration_sha256);
+            assert_eq!(current.acknowledged_head, view.acknowledged_head);
+            assert!(
+                current
+                    .recorded_owner()?
+                    .ok_or("published owner")?
+                    .records()
+                    .next()
+                    .is_none()
+            );
+            last = ordinal;
+            previous_sha256 = format!("{:x}", Sha256::digest(bytes));
+        }
+        assert!(last >= 2, "missing authored no-decision grid cut");
+    } else {
+        assert!(
+            !cut_directory(publication, 2, policy_epoch_cuts)
+                .join("cut-00000002.json")
+                .exists()
+        );
+    }
     BackendDecision::verify_fresh_publication(&publication.join("decisions"), &view, None, &[])?;
     let snapshot = BackendDecision::read_snapshot(
         publication.join("decisions"),
         view.registration_sha256,
         view.acknowledged_head,
     )?;
-    let before_ack = stop == AuthoredStop::KillBeforeAcknowledgement;
     assert_eq!(snapshot.has_unacknowledged_tail(), before_ack);
     assert_eq!(
         snapshot.acknowledged_head().sequence,
