@@ -49,6 +49,27 @@ To inspect actual IPC loss or recovery, use `--screenshot-connection lost` or
 These wait for an observed disconnect; receipts retain the service/epoch at
 the screenshot request. The same 30-second capture deadline applies.
 
+### Inspect recorded decisions in a renderer readback
+
+Use `--screenshot-view decisions` to capture the local decision section of
+**Products** directly. This path uses the existing screenshot output and a
+coherent local connection, so it can inspect a paused cut without waiting for
+playback or map loading. For an authored decision fixture, see [local
+ledgers](ledgers.md#try-a-synthetic-decision).
+
+The `decision_observation` in the screenshot receipt reports the PNG hash and
+the identities of the revision summaries that fit fully inside the UI clip.
+It requires the same coherent service, stream, sequence and visible rows from
+the screenshot request through the matching renderer readback. If the view
+changes, the row is outside the viewport, or the image is unavailable, the
+receipt gives the reason and withholds row evidence. It includes the latest
+local transport validation and development sender identity when observed.
+
+Request and readback observations retain unqualified host UTC and
+capture-local monotonic readings. The renderer readback supports inspection
+of a diagnostic view. Physical display timing, client warning action and
+qualified warning lead remain unavailable.
+
 > [!CAUTION]
 > A Sites **Details** capture includes exact private coordinates. Use authored
 > fixtures for images you intend to share.

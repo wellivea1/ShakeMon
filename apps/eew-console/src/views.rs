@@ -53,6 +53,9 @@ impl View {
     }
 
     pub(crate) fn for_capture(name: &str) -> Option<Self> {
+        if name == "decisions" {
+            return Some(Self::Products);
+        }
         Self::all()
             .into_iter()
             .find(|view| view.label().eq_ignore_ascii_case(name))
@@ -325,7 +328,7 @@ pub fn products(
     ui.add_space(rhythm::SECTION_GAP);
     lifecycle_details(ui, projected);
     ui.add_space(rhythm::SECTION_GAP);
-    decision_details(ui, projected);
+    decision_details(ui, projected, None);
     ui.add_space(rhythm::SECTION_GAP);
     product_ledger(ui, projected);
 }
@@ -414,7 +417,11 @@ pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
     }
 }
 
-pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
+pub(crate) fn decision_details(
+    ui: &mut Ui,
+    projected: &Projected,
+    mut viewport_rows: Option<&mut Vec<serde_json::Value>>,
+) {
     use crate::projection::RegionalDecisionEnd;
     use eew_backend::decision::DecisionViewScope;
     section(ui, "Local decision lifecycle");
@@ -489,7 +496,7 @@ pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
                 }
                 for record in &projection.records {
                     ui.separator();
-                    ui.label(format!(
+                    let summary = ui.label(format!(
                         "Decision {} / revision {} — {:?} ({:?}); cause {:?}",
                         record.identity.decision_id.sequence,
                         record.identity.revision,
@@ -497,6 +504,23 @@ pub(crate) fn decision_details(ui: &mut Ui, projected: &Projected) {
                         record.action,
                         record.cause
                     ));
+                    if let Some(rows) = viewport_rows.as_mut()
+                        && summary.rect.is_positive()
+                        && ui.is_visible()
+                        && ui.clip_rect().contains_rect(summary.rect)
+                    {
+                        rows.push(serde_json::json!({
+                            "identity": record.identity,
+                            "registration_sha256": view.registration_sha256,
+                            "acknowledged_head": view.acknowledged_head,
+                            "checkpoint_sha256": view.checkpoint_sha256,
+                            "evaluation_sha256": record.basis.evaluation_sha256,
+                            "summary_rect_logical_points": [
+                                summary.rect.min.x, summary.rect.min.y,
+                                summary.rect.max.x, summary.rect.max.y,
+                            ],
+                        }));
+                    }
                     if let Some(previous) = record.supersedes_revision {
                         ui.label(format!("Supersedes revision {previous}"));
                     }

@@ -1263,13 +1263,14 @@ impl eframe::App for Console {
             });
         let capture_ready =
             report_representative_ready || active_capture_ready || waveform_capture_ready;
+        let mut ready_for_capture = false;
         if let Some(capture) = self.screenshot.as_mut() {
-            let capture_ready = capture.ready(
+            ready_for_capture = capture.ready(
                 capture_ready,
                 self.map_context.ready().is_some(),
                 &self.backend,
             );
-            if capture.take_setup(capture_ready) {
+            if capture.take_setup(ready_for_capture) {
                 let capture_view = screenshot::argument("--screenshot-view");
                 let map_sites = capture_view.as_deref() == Some("map-sites");
                 if let Some(view) = capture_view.as_deref().and_then(View::for_capture) {
@@ -1312,7 +1313,6 @@ impl eframe::App for Console {
                     });
                 }
             }
-            capture.update(ctx, capture_ready, &self.backend);
         }
 
         // The router sees the same coherent state everything else does. A feed
@@ -1386,13 +1386,26 @@ impl eframe::App for Console {
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
         }
-        self.body(ctx);
+        let viewport_decision_rows = self.body(ctx);
+        let viewport_decision_rows = if self.system_visible || self.shortcuts_visible {
+            None
+        } else {
+            viewport_decision_rows
+        };
         self.system_window(ctx);
         self.shortcut_overlay(ctx);
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.
         self.handle_keys(ctx);
+        if let Some(capture) = self.screenshot.as_mut() {
+            capture.update(
+                ctx,
+                ready_for_capture,
+                &self.backend,
+                viewport_decision_rows,
+            );
+        }
     }
 }
 
@@ -1828,12 +1841,25 @@ impl Console {
             });
     }
 
-    fn body(&mut self, ctx: &egui::Context) {
+    fn body(&mut self, ctx: &egui::Context) -> Option<Vec<serde_json::Value>> {
+        let mut decision_rows = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
             .show(ctx, |ui| match self.view {
                 View::Map => self.map_workspace(ui),
                 View::Products => self.padded_scroll(ui, "products", |console, ui| {
+                    if console
+                        .screenshot
+                        .as_ref()
+                        .is_some_and(screenshot::Capture::decision_focus)
+                    {
+                        views::decision_details(
+                            ui,
+                            &console.projected,
+                            Some(decision_rows.insert(Vec::new())),
+                        );
+                        return;
+                    }
                     let clock_s = console.clock_s();
                     views::products(
                         ui,
@@ -1874,6 +1900,7 @@ impl Console {
                     views::provenance(ui, &console.projected);
                 }),
             });
+        decision_rows
     }
 
     fn padded_scroll(

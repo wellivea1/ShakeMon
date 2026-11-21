@@ -272,7 +272,7 @@ mod tests {
         let projected = crate::projection::Projected::from_envelopes(
             &crate::projection::decision_envelopes_for_tests(None),
         );
-        let update = tree_of(|ui| views::decision_details(ui, &projected));
+        let update = tree_of(|ui| views::decision_details(ui, &projected, None));
         let text = readable(&update);
         for expected in [
             "local decision lifecycle",
@@ -306,6 +306,38 @@ mod tests {
     }
 
     #[test]
+    fn decision_screenshot_collects_only_revision_summaries_inside_the_ui_clip() {
+        let projected = crate::projection::Projected::from_envelopes(
+            &crate::projection::decision_envelopes_for_tests(None),
+        );
+        let original = &projected.decision_views()[0];
+        let mut rows = Vec::new();
+        drop(tree_of(|ui| {
+            rows.clear();
+            views::decision_details(ui, &projected, Some(&mut rows));
+        }));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["identity"],
+            serde_json::json!(original.records[0].identity)
+        );
+        assert_eq!(
+            rows[0]["acknowledged_head"],
+            serde_json::json!(original.view.acknowledged_head)
+        );
+        assert_eq!(
+            rows[0]["evaluation_sha256"],
+            serde_json::json!(original.records[0].basis.evaluation_sha256)
+        );
+        rows.clear();
+        drop(tree_of(|ui| {
+            ui.set_clip_rect(egui::Rect::NOTHING);
+            views::decision_details(ui, &projected, Some(&mut rows));
+        }));
+        assert!(rows.is_empty());
+    }
+
+    #[test]
     fn the_final_regional_cut_reports_its_disposition_accessibly() {
         for (reason, expected) in [
             ("upstream_closed", "confirmed upstream closure"),
@@ -318,7 +350,7 @@ mod tests {
             let projected = crate::projection::Projected::from_envelopes(
                 &crate::projection::decision_envelopes_for_tests(Some(reason)),
             );
-            let update = tree_of(|ui| views::decision_details(ui, &projected));
+            let update = tree_of(|ui| views::decision_details(ui, &projected, None));
             let text = readable(&update);
             assert!(text.contains("final regional decision cut"), "{text}");
             assert!(text.contains(expected), "{text}");
