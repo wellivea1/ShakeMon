@@ -21,6 +21,16 @@ pub const MAX_CONFIG_BYTES: usize = 65_536;
 const MAX_COMPARISONS: u64 = 50_000_000;
 const MAX_COMPUTE_NANOS: u64 = 500_000_000;
 
+/// Decode and validate the exact bounded JSON used by the live direct projector.
+pub fn decode_configuration(bytes: &[u8]) -> Result<NowcastConfig, crate::BackendError> {
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(bad("configuration byte capacity"));
+    }
+    let config: NowcastConfig = serde_json::from_slice(bytes).map_err(bad)?;
+    config.validate().map_err(bad)?;
+    Ok(config)
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Summary {
@@ -165,11 +175,7 @@ impl Publisher {
         motion_configuration: MotionConfigurations,
         comparison_budget: ComparisonBudget,
     ) -> Result<Self, crate::BackendError> {
-        if bytes.len() > MAX_CONFIG_BYTES {
-            return Err(bad("configuration byte capacity"));
-        }
-        let config: NowcastConfig = serde_json::from_slice(bytes).map_err(bad)?;
-        config.validate().map_err(bad)?;
+        let config = decode_configuration(bytes)?;
         let original_config_sha256 = format!("{:x}", Sha256::digest(bytes));
         let identity = (
             direct_motion::MODEL_ID,

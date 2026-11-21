@@ -126,6 +126,14 @@ struct Cli {
     /// Project independent live motion with an explicit bounded NowcastConfig JSON file.
     #[arg(long, requires_all = ["serve", "development_live_shadow", "development_station_motion"])]
     development_direct_nowcast: Option<PathBuf>,
+
+    /// Require a detached direct-nowcast JSON signature with an independent key pin.
+    #[arg(long, requires_all = ["development_direct_nowcast", "trusted_direct_nowcast_key"])]
+    direct_nowcast_signature: Option<PathBuf>,
+
+    /// Independently pinned direct-nowcast Ed25519 public key in lowercase hex.
+    #[arg(long, requires = "direct_nowcast_signature")]
+    trusted_direct_nowcast_key: Option<String>,
     /// Associate original unselected live picks using an explicit SystemSourceConfig JSON file.
     #[arg(long, requires_all = ["serve", "development_live_shadow"])]
     development_source: Option<PathBuf>,
@@ -408,7 +416,12 @@ async fn run(cli: Cli) -> Result<()> {
             cli.development_replay_checkpoint,
             live_config,
             cli.development_station_motion,
-            cli.development_direct_nowcast,
+            cli.development_direct_nowcast
+                .map(|configuration| serve::DirectNowcastInput {
+                    configuration,
+                    signature: cli.direct_nowcast_signature,
+                    public_key: cli.trusted_direct_nowcast_key,
+                }),
             cli.development_source,
         )
         .await;
@@ -548,12 +561,7 @@ fn load_application_config(
             .as_deref()
             .context("signed application TOML requires an independently pinned key")?,
     )?;
-    let mut signature = Vec::new();
-    std::fs::File::open(signature_path)
-        .context("open detached configuration signature")?
-        .take(u64::try_from(DETACHED_SIGNATURE_BYTES)? + 1)
-        .read_to_end(&mut signature)
-        .context("read bounded detached configuration signature")?;
+    let signature = read_detached_signature(signature_path, DETACHED_SIGNATURE_BYTES)?;
     let original = ValidatedConfig::read_toml_bytes(&cli.config)?;
     let configuration_sha256 = key.verify(&original, &signature)?;
     let config = ValidatedConfig::from_toml_bytes(&original, context)
@@ -565,6 +573,16 @@ fn load_application_config(
         "authenticated and validated application TOML"
     );
     Ok(config)
+}
+
+fn read_detached_signature(path: &std::path::Path, maximum: usize) -> Result<Vec<u8>> {
+    let mut signature = Vec::new();
+    std::fs::File::open(path)
+        .context("open detached configuration signature")?
+        .take(u64::try_from(maximum)? + 1)
+        .read_to_end(&mut signature)
+        .context("read bounded detached configuration signature")?;
+    Ok(signature)
 }
 
 fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Result<bool> {
@@ -819,6 +837,25 @@ mod tests {
                 "grid.json"
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn direct_nowcast_signature_requires_a_key_and_the_enabled_consumer() {
+        let mode = [
+            "eewd",
+            "--serve",
+            "--development-live-shadow",
+            "--development-station-motion",
+        ];
+        let nowcast = ["--development-direct-nowcast", "grid.json"];
+        let signature = ["--direct-nowcast-signature", "grid.sig"];
+        let key = ["--trusted-direct-nowcast-key", "authored-key"];
+        assert!(Cli::try_parse_from([mode.as_slice(), &signature, &key].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &nowcast, &signature].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &nowcast, &key].concat()).is_err());
+        assert!(
+            Cli::try_parse_from([mode.as_slice(), &nowcast, &signature, &key].concat()).is_ok()
         );
     }
 

@@ -5,20 +5,22 @@ use ring::signature::{ED25519, UnparsedPublicKey};
 use super::{DevelopmentSigner, decode_hex, digest};
 use crate::Sha256Hex;
 
-const HEADER: &str = "eew.eewd.application-toml-signature/1\n";
-const DOMAIN: &[u8] = b"eew.eewd.application-toml-signature/1\0ed25519\0sha256\0";
+const FORMAT: ArtifactFormat = ArtifactFormat {
+    identifier: "eew.eewd.application-toml-signature/1",
+    label: "application",
+};
 
 /// Exact detached signature length, including the two LF delimiters.
-pub const DETACHED_SIGNATURE_BYTES: usize = HEADER.len() + 128 + 1;
+pub const DETACHED_SIGNATURE_BYTES: usize = FORMAT.detached_bytes();
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigurationSignatureError {
     #[error("invalid pinned configuration Ed25519 public key")]
     InvalidKey,
-    #[error("unsupported detached application configuration signature format")]
-    Format,
-    #[error("application configuration signature failed for the pinned key and original bytes")]
-    Signature,
+    #[error("unsupported detached {0} configuration signature format")]
+    Format(&'static str),
+    #[error("{0} configuration signature failed for the pinned key and original bytes")]
+    Signature(&'static str),
 }
 
 /// The independently supplied configuration authority for this daemon process.
@@ -42,20 +44,30 @@ impl TrustedConfigurationKey {
         original_toml: &[u8],
         detached: &[u8],
     ) -> Result<Sha256Hex, ConfigurationSignatureError> {
-        if detached.len() != DETACHED_SIGNATURE_BYTES {
-            return Err(ConfigurationSignatureError::Format);
+        self.verify_for(FORMAT, original_toml, detached)
+    }
+
+    pub(super) fn verify_for(
+        &self,
+        format: ArtifactFormat,
+        original: &[u8],
+        detached: &[u8],
+    ) -> Result<Sha256Hex, ConfigurationSignatureError> {
+        let invalid = || ConfigurationSignatureError::Format(format.label);
+        if detached.len() != format.detached_bytes() {
+            return Err(invalid());
         }
         let signature = std::str::from_utf8(detached)
             .ok()
-            .and_then(|text| text.strip_prefix(HEADER))
+            .and_then(|text| text.strip_prefix(format.identifier))
+            .and_then(|text| text.strip_prefix('\n'))
             .and_then(|text| text.strip_suffix('\n'))
-            .ok_or(ConfigurationSignatureError::Format)?;
-        let signature =
-            decode_hex::<64>(signature).map_err(|_| ConfigurationSignatureError::Format)?;
-        let sha256 = digest(original_toml);
+            .ok_or_else(invalid)?;
+        let signature = decode_hex::<64>(signature).map_err(|_| invalid())?;
+        let sha256 = digest(original);
         UnparsedPublicKey::new(&ED25519, self.0)
-            .verify(&message(sha256), &signature)
-            .map_err(|_| ConfigurationSignatureError::Signature)?;
+            .verify(&format.message(sha256), &signature)
+            .map_err(|_| ConfigurationSignatureError::Signature(format.label))?;
         Ok(sha256)
     }
 }
@@ -63,14 +75,35 @@ impl TrustedConfigurationKey {
 /// Returns the detached signature and content identity for the exact input.
 #[must_use]
 pub fn sign(signer: &DevelopmentSigner, original_toml: &[u8]) -> (String, Sha256Hex) {
-    let sha256 = digest(original_toml);
-    let signature = signer.0.sign(&message(sha256));
-    (
-        format!("{HEADER}{}\n", hex::encode(signature.as_ref())),
-        sha256,
-    )
+    FORMAT.sign(signer, original_toml)
 }
 
-fn message(content: Sha256Hex) -> Vec<u8> {
-    [DOMAIN, content.content_hash().as_bytes()].concat()
+#[derive(Clone, Copy)]
+pub(super) struct ArtifactFormat {
+    pub(super) identifier: &'static str,
+    pub(super) label: &'static str,
+}
+
+impl ArtifactFormat {
+    pub(super) const fn detached_bytes(self) -> usize {
+        self.identifier.len() + 128 + 2
+    }
+
+    pub(super) fn sign(self, signer: &DevelopmentSigner, original: &[u8]) -> (String, Sha256Hex) {
+        let sha256 = digest(original);
+        let signature = signer.0.sign(&self.message(sha256));
+        (
+            format!("{}\n{}\n", self.identifier, hex::encode(signature.as_ref())),
+            sha256,
+        )
+    }
+
+    fn message(self, content: Sha256Hex) -> Vec<u8> {
+        [
+            self.identifier.as_bytes(),
+            b"\0ed25519\0sha256\0",
+            content.content_hash().as_bytes(),
+        ]
+        .concat()
+    }
 }

@@ -272,6 +272,15 @@ enum ConfigCommand {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Sign valid live direct-nowcast JSON with a local development key.
+    SignDirectNowcast {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1037,6 +1046,14 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                     output,
                 },
         } => development_signing::sign_config(cli.json, &cli.config, &context, signing_key, output),
+        Command::Config {
+            command:
+                ConfigCommand::SignDirectNowcast {
+                    input,
+                    signing_key,
+                    output,
+                },
+        } => development_signing::sign_direct_nowcast(cli.json, input, signing_key, output),
         Command::Config {
             command: ConfigCommand::Validate,
         } => {

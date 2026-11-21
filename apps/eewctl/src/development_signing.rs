@@ -1,8 +1,12 @@
-//! Local development Ed25519 key generation and application TOML signing.
+//! Local development Ed25519 key generation and configuration signing.
 use crate::{CommandStatus, read_bounded_file, write_output};
 use anyhow::{Context, Result};
+use eew_backend::live_station::nowcast;
 use eew_core::{ConfigValidationContext, ValidatedConfig};
-use eew_protocol::signed::{DevelopmentSigner, application_config};
+use eew_protocol::{
+    Sha256Hex,
+    signed::{DevelopmentSigner, application_config, direct_nowcast_config},
+};
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -33,9 +37,53 @@ pub(super) fn sign_config(
 ) -> Result<CommandStatus> {
     let original = ValidatedConfig::read_toml_bytes(configuration)?;
     let _validated = ValidatedConfig::from_toml_bytes(&original, context)?;
-    let signer =
-        DevelopmentSigner::from_pkcs8(&read_bounded_file(signing_key, 4096, "development key")?)?;
-    let (signature, configuration_sha256) = application_config::sign(&signer, &original);
+    let signer = load_key(signing_key)?;
+    publish_signature(
+        json,
+        "application TOML",
+        output,
+        application_config::sign(&signer, &original),
+        signer.identity(),
+    )
+}
+
+pub(super) fn sign_direct_nowcast(
+    json: bool,
+    input: &Path,
+    signing_key: &Path,
+    output: &Path,
+) -> Result<CommandStatus> {
+    let original = read_bounded_file(
+        input,
+        nowcast::MAX_CONFIG_BYTES,
+        "direct-nowcast configuration",
+    )?;
+    let _validated = nowcast::decode_configuration(&original)?;
+    let signer = load_key(signing_key)?;
+    publish_signature(
+        json,
+        "direct-nowcast JSON",
+        output,
+        direct_nowcast_config::sign(&signer, &original),
+        signer.identity(),
+    )
+}
+
+fn load_key(path: &Path) -> Result<DevelopmentSigner> {
+    Ok(DevelopmentSigner::from_pkcs8(&read_bounded_file(
+        path,
+        4096,
+        "development key",
+    )?)?)
+}
+
+fn publish_signature(
+    json: bool,
+    label: &str,
+    output: &Path,
+    (signature, configuration_sha256): (String, Sha256Hex),
+    signer_sha256: Sha256Hex,
+) -> Result<CommandStatus> {
     let parent = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -47,12 +95,11 @@ pub(super) fn sign_config(
     staged
         .persist_noclobber(output)
         .context("publish configuration signature without replacement")?;
-    let signer_sha256 = signer.identity();
     write_output(
         json,
         &serde_json::json!({"schema_version":"eew.eewctl.config-sign-result/1",
             "configuration_sha256": configuration_sha256, "signer_sha256": signer_sha256}),
-        || format!("Signed application TOML {configuration_sha256} with key {signer_sha256}"),
+        || format!("Signed {label} {configuration_sha256} with key {signer_sha256}"),
     )?;
     Ok(CommandStatus::Success)
 }
