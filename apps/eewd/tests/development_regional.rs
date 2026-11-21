@@ -3,7 +3,7 @@
 
 use std::{error::Error, fs, path::Path, sync::Arc};
 
-use eew_capture::{FilesystemCaptureStorage, verify_capture_directory};
+use eew_capture::{CaptureStorage, FilesystemCaptureStorage, verify_capture_directory};
 use eew_core::{ConfigValidationContext, SystemClock, ValidatedConfig};
 use eew_domain::{
     EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
@@ -1170,10 +1170,11 @@ async fn interrupted_checkpoint_case(
     }
     replace_profile_limits(&original, "max_records = 18", "max_records = 64")?;
     replace_profile_limits(&original, "max_file_count = 64", "max_file_count = 256")?;
+    let capture_duration_millis = 10_000;
     replace_profile_limits(
         &original,
         "max_duration_millis = 5000",
-        "max_duration_millis = 10000",
+        &format!("max_duration_millis = {capture_duration_millis}"),
     )?;
     let mut daemon = checkpoint_daemon(&original, &root.path().join("interrupted"), segment_bytes)?;
     let (mut a_stream, _) = a.accept().await?;
@@ -1254,30 +1255,56 @@ async fn interrupted_checkpoint_case(
                 .await?;
         }
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        let complete = ["a", "b"].iter().all(|connection| {
-            let raw = root.path().join(format!("runs/{connection}/raw"));
-            let verified_count = |path, expected| {
-                FilesystemCaptureStorage::open_existing(path)
-                    .and_then(|storage| verify_capture_directory(&storage))
-                    .is_ok_and(|captures| captures.len() == expected)
-            };
-            if raw_epochs {
-                verified_count(raw.join("epoch-0000"), 8)
-                    && verified_count(raw.join("epoch-0001"), 8)
-                    && verified_count(raw.join("epoch-0002"), 5)
-            } else {
-                verified_count(raw, 21)
+    let mut tails = Vec::new();
+    for connection in ["a", "b"] {
+        let raw = root.path().join(format!("runs/{connection}/raw"));
+        if raw_epochs {
+            for (index, count) in [8, 8, 5].into_iter().enumerate() {
+                tails.push((raw.join(format!("epoch-{index:04}")), count));
             }
+        } else {
+            tails.push((raw, 21));
+        }
+    }
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(capture_duration_millis);
+    loop {
+        // Watching final manifest names avoids repeatedly reading and hashing
+        // the growing archive while the child is still committing the tail.
+        let ready = tails.iter().all(|(path, expected)| {
+            FilesystemCaptureStorage::open_existing(path)
+                .and_then(|storage| storage.list_file_names())
+                .is_ok_and(|names| {
+                    names
+                        .iter()
+                        .filter(|name| name.ends_with(".manifest.json"))
+                        .count()
+                        == *expected
+                        && !names.iter().any(|name| name.ends_with(".tmp"))
+                })
         });
-        if complete {
+        if ready {
             break;
+        }
+        if let Some(status) = daemon.0.try_wait()? {
+            return Err(
+                format!("checkpoint daemon exited before closing the raw tail: {status}").into(),
+            );
         }
         if tokio::time::Instant::now() >= deadline {
             return Err("tail raw capture deadline".into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // The manifest count is only readiness. Each raw tail still has to pass
+    // independent byte verification before the fixture interrupts the owner.
+    for (path, expected) in tails {
+        let storage = FilesystemCaptureStorage::open_existing(&path)?;
+        assert_eq!(
+            verify_capture_directory(&storage)?.len(),
+            expected,
+            "{path:?}"
+        );
     }
     daemon.0.kill()?;
     daemon.0.wait()?;
