@@ -1819,6 +1819,102 @@ mod tests {
     }
 
     #[test]
+    fn authored_ocean_bottom_declaration_stays_with_the_pinned_stationxml_source()
+    -> Result<(), Box<dyn Error>> {
+        let response_xml = response("2000", "M/S", "COUNTS", true);
+        let unmarked = String::from_utf8(stationxml_document(
+            "XF",
+            "2026-08-14T01:02:03.4Z",
+            None,
+            "100",
+            &response_xml,
+        ))?
+        .replace(
+            "<Elevation>100.0</Elevation>",
+            "<Elevation>-2840.0</Elevation>",
+        )
+        .replace("<Depth>1.0</Depth>", "<Depth>0.4</Depth>");
+        // The description is an authored declaration, separate from coordinates
+        // and equipment. The typed epoch has no installation class.
+        let declaration = "<Description>Authored ocean-bottom installation</Description>";
+        let declared = unmarked.replace(
+            "startDate=\"2026-08-14T01:02:03.4Z\">",
+            &format!("startDate=\"2026-08-14T01:02:03.4Z\">{declaration}"),
+        );
+        assert_ne!(unmarked, declared);
+        let uncalibrated = declared.replace(&response_xml, "");
+        let directory = TempDir::new()?;
+        let store = crate::FilesystemStationXmlStore::new(
+            directory.path(),
+            crate::StationXmlStoreLimits::new(StationXmlLimits::default(), 3, 1)?,
+        )?;
+        let admitted = miniseed("XF", vec![2_000, -4_000, 0, 1_000], 100.0)?;
+        let raw = RawTransportRecord::new(raw_metadata()?, v4_frame(42, admitted.raw_record())?)?;
+        let captures = verify_raw(raw)?;
+        let capture = captures.first().ok_or("missing verified capture")?;
+        let [without_placement, with_placement, without_response] = [
+            (unmarked.as_str(), false, true),
+            (declared.as_str(), true, true),
+            (uncalibrated.as_str(), true, false),
+        ]
+        .map(|(xml, placement, calibrated)| {
+            let snapshot = admit_test_snapshot(xml.as_bytes())?;
+            store.persist_snapshot(&snapshot)?;
+            let pinned = store.load_snapshot(snapshot.raw_sha256())?;
+            let record = normalize_verified_seedlink_capture_with_snapshot(
+                capture,
+                SeedLinkProtocol::V4,
+                pinned.snapshot(),
+            )?;
+            let verified = store.load_snapshot(record.metadata().snapshot().raw_sha256())?;
+            assert_eq!(verified.snapshot().raw_document(), xml.as_bytes());
+            assert_eq!(
+                verified
+                    .snapshot()
+                    .raw_document()
+                    .windows(declaration.len())
+                    .any(|window| window == declaration.as_bytes()),
+                placement
+            );
+            let epoch = record.metadata().epoch();
+            assert_eq!(epoch.source().canonical(), "FDSN:XF_DIF01_00_H_H_Z");
+            assert_eq!(epoch.elevation_meters().to_bits(), (-2840.0_f64).to_bits());
+            assert_eq!(epoch.depth_meters().to_bits(), 0.4_f64.to_bits());
+            assert!(epoch.sensor_model().is_none());
+            assert_eq!(epoch.response_sha256().is_some(), calibrated);
+            assert_eq!(record.capture(), Some(capture.receipt()));
+            assert_eq!(
+                record.admitted_miniseed().raw_record(),
+                admitted.raw_record()
+            );
+            assert_eq!(record.original_samples(), admitted.samples());
+            assert!(!record.summary().warning_capability);
+            Ok::<_, Box<dyn Error>>(record)
+        });
+        let without_placement = without_placement?;
+        let with_placement = with_placement?;
+        let without_response = without_response?;
+        assert_ne!(
+            without_placement.metadata().epoch().epoch_sha256(),
+            with_placement.metadata().epoch().epoch_sha256()
+        );
+        for record in [&without_placement, &with_placement] {
+            let PhysicalSampleState::Available(physical) = record.physical() else {
+                return Err("authored response was not available".into());
+            };
+            assert_eq!(physical.unit(), PhysicalUnit::MetresPerSecond);
+            assert_eq!(physical.values(), &[1.0, -2.0, 0.0, 0.5]);
+        }
+        assert!(matches!(
+            without_response.physical(),
+            PhysicalSampleState::Unavailable {
+                reason: NonPhysicalReason::UnsupportedCalibration { issues },
+            } if issues == &[StationXmlSupportIssue::MissingResponse]
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn verified_capture_identity_disagreements_fail_before_metadata_join()
     -> Result<(), Box<dyn Error>> {
         let admitted = miniseed("XF", vec![2_000, -4_000, 0, 1_000], 100.0)?;
