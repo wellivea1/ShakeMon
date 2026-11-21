@@ -1107,16 +1107,26 @@ mod tests {
         samples: Vec<i32>,
         sample_rate_hz: f64,
     ) -> Result<AdmittedMiniSeedRecord, Box<dyn Error>> {
+        miniseed_at(network, "00", 400_000_000, samples, sample_rate_hz)
+    }
+
+    fn miniseed_at(
+        network: &str,
+        location: &str,
+        nanosecond: u32,
+        samples: Vec<i32>,
+        sample_rate_hz: f64,
+    ) -> Result<AdmittedMiniSeedRecord, Box<dyn Error>> {
         let bytes = encode(
             &MseedRecord::new_v3()
-                .with_nslc(network, "DIF01", "00", "HHZ")
+                .with_nslc(network, "DIF01", location, "HHZ")
                 .with_start_time(NanoTime {
                     year: 2026,
                     day: 226,
                     hour: 1,
                     minute: 2,
                     second: 3,
-                    nanosecond: 400_000_000,
+                    nanosecond,
                 })
                 .with_sample_rate(sample_rate_hz)
                 .with_encoding(EncodingFormat::Int32)
@@ -1206,6 +1216,16 @@ mod tests {
         sample_rate_hz: &str,
         response: &str,
     ) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+        admit_test_snapshot(&stationxml_document(
+            network,
+            start,
+            end,
+            sample_rate_hz,
+            response,
+        ))
+    }
+
+    fn admit_test_snapshot(bytes: &[u8]) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
         let provenance = StationXmlSnapshotProvenance::new(
             ProviderId::new("metadata-provider")?,
             EndpointId::new("https://metadata.invalid/fdsnws/station/1")?,
@@ -1214,7 +1234,7 @@ mod tests {
             "https://metadata.invalid/fdsnws/station/1/query",
         )?;
         Ok(admit_stationxml(
-            &stationxml_document(network, start, end, sample_rate_hz, response),
+            bytes,
             provenance,
             StationXmlLimits::default(),
         )?)
@@ -1654,6 +1674,146 @@ mod tests {
         assert!(matches!(
             normalized.physical(),
             PhysicalSampleState::Available(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn authored_surface_and_borehole_locations_keep_pinned_placement_and_response_epochs()
+    -> Result<(), Box<dyn Error>> {
+        use eew_ingest::{
+            FrameLimits, SeedLinkEndpoint, SeedLinkSessionConfig, SeedLinkStationKey,
+            SeedLinkStationSubscription, SeedLinkTransportSecurity,
+        };
+        use std::time::Duration;
+
+        let response_xml = response("2000", "M/S", "COUNTS", true);
+        let surface_xml = String::from_utf8(stationxml_document(
+            "XF",
+            "2026-08-14T01:02:03.4Z",
+            None,
+            "100",
+            &response_xml,
+        ))?
+        .replace("<Depth>1.0</Depth>", "<Depth>0.0</Depth>");
+        let borehole_epoch = |times: &str, response_xml: &str| {
+            format!(
+                r#"<Channel code="HHZ" locationCode="10" {times}>
+                <Latitude>48.0</Latitude><Longitude>2.0</Longitude>
+                <Elevation>100.0</Elevation><Depth>133.5</Depth>
+                <Azimuth>27.5</Azimuth><Dip>-85.0</Dip><SampleRate>100</SampleRate>
+                {response_xml}
+               </Channel>"#
+            )
+        };
+        let first_borehole = borehole_epoch(
+            r#"startDate="2026-08-14T01:02:03.4Z" endDate="2026-08-14T01:02:03.44Z""#,
+            &response("1200", "M/S", "COUNTS", true),
+        );
+        let second_borehole = borehole_epoch(r#"startDate="2026-08-14T01:02:03.44Z""#, "");
+        let xml = surface_xml.replace(
+            "</Station>",
+            &format!("{first_borehole}{second_borehole}</Station>"),
+        );
+        let snapshot = admit_test_snapshot(xml.as_bytes())?;
+        assert_eq!(snapshot.raw_document(), xml.as_bytes());
+        assert_eq!(
+            snapshot.raw_sha256(),
+            ContentHash::from_bytes(Sha256::digest(xml.as_bytes()).into())
+        );
+
+        let key = SeedLinkStationKey::new("XF", "DIF01")?;
+        let session = SeedLinkSessionConfig::new(
+            SeedLinkEndpoint::new("waveform.invalid", 18000, SeedLinkTransportSecurity::Tls)?,
+            SeedLinkProtocol::V4,
+            vec![SeedLinkStationSubscription::new(
+                key.clone(),
+                vec!["00_H_H_Z.3D".to_owned(), "10_H_H_Z.3D".to_owned()],
+            )?],
+            Some("authored-borehole-control/1".to_owned()),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            FrameLimits::default(),
+        )?;
+        let mut ingress = crate::SeedLinkIngressConnection::new(
+            ProviderId::new("waveform-provider")?,
+            EndpointId::new("seedlink4+tls://waveform.invalid:18000")?,
+            session,
+        )?;
+        let counts = vec![1_200, -2_400, 0, 600];
+        let mut results = Vec::new();
+        for (sequence, location, nanos) in [
+            (42, "00", 400_000_000),
+            (43, "10", 400_000_000),
+            (44, "10", 440_000_000),
+        ] {
+            let admitted = miniseed_at("XF", location, nanos, counts.clone(), 100.0)?;
+            let source = format!("SEEDLINK:XF_DIF01:{location}_H_H_Z.3D");
+            let wire = v4_frame(sequence, admitted.raw_record())?;
+            let raw = RawTransportRecord::new(
+                raw_metadata_with_subscription(sequence, &source)?,
+                wire.clone(),
+            )?;
+            let captures = verify_raw(raw)?;
+            let capture = captures.first().ok_or("verified authored capture")?;
+            assert_eq!(capture.record().payload(), wire);
+            let admitted_record = ingress.admit_verified(capture, &[&snapshot])?;
+            assert_eq!(admitted_record.station, key);
+            assert_eq!(ingress.resume().cursor(&key), Some(sequence));
+            let record = admitted_record.record;
+            assert_eq!(record.capture(), Some(capture.receipt()));
+            assert_eq!(
+                record.admitted_miniseed().raw_record(),
+                admitted.raw_record()
+            );
+            assert_eq!(record.original_samples(), admitted.samples());
+            assert_eq!(
+                record.metadata().snapshot().raw_sha256(),
+                snapshot.raw_sha256()
+            );
+            assert_eq!(
+                record.metadata().epoch().source().canonical(),
+                format!("FDSN:XF_DIF01_{location}_H_H_Z")
+            );
+            assert!(!record.summary().warning_capability);
+            results.push(record);
+        }
+
+        let surface = results[0].metadata().epoch();
+        let borehole = results[1].metadata().epoch();
+        let successor = results[2].metadata().epoch();
+        assert_eq!(surface.depth_meters().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(surface.azimuth_degrees().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(surface.dip_degrees().to_bits(), (-90.0_f64).to_bits());
+        for epoch in [borehole, successor] {
+            assert_eq!(epoch.depth_meters().to_bits(), 133.5_f64.to_bits());
+            assert_eq!(epoch.elevation_meters().to_bits(), 100.0_f64.to_bits());
+            assert_eq!(epoch.azimuth_degrees().to_bits(), 27.5_f64.to_bits());
+            assert_eq!(epoch.dip_degrees().to_bits(), (-85.0_f64).to_bits());
+        }
+        assert_ne!(surface.epoch_sha256(), borehole.epoch_sha256());
+        assert_ne!(borehole.epoch_sha256(), successor.epoch_sha256());
+        assert_eq!(borehole.end_utc(), Some(successor.start_utc()));
+        assert_eq!(
+            results[1]
+                .admitted_miniseed()
+                .expected_next_sample_time_utc(),
+            results[2].admitted_miniseed().start_time_utc()
+        );
+        assert!(borehole.response_sha256().is_some());
+        assert_ne!(surface.response_sha256(), borehole.response_sha256());
+        assert!(matches!(
+            results[1].physical(),
+            PhysicalSampleState::Available(_)
+        ));
+        assert!(successor.response_sha256().is_none());
+        assert!(results[2].summary().response_sha256.is_none());
+        assert!(successor.sensor_model().is_none());
+        assert!(matches!(
+            results[2].physical(),
+            PhysicalSampleState::Unavailable {
+                reason: NonPhysicalReason::UnsupportedCalibration { issues },
+            } if issues == &[StationXmlSupportIssue::MissingResponse]
         ));
         Ok(())
     }
