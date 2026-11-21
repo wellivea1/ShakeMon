@@ -12,8 +12,8 @@ use eew_protocol::Sha256Hex;
 use serde_json::{Value, json};
 
 use super::super::{
-    JournalSummary, MAX_DESCRIPTOR_BYTES, MAX_PROFILES, Profile, RegionalConfig, capture_grants,
-    checkpoint, journal_segments, read_bounded,
+    MAX_DESCRIPTOR_BYTES, MAX_PROFILES, Profile, RegionalConfig, capture_grants, checkpoint,
+    read_bounded,
 };
 
 pub(super) struct Grant<'a> {
@@ -154,7 +154,7 @@ pub(super) fn read<'a>(
         .collect();
     let mut header = false;
     let mut terminal = None;
-    let mut observe = |event: Value| -> Result<()> {
+    let observe = |event: Value| -> Result<()> {
         ensure!(
             terminal.is_none(),
             "capture grant journal has data after finalization"
@@ -251,35 +251,7 @@ pub(super) fn read<'a>(
         verified();
         Ok(())
     };
-    let journal: JournalSummary = serde_json::from_value(result["journal"].clone())?;
-    if let Some(layout) = result.get("segmented_journal") {
-        let bytes = serde_json::from_value(layout["data_segment_bytes"].clone())?;
-        ensure!(
-            *layout
-                == previous
-                    .verified_journal_encoding
-                    .primary_selection(bytes, previous.verified_journal_maximum_epochs),
-            "capture grant predecessor journal layout differs"
-        );
-        let row = journal_segments::read_closed(
-            &journal_segments::directory(&primary.join("regional.jsonl")),
-            &journal,
-            bytes,
-            previous.verified_journal_encoding,
-            previous.verified_journal_maximum_epochs,
-            &mut observe,
-        )?;
-        observe(row)?;
-    } else {
-        let prefix = checkpoint::Prefix {
-            lines_written: journal.lines_written,
-            bytes_written: journal.bytes_written,
-            sha256: journal
-                .sha256
-                .context("missing capture grant predecessor journal digest")?,
-        };
-        checkpoint::read_flat(primary, &prefix, true, &mut observe)?;
-    }
+    checkpoint::read_closed_journal(primary, result, previous, observe)?;
     let terminal = terminal.context("missing capture grant predecessor journal finalization")?;
     ensure!(
         terminal["completed_at"] == result["completed_at"]

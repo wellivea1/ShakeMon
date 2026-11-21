@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Authority, MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES, hash, journal_segments,
+    Authority, JournalSummary, MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES,
+    RegionalConfig, hash, journal_segments,
 };
 
 pub(super) const SCHEMA: &str = "eew.development-regional.checkpoint/1";
@@ -209,6 +210,44 @@ pub(super) fn read_event_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> 
         "checkpoint journal prefix line is incomplete or oversized"
     );
     Ok(amount)
+}
+
+pub(super) fn read_closed_journal(
+    root: &Path,
+    result: &Value,
+    config: &RegionalConfig,
+    mut observe: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let journal: JournalSummary = serde_json::from_value(result["journal"].clone())?;
+    if let Some(layout) = result.get("segmented_journal") {
+        let bytes = serde_json::from_value(layout["data_segment_bytes"].clone())?;
+        ensure!(
+            *layout
+                == config
+                    .verified_journal_encoding
+                    .primary_selection(bytes, config.verified_journal_maximum_epochs),
+            "closed regional journal layout differs"
+        );
+        let terminal = journal_segments::read_closed(
+            &journal_segments::directory(&root.join("regional.jsonl")),
+            &journal,
+            bytes,
+            config.verified_journal_encoding,
+            config.verified_journal_maximum_epochs,
+            &mut observe,
+        )?;
+        observe(terminal)?;
+    } else {
+        let prefix = Prefix {
+            lines_written: journal.lines_written,
+            bytes_written: journal.bytes_written,
+            sha256: journal
+                .sha256
+                .context("missing closed regional journal digest")?,
+        };
+        read_flat(root, &prefix, true, observe)?;
+    }
+    Ok(())
 }
 
 pub(super) fn read_flat(

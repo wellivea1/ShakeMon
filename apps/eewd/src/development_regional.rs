@@ -2324,6 +2324,64 @@ async fn run_connection(
     Ok(summary)
 }
 
+/// Inspect a finalized native checkpoint journal pinned by its result bytes.
+/// Treat visited rows as verified after the full reader succeeds.
+pub fn inspect_closed_checkpoint_journal(
+    result_path: &Path,
+    expected_result: eew_domain::ContentHash,
+    mut observe: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let bytes = read_bounded(result_path, MAX_RESULT_BYTES)?;
+    ensure!(
+        hash(&bytes) == expected_result.to_hex(),
+        "checkpoint result SHA-256 mismatch"
+    );
+    let result: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        result["schema_version"] == "eew.development-regional.result/5"
+            && result["status"] == "stopped"
+            && result["warning_capability"] == false
+            && result.get("authority_failure") == Some(&Value::Null)
+            && result["journal"].get("failure") == Some(&Value::Null),
+        "checkpoint result lacks finalized regional authority"
+    );
+    let root = result_path
+        .parent()
+        .context("checkpoint result directory")?;
+    let descriptor = read_bounded(&root.join("regional-config.json"), MAX_DESCRIPTOR_BYTES)?;
+    ensure!(
+        result["descriptor_sha256"] == hash(&descriptor),
+        "checkpoint descriptor SHA-256 mismatch"
+    );
+    let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
+    let mut header = false;
+    let mut finalized = false;
+    checkpoint::read_closed_journal(root, &result, &config, |event| {
+        ensure!(!finalized, "checkpoint journal continued past finalization");
+        if !header {
+            ensure!(
+                event["record_type"] == "header"
+                    && event["descriptor_sha256"] == result["descriptor_sha256"]
+                    && event["started_at"] == result["started_at"],
+                "checkpoint journal header differs from its pinned result"
+            );
+            header = true;
+        } else if event["record_type"] == "finalization" {
+            ensure!(
+                event["completed_at"] == result["completed_at"]
+                    && event["stations"] == result["stations"]
+                    && event.get("authority_failure") == Some(&Value::Null)
+                    && event["warning_capability"] == false,
+                "checkpoint journal finalization differs from its pinned result"
+            );
+            finalized = true;
+        }
+        observe(event)
+    })?;
+    ensure!(finalized, "checkpoint journal has no finalization");
+    Ok(())
+}
+
 /// Run only when explicitly requested. Parsing, pin checks and readiness precede
 /// contact. The first connection's new run directory owns the regional journal
 /// and result; every connection independently retains its original raw receipts.
