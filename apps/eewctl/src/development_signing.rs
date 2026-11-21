@@ -1,6 +1,8 @@
-//! One explicit local consumer: generate a development daemon key/public pin.
-use crate::{CommandStatus, write_output};
+//! Local development Ed25519 key generation and application TOML signing.
+use crate::{CommandStatus, read_bounded_file, write_output};
 use anyhow::{Context, Result};
+use eew_core::{ConfigValidationContext, ValidatedConfig};
+use eew_protocol::signed::{DevelopmentSigner, application_config};
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -21,6 +23,40 @@ pub(super) fn run(json: bool, output: &Path) -> Result<CommandStatus> {
     })?;
     Ok(CommandStatus::Success)
 }
+
+pub(super) fn sign_config(
+    json: bool,
+    configuration: &Path,
+    context: &ConfigValidationContext,
+    signing_key: &Path,
+    output: &Path,
+) -> Result<CommandStatus> {
+    let original = ValidatedConfig::read_toml_bytes(configuration)?;
+    let _validated = ValidatedConfig::from_toml_bytes(&original, context)?;
+    let signer =
+        DevelopmentSigner::from_pkcs8(&read_bounded_file(signing_key, 4096, "development key")?)?;
+    let (signature, configuration_sha256) = application_config::sign(&signer, &original);
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged =
+        tempfile::NamedTempFile::new_in(parent).context("stage configuration signature")?;
+    staged.write_all(signature.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(output)
+        .context("publish configuration signature without replacement")?;
+    let signer_sha256 = signer.identity();
+    write_output(
+        json,
+        &serde_json::json!({"schema_version":"eew.eewctl.config-sign-result/1",
+            "configuration_sha256": configuration_sha256, "signer_sha256": signer_sha256}),
+        || format!("Signed application TOML {configuration_sha256} with key {signer_sha256}"),
+    )?;
+    Ok(CommandStatus::Success)
+}
+
 fn create(output: &Path) -> Result<(String, String)> {
     let parent = output
         .parent()

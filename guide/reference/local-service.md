@@ -38,6 +38,32 @@ I/O can delay orderly shutdown while the admitted write drains.
 
 ## Optional development signing
 
+### Authenticate application configuration
+
+Generate a dedicated local configuration key and retain its public key through a
+trusted channel. Sign the exact TOML file used by a daemon startup mode that
+reads application configuration. Run the commands from a private directory
+outside the source tree.
+
+```sh
+eewctl --json development-signing-key --output config-key.pkcs8
+eewctl --config application.toml config sign --signing-key config-key.pkcs8 --output application.sig
+eewd --dry-run --config application.toml --config-signature application.sig --trusted-config-key PUBLIC_KEY_HEX
+```
+
+Use the public key from `public_key_hex` in the key-generation result. The daemon
+authenticates one bounded read of the TOML and validates those exact bytes. Any
+edit, including a line-ending change, requires a fresh signature. The signature
+covers the TOML content and its application scope. Provider access, storage path
+validation, and other activation checks retain their existing requirements.
+
+The detached signature contains `eew.eewd.application-toml-signature/1`, an LF,
+128 lowercase hex digits of Ed25519 signature, and an LF. The signing message
+is the ASCII header without its LF, followed by NUL, `ed25519`, NUL, `sha256`,
+NUL, and the 32 raw SHA-256 digest bytes of the original TOML.
+
+### Authenticate local backend messages
+
 The platform-local connection optionally authenticates development sender
 messages. Generate a new private key with
 `cargo run -p eewctl -- development-signing-key --output PRIVATE_PATH --json`.

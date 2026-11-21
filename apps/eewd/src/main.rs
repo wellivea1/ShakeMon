@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -15,6 +15,7 @@ use eew_core::{
     ValidatedConfig, build_groundwork_runtime, find_repository_root,
     inspect_acquisition_application_restart, prepare_capture_storage_topology,
 };
+use eew_protocol::signed::application_config::{DETACHED_SIGNATURE_BYTES, TrustedConfigurationKey};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 mod serve;
@@ -30,6 +31,14 @@ struct Cli {
     /// Strict TOML configuration file.
     #[arg(long, default_value = "config/example.toml")]
     config: PathBuf,
+
+    /// Require a detached signature for the exact application TOML.
+    #[arg(long, requires_all = ["config", "trusted_config_key"], conflicts_with_all = ["replay_regional_policy", "recorded_regional", "development_regional", "recorded_policy_file", "regional_observed_policy"])]
+    config_signature: Option<PathBuf>,
+
+    /// Independently pinned configuration Ed25519 public key in lowercase hex.
+    #[arg(long, requires = "config_signature")]
+    trusted_config_key: Option<String>,
 
     /// Validate, start the bounded pipeline, report health, and shut down immediately.
     #[arg(long)]
@@ -243,6 +252,10 @@ fn initialize_tracing() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    anyhow::ensure!(
+        cli.config_signature.is_none() || !cli.serve || cli.development_live_shadow,
+        "--config-signature requires an application TOML consumer; ordinary --serve uses its own defaults"
+    );
     if let [result, expected] = cli.replay_regional_policy.as_slice() {
         let summary = eewd::development_regional::replay_observed_policy(
             std::path::Path::new(result),
@@ -364,7 +377,7 @@ async fn run(cli: Cli) -> Result<()> {
             let current_directory = env::current_dir().context("determine current directory")?;
             let context =
                 ConfigValidationContext::from_process(find_repository_root(&current_directory))?;
-            let config = ValidatedConfig::load(&cli.config, &context)?;
+            let config = load_application_config(&cli, &context)?;
             anyhow::ensure!(
                 config.development_capture().is_some() && config.live_stationxml().is_enabled(),
                 "development live shadow requires a finite development capture and enabled development StationXML"
@@ -403,7 +416,7 @@ async fn run(cli: Cli) -> Result<()> {
     let current_directory = env::current_dir().context("determine current directory")?;
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
-    let config = ValidatedConfig::load(&cli.config, &context)?;
+    let config = load_application_config(&cli, &context)?;
     if cli.development_capture {
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let signal = tokio::spawn(async move {
@@ -521,6 +534,37 @@ async fn run(cli: Cli) -> Result<()> {
         "groundwork pipeline shut down cleanly"
     );
     Ok(())
+}
+
+fn load_application_config(
+    cli: &Cli,
+    context: &ConfigValidationContext,
+) -> Result<ValidatedConfig> {
+    let Some(signature_path) = &cli.config_signature else {
+        return Ok(ValidatedConfig::load(&cli.config, context)?);
+    };
+    let key = TrustedConfigurationKey::from_hex(
+        cli.trusted_config_key
+            .as_deref()
+            .context("signed application TOML requires an independently pinned key")?,
+    )?;
+    let mut signature = Vec::new();
+    std::fs::File::open(signature_path)
+        .context("open detached configuration signature")?
+        .take(u64::try_from(DETACHED_SIGNATURE_BYTES)? + 1)
+        .read_to_end(&mut signature)
+        .context("read bounded detached configuration signature")?;
+    let original = ValidatedConfig::read_toml_bytes(&cli.config)?;
+    let configuration_sha256 = key.verify(&original, &signature)?;
+    let config = ValidatedConfig::from_toml_bytes(&original, context)
+        .context("validate authenticated application TOML")?;
+    tracing::info!(
+        component = "eewd",
+        %configuration_sha256,
+        signer_sha256 = %key.identity(),
+        "authenticated and validated application TOML"
+    );
+    Ok(config)
 }
 
 fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Result<bool> {

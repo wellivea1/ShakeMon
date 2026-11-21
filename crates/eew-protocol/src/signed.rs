@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{ClientHello, LogicalMessage, OpaqueId, ProtocolTimestamp, Sha256Hex};
 
+pub mod application_config;
 pub mod capture_grant;
 
 pub const REQUEST_SCHEMA: &str = "eew.local-client.development-signed-session/1";

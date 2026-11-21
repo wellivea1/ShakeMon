@@ -756,6 +756,12 @@ impl ValidatedSeedLinkProvider {
 impl ValidatedConfig {
     /// Loads strict TOML and validates every field relevant to this milestone.
     pub fn load(path: &Path, context: &ConfigValidationContext) -> Result<Self, ConfigError> {
+        let bytes = Self::read_toml_bytes(path)?;
+        Self::from_toml_bytes_at_path(&bytes, path, context, false)
+    }
+
+    /// Reads bounded configuration bytes for a caller that authenticates them before parsing.
+    pub fn read_toml_bytes(path: &Path) -> Result<Vec<u8>, ConfigError> {
         let file = File::open(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
@@ -782,7 +788,13 @@ impl ValidatedConfig {
                 path: path.to_path_buf(),
                 source,
             })?;
-        Self::from_toml_bytes_at_path(&bytes, path, context, false)
+        if bytes.len() > MAX_CONFIGURATION_BYTES {
+            return Err(ConfigError::Size {
+                actual: bytes.len(),
+                maximum: MAX_CONFIGURATION_BYTES,
+            });
+        }
+        Ok(bytes)
     }
 
     /// Parses bounded strict TOML bytes without filesystem access.

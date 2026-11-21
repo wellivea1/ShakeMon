@@ -265,6 +265,13 @@ struct LifecycleSource {
 enum ConfigCommand {
     /// Parse, type-check, resolve, and validate configuration.
     Validate,
+    /// Sign the exact valid application TOML with a local development key.
+    Sign {
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1023,6 +1030,13 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             })?;
             Ok(CommandStatus::Success)
         }
+        Command::Config {
+            command:
+                ConfigCommand::Sign {
+                    signing_key,
+                    output,
+                },
+        } => development_signing::sign_config(cli.json, &cli.config, &context, signing_key, output),
         Command::Config {
             command: ConfigCommand::Validate,
         } => {
