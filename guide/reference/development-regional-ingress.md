@@ -615,11 +615,16 @@ including record and byte limits, free-space stops, duration, and reconnects.
 The recorded regional reader and cold checkpoint recovery use the layout
 retained in the original `start.json`.
 
-Station reference queues have the configured capacity, 1–64, plus at most one
-in-flight record per station. Two science slots run blocking work outside the
-async executor. Each physical station owns its processor, selected input cache,
-normalization cursors and failure state. Native products are written incrementally
-and are not accumulated into a lifetime output vector.
+For each station, the configured capacity of 1–64 waiting references applies
+separately to its configured primary, its verified standby (if present), and
+all other redundant routes combined. These limits preserve admission capacity
+for the primary and standby during redundant bursts. The station processes
+admitted references and capture grant barriers in queue order, with at most one
+record in flight and one queued grant control message per subscribed connection.
+Two science slots run blocking work outside the async executor. Each physical
+station owns its processor, selected input cache, normalization cursors and
+failure state. Native products are written incrementally and are not accumulated
+into a lifetime output vector.
 When a station's last subscribed connection finishes intake, the station drains
 its queued deliveries and closes its motion heads while other stations can
 continue receiving data.

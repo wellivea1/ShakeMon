@@ -60,7 +60,7 @@ use eew_protocol::{ProducerIdentity, ProductEnvelope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::{
     recorded_regional::{
@@ -621,8 +621,75 @@ fn start_journal(
 struct StationRoute {
     grant_handoff: bool,
     sender: mpsc::Sender<StationMessage>,
+    queue_slots: Arc<Semaphore>,
     queue_drops: Arc<AtomicU64>,
     continuity: StationContinuity,
+}
+
+enum StationDispatchError {
+    Full,
+    Closed,
+}
+
+impl StationRoute {
+    fn for_station<'a>(
+        connections: impl ExactSizeIterator<Item = &'a String>,
+        continuity: StationContinuity,
+        queue_drops: Arc<AtomicU64>,
+        capacity: usize,
+        grant_handoff: bool,
+    ) -> (BTreeMap<String, Self>, mpsc::Receiver<StationMessage>) {
+        let mut dedicated = BTreeMap::from([(
+            continuity.selected_connection.as_str(),
+            Arc::new(Semaphore::new(capacity)),
+        )]);
+        if let Some(standby) = &continuity.standby {
+            dedicated.insert(
+                standby.connection.as_str(),
+                Arc::new(Semaphore::new(capacity)),
+            );
+        }
+        let redundant = Arc::new(Semaphore::new(capacity));
+        let lanes = dedicated.len() + usize::from(connections.len() > dedicated.len());
+        // A capture grant can have one outstanding drain or fence per station.
+        // Keep that space separate from delivery slots within the same FIFO.
+        let (sender, receiver) = mpsc::channel(lanes * capacity + connections.len());
+        let routes = connections
+            .map(|connection| {
+                let queue_slots = dedicated
+                    .get(connection.as_str())
+                    .unwrap_or(&redundant)
+                    .clone();
+                (
+                    connection.clone(),
+                    Self {
+                        grant_handoff,
+                        sender: sender.clone(),
+                        queue_slots,
+                        queue_drops: queue_drops.clone(),
+                        continuity: continuity.clone(),
+                    },
+                )
+            })
+            .collect();
+        (routes, receiver)
+    }
+
+    fn enqueue(&self, delivery: Delivery) -> Result<(), StationDispatchError> {
+        let slot = self.queue_slots.clone().try_acquire_owned().map_err(|_| {
+            if self.sender.is_closed() {
+                StationDispatchError::Closed
+            } else {
+                StationDispatchError::Full
+            }
+        })?;
+        self.sender
+            .try_send(StationMessage::Delivery(Box::new(delivery), slot))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => StationDispatchError::Full,
+                mpsc::error::TrySendError::Closed(_) => StationDispatchError::Closed,
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -1551,7 +1618,7 @@ enum StationWork {
 }
 
 enum StationMessage {
-    Delivery(Box<Delivery>),
+    Delivery(Box<Delivery>, OwnedSemaphorePermit),
     GrantDrained(oneshot::Sender<()>),
     GrantHandoff(grant_handoff::Cut, oneshot::Sender<()>),
 }
@@ -1567,7 +1634,10 @@ async fn run_station(
         worker.activity.enter(StationStage::WaitingForInput);
         let work = tokio::select! {
             delivery = receiver.recv() => match delivery {
-                Some(StationMessage::Delivery(delivery)) => StationWork::Delivery(delivery),
+                Some(StationMessage::Delivery(delivery, slot)) => {
+                    drop(slot);
+                    StationWork::Delivery(delivery)
+                },
                 Some(StationMessage::GrantHandoff(cut, ack)) => StationWork::GrantHandoff(cut, ack),
                 Some(StationMessage::GrantDrained(ack)) => {
                     ack.send(()).unwrap_or(());
@@ -1680,17 +1750,14 @@ fn dispatch(
             generation,
             standby_generation,
         };
-        if let Err(error) = route
-            .sender
-            .try_send(StationMessage::Delivery(Box::new(delivery)))
-        {
+        if let Err(error) = route.enqueue(delivery) {
             route.queue_drops.fetch_add(1, Ordering::AcqRel);
             route
                 .continuity
                 .break_continuity(id, false, &journal.authority);
             let reason = match error {
-                mpsc::error::TrySendError::Full(_) => "station_queue_full",
-                mpsc::error::TrySendError::Closed(_) => {
+                StationDispatchError::Full => "station_queue_full",
+                StationDispatchError::Closed => {
                     journal.authority.fail("regional station owner unavailable");
                     "station_owner_unavailable"
                 }
@@ -2892,7 +2959,6 @@ pub async fn run_with_policy_predecessor(
     };
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
-        let (sender, receiver) = mpsc::channel(config.station_queue_capacity);
         let generation = Arc::new(AtomicU64::new(0));
         let queue_drops = Arc::new(AtomicU64::new(0));
         let ingress = groups
@@ -2970,21 +3036,22 @@ pub async fn run_with_policy_predecessor(
         }
         let wire = wire_station(&key);
         let grant_handoff = handoff_channels.remove(&key);
-        let route = StationRoute {
-            grant_handoff: grant_handoff.is_some(),
-            sender,
-            queue_drops: queue_drops.clone(),
-            continuity: StationContinuity {
+        let (routes, receiver) = StationRoute::for_station(
+            ingress.keys(),
+            StationContinuity {
                 generation: generation.clone(),
                 selected_connection: station.selected_connection.clone(),
                 standby: standby_route,
             },
-        };
-        for connection in ingress.keys() {
+            queue_drops.clone(),
+            config.station_queue_capacity,
+            grant_handoff.is_some(),
+        );
+        for (connection, route) in routes {
             routes_by_connection
-                .entry(connection.clone())
+                .entry(connection)
                 .or_default()
-                .insert(wire.clone(), route.clone());
+                .insert(wire.clone(), route);
         }
         let activity = Arc::new(StationActivity::new());
         let count_lane = vertical_sources
@@ -3710,6 +3777,7 @@ mod tests {
                 StationRoute {
                     grant_handoff: false,
                     sender,
+                    queue_slots: Arc::new(Semaphore::new(1)),
                     queue_drops: Arc::new(AtomicU64::new(0)),
                     continuity: StationContinuity {
                         generation: Arc::new(AtomicU64::new(0)),
@@ -3760,10 +3828,10 @@ mod tests {
             &clock,
             &journal,
         );
-        let StationMessage::Delivery(first) = receivers[0].try_recv()? else {
+        let StationMessage::Delivery(first, _) = receivers[0].try_recv()? else {
             anyhow::bail!("missing station delivery");
         };
-        let StationMessage::Delivery(other) = receivers[1].try_recv()? else {
+        let StationMessage::Delivery(other, _) = receivers[1].try_recv()? else {
             anyhow::bail!("missing other station delivery");
         };
         assert!(Arc::ptr_eq(&first.capture_storage, &storage_a));
@@ -3778,11 +3846,113 @@ mod tests {
             &clock,
             &journal,
         );
-        let StationMessage::Delivery(successor) = receivers[0].try_recv()? else {
+        let StationMessage::Delivery(successor, _) = receivers[0].try_recv()? else {
             anyhow::bail!("missing successor delivery");
         };
         assert!(Arc::ptr_eq(&successor.capture_storage, &storage_b));
         assert_eq!(successor.generation, 2);
+        assert!(authority.failure().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn redundant_burst_preserves_slots_for_selected_station_delivery() -> Result<()> {
+        let authority = authority();
+        let root = tempfile::tempdir()?;
+        let storage = Arc::new(checkpoint::OwnedStorage::new(
+            FilesystemCaptureStorage::new(root.path().join("raw"))?,
+            authority.clone(),
+        ));
+        let clock = AuthorityClock {
+            inner: Arc::new(SystemClock::new()),
+            last: Mutex::new(None),
+            authority: authority.clone(),
+        };
+        let (sender, rows) = synchronous::sync_channel(16);
+        let journal = Journal {
+            sender,
+            sealed: Arc::new(AtomicBool::new(false)),
+            authority: authority.clone(),
+            terminal: None,
+        };
+        let generation = Arc::new(AtomicU64::new(0));
+        let queue_drops = Arc::new(AtomicU64::new(0));
+        let connections = ["primary", "standby", "redundant-a", "redundant-b"].map(str::to_owned);
+        let standby = Arc::new(standby::Route::new("standby".to_owned()));
+        let (routes, mut receiver) = StationRoute::for_station(
+            connections.iter(),
+            StationContinuity {
+                generation: generation.clone(),
+                selected_connection: "primary".to_owned(),
+                standby: Some(standby.clone()),
+            },
+            queue_drops.clone(),
+            1,
+            false,
+        );
+        let routes: BTreeMap<_, _> = routes
+            .into_iter()
+            .map(|(connection, route)| (connection, BTreeMap::from([("XF_A".to_owned(), route)])))
+            .collect();
+        let send = |connection| {
+            dispatch(
+                connection,
+                None,
+                &capture("XF_A"),
+                &storage,
+                &routes[connection],
+                &clock,
+                &journal,
+            );
+        };
+        for connection in ["redundant-a", "redundant-b", "standby", "primary"] {
+            send(connection);
+        }
+        for connection in &connections {
+            let (ack, _) = oneshot::channel();
+            routes[connection]["XF_A"]
+                .sender
+                .try_send(StationMessage::GrantDrained(ack))?;
+        }
+
+        assert_eq!(generation.load(Ordering::Acquire), 0);
+        assert_eq!(standby.state()?.standby_generation, 0);
+        assert_eq!(queue_drops.load(Ordering::Acquire), 1);
+        for connection in ["redundant-a", "standby", "primary"] {
+            let StationMessage::Delivery(delivery, slot) = receiver.try_recv()? else {
+                anyhow::bail!("missing queued delivery");
+            };
+            assert_eq!(delivery.connection, connection);
+            assert_eq!(delivery.generation, 0);
+            drop(slot);
+        }
+        send("primary");
+        for _ in &connections {
+            assert!(matches!(
+                receiver.try_recv()?,
+                StationMessage::GrantDrained(_)
+            ));
+        }
+        let StationMessage::Delivery(delivery, _) = receiver.try_recv()? else {
+            anyhow::bail!("missing primary delivery after grant barriers");
+        };
+        assert_eq!(delivery.connection, "primary");
+        assert_eq!(delivery.generation, 0);
+        assert!(receiver.try_recv().is_err());
+        let refused: Vec<_> = rows
+            .try_iter()
+            .filter_map(|row| match row {
+                JournalWork::Event { value, .. }
+                    if value["record_type"] == "station_dispatch_withheld" =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0]["connection"], "redundant-b");
+        assert_eq!(refused[0]["reason"], "station_queue_full");
         assert!(authority.failure().is_none());
         Ok(())
     }
