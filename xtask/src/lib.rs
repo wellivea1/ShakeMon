@@ -85,7 +85,7 @@ impl fmt::Display for TaskError {
             Self::Usage => {
                 formatter
                     .write_str("completion status: cargo xtask completion-status [--json]\n")?;
-                formatter.write_str("Cargo SBOM: cargo xtask provenance cargo-sbom <root|fuzz|gis-format-spike> --output FILE\n")?;
+                formatter.write_str("Cargo SBOM: cargo xtask provenance cargo-sbom <root|fuzz|gis-format-spike> [--verify-crate-cache] --output FILE\n")?;
                 formatter
                     .write_str("Python SBOM: cargo xtask provenance python-sbom --output FILE\n")?;
                 formatter.write_str("RT0 host tools: cargo xtask rt0-reference-host probe --run-id ID --raw-root DIR --ledger-root DIR --output-root DIR --retention-root DIR --private-output ABSOLUTE.json --redacted-output internal/evidence/reports/FILE.json | cargo xtask rt0-reference-host verifier-identity | cargo xtask rt0-reference-host verify --baseline-result FILE.json --registration FILE.json --private-input ABSOLUTE.json --private-output ABSOLUTE.json --redacted-output internal/evidence/reports/FILE.json\n")?;

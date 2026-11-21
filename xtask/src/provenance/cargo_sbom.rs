@@ -8,32 +8,37 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{
-    CargoLock, CargoMetadata, CargoPackage, TaskError, cargo_metadata, sha256_bytes, slash_path,
-    validate_sha256, write_sbom_new,
+    CargoLock, CargoMetadata, CargoPackage, TaskError, cargo_metadata, sha256_bytes, sha256_file,
+    slash_path, validate_sha256, write_sbom_new,
 };
 
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const WORKSPACE_REF: &str = "shakemon:cargo-workspace";
-const USAGE: &str =
-    "usage: cargo xtask provenance cargo-sbom <root|fuzz|gis-format-spike> --output FILE";
+const USAGE: &str = "usage: cargo xtask provenance cargo-sbom <root|fuzz|gis-format-spike> [--verify-crate-cache] --output FILE";
 
 pub(super) fn run(
     root: &Path,
     mut arguments: impl Iterator<Item = OsString>,
 ) -> Result<(), TaskError> {
-    let (Some(workspace), Some(flag), Some(output), None) = (
-        arguments.next(),
-        arguments.next(),
-        arguments.next(),
-        arguments.next(),
-    ) else {
-        return Err(error(USAGE));
-    };
-    let directory = match workspace.to_str() {
+    let directory = match arguments
+        .next()
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
         Some("root") => "",
         Some("fuzz") => "fuzz",
         Some("gis-format-spike") => "tools/gis-format-spike",
         _ => return Err(error(USAGE)),
+    };
+    let mut flag = arguments.next();
+    let verify_cache = flag
+        .as_deref()
+        .is_some_and(|flag| flag == "--verify-crate-cache");
+    if verify_cache {
+        flag = arguments.next();
+    }
+    let (Some(flag), Some(output), None) = (flag, arguments.next(), arguments.next()) else {
+        return Err(error(USAGE));
     };
     if flag != "--output" {
         return Err(error(USAGE));
@@ -52,7 +57,15 @@ pub(super) fn run(
     }
     let manifest = relative_path(&root, &workspace.join("Cargo.toml"))?;
     let lock_path = relative_path(&root, &lock_path)?;
-    let sbom = cyclonedx(&root, &manifest, &lock_path, &lock_bytes, lock, &metadata)?;
+    let sbom = cyclonedx(
+        &root,
+        &manifest,
+        &lock_path,
+        &lock_bytes,
+        lock,
+        &metadata,
+        verify_cache,
+    )?;
     write_sbom_new(&root.join(output), &sbom)
 }
 
@@ -63,6 +76,7 @@ fn cyclonedx(
     lock_bytes: &[u8],
     lock: CargoLock,
     metadata: &CargoMetadata,
+    verify_cache: bool,
 ) -> Result<Value, TaskError> {
     let resolve = metadata
         .resolve
@@ -96,7 +110,7 @@ fn cyclonedx(
                 "Cargo metadata package missing from lockfile: {key:?}"
             ))
         })?;
-        let (reference, component) = component(root, package, checksum)?;
+        let (reference, component) = component(root, package, checksum, verify_cache)?;
         if refs
             .insert(package.id.as_str(), reference.clone())
             .is_some()
@@ -142,6 +156,17 @@ fn cyclonedx(
         .collect::<Result<BTreeSet<_>, _>>()?;
     dependencies.insert(WORKSPACE_REF.to_owned(), members);
 
+    let mut properties = vec![
+        property("workspace:manifest", manifest),
+        property("workspace:lockfile", lock_path),
+        property("workspace:lockfile:sha256", &sha256_bytes(lock_bytes)),
+    ];
+    if verify_cache {
+        properties.push(property(
+            "workspace:crate-cache-verification",
+            "all-resolved-registry-archives-matched-cargo-lock",
+        ));
+    }
     Ok(json!({
         "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
         "bomFormat": "CycloneDX",
@@ -159,11 +184,7 @@ fn cyclonedx(
                 "name": "ShakeMon Cargo workspace",
                 "description": "Locked all-features Cargo source dependency graph, including build, development and platform-specific packages. Assess a built artifact separately.",
             },
-            "properties": [
-                property("workspace:manifest", manifest),
-                property("workspace:lockfile", lock_path),
-                property("workspace:lockfile:sha256", &sha256_bytes(lock_bytes)),
-            ],
+            "properties": properties,
         },
         "components": components.into_values().collect::<Vec<_>>(),
         "dependencies": dependencies.into_iter()
@@ -176,6 +197,7 @@ fn component(
     root: &Path,
     package: &CargoPackage,
     checksum: Option<&str>,
+    verify_cache: bool,
 ) -> Result<(String, Value), TaskError> {
     let mut item = json!({
         "type": "library",
@@ -190,6 +212,9 @@ fn component(
             let checksum =
                 checksum.ok_or_else(|| error(format!("missing crates.io checksum for {purl}")))?;
             validate_sha256(&purl, "Cargo.lock crate archive SHA-256", checksum)?;
+            if verify_cache {
+                verify_crate_archive(package, &purl, checksum)?;
+            }
             item["purl"] = json!(purl);
             item["hashes"] = json!([{ "alg": "SHA-256", "content": checksum }]);
             properties.push(property("source", CRATES_IO));
@@ -230,6 +255,58 @@ fn component(
     Ok((reference, item))
 }
 
+fn verify_crate_archive(
+    package: &CargoPackage,
+    purl: &str,
+    checksum: &str,
+) -> Result<(), TaskError> {
+    let path = crate_cache_path(package).ok_or_else(|| {
+        error(format!(
+            "resolved manifest for {purl} is outside Cargo's registry source layout"
+        ))
+    })?;
+    let metadata = fs::metadata(&path).map_err(|source| {
+        error(format!(
+            "could not open the resolved Cargo cache archive for {purl}: {source}"
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(error(format!(
+            "Cargo cache archive for {purl} is not a regular file"
+        )));
+    }
+    if sha256_file(&path)? != checksum {
+        return Err(error(format!(
+            "Cargo cache archive SHA-256 for {purl} does not match Cargo.lock"
+        )));
+    }
+    Ok(())
+}
+
+fn crate_cache_path(package: &CargoPackage) -> Option<PathBuf> {
+    // Derive the sibling cache from the resolved manifest. Cargo can use a
+    // non-default home and several registry index directories at the same time.
+    let manifest = &package.manifest_path;
+    let package_dir = manifest.parent()?;
+    let index_dir = package_dir.parent()?;
+    let sources = index_dir.parent()?;
+    let registry = sources.parent()?;
+    let stem = format!("{}-{}", package.name, package.version);
+    if manifest.file_name()? != "Cargo.toml"
+        || package_dir.file_name()? != stem.as_str()
+        || sources.file_name()? != "src"
+        || registry.file_name()? != "registry"
+    {
+        return None;
+    }
+    Some(
+        registry
+            .join("cache")
+            .join(index_dir.file_name()?)
+            .join(format!("{stem}.crate")),
+    )
+}
+
 fn property(name: &str, value: &str) -> Value {
     json!({ "name": format!("shakemon:cargo:{name}"), "value": value })
 }
@@ -259,13 +336,16 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::{CRATES_IO, WORKSPACE_REF, canonicalize, cyclonedx, write_sbom_new};
-    use crate::provenance::{CargoLock, CargoMetadata};
+    use crate::provenance::{CargoLock, CargoMetadata, sha256_bytes};
     use serde_json::json;
     use std::{fs, path::Path};
 
     const CHECKSUM: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const LOCAL: &str = "local";
     const REGISTRY: &str = "registry";
+    const CACHE_ROOT: &str = "absolute-crate-cache-path/registry";
+    const CACHE_INDEX: &str = "selected-index";
+    const STEM: &str = "example-1.0.0+build";
     const LOCAL_REF: &str = "shakemon:local:Cargo.toml";
     const REGISTRY_REF: &str = "pkg:cargo/example@1.0.0%2Bbuild";
 
@@ -297,7 +377,7 @@ checksum = "{checksum}"
             }, {
                 "name": "example", "version": "1.0.0+build", "id": REGISTRY,
                 "source": CRATES_IO, "license": "MIT/Apache-2.0",
-                "manifest_path": root.join("absolute-crate-cache-path/Cargo.toml"),
+                "manifest_path": root.join(CACHE_ROOT).join("src").join(CACHE_INDEX).join(STEM).join("Cargo.toml"),
             }],
             "workspace_members": [LOCAL],
             "workspace_root": root,
@@ -323,6 +403,7 @@ checksum = "{checksum}"
                 b"lock",
                 lock(CHECKSUM),
                 metadata,
+                false,
             )
             .unwrap()
         };
@@ -362,6 +443,7 @@ checksum = "{checksum}"
                 b"lock",
                 lock(checksum),
                 metadata,
+                false,
             )
         };
         assert!(
@@ -376,6 +458,66 @@ checksum = "{checksum}"
                 .unwrap_err()
                 .to_string()
                 .contains("locked package missing")
+        );
+    }
+
+    #[test]
+    fn verifies_original_archive_in_resolved_cache_and_refuses_substitution() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = canonicalize(temp.path()).unwrap();
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        let metadata = metadata(&root);
+        let registry = root.join(CACHE_ROOT);
+        let selected = registry.join("cache").join(CACHE_INDEX);
+        fs::create_dir_all(&selected).unwrap();
+        let archive = selected.join(format!("{STEM}.crate"));
+        let alternative = registry.join("cache/another-index");
+        fs::create_dir_all(&alternative).unwrap();
+        let bytes = b"authored archive";
+        fs::write(alternative.join(format!("{STEM}.crate")), bytes).unwrap();
+        let digest = sha256_bytes(bytes);
+        let create = |verify| {
+            cyclonedx(
+                &root,
+                "Cargo.toml",
+                "Cargo.lock",
+                b"lock",
+                lock(&digest),
+                &metadata,
+                verify,
+            )
+        };
+        let expected = create(false).unwrap();
+        assert_eq!(
+            expected["metadata"]["properties"].as_array().unwrap().len(),
+            3
+        );
+        assert!(
+            create(true)
+                .unwrap_err()
+                .to_string()
+                .contains("could not open the resolved Cargo cache archive")
+        );
+
+        fs::write(&archive, bytes).unwrap();
+        let verified = create(true).unwrap();
+        assert_eq!(verified["components"], expected["components"]);
+        assert_eq!(verified["dependencies"], expected["dependencies"]);
+        assert_eq!(
+            verified["metadata"]["properties"][3],
+            json!({
+                "name": "shakemon:cargo:workspace:crate-cache-verification",
+                "value": "all-resolved-registry-archives-matched-cargo-lock",
+            })
+        );
+        assert!(!verified.to_string().contains(CACHE_INDEX));
+        fs::write(&archive, b"authored changed").unwrap();
+        assert_eq!(create(false).unwrap(), expected);
+        assert!(
+            create(true)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match Cargo.lock")
         );
     }
 

@@ -110,6 +110,12 @@ dependencies and development dependencies for the selected workspace. The output
 directory must exist and each filename must be new.
 [CycloneDX 1.6 JSON specification](https://cyclonedx.org/docs/1.6/json/).
 
+Add `--verify-crate-cache` before `--output` to check the original cached `.crate`
+archives against their locked SHA-256 values. This mode uses the registry cache
+that corresponds to each package resolved by Cargo. It refuses missing or
+changed archives before writing the SBOM and marks successful verification in
+the output. Unpacked source and built binaries require separate verification.
+
 Use uv 0.11.17 and the Python interpreter pinned in the reference workspace to
 generate its locked offline research dependency inventory.
 
