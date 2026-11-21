@@ -369,7 +369,7 @@ fn verified_replay_accepts_original_long_records_only_with_an_explicit_bound()
 -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("long-original-record")?;
     let path = write_session(&scratch, true)?;
-    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(path)?)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
     let metadata = metadata_document().replace(
         "<SampleRate>100</SampleRate>",
         "<SampleRate>20</SampleRate>",
@@ -383,23 +383,27 @@ fn verified_replay_accepts_original_long_records_only_with_an_explicit_bound()
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .ok_or("channel path")?;
-            encode(
-                &MseedRecord::new_v3()
-                    .with_nslc(NETWORK, STATION, LOCATION, channel)
-                    .with_start_time(NanoTime {
-                        year: 2017,
-                        day: 10,
-                        hour: 0,
-                        minute: 0,
-                        second: 0,
-                        nanosecond: 0,
-                    })
-                    .with_sample_rate(20.0)
-                    .with_encoding(EncodingFormat::Int32)
-                    .with_samples(Samples::Int(
-                        (0..1_400).map(|value| value % 29 - 14).collect(),
-                    )),
-            )?
+            let mut waveform = Vec::new();
+            for (minute, second, samples) in [(0, 0, 1_400), (2, 10, 80)] {
+                waveform.extend(encode(
+                    &MseedRecord::new_v3()
+                        .with_nslc(NETWORK, STATION, LOCATION, channel)
+                        .with_start_time(NanoTime {
+                            year: 2017,
+                            day: 10,
+                            hour: 0,
+                            minute,
+                            second,
+                            nanosecond: 0,
+                        })
+                        .with_sample_rate(20.0)
+                        .with_encoding(EncodingFormat::Int32)
+                        .with_samples(Samples::Int(
+                            (0..samples).map(|value| value % 29 - 14).collect(),
+                        )),
+                )?);
+            }
+            waveform
         };
         fs::write(&file.path, &bytes)?;
         file.sha256 = hex(&Sha256::digest(&bytes));
@@ -408,7 +412,7 @@ fn verified_replay_accepts_original_long_records_only_with_an_explicit_bound()
     for stream in &mut registry.streams {
         stream.sample_rate_hz = 20;
     }
-    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 70_000_000_000;
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 140_000_000_000;
     descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
     descriptor.station_processing =
         Some(HistoricalStationProcessing::CompensatedAnchorV5Development);
@@ -446,7 +450,7 @@ fn verified_replay_accepts_original_long_records_only_with_an_explicit_bound()
     descriptor.expected_stream_registry = Some(registry.clone());
     let admitted = run(descriptor.clone())?;
     assert!(admitted.summary().scientific_path_available);
-    assert_eq!(admitted.summary().records_normalized, 3);
+    assert_eq!(admitted.summary().records_normalized, 6);
     assert!(admitted.summary().frames_consumed.unwrap_or(0) > 0);
     let motion = admitted
         .summary()
@@ -455,6 +459,34 @@ fn verified_replay_accepts_original_long_records_only_with_an_explicit_bound()
         .ok_or("motion summary")?;
     assert!(motion.window_products > 0);
     assert_eq!((motion.pga_available, motion.pgv_available), (0, 0));
+
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    let epoch = seek_to(&mut backend, &epoch, 105_000_000_000)?;
+    let expired = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|product| product.product_kind == ProductKind::StationGroundMotion)
+        .ok_or("first motion lease")?;
+    assert_eq!(expired.lifecycle, eew_protocol::Lifecycle::Expired);
+    let expired_id = expired.product_id.clone();
+    let epoch = seek_to(&mut backend, &epoch, 137_000_000_000)?;
+    let recovered = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|product| {
+            product.product_kind == ProductKind::StationGroundMotion
+                && product.lifecycle.is_current()
+        })
+        .ok_or("recovered motion lease")?
+        .clone();
+    assert_ne!(recovered.product_id, expired_id);
+    let epoch = seek_to(&mut backend, &epoch, 105_000_000_000)?;
+    seek_to(&mut backend, &epoch, 137_000_000_000)?;
+    assert!(backend.store().products().contains(&&recovered));
 
     registry.maximum_windows_per_record = Some(257);
     descriptor.expected_stream_registry = Some(registry);
