@@ -605,6 +605,19 @@ mod tests {
                     accesskit::Role::Button | accesskit::Role::Slider
                 ) || node.is_disabled() != controls_enabled
             }));
+            let (_, scrubber) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Slider)
+                .expect("the replay slider is present");
+            assert_eq!(scrubber.is_read_only(), !controls_enabled);
+            for action in [
+                accesskit::Action::SetValue,
+                accesskit::Action::Increment,
+                accesskit::Action::Decrement,
+            ] {
+                assert_eq!(scrubber.supports_action(action), controls_enabled);
+            }
             let text = readable(&update);
             assert_eq!(text.contains("last observed"), last_observed, "{text}");
             assert!(

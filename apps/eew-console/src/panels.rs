@@ -717,10 +717,15 @@ pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
     // The track spans the bar: a scrubber a fifth of the width cannot be aimed
     // at one second of a forty-second replay.
     ui.spacing_mut().slider_width = (panel_width - rhythm::SECTION_GAP).max(MIN_TRACK_W);
-    let scrubber = ui.add_enabled(
-        state.controls_enabled,
-        egui::Slider::new(state.clock_s, 0.0..=state.duration_s).show_value(false),
-    );
+    let enabled = state.controls_enabled && ui.is_enabled();
+    let slider = egui::Slider::from_get_set(0.0..=state.duration_s, |value| {
+        // egui also routes direct accessibility value requests to disabled sliders.
+        if enabled && let Some(value) = value {
+            *state.clock_s = value;
+        }
+        *state.clock_s
+    });
+    let scrubber = ui.add_enabled(enabled, slider.show_value(false));
     // Named on the node rather than on screen. `Slider::text` would give the
     // scrubber an accessible name by *drawing* a caption beside it, which
     // overflowed the bar; the hero clock above already states the position, so
@@ -741,7 +746,16 @@ pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
             ),
         )
     });
-    event.scrubbed = scrubber.changed();
+    if !enabled {
+        ui.ctx().accesskit_node_builder(scrubber.id, |node| {
+            use egui::accesskit::Action;
+            node.set_read_only();
+            for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+                node.remove_action(action);
+            }
+        });
+    }
+    event.scrubbed = enabled && scrubber.changed();
 
     ui.label(
         RichText::new(state.caption)
@@ -2721,11 +2735,23 @@ mod tests {
 
     #[test]
     fn accessible_replay_value_change_requests_a_seek() -> Result<(), Box<dyn std::error::Error>> {
+        check_accessible_replay_value_change(true)
+    }
+
+    #[test]
+    fn an_accessible_action_cannot_change_the_held_replay_position()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_accessible_replay_value_change(false)
+    }
+
+    fn check_accessible_replay_value_change(
+        controls_enabled: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
         crate::apply_theme(&ctx);
         ctx.enable_accesskit();
-        let mut clock_s = 0.0;
+        let mut clock_s = 12.0;
         let mut slider = None;
         for _ in 0..2 {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2735,8 +2761,8 @@ mod tests {
                         Transport {
                             clock_s: &mut clock_s,
                             playing: false,
-                            last_observed: false,
-                            controls_enabled: true,
+                            last_observed: !controls_enabled,
+                            controls_enabled,
                             duration_s: 900.0,
                             caption: "Historical development replay",
                         },
@@ -2770,18 +2796,22 @@ mod tests {
                     Transport {
                         clock_s: &mut clock_s,
                         playing: false,
-                        last_observed: false,
-                        controls_enabled: true,
+                        last_observed: !controls_enabled,
+                        controls_enabled,
                         duration_s: 900.0,
                         caption: "Historical development replay",
                     },
                 );
             });
         });
-        assert!((clock_s - 450.0).abs() < 1e-9);
+        let expected = if controls_enabled { 450.0 } else { 12.0 };
         assert!(
-            event.scrubbed,
-            "an accessible slider change must reach the backend seek owner"
+            (clock_s - expected).abs() < 1e-9,
+            "slider reported {clock_s}"
+        );
+        assert_eq!(
+            event.scrubbed, controls_enabled,
+            "only a current slider can request a seek"
         );
         Ok(())
     }
