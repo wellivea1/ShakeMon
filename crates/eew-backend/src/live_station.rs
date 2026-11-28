@@ -1148,9 +1148,10 @@ impl DevelopmentStationProcessor {
 /// Exact /5 DSP profile shared by the finite daemon's durable and shadow stations.
 pub fn development_input_config()
 -> Result<eew_core::DetectorInputPipelineConfig, crate::BackendError> {
-    crate::detection::detector_input_config(Some(
-        crate::HistoricalStationProcessing::CompensatedAnchorV5Development,
-    ))
+    crate::detection::detector_input_config(
+        Some(crate::HistoricalStationProcessing::CompensatedAnchorV5Development),
+        crate::historical::DEFAULT_HISTORICAL_RECORD_WINDOWS,
+    )
 }
 
 fn declared_configuration(

@@ -1,6 +1,12 @@
-//! One explicit local consumer: generate a development daemon key/public pin.
-use crate::{CommandStatus, write_output};
+//! Local development Ed25519 key generation and configuration signing.
+use crate::{CommandStatus, read_bounded_file, write_output};
 use anyhow::{Context, Result};
+use eew_backend::{live_station::nowcast, source::live as live_source};
+use eew_core::{ConfigValidationContext, ValidatedConfig};
+use eew_protocol::{
+    Sha256Hex,
+    signed::{DevelopmentSigner, application_config, direct_nowcast_config, source_fitting_config},
+};
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -21,6 +27,105 @@ pub(super) fn run(json: bool, output: &Path) -> Result<CommandStatus> {
     })?;
     Ok(CommandStatus::Success)
 }
+
+pub(super) fn sign_config(
+    json: bool,
+    configuration: &Path,
+    context: &ConfigValidationContext,
+    signing_key: &Path,
+    output: &Path,
+) -> Result<CommandStatus> {
+    let original = ValidatedConfig::read_toml_bytes(configuration)?;
+    let _validated = ValidatedConfig::from_toml_bytes(&original, context)?;
+    let signer = load_key(signing_key)?;
+    publish_signature(
+        json,
+        "application TOML",
+        output,
+        application_config::sign(&signer, &original),
+        signer.identity(),
+    )
+}
+
+pub(super) fn sign_direct_nowcast(
+    json: bool,
+    input: &Path,
+    signing_key: &Path,
+    output: &Path,
+) -> Result<CommandStatus> {
+    let original = read_bounded_file(
+        input,
+        nowcast::MAX_CONFIG_BYTES,
+        "direct-nowcast configuration",
+    )?;
+    let _validated = nowcast::decode_configuration(&original)?;
+    let signer = load_key(signing_key)?;
+    publish_signature(
+        json,
+        "direct-nowcast JSON",
+        output,
+        direct_nowcast_config::sign(&signer, &original),
+        signer.identity(),
+    )
+}
+
+fn load_key(path: &Path) -> Result<DevelopmentSigner> {
+    Ok(DevelopmentSigner::from_pkcs8(&read_bounded_file(
+        path,
+        4096,
+        "development key",
+    )?)?)
+}
+
+pub(super) fn sign_source_fitting(
+    json: bool,
+    input: &Path,
+    signing_key: &Path,
+    output: &Path,
+) -> Result<CommandStatus> {
+    let original = read_bounded_file(
+        input,
+        live_source::MAX_CONFIG_BYTES,
+        "source-fitting configuration",
+    )?;
+    let _validated = live_source::decode_configuration(&original)?;
+    let signer = load_key(signing_key)?;
+    publish_signature(
+        json,
+        "source-fitting JSON",
+        output,
+        source_fitting_config::sign(&signer, &original),
+        signer.identity(),
+    )
+}
+
+fn publish_signature(
+    json: bool,
+    label: &str,
+    output: &Path,
+    (signature, configuration_sha256): (String, Sha256Hex),
+    signer_sha256: Sha256Hex,
+) -> Result<CommandStatus> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged =
+        tempfile::NamedTempFile::new_in(parent).context("stage configuration signature")?;
+    staged.write_all(signature.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(output)
+        .context("publish configuration signature without replacement")?;
+    write_output(
+        json,
+        &serde_json::json!({"schema_version":"eew.eewctl.config-sign-result/1",
+            "configuration_sha256": configuration_sha256, "signer_sha256": signer_sha256}),
+        || format!("Signed {label} {configuration_sha256} with key {signer_sha256}"),
+    )?;
+    Ok(CommandStatus::Success)
+}
+
 fn create(output: &Path) -> Result<(String, String)> {
     let parent = output
         .parent()

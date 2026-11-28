@@ -11,8 +11,9 @@ mod policy;
 pub(crate) use policy::Selection as PolicySelection;
 mod series;
 mod source;
+mod timing;
 mod vertical_counts;
-pub use series::{run_series, run_series_from_reader};
+pub use series::{MAX_OUTPUT_PARTS, run_series, run_series_from_reader};
 pub(crate) use source::Selection as SourceSelection;
 
 use std::{
@@ -28,7 +29,8 @@ use anyhow::{Context, Result, ensure};
 use eew_capture::{CaptureStorage, verify_manifest_file};
 use eew_core::{ClockReading, ManualClock, SeedLinkIngressConnection};
 use eew_domain::{
-    EndpointId, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp, TransportSessionId,
+    EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp,
+    TransportSessionId,
 };
 use eew_ingest::{
     AdmittedStationXmlSnapshot, FrameLimits, SeedLinkEndpoint, SeedLinkProtocol,
@@ -46,6 +48,7 @@ use crate::regional_station::{
 };
 
 pub const RECORDED_REGIONAL_SCHEMA: &str = "eew.recorded-regional-ingress/1";
+pub(crate) const RECORDED_MODE: &str = "recorded_replay";
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 8;
 const MAX_METADATA: usize = 64;
@@ -103,7 +106,7 @@ pub struct Station {
     pub station: String,
     pub selected_connection: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
     pub path: PathBuf,
@@ -306,29 +309,45 @@ pub(crate) fn load_snapshots(metadata: &[Metadata]) -> Result<Vec<AdmittedStatio
     let mut total_bytes = 0_usize;
     metadata
         .iter()
-        .map(|metadata| {
-            let bytes = read_bounded(&metadata.path, limits.config().max_document_bytes)?;
-            total_bytes = total_bytes
-                .checked_add(bytes.len())
-                .context("metadata byte accounting overflow")?;
-            ensure!(
-                total_bytes <= MAX_METADATA_TOTAL_BYTES,
-                "combined metadata exceeds 64 MiB"
-            );
-            ensure!(hash(&bytes) == metadata.sha256, "metadata SHA-256 mismatch");
-            let profile =
-                StationXmlAdmissionProfile::from_parser_identity(&metadata.parser_identity)?;
-            let provenance = StationXmlSnapshotProvenance::new(
-                ProviderId::new(&metadata.provider_id)?,
-                EndpointId::new(&metadata.endpoint_id)?,
-                TransportSessionId::new(&metadata.session_id)?,
-                metadata.retrieved_at,
-                &metadata.source_url,
-            )?
-            .with_admission_profile(profile);
-            Ok(admit_stationxml(&bytes, provenance, limits)?)
+        .map(|pin| {
+            let bytes = read_snapshot_bytes(pin, limits, &mut total_bytes)?;
+            admit_snapshot(pin, limits, &bytes)
         })
         .collect()
+}
+
+fn read_snapshot_bytes(
+    pin: &Metadata,
+    limits: StationXmlLimits,
+    total_bytes: &mut usize,
+) -> Result<Vec<u8>> {
+    let bytes = read_bounded(&pin.path, limits.config().max_document_bytes)?;
+    *total_bytes = total_bytes
+        .checked_add(bytes.len())
+        .context("metadata byte accounting overflow")?;
+    ensure!(
+        *total_bytes <= MAX_METADATA_TOTAL_BYTES,
+        "combined metadata exceeds 64 MiB"
+    );
+    Ok(bytes)
+}
+
+fn admit_snapshot(
+    pin: &Metadata,
+    limits: StationXmlLimits,
+    bytes: &[u8],
+) -> Result<AdmittedStationXmlSnapshot> {
+    ensure!(hash(bytes) == pin.sha256, "metadata SHA-256 mismatch");
+    let profile = StationXmlAdmissionProfile::from_parser_identity(&pin.parser_identity)?;
+    let provenance = StationXmlSnapshotProvenance::new(
+        ProviderId::new(&pin.provider_id)?,
+        EndpointId::new(&pin.endpoint_id)?,
+        TransportSessionId::new(&pin.session_id)?,
+        pin.retrieved_at,
+        &pin.source_url,
+    )?
+    .with_admission_profile(profile);
+    Ok(admit_stationxml(bytes, provenance, limits)?)
 }
 
 /// Produces a fresh JSONL file, retaining each original normalization and native
@@ -361,7 +380,7 @@ pub fn run_selected(
             .write(true)
             .open(output)?,
     );
-    output.record(&json!({"record_type":"header", "schema_version":output_schema, "descriptor_sha256":hash(&descriptor), "clock_boundary":"authored processing clocks; original transport clocks retained; no captured-latency claim", "provider_contacted":false, "warning_capability":false, "experimental":true}))?;
+    output.record(&json!({"record_type":"header", "schema_version":output_schema, "execution_mode":RECORDED_MODE, "prospective_metrics_eligible":false, "descriptor_sha256":hash(&descriptor), "clock_boundary":"authored processing clocks; original transport clocks retained; no captured-latency claim", "provider_contacted":false, "warning_capability":false, "experimental":true}))?;
     host.deliver(&config.deliveries, &storages, &snapshots, &mut output)?;
     let summary = host.finish(config.finish_clock, output_schema, &mut output)?;
     output.record(&summary)?;
@@ -374,6 +393,7 @@ struct RecordedHost {
     topology: Topology,
     runtime: RegionalStationRuntime,
     working_retirement: bool,
+    evidence_class: Option<EvidenceClass>,
     last_clock: Option<MonotonicTimestamp>,
     deliveries: u64,
     refused: u64,
@@ -402,6 +422,7 @@ impl RecordedHost {
             topology,
             runtime,
             working_retirement,
+            evidence_class: None,
             last_clock: None,
             deliveries: 0,
             refused: 0,
@@ -447,7 +468,12 @@ impl RecordedHost {
         output: &mut impl RecordOutput,
     ) -> Result<()> {
         for delivery in deliveries {
-            self.deliver_one(delivery, storages, snapshots, output)?;
+            self.deliver_one(
+                delivery,
+                storages,
+                &snapshots[delivery.metadata_index],
+                output,
+            )?;
         }
         Ok(())
     }
@@ -456,7 +482,7 @@ impl RecordedHost {
         &mut self,
         delivery: &Delivery,
         storages: &BTreeMap<String, Box<dyn CaptureStorage>>,
-        snapshots: &[AdmittedStationXmlSnapshot],
+        snapshot: &AdmittedStationXmlSnapshot,
         output: &mut impl RecordOutput,
     ) -> Result<()> {
         self.advance_clock(delivery.processing_clock.monotonic)?;
@@ -477,9 +503,17 @@ impl RecordedHost {
             verified.receipt().manifest_sha256 == delivery.manifest_sha256,
             "capture manifest SHA-256 differs from the descriptor"
         );
+        timing::mark("capture_verified", index);
+        let input_evidence = verified.record().metadata().evidence_class();
+        self.evidence_class = Some(
+            self.evidence_class
+                .map_or(input_evidence, |current| current.max(input_evidence))
+                .for_historical_replay(),
+        );
         let receipt = verified.receipt().clone();
-        match connection.admit_verified(&verified, &[&snapshots[delivery.metadata_index]]) {
+        match connection.admit_verified(&verified, &[snapshot]) {
             Ok(admission) => {
+                timing::mark("waveform_admitted", index);
                 let normalization = admission.record.summary();
                 let overlap = matches!(
                     admission.sequence,
@@ -512,6 +546,7 @@ impl RecordedHost {
                     retained_record = (self.source.is_some() || self.vertical_counts.is_some())
                         .then(|| record.clone());
                     let update = self.runtime.ingest(&delivery.connection, record, &clock)?;
+                    timing::mark("station_processed", index);
                     if let Some(failover) = &mut self.failover {
                         failover.observe(
                             &self.runtime,
@@ -706,7 +741,7 @@ impl RecordedHost {
         let cursors: Vec<_> = self.topology.connections.iter().flat_map(|(id, (_, connection))| {
             connection.session().subscriptions().iter().map(|s| json!({"connection":id, "network":s.key().network(), "station":s.key().station(), "durable_resume_sequence":connection.resume().cursor(s.key())})).collect::<Vec<_>>()
         }).collect();
-        let mut result = json!({"record_type":"finalization", "schema_version":output_schema, "deliveries":self.deliveries, "refused":self.refused, "equivalent_redundant":self.redundant, "transport_overlaps_withheld":self.overlaps, "stations":self.runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false});
+        let mut result = json!({"record_type":"finalization", "schema_version":output_schema, "execution_mode":RECORDED_MODE, "evidence_class":self.evidence_class.unwrap_or(EvidenceClass::ComponentOnly), "prospective_metrics_eligible":false, "complete_exposure":false, "deliveries":self.deliveries, "refused":self.refused, "equivalent_redundant":self.redundant, "transport_overlaps_withheld":self.overlaps, "stations":self.runtime.summaries(), "cursors":cursors, "provider_contacted":false, "warning_capability":false, "experimental":true, "continuous_runtime":false});
         if let Some(source) = &self.source {
             result["native_source"] = json!(source.summary());
         }

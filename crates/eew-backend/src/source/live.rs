@@ -44,6 +44,21 @@ const MAX_PICKS: usize = 512;
 const MAX_STATION_CONFIGURATIONS: usize = 64;
 const COMPUTE_BUDGET: Duration = Duration::from_millis(500);
 
+/// Decode and validate the exact bounded JSON accepted by the live source fitter.
+pub fn decode_configuration(bytes: &[u8]) -> Result<SystemSourceConfig, crate::BackendError> {
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(error("live source configuration/authority capacity"));
+    }
+    let config: SystemSourceConfig = serde_json::from_slice(bytes).map_err(error)?;
+    config.validate().map_err(error)?;
+    if config.source.ground_motion.is_some() || config.source.intensity.is_some() {
+        return Err(error(
+            "live source prediction/intensity requires its live consumer contract",
+        ));
+    }
+    Ok(config)
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Summary {
@@ -410,16 +425,10 @@ impl Publisher {
         profile: Profile,
         configurations: BTreeMap<SeedLinkStationKey, StationDetectorConfiguration>,
     ) -> Result<Self, crate::BackendError> {
-        if bytes.len() > MAX_CONFIG_BYTES || authority.is_empty() || authority.len() > 256 {
+        if authority.is_empty() || authority.len() > 256 {
             return Err(error("live source configuration/authority capacity"));
         }
-        let config: SystemSourceConfig = serde_json::from_slice(bytes).map_err(error)?;
-        config.validate().map_err(error)?;
-        if config.source.ground_motion.is_some() || config.source.intensity.is_some() {
-            return Err(error(
-                "live source prediction/intensity requires its live consumer contract",
-            ));
-        }
+        let config = decode_configuration(bytes)?;
         let original_config_sha256 = format!("{:x}", Sha256::digest(bytes));
         let detector_identity = if configurations.is_empty() {
             serde_json::to_value(producer.configuration_sha256).map_err(error)?

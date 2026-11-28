@@ -481,6 +481,77 @@ fn recorded_direct_projection_closes_current_grids_without_stopping_station_moti
 }
 
 #[test]
+fn authored_recorded_clocks_cannot_publish_prospective_station_motion() -> Result<(), Box<dyn Error>>
+{
+    use eew_capture::{CaptureWriter, verify_manifest_file};
+    use eew_domain::{EvidenceClass, RawRecordMetadata, RawTransportRecord};
+
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut descriptor = fixture(root, 24)?;
+    let original = FilesystemCaptureStorage::new(root.join("raw"))?;
+    let tagged = Arc::new(FilesystemCaptureStorage::new(root.join("tagged"))?);
+    descriptor["connections"][0]["capture_directory"] = json!(tagged.root());
+    let writer = CaptureWriter::new(tagged);
+    let deliveries = descriptor["deliveries"]
+        .as_array_mut()
+        .ok_or("deliveries")?;
+    for delivery in deliveries {
+        let fixture = verify_manifest_file(
+            &original,
+            delivery["manifest_file"].as_str().ok_or("manifest file")?,
+        )?;
+        let raw = fixture.record();
+        let input = raw.metadata();
+        // Authored fixture exercises the input label and preserves sample/receipt clocks.
+        let stand_in = RawTransportRecord::new(
+            RawRecordMetadata::new(
+                input.identity().clone(),
+                input.arrival_utc(),
+                input.arrival_monotonic(),
+                EvidenceClass::Prospective,
+            ),
+            raw.payload().to_vec(),
+        )?;
+        let receipt = writer.capture(&stand_in)?;
+        delivery["manifest_file"] = json!(receipt.manifest_file);
+        delivery["manifest_sha256"] = json!(receipt.manifest_sha256);
+    }
+    let segment = pin(&root.join("descriptor.json"), &descriptor)?;
+    let plain_index = root.join("plain.jsonl");
+    let finish = json!({"record_type":"finish","processing_clock":descriptor["finish_clock"]});
+    index(&plain_index, &[segment, finish], 1, 16_777_216)?;
+    let motion_index = root.join("motion.jsonl");
+    select_motion(&plain_index, &motion_index)?;
+    let output = root.join("results");
+    let result = run_series(&motion_index, &output, producer()?)?;
+    assert_eq!(result["execution_mode"], "recorded_replay");
+    assert_eq!(result["evidence_class"], "historical_scientific_replay");
+    assert_eq!(result["prospective_metrics_eligible"], false);
+    assert_eq!(result["complete_exposure"], false);
+    let mut motion = 0;
+    for row in rows(&output.join("segment-00000000.jsonl"), &["delivery"])? {
+        let row: Value = serde_json::from_str(&row)?;
+        assert_eq!(row["normalization"]["evidence_class"], "prospective");
+        for product in row["products"].as_array().ok_or("native products")? {
+            if product["product_kind"] == "station_ground_motion" {
+                assert_eq!(
+                    product["payload"]["evidence_class"],
+                    "historical_scientific_replay"
+                );
+                assert_eq!(
+                    product["payload"]["original_input_evidence_classes"],
+                    json!(vec!["prospective"; 3])
+                );
+                motion += 1;
+            }
+        }
+    }
+    assert!(motion > 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "separate signed test receiver: set EEW_TEST_SHADOW_RECEIVER to an eewctl binary built from this source"]
 fn signed_receiver_observes_original_issue_update_cancel_and_expiry() -> Result<(), Box<dyn Error>>
 {
@@ -643,11 +714,6 @@ fn check_recorded_observed_policy(
 
     let original = fs::read_to_string(root.join("complete.jsonl"))?;
     let (header, tail) = original.split_once('\n').ok_or("index header")?;
-    let files = [
-        "segment-00000000.jsonl",
-        "segment-00000001.jsonl",
-        "finalization.jsonl",
-    ];
     for (name, lease) in [
         ("policy-loss", 3_000_000_000_u64),
         ("policy-expiry", 100_000_000),
@@ -678,18 +744,88 @@ fn check_recorded_observed_policy(
         });
         let index = root.join(format!("{name}.jsonl"));
         let explicit_advance = name == "policy-expiry";
+        let mut part_bytes = None;
         if explicit_advance {
             let (first, rest) = tail.split_once('\n').ok_or("first segment")?;
             let mut first: Value = serde_json::from_str(first)?;
             first["clock_advances"] = json!([{
                 "after_delivery_count":63, "processing_clock":clock(20_200_000_010)?,
             }]);
+            let legacy = root.join("legacy-expiry.jsonl");
+            fs::write(&legacy, format!("{header}\n{first}\n{rest}"))?;
+            let legacy_output = root.join("legacy-expiry");
+            run_series(&legacy, &legacy_output, producer()?)?;
+            let mut longest = 0;
+            for file in ["segment-00000000.jsonl", "segment-00000001.jsonl"] {
+                let text = fs::read_to_string(legacy_output.join(file))?;
+                longest = longest.max(text.lines().map(str::len).max().ok_or("empty segment")?);
+            }
+            let maximum_file_bytes = longest + 1024;
+            part_bytes = Some(maximum_file_bytes);
+            header["segment_output_parts"] =
+                json!({"maximum_files":64, "maximum_file_bytes":maximum_file_bytes});
             fs::write(&index, format!("{header}\n{first}\n{rest}"))?;
         } else {
             fs::write(&index, format!("{header}\n{tail}"))?;
         }
         let out = root.join(name);
         let result = run_series(&index, &out, producer()?)?;
+        let mut names = fs::read_dir(&out)?
+            .map(|entry| {
+                entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| std::io::Error::other("journal name"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        assert_eq!(names.remove(0), "finalization.jsonl");
+        if let Some(maximum_file_bytes) = part_bytes {
+            assert!(names.len() > 2);
+            let hashes = names
+                .iter()
+                .map(|name| {
+                    let bytes = fs::read(out.join(name))?;
+                    assert!(bytes.len() <= maximum_file_bytes && bytes.ends_with(b"\n"));
+                    Ok(format!("{:x}", Sha256::digest(bytes)))
+                })
+                .collect::<Result<Vec<_>, std::io::Error>>()?;
+            assert_eq!(result["segment_output_part_sha256"], json!(hashes));
+            assert_eq!(result["segments"], 2);
+        } else {
+            assert_eq!(names, ["segment-00000000.jsonl", "segment-00000001.jsonl"]);
+        }
+        names.push("finalization.jsonl".into());
+        let files = names.iter().map(String::as_str).collect::<Vec<_>>();
+        if explicit_advance {
+            let payload_rows =
+                |path: &Path, files: &[&str]| -> Result<Vec<String>, Box<dyn Error>> {
+                    let mut result = Vec::new();
+                    for file in files {
+                        let text = fs::read_to_string(path.join(file))?;
+                        for line in text.lines() {
+                            let row: Value = serde_json::from_str(line)?;
+                            if row["record_type"] != "segment_header"
+                                && row["record_type"] != "finalization"
+                            {
+                                result.push(line.to_owned());
+                            }
+                        }
+                    }
+                    Ok(result)
+                };
+            assert_eq!(
+                payload_rows(&out, &files)?,
+                payload_rows(
+                    &root.join("legacy-expiry"),
+                    &[
+                        "segment-00000000.jsonl",
+                        "segment-00000001.jsonl",
+                        "finalization.jsonl",
+                    ]
+                )?,
+            );
+        }
         if let Some(receiver) = receiver {
             recorded_policy_receiver::check(
                 receiver,
@@ -711,6 +847,8 @@ fn check_recorded_observed_policy(
         let mut final_preview = None;
         let mut withdrawal = None;
         let mut advanced_expiry = false;
+        let mut loss = None;
+        let mut advance = None;
         for file in files {
             let unchanged = [
                 "delivery",
@@ -724,8 +862,6 @@ fn check_recorded_observed_policy(
                     rows(&out.join(file), &unchanged)?,
                 );
             }
-            let mut loss = None;
-            let mut advance = None;
             for row in rows(
                 &out.join(file),
                 &[
@@ -2222,6 +2358,74 @@ fn daemon_consumes_a_paced_series_pipe_and_requires_a_terminal_row() -> Result<(
         first_bytes
     );
     assert!(!partial_output.join("finalization.jsonl").exists());
+
+    let changed_output = root.join("changed-stationxml");
+    let mut changed = daemon(Path::new("-"), &changed_output)?;
+    let mut pipe = changed.0.stdin.take().ok_or("changed metadata pipe")?;
+    pipe.write_all(lines[0])?;
+    pipe.write_all(lines[1])?;
+    pipe.flush()?;
+    let unchanged_segment = changed_output.join("segment-00000000.jsonl");
+    until(|| Ok(unchanged_segment.is_file().then_some(())))?;
+    let metadata_path = whole["metadata"][0]["path"]
+        .as_str()
+        .ok_or("metadata path")?;
+    let original_xml = fs::read_to_string(metadata_path)?;
+    let changed_xml = original_xml.replace("Authored", "Modified");
+    assert_ne!(changed_xml, original_xml);
+    assert_eq!(changed_xml.len(), original_xml.len());
+    fs::write(metadata_path, changed_xml)?;
+    pipe.write_all(lines[2])?;
+    drop(pipe);
+    assert!(!until(|| changed.0.try_wait())?.success());
+    let refusal = fs::read_to_string(changed_output.with_extension("stdout.txt"))?;
+    assert!(refusal.contains("metadata SHA-256 mismatch"), "{refusal}");
+    assert_eq!(fs::read(unchanged_segment)?, first_bytes);
+    assert!(!changed_output.join("segment-00000001.jsonl").exists());
+    assert!(!changed_output.join("finalization.jsonl").exists());
+    Ok(())
+}
+
+#[test]
+fn repeated_stationxml_bytes_keep_each_declared_retrieval_provenance() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut first = fixture(root, 3)?;
+    let deliveries = first["deliveries"].as_array().ok_or("deliveries")?.clone();
+    let mut second = first.clone();
+    first["deliveries"] = json!(deliveries[..1]);
+    second["deliveries"] = json!(deliveries[1..]);
+    second["metadata"][0]["session_id"] = json!("second-metadata-session");
+    second["metadata"][0]["retrieved_at"] = json!(clock(10_000)?.utc);
+    let path = root.join("index.jsonl");
+    index(
+        &path,
+        &[
+            pin(&root.join("first.json"), &first)?,
+            pin(&root.join("second.json"), &second)?,
+            json!({"record_type":"finish","processing_clock":second["finish_clock"]}),
+        ],
+        2,
+        8 * 1024 * 1024,
+    )?;
+    let output = root.join("series");
+    let result = run_series(&path, &output, producer()?)?;
+    assert_eq!(result["refused"], 0);
+    for (ordinal, descriptor) in [(0, first), (1, second)] {
+        let file = output.join(format!("segment-{ordinal:08}.jsonl"));
+        for line in rows(&file, &["delivery"])? {
+            let record: Value = serde_json::from_str(&line)?;
+            assert_eq!(
+                record["normalization"]["metadata_session_id"],
+                descriptor["metadata"][0]["session_id"]
+            );
+            assert_eq!(
+                record["normalization"]["metadata_retrieved_utc"],
+                descriptor["metadata"][0]["retrieved_at"]
+            );
+        }
+    }
     Ok(())
 }
 

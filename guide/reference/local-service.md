@@ -25,12 +25,48 @@ before explicitly removing a stale socket. Normal shutdown removes only the
 socket created by that daemon instance. Windows keeps its local named-pipe
 default; endpoint accept failures stop the daemon with an error.
 
+The ordinary local endpoint serves one console at a time. After opening the
+endpoint, the console has five seconds to exchange the initial hello. If the
+peer stays silent, the console ends that attempt, shows a disconnect and retries.
+
+During reconnect, the console keeps the last coherent cut for inspection. A
+snapshot for the same service and stream epoch must retain that sequence and
+product state or advance the sequence. A lower sequence or conflicting product
+state leaves the last cut in place and the connection unavailable. A new service
+or stream epoch has its own sequence.
+
 The daemon drains admitted durable site writes before closing its execution owner.
 A site-write acknowledgement timeout leaves storage marked uncertain until restart
 and read-back; it does not cancel a filesystem operation. Uninterruptible filesystem
 I/O can delay orderly shutdown while the admitted write drains.
 
 ## Optional development signing
+
+### Authenticate application configuration
+
+Generate a dedicated local configuration key and retain its public key through a
+trusted channel. Sign the exact TOML file used by a daemon startup mode that
+reads application configuration. Run the commands from a private directory
+outside the source tree.
+
+```sh
+eewctl --json development-signing-key --output config-key.pkcs8
+eewctl --config application.toml config sign --signing-key config-key.pkcs8 --output application.sig
+eewd --dry-run --config application.toml --config-signature application.sig --trusted-config-key PUBLIC_KEY_HEX
+```
+
+Use the public key from `public_key_hex` in the key-generation result. The daemon
+authenticates one bounded read of the TOML and validates those exact bytes. Any
+edit, including a line-ending change, requires a fresh signature. The signature
+covers the TOML content and its application scope. Provider access, storage path
+validation, and other activation checks retain their existing requirements.
+
+The detached signature contains `eew.eewd.application-toml-signature/1`, an LF,
+128 lowercase hex digits of Ed25519 signature, and an LF. The signing message
+is the ASCII header without its LF, followed by NUL, `ed25519`, NUL, `sha256`,
+NUL, and the 32 raw SHA-256 digest bytes of the original TOML.
+
+### Authenticate local backend messages
 
 The platform-local connection optionally authenticates development sender
 messages. Generate a new private key with
@@ -50,6 +86,12 @@ options, the existing protected-local /3 connection remains available. See the
 [signed local byte contract](../../schemas/local-client/signed-v1/README.md).
 Development signatures do not qualify a clock, model or operator, and enable no
 network endpoint, external warning delivery or protective action.
+
+The signed regional decision relay publishes an idle heartbeat every two
+seconds. After eight seconds without a validated regional state message, the
+console marks the link disconnected, retains its last recorded decision cut and
+retries. Decision expiry belongs to the recorded owner. An ordinary paused
+archive has no periodic publication requirement.
 
 ## Private replay checkpoints
 

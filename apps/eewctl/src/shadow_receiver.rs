@@ -23,8 +23,8 @@ use eew_protocol::{
     BackendMode, BuildIdentity, ClientReducer, Lifecycle, Limits, LogicalMessage, OpaqueId,
     PROTOCOL_VERSION, ProductKind, ProtocolTimestamp, Sha256Hex,
     signed::{
-        ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
-        VerifiedMessage, signed_frame_limit,
+        ReceiveClock, RecordedPolicyStart, SignedMessage, SignedReceiver, SignedSessionRequest,
+        TrustedBackendKey, VerifiedMessage, signed_frame_limit,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,12 @@ pub(crate) struct Options {
     /// Follow one authenticated regional successor at this operator-selected local endpoint.
     #[arg(long)]
     follow_regional_successor: Option<String>,
+    /// Exact zero-based cut at which to begin a recorded policy replay.
+    #[arg(long, requires = "recorded_policy_epoch", conflicts_with_all = ["resume_from", "follow_regional_successor"])]
+    recorded_policy_cut: Option<u32>,
+    /// Pin the recorded policy archive's signed stream epoch.
+    #[arg(long, requires = "recorded_policy_cut")]
+    recorded_policy_epoch: Option<String>,
     /// Finish after this many coherent signed snapshots or advancing deltas.
     #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..=4096))]
     maximum_updates: u32,
@@ -379,6 +385,7 @@ impl LastCut {
         prior: Option<&Self>,
         snapshot: bool,
         successor: Option<Sha256Hex>,
+        recorded_epoch: Option<&OpaqueId>,
     ) -> Result<&'static str> {
         let Some(prior) = prior else {
             return Ok("initial_snapshot");
@@ -401,10 +408,13 @@ impl LastCut {
         }
         if self.service != prior.service || self.epoch != prior.epoch {
             ensure!(snapshot, "new authority requires a snapshot");
-            // The regional journal's declaration identifies its immutable
-            // cuts across restarts of the relay process.
-            if self.regional_declaration.is_none()
-                || self.regional_declaration != prior.regional_declaration
+            // Both the regional declaration and a pinned archive epoch bind
+            // immutable cuts across relay process restarts.
+            let same_archive =
+                recorded_epoch.is_some_and(|epoch| epoch == &self.epoch && epoch == &prior.epoch);
+            if !same_archive
+                && (self.regional_declaration.is_none()
+                    || self.regional_declaration != prior.regional_declaration)
             {
                 return Ok("new_authority_snapshot");
             }
@@ -518,6 +528,7 @@ struct Observer<'a> {
     last_cut: Option<LastCut>,
     resume_declaration: Option<Sha256Hex>,
     successor_declaration: Option<Sha256Hex>,
+    recorded_policy_next: Option<RecordedPolicyStart>,
 }
 impl Observer<'_> {
     async fn session<S: AsyncRead + AsyncWrite + Unpin>(&mut self, mut stream: S) -> Result<()> {
@@ -540,7 +551,8 @@ impl Observer<'_> {
             EVALUATIONS_SCHEMA.to_owned(),
             DECISION_VIEW_SCHEMA.to_owned(),
         ]);
-        let request = SignedSessionRequest::new(hello)?;
+        let mut request = SignedSessionRequest::new(hello)?;
+        request.recorded_policy_start = self.recorded_policy_next.clone();
         let mut verifier = SignedReceiver::new(
             vec![self.pin.clone()],
             request.session_nonce,
@@ -583,6 +595,27 @@ impl Observer<'_> {
                 }
             };
             let expected = self.successor_declaration.or(self.resume_declaration);
+            if let Some(next) = &self.recorded_policy_next {
+                match &message {
+                    LogicalMessage::ServerHello(hello) => ensure!(
+                        hello.mode == BackendMode::ArchiveReplay
+                            && hello.stream_epoch == next.stream_epoch,
+                        "signed server differs from the pinned recorded policy archive"
+                    ),
+                    LogicalMessage::Snapshot(snapshot) => ensure!(
+                        snapshot
+                            .message_id
+                            .as_str()
+                            .starts_with(&format!("policy.row.{}.after.", next.cut)),
+                        "signed snapshot differs from the requested recorded policy cut"
+                    ),
+                    LogicalMessage::Delta(delta) => ensure!(
+                        delta.changes.is_empty() && delta.previous_sequence == delta.sequence,
+                        "recorded policy replay can only advance with an exact snapshot"
+                    ),
+                    _ => {}
+                }
+            }
             let next_cut = state.apply(&request, &message, expected)?;
             let adopted = next_cut.is_some();
             let mode = state.mode()?;
@@ -593,6 +626,9 @@ impl Observer<'_> {
                         self.last_cut.as_ref(),
                         matches!(message, LogicalMessage::Snapshot(_)),
                         self.successor_declaration,
+                        self.recorded_policy_next
+                            .as_ref()
+                            .map(|next| &next.stream_epoch),
                     )
                 })
                 .transpose()?;
@@ -624,7 +660,12 @@ impl Observer<'_> {
             }
             self.transcript.record(&row, false)?;
             if let Some(cut) = next_cut {
+                // Progress only after the complete authenticated transcript row
+                // has been written. A failed session requests the same next cut.
                 self.updates += 1;
+                if let Some(next) = &mut self.recorded_policy_next {
+                    next.cut += 1;
+                }
                 let linked = cut.successor_declaration;
                 self.last_cut = Some(cut);
                 if self.options.follow_regional_successor.is_some()
@@ -647,6 +688,18 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
         "following a regional successor requires at least two updates and two sessions"
     );
     let pin = TrustedBackendKey::from_hex(&options.trusted_key)?;
+    let recorded_policy_start = options
+        .recorded_policy_cut
+        .zip(options.recorded_policy_epoch.as_ref())
+        .map(|(cut, epoch)| {
+            cut.checked_add(options.maximum_updates)
+                .context("recorded policy cut range overflow")?;
+            Ok::<_, anyhow::Error>(RecordedPolicyStart {
+                cut,
+                stream_epoch: OpaqueId::new("stream_epoch", epoch.clone())?,
+            })
+        })
+        .transpose()?;
     let resume_sha256 = options
         .resume_sha256
         .as_deref()
@@ -693,6 +746,7 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
         last_cut,
         resume_declaration,
         successor_declaration: None,
+        recorded_policy_next: recorded_policy_start,
     };
     let mut started = json!({"record_type":"receiver_started","trusted_public_key":options.trusted_key,
         "clock_boundary":"signed transport freshness on receiver host clocks; decision states retain their original audit clocks",
@@ -705,6 +759,9 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
     }
     if options.follow_regional_successor.is_some() {
         started["follow_regional_successor"] = json!(true);
+    }
+    if let Some(start) = &observer.recorded_policy_next {
+        started["recorded_policy_start"] = serde_json::to_value(start)?;
     }
     observer.transcript.record(&started, false)?;
     let mut last_error = None;
@@ -770,6 +827,9 @@ pub(crate) async fn run(options: &Options) -> Result<Value> {
     let mut summary = json!({"record_type":"receiver_stopped","sessions":observer.sessions,"state_updates":observer.updates,
         "requested_updates":options.maximum_updates,"complete":complete,"last_session_failure":last_error,
         "warning_capability":false,"protective_action_capability":false});
+    if let Some(next) = &observer.recorded_policy_next {
+        summary["recorded_policy_next"] = serde_json::to_value(next)?;
+    }
     if observer.updates > 0
         && let Some(cut) = observer.last_cut
         && cut.regional_declaration.is_some()

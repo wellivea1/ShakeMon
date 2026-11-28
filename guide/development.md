@@ -92,3 +92,38 @@ and release legal reviews are unfinished. The admitted offline Natural Earth
 context retains its attribution; other external data stays outside source
 archives unless separately admitted. Source licensing does not authorize data
 redistribution, public alerting or scientific/operational claims.
+
+For a source review, generate one locked Cargo software bill of materials (SBOM)
+per workspace from the selected clean source revision. With the locked crates
+already in Cargo's cache, use these commands.
+
+```sh
+cargo xtask provenance cargo-sbom root --output target/root.cdx.json
+cargo xtask provenance cargo-sbom fuzz --output target/fuzz.cdx.json
+cargo xtask provenance cargo-sbom gis-format-spike --output target/gis.cdx.json
+```
+
+Each deterministic JSON file records the lockfile digest, expected crate archive
+checksums, declared licenses, local manifest paths and digests, and resolved
+dependency edges. The graph spans all features, platform conditions, build
+dependencies and development dependencies for the selected workspace. The output
+directory must exist and each filename must be new.
+[CycloneDX 1.6 JSON specification](https://cyclonedx.org/docs/1.6/json/).
+
+Use uv 0.11.17 and the Python interpreter pinned in the reference workspace to
+generate its locked offline research dependency inventory.
+
+```sh
+cargo xtask provenance python-sbom --output target/python-reference.cdx.json
+```
+
+The CycloneDX 1.5 output preserves uv’s dependency graph across all extras and
+groups, records the original `uv.lock` and `pyproject.toml` digests, and lists
+the locked URLs and expected SHA-256 values for wheels and source distributions.
+The export uses the lock metadata without downloading distributions. Python
+build-isolation dependencies and license review remain outside this inventory.
+[uv export documentation](https://docs.astral.sh/uv/concepts/projects/export/).
+
+Retain the exact source revision and output digests with the review. A complete
+release review still requires artifact-specific inventories, other release
+inputs, notice and source obligations, and signed provenance.

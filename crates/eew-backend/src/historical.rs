@@ -51,6 +51,8 @@ pub const MAX_REFERENCED_FILES: usize = 256;
 pub const MAX_TOTAL_REFERENCED_BYTES: u64 = 536_870_912;
 /// Maximum channels named by one descriptor.
 pub const MAX_SESSION_CHANNELS: usize = 1_024;
+pub(crate) const DEFAULT_HISTORICAL_RECORD_WINDOWS: usize = 64;
+const MAX_HISTORICAL_RECORD_WINDOWS: usize = 256;
 
 /// What a referenced file is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,6 +100,9 @@ pub struct FileReference {
 #[serde(deny_unknown_fields)]
 pub struct HistoricalExpectedStreamRegistry {
     pub schema_version: String,
+    /// Optional schema-6 bound for slicing one original record into station windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_windows_per_record: Option<usize>,
     pub streams: Vec<HistoricalExpectedStream>,
 }
 
@@ -238,6 +243,9 @@ pub struct HistoricalSession {
     /// like its own source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_source_url: Option<String>,
+    /// Explicit schema-6 StationXML admission identity. Omission uses legacy v2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_parser_identity: Option<String>,
 }
 
 /// Input processing selection, independent of detector threshold selection.
@@ -308,6 +316,22 @@ pub enum ScientificRegistryError {
 }
 
 impl HistoricalSession {
+    pub(crate) fn component_windows_per_record(&self) -> Result<usize, SessionError> {
+        let Some(limit) = self
+            .expected_stream_registry
+            .as_ref()
+            .and_then(|registry| registry.maximum_windows_per_record)
+        else {
+            return Ok(DEFAULT_HISTORICAL_RECORD_WINDOWS);
+        };
+        if self.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+            || !(1..=MAX_HISTORICAL_RECORD_WINDOWS).contains(&limit)
+        {
+            return Err(SessionError::InvalidMaximumWindowsPerRecord);
+        }
+        Ok(limit)
+    }
+
     /// Validates and freezes the registry that may drive ADR-0041.
     ///
     /// A failure here does not invalidate raw waveform playback. The caller
@@ -560,6 +584,12 @@ pub enum SessionError {
         "metadata source URL at file reference {index} requires StationMetadata and session schema 6"
     )]
     InvalidFileMetadataSourceUrl { index: usize },
+    #[error(
+        "metadata parser identity requires session schema 6 and a supported StationXML identity"
+    )]
+    InvalidMetadataParserIdentity,
+    #[error("maximum_windows_per_record requires session schema 6 and a value from 1 through 256")]
+    InvalidMaximumWindowsPerRecord,
     #[error("development source configuration requires historical-session schema 4, 5 or 6")]
     SourceRequiresSchema4,
     #[error("explicit station processing requires historical-session schema 5 or 6")]
@@ -756,6 +786,13 @@ fn verify_cancellable(
             observed: descriptor.schema_version.clone(),
         });
     }
+    if let Some(identity) = &descriptor.metadata_parser_identity
+        && (descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+            || eew_ingest::StationXmlAdmissionProfile::from_parser_identity(identity).is_err())
+    {
+        return Err(SessionError::InvalidMetadataParserIdentity);
+    }
+    descriptor.component_windows_per_record()?;
     for (index, file) in descriptor.files.iter().enumerate() {
         if file.metadata_source_url.is_some()
             && (descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
@@ -1176,6 +1213,7 @@ mod tests {
 
     fn session(files: Vec<FileReference>, channels: Vec<String>) -> HistoricalSession {
         HistoricalSession {
+            metadata_parser_identity: None,
             station_motion_development: None,
             system_source_development: None,
             station_processing: None,
@@ -1415,6 +1453,7 @@ mod tests {
     fn declared_registry() -> HistoricalExpectedStreamRegistry {
         HistoricalExpectedStreamRegistry {
             schema_version: HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA.to_owned(),
+            maximum_windows_per_record: None,
             streams: vec![
                 declared_stream("HHZ", HistoricalComponentRole::Vertical),
                 declared_stream("HHN", HistoricalComponentRole::NorthHorizontal),

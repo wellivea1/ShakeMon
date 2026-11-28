@@ -102,7 +102,7 @@ impl RawEpochStorage {
         })
     }
 
-    fn open(root: &Path, layout: Layout) -> Result<Self> {
+    fn open(root: &Path, layout: Layout, verified: &dyn Fn()) -> Result<Self> {
         layout.validate(0)?;
         let base = FilesystemCaptureStorage::open_existing(root)?;
         let mut directories = fs::read_dir(root)?
@@ -129,7 +129,11 @@ impl RawEpochStorage {
             let storage = Arc::new(FilesystemCaptureStorage::open_existing(path)?);
             active.stores.push(storage.clone());
             if ordinal != last {
-                active.seal(verify_closed_epoch(&storage, layout.records_per_epoch)?)?;
+                active.seal(verify_closed_epoch(
+                    &storage,
+                    layout.records_per_epoch,
+                    verified,
+                )?)?;
             } else {
                 let inventory = storage.inventory(usize::from(layout.records_per_epoch) * 2)?;
                 ensure!(
@@ -139,6 +143,7 @@ impl RawEpochStorage {
                         .all(|object| !active.sealed_objects.contains_key(object.file_name())),
                     "raw capture object appears in multiple epochs"
                 );
+                verified();
             }
         }
         Ok(Self {
@@ -172,7 +177,7 @@ impl RawEpochStorage {
             ));
         }
         drop(active);
-        let sealed = verify_closed_epoch(&prior, self.layout.records_per_epoch)?;
+        let sealed = verify_closed_epoch(&prior, self.layout.records_per_epoch, || {})?;
         let successor = Arc::new(create_epoch(&self.root, ordinal)?);
         let mut active = self.lock()?;
         active.seal(sealed)?;
@@ -183,6 +188,13 @@ impl RawEpochStorage {
 }
 
 pub(crate) fn open_recorded(root: &Path) -> Result<Box<dyn CaptureStorage>> {
+    open_recorded_with_progress(root, &|| {})
+}
+
+pub(super) fn open_recorded_with_progress(
+    root: &Path,
+    verified: &dyn Fn(),
+) -> Result<Box<dyn CaptureStorage>> {
     match fs::symlink_metadata(epoch_path(root, 0)) {
         Ok(metadata) => ensure!(metadata.is_dir(), "invalid first raw capture epoch"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -199,7 +211,7 @@ pub(crate) fn open_recorded(root: &Path) -> Result<Box<dyn CaptureStorage>> {
         super::MAX_RESULT_BYTES,
     )?)?;
     let layout = serde_json::from_value(start["verified_raw_capture_epochs"].clone())?;
-    Ok(Box::new(RawEpochStorage::open(root, layout)?))
+    Ok(Box::new(RawEpochStorage::open(root, layout, verified)?))
 }
 
 fn storage_failure(operation: &'static str, message: impl Into<String>) -> CaptureError {
@@ -234,6 +246,7 @@ fn sync_epoch_parent(path: &Path) -> Result<(), CaptureError> {
 fn verify_closed_epoch(
     storage: &FilesystemCaptureStorage,
     count: u16,
+    record_verified: impl Fn(),
 ) -> Result<SealedEpoch, CaptureError> {
     let inventory = storage.inventory(usize::from(count) * 2)?;
     let names: BTreeSet<_> = inventory
@@ -254,6 +267,7 @@ fn verify_closed_epoch(
         verified.insert(raw.receipt().manifest_file.clone());
         verified.insert(raw.receipt().chunk_file.clone());
         no_of_manifests += 1;
+        record_verified();
     }
     if no_of_manifests != count || verified != names {
         return Err(storage_failure(

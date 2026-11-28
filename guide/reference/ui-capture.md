@@ -38,8 +38,11 @@ To review the Sites workspace, add `--screenshot-view sites` (or `map-sites`
 for its map inspector), select an existing
 backend-published site with `--screenshot-site SITE_ID`, and choose
 `--screenshot-site-tab overview|arrivals|motion|policy|review|details`.
-Capture selection does not edit the site registry. Details screenshots include
-exact private coordinates; use authored site fixtures for shareable UI reviews.
+Default captures omit monitored sites, their map markers and derived site
+products. Add `--screenshot-include-private-sites` to capture a selected site
+or a site tab. The receipt's `monitored_site_data` field identifies the chosen
+scope. Captures with this option may contain exact coordinates and private
+labels. Capture selection leaves the site registry intact.
 The capture destination also accepts `map`, `products`, `stations`, `waveforms`
 and `lineage`. Add `--screenshot-focus navigation` to review that destination's
 keyboard focus ring in the actual viewport. This requests UI focus, not a
@@ -49,6 +52,28 @@ To inspect actual IPC loss or recovery, use `--screenshot-connection lost` or
 These wait for an observed disconnect; receipts retain the service/epoch at
 the screenshot request. The same 30-second capture deadline applies.
 
+### Inspect recorded decisions in a renderer readback
+
+Use `--screenshot-view decisions --screenshot-include-private-sites` to
+capture the local decision section of **Products**, which can include
+site-linked revision identifiers. This path uses the existing screenshot output and a
+coherent local connection, so it can inspect a paused cut without waiting for
+playback or map loading. For an authored decision fixture, see [local
+ledgers](ledgers.md#try-a-synthetic-decision).
+
+The `decision_observation` in the screenshot receipt reports the PNG hash and
+the identities of the revision summaries that fit fully inside the UI clip.
+It requires the same coherent service, stream, sequence and visible rows from
+the screenshot request through the matching renderer readback. If the view
+changes, the row is outside the viewport, or the image is unavailable, the
+receipt gives the reason and withholds row evidence. It includes the latest
+local transport validation and development sender identity when observed.
+
+Request and readback observations retain unqualified host UTC and
+capture-local monotonic readings. The renderer readback supports inspection
+of a diagnostic view. Physical display timing, client warning action and
+qualified warning lead remain unavailable.
+
 > [!CAUTION]
-> A Sites **Details** capture includes exact private coordinates. Use authored
-> fixtures for images you intend to share.
+> Private-site captures may contain location and decision details. Use authored
+> sites and decisions when sharing these captures.

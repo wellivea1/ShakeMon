@@ -11,7 +11,9 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use eew_backend::{
     DEFAULT_MAX_FRAME_BYTES,
-    decision::{DECISION_VIEW_SCHEMA, REGIONAL_DECISION_EPOCH_PREFIX},
+    decision::{
+        DECISION_VIEW_SCHEMA, REGIONAL_DECISION_EPOCH_PREFIX, REGIONAL_DECISION_HEARTBEAT_INTERVAL,
+    },
     read_frame,
 };
 use eew_core::{Clock, SystemClock};
@@ -35,7 +37,6 @@ use super::recorded_policy_relay::{send, wait_for_observer_close};
 
 const READ_INTERVAL: Duration = Duration::from_millis(50);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-const HEARTBEAT: Duration = Duration::from_secs(2);
 const HISTORY: u16 = 16;
 const CLIENTS: usize = 4;
 const QUALIFICATION: &str = "experimental local observation of acknowledged regional decisions; original producer clocks are retained; current leases and host UTC are unqualified; warning and protective-action capability disabled";
@@ -85,6 +86,10 @@ impl Stream {
         )
         .await??;
         request.validate()?;
+        ensure!(
+            request.recorded_policy_start.is_none(),
+            "recorded start requires a recorded policy relay"
+        );
         ensure!(
             request
                 .hello
@@ -197,7 +202,7 @@ impl Stream {
                 // This stream is read-only after the hello. Watch the peer
                 // even while there is nothing to write so its slot is reusable.
                 ended = wait_for_observer_close(&mut wire) => return ended,
-                update = timeout(HEARTBEAT, updates.recv()) => update,
+                update = timeout(REGIONAL_DECISION_HEARTBEAT_INTERVAL, updates.recv()) => update,
             };
             let changes = match update {
                 Ok(Ok(cut)) => {

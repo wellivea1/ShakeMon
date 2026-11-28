@@ -357,6 +357,21 @@ With `--regional-working-state`, the descriptor can include
 existing system-source configuration and its explicit phase policy. The
 original bytes are retained in the primary run directory.
 
+For an authenticated source input, sign the JSON with
+`eewctl config sign-source-fitting` and use its detached signature together with
+an independently pinned public key when starting the regional run.
+
+```sh
+eewd --development-regional DESCRIPTOR_JSON --regional-working-state --regional-source-signature SOURCE_SIG --trusted-regional-source-key PUBLIC_KEY_HEX
+```
+
+The `verified_source` SHA-256 pin still applies. The daemon verifies both the
+digest and the source signature before preparing provider intake. It retains the
+verified JSON as `regional-source-config.json` and the detached signature as
+`regional-source-config.sig`. The source declarations record the signature and
+signer digests for authenticated runs. The configured model and its content
+identity are derived from the original JSON. [Source-fitting signature format](../live-development.md#add-development-source-and-arrival-products).
+
 The independent source worker admits receiver epochs only from selected,
 verified captures and takes original native candidate and pick revisions after
 ordered station journal admission. Its bounded queue and
@@ -615,11 +630,16 @@ including record and byte limits, free-space stops, duration, and reconnects.
 The recorded regional reader and cold checkpoint recovery use the layout
 retained in the original `start.json`.
 
-Station reference queues have the configured capacity, 1–64, plus at most one
-in-flight record per station. Two science slots run blocking work outside the
-async executor. Each physical station owns its processor, selected input cache,
-normalization cursors and failure state. Native products are written incrementally
-and are not accumulated into a lifetime output vector.
+For each station, the configured capacity of 1–64 waiting references applies
+separately to its configured primary, its verified standby (if present), and
+all other redundant routes combined. These limits preserve admission capacity
+for the primary and standby during redundant bursts. The station processes
+admitted references and capture grant barriers in queue order, with at most one
+record in flight and one queued grant control message per subscribed connection.
+Two science slots run blocking work outside the async executor. Each physical
+station owns its processor, selected input cache, normalization cursors and
+failure state. Native products are written incrementally and are not accumulated
+into a lifetime output vector.
 When a station's last subscribed connection finishes intake, the station drains
 its queued deliveries and closes its motion heads while other stations can
 continue receiving data.
@@ -816,6 +836,19 @@ including on acquisition error, and reconcile durable counts by read-back.
 
 The regional result distinguishes connection-local failures from a global
 `authority_failure`, station counters/runtime summaries and journal outcome.
+Use the connection's capture accounting for received, excluded and independently
+verified raw inputs. The station's `maximum_receipt_to_verified_dispatch_nanos`
+is the longest observed interval from original receipt through verified dispatch
+among its dequeued, reverified captures. This host-clock interval includes raw
+capture and verification ahead of the station queue. The station's
+`journal_admitted_assembly_dispositions` counts accepted pending, late,
+duplicate and outside-triplet outcomes for its working-state input rows.
+Queue drops and stale-generation withholding remain separately counted. The
+stage-specific fields appear after the corresponding observations. For earlier
+results, subtract `queue_residence_nanos` from `receipt_to_processing_nanos`
+within one retained station delivery row. Use that row's
+`input_observation.disposition` when present.
+
 `stopped` describes a successfully recorded finite stop, including exhausted
 transport retries with explicit unknown disconnect loss. `failed` describes an
 application, persistence, authority or drain failure. Missing result or journal
@@ -834,11 +867,18 @@ The separate explicit [native working-state option](native-working-state.md)
 retires closed superseded metadata groups and preserves finalized progress across
 loss resets. Fresh selected runs emit v2 execution records. Its explicit pinned
 finalized-predecessor option initializes a cold native successor and emits v4,
-retaining bounded original raw witnesses across quiet runs. The additional
-`--regional-checkpoint` option emits v5 execution records and writes confirmed
+retaining bounded original raw witnesses across quiet runs. Provider setup
+waits for complete predecessor verification. Five seconds without progress
+returns an unknown startup outcome, and the worker holds any checkpoint lease
+until its read finishes. The additional `--regional-checkpoint` option emits
+v5 execution records and writes confirmed
 journal-prefix checkpoints. It restores confirmed frontiers into cold science
 and explicitly withholds captured input whose prior outcome is unknown; it does
-not replay an interrupted tail. The default v1 path above remains.
+not replay an interrupted tail. Final restart results require a complete raw
+witness scan. If witness verification stalls for five seconds, the run records
+an unknown outcome and the worker keeps its storage leases until it returns.
+Recovery can still verify the last confirmed journal-prefix checkpoint. The
+default v1 path above remains.
 
 ## Optional provisional DSP
 

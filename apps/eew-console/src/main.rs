@@ -71,6 +71,15 @@ fn main() -> eframe::Result<()> {
             error,
         )))
     })?;
+    let include_private_sites = screenshot::include_private_sites(
+        &std::env::args().skip(1).collect::<Vec<_>>(),
+    )
+    .map_err(|error| {
+        eframe::Error::AppCreation(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error,
+        )))
+    })?;
     let context_glyph_review = context_glyph_review_argument();
     // A measurement run uses the size the budget is written against, so the
     // number answers the question planning document 14 asks rather than a
@@ -111,7 +120,12 @@ fn main() -> eframe::Result<()> {
             let app: Box<dyn eframe::App> = if context_glyph_review {
                 Box::new(ContextGlyphReview::new(&cc.egui_ctx))
             } else {
-                Box::new(Console::new(&cc.egui_ctx, backend_endpoint()?, size[0]))
+                Box::new(Console::new(
+                    &cc.egui_ctx,
+                    backend_endpoint()?,
+                    size[0],
+                    include_private_sites,
+                ))
             };
             Ok(app)
         }),
@@ -660,7 +674,12 @@ impl Console {
     /// The context rather than nothing: the connection worker uses it to ask
     /// for a frame when the backend says something, which is what lets a paused
     /// console draw nothing at all until there is something to draw.
-    fn new(context: &egui::Context, endpoint: String, initial_width: f32) -> Self {
+    fn new(
+        context: &egui::Context,
+        endpoint: String,
+        initial_width: f32,
+        include_private_sites: bool,
+    ) -> Self {
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -671,7 +690,7 @@ impl Console {
             projected: projection::Projected::default(),
             projection_cache: projection::cache::ProjectionCache::default(),
             frame_report: frame_report_argument().map(FrameReport::new),
-            screenshot: screenshot::Capture::from_arguments(),
+            screenshot: screenshot::Capture::from_arguments(include_private_sites),
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
             requests: requests::UiRequests::new(session_argument()),
@@ -1036,7 +1055,7 @@ impl Console {
     ///
     /// Every branch is reachable from `BINDINGS`, and the exhaustive match is
     /// what keeps a new action from being added without a way to trigger it.
-    fn apply(&mut self, action: Action) {
+    fn apply(&mut self, ctx: &egui::Context, action: Action) {
         if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow)
             && matches!(
                 action,
@@ -1116,6 +1135,7 @@ impl Console {
                 self.selected_station_observation = None;
             }
             Action::ToggleShortcuts => self.shortcuts_visible = !self.shortcuts_visible,
+            Action::ToggleFullscreen => toggle_fullscreen(ctx),
         }
     }
 
@@ -1126,8 +1146,14 @@ impl Console {
             ctx.request_repaint();
         }
         for action in pressed {
-            self.apply(action);
+            self.apply(ctx, action);
         }
+    }
+}
+
+fn toggle_fullscreen(ctx: &egui::Context) {
+    if let Some(fullscreen) = ctx.input(|input| input.viewport().fullscreen) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
     }
 }
 
@@ -1139,20 +1165,34 @@ fn pressed_actions(ctx: &egui::Context, canvas: Option<egui::Id>) -> Vec<Action>
         BINDINGS
             .iter()
             .filter(|binding| {
-                if !canvas_or_unfocused && binding.action != Action::ToggleShortcuts {
+                if !canvas_or_unfocused
+                    && !matches!(
+                        binding.action,
+                        Action::ToggleShortcuts | Action::ToggleFullscreen
+                    )
+                {
                     return false;
                 }
-                let Some(binding) = parse_binding(binding.keys) else {
+                let Some(parsed) = parse_binding(binding.keys) else {
                     return false;
                 };
-                let shift_matches = binding
+                let shift_matches = parsed
                     .shift
                     .is_none_or(|shift| input.modifiers.shift == shift);
+                let pressed = if binding.action == Action::ToggleFullscreen {
+                    input.events.iter().any(|event| {
+                        matches!(event, egui::Event::Key {
+                        key, pressed: true, repeat: false, ..
+                    } if *key == parsed.key)
+                    })
+                } else {
+                    input.key_pressed(parsed.key)
+                };
                 shift_matches
-                    && input.modifiers.ctrl == binding.control
+                    && input.modifiers.ctrl == parsed.control
                     && !input.modifiers.alt
                     && !input.modifiers.mac_cmd
-                    && input.key_pressed(binding.key)
+                    && pressed
             })
             .map(|binding| binding.action)
             .collect()
@@ -1190,6 +1230,7 @@ fn parse_binding(keys: &str) -> Option<ParsedBinding> {
         "End" => egui::Key::End,
         "Esc" => egui::Key::Escape,
         "F1" => egui::Key::F1,
+        "F11" => egui::Key::F11,
         "+" => egui::Key::Plus,
         "\u{2212}" => egui::Key::Minus,
         single => egui::Key::from_name(single)?,
@@ -1209,7 +1250,11 @@ impl eframe::App for Console {
         // The backend's answer for this frame, taken once so every panel in it
         // draws the same state. Reading it twice could show a status strip and
         // a map that disagree by one delta.
-        self.backend = self.client.view();
+        let backend = self.client.view();
+        self.backend = match self.screenshot.as_mut() {
+            Some(capture) => capture.backend_view(backend),
+            None => backend,
+        };
         let display_now = std::time::Instant::now();
         self.projection_cache
             .refresh(&self.backend, display_now, &mut self.projected);
@@ -1263,13 +1308,14 @@ impl eframe::App for Console {
             });
         let capture_ready =
             report_representative_ready || active_capture_ready || waveform_capture_ready;
+        let mut ready_for_capture = false;
         if let Some(capture) = self.screenshot.as_mut() {
-            let capture_ready = capture.ready(
+            ready_for_capture = capture.ready(
                 capture_ready,
                 self.map_context.ready().is_some(),
                 &self.backend,
             );
-            if capture.take_setup(capture_ready) {
+            if capture.take_setup(ready_for_capture) {
                 let capture_view = screenshot::argument("--screenshot-view");
                 let map_sites = capture_view.as_deref() == Some("map-sites");
                 if let Some(view) = capture_view.as_deref().and_then(View::for_capture) {
@@ -1312,7 +1358,6 @@ impl eframe::App for Console {
                     });
                 }
             }
-            capture.update(ctx, capture_ready, &self.backend);
         }
 
         // The router sees the same coherent state everything else does. A feed
@@ -1386,13 +1431,26 @@ impl eframe::App for Console {
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
         }
-        self.body(ctx);
+        let viewport_decision_rows = self.body(ctx);
+        let viewport_decision_rows = if self.system_visible || self.shortcuts_visible {
+            None
+        } else {
+            viewport_decision_rows
+        };
         self.system_window(ctx);
         self.shortcut_overlay(ctx);
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.
         self.handle_keys(ctx);
+        if let Some(capture) = self.screenshot.as_mut() {
+            capture.update(
+                ctx,
+                ready_for_capture,
+                &self.backend,
+                viewport_decision_rows,
+            );
+        }
     }
 }
 
@@ -1488,6 +1546,7 @@ mod binding_tests {
         for (focused, key, expected) in [
             (control, egui::Key::Space, vec![]),
             (control, egui::Key::F1, vec![Action::ToggleShortcuts]),
+            (control, egui::Key::F11, vec![Action::ToggleFullscreen]),
             (canvas, egui::Key::Space, vec![Action::PlayPause]),
         ] {
             let mut actions = Vec::new();
@@ -1509,6 +1568,47 @@ mod binding_tests {
             }
             assert_eq!(actions, expected);
         }
+    }
+
+    #[test]
+    fn fullscreen_shortcut_uses_reported_window_state_and_ignores_held_key() {
+        let ctx = egui::Context::default();
+        let frame = |fullscreen, pressed, expected| {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .expect("root viewport")
+                .fullscreen = fullscreen;
+            input.events.push(egui::Event::Key {
+                key: egui::Key::F11,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let output = ctx.run(input, |ctx| {
+                for action in pressed_actions(ctx, None) {
+                    assert_eq!(action, Action::ToggleFullscreen);
+                    toggle_fullscreen(ctx);
+                }
+            });
+            let mut commands = output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    egui::ViewportCommand::Fullscreen(state) => Some(*state),
+                    _ => None,
+                });
+            assert_eq!(commands.next(), expected);
+            assert_eq!(commands.next(), None);
+        };
+        frame(Some(false), true, Some(true));
+        frame(Some(true), true, None);
+        frame(Some(true), false, None);
+        frame(Some(true), true, Some(false));
+        frame(Some(false), false, None);
+        frame(None, true, None);
     }
 
     #[test]
@@ -1802,7 +1902,7 @@ impl Console {
                     },
                 );
                 if let Some(action) = event.action {
-                    self.apply(action);
+                    self.apply(ctx, action);
                 }
                 if event.scrubbed {
                     // Scrubbing pauses first, so a drag does not race the frame
@@ -1828,12 +1928,25 @@ impl Console {
             });
     }
 
-    fn body(&mut self, ctx: &egui::Context) {
+    fn body(&mut self, ctx: &egui::Context) -> Option<Vec<serde_json::Value>> {
+        let mut decision_rows = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
             .show(ctx, |ui| match self.view {
                 View::Map => self.map_workspace(ui),
                 View::Products => self.padded_scroll(ui, "products", |console, ui| {
+                    if console
+                        .screenshot
+                        .as_ref()
+                        .is_some_and(screenshot::Capture::decision_focus)
+                    {
+                        views::decision_details(
+                            ui,
+                            &console.projected,
+                            Some(decision_rows.insert(Vec::new())),
+                        );
+                        return;
+                    }
                     let clock_s = console.clock_s();
                     views::products(
                         ui,
@@ -1860,6 +1973,10 @@ impl Console {
                 }),
                 View::Waveforms => self.waveforms(ui),
                 View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
+                    if console.capture_omits_private_sites() {
+                        theme::note(ui, "Monitored sites are hidden in this capture.");
+                        return;
+                    }
                     if let Some(outbound) = site_ui::workspace(
                         ui,
                         &mut console.site_ui,
@@ -1874,6 +1991,13 @@ impl Console {
                     views::provenance(ui, &console.projected);
                 }),
             });
+        decision_rows
+    }
+
+    fn capture_omits_private_sites(&self) -> bool {
+        self.screenshot
+            .as_ref()
+            .is_some_and(screenshot::Capture::omits_private_sites)
     }
 
     fn padded_scroll(

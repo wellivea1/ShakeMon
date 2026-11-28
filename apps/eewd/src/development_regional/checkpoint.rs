@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Authority, MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES, hash, journal_segments,
+    Authority, JournalSummary, MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES,
+    RegionalConfig, hash, journal_segments,
 };
 
 pub(super) const SCHEMA: &str = "eew.development-regional.checkpoint/1";
@@ -116,7 +117,11 @@ pub(super) struct VerifiedPrefix {
     pub owner: Arc<File>,
 }
 
-pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPrefix> {
+pub(super) fn verify_prefix(
+    root: &Path,
+    snapshot: &Value,
+    verified: &dyn Fn(),
+) -> Result<VerifiedPrefix> {
     let owner = acquire_owner(root, false)?;
     let grant_roots: Option<GrantRoots> = snapshot
         .get("capture_grant_roots")
@@ -145,6 +150,11 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
         grant_roots: grant_roots.as_ref(),
         ..ObservedPrefix::default()
     };
+    let mut observe = |event: Value, layout: Option<&Value>| -> Result<()> {
+        observed.observe(event, snapshot, layout)?;
+        verified();
+        Ok(())
+    };
     if matches!(
         snapshot["schema_version"].as_str(),
         Some(EPOCH_SCHEMA | COMPACT_EPOCH_SCHEMA | SCOPED_EPOCH_SCHEMA)
@@ -158,9 +168,7 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
             serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
                 .context("checkpoint journal epoch index")?;
         let layout = prefix.layout(encoding);
-        prefix.verify(root, encoding, |event| {
-            observed.observe(event, snapshot, Some(&layout))
-        })?;
+        prefix.verify(root, encoding, |event| observe(event, Some(&layout)))?;
     } else if matches!(
         snapshot["schema_version"].as_str(),
         Some(SEGMENTED_SCHEMA | GZIP_SEGMENTED_SCHEMA)
@@ -174,11 +182,10 @@ pub(super) fn verify_prefix(root: &Path, snapshot: &Value) -> Result<VerifiedPre
             serde_json::from_value(snapshot["confirmed_journal_segments"].clone())
                 .context("checkpoint segmented journal index")?;
         let layout = encoding.selection("regional.journal", prefix.data_segment_bytes);
-        prefix.verify(root, encoding, |event| {
-            observed.observe(event, snapshot, Some(&layout))
-        })?;
+        prefix.verify(root, encoding, |event| observe(event, Some(&layout)))?;
     } else {
-        verify_stream_prefix(root, snapshot, &mut observed)?;
+        let prefix: Prefix = serde_json::from_value(snapshot["confirmed_journal_prefix"].clone())?;
+        read_flat(root, &prefix, false, |event| observe(event, None))?;
     }
     ensure!(
         json!(observed.stations.values().collect::<Vec<_>>()) == snapshot["stations"],
@@ -205,15 +212,42 @@ pub(super) fn read_event_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> 
     Ok(amount)
 }
 
-fn verify_stream_prefix(
+pub(super) fn read_closed_journal(
     root: &Path,
-    snapshot: &Value,
-    observed: &mut ObservedPrefix<'_>,
+    result: &Value,
+    config: &RegionalConfig,
+    mut observe: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
-    let prefix: Prefix = serde_json::from_value(snapshot["confirmed_journal_prefix"].clone())?;
-    read_flat(root, &prefix, false, |event| {
-        observed.observe(event, snapshot, None)
-    })
+    let journal: JournalSummary = serde_json::from_value(result["journal"].clone())?;
+    if let Some(layout) = result.get("segmented_journal") {
+        let bytes = serde_json::from_value(layout["data_segment_bytes"].clone())?;
+        ensure!(
+            *layout
+                == config
+                    .verified_journal_encoding
+                    .primary_selection(bytes, config.verified_journal_maximum_epochs),
+            "closed regional journal layout differs"
+        );
+        let terminal = journal_segments::read_closed(
+            &journal_segments::directory(&root.join("regional.jsonl")),
+            &journal,
+            bytes,
+            config.verified_journal_encoding,
+            config.verified_journal_maximum_epochs,
+            &mut observe,
+        )?;
+        observe(terminal)?;
+    } else {
+        let prefix = Prefix {
+            lines_written: journal.lines_written,
+            bytes_written: journal.bytes_written,
+            sha256: journal
+                .sha256
+                .context("missing closed regional journal digest")?,
+        };
+        read_flat(root, &prefix, true, observe)?;
+    }
+    Ok(())
 }
 
 pub(super) fn read_flat(

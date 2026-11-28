@@ -3,7 +3,7 @@
 
 use std::{error::Error, fs, path::Path, sync::Arc};
 
-use eew_capture::{FilesystemCaptureStorage, verify_capture_directory};
+use eew_capture::{CaptureStorage, FilesystemCaptureStorage, verify_capture_directory};
 use eew_core::{ConfigValidationContext, SystemClock, ValidatedConfig};
 use eew_domain::{
     EndpointId, ProviderId, ServerReceiptTimestamp, TransportSessionId, UtcTimestamp,
@@ -1170,10 +1170,11 @@ async fn interrupted_checkpoint_case(
     }
     replace_profile_limits(&original, "max_records = 18", "max_records = 64")?;
     replace_profile_limits(&original, "max_file_count = 64", "max_file_count = 256")?;
+    let capture_duration_millis = 10_000;
     replace_profile_limits(
         &original,
         "max_duration_millis = 5000",
-        "max_duration_millis = 10000",
+        &format!("max_duration_millis = {capture_duration_millis}"),
     )?;
     let mut daemon = checkpoint_daemon(&original, &root.path().join("interrupted"), segment_bytes)?;
     let (mut a_stream, _) = a.accept().await?;
@@ -1254,30 +1255,56 @@ async fn interrupted_checkpoint_case(
                 .await?;
         }
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        let complete = ["a", "b"].iter().all(|connection| {
-            let raw = root.path().join(format!("runs/{connection}/raw"));
-            let verified_count = |path, expected| {
-                FilesystemCaptureStorage::open_existing(path)
-                    .and_then(|storage| verify_capture_directory(&storage))
-                    .is_ok_and(|captures| captures.len() == expected)
-            };
-            if raw_epochs {
-                verified_count(raw.join("epoch-0000"), 8)
-                    && verified_count(raw.join("epoch-0001"), 8)
-                    && verified_count(raw.join("epoch-0002"), 5)
-            } else {
-                verified_count(raw, 21)
+    let mut tails = Vec::new();
+    for connection in ["a", "b"] {
+        let raw = root.path().join(format!("runs/{connection}/raw"));
+        if raw_epochs {
+            for (index, count) in [8, 8, 5].into_iter().enumerate() {
+                tails.push((raw.join(format!("epoch-{index:04}")), count));
             }
+        } else {
+            tails.push((raw, 21));
+        }
+    }
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(capture_duration_millis);
+    loop {
+        // Watching final manifest names avoids repeatedly reading and hashing
+        // the growing archive while the child is still committing the tail.
+        let ready = tails.iter().all(|(path, expected)| {
+            FilesystemCaptureStorage::open_existing(path)
+                .and_then(|storage| storage.list_file_names())
+                .is_ok_and(|names| {
+                    names
+                        .iter()
+                        .filter(|name| name.ends_with(".manifest.json"))
+                        .count()
+                        == *expected
+                        && !names.iter().any(|name| name.ends_with(".tmp"))
+                })
         });
-        if complete {
+        if ready {
             break;
+        }
+        if let Some(status) = daemon.0.try_wait()? {
+            return Err(
+                format!("checkpoint daemon exited before closing the raw tail: {status}").into(),
+            );
         }
         if tokio::time::Instant::now() >= deadline {
             return Err("tail raw capture deadline".into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // The manifest count is only readiness. Each raw tail still has to pass
+    // independent byte verification before the fixture interrupts the owner.
+    for (path, expected) in tails {
+        let storage = FilesystemCaptureStorage::open_existing(&path)?;
+        assert_eq!(
+            verify_capture_directory(&storage)?.len(),
+            expected,
+            "{path:?}"
+        );
     }
     daemon.0.kill()?;
     daemon.0.wait()?;
@@ -1504,8 +1531,9 @@ async fn interrupted_checkpoint_case(
         false,
     )
     .await?;
-    let result: Value =
-        serde_json::from_slice(&fs::read(root.path().join("runs/recovered-a/result.json"))?)?;
+    let result_path = root.path().join("runs/recovered-a/result.json");
+    let result_bytes = fs::read(&result_path)?;
+    let result: Value = serde_json::from_slice(&result_bytes)?;
     for peer in peers {
         peer.await?.map_err(|error| error.to_string())?;
     }
@@ -1554,11 +1582,14 @@ async fn interrupted_checkpoint_case(
             station["runtime"]["processing"]["frames_consumed"],
             if quiet_successor { 0 } else { 1 }
         );
-        assert_eq!(
-            station["runtime"]["working_state"]["late_or_duplicate_inputs_withheld"],
-            if confirmed_frames == 0 { 0 } else { 3 }
-        );
     }
+    assert_checkpoint_delivery_dispositions(
+        &result_path,
+        &result_bytes,
+        &result,
+        confirmed_frames != 0,
+        !quiet_successor,
+    )?;
     if quiet_successor {
         assert_eq!(
             result["unknown_tail_witnesses"]
@@ -1609,19 +1640,23 @@ async fn interrupted_checkpoint_case(
         for peer in peers {
             peer.await?.map_err(|error| error.to_string())?;
         }
-        let resumed: Value =
-            serde_json::from_slice(&fs::read(root.path().join("runs/resumed-a/result.json"))?)?;
+        let resumed_path = root.path().join("runs/resumed-a/result.json");
+        let resumed_bytes = fs::read(&resumed_path)?;
+        let resumed: Value = serde_json::from_slice(&resumed_bytes)?;
         assert_eq!(resumed["status"], "stopped", "{resumed:#}");
         assert_eq!(resumed["predecessor"]["mode"], "cold_finalized_predecessor");
         assert_eq!(resumed["predecessor"]["unknown_tail_instruments"], 6);
         for station in resumed["stations"].as_array().ok_or("resumed stations")? {
             assert_eq!(station["counters"]["unknown_tail_withheld"], 3);
             assert_eq!(station["runtime"]["processing"]["frames_consumed"], 1);
-            assert_eq!(
-                station["runtime"]["working_state"]["late_or_duplicate_inputs_withheld"],
-                3
-            );
         }
+        assert_checkpoint_delivery_dispositions(
+            &resumed_path,
+            &resumed_bytes,
+            &resumed,
+            true,
+            true,
+        )?;
         assert_eq!(resumed["unknown_tail_witnesses"], json!([]));
         assert_eq!(fs::read(previous)?, previous_bytes);
     } else {
@@ -1630,6 +1665,154 @@ async fn interrupted_checkpoint_case(
     assert_eq!(
         format!("{:x}", Sha256::digest(fs::read(selected)?)),
         selected_hash
+    );
+    Ok(())
+}
+
+fn assert_checkpoint_delivery_dispositions(
+    result_path: &Path,
+    result_bytes: &[u8],
+    result: &Value,
+    restored_old_window: bool,
+    delivers_fresh_window: bool,
+) -> Result<(), Box<dyn Error>> {
+    use std::collections::BTreeMap;
+
+    const FIXTURE_START_UTC: i64 = 1_484_006_400_000_000_000;
+    const SECOND: i64 = 1_000_000_000;
+    let mut captures = BTreeMap::new();
+    let mut deliveries = BTreeMap::new();
+    eewd::development_regional::inspect_closed_checkpoint_journal(
+        result_path,
+        eew_domain::ContentHash::from_bytes(Sha256::digest(result_bytes).into()),
+        |row| {
+            let record_type = row["record_type"].as_str();
+            let event = &row["capture_event"];
+            if record_type == Some("capture_event") && event["event"] == "captured" {
+                let wire_station: String =
+                    serde_json::from_value(event["wire_station_id"].clone())?;
+                let sequence: u64 = serde_json::from_value(event["wire_sequence"].clone())?;
+                anyhow::ensure!(
+                    captures
+                        .insert((wire_station, sequence), event["capture"].clone())
+                        .is_none(),
+                    "duplicate checkpoint fixture capture"
+                );
+            } else if matches!(
+                record_type,
+                Some("station_delivery" | "unknown_tail_withheld")
+            ) {
+                let record_id: String =
+                    serde_json::from_value(row["capture"]["record_id"].clone())?;
+                anyhow::ensure!(
+                    deliveries.insert(record_id, row).is_none(),
+                    "duplicate checkpoint fixture disposition"
+                );
+            }
+            Ok(())
+        },
+    )?;
+
+    let seconds: &[u8] = if delivers_fresh_window {
+        &[0, 2, 3]
+    } else {
+        &[0, 2]
+    };
+    for station in result["stations"].as_array().ok_or("result stations")? {
+        let name = station["station"].as_str().ok_or("station name")?;
+        let wire_station = format!("XF_{name}");
+        let mut old_late = 0;
+        let mut fresh_late = 0;
+        let mut fresh_accepted = 0;
+        let mut fresh_deadline = None;
+        for (index, &second) in seconds.iter().enumerate() {
+            let sample_start = FIXTURE_START_UTC + i64::from(second) * SECOND;
+            for (ordinal, channel) in CHANNELS.iter().enumerate() {
+                let sequence = u64::try_from(index * CHANNELS.len() + ordinal + 1)?;
+                let capture = captures
+                    .remove(&(wire_station.clone(), sequence))
+                    .ok_or("expected captured fixture frame")?;
+                assert_eq!(
+                    capture["payload_sha256"],
+                    format!(
+                        "{:x}",
+                        Sha256::digest(frame(name, channel, second, sequence, 0)?)
+                    )
+                );
+                let record_id = capture["record_id"].as_str().ok_or("capture record id")?;
+                let row = deliveries
+                    .remove(record_id)
+                    .ok_or("expected fixture frame disposition")?;
+                assert_eq!(row["capture"], capture);
+                assert_eq!(row["station"], name);
+                let unknown_old = second == 0 && !restored_old_window;
+                if second == 2 || unknown_old {
+                    assert_eq!(row["record_type"], "unknown_tail_withheld");
+                    continue;
+                }
+                assert_eq!(row["record_type"], "station_delivery");
+                let input = &row["input_observation"];
+                assert_eq!(input["capture_record_id"], record_id);
+                assert_eq!(input["record_start_utc"], sample_start);
+                assert_eq!(row["normalization"]["transport_sequence"], sequence);
+                let disposition = &input["disposition"];
+                if second == 0 {
+                    assert_eq!(disposition["disposition"], "late");
+                    assert_eq!(
+                        disposition["finalized_through_start_utc"],
+                        FIXTURE_START_UTC + SECOND
+                    );
+                    old_late += 1;
+                    continue;
+                }
+                let assembly = row["assembly_started_at"]["monotonic"]
+                    .as_u64()
+                    .ok_or("original assembly time")?;
+                let deadline = *fresh_deadline.get_or_insert(
+                    assembly
+                        .checked_add(eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS)
+                        .ok_or("fixture deadline overflow")?,
+                );
+                if assembly >= deadline {
+                    assert_eq!(disposition["disposition"], "late");
+                    assert_eq!(disposition["finalized_through_start_utc"], sample_start);
+                    fresh_late += 1;
+                } else {
+                    assert_eq!(disposition["disposition"], "accepted_pending");
+                    fresh_accepted += 1;
+                }
+            }
+        }
+        assert_eq!(old_late, if restored_old_window { 3 } else { 0 });
+        assert_eq!(
+            station["runtime"]["working_state"]["late_or_duplicate_inputs_withheld"],
+            old_late + fresh_late,
+            "{name} restored frontier={old_late} fresh processing deadline={fresh_late}"
+        );
+        let counters = &station["counters"];
+        assert!(counters["maximum_receipt_to_verified_dispatch_nanos"].is_u64());
+        if old_late + fresh_late + fresh_accepted == 0 {
+            assert!(
+                counters
+                    .get("journal_admitted_assembly_dispositions")
+                    .is_none()
+            );
+        } else {
+            assert_eq!(
+                counters["journal_admitted_assembly_dispositions"],
+                json!({
+                    "accepted_pending": fresh_accepted,
+                    "late": old_late + fresh_late,
+                    "duplicate": 0,
+                    "outside_declared_triplet": 0,
+                }),
+            );
+        }
+    }
+    assert!(captures.is_empty(), "unexpected captured fixture frames");
+    assert!(
+        deliveries.is_empty(),
+        "unaccounted fixture frame dispositions"
     );
     Ok(())
 }
@@ -6092,6 +6275,10 @@ async fn capture_successor_stays_unstarted_after_a_scoped_storage_stop()
         .ok_or("connection a")?;
     assert_eq!(a["acquisition"]["termination"], "run_safety");
     assert_eq!(a["read_back_verified_records"], 1);
+    assert_eq!(a["observations"]["received_frames"], 2);
+    assert_eq!(a["observations"]["captured_frames"], 1);
+    assert_eq!(a["observations"]["excluded_frames"], 1);
+    assert_eq!(a["unresolved_complete_frames"], 0);
     let healthy = result["stations"]
         .as_array()
         .ok_or("stations")?
@@ -6717,6 +6904,32 @@ async fn run_daemon_case(
         &result["journal"],
         journal_segment_bytes,
     )?;
+    for station in result["stations"].as_array().ok_or("station results")? {
+        if station["selected_connection"] != "b" {
+            continue;
+        }
+        let mut maximum = None;
+        for row in lines.iter().filter(|row| {
+            row["record_type"] == "station_delivery" && row["station"] == station["station"]
+        }) {
+            let receipt = row["normalization"]["transport_arrival_monotonic"]
+                .as_u64()
+                .ok_or("receipt monotonic time")?;
+            let processing = row["processing_started_at"]["monotonic"]
+                .as_u64()
+                .ok_or("processing monotonic time")?;
+            let queue = row["queue_residence_nanos"]
+                .as_u64()
+                .ok_or("actual queue time")?;
+            let dispatch = processing.checked_sub(queue).ok_or("dispatch time")?;
+            maximum = maximum.max(dispatch.checked_sub(receipt));
+        }
+        assert!(maximum.is_some());
+        assert_eq!(
+            station["counters"]["maximum_receipt_to_verified_dispatch_nanos"],
+            json!(maximum)
+        );
+    }
     if journal_segment_bytes.is_some() {
         assert!(
             result["journal"]["segments"]["completed_segments"]

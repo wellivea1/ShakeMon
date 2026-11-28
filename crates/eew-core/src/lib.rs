@@ -302,7 +302,8 @@ pub use detector_input_timing::{
 };
 pub use development_capture::{
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureError, DevelopmentCaptureObservations,
-    DevelopmentCaptureResult, DevelopmentCaptureRun, run_development_capture,
+    DevelopmentCaptureResult, DevelopmentCaptureRun, DevelopmentStreamAdmission,
+    DevelopmentStreamRow, DevelopmentStreamWitness, run_development_capture,
 };
 pub use development_stationxml::ValidatedDevelopmentStationXml;
 pub use digital_chain_profile::{

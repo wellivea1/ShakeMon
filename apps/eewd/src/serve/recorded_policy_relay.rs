@@ -15,6 +15,7 @@ use eew_protocol::{
     SERVER_HELLO_SCHEMA, SNAPSHOT_SCHEMA, Sequence, ServerHello, Snapshot,
     signed::{DevelopmentSigner, SignedSender, SignedSessionRequest, signed_frame_limit},
 };
+use eewd::recorded_regional::MAX_OUTPUT_PARTS;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,6 +36,7 @@ use tokio::{
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_LINE: u64 = 8 * 1024 * 1024;
 const MAX_CUTS: usize = 4096;
+const MAX_SEGMENTS: u64 = 64;
 const MAX_SNAPSHOT_PRODUCT_BYTES: usize = 64 * 1024 * 1024;
 const NOMINAL: &str = "eew.product.nominal-site-motion/1";
 const IO_DEADLINE: Duration = Duration::from_secs(5);
@@ -127,8 +129,9 @@ fn number(row: &Value, field: &str) -> Result<u64> {
 impl Timeline {
     fn load(inputs: &[String], instance_id: Option<&str>) -> Result<Self> {
         ensure!(
-            (4..=130).contains(&inputs.len()) && inputs.len().is_multiple_of(2),
-            "supply 1..=64 original segment path/hash pairs followed by the finalization path/hash"
+            (4..=2 * (MAX_OUTPUT_PARTS + 1)).contains(&inputs.len())
+                && inputs.len().is_multiple_of(2),
+            "supply original journal path/hash pairs followed by the finalization path/hash"
         );
         let instance = OpaqueId::new(
             "service_instance_id",
@@ -158,9 +161,16 @@ impl Timeline {
         let mut product_locations = BTreeMap::new();
         let mut declaration: Option<Value> = None;
         let mut after = 0;
+        let mut segment = 0;
+        let mut segment_start = None;
+        let mut rotated_output = None;
         let mut buffer = Vec::new();
         for (index, pair) in inputs.chunks_exact(2).enumerate() {
             let final_file = index + 1 == inputs.len() / 2;
+            ensure!(
+                !final_file || segment_start.is_none(),
+                "recorded policy has an unfinished segment before finalization"
+            );
             let file = File::open(&pair[0]).context("open pinned policy input")?;
             ensure!(
                 file.metadata()?.is_file() && file.metadata()?.len() <= MAX_FILE,
@@ -169,7 +179,6 @@ impl Timeline {
             let mut input = BufReader::new(file);
             let mut digest = Sha256::new();
             let mut bytes = 0;
-            let initial_delivery_count = after;
             let mut first = true;
             let mut terminal = false;
             loop {
@@ -196,25 +205,46 @@ impl Timeline {
                     .as_str()
                     .context("missing recorded row type")?;
                 if first && !final_file {
-                    ensure!(
-                        kind == "segment_header"
-                            && row["schema_version"] == "eew.recorded-regional-series/1"
-                            && number(&row, "segment")? == u64::try_from(index)?
-                            && number(&row, "first_delivery_index")? == after
-                            && row["warning_capability"] == false
-                            && row["native_observed_policy"].is_object(),
-                        "recorded policy segment identity/order/selection mismatch"
-                    );
-                }
-                if first && !final_file {
-                    let selected = &row["native_observed_policy"];
-                    if let Some(previous) = &declaration {
+                    if segment_start.is_some() {
                         ensure!(
-                            previous == selected,
-                            "recorded policy declaration changed between segments"
+                            rotated_output == Some(true) && kind != "segment_header",
+                            "invalid recorded policy segment continuation"
                         );
                     } else {
-                        declaration = Some(selected.clone());
+                        ensure!(
+                            kind == "segment_header"
+                                && row["schema_version"] == "eew.recorded-regional-series/1"
+                                && segment < MAX_SEGMENTS
+                                && number(&row, "segment")? == segment
+                                && number(&row, "first_delivery_index")? == after
+                                && row["warning_capability"] == false
+                                && row["native_observed_policy"].is_object(),
+                            "recorded policy segment identity/order/selection mismatch"
+                        );
+                        let selected = &row["native_observed_policy"];
+                        if let Some(previous) = &declaration {
+                            ensure!(
+                                previous == selected,
+                                "recorded policy declaration changed between segments"
+                            );
+                        } else {
+                            declaration = Some(selected.clone());
+                        }
+                        let rotated = match row.get("segmented_output") {
+                            None => false,
+                            Some(value) => {
+                                ensure!(
+                                    *value == true,
+                                    "invalid recorded policy output declaration"
+                                );
+                                true
+                            }
+                        };
+                        ensure!(
+                            *rotated_output.get_or_insert(rotated) == rotated,
+                            "recorded policy output declaration changed between segments"
+                        );
+                        segment_start = Some(after);
                     }
                 }
                 match kind {
@@ -304,16 +334,20 @@ impl Timeline {
                             !final_file && number(&row, "next_delivery_index")? == after,
                             "incomplete segment"
                         );
+                        let first_delivery = segment_start
+                            .take()
+                            .context("missing recorded segment header")?;
                         ensure!(
-                            number(&row, "deliveries")? == after - initial_delivery_count,
+                            number(&row, "deliveries")? == after - first_delivery,
                             "recorded segment delivery count mismatch"
                         );
+                        segment += 1;
                         terminal = true;
                     }
                     "finalization" => {
                         ensure!(
                             final_file
-                                && number(&row, "segments")? == u64::try_from(index)?
+                                && number(&row, "segments")? == segment
                                 && number(&row, "deliveries")? == after
                                 && row["schema_version"] == "eew.recorded-regional-series/1"
                                 && row["experimental"] == true
@@ -321,6 +355,23 @@ impl Timeline {
                                 && row["native_observed_policy"].is_object(),
                             "incorrect regional policy finalization"
                         );
+                        if rotated_output == Some(true) {
+                            let supplied = inputs
+                                .chunks_exact(2)
+                                .take(index)
+                                .map(|pair| &pair[1])
+                                .collect::<Vec<_>>();
+                            ensure!(
+                                row["segment_output_part_sha256"]
+                                    == serde_json::to_value(supplied)?,
+                                "recorded policy part list differs from the finalization"
+                            );
+                        } else {
+                            ensure!(
+                                row.get("segment_output_part_sha256").is_none(),
+                                "unexpected recorded policy output part list"
+                            );
+                        }
                         let policy = &row["native_observed_policy"];
                         ensure!(
                             policy.get("declaration") == declaration.as_ref()
@@ -334,7 +385,12 @@ impl Timeline {
                 first = false;
             }
             ensure!(
-                terminal && format!("{:x}", digest.finalize()) == pair[1],
+                (terminal
+                    || (!final_file
+                        && !first
+                        && rotated_output == Some(true)
+                        && segment_start.is_some()))
+                    && format!("{:x}", digest.finalize()) == pair[1],
                 "incomplete input or recorded file SHA-256 mismatch"
             );
             recorded.files.push(Mutex::new(input.into_inner()));
@@ -393,6 +449,20 @@ impl Timeline {
         )
         .await??;
         request.validate()?;
+        let selected = if let Some(requested) = &request.recorded_policy_start {
+            ensure!(
+                requested.stream_epoch == self.epoch,
+                "requested recorded policy archive does not match the pinned stream epoch"
+            );
+            let index = usize::try_from(requested.cut)?;
+            ensure!(
+                index < self.cuts.len(),
+                "requested recorded policy cut is out of range"
+            );
+            Some(index)
+        } else {
+            None
+        };
         ensure!(
             request
                 .hello
@@ -433,12 +503,22 @@ impl Timeline {
             maximum,
         )
         .await?;
-        let mut first = false;
-        let start = *self.started.get_or_init(|| {
-            first = true;
-            Instant::now()
-        });
-        let mut index = if first { 0 } else { self.current(start) };
+        let (start, mut index, origin) = if let Some(index) = selected {
+            // Exact readers have their own playback origin. They retain the
+            // original spacing and can start behind the shared live view.
+            (Instant::now(), index, self.offset(index))
+        } else {
+            let mut first = false;
+            let start = *self.started.get_or_init(|| {
+                first = true;
+                Instant::now()
+            });
+            (
+                start,
+                if first { 0 } else { self.current(start) },
+                Duration::ZERO,
+            )
+        };
         let mut heartbeat = false;
         let mut ordinal = 0_u64;
         loop {
@@ -509,8 +589,9 @@ impl Timeline {
             if index + 1 == self.cuts.len() {
                 return Ok(());
             }
+            let relative_due = self.offset(index + 1) - origin;
             let due = start
-                .checked_add(self.offset(index + 1))
+                .checked_add(relative_due)
                 .context("replay deadline overflow")?;
             let next = Instant::now() + HEARTBEAT;
             heartbeat = next < due;
@@ -623,7 +704,7 @@ mod tests {
     use super::*;
     use eew_backend::{client_hello, site::policy::RecordedObservedPolicy};
     use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
-    use eew_protocol::signed::SignedMessage;
+    use eew_protocol::signed::{RecordedPolicyStart, SignedMessage};
     use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
     use serde_json::json;
 
@@ -698,6 +779,41 @@ mod tests {
                 assert_eq!(expected.get(&p.product_id), Some(&p));
             }
         }
+        let mut header = segment[0].clone();
+        header["segmented_output"] = json!(true);
+        let mut parts = write_input(&root.path().join("part-0.jsonl"), &[header])?;
+        parts.extend(write_input(
+            &root.path().join("part-1.jsonl"),
+            &[json!({"record_type":"clock_advanced","processing_clock":reading})],
+        )?);
+        parts.extend(write_input(
+            &root.path().join("part-2.jsonl"),
+            &segment[1..],
+        )?);
+        let mut multipart_final = finalization.clone();
+        multipart_final[0]["segment_output_part_sha256"] =
+            json!(parts.iter().skip(1).step_by(2).collect::<Vec<_>>());
+        parts.extend(write_input(
+            &root.path().join("parts-final.jsonl"),
+            &multipart_final,
+        )?);
+        let rotated = Timeline::load(&parts, None)?;
+        assert_eq!(rotated.cuts.len(), replay.cuts.len());
+        for (actual, legacy) in rotated.cuts.iter().zip(&replay.cuts) {
+            assert_eq!(actual.clock, legacy.clock);
+            assert_eq!(actual.sequence, legacy.sequence);
+            assert_eq!(
+                rotated.recorded.read(&actual.products)?,
+                replay.recorded.read(&legacy.products)?
+            );
+        }
+        // A missing non-policy file still breaks the authoritative file list.
+        parts.drain(2..4);
+        assert!(
+            Timeline::load(&parts, None)
+                .is_err_and(|error| error.to_string().contains("part list"))
+        );
+
         let mut wrong = inputs.clone();
         wrong[1] = "0".repeat(64);
         assert!(Timeline::load(&wrong, None).is_err());
@@ -746,6 +862,34 @@ mod tests {
             u64::from(DEFAULT_MAX_FRAME_BYTES),
         )?;
         let request = SignedSessionRequest::new(hello)?;
+        for (epoch, cut, failure) in [
+            (
+                OpaqueId::new("stream_epoch", "recorded-policy.wrong")?,
+                0,
+                "pinned stream epoch",
+            ),
+            (replay.epoch.clone(), 2, "cut is out of range"),
+        ] {
+            let mut invalid = request.clone();
+            invalid.recorded_policy_start = Some(RecordedPolicyStart {
+                stream_epoch: epoch,
+                cut,
+            });
+            let (mut client, server) = tokio::io::duplex(4096);
+            write_frame(&mut client, &invalid, DEFAULT_MAX_FRAME_BYTES).await?;
+            assert!(
+                replay
+                    .session(server, &signer)
+                    .await
+                    .is_err_and(|error| error.to_string().contains(failure))
+            );
+            let mut byte = [0];
+            assert_eq!(
+                client.read(&mut byte).await?,
+                0,
+                "refused request sent a response"
+            );
+        }
         let (mut client, server) = tokio::io::duplex(32 * 1024);
         let worker = tokio::spawn(async move { replay.session(server, &signer).await });
         write_frame(&mut client, &request, DEFAULT_MAX_FRAME_BYTES).await?;

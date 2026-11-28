@@ -8,12 +8,13 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use eew_capture::ImmutableObjectWriter;
 use eew_core::{ClockReading, ManualClock};
-use eew_ingest::SeedLinkStationKey;
+use eew_ingest::{AdmittedStationXmlSnapshot, SeedLinkStationKey, StationXmlLimits};
 use eew_protocol::ProducerIdentity;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,14 +22,17 @@ use sha2::{Digest, Sha256};
 
 use super::failover::{ColdFailover, Replacement};
 use super::{
-    MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, RecordOutput, RecordedHost, RecordedRegionalConfig,
-    direct_motion, hash, policy, read_bounded, record_frame_observations, source,
+    MAX_CONNECTIONS, MAX_DESCRIPTOR_BYTES, Metadata, RecordOutput, RecordedHost,
+    RecordedRegionalConfig, admit_snapshot, direct_motion, hash, policy, read_bounded,
+    read_snapshot_bytes, record_frame_observations, source, timing,
 };
 
 const SERIES_SCHEMA: &str = "eew.recorded-regional-series/1";
 const MAX_INDEX_LINE_BYTES: u64 = 64 * 1024;
 const MAX_OUTPUT_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTPUT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of ordered journal files in one rotated export.
+pub const MAX_OUTPUT_PARTS: usize = 256;
 
 use crate::regional_station::assembly::PhysicalAssembly;
 
@@ -40,6 +44,8 @@ enum IndexEntry {
         maximum_segments: u64,
         maximum_output_bytes: u64,
         minimum_free_bytes: u64,
+        #[serde(default)]
+        segment_output_parts: Option<OutputParts>,
         #[serde(default)]
         allow_cold_failover: bool,
         #[serde(default)]
@@ -88,11 +94,46 @@ struct MotionSelection {
     authority: String,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputParts {
+    maximum_files: usize,
+    maximum_file_bytes: u64,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClockAdvance {
     after_delivery_count: usize,
     processing_clock: ClockReading,
+}
+
+#[derive(Default)]
+struct SegmentSnapshots(Vec<(Metadata, Arc<AdmittedStationXmlSnapshot>)>);
+
+impl SegmentSnapshots {
+    fn load(&mut self, metadata: &[Metadata]) -> Result<Vec<Arc<AdmittedStationXmlSnapshot>>> {
+        self.0.retain(|(pin, _)| metadata.contains(pin));
+        let limits = StationXmlLimits::default();
+        let mut total_bytes = 0;
+        metadata
+            .iter()
+            .map(|pin| {
+                let bytes = read_snapshot_bytes(pin, limits, &mut total_bytes)?;
+                if let Some((_, snapshot)) = self.0.iter().find(|(candidate, _)| candidate == pin) {
+                    // An exact byte match reuses the original verified digest and admission.
+                    ensure!(
+                        bytes == snapshot.raw_document(),
+                        "metadata SHA-256 mismatch"
+                    );
+                    return Ok(Arc::clone(snapshot));
+                }
+                let snapshot = Arc::new(admit_snapshot(pin, limits, &bytes)?);
+                self.0.push((pin.clone(), Arc::clone(&snapshot)));
+                Ok(snapshot)
+            })
+            .collect()
+    }
 }
 
 struct SeriesIndex<Input> {
@@ -143,6 +184,7 @@ pub fn run_series_from_reader(
         maximum_segments,
         maximum_output_bytes,
         minimum_free_bytes,
+        segment_output_parts,
         allow_cold_failover,
         native_station_diagnostics,
         native_station_displacement,
@@ -158,6 +200,7 @@ pub fn run_series_from_reader(
     else {
         bail!("recorded series requires a first header row");
     };
+    timing::mark("series_header_received", 0);
     ensure!(
         schema_version == SERIES_SCHEMA,
         "unsupported recorded series schema"
@@ -166,6 +209,13 @@ pub fn run_series_from_reader(
         maximum_segments > 0 && maximum_output_bytes > 0,
         "recorded series requires positive output bounds"
     );
+    if let Some(parts) = segment_output_parts {
+        ensure!(
+            (1..=MAX_OUTPUT_PARTS).contains(&parts.maximum_files)
+                && (1..=MAX_OUTPUT_FILE_BYTES).contains(&parts.maximum_file_bytes),
+            "invalid recorded series output part bounds"
+        );
+    }
     ensure!(
         !native_station_displacement
             || (native_station_assembly.is_some() && native_station_diagnostics),
@@ -223,11 +273,14 @@ pub fn run_series_from_reader(
         maximum_output_bytes,
         minimum_free_bytes,
         bytes_written: 0,
+        parts: segment_output_parts,
+        part_digests: Vec::new(),
     };
     let mut host: Option<RecordedHost> = None;
     let mut segments = 0_u64;
     let mut closed_epoch_mode = None;
     let mut previous_epochs = BTreeMap::new();
+    let mut stationxml = SegmentSnapshots::default();
     loop {
         match index
             .next_entry()?
@@ -243,6 +296,7 @@ pub fn run_series_from_reader(
                 replacements,
                 clock_advances,
             } => {
+                timing::mark("segment_received", segments);
                 ensure!(
                     segments < maximum_segments,
                     "recorded series segment capacity"
@@ -339,7 +393,9 @@ pub fn run_series_from_reader(
                 };
                 host.advance_clock(start.monotonic)?;
                 validate_losses(host, &lost_connections)?;
-                let snapshots = cfg.snapshots()?;
+                timing::mark("stationxml_started", segments);
+                let snapshots = stationxml.load(&cfg.metadata)?;
+                timing::mark("stationxml_ready", segments);
                 let storages = cfg.capture_storages()?;
                 let sealed = !closed_capture_epochs.is_empty();
                 ensure!(
@@ -383,14 +439,18 @@ pub fn run_series_from_reader(
                     &lost_connections,
                     &replacements,
                 )?;
-                let mut file = quota.open(&format!("segment-{segments:08}.jsonl"))?;
+                let mut file = quota.open_segment(segments)?;
                 let mut header = json!({
                     "record_type": "segment_header", "schema_version": SERIES_SCHEMA, "segment": segments,
+                    "execution_mode": super::RECORDED_MODE, "prospective_metrics_eligible": false,
                     "descriptor_sha256": sha256, "first_delivery_index": host.deliveries,
                     "index_prefix_sha256": format!("{:x}", index.digest.clone().finalize()),
                     "clock_boundary": "authored processing clocks; original transport stamps retained",
                     "warning_capability": false,
                 });
+                if segment_output_parts.is_some() {
+                    header["segmented_output"] = json!(true);
+                }
                 if let Some(journal) = loss_journal {
                     header["clock_boundary"] = json!(
                         "original host receipt and observed transport-loss clocks, with unqualified UTC"
@@ -511,7 +571,12 @@ pub fn run_series_from_reader(
                             &mut file,
                         )?;
                     }
-                    host.deliver_one(delivery, &storages, &snapshots, &mut file)?;
+                    host.deliver_one(
+                        delivery,
+                        &storages,
+                        &snapshots[delivery.metadata_index],
+                        &mut file,
+                    )?;
                     while let Some(advance) =
                         advances.next_if(|advance| advance.after_delivery_count <= index + 1)
                     {
@@ -543,10 +608,13 @@ pub fn run_series_from_reader(
                     "record_type": "segment_consumed", "deliveries": cfg.deliveries.len(),
                     "next_delivery_index": host.deliveries,
                 }))?;
+                timing::mark("segment_seal_started", segments);
                 file.promote()?;
+                timing::mark("segment_sealed", segments);
                 segments += 1;
             }
             IndexEntry::Finish { processing_clock } => {
+                timing::mark("finish_received", segments);
                 ensure!(
                     index.next_entry()?.is_none(),
                     "extra recorded series entries follow finish"
@@ -555,11 +623,15 @@ pub fn run_series_from_reader(
                 host.advance_clock(processing_clock.monotonic)?;
                 let index_sha256 = format!("{:x}", index.digest.finalize());
                 let bytes_before_finalization = quota.bytes_written;
+                let part_digests = std::mem::take(&mut quota.part_digests);
                 let mut file = quota.open("finalization.jsonl")?;
                 let mut summary = host.finish(processing_clock, SERIES_SCHEMA, &mut file)?;
                 summary["index_sha256"] = json!(index_sha256);
                 summary["segments"] = json!(segments);
                 summary["segment_output_bytes"] = json!(bytes_before_finalization);
+                if segment_output_parts.is_some() {
+                    summary["segment_output_part_sha256"] = json!(part_digests);
+                }
                 if let Some(selection) = &native_station_assembly {
                     summary["native_station_assembly"] = serde_json::to_value(selection)?;
                 }
@@ -573,7 +645,9 @@ pub fn run_series_from_reader(
                     summary["native_station_motion"] = json!({"authority":selection.authority});
                 }
                 file.record(&summary)?;
+                timing::mark("final_seal_started", segments);
                 file.promote()?;
+                timing::mark("final_sealed", segments);
                 return Ok(summary);
             }
         }
@@ -629,6 +703,13 @@ fn record_connection_loss(
     cause: LossCause<'_>,
     file: &mut impl RecordOutput,
 ) -> Result<Vec<SeedLinkStationKey>> {
+    if matches!(cause, LossCause::Declared) {
+        let fault = eew_domain::EvidenceClass::SyntheticFaultInjection;
+        host.evidence_class = Some(
+            host.evidence_class
+                .map_or(fault, |current| current.max(fault)),
+        );
+    }
     let stations: Vec<_> = host
         .runtime
         .selected_stations(connection)
@@ -762,6 +843,8 @@ struct Quota<'a> {
     maximum_output_bytes: u64,
     minimum_free_bytes: u64,
     bytes_written: u64,
+    parts: Option<OutputParts>,
+    part_digests: Vec<String>,
 }
 
 impl<'root> Quota<'root> {
@@ -770,8 +853,33 @@ impl<'root> Quota<'root> {
         let output = ImmutableObjectWriter::create(self.root, name)?;
         Ok(SegmentFile {
             quota: self,
-            output,
+            output: Some(output),
+            position: None,
+            digest: Sha256::new(),
         })
+    }
+
+    fn open_segment(&mut self, segment: u64) -> Result<SegmentFile<'_, 'root>> {
+        let Some(parts) = self.parts else {
+            return self.open(&format!("segment-{segment:08}.jsonl"));
+        };
+        let position = PartPosition {
+            segment,
+            part: 0,
+            bounds: parts,
+        };
+        self.check_part_count(parts)?;
+        let mut output = self.open(&position.name())?;
+        output.position = Some(position);
+        Ok(output)
+    }
+
+    fn check_part_count(&self, parts: OutputParts) -> Result<()> {
+        ensure!(
+            self.part_digests.len() < parts.maximum_files,
+            "recorded series output part count capacity"
+        );
+        Ok(())
     }
 
     fn ensure_capacity(&self, bytes: u64) -> Result<()> {
@@ -787,14 +895,55 @@ impl<'root> Quota<'root> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PartPosition {
+    segment: u64,
+    part: usize,
+    bounds: OutputParts,
+}
+
+impl PartPosition {
+    fn name(self) -> String {
+        format!("segment-{:08}-part-{:04}.jsonl", self.segment, self.part)
+    }
+}
+
 struct SegmentFile<'quota, 'root> {
     quota: &'quota mut Quota<'root>,
-    output: ImmutableObjectWriter,
+    output: Option<ImmutableObjectWriter>,
+    position: Option<PartPosition>,
+    digest: Sha256,
 }
 
 impl SegmentFile<'_, '_> {
-    fn promote(self) -> Result<()> {
-        self.output.promote()?;
+    fn promote(mut self) -> Result<()> {
+        self.finish_part()
+    }
+
+    fn finish_part(&mut self) -> Result<()> {
+        self.output
+            .take()
+            .context("recorded series output is closed")?
+            .promote()?;
+        if self.position.is_some() {
+            let digest = std::mem::take(&mut self.digest).finalize();
+            self.quota.part_digests.push(format!("{digest:x}"));
+        }
+        Ok(())
+    }
+
+    fn rotate(&mut self) -> Result<()> {
+        let mut position = self
+            .position
+            .context("recorded series output file capacity")?;
+        self.finish_part()?;
+        self.quota.check_part_count(position.bounds)?;
+        position.part += 1;
+        self.output = Some(ImmutableObjectWriter::create(
+            self.quota.root,
+            &position.name(),
+        )?);
+        self.position = Some(position);
         Ok(())
     }
 }
@@ -808,12 +957,32 @@ impl RecordOutput for SegmentFile<'_, '_> {
             "recorded series output line capacity"
         );
         let length = u64::try_from(bytes.len())?;
+        let file_bound = self
+            .position
+            .map_or(MAX_OUTPUT_FILE_BYTES, |part| part.bounds.maximum_file_bytes);
+        ensure!(length <= file_bound, "recorded series output file capacity");
+        let next_file = self
+            .output
+            .as_ref()
+            .context("recorded series output is closed")?
+            .bytes_written()
+            .saturating_add(length)
+            > file_bound;
         ensure!(
-            self.output.bytes_written().saturating_add(length) <= MAX_OUTPUT_FILE_BYTES,
+            !next_file || self.position.is_some(),
             "recorded series output file capacity"
         );
         self.quota.ensure_capacity(length)?;
-        self.output.write(&bytes)?;
+        if next_file {
+            self.rotate()?;
+        }
+        self.output
+            .as_mut()
+            .context("recorded series output is closed")?
+            .write(&bytes)?;
+        if self.position.is_some() {
+            self.digest.update(&bytes);
+        }
         self.quota.bytes_written += length;
         Ok(())
     }

@@ -84,6 +84,23 @@ session. An omitted file URL uses the existing session URL; an explicit invalid
 URL is refused rather than replaced by that fallback. Other file kinds and
 schemas 1–5 reject this override.
 
+Schema 6 also accepts an optional session-wide `metadata_parser_identity`.
+For EarthScope StationXML with an IRIS namespace declaration and a station
+`iris:alternateNetworkCodes` annotation, set it to
+`stationxml-rs/0.2.4+eew-preflight/5`. This profile uses the existing provider
+timestamp and count-unit conventions. The annotation stays in the original
+hashed document and does not provide waveform identity, units, orientation or
+response data. Omit the selection to use the legacy admission profile.
+
+### Long original records
+
+A schema-6 `expected_stream_registry` may declare
+`"maximum_windows_per_record": 192` for long original waveform records.
+This bound counts one-second component windows occupied by one record and
+accepts 1 through 256. Omission keeps the standard 64-window limit. The
+bound does not change clock precision, sample rate or physical profile.
+Records above the selected bound refuse the scientific replay before adoption.
+
 ## Add only the products you need
 
 | Goal | Reference |

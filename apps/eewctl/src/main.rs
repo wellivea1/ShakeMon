@@ -56,7 +56,9 @@ mod capture_grant;
 mod decision_content;
 mod decision_events;
 mod development_signing;
+mod provider_support;
 mod shadow_receiver;
+mod warning_opportunity;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -198,6 +200,12 @@ enum DecisionCommand {
     Inspect {
         #[command(flatten)]
         source: DecisionSource,
+        /// Optional independent event/site timing case for this acknowledged snapshot.
+        #[arg(long, requires = "warning_review_sha256")]
+        warning_review: Option<PathBuf>,
+        /// SHA-256 of the exact warning opportunity case bytes.
+        #[arg(long, requires = "warning_review")]
+        warning_review_sha256: Option<String>,
     },
     /// Verify declared raw-SHA-256 artifact bytes for all retained decision history.
     VerifyContent {
@@ -258,6 +266,31 @@ struct LifecycleSource {
 enum ConfigCommand {
     /// Parse, type-check, resolve, and validate configuration.
     Validate,
+    /// Sign the exact valid application TOML with a local development key.
+    Sign {
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Sign valid live direct-nowcast JSON with a local development key.
+    SignDirectNowcast {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Sign valid live source-fitting JSON with a local development key.
+    SignSourceFitting {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -292,6 +325,11 @@ enum ProviderCommand {
     },
     /// Classify one schema-3 application run without mutation or provider contact.
     Inspect,
+    /// Inspect per-stream admission from a finalized finite development run.
+    Support {
+        #[arg(long)]
+        run_directory: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -474,6 +512,7 @@ enum StationXmlAdmissionCli {
     LegacyV2,
     ProviderV3,
     ProviderV4,
+    ProviderV5,
 }
 
 impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
@@ -482,6 +521,7 @@ impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
             StationXmlAdmissionCli::LegacyV2 => Self::LegacyV2,
             StationXmlAdmissionCli::ProviderV3 => Self::ProviderV3,
             StationXmlAdmissionCli::ProviderV4 => Self::ProviderV4,
+            StationXmlAdmissionCli::ProviderV5 => Self::ProviderV5,
         }
     }
 }
@@ -766,7 +806,12 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             )?,
         ),
         Command::Decision {
-            command: DecisionCommand::Inspect { source },
+            command:
+                DecisionCommand::Inspect {
+                    source,
+                    warning_review,
+                    warning_review_sha256,
+                },
         } => {
             let anchor = eew_core::DecisionLifecycleLedgerHead {
                 sequence: source.acknowledged_sequence,
@@ -814,14 +859,27 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 output["successor_registration_sha256"] =
                     serde_json::to_value(snapshot.ledger().successor_registration_sha256())?;
             }
+            let warning_review_text =
+                if let (Some(path), Some(pin)) = (warning_review, warning_review_sha256) {
+                    let (report, verdict) = warning_opportunity::inspect(path, pin, &snapshot)?;
+                    output["warning_opportunity"] = report;
+                    Some(verdict)
+                } else {
+                    None
+                };
             write_output(cli.json, &output, || {
-                format!(
+                let mut summary = format!(
                     "{RELEASE_STAGE_LABEL}; decision recorded head {}; acknowledged head {}; {} recorded decisions; unacknowledged tail: {}; current leases unevaluated",
                     snapshot.ledger().head().sequence,
                     snapshot.acknowledged_head().sequence,
                     records.len(),
                     snapshot.has_unacknowledged_tail(),
-                )
+                );
+                if let Some(verdict) = warning_review_text {
+                    summary.push_str(". ");
+                    summary.push_str(verdict);
+                }
+                summary
             })?;
             Ok(CommandStatus::Success)
         }
@@ -996,6 +1054,29 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             })?;
             Ok(CommandStatus::Success)
         }
+        Command::Config {
+            command:
+                ConfigCommand::Sign {
+                    signing_key,
+                    output,
+                },
+        } => development_signing::sign_config(cli.json, &cli.config, &context, signing_key, output),
+        Command::Config {
+            command:
+                ConfigCommand::SignDirectNowcast {
+                    input,
+                    signing_key,
+                    output,
+                },
+        } => development_signing::sign_direct_nowcast(cli.json, input, signing_key, output),
+        Command::Config {
+            command:
+                ConfigCommand::SignSourceFitting {
+                    input,
+                    signing_key,
+                    output,
+                },
+        } => development_signing::sign_source_fitting(cli.json, input, signing_key, output),
         Command::Config {
             command: ConfigCommand::Validate,
         } => {
@@ -1214,6 +1295,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
                 },
             )
         }
+        Command::Provider {
+            command: ProviderCommand::Support { run_directory },
+        } => provider_support::run(cli.json, run_directory),
         Command::Waveform {
             command:
                 WaveformCommand::Normalize {

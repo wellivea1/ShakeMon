@@ -210,6 +210,7 @@ impl Prefix {
                         self.last.as_ref(),
                         matches!(*message, LogicalMessage::Snapshot(_)),
                         successor,
+                        None,
                     )?;
                     if relation == LINKED_SUCCESSOR {
                         self.successor_followed = true;

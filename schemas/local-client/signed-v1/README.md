@@ -10,7 +10,10 @@ The client sends `SignedSessionRequest` as length-prefixed JSON:
 
 - `schema_version`: `eew.local-client.development-signed-session/1`;
 - `session_nonce`: fresh CSPRNG 32-byte challenge as 64 lowercase hex digits;
-- `hello`: the existing /3 client hello, including its logical-message size bound.
+- `hello`: the existing /3 client hello, including its logical-message size bound;
+- optional `recorded_policy_start`: `{ "stream_epoch": "…", "cut": 0 }`, where
+  `cut` is a zero-based unsigned 32-bit ordinal. Only the recorded policy relay
+  accepts this selector. Omit the field for other signed endpoints.
 
 Every server message is a `SignedMessage` with schema
 `eew.local-client.development-signed-message/1`, `signature_algorithm: "ed25519"`,
@@ -87,13 +90,37 @@ eewd --serve --development-signing-key PRIVATE_KEY --endpoint LOCAL_ENDPOINT
 
 Enter the example as a single command. The relay checks the pins, segment and
 delivery order, policy declaration, original envelopes, evaluation custody and
-final cut count before opening the local endpoint. It accepts up to 64 segments
-plus finalization, 4096 policy cuts and 64 MiB of retained encoded snapshot
-products. Files and lines retain the recorded series limits of 64 and 8 MiB.
+final cut count before opening the local endpoint. It accepts up to 64 logical
+segments plus finalization, 4096 policy cuts and 64 MiB of encoded products per
+snapshot. It reads products from the verified original rows as it serves each
+snapshot. Files and lines retain the recorded series limits of 64 and 8 MiB.
+
+For high-volume recorded output, the recorded series index header can include
+`"segment_output_parts":{"maximum_files":128,"maximum_file_bytes":67108864}`.
+The writer keeps each row whole and rolls over when a part reaches its byte
+limit. The selected file count applies across the run, up to 256 parts. The
+original total byte limit and free-space reserve also apply. Journal parts use
+`segment-NNNNNNNN-part-NNNN.jsonl` and sort in input segment and part order. Pass
+each part separately with its pin, followed by `finalization.jsonl`. The
+finalization pins the exact ordered part list. The relay requires every
+logical segment to close and the supplied pins to match that list.
 
 The first signed session starts at the first policy cut. Subsequent cuts follow
 the recorded monotonic intervals. A reconnect receives the source's current
-snapshot. Each state snapshot contains the original product heads and authored
+snapshot by default. To receive every cut from a fixed position, pass
+`--recorded-policy-cut FIRST_CUT --recorded-policy-epoch ARCHIVE_EPOCH` to
+`eewctl decision receive-shadow`. Obtain the archive epoch from a verified signed
+hello, or compute `recorded-policy.` followed by the lowercase SHA-256 of
+`recorded-regional-policy-relay/1`, a zero byte, and the ordered lowercase file
+hashes as ASCII (including finalization, with no separators). Exact sessions
+start at the requested cut and retain the original spacing between subsequent
+cuts. The receiver checks the signed archive epoch and cut ordinal. On transport
+reconnect it asks for the first cut beyond the recorded transcript prefix. For
+a new receiver process, use the `cut` and `stream_epoch` from the prior footer's
+`recorded_policy_next` with the same trusted key. Requesting a cut outside the
+archive ends the session, including when the footer points past the final cut.
+
+Each state snapshot contains the original product heads and authored
 audit clock. Its message ID identifies the zero-based cut and cumulative input
 count. During a gap a clock-only delta keeps the test transport current without
 renewing a decision lease. The host clock supplies the publication and signature

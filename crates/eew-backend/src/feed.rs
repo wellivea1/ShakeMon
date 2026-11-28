@@ -242,6 +242,7 @@ mod tests {
 
     fn descriptor() -> crate::historical::HistoricalSession {
         crate::historical::HistoricalSession {
+            metadata_parser_identity: None,
             station_motion_development: None,
             system_source_development: None,
             station_processing: None,

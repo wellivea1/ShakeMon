@@ -82,6 +82,7 @@ fn session(
     Ok((
         directory,
         HistoricalSession {
+            metadata_parser_identity: None,
             station_motion_development: None,
             system_source_development: None,
             station_processing: None,
@@ -191,6 +192,49 @@ fn per_file_metadata_url_requires_schema_six_and_metadata_kind() -> Result<(), B
     assert!(matches!(
         verify(descriptor),
         Err(SessionError::InvalidFileMetadataSourceUrl { index: 0 })
+    ));
+    Ok(())
+}
+
+#[test]
+fn schema_six_selects_earthscope_admission_before_normalizing_verified_waveforms()
+-> Result<(), Box<dyn Error>> {
+    let xml = metadata("1999-01-01T00:00:00", "")
+        .replace(
+            r#"schemaVersion="1.2""#,
+            r#"schemaVersion="1.2" xmlns:iris="http://www.fdsn.org/xml/station/1/iris""#,
+        )
+        .replace(
+            r#"<Station code="AAA""#,
+            r#"<Station code="AAA" iris:alternateNetworkCodes="_FDSN,IU""#,
+        );
+    let (_directory, mut descriptor) = session(&xml, &format!("{HEADER}\n{ROW}"))?;
+    let legacy = read_session(&mut verify(descriptor.clone())?)?;
+    assert_eq!(legacy.metadata_refusals().len(), 1);
+    assert!(legacy.normalized().is_empty());
+
+    let profile = eew_ingest::StationXmlAdmissionProfile::ProviderV5;
+    descriptor.metadata_parser_identity = Some(profile.parser_identity().to_owned());
+    assert!(matches!(
+        verify(descriptor.clone()),
+        Err(SessionError::InvalidMetadataParserIdentity)
+    ));
+    descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+    let selected = read_session(&mut verify(descriptor.clone())?)?;
+    assert!(selected.metadata_refusals().is_empty());
+    let [record] = selected.normalized() else {
+        return Err("expected one normalized original waveform record".into());
+    };
+    assert_eq!(record.summary().canonical_source, SOURCE);
+    assert_eq!(
+        record.summary().metadata_parser_identity,
+        profile.parser_identity()
+    );
+
+    descriptor.metadata_parser_identity = Some("unregistered".to_owned());
+    assert!(matches!(
+        verify(descriptor),
+        Err(SessionError::InvalidMetadataParserIdentity)
     ));
     Ok(())
 }

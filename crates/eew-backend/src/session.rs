@@ -25,7 +25,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 mod owned;
 pub use owned::serve_owned;
 
-const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Deadline for the initial local hello.
+pub const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub const LIFECYCLE_TICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -132,6 +133,9 @@ where
                     reason: e.to_string(),
                 })?;
             request.validate()?;
+            if request.recorded_policy_start.is_some() {
+                return Err(eew_protocol::signed::SignedError::UnsupportedMessage.into());
+            }
             signing = Some(signer.session(request.session_nonce));
             Box::new(request.hello)
         } else {

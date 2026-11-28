@@ -125,9 +125,28 @@ def test_first_crossing_controls_assignment_and_inputs_and_review_state_survive(
     ]
     assert method["confirmation_allowance_exceeded_count"] == 1
     assert result["candidate_count"] == 2 and result["reviewed_count"] == 0
+    assert result["evidence_class"] == reference.HISTORICAL_EVIDENCE_CLASS
+    assert result["prospective_metrics_eligible"] is False
     assert all(row["review_state"] == "unreviewed" for row in method["candidates"])
     assert result["accuracy_or_false_pick_rate_assessed"] is False
     assert result["latency_qualified"] is False
+
+
+def test_historical_summary_refuses_prospective_candidate_and_reference_rows() -> None:
+    joined = _join([_candidate(0, 10 * SECOND)], [_reference("r", 10 * SECOND)])
+    joined["evidence_class"] = reference.HISTORICAL_EVIDENCE_CLASS
+    assert proximity.proximity(joined, _criteria())["candidate_count"] == 1
+    block = joined["blocks"][0]
+    for key in (
+        "candidate_review_inventory",
+        "nominal_references_inside_requested_interval",
+    ):
+        block[key][0]["evidence_class"] = "prospective"
+        with pytest.raises(
+            reference.ReferenceJoinError, match="historical evidence provenance"
+        ):
+            proximity.proximity(joined, _criteria())
+        del block[key][0]["evidence_class"]
 
 
 def test_overlapping_windows_are_one_to_one_and_permutations_are_deterministic() -> (

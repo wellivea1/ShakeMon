@@ -331,6 +331,15 @@ pub fn admit_session_metadata(
 ) -> Result<SessionMetadata, BackendError> {
     let descriptor = session.descriptor().clone();
     let mut metadata = SessionMetadata::default();
+    let profile = descriptor
+        .metadata_parser_identity
+        .as_deref()
+        .map(eew_ingest::StationXmlAdmissionProfile::from_parser_identity)
+        .transpose()
+        .map_err(|error| BackendError::HistoricalSessionInvalid {
+            reason: error.to_string(),
+        })?
+        .unwrap_or_default();
     // No declared retrieval URL means no provenance, and metadata admitted
     // without provenance is metadata whose origin nobody can check. The bytes
     // are still taken, so the viewport read's own accounting is unchanged.
@@ -400,7 +409,7 @@ pub fn admit_session_metadata(
             source_url.as_str(),
         );
         let provenance = match provenance {
-            Ok(provenance) => provenance,
+            Ok(provenance) => provenance.with_admission_profile(profile),
             Err(error) => {
                 metadata.refusals.push(format!("{reference}: {error}"));
                 continue;
@@ -506,7 +515,12 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
     let records_refused = u64::try_from(archive.refused_count()).unwrap_or(u64::MAX);
     let records_beyond_limit = archive.records_beyond_detection_limit();
     let records_not_normalized = archive.records_not_normalized();
-    let config = detector_input_config(descriptor.station_processing)?;
+    let record_window_limit = descriptor.component_windows_per_record().map_err(|error| {
+        BackendError::HistoricalSessionInvalid {
+            reason: error.to_string(),
+        }
+    })?;
+    let config = detector_input_config(descriptor.station_processing, record_window_limit)?;
     let configuration_sha256 = hash_configuration(&config)?;
     let motion_summary = descriptor
         .station_motion_development
@@ -882,6 +896,7 @@ fn summary_schema(
 
 pub(crate) fn detector_input_config(
     selection: Option<crate::historical::HistoricalStationProcessing>,
+    maximum_windows_per_record: usize,
 ) -> Result<eew_core::DetectorInputPipelineConfig, BackendError> {
     let invalid = |error: &dyn std::fmt::Display| BackendError::HistoricalSessionInvalid {
         reason: format!("the detector-input configuration is unusable: {error}"),
@@ -898,7 +913,7 @@ pub(crate) fn detector_input_config(
             eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS,
             maximum_pending_records,
             maximum_pending_windows,
-            64,
+            maximum_windows_per_record,
             32,
             128,
             512,

@@ -4,7 +4,7 @@
 use std::{fs, sync::Arc};
 
 use eew_capture::{CaptureStorage, FilesystemCaptureStorage, verify_capture_directory_bounded};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use tokio::sync::watch;
@@ -15,13 +15,18 @@ use crate::{
     run_development_seedlink_capture,
 };
 
+mod stream_admission;
+pub use stream_admission::{
+    DevelopmentStreamAdmission, DevelopmentStreamRow, DevelopmentStreamWitness,
+};
+
 /// Maximum observation/drain wait for accepted writes during development.
 /// A timed-out filesystem worker may still be active; its outcome stays unknown.
 pub const DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
 
 /// Fixed-size counters; incomplete or malformed transport never becomes zero loss.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DevelopmentCaptureObservations {
     pub connection_attempts: u64,
     pub received_frames: u64,
@@ -73,6 +78,8 @@ pub struct DevelopmentCaptureResult {
     pub receipt_clock_quality: &'static str,
     pub data_age_qualified: bool,
     pub observations: DevelopmentCaptureObservations,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_admission: Option<DevelopmentStreamAdmission>,
     pub unresolved_complete_frames: u64,
     pub read_back_verified_records: Option<usize>,
     pub acquisition: Option<SeedLinkCaptureSummary>,
@@ -226,6 +233,10 @@ impl DevelopmentCaptureRun {
             config.max_payload_bytes(),
         )?;
         let mut observations = DevelopmentCaptureObservations::default();
+        let mut stream_admission = config
+            .provider()
+            .seedlink()
+            .and_then(DevelopmentStreamAdmission::new);
         let acquisition = run_development_seedlink_capture(
             config,
             &pipeline.client(),
@@ -234,6 +245,9 @@ impl DevelopmentCaptureRun {
             shutdown,
             |event| {
                 observations.observe(event);
+                if let Some(streams) = &mut stream_admission {
+                    streams.observe(event);
+                }
                 observe(event);
             },
         )
@@ -302,6 +316,7 @@ impl DevelopmentCaptureRun {
             receipt_clock_quality: "unqualified_host_utc",
             data_age_qualified: false,
             observations,
+            stream_admission,
             unresolved_complete_frames: unresolved,
             read_back_verified_records: verified_count,
             acquisition: acquisition.ok(),

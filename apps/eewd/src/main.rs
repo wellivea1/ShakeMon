@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -15,6 +15,7 @@ use eew_core::{
     ValidatedConfig, build_groundwork_runtime, find_repository_root,
     inspect_acquisition_application_restart, prepare_capture_storage_topology,
 };
+use eew_protocol::signed::application_config::{DETACHED_SIGNATURE_BYTES, TrustedConfigurationKey};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 mod serve;
@@ -30,6 +31,14 @@ struct Cli {
     /// Strict TOML configuration file.
     #[arg(long, default_value = "config/example.toml")]
     config: PathBuf,
+
+    /// Require a detached signature for the exact application TOML.
+    #[arg(long, requires_all = ["config", "trusted_config_key"], conflicts_with_all = ["replay_regional_policy", "recorded_regional", "development_regional", "recorded_policy_file", "regional_observed_policy"])]
+    config_signature: Option<PathBuf>,
+
+    /// Independently pinned configuration Ed25519 public key in lowercase hex.
+    #[arg(long, requires = "config_signature")]
+    trusted_config_key: Option<String>,
 
     /// Validate, start the bounded pipeline, report health, and shut down immediately.
     #[arg(long)]
@@ -59,6 +68,14 @@ struct Cli {
     /// Real transport clocks remain unqualified; no warning delivery or restart resume.
     #[arg(long, conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
     development_regional: Option<PathBuf>,
+
+    /// Require a detached signature for the selected regional verified_source input.
+    #[arg(long, requires_all = ["development_regional", "regional_working_state", "trusted_regional_source_key"])]
+    regional_source_signature: Option<PathBuf>,
+
+    /// Independently pinned regional source-fitting Ed25519 public key in lowercase hex.
+    #[arg(long, requires = "regional_source_signature")]
+    trusted_regional_source_key: Option<String>,
 
     /// Run bounded station DSP on provisional regional inputs and retain its private diagnostics.
     #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
@@ -117,9 +134,25 @@ struct Cli {
     /// Project independent live motion with an explicit bounded NowcastConfig JSON file.
     #[arg(long, requires_all = ["serve", "development_live_shadow", "development_station_motion"])]
     development_direct_nowcast: Option<PathBuf>,
+
+    /// Require a detached direct-nowcast JSON signature with an independent key pin.
+    #[arg(long, requires_all = ["development_direct_nowcast", "trusted_direct_nowcast_key"])]
+    direct_nowcast_signature: Option<PathBuf>,
+
+    /// Independently pinned direct-nowcast Ed25519 public key in lowercase hex.
+    #[arg(long, requires = "direct_nowcast_signature")]
+    trusted_direct_nowcast_key: Option<String>,
     /// Associate original unselected live picks using an explicit SystemSourceConfig JSON file.
     #[arg(long, requires_all = ["serve", "development_live_shadow"])]
     development_source: Option<PathBuf>,
+
+    /// Require a detached source-fitting JSON signature with an independent key pin.
+    #[arg(long, requires_all = ["development_source", "trusted_source_key"])]
+    source_signature: Option<PathBuf>,
+
+    /// Independently pinned source-fitting Ed25519 public key in lowercase hex.
+    #[arg(long, requires = "source_signature")]
+    trusted_source_key: Option<String>,
 
     /// Serve the local console backend. Optional development live shadow attaches
     /// finite station processing to this same background daemon.
@@ -243,6 +276,10 @@ fn initialize_tracing() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    anyhow::ensure!(
+        cli.config_signature.is_none() || !cli.serve || cli.development_live_shadow,
+        "--config-signature requires an application TOML consumer; ordinary --serve uses its own defaults"
+    );
     if let [result, expected] = cli.replay_regional_policy.as_slice() {
         let summary = eewd::development_regional::replay_observed_policy(
             std::path::Path::new(result),
@@ -265,7 +302,21 @@ async fn run(cli: Cli) -> Result<()> {
         let producer = serve::development_producer()?;
         let observed_policy_predecessor =
             serve::policy_predecessor(&cli.regional_policy_predecessor, &producer).await?;
-        let result = eewd::development_regional::run_with_policy_predecessor(
+        let source_signature = cli
+            .regional_source_signature
+            .map(|path| -> Result<_> {
+                let key = cli
+                    .trusted_regional_source_key
+                    .as_deref()
+                    .context("regional source signature requires its pinned public key")?;
+                let trusted_key =
+                    eew_protocol::signed::source_fitting_config::TrustedSourceFittingKey::from_hex(
+                        key,
+                    )?;
+                Ok(eewd::development_regional::SourceSignature { path, trusted_key })
+            })
+            .transpose()?;
+        let result = eewd::development_regional::run_with_admission(
             path,
             &context,
             producer,
@@ -291,7 +342,10 @@ async fn run(cli: Cli) -> Result<()> {
                     })
                     .transpose()?,
             },
-            observed_policy_predecessor,
+            eewd::development_regional::RegionalRunAdmission {
+                observed_policy_predecessor,
+                source_signature,
+            },
         )
         .await;
         interrupt.abort();
@@ -364,7 +418,7 @@ async fn run(cli: Cli) -> Result<()> {
             let current_directory = env::current_dir().context("determine current directory")?;
             let context =
                 ConfigValidationContext::from_process(find_repository_root(&current_directory))?;
-            let config = ValidatedConfig::load(&cli.config, &context)?;
+            let config = load_application_config(&cli, &context)?;
             anyhow::ensure!(
                 config.development_capture().is_some() && config.live_stationxml().is_enabled(),
                 "development live shadow requires a finite development capture and enabled development StationXML"
@@ -395,15 +449,25 @@ async fn run(cli: Cli) -> Result<()> {
             cli.development_replay_checkpoint,
             live_config,
             cli.development_station_motion,
-            cli.development_direct_nowcast,
-            cli.development_source,
+            cli.development_direct_nowcast
+                .map(|configuration| serve::ScientificJsonInput {
+                    configuration,
+                    signature: cli.direct_nowcast_signature,
+                    public_key: cli.trusted_direct_nowcast_key,
+                }),
+            cli.development_source
+                .map(|configuration| serve::ScientificJsonInput {
+                    configuration,
+                    signature: cli.source_signature,
+                    public_key: cli.trusted_source_key,
+                }),
         )
         .await;
     }
     let current_directory = env::current_dir().context("determine current directory")?;
     let repository_root = find_repository_root(&current_directory);
     let context = ConfigValidationContext::from_process(repository_root)?;
-    let config = ValidatedConfig::load(&cli.config, &context)?;
+    let config = load_application_config(&cli, &context)?;
     if cli.development_capture {
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let signal = tokio::spawn(async move {
@@ -521,6 +585,42 @@ async fn run(cli: Cli) -> Result<()> {
         "groundwork pipeline shut down cleanly"
     );
     Ok(())
+}
+
+fn load_application_config(
+    cli: &Cli,
+    context: &ConfigValidationContext,
+) -> Result<ValidatedConfig> {
+    let Some(signature_path) = &cli.config_signature else {
+        return Ok(ValidatedConfig::load(&cli.config, context)?);
+    };
+    let key = TrustedConfigurationKey::from_hex(
+        cli.trusted_config_key
+            .as_deref()
+            .context("signed application TOML requires an independently pinned key")?,
+    )?;
+    let signature = read_detached_signature(signature_path, DETACHED_SIGNATURE_BYTES)?;
+    let original = ValidatedConfig::read_toml_bytes(&cli.config)?;
+    let configuration_sha256 = key.verify(&original, &signature)?;
+    let config = ValidatedConfig::from_toml_bytes(&original, context)
+        .context("validate authenticated application TOML")?;
+    tracing::info!(
+        component = "eewd",
+        %configuration_sha256,
+        signer_sha256 = %key.identity(),
+        "authenticated and validated application TOML"
+    );
+    Ok(config)
+}
+
+fn read_detached_signature(path: &std::path::Path, maximum: usize) -> Result<Vec<u8>> {
+    let mut signature = Vec::new();
+    std::fs::File::open(path)
+        .context("open detached configuration signature")?
+        .take(u64::try_from(maximum)? + 1)
+        .read_to_end(&mut signature)
+        .context("read bounded detached configuration signature")?;
+    Ok(signature)
 }
 
 fn prepare_schema_three_boundary(config: &ValidatedConfig, dry_run: bool) -> Result<bool> {
@@ -779,6 +879,25 @@ mod tests {
     }
 
     #[test]
+    fn direct_nowcast_signature_requires_a_key_and_the_enabled_consumer() {
+        let mode = [
+            "eewd",
+            "--serve",
+            "--development-live-shadow",
+            "--development-station-motion",
+        ];
+        let nowcast = ["--development-direct-nowcast", "grid.json"];
+        let signature = ["--direct-nowcast-signature", "grid.sig"];
+        let key = ["--trusted-direct-nowcast-key", "authored-key"];
+        assert!(Cli::try_parse_from([mode.as_slice(), &signature, &key].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &nowcast, &signature].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &nowcast, &key].concat()).is_err());
+        assert!(
+            Cli::try_parse_from([mode.as_slice(), &nowcast, &signature, &key].concat()).is_ok()
+        );
+    }
+
+    #[test]
     fn live_source_requires_explicit_finite_live_shadow_and_configuration() {
         assert!(Cli::try_parse_from(["eewd", "--development-source", "source.json"]).is_err());
         assert!(
@@ -795,6 +914,18 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn source_signature_requires_its_own_key_and_the_enabled_source_consumer() {
+        let mode = ["eewd", "--serve", "--development-live-shadow"];
+        let source = ["--development-source", "source.json"];
+        let signature = ["--source-signature", "source.sig"];
+        let key = ["--trusted-source-key", "authored-key"];
+        assert!(Cli::try_parse_from([mode.as_slice(), &signature, &key].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &source, &signature].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &source, &key].concat()).is_err());
+        assert!(Cli::try_parse_from([mode.as_slice(), &source, &signature, &key].concat()).is_ok());
     }
 
     #[test]

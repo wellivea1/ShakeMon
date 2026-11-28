@@ -8,7 +8,7 @@ use crate::development_regional::{
     Authority, JournalSummary, MAX_RESULT_BYTES, derived, journal_segments, nowcast,
 };
 use crate::{
-    recorded_regional::read_bounded,
+    recorded_regional::{RECORDED_MODE, read_bounded},
     regional_policy_publication::{
         EPOCHED_OBSERVED_POLICY, GRID_INPUT_GAP_TRIGGER, GridInputGap, LEDGER_CONTINUATION_TRIGGER,
         LEGACY_OBSERVED_POLICY, PublicationEpochs, TERMINAL_PRUNE_TRIGGER,
@@ -20,7 +20,7 @@ use eew_backend::{
     decision::BackendDecision, live_station::motion::withdrawals, site::policy::HostObservedPolicy,
 };
 use eew_core::{Clock, ClockError, ClockReading, DecisionLifecycleRef};
-use eew_domain::ContentHash;
+use eew_domain::{ContentHash, EvidenceClass};
 use eew_protocol::{OpaqueId, ProductEnvelope, ProductKind, Sha256Hex};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -476,6 +476,18 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
             && result["warning_capability"] == false,
         "expected a stopped experimental regional result"
     );
+    ensure!(
+        result
+            .get("execution_mode")
+            .is_none_or(|value| value == "development_regional_provider")
+            && result
+                .get("evidence_class")
+                .is_none_or(|value| value == "component_only")
+            && result
+                .get("prospective_metrics_eligible")
+                .is_none_or(|value| value == false),
+        "conflicting regional development evidence provenance"
+    );
     let completed: CompletedPolicy =
         serde_json::from_value(result["verified_observed_policy"].clone())?;
     ensure!(
@@ -619,6 +631,8 @@ pub async fn replay_observed_policy(result: &Path, expected: ContentHash) -> Res
     let checkpoint = active.checkpoint_sha256();
     active.close().await?;
     let mut report = json!({
+        "execution_mode":RECORDED_MODE, "evidence_class":EvidenceClass::ComponentOnly,
+        "prospective_metrics_eligible":false,
         "result_sha256":expected.to_hex(), "original_producer_software_sha256":software.to_hex(),
         "grid_batches":batches, "policy_cuts":completed.cuts, "decision_revisions":completed.decision_revisions,
         "terminal_cut_sha256":completed.last_cut_sha256, "ledger_commits":commits,

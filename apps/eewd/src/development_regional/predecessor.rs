@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
 use eew_capture::{
-    CaptureReceiptReference, VerifiedCapture, verify_capture_directory_bounded,
+    CaptureReceiptReference, VerifiedCapture, verify_capture_directory_bounded_with_progress,
     verify_manifest_file,
 };
 use eew_core::{
@@ -30,6 +30,7 @@ use super::{
 };
 use crate::recorded_regional::failover;
 
+#[derive(Clone)]
 pub struct PredecessorInput {
     pub result: PathBuf,
     pub sha256: String,
@@ -236,13 +237,14 @@ fn retain_unknown(floors: &mut Vec<UnknownTailFloor>, candidate: UnknownTailFloo
 fn verify_raw(
     directory: &std::path::Path,
     receipt: &CaptureReceiptReference,
+    verified: &dyn Fn(),
 ) -> Result<VerifiedCapture> {
     ensure!(
         directory.is_absolute(),
         "frontier witness raw directory must be absolute"
     );
     let expected = receipt.clone().into_capture_receipt()?;
-    let storage = super::raw_epochs::open_recorded(directory)
+    let storage = super::raw_epochs::open_recorded_with_progress(directory, verified)
         .context("frontier witness raw capture unavailable or corrupt")?;
     let capture = verify_manifest_file(storage.as_ref(), &expected.manifest_file)
         .context("frontier witness raw capture unavailable or corrupt")?;
@@ -250,6 +252,7 @@ fn verify_raw(
         capture.receipt() == &expected,
         "frontier witness capture receipt differs"
     );
+    verified();
     Ok(capture)
 }
 
@@ -278,8 +281,9 @@ impl ClosedProgressWitness {
     fn verify(
         &self,
         snapshots: &[&AdmittedStationXmlSnapshot],
+        verified: &dyn Fn(),
     ) -> Result<ComponentGroupRetirement> {
-        let capture = verify_raw(&self.raw_directory, &self.capture)?;
+        let capture = verify_raw(&self.raw_directory, &self.capture, verified)?;
         prove_coverage(&self.frontier, &capture, snapshots)?
             .context("frontier witness has no verified raw-coverage witness")
     }
@@ -291,6 +295,7 @@ pub(super) fn load(
     context: &ConfigValidationContext,
     producer: &ProducerIdentity,
     allow_checkpoint: bool,
+    verified: &dyn Fn(),
 ) -> Result<RestoredProgress> {
     ensure!(
         input.result.is_absolute(),
@@ -355,9 +360,10 @@ pub(super) fn load(
         interrupted || result["journal"].get("failure") == Some(&Value::Null),
         "predecessor journal was not finalized"
     );
+    verified();
     let primary = input.result.parent().context("predecessor result parent")?;
     let prefix = if interrupted {
-        Some(checkpoint::verify_prefix(primary, &result)?)
+        Some(checkpoint::verify_prefix(primary, &result, verified)?)
     } else {
         None
     };
@@ -381,6 +387,7 @@ pub(super) fn load(
     );
     let mut previous: RegionalConfig = serde_json::from_slice(&descriptor)?;
     validate_shape(&previous)?;
+    verified();
     ensure!(
         previous.format == current.format,
         "predecessor wire format differs"
@@ -453,6 +460,7 @@ pub(super) fn load(
         old.path = primary.join(format!("metadata-{index}.xml"));
     }
     let snapshots = load_snapshots(&previous.metadata)?;
+    verified();
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
     let triplets = current.triplets()?;
     ensure!(
@@ -598,7 +606,7 @@ pub(super) fn load(
         "checkpoint capture grant plan differs from the original descriptor"
     );
     let mut grant_routes = (chained && !interrupted)
-        .then(|| grants::read(primary, &result, &previous))
+        .then(|| grants::read(primary, &result, &previous, verified))
         .transpose()?;
     let connection_results = if interrupted || grant_routes.is_some() {
         None
@@ -785,6 +793,7 @@ pub(super) fn load(
                 "retained predecessor profile differs"
             );
             original_profiles.push(old_config);
+            verified();
         }
         let original = original_profiles
             .first()
@@ -938,6 +947,7 @@ pub(super) fn load(
                     deferred.verify(&configs[0])?;
                 }
                 successor_configs.push(configs);
+                verified();
             }
         }
         let mut standby_ingress = if standbys
@@ -985,8 +995,15 @@ pub(super) fn load(
                     .context("predecessor finite policy")?
                     .max_records(),
             )?;
-            let storage = super::raw_epochs::open_recorded(original.capture_directory())?;
-            let captures = verify_capture_directory_bounded(storage.as_ref(), maximum)?;
+            let storage = super::raw_epochs::open_recorded_with_progress(
+                original.capture_directory(),
+                verified,
+            )?;
+            let captures = verify_capture_directory_bounded_with_progress(
+                storage.as_ref(),
+                maximum,
+                verified,
+            )?;
             ensure!(
                 summary.is_none_or(|summary| summary["read_back_verified_records"].as_u64()
                     == Some(captures.len() as u64)),
@@ -994,6 +1011,7 @@ pub(super) fn load(
             );
             verified_records += captures.len();
             for capture in &captures {
+                verified();
                 if let Some(grant) = &mut grant {
                     grant.verify_capture(capture)?;
                 }
@@ -1116,7 +1134,9 @@ pub(super) fn load(
                             && pin.capture_manifest_sha256 == witness.capture.manifest_sha256
                     })
                 }) {
-                    let Ok(capture) = verify_raw(&witness.raw_directory, &witness.capture) else {
+                    let Ok(capture) =
+                        verify_raw(&witness.raw_directory, &witness.capture, verified)
+                    else {
                         continue;
                     };
                     let identity = capture.record().metadata().identity();
@@ -1150,7 +1170,7 @@ pub(super) fn load(
                 && requested.group["waveform_provider"] == provider.provider_id().as_str()
                 && requested.group["waveform_endpoint"] == provider.endpoint_id().as_str()
             {
-                let frontier = witness.verify(&snapshot_refs)?;
+                let frontier = witness.verify(&snapshot_refs, verified)?;
                 ensure!(
                     frontier.group.waveform_provider() == provider.provider_id()
                         && frontier.group.waveform_endpoint() == provider.endpoint_id(),
@@ -1165,7 +1185,7 @@ pub(super) fn load(
             }
         }
         for (index, witness) in unknown_witnesses.iter().enumerate() {
-            let capture = verify_raw(&witness.raw_directory, &witness.capture)?;
+            let capture = verify_raw(&witness.raw_directory, &witness.capture, verified)?;
             let record = normalize_verified_seedlink_capture(
                 &capture,
                 SeedLinkProtocol::V4,
@@ -1203,7 +1223,7 @@ pub(super) fn load(
                 let witness = direct
                     .get(&group)
                     .context("missing predecessor frontier witness")?;
-                let frontier = witness.verify(&snapshot_refs)?;
+                let frontier = witness.verify(&snapshot_refs, verified)?;
                 // The normalized full group retains waveform and metadata delivery
                 // identity. It must belong to the selected current connection.
                 ensure!(
@@ -1275,6 +1295,7 @@ pub(super) fn retain_witnesses(
     sources: &[CaptureSource],
     snapshots: &[AdmittedStationXmlSnapshot],
     inherited: &[ClosedProgressWitness],
+    verified: &dyn Fn(),
 ) -> Result<Vec<ClosedProgressWitness>> {
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
     let mut wanted = BTreeMap::new();
@@ -1310,7 +1331,7 @@ pub(super) fn retain_witnesses(
             .get(&encoded)
             .is_some_and(|(_, frontier)| frontier == &witness.frontier)
         {
-            witness.verify(&snapshot_refs)?;
+            witness.verify(&snapshot_refs, verified)?;
             wanted.remove(&encoded);
             witnesses.push(witness.clone());
         }
@@ -1322,11 +1343,17 @@ pub(super) fn retain_witnesses(
         {
             continue;
         }
-        let storage = super::raw_epochs::open_recorded(&source.raw_directory)?;
-        for capture in verify_capture_directory_bounded(storage.as_ref(), source.maximum)? {
-            let Ok(record) =
-                normalize_verified_seedlink_capture(&capture, SeedLinkProtocol::V4, &snapshot_refs)
-            else {
+        let storage =
+            super::raw_epochs::open_recorded_with_progress(&source.raw_directory, verified)?;
+        for capture in verify_capture_directory_bounded_with_progress(
+            storage.as_ref(),
+            source.maximum,
+            verified,
+        )? {
+            let normalized =
+                normalize_verified_seedlink_capture(&capture, SeedLinkProtocol::V4, &snapshot_refs);
+            verified();
+            let Ok(record) = normalized else {
                 continue;
             };
             let group = serde_json::to_string(&serde_json::to_value(
@@ -1357,6 +1384,7 @@ pub(super) fn retain_unknown_witnesses(
     floors: &[UnknownTailFloor],
     witnesses: &[ClosedProgressWitness],
     snapshots: &[AdmittedStationXmlSnapshot],
+    verified: &dyn Fn(),
 ) -> Result<Vec<RawCaptureWitness>> {
     if floors.is_empty() {
         return Ok(Vec::new());
@@ -1364,7 +1392,7 @@ pub(super) fn retain_unknown_witnesses(
     let snapshot_refs: Vec<_> = snapshots.iter().collect();
     let progress = witnesses
         .iter()
-        .map(|witness| witness.verify(&snapshot_refs))
+        .map(|witness| witness.verify(&snapshot_refs, verified))
         .collect::<Result<Vec<_>>>()?;
     Ok(floors
         .iter()

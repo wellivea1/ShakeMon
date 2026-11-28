@@ -110,6 +110,14 @@ was interrupted or failed. The daemon flushes and syncs the output before report
 completion; it never overwrites an existing output. The journal is a finite
 inspection artifact, not a restart checkpoint or a semantic decision ledger.
 
+New headers and finalizations declare `execution_mode: "recorded_replay"` and
+`prospective_metrics_eligible: false`. The final evidence class uses the weakest
+verified input class with an upper bound of historical scientific replay.
+Declared loss controls limit it to synthetic fault injection or weaker.
+Station motion results retain original capture classes separately from the
+class earned under the replay clock. Legacy recorded journal schemas identify
+offline replay even when they lack the explicit eligibility field.
+
 The station runtime can invalidate selected stations for one connection without
 resetting stations selected elsewhere. A failed station remains local; an observed
 processing-authority clock failure is global and latched. No regional association,
@@ -125,6 +133,22 @@ The host carries transport cursors, pending component windows, signal history
 and closed-window progress across segment boundaries. Pinned metadata and
 capture roots can vary by segment. Station assignments and connection identities,
 including their exact subscriptions, must agree throughout the series.
+
+The series reopens each declared StationXML file at each segment boundary.
+When every metadata pin and the file bytes match an admitted snapshot from
+the previous segment, it reuses the parsed snapshot. Different provenance or
+content pins require a new admission. A change to bytes under the same pin
+refuses the segment and leaves any earlier sealed files available.
+
+For local service timing, set `RUST_LOG=eewd::recorded_regional::timing=debug`
+before running the replay. The JSON trace goes to the daemon's normal tracing
+stream. It identifies when the daemon parses an index row, verifies metadata
+and the capture, admits normalized input, completes station processing, stages
+a policy row and completes immutable journal promotion. Segment and delivery
+ordinals start at zero. Policy ordinals count emitted policy cuts. The trace
+preserves elapsed time on the daemon's process clock and a separate local host
+UTC mark for pairing with an uploader. Replay availability and historical
+sample clocks stay in the original journals.
 
 ```sh
 cargo run -p eewd -- --recorded-regional PRIVATE_INDEX.jsonl --recorded-regional-series --recorded-regional-output NEW_DIRECTORY

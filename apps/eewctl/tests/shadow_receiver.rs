@@ -139,6 +139,140 @@ fn rows(path: &Path) -> Result<Vec<Value>, TestError> {
 }
 
 #[tokio::test]
+async fn recorded_receiver_retries_the_next_cut_after_disconnect_and_refuses_wrong_cuts()
+-> Result<(), TestError> {
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame};
+    use eew_protocol::{
+        BackendMode, BackendPublication, HelloDirection, LogicalMessage, PROTOCOL_VERSION,
+        SERVER_HELLO_SCHEMA, ServerHello,
+        signed::{SignedSessionRequest, signed_frame_limit},
+    };
+
+    let temp = tempfile::tempdir()?;
+    let mut listener = Listener::bind(temp.path())?;
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| "test key")?;
+    let signer = DevelopmentSigner::from_pkcs8(key.as_ref())?;
+    let mut backend = service()?;
+    let epoch = OpaqueId::new("stream_epoch", "recorded-policy.test")?;
+    let transcript = temp.path().join("exact.jsonl");
+    let child = receiver_command(
+        &listener.endpoint,
+        &signer.public_key_hex(),
+        &transcript,
+        2,
+        4,
+    )
+    .args([
+        "--recorded-policy-cut",
+        "5",
+        "--recorded-policy-epoch",
+        epoch.as_str(),
+    ])
+    .spawn()?;
+    let limit = signed_frame_limit(DEFAULT_MAX_FRAME_BYTES)?;
+    let mut nonces = std::collections::BTreeSet::new();
+    for (requested, sent, wrong_epoch) in
+        [(5, 5, false), (6, 6, true), (6, 7, false), (6, 6, false)]
+    {
+        let mut stream = tokio::time::timeout(Duration::from_secs(7), listener.accept()).await??;
+        let request: SignedSessionRequest =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?;
+        let selection = request
+            .recorded_policy_start
+            .ok_or("missing exact request")?;
+        assert_eq!(selection.cut, requested);
+        assert_eq!(selection.stream_epoch, epoch);
+        assert!(nonces.insert(request.session_nonce.to_hex()));
+        let mut sender = signer.session(request.session_nonce);
+        let receipt = SystemClock::new().now()?;
+        let now = ProtocolTimestamp::from_utc(receipt.utc.utc());
+        let mut snapshot = backend.snapshot();
+        snapshot.mode = BackendMode::ArchiveReplay;
+        snapshot.capabilities.modes = vec![snapshot.mode];
+        snapshot.stream_epoch = epoch.clone();
+        if nonces.len() == 4 {
+            snapshot.service_instance_id = OpaqueId::new("service_instance_id", "relay.restarted")?;
+        }
+        snapshot.message_id =
+            OpaqueId::new("message_id", format!("policy.row.{sent}.after.0.message.1"))?;
+        snapshot.generated_utc = now;
+        snapshot.backend_publication =
+            Some(BackendPublication::host_unqualified(now, receipt.monotonic));
+        let hello = LogicalMessage::ServerHello(Box::new(ServerHello {
+            schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            direction: HelloDirection::ServerToClient,
+            message_id: OpaqueId::new("message_id", "recorded-policy.hello")?,
+            generated_utc: now,
+            service_instance_id: snapshot.service_instance_id.clone(),
+            stream_epoch: if wrong_epoch {
+                OpaqueId::new("stream_epoch", "recorded-policy.other")?
+            } else {
+                epoch.clone()
+            },
+            mode: snapshot.mode,
+            build: request.hello.build,
+            selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+            capabilities: snapshot.capabilities.clone(),
+            resnapshot_required: true,
+        }));
+        write_frame(
+            &mut stream,
+            &sender.sign(&hello, now, DEFAULT_MAX_FRAME_BYTES)?,
+            limit,
+        )
+        .await?;
+        if !wrong_epoch {
+            let message = LogicalMessage::Snapshot(Box::new(snapshot));
+            write_frame(
+                &mut stream,
+                &sender.sign(&message, now, DEFAULT_MAX_FRAME_BYTES)?,
+                limit,
+            )
+            .await?;
+        }
+    }
+    let output = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let transcript = rows(&transcript)?;
+    let updates = transcript
+        .iter()
+        .filter(|row| row["adopted"] == true)
+        .map(|row| row["session"].as_u64().ok_or("session number"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(updates, [1, 4]);
+    assert_eq!(
+        transcript
+            .iter()
+            .find(|row| row["session"] == 4 && row["adopted"] == true)
+            .ok_or("resumed snapshot")?["continuity"],
+        "same_cut_reconstructed"
+    );
+    assert!(transcript.iter().any(|row| {
+        row["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("pinned recorded policy archive"))
+    }));
+    assert!(transcript.iter().any(|row| {
+        row["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("requested recorded policy cut"))
+    }));
+    let footer = transcript.last().ok_or("footer")?;
+    assert_eq!(footer["complete"], true);
+    assert_eq!(footer["recorded_policy_next"]["cut"], 7);
+    assert_eq!(
+        footer["recorded_policy_next"]["stream_epoch"],
+        epoch.as_str()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn independent_signed_receiver_reconstructs_on_reconnect_and_process_restart()
 -> Result<(), TestError> {
     let temp = tempfile::tempdir()?;

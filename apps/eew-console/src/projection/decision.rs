@@ -53,6 +53,30 @@ pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, 
 
 #[cfg(test)]
 pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
+    decision_envelopes_for_tests(final_reason, false)
+}
+
+#[cfg(test)]
+pub(crate) fn expired_envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
+    decision_envelopes_for_tests(final_reason, true)
+}
+
+#[cfg(test)]
+async fn wait_for_commit(manager: &mut eew_backend::decision::BackendDecision) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if manager.poll().expect("poll").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("bounded fixture");
+}
+
+#[cfg(test)]
+fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec<ProductEnvelope> {
     use eew_backend::decision::{
         BackendDecision, BackendDecisionSettings, REGIONAL_CLOCK_RECOVERY_LINEAGE,
         REGIONAL_CLOCK_RECOVERY_REASON,
@@ -102,10 +126,10 @@ pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnve
             settings,
             digest(1),
             digest(2),
-            clock,
+            clock.clone(),
         )
         .expect("owner");
-        if final_reason.is_none() {
+        if final_reason.is_none() || expire {
             manager
                 .submit(DecisionLifecycleCommand::Issue(DecisionDraft {
                     basis: DecisionBasis {
@@ -123,16 +147,7 @@ pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnve
                     lease: DurationNanos::from_nanos(1000),
                 }))
                 .expect("issue");
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    if manager.poll().expect("poll").is_some() {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                }
-            })
-            .await
-            .expect("bounded fixture");
+            wait_for_commit(&mut manager).await;
         }
         let producer = ProducerIdentity {
             component: "eew-backend".to_owned(),
@@ -146,6 +161,13 @@ pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnve
             configuration_sha256: Sha256Hex::from_content_hash(digest(4)),
         };
         if let Some(reason) = final_reason {
+            if expire {
+                clock
+                    .advance(DurationNanos::from_nanos(1000))
+                    .expect("lease boundary");
+                manager.submit_expiry_if_due().expect("submit expiry");
+                wait_for_commit(&mut manager).await;
+            }
             let view = manager
                 .view(BackendMode::LiveShadow)
                 .expect("regional owner");
@@ -192,6 +214,25 @@ pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnve
         )
         .expect("service");
         service.attach_decisions(manager).expect("attach");
+        if expire {
+            clock
+                .advance(DurationNanos::from_nanos(1000))
+                .expect("lease boundary");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if service
+                        .drive_lifecycle()
+                        .expect("poll lease expiry")
+                        .is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("bounded expiry");
+        }
         let mut envelopes = service.snapshot().products;
         envelopes.retain(|envelope| {
             envelope.payload_schema_version == eew_backend::decision::DECISION_VIEW_SCHEMA

@@ -23,6 +23,7 @@ mod source;
 mod standby;
 mod vertical_counts;
 pub use predecessor::PredecessorInput;
+pub use source::SourceSignature;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -60,7 +61,7 @@ use eew_protocol::{ProducerIdentity, ProductEnvelope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::{
     recorded_regional::{
@@ -474,16 +475,25 @@ async fn reconcile_raw_capture(
     limit: usize,
     stall_timeout: Duration,
 ) -> Result<usize, RawReadBackError> {
-    let (verified, mut progress) = watch::channel(());
-    let mut completion = spawn_owned_io("regional raw read-back", move || {
+    let (verified, progress) = watch::channel(());
+    let completion = spawn_owned_io("regional raw read-back", move || {
         verify_capture_directory_count_concurrent_with_progress(storage.as_ref(), limit, || {
             verified.send(()).unwrap_or(());
         })
     })
     .map_err(RawReadBackError::WorkerStart)?;
+    wait_for_raw_progress(completion, progress, stall_timeout)
+        .await?
+        .map_err(Into::into)
+}
 
-    // A large grant can take longer than one interval while records are still
-    // verifying. A stalled worker retains its original storage owner.
+async fn wait_for_raw_progress<T>(
+    mut completion: oneshot::Receiver<T>,
+    mut progress: watch::Receiver<()>,
+    stall_timeout: Duration,
+) -> Result<T, RawReadBackError> {
+    // Verified work renews the wait when a healthy scan exceeds one interval.
+    // A confirmed result requires the worker's complete output.
     let deadline = tokio::time::sleep(stall_timeout);
     tokio::pin!(deadline);
     let mut progress_open = true;
@@ -492,9 +502,7 @@ async fn reconcile_raw_capture(
             biased;
             () = &mut deadline => return Err(RawReadBackError::Stalled),
             result = &mut completion => {
-                return result
-                    .map_err(|_| RawReadBackError::WorkerLost)?
-                    .map_err(RawReadBackError::from);
+                return result.map_err(|_| RawReadBackError::WorkerLost);
             }
             advanced = progress.changed(), if progress_open => {
                 if advanced.is_ok() {
@@ -503,6 +511,47 @@ async fn reconcile_raw_capture(
                     progress_open = false;
                 }
             }
+        }
+    }
+}
+
+async fn observe_predecessor<T: Send + 'static>(
+    stall_timeout: Duration,
+    operation: impl FnOnce(&dyn Fn()) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (verified, progress) = watch::channel(());
+    let completion = spawn_owned_io("regional predecessor verification", move || {
+        operation(&|| verified.send(()).unwrap_or(()))
+    })
+    .map_err(RawReadBackError::WorkerStart);
+    let result = async { wait_for_raw_progress(completion?, progress, stall_timeout).await };
+    result
+        .await
+        .map_err(|error| anyhow::anyhow!("regional predecessor verification: {error}"))?
+}
+
+async fn observe_closed_progress_witnesses<T: Send + 'static>(
+    authority: &Arc<Authority>,
+    stall_timeout: Duration,
+    operation: impl FnOnce(&dyn Fn()) -> Result<T> + Send + 'static,
+) -> Option<T> {
+    let lease = authority.clone();
+    let (verified, progress) = watch::channel(());
+    let result = async {
+        let completion = spawn_owned_io("regional closed progress witness", move || {
+            // The current and predecessor leases must outlive detached reads.
+            let _lease = lease;
+            operation(&|| verified.send(()).unwrap_or(()))
+        })
+        .map_err(RawReadBackError::WorkerStart)?;
+        wait_for_raw_progress(completion, progress, stall_timeout).await?
+    }
+    .await;
+    match result {
+        Ok(witnesses) => Some(witnesses),
+        Err(error) => {
+            authority.fail(format!("regional closed progress witness: {error}"));
+            None
         }
     }
 }
@@ -621,8 +670,75 @@ fn start_journal(
 struct StationRoute {
     grant_handoff: bool,
     sender: mpsc::Sender<StationMessage>,
+    queue_slots: Arc<Semaphore>,
     queue_drops: Arc<AtomicU64>,
     continuity: StationContinuity,
+}
+
+enum StationDispatchError {
+    Full,
+    Closed,
+}
+
+impl StationRoute {
+    fn for_station<'a>(
+        connections: impl ExactSizeIterator<Item = &'a String>,
+        continuity: StationContinuity,
+        queue_drops: Arc<AtomicU64>,
+        capacity: usize,
+        grant_handoff: bool,
+    ) -> (BTreeMap<String, Self>, mpsc::Receiver<StationMessage>) {
+        let mut dedicated = BTreeMap::from([(
+            continuity.selected_connection.as_str(),
+            Arc::new(Semaphore::new(capacity)),
+        )]);
+        if let Some(standby) = &continuity.standby {
+            dedicated.insert(
+                standby.connection.as_str(),
+                Arc::new(Semaphore::new(capacity)),
+            );
+        }
+        let redundant = Arc::new(Semaphore::new(capacity));
+        let lanes = dedicated.len() + usize::from(connections.len() > dedicated.len());
+        // A capture grant can have one outstanding drain or fence per station.
+        // Keep that space separate from delivery slots within the same FIFO.
+        let (sender, receiver) = mpsc::channel(lanes * capacity + connections.len());
+        let routes = connections
+            .map(|connection| {
+                let queue_slots = dedicated
+                    .get(connection.as_str())
+                    .unwrap_or(&redundant)
+                    .clone();
+                (
+                    connection.clone(),
+                    Self {
+                        grant_handoff,
+                        sender: sender.clone(),
+                        queue_slots,
+                        queue_drops: queue_drops.clone(),
+                        continuity: continuity.clone(),
+                    },
+                )
+            })
+            .collect();
+        (routes, receiver)
+    }
+
+    fn enqueue(&self, delivery: Delivery) -> Result<(), StationDispatchError> {
+        let slot = self.queue_slots.clone().try_acquire_owned().map_err(|_| {
+            if self.sender.is_closed() {
+                StationDispatchError::Closed
+            } else {
+                StationDispatchError::Full
+            }
+        })?;
+        self.sender
+            .try_send(StationMessage::Delivery(Box::new(delivery), slot))
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => StationDispatchError::Full,
+                mpsc::error::TrySendError::Closed(_) => StationDispatchError::Closed,
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -685,8 +801,45 @@ struct StationCounters {
     queue_drops: u64,
     maximum_queue_residence_nanos: u64,
     maximum_receipt_to_processing_nanos: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maximum_receipt_to_verified_dispatch_nanos: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_admitted_assembly_dispositions: Option<AssemblyDispositions>,
     #[serde(skip_serializing_if = "is_zero")]
     unknown_tail_withheld: u64,
+}
+
+impl StationCounters {
+    fn observe_verified_dispatch(&mut self, receipt_to_processing: u64, queue_residence: u64) {
+        // Both intervals belong to the same receipt. Removing queue residence
+        // gives the host interval through verified raw dispatch.
+        self.maximum_receipt_to_verified_dispatch_nanos = self
+            .maximum_receipt_to_verified_dispatch_nanos
+            .max(receipt_to_processing.checked_sub(queue_residence));
+    }
+
+    fn observe_assembly_disposition(&mut self, disposition: &ComponentInputDisposition) {
+        let counts = self
+            .journal_admitted_assembly_dispositions
+            .get_or_insert_with(AssemblyDispositions::default);
+        let count = match disposition {
+            ComponentInputDisposition::AcceptedPending => &mut counts.accepted_pending,
+            ComponentInputDisposition::Late { .. } => &mut counts.late,
+            ComponentInputDisposition::Duplicate => &mut counts.duplicate,
+            ComponentInputDisposition::OutsideDeclaredTriplet => {
+                &mut counts.outside_declared_triplet
+            }
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
+#[derive(Default, Serialize)]
+struct AssemblyDispositions {
+    accepted_pending: u64,
+    late: u64,
+    duplicate: u64,
+    outside_declared_triplet: u64,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -1135,6 +1288,8 @@ impl StationWorker {
             .nanos()
             .checked_sub(verified.record().metadata().arrival_monotonic().nanos())
             .context("regional receipt clock regression")?;
+        self.counters
+            .observe_verified_dispatch(receipt_to_processing, queue_age);
         self.counters.maximum_receipt_to_processing_nanos = self
             .counters
             .maximum_receipt_to_processing_nanos
@@ -1387,6 +1542,12 @@ impl StationWorker {
             event["motion_failure"] = json!(reason);
         }
         if self.publish(event, &update.products)? {
+            if self.working_retirement
+                && let Some(input) = &update.input_observation
+            {
+                self.counters
+                    .observe_assembly_disposition(&input.disposition);
+            }
             if delivery.connection == self.selected
                 && update.failure.is_none()
                 && let Some(handoff) = &mut self.grant_handoff
@@ -1551,7 +1712,7 @@ enum StationWork {
 }
 
 enum StationMessage {
-    Delivery(Box<Delivery>),
+    Delivery(Box<Delivery>, OwnedSemaphorePermit),
     GrantDrained(oneshot::Sender<()>),
     GrantHandoff(grant_handoff::Cut, oneshot::Sender<()>),
 }
@@ -1567,7 +1728,10 @@ async fn run_station(
         worker.activity.enter(StationStage::WaitingForInput);
         let work = tokio::select! {
             delivery = receiver.recv() => match delivery {
-                Some(StationMessage::Delivery(delivery)) => StationWork::Delivery(delivery),
+                Some(StationMessage::Delivery(delivery, slot)) => {
+                    drop(slot);
+                    StationWork::Delivery(delivery)
+                },
                 Some(StationMessage::GrantHandoff(cut, ack)) => StationWork::GrantHandoff(cut, ack),
                 Some(StationMessage::GrantDrained(ack)) => {
                     ack.send(()).unwrap_or(());
@@ -1680,17 +1844,14 @@ fn dispatch(
             generation,
             standby_generation,
         };
-        if let Err(error) = route
-            .sender
-            .try_send(StationMessage::Delivery(Box::new(delivery)))
-        {
+        if let Err(error) = route.enqueue(delivery) {
             route.queue_drops.fetch_add(1, Ordering::AcqRel);
             route
                 .continuity
                 .break_continuity(id, false, &journal.authority);
             let reason = match error {
-                mpsc::error::TrySendError::Full(_) => "station_queue_full",
-                mpsc::error::TrySendError::Closed(_) => {
+                StationDispatchError::Full => "station_queue_full",
+                StationDispatchError::Closed => {
                     journal.authority.fail("regional station owner unavailable");
                     "station_owner_unavailable"
                 }
@@ -2209,6 +2370,64 @@ async fn run_connection(
     Ok(summary)
 }
 
+/// Inspect a finalized native checkpoint journal pinned by its result bytes.
+/// Treat visited rows as verified after the full reader succeeds.
+pub fn inspect_closed_checkpoint_journal(
+    result_path: &Path,
+    expected_result: eew_domain::ContentHash,
+    mut observe: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let bytes = read_bounded(result_path, MAX_RESULT_BYTES)?;
+    ensure!(
+        hash(&bytes) == expected_result.to_hex(),
+        "checkpoint result SHA-256 mismatch"
+    );
+    let result: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        result["schema_version"] == "eew.development-regional.result/5"
+            && result["status"] == "stopped"
+            && result["warning_capability"] == false
+            && result.get("authority_failure") == Some(&Value::Null)
+            && result["journal"].get("failure") == Some(&Value::Null),
+        "checkpoint result lacks finalized regional authority"
+    );
+    let root = result_path
+        .parent()
+        .context("checkpoint result directory")?;
+    let descriptor = read_bounded(&root.join("regional-config.json"), MAX_DESCRIPTOR_BYTES)?;
+    ensure!(
+        result["descriptor_sha256"] == hash(&descriptor),
+        "checkpoint descriptor SHA-256 mismatch"
+    );
+    let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
+    let mut header = false;
+    let mut finalized = false;
+    checkpoint::read_closed_journal(root, &result, &config, |event| {
+        ensure!(!finalized, "checkpoint journal continued past finalization");
+        if !header {
+            ensure!(
+                event["record_type"] == "header"
+                    && event["descriptor_sha256"] == result["descriptor_sha256"]
+                    && event["started_at"] == result["started_at"],
+                "checkpoint journal header differs from its pinned result"
+            );
+            header = true;
+        } else if event["record_type"] == "finalization" {
+            ensure!(
+                event["completed_at"] == result["completed_at"]
+                    && event["stations"] == result["stations"]
+                    && event.get("authority_failure") == Some(&Value::Null)
+                    && event["warning_capability"] == false,
+                "checkpoint journal finalization differs from its pinned result"
+            );
+            finalized = true;
+        }
+        observe(event)
+    })?;
+    ensure!(finalized, "checkpoint journal has no finalization");
+    Ok(())
+}
+
 /// Run only when explicitly requested. Parsing, pin checks and readiness precede
 /// contact. The first connection's new run directory owns the regional journal
 /// and result; every connection independently retains its original raw receipts.
@@ -2299,14 +2518,50 @@ pub async fn run_with_policy_predecessor(
     context: &ConfigValidationContext,
     producer: ProducerIdentity,
     clock: Arc<dyn Clock>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     options: RegionalRunOptions,
     observed_policy_predecessor: Option<crate::regional_policy_publication::recovery::Predecessor>,
 ) -> Result<Value> {
+    run_with_admission(
+        path,
+        context,
+        producer,
+        clock,
+        shutdown,
+        options,
+        RegionalRunAdmission {
+            observed_policy_predecessor,
+            source_signature: None,
+        },
+    )
+    .await
+}
+
+/// Independent inputs supplied by the caller of a finite regional run.
+#[derive(Default)]
+pub struct RegionalRunAdmission {
+    pub observed_policy_predecessor:
+        Option<crate::regional_policy_publication::recovery::Predecessor>,
+    pub source_signature: Option<SourceSignature>,
+}
+
+pub async fn run_with_admission(
+    path: &Path,
+    context: &ConfigValidationContext,
+    producer: ProducerIdentity,
+    clock: Arc<dyn Clock>,
+    mut shutdown: watch::Receiver<bool>,
+    options: RegionalRunOptions,
+    admission: RegionalRunAdmission,
+) -> Result<Value> {
+    let RegionalRunAdmission {
+        observed_policy_predecessor,
+        source_signature,
+    } = admission;
     let working_retirement = options.working_retirement;
     let predecessor = &options.predecessor;
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
-    let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
+    let config = Arc::new(serde_json::from_slice::<RegionalConfig>(&descriptor)?);
     validate_shape(&config)?;
     let capture_successors = capture_grants::configured(&config.connections);
     ensure!(
@@ -2379,11 +2634,7 @@ pub async fn run_with_policy_predecessor(
         config.verified_source.is_none() || working_retirement,
         "verified regional source requires native working-state mode"
     );
-    let source_config = config
-        .verified_source
-        .as_ref()
-        .map(|selection| selection.read().map(|bytes| (selection, bytes)))
-        .transpose()?;
+    let source_config = source::admit(config.verified_source.as_ref(), source_signature.as_ref())?;
     ensure!(
         config.verified_source_sites.is_none() || source_config.is_some(),
         "verified source sites require a verified regional source"
@@ -2449,10 +2700,27 @@ pub async fn run_with_policy_predecessor(
         );
         journal_segments::validate(segment_bytes)?;
     }
-    let restored = predecessor
-        .as_ref()
-        .map(|input| predecessor::load(input, &config, context, &producer, options.checkpoint))
-        .transpose()?;
+    let restored = if let Some(input) = predecessor.as_ref().cloned() {
+        let current = config.clone();
+        let context = context.clone();
+        let producer = producer.clone();
+        let allow_checkpoint = options.checkpoint;
+        Some(
+            observe_predecessor(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, move |verified| {
+                predecessor::load(
+                    &input,
+                    &current,
+                    &context,
+                    &producer,
+                    allow_checkpoint,
+                    verified,
+                )
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
     let predecessor_provenance = restored.as_ref().map(|restored| &restored.provenance);
     let snapshots: Arc<[AdmittedStationXmlSnapshot]> = load_snapshots(&config.metadata)?.into();
     let (stop, _) = watch::channel(false);
@@ -2671,8 +2939,8 @@ pub async fn run_with_policy_predecessor(
     if let Some((_, bytes)) = &direct_config {
         primary.write_immutable(nowcast::CONFIG_NAME, bytes)?;
     }
-    if let Some((_, bytes)) = &source_config {
-        primary.write_immutable(source::CONFIG_NAME, bytes)?;
+    if let Some((_, source)) = &source_config {
+        source.retain(primary.as_ref())?;
     }
     // Retain original metadata bytes alongside their pinned descriptor provenance.
     for (index, metadata) in config.metadata.iter().enumerate() {
@@ -2803,8 +3071,8 @@ pub async fn run_with_policy_predecessor(
         header["verified_direct_motion"] =
             nowcast::declaration(selection, bytes, projection_interval, direct_journal_epochs);
     }
-    if let Some((selection, bytes)) = &source_config {
-        header["verified_source"] = source::declaration(selection, bytes);
+    if let Some((selection, configuration)) = &source_config {
+        header["verified_source"] = source::declaration(selection, configuration);
     }
     if !config.verified_standbys.is_empty() {
         header["verified_standbys"] = json!(config.verified_standbys);
@@ -2867,7 +3135,7 @@ pub async fn run_with_policy_predecessor(
             )
         })
         .transpose()?;
-    let regional_source = if let Some((selection, bytes)) = &source_config {
+    let regional_source = if let Some((selection, configuration)) = &source_config {
         let bindings = crate::regional_station::station_detector_bindings(
             runtimes
                 .values()
@@ -2878,7 +3146,7 @@ pub async fn run_with_policy_predecessor(
             minimum_free,
             producer.clone(),
             selection,
-            bytes,
+            configuration,
             started_at,
             bindings,
             has_verified_triplets,
@@ -2892,7 +3160,6 @@ pub async fn run_with_policy_predecessor(
     };
     for station in &config.stations {
         let key = SeedLinkStationKey::new(&station.network, &station.station)?;
-        let (sender, receiver) = mpsc::channel(config.station_queue_capacity);
         let generation = Arc::new(AtomicU64::new(0));
         let queue_drops = Arc::new(AtomicU64::new(0));
         let ingress = groups
@@ -2970,21 +3237,22 @@ pub async fn run_with_policy_predecessor(
         }
         let wire = wire_station(&key);
         let grant_handoff = handoff_channels.remove(&key);
-        let route = StationRoute {
-            grant_handoff: grant_handoff.is_some(),
-            sender,
-            queue_drops: queue_drops.clone(),
-            continuity: StationContinuity {
+        let (routes, receiver) = StationRoute::for_station(
+            ingress.keys(),
+            StationContinuity {
                 generation: generation.clone(),
                 selected_connection: station.selected_connection.clone(),
                 standby: standby_route,
             },
-        };
-        for connection in ingress.keys() {
+            queue_drops.clone(),
+            config.station_queue_capacity,
+            grant_handoff.is_some(),
+        );
+        for (connection, route) in routes {
             routes_by_connection
-                .entry(connection.clone())
+                .entry(connection)
                 .or_default()
-                .insert(wire.clone(), route.clone());
+                .insert(wire.clone(), route);
         }
         let activity = Arc::new(StationActivity::new());
         let count_lane = vertical_sources
@@ -3152,21 +3420,30 @@ pub async fn run_with_policy_predecessor(
         let unknown_tail = restored
             .as_ref()
             .map_or_else(Vec::new, |restored| restored.unknown_tail.clone());
-        let outcome = tokio::task::spawn_blocking(move || {
-            let witnesses =
-                predecessor::retain_witnesses(&summaries, &capture_sources, &metadata, &inherited)?;
-            let unknown =
-                predecessor::retain_unknown_witnesses(&unknown_tail, &witnesses, &metadata)?;
-            Ok::<_, anyhow::Error>((witnesses, unknown))
-        })
-        .await;
-        match outcome {
-            Ok(Ok((witnesses, unknown))) => {
-                closed_progress_witnesses = witnesses;
-                unknown_tail_witnesses = unknown;
-            }
-            Ok(Err(error)) => authority.fail(format!("regional closed progress witness: {error}")),
-            Err(_) => authority.fail("regional closed progress witness outcome unknown"),
+        if let Some((witnesses, unknown)) = observe_closed_progress_witnesses(
+            &authority,
+            DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT,
+            move |verified| {
+                let witnesses = predecessor::retain_witnesses(
+                    &summaries,
+                    &capture_sources,
+                    &metadata,
+                    &inherited,
+                    verified,
+                )?;
+                let unknown = predecessor::retain_unknown_witnesses(
+                    &unknown_tail,
+                    &witnesses,
+                    &metadata,
+                    verified,
+                )?;
+                Ok((witnesses, unknown))
+            },
+        )
+        .await
+        {
+            closed_progress_witnesses = witnesses;
+            unknown_tail_witnesses = unknown;
         }
     }
     let shadow_result = if let Some(finish) = shadow_finish {
@@ -3188,6 +3465,8 @@ pub async fn run_with_policy_predecessor(
         "stopped"
     };
     let mut result = json!({"schema_version":"eew.development-regional.result/1", "status":status, "execution_mode":"development_regional_provider", "started_at":started_at, "completed_at":completed_at, "descriptor_sha256":hash(&descriptor), "authority_failure":authority.failure(), "connections":connection_results, "stations":station_results, "journal":journal, "receipt_clock_quality":"unqualified_host_utc", "data_age_qualified":false, "complete_exposure":false, "continuous_runtime":false, "warning_capability":false, "operationally_qualified":false, "qualification":"finite development transport and unselected native station processing; capture-first persistence; unknown loss at disconnect boundaries; no failover, checkpoint recovery, phase accuracy, source support or latency qualification"});
+    result["evidence_class"] = json!(eew_domain::EvidenceClass::ComponentOnly);
+    result["prospective_metrics_eligible"] = json!(false);
     if capture_successors {
         result["capture_successors_complete"] =
             json!(capture_successors_complete && status == "stopped");
@@ -3615,6 +3894,161 @@ mod tests {
     }
 
     #[test]
+    fn stalled_checkpoint_witness_does_not_hold_runtime_or_publish_a_late_result() -> Result<()> {
+        let authority = authority();
+        let worker_authority = Arc::downgrade(&authority);
+        let (release, blocked) = synchronous::channel::<()>();
+        let (entered, started) = synchronous::channel();
+        let (completion, observed) = synchronous::channel();
+        let (finished, returned) = synchronous::channel();
+        let owner = thread::spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let result = runtime.block_on(observe_closed_progress_witnesses(
+                &authority,
+                Duration::from_millis(100),
+                move |verified| {
+                    verified();
+                    entered.send(())?;
+                    let _released = blocked.recv();
+                    Ok("authored witness returned after its deadline")
+                },
+            ));
+            completion.send((result, authority.failure()))?;
+            drop(runtime);
+            drop(authority);
+            finished.send(())?;
+            Ok(())
+        });
+
+        let worker_started = started.recv_timeout(Duration::from_secs(3)).is_ok();
+        let finalization = observed.recv_timeout(Duration::from_secs(3));
+        let runtime_returned = returned.recv_timeout(Duration::from_secs(3)).is_ok();
+        let lease_retained = worker_authority.upgrade().is_some();
+        // Release the authored fault even on the unbounded predecessor.
+        drop(release);
+        owner
+            .join()
+            .map_err(|_| anyhow::anyhow!("runtime owner panicked"))??;
+
+        assert!(worker_started);
+        let (witnesses, failure) = finalization?;
+        assert!(witnesses.is_none());
+        assert_eq!(
+            failure.as_deref(),
+            Some(
+                "regional closed progress witness: regional raw read-back stalled; outcome unknown"
+            )
+        );
+        assert!(runtime_returned, "witness read blocked runtime shutdown");
+        assert!(
+            lease_retained,
+            "late witness worker dropped its storage authority"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_predecessor_read_returns_unknown_and_retains_its_checkpoint_lease() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        drop(checkpoint::acquire_owner(root.path(), true)?);
+        let predecessor = root.path().to_path_buf();
+        let (release, blocked) = synchronous::channel::<()>();
+        let (entered, started) = synchronous::channel();
+        let (completed, observed) = synchronous::channel();
+        let owner = thread::spawn(move || -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let result = runtime.block_on(observe_predecessor(
+                Duration::from_millis(100),
+                move |verified| {
+                    let lease = checkpoint::acquire_owner(&predecessor, false)?;
+                    verified();
+                    entered.send(())?;
+                    let _released = blocked.recv();
+                    Ok(lease)
+                },
+            ));
+            drop(runtime);
+            completed.send(result)?;
+            Ok(())
+        });
+
+        let worker_started = started.recv_timeout(Duration::from_secs(3)).is_ok();
+        let startup = observed.recv_timeout(Duration::from_secs(3));
+        let lease_retained = checkpoint::acquire_owner(root.path(), false).is_err();
+        // Always release the authored storage fault before checking the outcome.
+        drop(release);
+        owner
+            .join()
+            .map_err(|_| anyhow::anyhow!("runtime owner panicked"))??;
+
+        assert!(worker_started);
+        assert!(
+            lease_retained,
+            "late predecessor read lost its checkpoint owner"
+        );
+        let Err(error) = startup? else {
+            anyhow::bail!("a stalled predecessor was admitted");
+        };
+        assert_eq!(
+            error.to_string(),
+            "regional predecessor verification: regional raw read-back stalled; outcome unknown"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if checkpoint::acquire_owner(root.path(), false).is_ok() {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "late verifier did not release its checkpoint owner"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn station_health_observes_same_receipt_dispatch_and_typed_assembly() -> Result<()> {
+        let mut counters = StationCounters::default();
+        assert!(
+            json!(counters)
+                .get("maximum_receipt_to_verified_dispatch_nanos")
+                .is_none()
+        );
+        assert!(
+            json!(counters)
+                .get("journal_admitted_assembly_dispositions")
+                .is_none()
+        );
+
+        counters.observe_verified_dispatch(191_000_000, 1_000_000);
+        counters.observe_verified_dispatch(300_000_000, 240_000_000);
+        let closed_start = UtcTimestamp::from_unix_nanos(1_484_006_403_000_000_000)?;
+        counters.observe_assembly_disposition(&ComponentInputDisposition::AcceptedPending);
+        counters.observe_assembly_disposition(&ComponentInputDisposition::Late {
+            finalized_through_start_utc: closed_start,
+        });
+        counters.observe_assembly_disposition(&ComponentInputDisposition::Duplicate);
+        counters.observe_assembly_disposition(&ComponentInputDisposition::Late {
+            finalized_through_start_utc: closed_start,
+        });
+        let report = json!(counters);
+        assert_eq!(
+            report["maximum_receipt_to_verified_dispatch_nanos"],
+            190_000_000
+        );
+        assert_eq!(
+            report["journal_admitted_assembly_dispositions"],
+            json!({"accepted_pending":1, "late":2, "duplicate":1, "outside_declared_triplet":0})
+        );
+        Ok(())
+    }
+
+    #[test]
     fn acknowledged_capture_inconsistency_remains_an_integrity_failure() {
         let storage_unavailable = CaptureError::io(
             "read_manifest",
@@ -3708,6 +4142,7 @@ mod tests {
                 StationRoute {
                     grant_handoff: false,
                     sender,
+                    queue_slots: Arc::new(Semaphore::new(1)),
                     queue_drops: Arc::new(AtomicU64::new(0)),
                     continuity: StationContinuity {
                         generation: Arc::new(AtomicU64::new(0)),
@@ -3758,10 +4193,10 @@ mod tests {
             &clock,
             &journal,
         );
-        let StationMessage::Delivery(first) = receivers[0].try_recv()? else {
+        let StationMessage::Delivery(first, _) = receivers[0].try_recv()? else {
             anyhow::bail!("missing station delivery");
         };
-        let StationMessage::Delivery(other) = receivers[1].try_recv()? else {
+        let StationMessage::Delivery(other, _) = receivers[1].try_recv()? else {
             anyhow::bail!("missing other station delivery");
         };
         assert!(Arc::ptr_eq(&first.capture_storage, &storage_a));
@@ -3776,11 +4211,113 @@ mod tests {
             &clock,
             &journal,
         );
-        let StationMessage::Delivery(successor) = receivers[0].try_recv()? else {
+        let StationMessage::Delivery(successor, _) = receivers[0].try_recv()? else {
             anyhow::bail!("missing successor delivery");
         };
         assert!(Arc::ptr_eq(&successor.capture_storage, &storage_b));
         assert_eq!(successor.generation, 2);
+        assert!(authority.failure().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn redundant_burst_preserves_slots_for_selected_station_delivery() -> Result<()> {
+        let authority = authority();
+        let root = tempfile::tempdir()?;
+        let storage = Arc::new(checkpoint::OwnedStorage::new(
+            FilesystemCaptureStorage::new(root.path().join("raw"))?,
+            authority.clone(),
+        ));
+        let clock = AuthorityClock {
+            inner: Arc::new(SystemClock::new()),
+            last: Mutex::new(None),
+            authority: authority.clone(),
+        };
+        let (sender, rows) = synchronous::sync_channel(16);
+        let journal = Journal {
+            sender,
+            sealed: Arc::new(AtomicBool::new(false)),
+            authority: authority.clone(),
+            terminal: None,
+        };
+        let generation = Arc::new(AtomicU64::new(0));
+        let queue_drops = Arc::new(AtomicU64::new(0));
+        let connections = ["primary", "standby", "redundant-a", "redundant-b"].map(str::to_owned);
+        let standby = Arc::new(standby::Route::new("standby".to_owned()));
+        let (routes, mut receiver) = StationRoute::for_station(
+            connections.iter(),
+            StationContinuity {
+                generation: generation.clone(),
+                selected_connection: "primary".to_owned(),
+                standby: Some(standby.clone()),
+            },
+            queue_drops.clone(),
+            1,
+            false,
+        );
+        let routes: BTreeMap<_, _> = routes
+            .into_iter()
+            .map(|(connection, route)| (connection, BTreeMap::from([("XF_A".to_owned(), route)])))
+            .collect();
+        let send = |connection| {
+            dispatch(
+                connection,
+                None,
+                &capture("XF_A"),
+                &storage,
+                &routes[connection],
+                &clock,
+                &journal,
+            );
+        };
+        for connection in ["redundant-a", "redundant-b", "standby", "primary"] {
+            send(connection);
+        }
+        for connection in &connections {
+            let (ack, _) = oneshot::channel();
+            routes[connection]["XF_A"]
+                .sender
+                .try_send(StationMessage::GrantDrained(ack))?;
+        }
+
+        assert_eq!(generation.load(Ordering::Acquire), 0);
+        assert_eq!(standby.state()?.standby_generation, 0);
+        assert_eq!(queue_drops.load(Ordering::Acquire), 1);
+        for connection in ["redundant-a", "standby", "primary"] {
+            let StationMessage::Delivery(delivery, slot) = receiver.try_recv()? else {
+                anyhow::bail!("missing queued delivery");
+            };
+            assert_eq!(delivery.connection, connection);
+            assert_eq!(delivery.generation, 0);
+            drop(slot);
+        }
+        send("primary");
+        for _ in &connections {
+            assert!(matches!(
+                receiver.try_recv()?,
+                StationMessage::GrantDrained(_)
+            ));
+        }
+        let StationMessage::Delivery(delivery, _) = receiver.try_recv()? else {
+            anyhow::bail!("missing primary delivery after grant barriers");
+        };
+        assert_eq!(delivery.connection, "primary");
+        assert_eq!(delivery.generation, 0);
+        assert!(receiver.try_recv().is_err());
+        let refused: Vec<_> = rows
+            .try_iter()
+            .filter_map(|row| match row {
+                JournalWork::Event { value, .. }
+                    if value["record_type"] == "station_dispatch_withheld" =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0]["connection"], "redundant-b");
+        assert_eq!(refused[0]["reason"], "station_queue_full");
         assert!(authority.failure().is_none());
         Ok(())
     }

@@ -590,8 +590,16 @@ fn exact_selector_code(code: &str) -> bool {
         .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
-fn development_v4_selector(selector: &str) -> Option<(&str, &str)> {
-    let (location, channel) = selector.strip_suffix(".D")?.split_once('_')?;
+pub(crate) fn development_selector(
+    protocol: SeedLinkProtocol,
+    selector: &str,
+) -> Option<(&str, &str)> {
+    let selector = selector.strip_suffix(".D")?;
+    if protocol == SeedLinkProtocol::V3 {
+        return (selector.len() == 5 && exact_selector_code(selector))
+            .then(|| selector.split_at(2));
+    }
+    let (location, channel) = selector.split_once('_')?;
     ((location.is_empty() || location.len() == 2)
         && channel.len() == 3
         && exact_selector_code(location)
@@ -656,12 +664,13 @@ impl ValidatedSeedLinkProvider {
             }
             let mut selectors = Vec::new();
             for selector in provider.session().subscriptions()[0].selectors() {
-                let (location, channel) = development_v4_selector(selector).ok_or_else(|| {
-                    ConfigError::field(
-                        "regional.station_profiles",
-                        "requires the existing exact location/channel development selectors",
-                    )
-                })?;
+                let (location, channel) = development_selector(SeedLinkProtocol::V4, selector)
+                    .ok_or_else(|| {
+                        ConfigError::field(
+                            "regional.station_profiles",
+                            "requires the existing exact location/channel development selectors",
+                        )
+                    })?;
                 let letters: Vec<_> = channel.chars().map(|c| c.to_string()).collect();
                 let suffix = match format {
                     DevelopmentSeedLinkFormat::MiniSeed2 => "2D",
@@ -756,6 +765,12 @@ impl ValidatedSeedLinkProvider {
 impl ValidatedConfig {
     /// Loads strict TOML and validates every field relevant to this milestone.
     pub fn load(path: &Path, context: &ConfigValidationContext) -> Result<Self, ConfigError> {
+        let bytes = Self::read_toml_bytes(path)?;
+        Self::from_toml_bytes_at_path(&bytes, path, context, false)
+    }
+
+    /// Reads bounded configuration bytes for a caller that authenticates them before parsing.
+    pub fn read_toml_bytes(path: &Path) -> Result<Vec<u8>, ConfigError> {
         let file = File::open(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
@@ -782,7 +797,13 @@ impl ValidatedConfig {
                 path: path.to_path_buf(),
                 source,
             })?;
-        Self::from_toml_bytes_at_path(&bytes, path, context, false)
+        if bytes.len() > MAX_CONFIGURATION_BYTES {
+            return Err(ConfigError::Size {
+                actual: bytes.len(),
+                maximum: MAX_CONFIGURATION_BYTES,
+            });
+        }
+        Ok(bytes)
     }
 
     /// Parses bounded strict TOML bytes without filesystem access.
@@ -983,16 +1004,10 @@ impl ValidatedConfig {
             }
             if let Some(profile) = provider.seedlink() {
                 for selector in profile.session().subscriptions()[0].selectors() {
-                    let valid = match profile.session().protocol() {
-                        SeedLinkProtocol::V3 => selector
-                            .strip_suffix(".D")
-                            .is_some_and(|code| code.len() == 5 && exact_selector_code(code)),
-                        SeedLinkProtocol::V4 => {
-                            development_v4_selector(selector).is_some_and(|(location, _)| {
-                                allow_blank_v4_location || !location.is_empty()
-                            })
-                        }
-                    };
+                    let valid = development_selector(profile.session().protocol(), selector)
+                        .is_some_and(|(location, _)| {
+                            allow_blank_v4_location || !location.is_empty()
+                        });
                     if !valid {
                         return Err(ConfigError::field(
                             "provider.seedlink.selectors",

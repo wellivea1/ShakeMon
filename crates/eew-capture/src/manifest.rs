@@ -312,7 +312,7 @@ fn prepare_capture(record: &RawTransportRecord) -> Result<PreparedCapture, Captu
 pub fn verify_capture_directory(
     storage: &dyn CaptureStorage,
 ) -> Result<Vec<VerifiedCapture>, CaptureError> {
-    verify_capture_directory_with_limit(storage, usize::MAX)
+    verify_capture_directory_bounded(storage, usize::MAX)
 }
 
 /// Verifies a directory only when its manifest count fits the caller's bound.
@@ -322,7 +322,23 @@ pub fn verify_capture_directory_bounded(
     storage: &dyn CaptureStorage,
     max_records: usize,
 ) -> Result<Vec<VerifiedCapture>, CaptureError> {
-    verify_capture_directory_with_limit(storage, max_records)
+    verify_capture_directory_bounded_with_progress(storage, max_records, || {})
+}
+
+/// Verifies a bounded directory and reports each verified record as progress.
+/// The returned records are usable only after all inventory checks succeed.
+pub fn verify_capture_directory_bounded_with_progress(
+    storage: &dyn CaptureStorage,
+    max_records: usize,
+    mut record_verified: impl FnMut(),
+) -> Result<Vec<VerifiedCapture>, CaptureError> {
+    let mut verified = Vec::new();
+    visit_capture_directory(storage, max_records, |record| {
+        verified.push(record);
+        record_verified();
+    })?;
+    verified.sort_by(|left, right| left.receipt().record_id.cmp(&right.receipt().record_id));
+    Ok(verified)
 }
 
 /// Verifies the same bounded directory while retaining only the verified count.
@@ -411,16 +427,6 @@ pub fn verify_capture_directory_count_concurrent_with_progress(
     }
     reject_orphan_chunks(&chunks)?;
     Ok(count)
-}
-
-fn verify_capture_directory_with_limit(
-    storage: &dyn CaptureStorage,
-    max_records: usize,
-) -> Result<Vec<VerifiedCapture>, CaptureError> {
-    let mut verified = Vec::new();
-    visit_capture_directory(storage, max_records, |record| verified.push(record))?;
-    verified.sort_by(|left, right| left.receipt().record_id.cmp(&right.receipt().record_id));
-    Ok(verified)
 }
 
 fn visit_capture_directory(

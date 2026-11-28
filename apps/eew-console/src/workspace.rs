@@ -123,6 +123,10 @@ impl Console {
                 }
             }
             SideTab::Sites => {
+                if self.capture_omits_private_sites() {
+                    theme::note(ui, "Monitored sites are hidden in this capture.");
+                    return;
+                }
                 if ui.button("Open Sites workspace").clicked() {
                     self.view = View::Sites;
                 }

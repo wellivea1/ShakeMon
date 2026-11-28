@@ -316,12 +316,17 @@ pub(crate) struct Publisher {
     pub magnitude_windows: Vec<MagnitudeWaveformWindow>,
     magnitude_samples: usize,
     locations: BTreeMap<(String, ContentHash), GeoPoint>,
-    revisions: BTreeMap<String, u64>,
+    leases: BTreeMap<eew_core::ComponentGroupKey, MotionLease>,
     pending_expiry: BTreeMap<String, ScheduledProduct>,
     session_start: UtcTimestamp,
     evidence_class: String,
     pipeline_sha256: String,
     pub summary: MotionRunSummary,
+}
+
+struct MotionLease {
+    id: String,
+    revision: u64,
 }
 
 impl Publisher {
@@ -389,7 +394,7 @@ impl Publisher {
             magnitude_windows: Vec::new(),
             magnitude_samples: 0,
             locations,
-            revisions: BTreeMap::new(),
+            leases: BTreeMap::new(),
             pending_expiry: BTreeMap::new(),
             session_start: UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos)
                 .map_err(failed)?,
@@ -425,21 +430,33 @@ impl Publisher {
         }
         let motion = self.observer.observe(frame).map_err(failed)?;
         let group = &frame.component_window().summary().group;
-        let mut hash = Sha256::new();
-        hash.update(self.namespace.as_bytes());
-        hash.update(serde_json::to_vec(group).map_err(failed)?);
-        let id = format!(
-            "station-motion.{}",
-            ContentHash::from_bytes(hash.finalize().into()).to_hex()
-        );
-        let revision = self
-            .revisions
-            .get(&id)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| failed("revision exhausted"))?;
-        let available = frame.summary().processing_completed_at_utc;
+        let previous = self.leases.get(group);
+        let (id, revision) = if let Some(lease) =
+            previous.filter(|lease| self.pending_expiry.contains_key(&lease.id))
+        {
+            let revision = lease
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| failed("revision exhausted"))?;
+            (lease.id.clone(), revision)
+        } else {
+            let mut hash = Sha256::new();
+            hash.update(self.namespace.as_bytes());
+            hash.update(serde_json::to_vec(group).map_err(failed)?);
+            if previous.is_some() {
+                // Expiry is terminal. Start a distinct lease at the first
+                // causal availability after expiry, including a tie at expiry.
+                hash.update(b"\0renewed-station-motion\0");
+                hash.update(offset.to_be_bytes());
+            }
+            (
+                format!(
+                    "station-motion.{}",
+                    ContentHash::from_bytes(hash.finalize().into()).to_hex()
+                ),
+                1,
+            )
+        };
         let location = metadata_location(frame, &self.locations);
         let (envelope, value) = native_window(
             frame,
@@ -457,13 +474,9 @@ impl Publisher {
                 available_at: available,
             },
         )?;
-        let available = frame.summary().processing_completed_at_utc;
-        let offset = available
-            .unix_nanos()
-            .checked_sub(self.session_start.unix_nanos())
-            .and_then(|n| u64::try_from(n).ok())
-            .ok_or_else(|| failed("availability before session"))?;
-        let _previous = self.revisions.insert(id, revision);
+        let _previous = self
+            .leases
+            .insert(group.clone(), MotionLease { id, revision });
         self.summary.frames_consumed += 1;
         self.summary.products += 1;
         self.summary.window_products += 1;
@@ -626,7 +639,6 @@ impl Publisher {
         let mut scheduled = Vec::new();
         for id in due {
             if let Some(event) = self.pending_expiry.remove(&id) {
-                let _old = self.revisions.insert(id, event.envelope.revision.get());
                 self.summary.products += 1;
                 if event.envelope.payload_schema_version == STATION_MMI_SCHEMA {
                     if let Some(summary) = self.summary.mmi.as_mut() {

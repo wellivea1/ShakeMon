@@ -291,6 +291,7 @@ fn expected_stream_registry(
     }
     Ok(HistoricalExpectedStreamRegistry {
         schema_version: HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA.to_owned(),
+        maximum_windows_per_record: None,
         streams,
     })
 }
@@ -339,6 +340,7 @@ fn write_session_with_epoch(
     });
 
     let descriptor = HistoricalSession {
+        metadata_parser_identity: None,
         station_motion_development: None,
         system_source_development: None,
         station_processing: None,
@@ -360,6 +362,139 @@ fn write_session_with_epoch(
     let path = scratch.directory.join("session.json");
     fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
     Ok(path)
+}
+
+#[test]
+fn verified_replay_accepts_original_long_records_only_with_an_explicit_bound()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("long-original-record")?;
+    let path = write_session(&scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    let metadata = metadata_document().replace(
+        "<SampleRate>100</SampleRate>",
+        "<SampleRate>20</SampleRate>",
+    );
+    for file in &mut descriptor.files {
+        let bytes = if file.kind == ReferenceKind::StationMetadata {
+            metadata.as_bytes().to_vec()
+        } else {
+            let channel = file
+                .path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .ok_or("channel path")?;
+            let mut waveform = Vec::new();
+            for (minute, second, samples) in [(0, 0, 1_400), (2, 10, 80)] {
+                waveform.extend(encode(
+                    &MseedRecord::new_v3()
+                        .with_nslc(NETWORK, STATION, LOCATION, channel)
+                        .with_start_time(NanoTime {
+                            year: 2017,
+                            day: 10,
+                            hour: 0,
+                            minute,
+                            second,
+                            nanosecond: 0,
+                        })
+                        .with_sample_rate(20.0)
+                        .with_encoding(EncodingFormat::Int32)
+                        .with_samples(Samples::Int(
+                            (0..samples).map(|value| value % 29 - 14).collect(),
+                        )),
+                )?);
+            }
+            waveform
+        };
+        fs::write(&file.path, &bytes)?;
+        file.sha256 = hex(&Sha256::digest(&bytes));
+    }
+    let mut registry = expected_stream_registry(metadata.as_bytes())?;
+    for stream in &mut registry.streams {
+        stream.sample_rate_hz = 20;
+    }
+    descriptor.end_exclusive_unix_nanos = ORIGIN_NANOS + 140_000_000_000;
+    descriptor.schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+    descriptor.station_processing =
+        Some(HistoricalStationProcessing::CompensatedAnchorV5Development);
+    descriptor.station_motion_development = Some(Default::default());
+    descriptor.expected_stream_registry = Some(registry.clone());
+    let run = |session: HistoricalSession| -> Result<_, Box<dyn Error>> {
+        let archive =
+            eew_backend::read_session(&mut eew_backend::historical::verify(session.clone())?)?;
+        let epoch = ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?);
+        Ok(eew_backend::detection::run(
+            service()?.producer(),
+            epoch,
+            &session,
+            &archive,
+        )?)
+    };
+    assert!(
+        run(descriptor.clone())
+            .err()
+            .ok_or("default limit should refuse")?
+            .to_string()
+            .contains("configured maximum is 64")
+    );
+    registry.maximum_windows_per_record = Some(69);
+    descriptor.expected_stream_registry = Some(registry.clone());
+    assert!(
+        run(descriptor.clone())
+            .err()
+            .ok_or("explicit sub-record limit should refuse")?
+            .to_string()
+            .contains("configured maximum is 69")
+    );
+
+    registry.maximum_windows_per_record = Some(70);
+    descriptor.expected_stream_registry = Some(registry.clone());
+    let admitted = run(descriptor.clone())?;
+    assert!(admitted.summary().scientific_path_available);
+    assert_eq!(admitted.summary().records_normalized, 6);
+    assert!(admitted.summary().frames_consumed.unwrap_or(0) > 0);
+    let motion = admitted
+        .summary()
+        .station_motion
+        .as_ref()
+        .ok_or("motion summary")?;
+    assert!(motion.window_products > 0);
+    assert_eq!((motion.pga_available, motion.pgv_available), (0, 0));
+
+    fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;
+    let mut backend = service()?;
+    let epoch = open(&mut backend, &path)?;
+    let epoch = seek_to(&mut backend, &epoch, 105_000_000_000)?;
+    let expired = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|product| product.product_kind == ProductKind::StationGroundMotion)
+        .ok_or("first motion lease")?;
+    assert_eq!(expired.lifecycle, eew_protocol::Lifecycle::Expired);
+    let expired_id = expired.product_id.clone();
+    let epoch = seek_to(&mut backend, &epoch, 137_000_000_000)?;
+    let recovered = backend
+        .store()
+        .products()
+        .into_iter()
+        .find(|product| {
+            product.product_kind == ProductKind::StationGroundMotion
+                && product.lifecycle.is_current()
+        })
+        .ok_or("recovered motion lease")?
+        .clone();
+    assert_ne!(recovered.product_id, expired_id);
+    let epoch = seek_to(&mut backend, &epoch, 105_000_000_000)?;
+    seek_to(&mut backend, &epoch, 137_000_000_000)?;
+    assert!(backend.store().products().contains(&&recovered));
+
+    registry.maximum_windows_per_record = Some(257);
+    descriptor.expected_stream_registry = Some(registry);
+    assert!(matches!(
+        eew_backend::historical::verify(descriptor),
+        Err(eew_backend::historical::SessionError::InvalidMaximumWindowsPerRecord)
+    ));
+    Ok(())
 }
 
 fn permute_descriptor(path: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
@@ -562,6 +697,7 @@ fn write_system_source_session(
     }
     descriptor.expected_stream_registry = Some(HistoricalExpectedStreamRegistry {
         schema_version: HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA.to_owned(),
+        maximum_windows_per_record: None,
         streams,
     });
     fs::write(&path, serde_json::to_vec_pretty(&descriptor)?)?;

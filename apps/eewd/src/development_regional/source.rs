@@ -1,7 +1,7 @@
 //! Finite source and arrival revisions from admitted native station picks.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -13,26 +13,97 @@ use eew_backend::{
     live_station::motion, site::policy::PolicyRule, source::live::Publisher,
     station_motion::MagnitudeWaveformWindow,
 };
+use eew_capture::CaptureStorage;
 use eew_core::{Clock, ClockReading, ComponentGroupRetirement, NormalizedWaveformRecord};
 use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use eew_ingest::SeedLinkStationKey;
-use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind};
+use eew_protocol::{
+    OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind, Sha256Hex,
+    signed::source_fitting_config::{DETACHED_SIGNATURE_BYTES, TrustedSourceFittingKey},
+};
 use serde_json::{Value, json};
 
 use super::{
-    AuthorityClock, SourceSelection, conditional_policy, derived, hash, site_arrivals,
-    source_prediction,
+    AuthorityClock, SourceSelection, conditional_policy, derived, hash, read_bounded,
+    site_arrivals, source_prediction,
 };
 use std::collections::BTreeMap;
 
 const JOURNAL_NAME: &str = "regional-source.journal";
-pub(super) const CONFIG_NAME: &str = "regional-source-config.json";
+const CONFIG_NAME: &str = "regional-source-config.json";
+const SIGNATURE_NAME: &str = "regional-source-config.sig";
 
-pub(super) fn declaration(selection: &SourceSelection, bytes: &[u8]) -> Value {
+/// Caller-supplied detached source signature and independently trusted key.
+pub struct SourceSignature {
+    pub path: PathBuf,
+    pub trusted_key: TrustedSourceFittingKey,
+}
+
+struct VerifiedSignature {
+    original: Vec<u8>,
+    key_sha256: Sha256Hex,
+}
+
+pub(super) struct AdmittedConfiguration {
+    original: Vec<u8>,
+    signature: Option<VerifiedSignature>,
+}
+
+pub(super) fn admit<'a>(
+    selection: Option<&'a SourceSelection>,
+    signature: Option<&SourceSignature>,
+) -> Result<Option<(&'a SourceSelection, AdmittedConfiguration)>> {
+    let Some(selection) = selection else {
+        ensure!(
+            signature.is_none(),
+            "regional source signature requires verified_source"
+        );
+        return Ok(None);
+    };
+    let original = selection.read()?;
+    let signature = signature
+        .map(|signature| -> Result<_> {
+            let detached = read_bounded(&signature.path, DETACHED_SIGNATURE_BYTES)
+                .context("read detached regional source signature")?;
+            signature.trusted_key.verify(&original, &detached)?;
+            let _validated = eew_backend::source::live::decode_configuration(&original)?;
+            Ok(VerifiedSignature {
+                original: detached,
+                key_sha256: signature.trusted_key.identity(),
+            })
+        })
+        .transpose()?;
+    Ok(Some((
+        selection,
+        AdmittedConfiguration {
+            original,
+            signature,
+        },
+    )))
+}
+
+impl AdmittedConfiguration {
+    pub(super) fn retain(&self, storage: &impl CaptureStorage) -> Result<()> {
+        storage.write_immutable(CONFIG_NAME, &self.original)?;
+        if let Some(signature) = &self.signature {
+            storage.write_immutable(SIGNATURE_NAME, &signature.original)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn declaration(selection: &SourceSelection, config: &AdmittedConfiguration) -> Value {
     let mut value = derived::declaration(JOURNAL_NAME);
     value["authority"] = json!(selection.authority);
-    value["original_config_sha256"] = json!(hash(bytes));
+    value["original_config_sha256"] = json!(hash(&config.original));
     value["original_config"] = json!(CONFIG_NAME);
+    if let Some(signature) = &config.signature {
+        value["authentication"] = json!({
+            "signature": SIGNATURE_NAME,
+            "signature_sha256": hash(&signature.original),
+            "signer_sha256": signature.key_sha256,
+        });
+    }
     value["input"] = json!(
         "verified selected station epochs and original candidate and pick revisions admitted to the ordered station journal"
     );
@@ -176,7 +247,7 @@ pub(super) fn start(
     minimum_free_bytes: u64,
     mut producer: ProducerIdentity,
     selection: &SourceSelection,
-    bytes: &[u8],
+    config: &AdmittedConfiguration,
     started: ClockReading,
     bindings: crate::regional_station::DetectorBindings,
     station_scoped: bool,
@@ -185,7 +256,8 @@ pub(super) fn start(
     prediction: Option<source_prediction::Configuration>,
     policy: Option<conditional_policy::Configuration>,
 ) -> Result<Run> {
-    let mut header = json!({"selection":declaration(selection, bytes)});
+    let bytes = &config.original;
+    let mut header = json!({"selection":declaration(selection, config)});
     let publisher = if station_scoped {
         header["station_detector_configurations"] =
             json!(crate::regional_station::station_detector_pins(&bindings));
@@ -430,5 +502,92 @@ impl derived::Track for Source {
             summary["input_availability_refusals"] = json!(refusals);
         }
         summary
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use eew_capture::FilesystemCaptureStorage;
+    use eew_protocol::BuildIdentity;
+
+    #[test]
+    fn admitted_regional_source_retains_verified_bytes_and_the_same_model_identity() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("source.json");
+        let detached_path = temp.path().join("source.sig");
+        let original = include_bytes!("../../../../tests/fixtures/source-fitting-config.json");
+        let detached =
+            include_bytes!("../../../../tests/fixtures/regional-source-fitting.signature.bin");
+        // The checked signature uses the public RFC 8032 TEST 1 key.
+        let key = TrustedSourceFittingKey::from_hex(
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        )?;
+        let signer_id = key.identity();
+        std::fs::write(&input, original)?;
+        std::fs::write(&detached_path, detached)?;
+        let source_sha256 = hash(original);
+        let selection: SourceSelection = serde_json::from_value(json!({
+            "path":input, "sha256":source_sha256, "authority":"authored-regional-source",
+        }))?;
+        let proof = SourceSignature {
+            path: detached_path.clone(),
+            trusted_key: key,
+        };
+        let (_, unsigned) = admit(Some(&selection), None)?.context("digest-pinned source")?;
+        let (selection, signed) =
+            admit(Some(&selection), Some(&proof))?.context("signed source")?;
+        assert!(
+            declaration(selection, &unsigned)
+                .get("authentication")
+                .is_none()
+        );
+        assert_eq!(
+            declaration(selection, &signed)["authentication"],
+            json!({
+                "signature": SIGNATURE_NAME, "signature_sha256": hash(detached), "signer_sha256": signer_id,
+            })
+        );
+
+        std::fs::write(&input, b"changed after admission")?;
+        std::fs::write(&detached_path, b"changed after admission")?;
+        let storage = FilesystemCaptureStorage::new(temp.path().join("retained"))?;
+        signed.retain(&storage)?;
+        assert_eq!(storage.read(CONFIG_NAME)?, original.as_slice());
+        assert_eq!(storage.read(SIGNATURE_NAME)?, detached.as_slice());
+
+        let producer = ProducerIdentity {
+            component: "authored.regional.source".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build_id", "authored.regional.source")?,
+                commit_sha: "0".repeat(40),
+                version: "0.1.0".to_owned(),
+                target: "authored-test".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: Sha256Hex::parse(&source_sha256).map_err(anyhow::Error::msg)?,
+        };
+        let start = UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?;
+        let create = |configuration: &AdmittedConfiguration| {
+            Publisher::new_regional(
+                &producer,
+                &configuration.original,
+                &selection.authority,
+                start,
+            )
+        };
+        let verified = create(&signed)?;
+        let baseline = create(&unsigned)?;
+        assert_eq!(verified.original_config(), original.as_slice());
+        assert_eq!(verified.summary.original_config_sha256, source_sha256);
+        assert_eq!(
+            verified.summary.config.source.fitting.model,
+            baseline.summary.config.source.fitting.model
+        );
+        assert_eq!(
+            verified.summary.configuration_sha256,
+            baseline.summary.configuration_sha256
+        );
+        Ok(())
     }
 }

@@ -24,8 +24,12 @@ use std::{
 
 use eew_backend::{
     DEFAULT_MAX_FRAME_BYTES, client_hello,
-    decision::{DECISION_VIEW_SCHEMA, regional_decision_declaration},
-    read_frame, write_frame,
+    decision::{
+        DECISION_VIEW_SCHEMA, REGIONAL_DECISION_HEARTBEAT_INTERVAL, regional_decision_declaration,
+    },
+    read_frame,
+    session::HANDSHAKE_TIMEOUT,
+    write_frame,
 };
 use eew_protocol::signed::{
     ReceiveClock, SignedMessage, SignedReceiver, SignedSessionRequest, TrustedBackendKey,
@@ -36,7 +40,7 @@ use eew_protocol::{
     ClockState, Command, CommandArguments, CommandResult, CommandStatus, CommandType,
     DeleteMonitoredSite, Limits, LogicalMessage, MessageTransitTiming, MonitoredSiteDraft,
     OpaqueId, PROTOCOL_VERSION, ProductEnvelope, ProductKind, ProtocolTimestamp, Recovery,
-    ReducerState, ReplaceMonitoredSite, Sequence, Sha256Hex,
+    ReducerState, ReplaceMonitoredSite, Sequence, Sha256Hex, Snapshot,
 };
 use tokio::io::AsyncRead;
 
@@ -46,6 +50,10 @@ pub(crate) mod delivery;
 mod queue;
 /// Decoded backend frames waiting for the connection worker.
 const INCOMING_CAPACITY: usize = 8;
+// The interval is two seconds and a local writer can wait up to five more.
+// Allow the next publication that interval plus bounded write time and slack.
+const REGIONAL_HEARTBEAT_DEADLINE: Duration =
+    REGIONAL_DECISION_HEARTBEAT_INTERVAL.saturating_mul(4);
 /// Requests drained per pass, so a resize storm cannot starve backend replies.
 const REQUEST_BURST: usize = 16;
 /// Completed answers retained for UI workflows waiting on an explicit mutation.
@@ -530,25 +538,33 @@ async fn session(
         .push(DECISION_VIEW_SCHEMA.to_owned());
     let authentication_clock = Arc::new(AuthenticationClock::new());
     let mut receiver = None;
-    if let Some(keys) = keys {
-        let request = SignedSessionRequest::new(hello).map_err(|e| e.to_string())?;
-        receiver = Some(
-            SignedReceiver::new(keys, request.session_nonce, DEFAULT_MAX_FRAME_BYTES)
-                .map_err(|e| e.to_string())?,
-        );
-        write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES)
+    let exchange = async {
+        if let Some(keys) = keys {
+            let request = SignedSessionRequest::new(hello).map_err(|e| e.to_string())?;
+            receiver = Some(
+                SignedReceiver::new(keys, request.session_nonce, DEFAULT_MAX_FRAME_BYTES)
+                    .map_err(|e| e.to_string())?,
+            );
+            write_frame(&mut stream, &request, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else {
+            write_frame(
+                &mut stream,
+                &LogicalMessage::ClientHello(Box::new(hello)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
             .await
             .map_err(|e| e.to_string())?;
-    } else {
-        write_frame(
-            &mut stream,
-            &LogicalMessage::ClientHello(Box::new(hello)),
-            DEFAULT_MAX_FRAME_BYTES,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    let server = read_authenticated(&mut stream, &mut receiver, &authentication_clock).await?;
+        }
+        read_authenticated(&mut stream, &mut receiver, &authentication_clock).await
+    };
+    let server = tokio::select! {
+        () = requests.closed() => return Err("the console closed the connection".to_owned()),
+        result = tokio::time::timeout(HANDSHAKE_TIMEOUT, exchange) => {
+            result.map_err(|_| "timed out waiting for the backend hello".to_owned())??
+        }
+    };
     let (service_instance_id, mut stream_epoch, regional_declaration) = match server.message {
         LogicalMessage::ServerHello(hello) => {
             hello.validate().map_err(|error| error.to_string())?;
@@ -596,6 +612,8 @@ async fn session(
         receiver,
         Arc::clone(&authentication_clock),
     ));
+    let mut regional_deadline =
+        regional_declaration.map(|_| tokio::time::Instant::now() + REGIONAL_HEARTBEAT_DEADLINE);
 
     // A request taken from the wait below, to be written on the next pass.
     let mut pending: Option<QueuedRequest> = None;
@@ -663,6 +681,9 @@ async fn session(
         // happening.
         let message = tokio::select! {
             () = requests.closed() => break Err("the console closed the request queue".to_owned()),
+            () = tokio::time::sleep_until(regional_deadline.unwrap_or_else(tokio::time::Instant::now)), if regional_deadline.is_some() => {
+                break Err("timed out waiting for the signed regional decision heartbeat".to_owned());
+            }
             message = incoming_rx.recv() => match message {
                 Some(Ok(message)) => message,
                 Some(Err(error)) => break Err(error),
@@ -707,10 +728,13 @@ async fn session(
         ) {
             break Err(error);
         }
-        if regional_declaration.is_some()
-            && !view.lock().is_ok_and(|view| view.connection.is_current())
-        {
-            break Err("The regional decision stream requires a fresh signed snapshot.".to_owned());
+        if regional_deadline.is_some() {
+            if !view.lock().is_ok_and(|view| view.connection.is_current()) {
+                break Err(
+                    "The regional decision stream requires a fresh signed snapshot.".to_owned(),
+                );
+            }
+            regional_deadline = Some(tokio::time::Instant::now() + REGIONAL_HEARTBEAT_DEADLINE);
         }
         if let Ok(mut view) = view.lock() {
             let view = Arc::make_mut(&mut view);
@@ -897,6 +921,7 @@ fn apply_message(
 ) -> Result<(), String> {
     match message {
         LogicalMessage::Snapshot(snapshot) => {
+            validate_snapshot_continuity(&snapshot, service_instance_id, view)?;
             let qualification = snapshot.qualification.clone();
             let mode = snapshot.mode;
             let epoch = snapshot.stream_epoch.as_str().to_owned();
@@ -1053,6 +1078,48 @@ fn apply_message(
         | LogicalMessage::Command(_) => {
             return Err("the backend sent a message only a client may send".to_owned());
         }
+    }
+    Ok(())
+}
+
+fn validate_snapshot_continuity(
+    snapshot: &Snapshot,
+    service: &OpaqueId,
+    view: &SharedView,
+) -> Result<(), String> {
+    if snapshot.service_instance_id != *service {
+        return Err("a snapshot came from a different service instance".to_owned());
+    }
+    // The reconnect reducer starts empty, but the console still holds its last
+    // validated cut. Publication clocks and message identities may change.
+    let prior = view
+        .lock()
+        .map(|view| Arc::clone(&view))
+        .map_err(|_| "the current console view is unavailable".to_owned())?;
+    if prior.service_instance_id.as_deref() != Some(service.as_str())
+        || prior.stream_epoch.as_deref() != Some(snapshot.stream_epoch.as_str())
+    {
+        return Ok(());
+    }
+    let sequence = snapshot.sequence.get();
+    let same_products = || {
+        // The reducer publishes products in identity order. Snapshot senders
+        // may serialize the same set in a different order.
+        snapshot.products.len() == prior.products.len()
+            && snapshot.products.iter().all(|product| {
+                prior
+                    .products
+                    .binary_search_by(|old| old.product_id.cmp(&product.product_id))
+                    .ok()
+                    .and_then(|index| prior.products.get(index))
+                    == Some(product)
+            })
+    };
+    if sequence < prior.sequence || (sequence == prior.sequence && !same_products()) {
+        return Err(
+            "a snapshot conflicts with the last observed cut for this service and stream"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -1434,6 +1501,76 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_does_not_replace_expired_decision_with_an_old_same_stream_view() {
+        use crate::projection::{
+            Projected, decision_envelopes_for_tests, expired_decision_envelopes_for_tests,
+        };
+        use eew_core::DecisionLifecycleState;
+        use eew_protocol::ClientReducer;
+
+        let service = OpaqueId::new("test", "service.decision").expect("valid ID");
+        let stream = OpaqueId::new("test", "epoch.decision").expect("valid epoch");
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let apply = |snapshot, reducer: &mut ClientReducer| {
+            apply_message(
+                LogicalMessage::Snapshot(Box::new(snapshot)),
+                reducer,
+                &view,
+                &service,
+            )
+        };
+        let observed = || {
+            let view = view.lock().expect("shared client view");
+            let projected = Projected::from_envelopes(&view.products);
+            (
+                projected.decision_views()[0].records[0].clone(),
+                view.connection.clone(),
+            )
+        };
+        let mut old = snapshot(&service, &stream);
+        old.sequence = Sequence::new(1);
+        old.products = decision_envelopes_for_tests(None);
+        let mut terminal = snapshot(&service, &stream);
+        terminal.sequence = Sequence::new(2);
+        terminal.products = expired_decision_envelopes_for_tests(None);
+        let mut initial = ClientReducer::new(client_limits());
+        apply(old.clone(), &mut initial).expect("initial acknowledged decision");
+        let (issued, connection) = observed();
+        assert_eq!(issued.state, DecisionLifecycleState::Active);
+        assert!(connection.is_current());
+        apply(terminal.clone(), &mut initial).expect("terminal cut");
+        let (expired, connection) = observed();
+        assert_eq!(expired.identity.decision_id, issued.identity.decision_id);
+        assert_eq!(expired.state, DecisionLifecycleState::Expired);
+        assert!(connection.is_current());
+        record_session_loss(&view, "authored disconnect".to_owned());
+
+        let mut reconnect = ClientReducer::new(client_limits());
+        assert!(apply(old.clone(), &mut reconnect).is_err());
+        let mut conflicting = old.clone();
+        conflicting.sequence = terminal.sequence;
+        assert!(apply(conflicting, &mut reconnect).is_err());
+        let mut mislabeled = old.clone();
+        mislabeled.service_instance_id = OpaqueId::new("test", "service.other").expect("other ID");
+        assert!(apply(mislabeled, &mut reconnect).is_err());
+        let (last, connection) = observed();
+        assert_eq!(last, expired);
+        assert!(!connection.is_current());
+
+        terminal.backend_publication = Some(publication(20));
+        apply(terminal, &mut reconnect).expect("same terminal cut can reconnect");
+        let (restored, connection) = observed();
+        assert_eq!(restored, expired);
+        assert!(connection.is_current());
+
+        old.stream_epoch = OpaqueId::new("test", "epoch.reopened").expect("fresh epoch");
+        apply(old, &mut reconnect).expect("a new epoch owns its own sequence");
+        let (new_scope, connection) = observed();
+        assert_eq!(new_scope, issued);
+        assert!(connection.is_current());
+    }
+
+    #[test]
     fn regional_reconnect_validates_declaration_and_retains_the_last_cut() {
         let products = crate::projection::decision_envelopes_for_tests(Some("upstream_closed"));
         let declaration = products[0].producer.configuration_sha256;
@@ -1491,9 +1628,91 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    fn local_test_listener(
+        directory: &std::path::Path,
+    ) -> (String, tokio::net::windows::named_pipe::NamedPipeServer) {
+        let endpoint = format!(
+            r"\\.\pipe\eew-console-test-{}-{}",
+            std::process::id(),
+            directory.file_name().expect("temp name").to_string_lossy()
+        );
+        let listener = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&endpoint)
+            .expect("local listener");
+        (endpoint, listener)
+    }
+
+    #[cfg(unix)]
+    fn local_test_listener(directory: &std::path::Path) -> (String, tokio::net::UnixListener) {
+        let socket = directory.join("decision.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("local listener");
+        (socket.to_string_lossy().into_owned(), listener)
+    }
+
     #[tokio::test]
-    async fn signed_regional_session_adopts_final_state_and_keeps_commands_local() {
-        use super::{QueuedRequest, Wake, now_timestamp, queue, session};
+    async fn silent_local_peer_cannot_leave_console_hello_pending_forever() {
+        use super::{Wake, queue, session};
+        use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame};
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+
+        let directory = tempfile::tempdir().expect("local endpoint directory");
+        let (endpoint, listener) = local_test_listener(directory.path());
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let (_commands, mut requests) = queue::channel(Arc::clone(&view));
+        let wake = Wake::new(egui::Context::default());
+        let waiting = session(
+            &endpoint,
+            &view,
+            &mut requests,
+            "console.silent.test",
+            &wake,
+            None,
+        );
+        let peer = async {
+            #[cfg(windows)]
+            let mut wire = {
+                listener.connect().await.expect("connect");
+                listener
+            };
+            #[cfg(unix)]
+            let (mut wire, _) = listener.accept().await.expect("connect");
+            let message: LogicalMessage = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .expect("client hello sent to the silent peer");
+            assert!(matches!(message, LogicalMessage::ClientHello(_)));
+            let mut next = [0u8; 1];
+            let read = wire.read(&mut next).await;
+            assert!(
+                matches!(read, Ok(0))
+                    || read
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe),
+                "expected the client to close the silent connection: {read:?}"
+            );
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(waiting, peer)
+        })
+        .await
+        .expect("the initial client attempt must end on its own deadline");
+        let error = result.expect_err("silent peer must report a hello timeout");
+        assert!(error.contains("waiting for the backend hello"), "{error}");
+        record_session_loss(&view, error.clone());
+        let view = view.lock().expect("view");
+        assert!(matches!(view.connection, Connection::Disconnected { .. }));
+        assert_eq!(view.last_command_error.as_deref(), Some(error.as_str()));
+    }
+
+    #[tokio::test]
+    async fn signed_regional_reader_renews_on_heartbeat_and_disconnects_on_silence() {
+        use super::{
+            QueuedRequest, REGIONAL_DECISION_HEARTBEAT_INTERVAL, REGIONAL_HEARTBEAT_DEADLINE, Wake,
+            now_timestamp, queue, session,
+        };
         use eew_backend::{
             DEFAULT_MAX_FRAME_BYTES, decision::DECISION_VIEW_SCHEMA, read_frame, write_frame,
         };
@@ -1505,32 +1724,10 @@ mod tests {
         };
         use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
         use std::time::Duration;
+        use tokio::io::AsyncReadExt;
 
         let directory = tempfile::tempdir().expect("local endpoint directory");
-        #[cfg(windows)]
-        let (endpoint, listener) = {
-            let endpoint = format!(
-                r"\\.\pipe\eew-console-regional-{}-{}",
-                std::process::id(),
-                directory
-                    .path()
-                    .file_name()
-                    .expect("temp name")
-                    .to_string_lossy()
-            );
-            let listener = tokio::net::windows::named_pipe::ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&endpoint)
-                .expect("local listener");
-            (endpoint, listener)
-        };
-        #[cfg(unix)]
-        let (endpoint, listener) = {
-            let socket = directory.path().join("decision.sock");
-            let listener = tokio::net::UnixListener::bind(&socket).expect("local listener");
-            (socket.to_string_lossy().into_owned(), listener)
-        };
+        let (endpoint, listener) = local_test_listener(directory.path());
 
         let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("test key");
         let signer = DevelopmentSigner::from_pkcs8(key.as_ref()).expect("signer");
@@ -1539,7 +1736,7 @@ mod tests {
         let (commands, mut requests) = queue::channel(view.clone());
         let wake = Wake::new(egui::Context::default());
         let products = tokio::task::spawn_blocking(|| {
-            crate::projection::decision_envelopes_for_tests(Some("upstream_closed"))
+            crate::projection::expired_decision_envelopes_for_tests(Some("upstream_closed"))
         })
         .await
         .expect("decision fixture");
@@ -1596,8 +1793,8 @@ mod tests {
                 direction: HelloDirection::ServerToClient,
                 message_id: OpaqueId::new("test", "relay.hello").expect("message"),
                 generated_utc: at,
-                service_instance_id: service,
-                stream_epoch: epoch,
+                service_instance_id: service.clone(),
+                stream_epoch: epoch.clone(),
                 mode: snapshot.mode,
                 build: console_build(),
                 selected_protocol_version: PROTOCOL_VERSION.to_owned(),
@@ -1655,13 +1852,92 @@ mod tests {
                 .await
                 .is_err()
             );
+
+            tokio::time::sleep(REGIONAL_DECISION_HEARTBEAT_INTERVAL).await;
+            let at = now_timestamp().expect("heartbeat host time");
+            let message_id = OpaqueId::new("test", "relay.heartbeat").expect("message ID");
+            let heartbeat = LogicalMessage::Delta(Box::new(Delta {
+                schema_version: DELTA_SCHEMA.to_owned(),
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                message_id: message_id.clone(),
+                generated_utc: at,
+                backend_publication: Some(BackendPublication::host_unqualified(
+                    at,
+                    MonotonicTimestamp::from_nanos(2),
+                )),
+                service_instance_id: service,
+                stream_epoch: epoch,
+                previous_sequence: Sequence::new(2),
+                sequence: Sequence::new(2),
+                clock: ClockState {
+                    observed_at_utc: at,
+                    replay_position_ns: None,
+                    ..clock(ClockRunState::Paused, 0, 0)
+                },
+                coalesced: false,
+                coalesced_from_sequence: None,
+                changes: Vec::new(),
+            }));
+            let signed = sender
+                .sign(&heartbeat, at, DEFAULT_MAX_FRAME_BYTES)
+                .expect("sign the heartbeat");
+            write_frame(&mut wire, &signed, maximum)
+                .await
+                .expect("heartbeat");
+            loop {
+                if view
+                    .lock()
+                    .expect("view")
+                    .latest_message_transit
+                    .as_ref()
+                    .is_some_and(|timing| timing.message_id == message_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(
+                REGIONAL_HEARTBEAT_DEADLINE - REGIONAL_DECISION_HEARTBEAT_INTERVAL / 2,
+            )
+            .await;
+            assert!(view.lock().expect("view").connection.is_current());
+            let mut next = [0u8; 1];
+            let read = wire.read(&mut next).await;
+            assert!(
+                matches!(read, Ok(0))
+                    || read
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe),
+                "silence must end this connection: {read:?}"
+            );
             drop(commands);
         };
-        let (result, ()) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(engine, peer) })
-                .await
-                .expect("bounded signed session");
-        assert!(result.is_err());
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(14), async {
+            tokio::join!(engine, peer)
+        })
+        .await
+        .expect("bounded signed session");
+        let error = result.expect_err("silent signed stream must time out");
+        assert!(error.contains("regional decision heartbeat"), "{error}");
+        let before_loss = Arc::clone(&view.lock().expect("view").products);
+        record_session_loss(&view, error);
+        let view = view.lock().expect("view");
+        assert!(!view.connection.is_current());
+        assert_eq!(
+            view.last_command_error.as_deref(),
+            Some("Signed regional decision observation is read-only.")
+        );
+        assert_eq!(view.sequence, 2);
+        assert_eq!(
+            view.products[0].status_reason.as_deref(),
+            Some("upstream_closed")
+        );
+        assert!(Arc::ptr_eq(&view.products, &before_loss));
+        let inspection = crate::projection::Projected::from_backend(&view, Instant::now());
+        assert_eq!(
+            inspection.decision_views()[0].records[0].state,
+            eew_core::DecisionLifecycleState::Expired
+        );
     }
 
     #[test]

@@ -676,7 +676,7 @@ pub struct ReplaySchedule {
     fault_plan_sha256: Option<String>,
     replay_evidence_class: EvidenceClass,
     captures: Vec<ReplayCaptureReference>,
-    planned: Vec<PlannedDelivery>,
+    planned: Vec<ReplayEmission>,
 }
 
 impl ReplaySchedule {
@@ -867,19 +867,11 @@ impl ReplaySession {
                 .ok_or(ReplayError::LedgerIntegrity {
                     reason: "replay cursor exceeded planned deliveries",
                 })?;
-        let emission = ReplayEmission {
-            decision: planned.decision.clone(),
-            record: if planned.decision.action == ReplayAction::Deliver {
-                Some(planned.record.clone())
-            } else {
-                None
-            },
-        };
         self.emitted.push(planned.decision.clone());
         self.cursor = self.cursor.checked_add(1).ok_or(ReplayError::Arithmetic {
             operation: "advance replay cursor",
         })?;
-        Ok(emission)
+        Ok(planned.clone())
     }
 }
 
@@ -1057,12 +1049,29 @@ fn plan_verified_captures(
             maximum: MAX_REPLAY_DECISIONS,
         });
     }
-    for (index, item) in planned.iter_mut().enumerate() {
-        item.decision.decision_ordinal =
-            u64::try_from(index).map_err(|_| ReplayError::Arithmetic {
-                operation: "convert final decision ordinal",
-            })?;
-        item.decision.decision_id = decision_id(&replay_id, &item.decision)?;
+    let mut emissions = Vec::with_capacity(planned.len());
+    for (index, input) in planned.into_iter().enumerate() {
+        let PlannedDelivery {
+            mut decision,
+            record,
+            ..
+        } = input;
+        decision.decision_ordinal = u64::try_from(index).map_err(|_| ReplayError::Arithmetic {
+            operation: "convert final decision ordinal",
+        })?;
+        decision.decision_id = decision_id(&replay_id, &decision)?;
+        let record = match decision.action {
+            ReplayAction::Drop => None,
+            ReplayAction::Deliver
+                if record.metadata().evidence_class() == decision.output_evidence_class =>
+            {
+                Some(record)
+            }
+            ReplayAction::Deliver => {
+                Some(rebuild_output_record(&decision, record.payload().to_vec())?)
+            }
+        };
+        emissions.push(ReplayEmission { decision, record });
     }
 
     Ok(ReplaySchedule {
@@ -1073,7 +1082,7 @@ fn plan_verified_captures(
         fault_plan_sha256,
         replay_evidence_class,
         captures,
-        planned,
+        planned: emissions,
     })
 }
 

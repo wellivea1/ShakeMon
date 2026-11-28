@@ -256,7 +256,10 @@ impl Publisher {
             .first()
             .copied()
             .filter(|first| classes.iter().all(|c| c == first))
-            .unwrap_or(eew_domain::EvidenceClass::ComponentOnly);
+            .unwrap_or(eew_domain::EvidenceClass::ComponentOnly)
+            // This development publisher also runs on authored replay clocks.
+            // Original input classes describe the capture, not its reprocessing.
+            .for_historical_replay();
         let evidence = serde_json::to_value(evidence)
             .map_err(bad)?
             .as_str()

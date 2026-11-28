@@ -21,6 +21,7 @@ use anyhow::{Context, Result};
 use eew_backend::{BackendService, execution::ExecutionHandle, session::serve_owned};
 use eew_protocol::{
     BuildIdentity, Limits, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
+    signed::{direct_nowcast_config, source_fitting_config},
 };
 use eewd::current_binary_hash;
 use sha2::{Digest, Sha256};
@@ -55,7 +56,7 @@ pub fn default_endpoint() -> io::Result<String> {
 /// not be built. A client-side failure ends that session and is not an error
 /// here: the daemon is expected to outlive whatever connects to it.
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
+pub(super) async fn run(
     endpoint: String,
     service_instance_id: Option<String>,
     site_registry_path: Option<PathBuf>,
@@ -67,8 +68,8 @@ pub async fn run(
     development_replay_checkpoint: Option<PathBuf>,
     development_live_shadow: Option<eew_core::ValidatedConfig>,
     development_station_motion: bool,
-    development_direct_nowcast: Option<PathBuf>,
-    development_source: Option<PathBuf>,
+    development_direct_nowcast: Option<ScientificJsonInput>,
+    development_source: Option<ScientificJsonInput>,
 ) -> Result<()> {
     anyhow::ensure!(
         !development_station_motion || development_live_shadow.is_some(),
@@ -79,17 +80,15 @@ pub async fn run(
             || (development_station_motion && development_live_shadow.is_some()),
         "direct nowcast requires the explicit independent live station motion owner"
     );
-    let nowcast_bytes = development_direct_nowcast
-        .as_deref()
-        .map(load_live_consumer_config)
+    let direct_nowcast = development_direct_nowcast
+        .map(|input| input.load(ScientificJsonKind::DirectNowcast))
         .transpose()?;
     anyhow::ensure!(
         development_source.is_none() || development_live_shadow.is_some(),
         "development source requires the explicit finite live-shadow owner"
     );
-    let source_bytes = development_source
-        .as_deref()
-        .map(load_live_consumer_config)
+    let source_fitting = development_source
+        .map(|input| input.load(ScientificJsonKind::SourceFitting))
         .transpose()?;
     anyhow::ensure!(
         development_live_shadow.is_none()
@@ -241,11 +240,11 @@ pub async fn run(
         if development_station_motion {
             station.enable_motion(&runtime_identity("live-motion"))?;
         }
-        if let Some(bytes) = &nowcast_bytes {
-            station.enable_direct_nowcast(bytes)?;
+        if let Some(nowcast) = direct_nowcast {
+            nowcast.enable(&mut station)?;
         }
-        if let Some(bytes) = &source_bytes {
-            station.enable_source(bytes, &runtime_identity("live-source"))?;
+        if let Some(source) = source_fitting {
+            source.enable(&mut station)?;
         }
         let receiver = station.connect_live_view(
             eew_backend::live_station::view::InputMode::DevelopmentProvider,
@@ -369,14 +368,107 @@ async fn serve_clients(
     }
 }
 
-fn load_live_consumer_config(path: &std::path::Path) -> Result<Vec<u8>> {
+pub(super) struct ScientificJsonInput {
+    pub(super) configuration: PathBuf,
+    pub(super) signature: Option<PathBuf>,
+    pub(super) public_key: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ScientificJsonKind {
+    DirectNowcast,
+    SourceFitting,
+}
+
+struct LoadedScientificJson {
+    kind: ScientificJsonKind,
+    original: Vec<u8>,
+    authenticated: Option<(Sha256Hex, Sha256Hex)>,
+}
+
+impl ScientificJsonInput {
+    fn load(self, kind: ScientificJsonKind) -> Result<LoadedScientificJson> {
+        let maximum = match kind {
+            ScientificJsonKind::DirectNowcast => {
+                eew_backend::live_station::nowcast::MAX_CONFIG_BYTES
+            }
+            ScientificJsonKind::SourceFitting => eew_backend::source::live::MAX_CONFIG_BYTES,
+        };
+        let original = load_live_consumer_config(&self.configuration, maximum)?;
+        let authenticated = match (self.signature, self.public_key) {
+            (None, None) => None,
+            (Some(signature), Some(public_key)) => {
+                Some(kind.verify(&original, &signature, &public_key)?)
+            }
+            _ => {
+                anyhow::bail!(
+                    "a detached scientific configuration signature requires its pinned public key"
+                )
+            }
+        };
+        Ok(LoadedScientificJson {
+            kind,
+            original,
+            authenticated,
+        })
+    }
+}
+
+impl ScientificJsonKind {
+    fn verify(
+        self,
+        original: &[u8],
+        signature: &std::path::Path,
+        public_key: &str,
+    ) -> Result<(Sha256Hex, Sha256Hex)> {
+        match self {
+            Self::DirectNowcast => {
+                let key = direct_nowcast_config::TrustedDirectNowcastKey::from_hex(public_key)?;
+                let detached = crate::read_detached_signature(
+                    signature,
+                    direct_nowcast_config::DETACHED_SIGNATURE_BYTES,
+                )?;
+                Ok((key.verify(original, &detached)?, key.identity()))
+            }
+            Self::SourceFitting => {
+                let key = source_fitting_config::TrustedSourceFittingKey::from_hex(public_key)?;
+                let detached = crate::read_detached_signature(
+                    signature,
+                    source_fitting_config::DETACHED_SIGNATURE_BYTES,
+                )?;
+                Ok((key.verify(original, &detached)?, key.identity()))
+            }
+        }
+    }
+}
+
+impl LoadedScientificJson {
+    fn enable(self, station: &mut eewd::development_station::Owner) -> Result<()> {
+        let message = match self.kind {
+            ScientificJsonKind::DirectNowcast => {
+                station.enable_direct_nowcast(&self.original)?;
+                "authenticated and admitted direct-nowcast JSON"
+            }
+            ScientificJsonKind::SourceFitting => {
+                station.enable_source(&self.original, &runtime_identity("live-source"))?;
+                "authenticated and admitted source-fitting JSON"
+            }
+        };
+        if let Some((configuration_sha256, signer_sha256)) = self.authenticated {
+            tracing::info!(%configuration_sha256, %signer_sha256, "{message}");
+        }
+        Ok(())
+    }
+}
+
+fn load_live_consumer_config(path: &std::path::Path, maximum: usize) -> Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path).context("open live scientific consumer configuration")?;
     let mut bytes = Vec::new();
-    file.take(eew_backend::live_station::nowcast::MAX_CONFIG_BYTES as u64 + 1)
+    file.take(u64::try_from(maximum)? + 1)
         .read_to_end(&mut bytes)?;
     anyhow::ensure!(
-        bytes.len() <= eew_backend::live_station::nowcast::MAX_CONFIG_BYTES,
+        bytes.len() <= maximum,
         "live scientific consumer configuration exceeds byte capacity"
     );
     Ok(bytes)
@@ -630,6 +722,7 @@ mod endpoint_tests;
 #[cfg(test)]
 mod tests {
     use super::{LIMITS, build_commit_identity, build_service, default_endpoint, runtime_identity};
+    use anyhow::Context;
     use eew_protocol::{
         LocationSource, MonitoredSiteDraft, ProtocolTimestamp, SitePersistencePolicy,
         SitePrivacyPolicy,
@@ -767,5 +860,192 @@ mod tests {
         if commit.bytes().all(|byte| byte == b'0') {
             assert!(dirty, "an unstamped build must not claim a clean lineage");
         }
+    }
+    #[test]
+    fn signed_direct_nowcast_admits_only_the_original_verified_bytes() -> anyhow::Result<()> {
+        use eew_protocol::signed::{DevelopmentSigner, application_config, direct_nowcast_config};
+        use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("nowcast.json");
+        let detached = temp.path().join("nowcast.sig");
+        let document = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("generate authored test key"))?;
+        let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+        let other = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("generate alternate authored test key"))?;
+        let other = DevelopmentSigner::from_pkcs8(other.as_ref())?;
+        let original = br#"{
+            "grid": {"grid_id":"authored.signed", "crs":"EPSG:4326",
+                "min_latitude_deg":34.0,"max_latitude_deg":35.0,
+                "min_longitude_deg":-119.0,"max_longitude_deg":-118.0,"rows":2,"columns":2},
+            "radius_km":60.0,"decay_exponent":1.2,"extrapolation_radius_km":5.0,
+            "maximum_data_age_nanos":60000000000
+        }"#;
+        let (signature, configuration) = direct_nowcast_config::sign(&signer, original);
+        std::fs::write(&path, original)?;
+        std::fs::write(&detached, &signature)?;
+        let load = |key: &DevelopmentSigner| {
+            super::ScientificJsonInput {
+                configuration: path.clone(),
+                signature: Some(detached.clone()),
+                public_key: Some(key.public_key_hex()),
+            }
+            .load(super::ScientificJsonKind::DirectNowcast)
+        };
+        assert!(load(&other).is_err());
+
+        let changed = [original.as_slice(), b"\n"].concat();
+        std::fs::write(&path, &changed)?;
+        assert!(load(&signer).is_err());
+        std::fs::write(&path, original)?;
+        std::fs::write(&detached, application_config::sign(&signer, original).0)?;
+        assert!(load(&signer).is_err());
+
+        let unrelated_domain = b"eew.eewd.source-json-signature/1\0ed25519\0sha256\0";
+        let unrelated = Ed25519KeyPair::from_pkcs8(document.as_ref())
+            .map_err(|_| anyhow::anyhow!("read authored test key"))?
+            .sign(
+                &[
+                    unrelated_domain.as_slice(),
+                    configuration.content_hash().as_bytes(),
+                ]
+                .concat(),
+            );
+        let header = signature
+            .lines()
+            .next()
+            .context("authored signature header")?;
+        let unrelated_hex = unrelated
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        std::fs::write(&detached, format!("{header}\n{unrelated_hex}\n"))?;
+        assert!(load(&signer).is_err());
+
+        std::fs::write(&detached, &signature)?;
+        let loaded = load(&signer)?;
+        let mut station = eewd::development_station::Owner::new(
+            super::development_producer()?,
+            std::sync::Arc::new(eew_core::SystemClock::new()),
+        )?;
+        station.enable_motion("authored.signed.nowcast")?;
+        std::fs::write(&path, &changed)?;
+        loaded.enable(&mut station)?;
+        assert_eq!(station.nowcast_configuration(), Some(original.as_slice()));
+        let summary = station.summary();
+        assert!(!summary.warning_capability);
+        assert_eq!(
+            summary
+                .nowcast
+                .context("actual nowcast owner")?
+                .original_config_sha256,
+            configuration.to_hex()
+        );
+
+        let mut legacy = eewd::development_station::Owner::new(
+            super::development_producer()?,
+            std::sync::Arc::new(eew_core::SystemClock::new()),
+        )?;
+        legacy.enable_motion("authored.unsigned.nowcast")?;
+        super::ScientificJsonInput {
+            configuration: path,
+            signature: None,
+            public_key: None,
+        }
+        .load(super::ScientificJsonKind::DirectNowcast)?
+        .enable(&mut legacy)?;
+        assert_eq!(legacy.nowcast_configuration(), Some(changed.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn signed_source_fitting_admits_only_valid_original_bytes() -> anyhow::Result<()> {
+        use super::{ScientificJsonInput, ScientificJsonKind};
+        use eew_protocol::signed::{
+            DevelopmentSigner, application_config, direct_nowcast_config, source_fitting_config,
+        };
+        use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
+
+        let document = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("generate authored test key"))?;
+        let signer = DevelopmentSigner::from_pkcs8(document.as_ref())?;
+        let key = signer.public_key_hex();
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("source.json");
+        let detached = temp.path().join("source.sig");
+        let original = include_bytes!("../../../tests/fixtures/source-fitting-config.json");
+        let (signature, identity) = source_fitting_config::sign(&signer, original);
+        std::fs::write(&path, original)?;
+        let load = |public_key: String| {
+            ScientificJsonInput {
+                configuration: path.clone(),
+                signature: Some(detached.clone()),
+                public_key: Some(public_key),
+            }
+            .load(ScientificJsonKind::SourceFitting)
+        };
+        for wrong_kind in [
+            application_config::sign(&signer, original).0,
+            direct_nowcast_config::sign(&signer, original).0,
+        ] {
+            std::fs::write(&detached, &wrong_kind)?;
+            assert!(load(key.clone()).is_err());
+            let (_, original_signature) =
+                wrong_kind.split_once('\n').context("wrong-kind header")?;
+            let header = signature.lines().next().context("source header")?;
+            std::fs::write(&detached, format!("{header}\n{original_signature}"))?;
+            assert!(load(key.clone()).is_err());
+        }
+        std::fs::write(&detached, &signature)?;
+        let another = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("generate alternate authored test key"))?;
+        assert!(load(DevelopmentSigner::from_pkcs8(another.as_ref())?.public_key_hex()).is_err());
+        let changed = [original.as_slice(), b"\n"].concat();
+        std::fs::write(&path, &changed)?;
+        assert!(load(key.clone()).is_err());
+
+        let mut station = eewd::development_station::Owner::new(
+            super::development_producer()?,
+            std::sync::Arc::new(eew_core::SystemClock::new()),
+        )?;
+        let mut invalid: serde_json::Value = serde_json::from_slice(original)?;
+        invalid["source"]["availability_delay_nanos"] = serde_json::json!(1);
+        let invalid = serde_json::to_vec(&invalid)?;
+        std::fs::write(&path, &invalid)?;
+        std::fs::write(&detached, source_fitting_config::sign(&signer, &invalid).0)?;
+        assert!(load(key.clone())?.enable(&mut station).is_err());
+        assert!(station.source_configuration().is_none());
+
+        std::fs::write(&path, original)?;
+        std::fs::write(&detached, &signature)?;
+        let loaded = load(key)?;
+        std::fs::write(&path, &changed)?;
+        loaded.enable(&mut station)?;
+        assert_eq!(station.source_configuration(), Some(original.as_slice()));
+        let summary = station.summary();
+        assert!(!summary.warning_capability);
+        assert_eq!(
+            summary
+                .source
+                .context("source fitting owner")?
+                .original_config_sha256,
+            identity.to_hex()
+        );
+
+        let mut legacy = eewd::development_station::Owner::new(
+            super::development_producer()?,
+            std::sync::Arc::new(eew_core::SystemClock::new()),
+        )?;
+        ScientificJsonInput {
+            configuration: path,
+            signature: None,
+            public_key: None,
+        }
+        .load(ScientificJsonKind::SourceFitting)?
+        .enable(&mut legacy)?;
+        assert_eq!(legacy.source_configuration(), Some(changed.as_slice()));
+        Ok(())
     }
 }

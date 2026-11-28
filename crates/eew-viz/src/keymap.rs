@@ -61,12 +61,14 @@ pub enum Action {
     ClearPin,
     /// Show or hide this list.
     ToggleShortcuts,
+    /// Enter or leave native fullscreen.
+    ToggleFullscreen,
 }
 
 impl Action {
     /// Every action, in the order the overlay lists them.
     #[must_use]
-    pub const fn all() -> [Self; 24] {
+    pub const fn all() -> [Self; 25] {
         [
             Self::PlayPause,
             Self::StepBackSmall,
@@ -92,6 +94,7 @@ impl Action {
             Self::ToggleInspector,
             Self::ClearPin,
             Self::ToggleShortcuts,
+            Self::ToggleFullscreen,
         ]
     }
 
@@ -119,9 +122,11 @@ impl Action {
             | Self::ToggleBands
             | Self::ToggleStations
             | Self::CycleMeasure => Group::Layers,
-            Self::ToggleLegend | Self::ToggleInspector | Self::ClearPin | Self::ToggleShortcuts => {
-                Group::View
-            }
+            Self::ToggleLegend
+            | Self::ToggleInspector
+            | Self::ClearPin
+            | Self::ToggleShortcuts
+            | Self::ToggleFullscreen => Group::View,
         }
     }
 }
@@ -290,6 +295,11 @@ pub const BINDINGS: &[Binding] = &[
         keys: "F1",
         action: Action::ToggleShortcuts,
         description: "Show or hide this list",
+    },
+    Binding {
+        keys: "F11",
+        action: Action::ToggleFullscreen,
+        description: "Enter or leave fullscreen",
     },
 ];
 

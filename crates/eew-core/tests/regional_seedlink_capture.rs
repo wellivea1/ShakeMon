@@ -6,8 +6,9 @@ use std::{error::Error, path::Path, sync::Arc};
 use eew_capture::{FilesystemCaptureStorage, verify_capture_directory};
 use eew_core::{
     ConfigValidationContext, DevelopmentSeedLinkFormat, GroundworkPipeline, ManualClock,
-    SeedLinkCaptureEvent, ValidatedConfig, ValidatedSeedLinkProvider, WaveformObservation,
-    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    SeedLinkCaptureEvent, SeedLinkCaptureTermination, ValidatedConfig, ValidatedSeedLinkProvider,
+    WaveformObservation, run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture_buffered,
 };
 use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
 use miniseed_rs::{EncodingFormat, MseedRecord, NanoTime, Samples, encode};
@@ -26,6 +27,16 @@ fn config(
     station: &str,
     port: u16,
     enabled: bool,
+) -> Result<ValidatedConfig, Box<dyn Error>> {
+    config_with_run_duration(root, station, port, enabled, 5_000)
+}
+
+fn config_with_run_duration(
+    root: &Path,
+    station: &str,
+    port: u16,
+    enabled: bool,
+    duration_millis: u64,
 ) -> Result<ValidatedConfig, Box<dyn Error>> {
     let text = include_str!("../../../config/development_capture.example.toml")
         .replacen(
@@ -48,7 +59,10 @@ fn config(
         .replace("selectors = [\"00HHZ.D\"]", "selectors = [\"00_HHZ.D\"]")
         .replace("max_records = 8", "max_records = 13")
         .replace("max_file_count = 16", "max_file_count = 32")
-        .replace("max_duration_millis = 60000", "max_duration_millis = 5000")
+        .replace(
+            "max_duration_millis = 60000",
+            &format!("max_duration_millis = {duration_millis}"),
+        )
         .replace("reconnect_initial_ms = 1000", "reconnect_initial_ms = 10")
         .replace("reconnect_maximum_ms = 2000", "reconnect_maximum_ms = 20");
     Ok(ValidatedConfig::from_toml_bytes(
@@ -182,16 +196,20 @@ async fn production_multiplex_capture_routes_six_stations_and_resumes_each_durab
 }
 
 async fn check_multiplexed_reconnect(buffered: bool) -> Result<(), Box<dyn Error>> {
+    // Budget both sessions and 13 durable writes separately from the
+    // production acknowledgement deadline for an individual capture.
+    const RUN_DURATION_MILLIS: u64 = 20_000;
     let root = TempDir::new()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let configs = STATIONS
         .iter()
         .map(|s| {
-            config(
+            config_with_run_duration(
                 root.path(),
                 s,
                 listener.local_addr().map(|a| a.port()).unwrap_or(0),
                 true,
+                RUN_DURATION_MILLIS,
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -255,6 +273,11 @@ async fn check_multiplexed_reconnect(buffered: bool) -> Result<(), Box<dyn Error
             "eew.seedlink.capture.summary/4"
         }
     );
+    assert_eq!(
+        summary.termination,
+        SeedLinkCaptureTermination::RegisteredRecordLimit
+    );
+    assert_eq!(summary.reconnects_scheduled, 1);
     assert_eq!(summary.captured_frames, 13);
     assert_eq!(summary.unrouted_captured_frames, 1);
     assert_eq!(summary.skipped_overlaps, 6);
