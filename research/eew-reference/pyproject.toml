@@ -3,7 +3,8 @@ name = "eew-reference"
 version = "0.1.0"
 description = "Offline reference models, fault injection, and deterministic visualization vectors for the experimental EEW project."
 requires-python = ">=3.12"
-license = { text = "GPL-3.0-only" }
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = ["numpy>=2.0,<3"]
 
 [project.optional-dependencies]

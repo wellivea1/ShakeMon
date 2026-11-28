@@ -20,6 +20,8 @@
 /research/eew-reference/uv.lock text eol=lf
 /LICENSE text eol=lf
 /NOTICE text eol=lf
+/research/eew-reference/LICENSE text eol=lf
+/research/eew-reference/NOTICE text eol=lf
 /tests/fixtures/inventory-compare/** text eol=lf
 /tests/fixtures/stationxml-xsd-reference/** text eol=lf
 /tests/fixtures/france-fdsn-metadata/** binary

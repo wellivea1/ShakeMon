@@ -151,6 +151,10 @@ its Python 3.12+ dependencies have exact versions in `pyproject.toml`. Artifact
 hash verification for the cached build dependencies and distribution review
 are separate release steps.
 
+The source distribution and wheel carry the project [license](LICENSE) and
+[notice](NOTICE). Keep these copies byte-identical with the root `LICENSE` and
+`NOTICE` when editing the repository. Dependencies retain their own licenses.
+
 The separately invoked EXP-0008 Gate-A Stage-2 tool has an exact optional
 environment and is not installed by the default package profile:
 
