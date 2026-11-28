@@ -463,6 +463,74 @@ fn historical_replay_duration_seconds(session: &serde_json::Value) -> Option<f64
     (span > 0).then(|| seconds(span))
 }
 
+fn published_replay_duration(
+    backend: &client::BackendView,
+    session: Option<&serde_json::Value>,
+) -> Option<f64> {
+    match backend.mode? {
+        eew_protocol::BackendMode::OfflineDemo => Some(REPLAY_WINDOW_S),
+        eew_protocol::BackendMode::ArchiveReplay => historical_replay_duration_seconds(session?),
+        eew_protocol::BackendMode::LiveShadow => None,
+    }
+}
+
+fn replay_timeline(
+    ui: &mut egui::Ui,
+    backend: &client::BackendView,
+    session: Option<&serde_json::Value>,
+    show_jma_bulletin: bool,
+    last_observed: bool,
+) -> Option<(panels::TransportEvent, f64)> {
+    use eew_protocol::BackendMode;
+
+    if backend.mode == Some(BackendMode::LiveShadow) {
+        ui.label("Development live shadow · finite capture · host clocks unqualified · no warning delivery");
+        return None;
+    }
+    let Some(mut position) = backend.position_s() else {
+        ui.label(if backend.mode.is_none() {
+            "Replay state unavailable."
+        } else {
+            "Replay position unavailable."
+        });
+        return None;
+    };
+    let Some(duration) = published_replay_duration(backend, session) else {
+        ui.label("Replay duration unavailable.");
+        return None;
+    };
+    let caption = if backend.mode == Some(BackendMode::OfflineDemo) {
+        TRANSPORT_CAPTION.to_owned()
+    } else if show_jma_bulletin {
+        "Historical replay · Final JMA station intensity bulletin · Reviewed catalogue origin"
+            .to_owned()
+    } else {
+        let session = session?;
+        format!(
+            "Historical session {} · {} · raw counts as admitted",
+            session["session_id"].as_str().unwrap_or("unnamed"),
+            session["evidence_class"]
+                .as_str()
+                .unwrap_or("unstated")
+                .replace('_', " ")
+        )
+    };
+    // The slider edits a copy. Only the next backend publication can move
+    // the authoritative playhead.
+    let event = panels::transport(
+        ui,
+        panels::Transport {
+            clock_s: &mut position,
+            playing: backend.is_playing(),
+            last_observed,
+            controls_enabled: backend.connection.is_current(),
+            duration_s: duration,
+            caption: &caption,
+        },
+    );
+    Some((event, position))
+}
+
 /// How many output columns a window of `width` pixels can show.
 ///
 /// One column per pixel, bounded by what the backend will answer. Asking for
@@ -1059,17 +1127,18 @@ impl Console {
     /// Every branch is reachable from `BINDINGS`, and the exhaustive match is
     /// what keeps a new action from being added without a way to trigger it.
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
-        if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow)
-            && matches!(
-                action,
-                Action::PlayPause
-                    | Action::StepBackSmall
-                    | Action::StepForwardSmall
-                    | Action::StepBackLarge
-                    | Action::StepForwardLarge
-                    | Action::JumpStart
-                    | Action::JumpEnd
-            )
+        if matches!(
+            action,
+            Action::PlayPause
+                | Action::StepBackSmall
+                | Action::StepForwardSmall
+                | Action::StepBackLarge
+                | Action::StepForwardLarge
+                | Action::JumpStart
+                | Action::JumpEnd
+        ) && (!self.backend.connection.is_current()
+            || self.backend.position_s().is_none()
+            || published_replay_duration(&self.backend, self.projected.session()).is_none())
         {
             return;
         }
@@ -1871,62 +1940,25 @@ impl Console {
                     .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
             )
             .show(ctx, |ui| {
-                // The scrub position is a copy. What the user drags is a
-                // request; where the playhead actually sits is whatever the
-                // backend last reported, so a refused or lost seek shows the
-                // truth rather than the intent.
-                // The caption states what is actually loaded. Leaving the
-                // bundled demo's description under a real session would
-                // describe a synthetic relation to someone looking at their own
-                // archived records.
-                if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
-                    ui.label("Development live shadow Â· finite capture Â· host clocks unqualified Â· no warning delivery");
-                    return;
-                }
-                let caption = self.projected.session().map_or_else(
-                    || TRANSPORT_CAPTION.to_owned(),
-                    |session| {
-                        if self.view==View::Map && self.projected.jma_bulletin().is_some() {
-                            return "Historical replay · Final JMA station intensity bulletin · Reviewed catalogue origin".to_owned();
-                        }
-                        format!(
-                            "Historical session {} \u{b7} {} \u{b7} raw counts as admitted",
-                            session
-                                .get("session_id")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("unnamed"),
-                            session
-                                .get("evidence_class")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("unstated")
-                                .replace('_', " ")
-                        )
-                    },
-                );
-                let duration_s = self.replay_duration_s();
-                let mut scrub_s = self.clock_s();
-                let event = panels::transport(
+                let Some((event, scrub_s)) = replay_timeline(
                     ui,
-                    panels::Transport {
-                        clock_s: &mut scrub_s,
-                        playing: self.backend.is_playing(),
-                        last_observed: replay_clock_stale,
-                        controls_enabled: self.backend.connection.is_current(),
-                        duration_s,
-                        caption: &caption,
-                    },
-                );
+                    &self.backend,
+                    self.projected.session(),
+                    self.view == View::Map && self.projected.jma_bulletin().is_some(),
+                    replay_clock_stale,
+                ) else {
+                    return;
+                };
                 if let Some(action) = event.action {
                     self.apply(ctx, action);
                 }
                 if event.scrubbed {
                     // Scrubbing pauses first, so a drag does not race the frame
                     // loop's steps for the same position.
-                    self.client.request_from(&self.backend, client::Request::Pause);
-                    self.client.request_from(
-                        &self.backend,
-                        client::Request::SeekTo(nanos(scrub_s)),
-                    );
+                    self.client
+                        .request_from(&self.backend, client::Request::Pause);
+                    self.client
+                        .request_from(&self.backend, client::Request::SeekTo(nanos(scrub_s)));
                 }
             });
     }

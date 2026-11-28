@@ -133,6 +133,73 @@ mod tests {
     }
 
     #[test]
+    fn replay_timeline_requires_a_backend_position_and_mode_correct_bounds() {
+        use crate::client::{BackendView, Connection};
+        use eew_protocol::{BackendMode, ClockRunState, ClockState, ProtocolTimestamp, Rate};
+
+        let observe = |backend: &BackendView, session: Option<&serde_json::Value>| {
+            let tree = super::tree_of(|ui| {
+                crate::replay_timeline(
+                    ui,
+                    backend,
+                    session,
+                    false,
+                    !backend.connection.is_current(),
+                );
+            });
+            let slider = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Slider)
+                .and_then(|(_, node)| node.numeric_value());
+            (readable(&tree), slider)
+        };
+        let mut backend = BackendView::default();
+        let (text, slider) = observe(&backend, None);
+        assert!(text.contains("replay state unavailable"));
+        assert!(!text.contains("t+00.00") && !text.contains("bundled"));
+        assert_eq!(slider, None);
+
+        backend.mode = Some(BackendMode::OfflineDemo);
+        backend.connection = Connection::Compatible;
+        let (text, slider) = observe(&backend, None);
+        assert!(text.contains("replay position unavailable"));
+        assert!(!text.contains("t+00.00") && !text.contains("bundled"));
+        assert_eq!(slider, None);
+
+        backend.clock = Some(ClockState {
+            state: ClockRunState::Paused,
+            observed_at_utc: ProtocolTimestamp::parse("2026-08-19T06:00:00Z").expect("clock"),
+            data_time_utc: None,
+            replay_position_ns: Some(0),
+            clock_uncertainty_ns: 0,
+            rate: Rate::ORIGINAL,
+        });
+        let (text, slider) = observe(&backend, None);
+        assert!(text.contains("t+00.00") && text.contains("bundled deterministic scenario"));
+        assert_eq!(slider, Some(0.0));
+
+        backend.mode = Some(BackendMode::ArchiveReplay);
+        let (text, slider) = observe(&backend, None);
+        assert!(text.contains("replay duration unavailable"));
+        assert!(!text.contains("bundled"));
+        assert_eq!(slider, None);
+        let archive = serde_json::json!({
+            "session_id": "fixture-archive",
+            "evidence_class": "authored",
+            "start_unix_nanos": 0,
+            "end_exclusive_unix_nanos": 30_000_000_000_i64
+        });
+        backend.connection = Connection::Disconnected {
+            since: std::time::Instant::now(),
+        };
+        let (text, slider) = observe(&backend, Some(&archive));
+        assert!(text.contains("last observed") && text.contains("fixture-archive"));
+        assert!(text.contains("of 30 s") && !text.contains("bundled"));
+        assert_eq!(slider, Some(0.0));
+    }
+
+    #[test]
     fn live_lineage_and_pipeline_cannot_claim_a_bundled_replay() {
         let backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
