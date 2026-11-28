@@ -565,6 +565,85 @@ fn a_verified_mixed_rate_viewport_shows_the_real_gap_and_sample_times() -> Resul
 }
 
 #[test]
+fn a_month_long_viewport_keeps_late_samples_in_distinct_time_columns() -> Result<(), Box<dyn Error>>
+{
+    const DAY_NANOS: i64 = 86_400_000_000_000;
+    let scratch = Scratch::new("month-viewport")?;
+    let descriptor = write_session(&scratch)?;
+    let mut session: HistoricalSession = serde_json::from_slice(&fs::read(&descriptor)?)?;
+    session.end_exclusive_unix_nanos = ORIGIN_NANOS + 32 * DAY_NANOS;
+    let waveform = session
+        .files
+        .iter_mut()
+        .find(|file| file.canonical_source.as_deref() == Some("FDSN:XF_TEST_00_H_H_Z"))
+        .ok_or("missing authored vertical object")?;
+    let mut object = Vec::new();
+    for (day, count) in [(10, 11), (26, -22), (34, 33), (41, 44)] {
+        let record = MseedRecord::new_v3()
+            .with_nslc("XF", "TEST", "00", "HHZ")
+            .with_start_time(NanoTime {
+                year: 2017,
+                day,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanosecond: 0,
+            })
+            .with_sample_rate(100.0)
+            .with_encoding(EncodingFormat::Int32)
+            .with_samples(Samples::Int(vec![count]));
+        object.extend_from_slice(&encode(&record)?);
+    }
+    fs::write(&waveform.path, &object)?;
+    waveform.sha256 = hex(&Sha256::digest(&object));
+    fs::write(&descriptor, serde_json::to_vec(&session)?)?;
+    let mut service = service()?;
+    let opened = service.handle(&command(
+        "c.open",
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some(descriptor.display().to_string()),
+            ..CommandArguments::default()
+        },
+    )?)?;
+    assert_eq!(opened.result.status, CommandStatus::Completed);
+    let viewport = service.viewport(&eew_backend::ViewportRequest {
+        canonical_source: "FDSN:XF_TEST_00_H_H_Z".to_owned(),
+        representation: eew_backend::Representation::RawCounts,
+        start_utc: eew_domain::UtcTimestamp::from_unix_nanos(ORIGIN_NANOS)?,
+        end_exclusive_utc: eew_domain::UtcTimestamp::from_unix_nanos(
+            session.end_exclusive_unix_nanos,
+        )?,
+        maximum_points: eew_backend::MAX_VIEWPORT_POINTS,
+    })?;
+    assert_eq!(viewport.reduction, eew_backend::Reduction::MinMaxEnvelope);
+    assert_eq!(viewport.input_sample_count, 4);
+    assert_eq!(viewport.gaps.len(), 4);
+    let columns = viewport
+        .columns
+        .iter()
+        .map(|column| {
+            (
+                column.start_unix_nanos - ORIGIN_NANOS,
+                column.minimum,
+                column.maximum,
+                column.sample_count,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        columns,
+        vec![
+            (0, 11.0, 11.0, 1),
+            (16 * DAY_NANOS, -22.0, -22.0, 1),
+            (24 * DAY_NANOS, 33.0, 33.0, 1),
+            (31 * DAY_NANOS, 44.0, 44.0, 1),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn viewport_replies_expire_separately_and_general_catchup_requires_complete_state()
 -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("viewport-retention-cut")?;

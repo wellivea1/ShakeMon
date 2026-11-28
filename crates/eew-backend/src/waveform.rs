@@ -350,44 +350,38 @@ fn find_gaps(mut covered: Vec<(i64, i64)>, start: i64, end: i64) -> Vec<GapSpan>
 /// same request over the same data always produces the same columns, whatever
 /// order the runs arrived in and whichever ones were missing.
 fn envelope(selected: &[(i64, f64)], start: i64, end: i64, columns: u32) -> Vec<EnvelopeColumn> {
-    let span = end.saturating_sub(start).max(1);
-    let count = i64::from(columns.max(1));
-    let mut built: Vec<Option<EnvelopeColumn>> = vec![None; columns.max(1) as usize];
+    let start = i128::from(start);
+    let span = i128::from(end) - start;
+    let count = i128::from(columns);
+    let mut built: Vec<Option<EnvelopeColumn>> = vec![None; columns as usize];
 
     for (instant, value) in selected {
-        let offset = instant.saturating_sub(start).max(0);
-        // Integer arithmetic throughout: a float partition would put a sample
-        // in a different column on a different machine.
-        let index = offset
-            .saturating_mul(count)
-            .checked_div(span)
-            .unwrap_or(0)
-            .clamp(0, count - 1);
-        let Ok(index) = usize::try_from(index) else {
+        let offset = i128::from(*instant) - start;
+        // Both products fit even for the full i64 clock range and the maximum
+        // column count. Widen before multiplying so late samples keep their bin.
+        let bin = offset * count / span;
+        let Ok(index) = usize::try_from(bin) else {
             continue;
         };
-        let column_start = start.saturating_add(
-            i64::try_from(index)
-                .unwrap_or(0)
-                .saturating_mul(span)
-                .checked_div(count)
-                .unwrap_or(0),
-        );
-        match built.get_mut(index).and_then(Option::as_mut) {
+        let Some(slot) = built.get_mut(index) else {
+            continue;
+        };
+        match slot {
             Some(column) => {
                 column.minimum = column.minimum.min(*value);
                 column.maximum = column.maximum.max(*value);
                 column.sample_count = column.sample_count.saturating_add(1);
             }
             None => {
-                if let Some(slot) = built.get_mut(index) {
-                    *slot = Some(EnvelopeColumn {
-                        start_unix_nanos: column_start,
-                        minimum: *value,
-                        maximum: *value,
-                        sample_count: 1,
-                    });
-                }
+                let Ok(column_start) = i64::try_from(start + bin * span / count) else {
+                    continue;
+                };
+                *slot = Some(EnvelopeColumn {
+                    start_unix_nanos: column_start,
+                    minimum: *value,
+                    maximum: *value,
+                    sample_count: 1,
+                });
             }
         }
     }
