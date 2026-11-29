@@ -3286,7 +3286,7 @@ mod tests {
             )?)
         };
         let limits = StationXmlLimits::default();
-        let utf8_high_bit = original.replace("fixture-authority", "caf\u{e9}");
+        let utf8_high_bit = original.replace("fixture-authority", "fixture-\u{e9}");
         let latin1_high_bit = utf8_high_bit.replace("\u{e9}", "@");
         let latin1_high_bit = latin1_high_bit
             .bytes()
