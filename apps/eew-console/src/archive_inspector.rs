@@ -299,7 +299,7 @@ impl Inspector {
                     }
                     State::Refused(error) => {
                         ui.strong("Journal inspection refused");
-                        ui.label(error);
+                        ui.label(error.as_str());
                     }
                     State::Ready(cut) => show_cut(ui, cut),
                 }
@@ -463,7 +463,7 @@ impl ArchivedPInspection {
             egui::vec2(bounds.width, bounds.height),
         );
         let painter = ui.painter_at(frame);
-        let outline = egui::Stroke::new(1.0, paint(neutral::HAIRLINE));
+        let outline = egui::Stroke::new(1.0_f32, paint(neutral::HAIRLINE));
         painter.rect_filled(rect, 0.0, paint(neutral::SURFACE_1));
         painter.rect_stroke(rect, 0.0, outline, egui::StrokeKind::Inside);
         let (width, height) = projection.cell_size(grid);
@@ -492,7 +492,7 @@ impl ArchivedPInspection {
             painter.rect_stroke(
                 cell,
                 0.0,
-                egui::Stroke::new(2.0, paint(neutral::TEXT_PRIMARY)),
+                egui::Stroke::new(2.0_f32, paint(neutral::TEXT_PRIMARY)),
                 egui::StrokeKind::Inside,
             );
         }
