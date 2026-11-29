@@ -464,7 +464,7 @@ fn cancelled_preparation_returns_no_session_and_disabled_cancellation_preserves_
     let written = crate::demo_session::write(dir.path()).unwrap();
     let called = std::cell::Cell::new(0);
     let stopped =
-        PreparedReplay::prepare_cancellable(&backend.producer, &written.descriptor, false, &|| {
+        PreparedReplay::prepare_cancellable(&backend.producer, &written.descriptor, None, &|| {
             let next = called.get() + 1;
             called.set(next);
             next >= 5
@@ -473,7 +473,7 @@ fn cancelled_preparation_returns_no_session_and_disabled_cancellation_preserves_
     assert_eq!(called.get(), 5);
     let normal = PreparedReplay::prepare(&backend.producer, &written.descriptor, false).unwrap();
     let cooperative =
-        PreparedReplay::prepare_cancellable(&backend.producer, &written.descriptor, false, &|| {
+        PreparedReplay::prepare_cancellable(&backend.producer, &written.descriptor, None, &|| {
             false
         })
         .unwrap();
