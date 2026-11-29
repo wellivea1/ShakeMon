@@ -29,10 +29,10 @@ use super::{
 };
 use std::collections::BTreeMap;
 
-const JOURNAL_NAME: &str = "regional-source.journal";
+pub(super) const JOURNAL_NAME: &str = "regional-source.journal";
 const EVENT_LEDGER_DIRECTORY: &str = "regional-source-events";
 
-const CONFIG_NAME: &str = "regional-source-config.json";
+pub(super) const CONFIG_NAME: &str = "regional-source-config.json";
 const SIGNATURE_NAME: &str = "regional-source-config.sig";
 
 /// Caller-supplied detached source signature and independently trusted key.

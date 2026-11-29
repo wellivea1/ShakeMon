@@ -20,11 +20,13 @@ mod predecessor;
 pub(crate) mod raw_epochs;
 mod shadow;
 mod source;
+mod source_archive;
 mod standby;
 mod station_view;
 mod vertical_counts;
 pub use predecessor::PredecessorInput;
 pub use source::SourceSignature;
+pub use source_archive::inspect_regional_event_archive;
 pub use station_view::StationViewRequest;
 
 use std::{

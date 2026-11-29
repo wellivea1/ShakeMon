@@ -4457,6 +4457,7 @@ async fn authored_regional_source_run(
         assert_eq!(displayed, selected_originals);
     }
     let magnitude = if local_magnitude {
+        verify_original_source_archive(&root.path().join("runs/a"), &rows)?;
         Some(verify_admitted_magnitude_waveforms(&station, &rows)?)
     } else {
         None
@@ -4801,6 +4802,83 @@ fn verify_conditional_policy_trajectory(
         "scored_assessments": 0, "registered_event_revision_matches": paired,
         "acknowledged_event_commits":head.sequence}),
     )
+}
+
+fn verify_original_source_archive(run: &Path, rows: &[Value]) -> Result<(), Box<dyn Error>> {
+    use eew_domain::{ContentHash, MonotonicTimestamp};
+    use eewd::development_regional::inspect_regional_event_archive;
+
+    let result = run.join("result.json");
+    let terminal = run.join("regional-source.journal/finalization.jsonl");
+    let result_bytes = fs::read(&result)?;
+    let terminal_bytes = fs::read(&terminal)?;
+    let result_pin = ContentHash::from_bytes(Sha256::digest(&result_bytes).into());
+    let terminal_pin = ContentHash::from_bytes(Sha256::digest(&terminal_bytes).into());
+    let mut positions = [None; 2];
+    for (ordinal, row) in rows.iter().enumerate() {
+        let Some(products) = row["products"].as_array() else {
+            continue;
+        };
+        let has = |kind, lifecycle| {
+            products
+                .iter()
+                .any(|p| p["product_kind"] == kind && p["lifecycle"] == lifecycle)
+        };
+        let arrivals = |lifecycle| {
+            ["P", "S"].iter().all(|phase| {
+                products.iter().any(|p| {
+                    p["product_kind"] == "arrival_field"
+                        && p["lifecycle"] == lifecycle
+                        && p["payload"]["phase"] == *phase
+                })
+            })
+        };
+        if has("event_hypothesis", "active")
+            && arrivals("active")
+            && products.iter().any(|p| {
+                p["payload_schema_version"] == eew_backend::source::live::SOURCE_MAGNITUDE_SCHEMA
+                    && p["payload"]["estimate"]["value"].is_number()
+            })
+        {
+            positions[0] = Some((ordinal, row));
+        }
+        if has("event_hypothesis", "cancelled")
+            && has("source_revision", "cancelled")
+            && arrivals("cancelled")
+            && row["withdrawal_trigger"] == "selected_station_generation_changed"
+        {
+            positions[1] = Some((ordinal, row));
+        }
+    }
+    for position in positions {
+        let (ordinal, original) = position.ok_or("original source or loss row is missing")?;
+        let processing = original["processing_clock"]["monotonic"]
+            .as_u64()
+            .ok_or("original source clock")?;
+        let cut = inspect_regional_event_archive(
+            &result,
+            result_pin,
+            terminal_pin,
+            MonotonicTimestamp::from_nanos(processing),
+            Some(u64::try_from(ordinal)?),
+        )?;
+        assert_eq!(cut["recorded_source_cut"], *original);
+        assert_eq!(cut["warning_capability"], false);
+    }
+    let bad_pin = ContentHash::from_bytes([0; 32]);
+    let Err(refusal) = inspect_regional_event_archive(
+        &result,
+        result_pin,
+        bad_pin,
+        MonotonicTimestamp::from_nanos(0),
+        None,
+    ) else {
+        return Err("regional source finalization accepted a wrong pin".into());
+    };
+    assert!(refusal.to_string().contains("terminal SHA-256 mismatch"));
+    assert_eq!(fs::read(result)?, result_bytes);
+    assert_eq!(fs::read(terminal)?, terminal_bytes);
+    Ok(())
 }
 
 fn verify_admitted_magnitude_waveforms(

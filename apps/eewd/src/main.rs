@@ -49,6 +49,15 @@ struct Cli {
     #[arg(long, num_args=2, value_names=["RESULT","SHA256"], conflicts_with_all=["serve","dry_run","development_capture","development_station_processing","recorded_regional","development_regional"])]
     replay_regional_policy: Vec<String>,
 
+    /// Inspect an original closed regional source cut at its recorded processing monotonic nanoseconds.
+    /// Supply the result and independent source finalization SHA-256 pins.
+    #[arg(long, num_args=4, value_names=["RESULT","RESULT_SHA256","SOURCE_FINALIZATION_SHA256","PROCESSING_NS"], conflicts_with_all=["serve","dry_run","replay_regional_policy","development_capture","development_station_processing","development_live_shadow","recorded_regional","development_regional","config_signature"])]
+    inspect_regional_event_archive: Vec<String>,
+
+    /// Select the original zero-based journal ordinal when multiple cuts share a processing clock.
+    #[arg(long, requires = "inspect_regional_event_archive")]
+    regional_event_archive_ordinal: Option<u64>,
+
     /// Process existing verified regional SeedLink captures without provider contact.
     /// Processing clocks/order are authored; this is not continuous or latency evidence.
     #[arg(long, requires = "recorded_regional_output", conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "development_regional"])]
@@ -290,6 +299,23 @@ async fn run(cli: Cli) -> Result<()> {
         cli.config_signature.is_none() || !cli.serve || cli.development_live_shadow,
         "--config-signature requires an application TOML consumer; ordinary --serve uses its own defaults"
     );
+    if let [result, result_pin, terminal_pin, processing_ns] =
+        cli.inspect_regional_event_archive.as_slice()
+    {
+        let cut = eewd::development_regional::inspect_regional_event_archive(
+            std::path::Path::new(result),
+            eew_domain::ContentHash::from_hex(result_pin)?,
+            eew_domain::ContentHash::from_hex(terminal_pin)?,
+            eew_domain::MonotonicTimestamp::from_nanos(
+                processing_ns
+                    .parse()
+                    .context("processing monotonic nanoseconds")?,
+            ),
+            cli.regional_event_archive_ordinal,
+        )?;
+        writeln!(io::stdout().lock(), "{}", serde_json::to_string(&cut)?)?;
+        return Ok(());
+    }
     if let [result, expected] = cli.replay_regional_policy.as_slice() {
         let summary = eewd::development_regional::replay_observed_policy(
             std::path::Path::new(result),

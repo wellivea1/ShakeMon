@@ -349,6 +349,25 @@ and checkpoint hashes. A missing clock, accounting discrepancy, or content
 mismatch exits with an error. This comparison begins at journaled grids.
 Source-clock accuracy and field warning latency require separate evidence.
 
+### Inspect an original regional event cut
+
+Keep the stopped run directory and the independently recorded SHA-256 values
+for `result.json` and `regional-source.journal/finalization.jsonl`. Select the
+original processing monotonic time in nanoseconds from the source journal.
+
+```sh
+cargo run -p eewd -- --inspect-regional-event-archive /path/to/run/result.json RESULT_SHA256 SOURCE_FINALIZATION_SHA256 PROCESSING_NS
+```
+
+When several cuts share that clock, add `--regional-event-archive-ordinal`
+with the original zero-based journal ordinal. The header is ordinal zero. The
+command checks the accounting and all source segment pins before it returns
+the selected original batch, including its source, magnitude, P/S arrival or
+cancellation envelopes as published. It retains the original station admission,
+source processing, and regional run clocks. Host UTC remains unqualified.
+This is a read-only inspection of the recorded source history. Historical
+waveform reconstruction uses its own replay path and authority.
+
 ## Native source and arrivals
 
 With `--regional-working-state`, the descriptor can include

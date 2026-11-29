@@ -126,6 +126,27 @@ pub(super) fn read_closed(
     segment_bytes: usize,
     encoding: Encoding,
     maximum_epochs: Option<u8>,
+    observe: impl FnMut(Value) -> Result<()>,
+) -> Result<Value> {
+    read_closed_pinned(
+        directory,
+        journal,
+        segment_bytes,
+        encoding,
+        maximum_epochs,
+        None,
+        observe,
+    )
+}
+
+/// Verify a supplied terminal byte identity before returning the original row.
+pub(super) fn read_closed_pinned(
+    directory: &Path,
+    journal: &JournalSummary,
+    segment_bytes: usize,
+    encoding: Encoding,
+    maximum_epochs: Option<u8>,
+    terminal_sha256: Option<eew_domain::ContentHash>,
     mut observe: impl FnMut(Value) -> Result<()>,
 ) -> Result<Value> {
     let summary = journal
@@ -170,6 +191,12 @@ pub(super) fn read_closed(
         &directory.join(TERMINAL_FILE),
         MAX_JOURNAL_LINE_BYTES,
     )?;
+    if let Some(expected) = terminal_sha256 {
+        ensure!(
+            eew_domain::ContentHash::from_bytes(Sha256::digest(&terminal).into()) == expected,
+            "regional journal terminal SHA-256 mismatch"
+        );
+    }
     let row: Value = serde_json::from_slice(&terminal)?;
     let seal = &row["segmented_journal"];
     let layout_matches = if let Some(manifests) = &summary.completed_epochs {
