@@ -1747,8 +1747,12 @@ mod tests {
                 |ctx| console.watch_card(ctx, now),
             );
             if let Some(tree) = frame.platform_output.accesskit_update {
-                for label in tree.nodes.iter().filter_map(|(_, node)| node.label()) {
-                    text.push_str(label);
+                for text_value in tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+                {
+                    text.push_str(text_value);
                     text.push('\n');
                 }
             }
