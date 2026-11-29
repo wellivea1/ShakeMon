@@ -572,7 +572,7 @@ fn product_row(ui: &mut Ui, row: &ProductRow) {
         field(ui, "Support", &present.support_count.to_string());
         field(ui, "Age", &format::age(present.age_s));
         ui.horizontal(|ui| {
-            if present.extrapolated {
+            if present.extrapolated && present.value.value().is_some() {
                 chip(ui, "extrapolated", Tone::Warn);
             }
             if present.support_count == 0 {
@@ -2324,6 +2324,69 @@ pub fn separator(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_inspector_marks_extrapolation_only_for_a_reported_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_viz::inspect::{Availability, PresentRow};
+
+        for (value, support_count, value_text, extrapolation) in [
+            (
+                CellValue::Withheld {
+                    quality: CellQuality::Missing,
+                },
+                0,
+                "withheld — no value at this cell",
+                false,
+            ),
+            (
+                CellValue::ReportedUnknownUncertainty { value: 0.0 },
+                1,
+                "0.00 m/s",
+                true,
+            ),
+        ] {
+            let row = ProductRow {
+                kind: ProductKind::DirectObservedNowcast,
+                availability: Availability::Present(Box::new(PresentRow {
+                    product_id: "motion.authored".to_owned(),
+                    measure: "PGV".to_owned(),
+                    units: "m/s".to_owned(),
+                    value,
+                    support_count,
+                    age_s: f64::NAN,
+                    extrapolated: true,
+                    dominant: true,
+                    qualification: "authored".to_owned(),
+                    review_only: false,
+                })),
+            };
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            ctx.enable_accesskit();
+            let draw = || {
+                ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| product_row(ui, &row));
+                })
+            };
+            drop(draw());
+            let tree = draw()
+                .platform_output
+                .accesskit_update
+                .ok_or("inspector accessibility tree")?;
+            let labels = tree
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&value_text));
+            assert_eq!(labels.contains(&"warning: extrapolated"), extrapolation);
+            assert_eq!(labels.contains(&"warning: no support"), support_count == 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn edge_labels_omit_partial_occlusions_and_outside_bounds() {
