@@ -25,7 +25,7 @@ Give initial installation, maintenance and rollback their own phase labels. Duri
 
 ### Windows handoff
 
-Use a signed WiX Burn bundle with a fixed per-user Windows Installer payload and a branded native bootstrapper application. The bootstrapper owns the wizard and reports the installer transaction. Include the paired daemon and console, the packaged launcher, exact replay catalog, licenses, notices and build provenance. Keep mutable site, preference, capture and journal data under the current user's ShakeMon data directory. The launcher starts only the installed pair, binds its intended current-user local IPC peer, and waits for readiness before handing over to the console. The daemon owns scientific input, policy and recovery. [WiX bundles and native bootstrapper applications](https://docs.firegiant.com/wix/tools/burn/) · [Per-user installation](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context) · [Verified signed installation](https://learn.microsoft.com/en-us/windows/win32/msi/authoring-a-fully-verified-signed-installation) · [Windows Installer rollback](https://learn.microsoft.com/en-us/windows/win32/msi/rollback-installation)
+Use a signed WiX Burn bundle with a fixed per-user Windows Installer payload and a branded native bootstrapper application. The bootstrapper owns the wizard and reports the installer transaction. Include the paired daemon and console, the packaged launcher, exact replay catalog, licenses, notices and build provenance. Keep mutable site, preference, capture and journal data under the current user's ShakeMon data directory. The launcher starts the verified pair and checks the owned daemon's readiness before opening the console. Installer qualification requires [Windows pipe isolation](#windows-pipe-isolation). The daemon owns scientific input, policy and recovery. [WiX bundles and native bootstrapper applications](https://docs.firegiant.com/wix/tools/burn/) · [Per-user installation](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context) · [Verified signed installation](https://learn.microsoft.com/en-us/windows/win32/msi/authoring-a-fully-verified-signed-installation) · [Windows Installer rollback](https://learn.microsoft.com/en-us/windows/win32/msi/rollback-installation)
 
 Closing the map leaves the managed daemon able to finish and persist local processing. The installer and app use an orderly stop for upgrade, repair and remove, with a bounded wait and a retry or exit when ownership cannot be verified. Only an explicit in-app preference can enable launch at sign-in. The install transaction works offline and carries no provider credentials, private locations or retained provider recordings.
 
@@ -85,14 +85,13 @@ the offline daemon and verifies that its owned process is serving the new
 local pipe before opening the console. The console receives the absolute
 catalog path and its original digest. Closing the console leaves the offline
 daemon available. Opening `ShakeMon.exe` again uses the same owner for that
-user and version directory. `ShakeMon.exe --stop` terminates that owner's
-session-only process group.
+Windows user, session and version directory. `ShakeMon.exe --stop`
+terminates that owner's offline process group.
 
 This launch path is limited to the authored, session-only offline runtime.
-The signed installer still needs a publisher trust anchor, pipe access
-verification from another local account, and clean-user installation and
-recovery checks. A durable live runtime requires its own drain and
-maintenance protocol.
+The signed installer still needs a publisher trust anchor and clean-user
+installation and recovery checks. A durable live runtime requires its own
+drain and maintenance protocol.
 
 Include the original `payload/package-manifest.json` and the separately
 receipted `payload/ShakeMon.exe` alongside the manifest's 28 listed members.
@@ -103,6 +102,36 @@ the publisher through the package.
 Finalize any signing of the daemon and console executables before generating
 the payload manifest and building the matching launcher. Signing the launcher
 changes its SHA-256. Record the final launcher digest in the release inventory.
+
+### Windows pipe isolation
+
+Developer-host runs verified same-user console close and reopen, explicit stop,
+and cleanup after the launcher exits forcibly. The launcher keys its owner
+mutex and reopen and stop events to the user SID and canonical version
+directory in the Windows session namespace. Their ACL grants access to the
+owning user and LocalSystem. The launcher's readiness probe checks the daemon
+PID, then the console opens its own connection. [Launcher source](../tools/windows-offline-launcher/launcher.cpp) · [Windows kernel object namespaces](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces)
+
+The daemon rejects remote clients on the first and replacement pipe instances.
+Both use the Windows default pipe ACL, which grants read access to Everyone.
+The client hello checks protocol compatibility after Windows admits a
+connection. Cross-account isolation remains open. Apply an explicit owner ACL
+when creating each pipe instance and fail closed if it cannot be applied.
+[Daemon endpoint](../apps/eewd/src/serve.rs) · [Client admission](../crates/eew-backend/src/session/owned.rs) · [Windows named-pipe security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
+
+Use two authorized, non-elevated Windows accounts on a clean host with the
+exact candidate and its bundled authored replay.
+
+1. Under account A, record the daemon PID and confirm the initial listener is
+   available before the readiness probe or console connects. Establish the
+   original replay after the initial access check. Repeat the access checks on
+   an available replacement instance after normal console close and reopen.
+2. Under account B, check read-only and ordinary read/write opens against
+   each of those exact live test instances. Require `ERROR_ACCESS_DENIED`
+   before the protocol hello. A busy or missing pipe leaves the case unverified.
+3. Verify A still receives the original replay from the same daemon PID.
+   Start and stop B's own launcher and verify that A's daemon and replay
+   remain current.
 
 ## First run inside ShakeMon
 
