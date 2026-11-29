@@ -1804,20 +1804,13 @@ impl Projected {
 
     pub(crate) fn map_arrival_fields(&self) -> impl Iterator<Item = &ArrivalField> {
         let source_reference = self.map_source.as_deref().and_then(|id| {
-            self.source_revisions
-                .iter()
-                .filter(|source| source.product_id == id && source.lifecycle.may_drive_display())
-                .map(|source| source.revision)
-                .chain(
-                    self.source_estimates
-                        .iter()
-                        .filter(|source| {
-                            source.product_id == id && source.lifecycle.may_drive_display()
-                        })
-                        .map(|source| source.revision),
-                )
-                .max()
-                .map(|revision| format!("{id}:{revision}"))
+            let mut revisions = self
+                .current_source_revisions()
+                .filter_map(|(source, revision)| (source == id).then_some(revision));
+            let revision = revisions.next()?;
+            revisions
+                .all(|other| other == revision)
+                .then(|| format!("{id}:{revision}"))
         });
         self.arrival_fields.iter().filter(move |field| {
             self.map_source.is_none()
@@ -2030,6 +2023,19 @@ impl Projected {
     }
     pub(crate) fn source_revisions(&self) -> &[SourceRevision] {
         &self.source_revisions
+    }
+
+    pub(crate) fn current_source_revisions(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.source_revisions
+            .iter()
+            .filter(|source| source.lifecycle.may_drive_display())
+            .map(|source| (source.product_id.as_str(), source.revision))
+            .chain(
+                self.source_estimates
+                    .iter()
+                    .filter(|source| source.lifecycle.may_drive_display())
+                    .map(|source| (source.product_id.as_str(), source.revision)),
+            )
     }
     #[must_use]
     pub fn hypotheses(&self) -> &[eew_products::source::EventHypothesis] {

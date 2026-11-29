@@ -176,13 +176,9 @@ impl EventField {
     fn matches(&self, projected: &Projected, field: NativeField<'_>) -> bool {
         let source_matches =
             |id: &str, revision: u32| id == self.source_id && revision == self.source_revision;
-        let source_current = projected.source_revisions().iter().any(|source| {
-            source.lifecycle.may_drive_display()
-                && source_matches(&source.product_id, source.revision)
-        }) || projected.source_estimates().iter().any(|source| {
-            source.lifecycle.may_drive_display()
-                && source_matches(&source.product_id, source.revision)
-        });
+        let source_current = projected
+            .current_source_revisions()
+            .any(|(id, revision)| source_matches(id, revision));
         let reference = format!("{}:{}", self.source_id, self.source_revision);
         source_current
             && match field {

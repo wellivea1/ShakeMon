@@ -1344,18 +1344,7 @@ enum StationArrivalScope {
 
 impl StationArrivalScope {
     fn selected(projected: &Projected, selected_field: Option<&Selection>) -> Self {
-        let mut current_sources = projected
-            .source_revisions()
-            .iter()
-            .filter(|source| source.lifecycle.may_drive_display())
-            .map(|source| (source.product_id.as_str(), source.revision))
-            .chain(
-                projected
-                    .source_estimates()
-                    .iter()
-                    .filter(|source| source.lifecycle.may_drive_display())
-                    .map(|source| (source.product_id.as_str(), source.revision)),
-            );
+        let mut current_sources = projected.current_source_revisions();
         if let Some((id, revision)) = selected_field.and_then(Selection::original_source_revision) {
             return if current_sources.any(|source| source == (id, revision)) {
                 Self::Exact(format!("{id}:{revision}"))
