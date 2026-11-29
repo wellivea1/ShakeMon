@@ -3,7 +3,10 @@
 use super::{ConditionUnavailable, HostSourceAssessment, site_identity};
 use eew_core::{DecisionLifecycleLedgerHead, EventLifecycleRef};
 use eew_domain::{ContentHash, MonotonicTimestamp};
-use eew_products::{site_arrival::SiteReferenceClock, source_v2::LiveSourceTiming};
+use eew_products::{
+    site_arrival::{NominalSiteArrivals, SiteReferenceClock},
+    source_v2::LiveSourceTiming,
+};
 use eew_protocol::{
     Lifecycle, LineageKind, MonitoredSite, OpaqueId, ProductEnvelope, ProductKind,
     ProtocolTimestamp, Revision,
@@ -96,6 +99,10 @@ impl Inspection {
             || self.site_revision != site.revision
             || !site.active
             || self.profile_id.is_empty()
+            || site
+                .local_decision_profile_id
+                .as_ref()
+                .is_some_and(|profile| profile.as_str() != self.profile_id)
             || self.policy_sha256 != assessment.policy_sha256
             || assessment.target.identity_sha256 != site_identity(site.site_id.as_str()).ok()?
             || assessment.target.snapshot_sha256 != digest(site)?
@@ -144,31 +151,47 @@ impl Inspection {
         let arrivals = parent(arrival_pin, ProductKind::SiteImpact)?;
         let source = parent(source_pin, ProductKind::SourceRevision)?;
         let hypothesis = parent(hypothesis_pin, ProductKind::EventHypothesis)?;
-        let event: EventLifecycleRef =
-            serde_json::from_value(hypothesis.payload["event_lifecycle"]["identity"].clone())
-                .ok()?;
+        let event = crate::source::live::match_event_revision(source, hypothesis)?;
+        let site_reference: NominalSiteArrivals =
+            serde_json::from_value(arrivals.payload.clone()).ok()?;
+        site_reference.validate().ok()?;
+        let source_expiry = source_cutoff(source)?;
+        let source_envelope_sha256 = source_pin.sha256?.to_hex();
+        let mut forecast_source_refs = forecast
+            .lineage
+            .iter()
+            .filter(|pin| pin.kind == LineageKind::Product && pin.id == source.product_id);
         if event != readback.event
             || forecast.payload_schema_version != eew_products::source_prediction::FIELD_SCHEMA
             || arrivals.payload_schema_version != eew_products::site_arrival::SCHEMA
-            || arrivals.payload["site_id"] != site.site_id.as_str()
-            || arrivals.payload["site_revision"] != site.revision.get()
+            || site_reference.product_id != arrivals.product_id.as_str()
+            || site_reference.revision != arrivals.revision.get()
+            || site_reference.site_id != site.site_id.as_str()
+            || site_reference.site_revision != site.revision.get()
             || forecast.payload["source"]["product_id"] != source.product_id.as_str()
             || forecast.payload["source"]["revision"] != source.revision.get()
+            || forecast_source_refs.next() != Some(source_pin)
+            || forecast_source_refs.next().is_some()
+            || !site_reference.sources.iter().any(|entry| {
+                entry.source.product_id == source.product_id.as_str()
+                    && entry.source.revision == source.revision.get()
+                    && entry.source.schema == source.payload_schema_version
+                    && entry.source.envelope_sha256 == source_envelope_sha256
+                    && entry.source_expiry_monotonic == Some(source_expiry)
+                    && entry.values.is_some()
+            })
         {
             return None;
         }
-        let arrival_clock: SiteReferenceClock =
-            serde_json::from_value(arrivals.payload["clock"].clone()).ok()?;
-        arrival_clock.validate().ok()?;
         let SiteReferenceClock::Live {
             expiry_monotonic: Some(arrival_cutoff),
             ..
-        } = arrival_clock
+        } = site_reference.clock
         else {
             return None;
         };
         let parent_cutoff_monotonic = arrival_cutoff
-            .min(source_cutoff(source)?)
+            .min(source_expiry)
             .min(source_cutoff(hypothesis)?);
         let parent_cutoff_utc = forecast
             .expiry_utc?

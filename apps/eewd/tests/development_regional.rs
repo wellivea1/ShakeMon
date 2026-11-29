@@ -4816,6 +4816,82 @@ async fn authored_regional_source_run(
                 })
                 .is_none()
         );
+        let serialized_hash =
+            |bytes: Vec<u8>| eew_domain::ContentHash::from_bytes(Sha256::digest(bytes).into());
+        let repin_assessment = |readback: &mut source_inspection::Readback| {
+            readback.cut.assessment_sha256 =
+                serialized_hash(serde_json::to_vec(&readback.original)?);
+            readback.cut.evaluation_sha256 =
+                serialized_hash(serde_json::to_vec(&readback.original.payload)?);
+            Ok::<_, serde_json::Error>(())
+        };
+        // The ordinary route accepts its configured profile with no explicit
+        // site override. Change only the wrapper profile after binding an
+        // authored explicit site and its matching assessment digest.
+        assert!(site.local_decision_profile_id.is_none());
+        let mut explicit_site = site.clone();
+        let profile = OpaqueId::new("policy_profile", "authored.conditional.policy")?;
+        explicit_site.local_decision_profile_id = Some(profile.clone());
+        let mut explicit = inspection.clone();
+        explicit.profile_id = profile.as_str().into();
+        let explicit_readback = explicit
+            .readback
+            .as_mut()
+            .ok_or("explicit profile readback")?;
+        explicit_readback.original.payload["target"]["snapshot_sha256"] =
+            serde_json::to_value(serialized_hash(serde_json::to_vec(&explicit_site)?))?;
+        repin_assessment(explicit_readback)?;
+        assert!(explicit.bind(&explicit_site, parent).is_some());
+        explicit.profile_id = "substituted.policy".into();
+        assert!(explicit.bind(&explicit_site, parent).is_none());
+
+        // The other hypothesis has a valid original source of its own.
+        // Re-pinning it and its original event identity cannot bind it to
+        // the retained assessment's source from the first event.
+        let [_, _, source_pin, hypothesis_pin] = readback.original.lineage.as_slice() else {
+            return Err("four original assessment parents required".into());
+        };
+        let mut foreign_source = parent(&source_pin.id).ok_or("original source")?.clone();
+        let mut foreign_hypothesis = parent(&hypothesis_pin.id)
+            .ok_or("original hypothesis")?
+            .clone();
+        let mut foreign_event = readback.event;
+        foreign_event.event_id.sequence = foreign_event
+            .event_id
+            .sequence
+            .checked_add(1)
+            .ok_or("second authored event sequence")?;
+        let stem = format!(
+            "event.{}.{}",
+            foreign_event.event_id.authority_sha256.to_hex(),
+            foreign_event.event_id.sequence
+        );
+        foreign_source.product_id = OpaqueId::new("product_id", format!("{stem}.source"))?;
+        foreign_source.payload["product_id"] = json!(foreign_source.product_id);
+        foreign_hypothesis.product_id = OpaqueId::new("product_id", format!("{stem}.hypothesis"))?;
+        foreign_hypothesis.payload["hypothesis_id"] = json!(stem);
+        foreign_hypothesis.payload["event_lifecycle"]["identity"] = json!(foreign_event);
+        assert_eq!(
+            eewd::source_event::match_revision(&foreign_source, &foreign_hypothesis)?,
+            foreign_event
+        );
+        let mut mixed = inspection.clone();
+        let mixed_readback = mixed.readback.as_mut().ok_or("mixed event readback")?;
+        mixed_readback.original.lineage[3] = eewd::source_event::envelope_pin(&foreign_hypothesis)?;
+        mixed_readback.event = foreign_event;
+        repin_assessment(mixed_readback)?;
+        assert!(
+            mixed
+                .bind(site, |id| {
+                    if *id == foreign_hypothesis.product_id {
+                        Some(&foreign_hypothesis)
+                    } else {
+                        parent(id)
+                    }
+                })
+                .is_none()
+        );
+
         let evaluated = bound.assessment.evaluated_at;
         assert!(bound.current_at(
             evaluated.monotonic,

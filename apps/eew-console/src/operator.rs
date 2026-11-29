@@ -77,14 +77,7 @@ pub(super) struct Workspace {
     recording_path: String,
     pub focus_trace: bool,
     pub capture_alert_update: bool,
-    held_site_time: Option<HeldSiteTime>,
-}
-
-struct HeldSiteTime {
-    service: String,
-    cut: eew_domain::ContentHash,
-    wall: ProtocolTimestamp,
-    time: crate::client::SitePublicationTime,
+    site_time: crate::client::SitePublicationGuard,
 }
 
 impl Workspace {
@@ -102,40 +95,6 @@ impl Workspace {
         self.details = false;
         self.station = None;
         self.hover = None;
-    }
-
-    fn preserve_site_time(
-        &mut self,
-        scope: Option<(&str, eew_domain::ContentHash)>,
-        wall: Option<ProtocolTimestamp>,
-        time: Option<crate::client::SitePublicationTime>,
-    ) -> Option<crate::client::SitePublicationTime> {
-        let (service, cut) = scope?;
-        let wall = wall?;
-        let mut time = time?;
-        if let Some(previous) = self
-            .held_site_time
-            .as_mut()
-            .filter(|previous| previous.service == service && previous.cut == cut)
-        {
-            if wall < previous.wall {
-                return None;
-            }
-            // An ordinary reconnect supplies a fresh causal anchor, while this
-            // original cut keeps any expiry already observed by Watch.
-            time.monotonic_nanos = time.monotonic_nanos.max(previous.time.monotonic_nanos);
-            time.utc_nanos = time.utc_nanos.max(previous.time.utc_nanos);
-            previous.wall = wall;
-            previous.time = time;
-        } else {
-            self.held_site_time = Some(HeldSiteTime {
-                service: service.to_owned(),
-                cut,
-                wall,
-                time,
-            });
-        }
-        Some(time)
     }
 }
 pub(super) fn home_bounds() -> Result<GeographicBounds, eew_viz::camera::CameraError> {
@@ -477,30 +436,14 @@ fn site_decision_remaining(
     deadline: eew_domain::MonotonicTimestamp,
     utc_deadline: i64,
 ) -> Result<Duration, &'static str> {
-    const NO_CLOCK: &str = "Site decision clock unavailable";
-    const EXPIRED: &str = "Site decision lease elapsed";
-    if backend
-        .latest_publication_monotonic
-        .is_none_or(|writer| writer < began)
-    {
-        return Err(NO_CLOCK);
-    }
-    let observed = time.site.ok_or(NO_CLOCK)?;
-    let monotonic_remaining = deadline
-        .nanos()
-        .checked_sub(observed.monotonic_nanos)
-        .filter(|remaining| *remaining > 0)
-        .ok_or(EXPIRED)?;
-    let utc_remaining = utc_deadline
-        .checked_sub(observed.utc_nanos)
-        .and_then(|remaining| u64::try_from(remaining).ok())
-        .filter(|remaining| *remaining > 0)
-        .ok_or(EXPIRED)?;
-    let freshness_remaining = current::PUBLICATION_TIMEOUT
-        .checked_sub(observed.writer_age)
-        .filter(|remaining| !remaining.is_zero())
-        .ok_or("Waiting for a current site decision publication")?;
-    Ok(Duration::from_nanos(monotonic_remaining.min(utc_remaining)).min(freshness_remaining))
+    use crate::client::SitePublicationError;
+    backend
+        .site_publication_remaining(time.site, began, deadline, utc_deadline)
+        .map_err(|error| match error {
+            SitePublicationError::ClockUnavailable => "Site decision clock unavailable",
+            SitePublicationError::Elapsed => "Site decision lease elapsed",
+            SitePublicationError::WriterSilent => "Waiting for a current site decision publication",
+        })
 }
 
 fn live_summary(backend: &BackendView, projected: &Projected, now: Instant) -> Summary {
@@ -1031,7 +974,7 @@ impl Console {
             .as_deref()
             .zip(cut)
             .filter(|_| self.backend.connection.is_current());
-        let site = self.operator.preserve_site_time(
+        let site = self.operator.site_time.preserve(
             scope,
             wall,
             self.backend.site_publication_time_at(now, wall),
@@ -2569,22 +2512,26 @@ mod tests {
             writer_age: Duration::ZERO,
         };
         let expired = watch
-            .preserve_site_time(original_cut, Some(stepped), Some(time(20, stepped)))
+            .site_time
+            .preserve(original_cut, Some(stepped), Some(time(20, stepped)))
             .ok_or("forward step")?;
         assert!(expired.utc_nanos >= expiry);
-        assert!(watch.preserve_site_time(None, None, None).is_none());
+        assert!(watch.site_time.preserve(None, None, None).is_none());
         assert!(
             watch
-                .preserve_site_time(original_cut, Some(wall), Some(time(10, wall)),)
+                .site_time
+                .preserve(original_cut, Some(wall), Some(time(10, wall)),)
                 .is_none()
         );
         let after_reconnect = watch
-            .preserve_site_time(original_cut, Some(stepped), Some(time(10, stepped)))
+            .site_time
+            .preserve(original_cut, Some(stepped), Some(time(10, stepped)))
             .ok_or("same cut at corrected high water")?;
         assert!(after_reconnect.utc_nanos >= expiry);
         assert_eq!(after_reconnect.monotonic_nanos, 20);
         let next = watch
-            .preserve_site_time(next_cut, Some(wall), Some(time(30, wall)))
+            .site_time
+            .preserve(next_cut, Some(wall), Some(time(30, wall)))
             .ok_or("a genuinely new cut")?;
         assert!(next.utc_nanos < expiry);
         Ok(())

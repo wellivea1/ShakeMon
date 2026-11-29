@@ -1,9 +1,16 @@
 //! Focused presentation of one original saved-site revision.
 
 use super::{exact_field, heading, persistence_label, small};
-use crate::{client::BackendView, projection::Projected, theme};
-use eew_protocol::MonitoredSite;
+use crate::{
+    client::{BackendView, SitePublicationGuard},
+    projection::Projected,
+    theme,
+};
+use eew_backend::site::policy::source_inspection::BoundAssessment;
+use eew_domain::ContentHash;
+use eew_protocol::{MonitoredSite, ProtocolTimestamp};
 use egui::Ui;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -47,6 +54,7 @@ pub(super) fn panel(
     site: &MonitoredSite,
     backend: &BackendView,
     observe_arrivals: bool,
+    source_policy_time: &mut SitePublicationGuard,
 ) -> Option<super::VisibleArrival> {
     ui.horizontal_wrapped(|ui| {
         for candidate in Tab::all() {
@@ -64,7 +72,7 @@ pub(super) fn panel(
             super::motion_envelopes(ui, projected, site, backend);
         }
         Tab::Policy if backend.mode == Some(eew_protocol::BackendMode::LiveShadow) => {
-            source_policy_inspection(ui, projected, site, backend);
+            source_policy_inspection(ui, projected, site, backend, source_policy_time);
         }
         Tab::Policy => super::site_policy_preview(ui, projected, site, backend),
         Tab::Review => super::post_event_site_review(ui, projected, site),
@@ -81,10 +89,8 @@ fn source_policy_inspection(
     projected: &Projected,
     site: &MonitoredSite,
     backend: &BackendView,
+    time: &mut SitePublicationGuard,
 ) {
-    use eew_domain::MonotonicTimestamp;
-    use eew_protocol::{ProtocolTimestamp, UtcBoundaryEvidence};
-
     let current = projected.source_inspection().filter(|view| {
         backend.connection.is_current()
             && site.active
@@ -94,25 +100,20 @@ fn source_policy_inspection(
                 == Some(view.original.service_instance_id.as_str())
             && backend.stream_epoch.as_deref() == Some(view.original.stream_epoch.as_str())
     });
-    let current = current.filter(|view| {
-        let Some(monotonic) = backend.publication_monotonic_at(std::time::Instant::now()) else {
-            return false;
-        };
-        let Some(UtcBoundaryEvidence::Observed { at_utc, .. }) = backend
-            .latest_message_transit
-            .as_ref()
-            .map(|transit| &transit.backend_publication_utc)
-        else {
-            return false;
-        };
-        view.bound
-            .current_at(MonotonicTimestamp::from_nanos(monotonic), *at_utc)
-    });
-    let Some((view, original)) = current.and_then(|view| {
-        view.original
-            .readback
-            .as_ref()
-            .map(|original| (view, original))
+    let Some((view, original, remaining)) = current.and_then(|view| {
+        let original = view.original.readback.as_ref()?;
+        let remaining = source_inspection_remaining(
+            backend,
+            &view.bound,
+            (
+                view.original.service_instance_id.as_str(),
+                original.cut.sha256,
+            ),
+            time,
+            Instant::now(),
+            crate::client::now_timestamp().ok(),
+        )?;
+        Some((view, original, remaining))
     }) else {
         small(
             ui,
@@ -120,6 +121,7 @@ fn source_policy_inspection(
         );
         return;
     };
+    ui.ctx().request_repaint_after(remaining);
     heading(ui, "Conditional source assessment");
     exact_field(ui, "Result", "Source prediction unavailable");
     exact_field(ui, "Policy", &view.original.profile_id);
@@ -169,7 +171,7 @@ fn source_policy_inspection(
     );
     exact_field(
         ui,
-        "Acknowledged checkpoint head",
+        "Retained acknowledged checkpoint head",
         &format!(
             "{} · {}",
             original.cut.acknowledged_head.sequence,
@@ -186,8 +188,35 @@ fn source_policy_inspection(
     }
     small(
         ui,
-        "Experimental inspection of a retained assessment. Host clocks are unqualified. Warning and protective action are disabled.",
+        "Experimental inspection. The service attests to the retained cut and checkpoint. Host clocks are unqualified. Warning and protective action are disabled.",
     );
+}
+
+fn source_inspection_remaining(
+    backend: &BackendView,
+    bound: &BoundAssessment,
+    scope: (&str, ContentHash),
+    guard: &mut SitePublicationGuard,
+    now: Instant,
+    wall: Option<ProtocolTimestamp>,
+) -> Option<Duration> {
+    let observed = guard.preserve(
+        Some(scope),
+        wall,
+        backend.site_publication_time_at(now, wall),
+    )?;
+    let evaluated = bound.assessment.evaluated_at;
+    if observed.utc_nanos < evaluated.utc.utc().unix_nanos() {
+        return None;
+    }
+    backend
+        .site_publication_remaining(
+            Some(observed),
+            evaluated.monotonic,
+            bound.parent_cutoff_monotonic,
+            bound.parent_cutoff_utc.unix_nanos(),
+        )
+        .ok()
 }
 
 fn overview(ui: &mut Ui, projected: &Projected, site: &MonitoredSite, backend: &BackendView) {
@@ -265,7 +294,15 @@ mod tests {
             ..BackendView::default()
         };
         let text = crate::a11y::tree_of(|ui| {
-            let _rendered = panel(ui, &mut Tab::Policy, &projected, site, &backend, false);
+            let _rendered = panel(
+                ui,
+                &mut Tab::Policy,
+                &projected,
+                site,
+                &backend,
+                false,
+                &mut SitePublicationGuard::default(),
+            );
         })
         .nodes
         .into_iter()
@@ -287,6 +324,124 @@ mod tests {
             !text.contains("recorded development policy preview"),
             "{text}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_source_inspection_spends_transit_and_both_parent_cutoffs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_backend::site::policy::{
+            ConditionUnavailable, HOST_SOURCE_ASSESSMENT_SCHEMA, HostSourceAssessment, PolicyScore,
+        };
+        use eew_core::{Clock, DecisionTargetRef, ManualClock};
+        use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+        use eew_protocol::{BackendPublication, MessageTransitTiming, OpaqueId, Sha256Hex};
+
+        let reference = ProtocolTimestamp::parse("2026-08-24T12:00:00Z")?;
+        let utc = |offset: i64| {
+            UtcTimestamp::from_unix_nanos(reference.unix_nanos() + offset)
+                .map(ProtocolTimestamp::from_utc)
+        };
+        let stamp = MonotonicTimestamp::from_nanos;
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(reference.utc()),
+            stamp(1_050_000_000),
+        );
+        let digest = ContentHash::from_bytes([7; 32]);
+        let pin = Sha256Hex::from_content_hash(digest);
+        let mut bound = BoundAssessment {
+            assessment: HostSourceAssessment {
+                schema_version: HOST_SOURCE_ASSESSMENT_SCHEMA.into(),
+                evaluated_at: clock.now()?,
+                policy_sha256: digest,
+                target: DecisionTargetRef {
+                    identity_sha256: digest,
+                    snapshot_sha256: digest,
+                },
+                forecast_envelope_sha256: pin,
+                arrival_envelope_sha256: pin,
+                source_envelope_sha256: Some(pin),
+                score: PolicyScore {
+                    value: None,
+                    units: "conditional model aleatory probability".into(),
+                    source_model_median_si: None,
+                    source_model_aleatory_sigma_ln: None,
+                    nominal_s_lead_s: None,
+                    total_uncertainty_known: false,
+                    physically_unwarnable: None,
+                    unavailable: Some(ConditionUnavailable::SourcePredictionUnavailable),
+                },
+                valid_until_monotonic: None,
+                valid_until_utc_nanos: None,
+                warning_capability: false,
+            },
+            parent_cutoff_monotonic: stamp(1_500_000_000),
+            parent_cutoff_utc: utc(600_000_000)?,
+        };
+        let start = Instant::now();
+        let writer = BackendPublication::host_unqualified(reference, stamp(1_100_000_000));
+        let transit = MessageTransitTiming::current_with_publication(
+            OpaqueId::new("fixture", "conditional.site.publication")?,
+            reference,
+            &writer,
+            utc(100_000_000)?,
+        )?;
+        let mut backend = BackendView {
+            latest_message_transit: Some(transit),
+            latest_publication_monotonic: Some(writer.at_monotonic),
+            site_publication_clock: Some(crate::client::SitePublicationClock {
+                hello_started_at: start,
+                first_writer_nanos: 1_000_000_000,
+            }),
+            publication_received_at: start + Duration::from_millis(150),
+            ..BackendView::default()
+        };
+        let scope = ("conditional.service", digest);
+        let fresh_wall = Some(utc(100_000_000)?);
+        let mut guard = SitePublicationGuard::default();
+        let at = |backend: &BackendView,
+                  bound: &BoundAssessment,
+                  guard: &mut SitePublicationGuard,
+                  wall| {
+            source_inspection_remaining(
+                backend,
+                bound,
+                scope,
+                guard,
+                backend.publication_received_at,
+                wall,
+            )
+        };
+        assert_eq!(
+            at(&backend, &bound, &mut guard, fresh_wall),
+            Some(Duration::from_millis(350))
+        );
+
+        // A forward wall step spends the original UTC cap at receipt.
+        assert_eq!(
+            at(&backend, &bound, &mut guard, Some(bound.parent_cutoff_utc)),
+            None
+        );
+        assert_eq!(at(&backend, &bound, &mut guard, fresh_wall), None);
+
+        // A delayed first receipt also spends the monotonic cap. Arrival-time
+        // stamping alone still sees the old writer stamp at delivery.
+        backend.publication_received_at = start + Duration::from_millis(500);
+        guard = SitePublicationGuard::default();
+        assert_eq!(
+            backend.publication_monotonic_at(backend.publication_received_at),
+            Some(1_100_000_000)
+        );
+        assert_eq!(at(&backend, &bound, &mut guard, fresh_wall), None);
+
+        bound.parent_cutoff_monotonic = stamp(3_500_000_000);
+        bound.parent_cutoff_utc = utc(4_000_000_000)?;
+        assert_eq!(
+            at(&backend, &bound, &mut guard, fresh_wall),
+            Some(Duration::from_millis(600))
+        );
+        backend.publication_received_at = start + Duration::from_millis(1_100);
+        assert_eq!(at(&backend, &bound, &mut guard, fresh_wall), None);
         Ok(())
     }
 

@@ -286,6 +286,61 @@ pub(crate) struct SitePublicationTime {
     pub writer_age: Duration,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SitePublicationError {
+    ClockUnavailable,
+    Elapsed,
+    WriterSilent,
+}
+
+#[derive(Default)]
+pub(crate) struct SitePublicationGuard {
+    held: Option<HeldSiteTime>,
+}
+
+struct HeldSiteTime {
+    service: String,
+    cut: eew_domain::ContentHash,
+    wall: ProtocolTimestamp,
+    time: SitePublicationTime,
+}
+
+impl SitePublicationGuard {
+    pub(crate) fn preserve(
+        &mut self,
+        scope: Option<(&str, eew_domain::ContentHash)>,
+        wall: Option<ProtocolTimestamp>,
+        time: Option<SitePublicationTime>,
+    ) -> Option<SitePublicationTime> {
+        let (service, cut) = scope?;
+        let wall = wall?;
+        let mut time = time?;
+        if let Some(previous) = self
+            .held
+            .as_mut()
+            .filter(|previous| previous.service == service && previous.cut == cut)
+        {
+            if wall < previous.wall {
+                return None;
+            }
+            // A local reconnect can establish a new causal anchor. The same
+            // original cut still retains expiry already observed on this client.
+            time.monotonic_nanos = time.monotonic_nanos.max(previous.time.monotonic_nanos);
+            time.utc_nanos = time.utc_nanos.max(previous.time.utc_nanos);
+            previous.wall = wall;
+            previous.time = time;
+        } else {
+            self.held = Some(HeldSiteTime {
+                service: service.to_owned(),
+                cut,
+                wall,
+                time,
+            });
+        }
+        Some(time)
+    }
+}
+
 impl BackendView {
     pub(crate) const fn can_open_replay(&self) -> bool {
         self.connection.is_current() && self.replay_open_supported
@@ -351,6 +406,39 @@ impl BackendView {
             utc_nanos: wall_utc.unix_nanos().max(received_floor).max(writer_floor),
             writer_age: Duration::from_nanos(writer_age_nanos),
         })
+    }
+
+    pub(crate) fn site_publication_remaining(
+        &self,
+        time: Option<SitePublicationTime>,
+        began: eew_domain::MonotonicTimestamp,
+        deadline: eew_domain::MonotonicTimestamp,
+        utc_deadline: i64,
+    ) -> Result<Duration, SitePublicationError> {
+        use SitePublicationError::{ClockUnavailable, Elapsed, WriterSilent};
+
+        if self
+            .latest_publication_monotonic
+            .is_none_or(|writer| writer < began)
+        {
+            return Err(ClockUnavailable);
+        }
+        let observed = time.ok_or(ClockUnavailable)?;
+        let monotonic_remaining = deadline
+            .nanos()
+            .checked_sub(observed.monotonic_nanos)
+            .filter(|remaining| *remaining > 0)
+            .ok_or(Elapsed)?;
+        let utc_remaining = utc_deadline
+            .checked_sub(observed.utc_nanos)
+            .and_then(|remaining| u64::try_from(remaining).ok())
+            .filter(|remaining| *remaining > 0)
+            .ok_or(Elapsed)?;
+        let freshness_remaining = eew_backend::site::policy::current::PUBLICATION_TIMEOUT
+            .checked_sub(observed.writer_age)
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(WriterSilent)?;
+        Ok(Duration::from_nanos(monotonic_remaining.min(utc_remaining)).min(freshness_remaining))
     }
 
     fn observe_site_publication(
@@ -788,7 +876,13 @@ async fn session(
                     .capabilities
                     .product_schema_versions
                     .iter()
-                    .any(|schema| schema == eew_backend::site::policy::current::SCHEMA)
+                    .any(|schema| {
+                        matches!(
+                            schema.as_str(),
+                            eew_backend::site::policy::current::SCHEMA
+                                | eew_backend::site::policy::source_inspection::SCHEMA
+                        )
+                    })
             {
                 site_hello = None;
             }
@@ -2025,8 +2119,9 @@ mod tests {
             let mut state = snapshot(&service, &stream);
             state.mode = BackendMode::LiveShadow;
             state.capabilities.modes = vec![BackendMode::LiveShadow];
+            // This ordinary service advertises just source inspection, with no Watch decision owner.
             state.capabilities.product_schema_versions =
-                vec![eew_backend::site::policy::current::SCHEMA.to_owned()];
+                vec![eew_backend::site::policy::source_inspection::SCHEMA.to_owned()];
             let hello = ServerHello {
                 schema_version: SERVER_HELLO_SCHEMA.to_owned(),
                 protocol_version: PROTOCOL_VERSION.to_owned(),
