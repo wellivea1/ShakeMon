@@ -49,10 +49,10 @@ current receipt until the selected session delivers again. Open the waveform
 from a station row, or choose the exact channel under **Waveforms**. Each station
 has a separate bounded raw-count preview, with retention for up to 16 channels.
 The console can show a retained trace from a lost or stale session as last
-observed. The **Station processing** details under **System status** follow the
+observed. The **Station processing** details under **Connection and alerts** follow the
 first descriptor assignment in monitor mode.
 
-For a fixed station view, open **System status → Station processing** in
+For a fixed station view, open **Connection and alerts → Station processing** in
 the console connected to the daemon's local endpoint. The selected station
 shows its configured channels, original admitted receipts, last sample time
 and host UTC receipt time. After a reconnect, the current delivery count

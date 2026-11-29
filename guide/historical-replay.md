@@ -12,10 +12,11 @@ by the system.
 
 ## Open a local session
 
-Start the service as described in [your first run](getting-started.md). In the
-console's Map workspace, choose **Tools** → **Open archive**, enter the local
-descriptor path, and choose **Verify and open**. The current session stays
-visible during verification and remains open if the backend rejects the archive.
+Start the service as described in [your first run](getting-started.md). Open
+**Details** on the watch map or **Tools** in an expanded workspace, then choose
+**Open recording…**. Enter the local descriptor path and choose **Open recording**.
+The current session stays visible during verification and remains open if the
+backend rejects the archive.
 
 You can also open a descriptor when launching the console:
 
