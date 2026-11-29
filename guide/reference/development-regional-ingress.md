@@ -578,8 +578,10 @@ frame format on the distinct configured provider connections.
 
 An observed transport loss on the selected connection can promote the standby
 if every channel has a verified, compatible copy of the latest selected
-interval. Standby transport loss, dropped inputs or normalization refusal
-invalidate earlier overlap. The journal records the proof or the reason the
+interval. As the primary advances, the standby can prove overlap against the
+new primary receipt even when it already sent samples from a later interval.
+Standby transport loss, dropped inputs or normalization refusal invalidate
+earlier overlap. The journal records the proof or the reason the
 handover was withheld. A selected standby starts fresh signal processing and
 withholds whole inputs that overlap closed sample time. It requires the
 witnessed standby session and metadata pins. After a standby transport loss,
