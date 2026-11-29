@@ -1459,21 +1459,27 @@ impl eframe::App for Console {
                 || workspace_capture_ready);
         let mut ready_for_capture = false;
         if let Some(capture) = self.screenshot.as_mut() {
-            ready_for_capture = capture.ready(
-                capture_ready,
-                self.map_context.ready().is_some() && atlas_ready,
-                &self.backend,
-            );
-            let site_arrival_focus = capture.site_arrival_target();
-            let capture_site_present = site_arrival_focus.is_none_or(|id| {
+            let capture_view = screenshot::argument("--screenshot-view");
+            let watch = capture_view.as_deref() == Some("watch");
+            let capture_site = (!capture.omits_private_sites())
+                .then(|| screenshot::argument("--screenshot-site"))
+                .flatten();
+            let site_target = capture
+                .site_arrival_target()
+                .or(capture_site.as_deref().filter(|_| watch));
+            let capture_site_present = site_target.is_none_or(|id| {
                 self.projected
                     .sites()
                     .iter()
                     .any(|site| site.payload.site_id.as_str() == id)
             });
-            if capture.take_setup(ready_for_capture && capture_site_present) {
+            ready_for_capture = capture.ready(
+                capture_ready,
+                self.map_context.ready().is_some() && atlas_ready,
+                &self.backend,
+            ) && capture_site_present;
+            if capture.take_setup(ready_for_capture) {
                 let observe_arrivals = capture.site_arrival_target().is_some();
-                let capture_view = screenshot::argument("--screenshot-view");
                 let map_sites = capture_view.as_deref() == Some("map-sites");
                 if let Some(view) = capture_view.as_deref().and_then(View::for_capture) {
                     self.view = view;
@@ -1544,25 +1550,26 @@ impl eframe::App for Console {
                 if screenshot::argument("--screenshot-focus").as_deref() == Some("navigation") {
                     ctx.memory_mut(|memory| memory.request_focus(self.view.focus_id()));
                 }
-                if capture_view.as_deref() == Some("sites") || map_sites {
-                    if map_sites {
-                        self.tab = SideTab::Sites;
-                    } else {
-                        self.view = View::Sites;
-                    }
-                    if let Some(id) = screenshot::argument("--screenshot-site") {
-                        let site_tab = screenshot::argument("--screenshot-site-tab");
-                        self.site_ui.select_for_capture(
-                            &self.projected,
-                            &id,
-                            if observe_arrivals {
-                                "arrivals"
-                            } else {
-                                site_tab.as_deref().unwrap_or("overview")
-                            },
-                            observe_arrivals,
-                        );
-                    }
+                let sites = capture_view.as_deref() == Some("sites");
+                if map_sites {
+                    self.tab = SideTab::Sites;
+                } else if sites {
+                    self.view = View::Sites;
+                }
+                if (sites || map_sites || watch)
+                    && let Some(id) = capture_site.as_deref()
+                {
+                    let site_tab = screenshot::argument("--screenshot-site-tab");
+                    self.site_ui.select_for_capture(
+                        &self.projected,
+                        id,
+                        if observe_arrivals {
+                            "arrivals"
+                        } else {
+                            site_tab.as_deref().unwrap_or("overview")
+                        },
+                        observe_arrivals,
+                    );
                 }
                 self.selected_field = screenshot::argument("--screenshot-field");
                 if map_sites {

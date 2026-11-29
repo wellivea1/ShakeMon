@@ -306,14 +306,32 @@ fn summary(
         Some(BackendMode::ArchiveReplay) => {
             recorded_site_summary(backend, projected, selected_site)
         }
-        Some(BackendMode::LiveShadow) if no_current_input(backend, projected) => Summary::inactive(
+        Some(BackendMode::LiveShadow) => live_summary(backend, projected),
+        _ => Summary::inactive("Policy unavailable", "No current site policy result"),
+    }
+}
+
+fn live_summary(backend: &BackendView, projected: &Projected) -> Summary {
+    if let Some(reason) = projected.live_station_healths().find_map(|health| {
+        if health.processing.failure.is_some() || health.failure_category.is_some() {
+            Some("A monitored input reported a processing fault")
+        } else if health.finished {
+            Some("A monitored input stopped processing")
+        } else {
+            None
+        }
+    }) {
+        // The feed census suppresses deliveries on worker or journal faults.
+        // Its zero in that state does not establish where input stopped.
+        return Summary::inactive("Policy unavailable", reason);
+    }
+    if no_current_input(backend, projected) {
+        Summary::inactive(
             "Insufficient input",
             "No current receipts on monitored inputs",
-        ),
-        Some(BackendMode::LiveShadow) => {
-            Summary::inactive("Policy unavailable", "No live site policy result")
-        }
-        _ => Summary::inactive("Policy unavailable", "No current site policy result"),
+        )
+    } else {
+        Summary::inactive("Policy unavailable", "No live site policy result")
     }
 }
 
@@ -324,9 +342,6 @@ fn no_current_input(backend: &BackendView, projected: &Projected) -> bool {
         return monitor.stations.iter().all(|station| {
             let health = &station.health;
             health.transport_link != LinkState::Connected
-                || health.finished
-                || health.failure_category.is_some()
-                || health.processing.failure.is_some()
                 || health
                     .channels
                     .iter()
@@ -354,6 +369,7 @@ fn no_current_input(backend: &BackendView, projected: &Projected) -> bool {
         && projected.feed().is_some_and(|feed| {
             feed.feed_id == "development.station"
                 && feed.schema_version == eew_backend::FEED_HEALTH_SCHEMA
+                && feed.link_state == LinkState::Connected
                 && feed.stations.named > 0
                 && feed.stations.delivering == 0
                 && feed.stations.silent == feed.stations.named
@@ -1858,6 +1874,29 @@ mod tests {
             "{receiving}"
         );
         assert!(!receiving.contains("Insufficient input"), "{receiving}");
+        for (category, processing_failure, detail) in [
+            (
+                None,
+                Some("authored processing failure"),
+                "A monitored input reported a processing fault",
+            ),
+            (
+                Some(REGIONAL_JOURNAL_BYTE_LIMIT),
+                None,
+                "Journal byte limit",
+            ),
+        ] {
+            monitor.stations[1].health.failure_category = category.map(str::to_owned);
+            monitor.stations[1].health.processing.failure = processing_failure.map(str::to_owned);
+            roster.payload = serde_json::to_value(&monitor)?;
+            backend.products = vec![feed.clone(), roster.clone()].into();
+            let faulted = watch_card_text(root.path(), backend.clone(), None, false);
+            assert!(faulted.contains("Policy unavailable"), "{faulted}");
+            assert!(faulted.contains(detail), "{faulted}");
+            assert!(!faulted.contains("Insufficient input"), "{faulted}");
+        }
+        monitor.stations[1].health.failure_category = None;
+        monitor.stations[1].health.processing.failure = None;
         monitor.stations[1].active_transport_session = Some("replacement".to_owned());
         roster.payload = serde_json::to_value(&monitor)?;
         backend.products = vec![feed, roster].into();
@@ -1906,6 +1945,27 @@ mod tests {
             current.contains("Selected site · recorded policy preview"),
             "{current}"
         );
+        let mut expired = backend.clone();
+        let mut expired_products = expired.products.to_vec();
+        let parent = policy
+            .rows
+            .iter()
+            .find(|row| row.evaluation.site_id == selected.as_str())
+            .ok_or("selected policy row")?
+            .evaluation
+            .parent_product_id
+            .as_str();
+        expired_products
+            .iter_mut()
+            .find(|p| p.product_id.as_str() == parent)
+            .ok_or("original policy parent")?
+            .expiry_utc = Some(at);
+        expired.products = expired_products.into();
+        let expired = watch_card_text(root.path(), expired, Some(&selected), false);
+        assert!(
+            expired.contains("No below-threshold result for the selected site"),
+            "{expired}"
+        );
         let unselected = watch_card_text(root.path(), backend.clone(), None, false);
         assert!(
             unselected.contains("No active monitored site selected"),
@@ -1919,7 +1979,7 @@ mod tests {
             incoherent.contains("Policy preview is outside the current replay cut"),
             "{incoherent}"
         );
-        for text in [&unselected, &stalled, &incoherent] {
+        for text in [&expired, &unselected, &stalled, &incoherent] {
             assert!(!text.contains("Site evaluated below threshold"), "{text}");
         }
         Ok(())

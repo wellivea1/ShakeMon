@@ -517,12 +517,24 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(check(&["--screenshot", "map.png", "--screenshot-site", "site.one"]).is_err());
+        assert!(
+            check(&[
+                "--screenshot",
+                "watch.png",
+                "--screenshot-view",
+                "watch",
+                "--screenshot-site",
+                "site.one"
+            ])
+            .is_err()
+        );
         assert!(check(&["--screenshot", "view.png", "--screenshot-view", "decisions"]).is_err());
         assert_eq!(
             check(&[
                 "--screenshot",
                 "private.png",
+                "--screenshot-view",
+                "watch",
                 "--screenshot-site",
                 "site.one",
                 INCLUDE_PRIVATE_SITES

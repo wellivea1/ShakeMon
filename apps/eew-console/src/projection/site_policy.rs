@@ -89,6 +89,8 @@ pub(super) fn bind(projected: &mut Projected, envelopes: &[ProductEnvelope]) {
                 let Some(reference) = projected.site_motion.iter().find(|r| {
                     r.product_id.as_str() == e.reference_product_id
                         && r.revision.get() == e.reference_revision
+                        && r.payload.site_id == e.site_id
+                        && r.payload.site_revision == e.site_revision
                 }) else {
                     return false;
                 };
