@@ -200,6 +200,8 @@ pub struct BackendView {
     pub qualification: Option<String>,
     /// Commands still waiting for an answer.
     pub pending_commands: usize,
+    /// Failure from the latest connection attempt, retained until a coherent snapshot.
+    pub last_connection_error: Option<String>,
     /// The most recent command that failed, with its reason.
     pub last_command_error: Option<String>,
     /// Bounded validated command answers for explicit multi-frame UI workflows.
@@ -227,6 +229,7 @@ impl Default for BackendView {
             service_instance_id: None,
             qualification: None,
             pending_commands: 0,
+            last_connection_error: None,
             last_command_error: None,
             command_results: VecDeque::new(),
             deliveries: VecDeque::new(),
@@ -557,9 +560,7 @@ fn record_session_loss(view: &SharedView, detail: String) {
                 delivered.phase = delivery::Phase::Failed;
             }
         }
-        if view.last_command_error.is_none() {
-            view.last_command_error = Some(detail);
-        }
+        view.last_connection_error = Some(detail);
     }
 }
 
@@ -1095,7 +1096,7 @@ fn apply_message(
                 view.pending_commands = view.pending_commands.saturating_sub(1);
                 retain_command_result(view, recorded);
                 if failed {
-                    view.last_command_error = detail;
+                    view.last_command_error = detail.clone();
                 }
                 view.connection = match recoverability {
                     Some(eew_protocol::Recoverability::RequestResnapshot) => {
@@ -1119,7 +1120,8 @@ fn apply_message(
                 recoverability,
                 Some(eew_protocol::Recoverability::Reconnect | eew_protocol::Recoverability::Fatal)
             ) {
-                return Err("the backend required the connection to end".to_owned());
+                return Err(detail
+                    .unwrap_or_else(|| "the backend required the connection to end".to_owned()));
             }
         }
         LogicalMessage::ProtocolError(error) => {
@@ -1140,14 +1142,16 @@ fn apply_message(
                     eew_protocol::Recoverability::Reconnect => Connection::Disconnected {
                         since: Instant::now(),
                     },
-                    eew_protocol::Recoverability::Fatal => Connection::Incompatible { detail },
+                    eew_protocol::Recoverability::Fatal => Connection::Incompatible {
+                        detail: detail.clone(),
+                    },
                 };
             });
             if matches!(
                 recoverability,
                 eew_protocol::Recoverability::Reconnect | eew_protocol::Recoverability::Fatal
             ) {
-                return Err("the backend required the connection to end".to_owned());
+                return Err(detail);
             }
         }
         LogicalMessage::ClientHello(_)
@@ -1203,13 +1207,11 @@ fn validate_snapshot_continuity(
 
 /// Marks the first coherent state of a connection.
 ///
-/// A connection failure is shown through `last_command_error` while the
-/// console is disconnected. Once a new snapshot has been accepted, that
-/// detail describes a session that is no longer current and must not remain
-/// beside a CONNECTED badge. Command failures from the prior session are stale
-/// for the same reason: commands are scoped to its service and stream epoch.
+/// Both the previous connection failure and earlier command errors describe
+/// the old session. A coherent snapshot starts the new session's diagnostics.
 fn mark_snapshot_compatible(view: &mut BackendView) {
     view.connection = Connection::Compatible;
+    view.last_connection_error = None;
     view.last_command_error = None;
     view.command_results.clear();
 }
@@ -1785,7 +1787,8 @@ mod tests {
         record_session_loss(&view, error.clone());
         let view = view.lock().expect("view");
         assert!(matches!(view.connection, Connection::Disconnected { .. }));
-        assert_eq!(view.last_command_error.as_deref(), Some(error.as_str()));
+        assert_eq!(view.last_connection_error.as_deref(), Some(error.as_str()));
+        assert!(view.last_command_error.is_none());
     }
 
     #[tokio::test]
@@ -2118,9 +2121,10 @@ mod tests {
         let error = result.expect_err("silent signed stream must time out");
         assert!(error.contains("regional decision heartbeat"), "{error}");
         let before_loss = Arc::clone(&view.lock().expect("view").products);
-        record_session_loss(&view, error);
+        record_session_loss(&view, error.clone());
         let view = view.lock().expect("view");
         assert!(!view.connection.is_current());
+        assert_eq!(view.last_connection_error.as_deref(), Some(error.as_str()));
         assert_eq!(
             view.last_command_error.as_deref(),
             Some("Signed regional decision observation is read-only.")
@@ -2498,14 +2502,49 @@ mod tests {
             connection: Connection::Disconnected {
                 since: Instant::now(),
             },
-            last_command_error: Some("the old endpoint was not open".to_owned()),
+            last_connection_error: Some("the old endpoint was not open".to_owned()),
+            last_command_error: Some("an old command failed".to_owned()),
             ..BackendView::default()
         };
 
         mark_snapshot_compatible(&mut view);
 
         assert_eq!(view.connection, Connection::Compatible);
+        assert_eq!(view.last_connection_error, None);
         assert_eq!(view.last_command_error, None);
+    }
+
+    #[test]
+    fn system_status_reports_the_latest_connection_failure_over_an_old_command_error() {
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let first = "the endpoint was absent";
+        let latest = "backend signing key is not trusted";
+        record_session_loss(&view, first.to_owned());
+        {
+            let mut guard = view.lock().expect("view");
+            Arc::make_mut(&mut guard).last_command_error = Some("an old command failed".to_owned());
+        }
+        record_session_loss(&view, latest.to_owned());
+        let view = view.lock().expect("view");
+        assert_eq!(view.last_connection_error.as_deref(), Some(latest));
+        assert_eq!(
+            view.last_command_error.as_deref(),
+            Some("an old command failed")
+        );
+        assert!(matches!(view.connection, Connection::Disconnected { .. }));
+        let projected = crate::projection::Projected::default();
+        let tree = crate::a11y::tree_of(|ui| crate::panels::status_rail(ui, &view, &projected));
+        let text: Vec<_> = tree
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+            .collect();
+        assert!(text.iter().any(|label| label.contains(latest)));
+        assert!(
+            !text
+                .iter()
+                .any(|label| label.contains(first) || label.contains("an old command failed"))
+        );
     }
 
     #[test]

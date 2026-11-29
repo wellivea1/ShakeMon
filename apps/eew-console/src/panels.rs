@@ -879,7 +879,10 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
         Connection::Incompatible { detail } | Connection::BackendFailed { detail } => {
             Some(detail.as_str())
         }
-        _ => backend.last_command_error.as_deref(),
+        _ => backend
+            .last_connection_error
+            .as_deref()
+            .or(backend.last_command_error.as_deref()),
     };
     if let Some(detail) = detail {
         note(ui, detail);
