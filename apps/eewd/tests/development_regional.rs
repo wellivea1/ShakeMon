@@ -40,6 +40,8 @@ mod host_policy;
 mod receiver_decisions;
 #[path = "common/regional.rs"]
 mod regional_fixture;
+#[path = "common/regional_response_refusal.rs"]
+mod response_refusal;
 #[path = "common/regional_station_view.rs"]
 mod station_view;
 use regional_fixture::{CHANNELS, STATIONS, frame, metadata};
