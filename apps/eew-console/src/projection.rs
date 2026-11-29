@@ -4118,7 +4118,7 @@ mod tests {
         );
         assert_eq!(painted_cells(&projected, f64::NAN)?, 0);
 
-        let demo = bundled_at_for_tests(6_000_000_000);
+        let demo = super::bundled_at_for_tests(6_000_000_000);
         let arrivals = demo
             .arrival_fields()
             .into_iter()
@@ -4133,7 +4133,7 @@ mod tests {
                     Lifecycle::Active,
                     body,
                 );
-                original.payload_schema_version = ArrivalField::SCHEMA.to_owned();
+                original.payload_schema_version = super::ArrivalField::SCHEMA.to_owned();
                 original.created_utc = local.created_utc;
                 original.effective_utc = local.effective_utc;
                 original.expiry_utc = local.expiry_utc;
