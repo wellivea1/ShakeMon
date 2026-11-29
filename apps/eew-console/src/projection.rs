@@ -192,6 +192,7 @@ pub struct Projected {
     lifecycle_views: Vec<LifecycleProjection>,
     decision_views: Vec<DecisionProjection>,
     current_site_decision: Option<eew_backend::site::policy::current::CurrentSiteDecision>,
+    source_inspection: Option<site_policy::SourceInspection>,
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     site_motion: Vec<StationProduct<eew_products::site_motion::NominalSiteMotion>>,
@@ -509,6 +510,10 @@ impl Projected {
         self.stations.len() + self.station_motion.len()
     }
 
+    pub(crate) fn source_inspection(&self) -> Option<&site_policy::SourceInspection> {
+        self.source_inspection.as_ref()
+    }
+
     /// The live status counter excludes archive availability notices.
     pub(crate) fn display_withheld_count(&self) -> usize {
         if self.backend_mode == Some(eew_protocol::BackendMode::ArchiveReplay) {
@@ -543,7 +548,7 @@ impl Projected {
                 projected.undecodable.push(envelope.product_kind);
                 false
             } else {
-                envelope.lifecycle.is_current() && projected.draw(envelope)
+                envelope.lifecycle.is_current() && projected.draw(envelope, envelopes)
             };
             let decode_failed = projected.undecodable.len() > undecodable_before;
             projected
@@ -553,6 +558,12 @@ impl Projected {
         projected.bind_site_motion(envelopes);
         projected.bind_motion_envelopes(envelopes);
         site_policy::bind(&mut projected, envelopes);
+        projected.source_inspection = site_policy::bind_source_inspection(&projected, envelopes);
+        if let Some(held) = projected.ledger.iter_mut().find(|entry| {
+            entry.payload_schema_version == eew_backend::site::policy::source_inspection::SCHEMA
+        }) {
+            held.drawn = projected.source_inspection.is_some();
+        }
         projected.current_site_decision = decision::project_current(&projected, envelopes);
         if let Some(held) = projected.ledger.iter_mut().find(|entry| {
             entry.payload_schema_version == eew_backend::site::policy::current::SCHEMA
@@ -568,7 +579,7 @@ impl Projected {
     /// Returns whether one did. A `false` here is not an error: most kinds this
     /// system will eventually publish have no view in this console yet, and
     /// saying so is the point of the ledger.
-    fn draw(&mut self, envelope: &ProductEnvelope) -> bool {
+    fn draw(&mut self, envelope: &ProductEnvelope, envelopes: &[ProductEnvelope]) -> bool {
         /// Decodes a payload, recording the kind when it will not decode.
         macro_rules! decode {
             ($type:ty) => {
@@ -677,6 +688,7 @@ impl Projected {
                 if envelope.payload_schema_version
                     == eew_products::source_intensity::FIELD_SCHEMA =>
             {
+                use sha2::{Digest, Sha256};
                 let field = decode!(eew_products::source_intensity::SourceIntensityField);
                 let parent = &field.input_prediction;
                 let parent_id = format!("{}:{}", parent.product_id, parent.revision);
@@ -687,11 +699,34 @@ impl Projected {
                             .as_ref()
                             .is_some_and(|h| h.to_hex() == field.input_prediction_payload_sha256)
                 });
+                let parent_payload_matches = envelope
+                    .payload
+                    .get("input_prediction")
+                    .and_then(|payload| serde_json::to_vec(payload).ok())
+                    .is_some_and(|embedded| {
+                        format!("{:x}", Sha256::digest(&embedded))
+                            == field.input_prediction_payload_sha256
+                            && envelopes
+                                .iter()
+                                .filter(|original| {
+                                    original.lifecycle.is_current()
+                                        && original.product_kind == EnvelopeKind::GroundMotionGrid
+                                        && original.payload_schema_version
+                                            == eew_products::source_prediction::FIELD_SCHEMA
+                                        && original.product_id.as_str() == parent.product_id
+                                        && original.revision.get() == u64::from(parent.revision)
+                                })
+                                .all(|original| {
+                                    serde_json::to_vec(&original.payload)
+                                        .is_ok_and(|bytes| bytes == embedded)
+                                })
+                    });
                 if field.validate().is_err()
                     || field.product_id != envelope.product_id.as_str()
                     || u64::from(field.revision) != envelope.revision.get()
                     || field.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
                     || !parent_bound
+                    || !parent_payload_matches
                 {
                     self.undecodable.push(envelope.product_kind);
                     return false;
@@ -1066,6 +1101,13 @@ impl Projected {
                         return false;
                     }
                 }
+            }
+            EnvelopeKind::SiteImpact
+                if envelope.payload_schema_version
+                    == eew_backend::site::policy::source_inspection::SCHEMA =>
+            {
+                // The inspection is joined to all four original parents below.
+                return false;
             }
             EnvelopeKind::SiteImpact => {
                 let impact = decode!(SiteImpactUnavailable);
@@ -3667,6 +3709,14 @@ mod tests {
                 .iter()
                 .all(|c| c.estimate.is_some() && c.total_sigma_mmi.is_none())
         }));
+        let intensity_parent = fields
+            .iter()
+            .find(|field| {
+                Some(field.product_id.as_str())
+                    == intensity_fields[0].payload["input_prediction"]["product_id"].as_str()
+            })
+            .ok_or("intensity parent envelope")?;
+        check_source_intensity_parent(&intensity_fields[0], intensity_parent)?;
         for (pointer, value) in [
             ("/cells/0/estimate/value", serde_json::json!(0.0)),
             ("/cells/0/total_sigma_mmi", serde_json::json!(0.66)),
@@ -4050,6 +4100,79 @@ mod tests {
         Ok(())
     }
 
+    fn check_source_intensity_parent(
+        child: &ProductEnvelope,
+        parent: &ProductEnvelope,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use eew_products::source_intensity::SourceIntensityField;
+        use sha2::{Digest, Sha256};
+
+        let original: SourceIntensityField = serde_json::from_value(child.payload.clone())?;
+        let input = &original.input_prediction;
+        let verify = |products: &[ProductEnvelope]| {
+            Projected::from_envelopes(products)
+                .source_intensities()
+                .len()
+        };
+        assert_eq!(verify(std::slice::from_ref(child)), 1);
+        let mut signed_zero_parent = parent.clone();
+        signed_zero_parent.payload["source"]["origin_time"]["nominal_s"] = serde_json::json!(-0.0);
+        assert_eq!(signed_zero_parent.payload, parent.payload);
+        assert_ne!(
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&signed_zero_parent.payload)?)
+            ),
+            original.input_prediction_payload_sha256
+        );
+        let signed_zero_cut = Projected::from_envelopes(&[signed_zero_parent, child.clone()]);
+        assert_eq!(signed_zero_cut.source_predictions().len(), 1);
+        assert!(
+            signed_zero_cut.source_intensities().is_empty(),
+            "equal JSON values can differ on the producer's payload hash basis"
+        );
+
+        let mut other_config = input.config.clone();
+        other_config.reference_site.vs30_mps = 450.0;
+        let other_prediction = eew_source::ground_motion::predict_field(
+            &other_config,
+            &input.source,
+            &input.source_payload_sha256,
+            &"d".repeat(64),
+            input.measure,
+        )?;
+        let other_hash = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&serde_json::to_value(
+                &other_prediction
+            )?)?)
+        );
+        assert_ne!(other_hash, original.input_prediction_payload_sha256);
+        let other_intensity = SourceIntensityField::from_prediction(
+            other_prediction,
+            original.input_prediction_payload_sha256,
+            original.configuration_sha256,
+            original.config,
+        )?;
+        let mut other = child.clone();
+        other.payload = serde_json::to_value(other_intensity)?;
+        assert_eq!(
+            verify(std::slice::from_ref(&other)),
+            0,
+            "the claimed parent digest should identify the embedded ground-motion prediction"
+        );
+
+        other.payload["input_prediction_payload_sha256"] = serde_json::json!(&other_hash);
+        other.lineage[0].sha256 = Some(Sha256Hex::parse(&other_hash)?);
+        assert_eq!(verify(std::slice::from_ref(&other)), 1);
+        assert_eq!(
+            verify(&[parent.clone(), other]),
+            0,
+            "the original prediction present in the cut must match the intensity parent"
+        );
+        Ok(())
+    }
+
     fn check_displayed_source_intensity(
         envelopes: &[ProductEnvelope],
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -4088,6 +4211,14 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
+        let field_key = |console: &crate::Console| {
+            crate::a11y::tree_of(|ui| console.field_key(ui))
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         assert!(console.projected.map_prefers_direct());
         assert_eq!(
             console.displayed_grid().ok_or("direct grid")?.grid_id,
@@ -4100,6 +4231,11 @@ mod tests {
             .ok_or("source prediction")?;
         console.projected.map_source = Some(source.source.product_id.clone());
         let selected_source_text = inspector_text(&mut console);
+        let source_key = field_key(&console);
+        assert!(
+            source_key.contains("Source prediction at native cell centres"),
+            "{source_key}"
+        );
         assert!(!selected_source_text.contains("Support radius"));
         assert!(!selected_source_text.contains("Larger of the two horizontal"));
 
@@ -4113,6 +4249,11 @@ mod tests {
             .ok_or("MMI cell")?
             .value;
         assert_eq!(console.displayed_grid(), Some(&grid));
+        let mmi_key = field_key(&console);
+        assert!(
+            mmi_key.contains("Source MMI from PGA at cell centres"),
+            "{mmi_key}"
+        );
         assert!(matches!(
             console.surface(),
             eew_viz::legend::Surface::Intensity

@@ -41,6 +41,7 @@ pub struct State {
     notice: Option<Notice>,
     observe_arrivals: bool,
     rendered_arrival: Option<VisibleArrival>,
+    source_policy_time: crate::client::SitePublicationGuard,
 }
 
 /// Identity of one numeric reference actually visible in the Sites viewport.
@@ -807,6 +808,7 @@ fn selected_detail(
                 &site.payload,
                 backend,
                 state.observe_arrivals,
+                &mut state.source_policy_time,
             );
         }
     }

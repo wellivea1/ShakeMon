@@ -402,6 +402,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         },
         started,
         clock.clone(),
+        None,
     )?;
     let sites: site_arrivals::Selection =
         file_selection(path, "target-input.json", &json!([site]))?;

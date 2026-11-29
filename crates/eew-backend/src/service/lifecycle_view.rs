@@ -95,6 +95,9 @@ impl BackendService {
             if self.stream_epoch != epoch {
                 return Ok(None);
             }
+            if let Some(inspection) = self.poll_development_regional_source_inspection()? {
+                return Ok(Some(inspection));
+            }
             return self.poll_development_live_station();
         }
         if let Some(manager) = self.decisions.as_mut() {

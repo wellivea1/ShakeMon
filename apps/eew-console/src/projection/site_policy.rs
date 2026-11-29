@@ -1,7 +1,41 @@
 //! Recorded preview projection. Binding validates received values and retains
 //! history; it never chooses thresholds, advances leases or authors decisions.
 use super::{Projected, StationProduct};
+use eew_backend::site::policy::source_inspection::{
+    BoundAssessment, Inspection, PRODUCT_ID, SCHEMA,
+};
 use eew_backend::site::policy::{EvaluationContext, PolicyPreview, evaluate_track};
+
+#[derive(Clone, Debug)]
+pub(crate) struct SourceInspection {
+    pub(crate) original: Inspection,
+    pub(crate) bound: BoundAssessment,
+}
+
+pub(super) fn bind_source_inspection(
+    projected: &Projected,
+    envelopes: &[eew_protocol::ProductEnvelope],
+) -> Option<SourceInspection> {
+    let mut candidates = envelopes
+        .iter()
+        .filter(|p| p.payload_schema_version == SCHEMA);
+    let envelope = candidates.next()?;
+    if candidates.next().is_some()
+        || envelope.product_kind != eew_protocol::ProductKind::SiteImpact
+        || envelope.product_id.as_str() != PRODUCT_ID
+        || !envelope.lifecycle.is_current()
+    {
+        return None;
+    }
+    let original: Inspection = serde_json::from_value(envelope.payload.clone()).ok()?;
+    let site = projected.site(&original.site_id)?;
+    let bound = original.bind(&site.payload, |id| {
+        envelopes
+            .iter()
+            .find(|candidate| candidate.product_id == *id)
+    })?;
+    Some(SourceInspection { original, bound })
+}
 use eew_protocol::ProductEnvelope;
 use sha2::{Digest, Sha256};
 

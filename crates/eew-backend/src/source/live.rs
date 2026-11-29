@@ -12,8 +12,10 @@ use crate::{
     station_motion::{MagnitudeWaveformWindow, magnitude_group_digest},
 };
 use eew_core::{
-    Clock, ClockReading, ComponentGroupKey, ComponentGroupRetirement, EventLifecycleCommand,
-    EventLifecycleProducer, ManualClock, NormalizedWaveformRecord, ResponseCorrectionProfile,
+    Clock, ClockReading, ComponentGroupKey, ComponentGroupRetirement,
+    EVENT_LIFECYCLE_RECORD_SCHEMA, EventLifecycleCommand, EventLifecycleProducer,
+    EventLifecycleRecord, EventLifecycleRef, ManualClock, NormalizedWaveformRecord,
+    ResponseCorrectionProfile,
 };
 use eew_domain::{ContentHash, EvidenceClass, MonotonicTimestamp, UtcTimestamp};
 use eew_ingest::{AdmittedChannelEpoch, SeedLinkStationKey, WaveformSourceIdentity};
@@ -44,6 +46,69 @@ pub use eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA;
 
 pub const MAX_CONFIG_BYTES: usize = 65_536;
 pub const MAX_PRODUCTS: usize = 2_000;
+pub const HYPOTHESIS_SCHEMA: &str = "eew.product.event-hypothesis/1";
+
+/// Match the two original, active envelopes emitted for one regional event revision.
+#[must_use]
+pub fn match_event_revision(
+    source: &ProductEnvelope,
+    hypothesis: &ProductEnvelope,
+) -> Option<EventLifecycleRef> {
+    source.validate().ok()?;
+    hypothesis.validate().ok()?;
+    let body: SourceRevisionV2 = serde_json::from_value(source.payload.clone()).ok()?;
+    body.validate().ok()?;
+    let timing = body.live_timing.as_ref()?;
+    let hypothesis_timing: LiveSourceTiming =
+        serde_json::from_value(hypothesis.payload["live_timing"].clone()).ok()?;
+    let original: EventLifecycleRecord =
+        serde_json::from_value(hypothesis.payload["event_lifecycle"].clone()).ok()?;
+    let identity = original.identity;
+    let stem = format!(
+        "event.{}.{}",
+        identity.event_id.authority_sha256.to_hex(),
+        identity.event_id.sequence
+    );
+    (source.product_kind == ProductKind::SourceRevision
+        && source.payload_schema_version == SourceRevisionV2::LIVE_SCHEMA
+        && hypothesis.product_kind == ProductKind::EventHypothesis
+        && hypothesis.payload_schema_version == HYPOTHESIS_SCHEMA
+        && source.lifecycle == Lifecycle::Active
+        && hypothesis.lifecycle == source.lifecycle
+        && source.product_id.as_str() == format!("{stem}.source")
+        && source.product_id.as_str() == body.product_id
+        && hypothesis.product_id.as_str() == format!("{stem}.hypothesis")
+        && hypothesis.payload["hypothesis_id"] == stem
+        && hypothesis.payload["schema_version"] == HYPOTHESIS_SCHEMA
+        && hypothesis.payload["revisions"] == serde_json::json!([body.revision])
+        && hypothesis.payload["assigned_pick_ids"] == source.payload["input_observation_ids"]
+        && hypothesis.payload["lifecycle"] == source.payload["lifecycle"]
+        && hypothesis.payload["experimental"] == true
+        && hypothesis.payload["warning_capability"] == false
+        && hypothesis.revision == source.revision
+        && source.revision.get() == u64::from(body.revision)
+        && identity.revision == source.revision.get()
+        && identity.event_id.sequence > 0
+        && !original.state.is_terminal()
+        && original.schema_version == EVENT_LIFECYCLE_RECORD_SCHEMA
+        && original.supersedes_revision == body.supersedes_revision.map(u64::from)
+        && !original.evidence_refs.is_empty()
+        && original
+            .evidence_refs
+            .windows(2)
+            .all(|refs| refs[0] < refs[1])
+        && serde_json::to_value(original.evidence_class).ok()? == source.payload["evidence_class"]
+        && source.producer == hypothesis.producer
+        && source.lineage == hypothesis.lineage
+        && source.created_utc == hypothesis.created_utc
+        && source.effective_utc == hypothesis.effective_utc
+        && source.expiry_utc == hypothesis.expiry_utc
+        && *timing == hypothesis_timing
+        && original.generated_at_monotonic <= timing.published_monotonic
+        && timing.expiry_monotonic <= original.expires_at_monotonic)
+        .then_some(identity)
+}
+
 const MAX_EPOCHS: usize = 256;
 const MAX_CANDIDATES: usize = 512;
 const MAX_PICKS: usize = 512;

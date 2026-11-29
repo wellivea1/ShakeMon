@@ -37,6 +37,8 @@ pub struct RegionalSourceViews {
     pub(super) source: RegionalSourceReceiver,
     pub(super) prediction: Option<RegionalPredictionReceiver>,
     pub(super) sites: Option<RegionalSiteArrivalsReceiver>,
+    pub(super) conditional_inspection:
+        Option<eew_backend::site::policy::source_inspection::Receiver>,
 }
 
 impl RegionalSourceViews {
@@ -51,6 +53,9 @@ impl RegionalSourceViews {
         }
         if let Some(sites) = self.sites {
             service.attach_development_regional_site_arrivals(sites)?;
+        }
+        if let Some(inspection) = self.conditional_inspection {
+            service.attach_development_regional_source_inspection(inspection)?;
         }
         Ok(())
     }

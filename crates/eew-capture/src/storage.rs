@@ -429,6 +429,7 @@ impl fmt::Debug for CaptureStorageIdentity {
 #[derive(Clone, Debug)]
 pub struct FilesystemCaptureStorage {
     root: PathBuf,
+    operation_root: PathBuf,
     identity: CaptureStorageIdentity,
 }
 
@@ -440,8 +441,7 @@ impl FilesystemCaptureStorage {
             .map_err(|source| CaptureError::io("create_capture_directory", &root, source))?;
         let canonical_root = fs::canonicalize(&root)
             .map_err(|source| CaptureError::io("identify_capture_directory", &root, source))?;
-        let identity = CaptureStorageIdentity::from_filesystem_canonical_root(&canonical_root);
-        Ok(Self { root, identity })
+        Ok(Self::from_roots(root, canonical_root))
     }
 
     /// Opens an existing capture/evidence root without creating it.
@@ -461,8 +461,24 @@ impl FilesystemCaptureStorage {
         let canonical_root = fs::canonicalize(&root).map_err(|source| {
             CaptureError::io("identify_existing_capture_directory", &root, source)
         })?;
+        Ok(Self::from_roots(root, canonical_root))
+    }
+
+    fn from_roots(configured_root: PathBuf, canonical_root: PathBuf) -> Self {
         let identity = CaptureStorageIdentity::from_filesystem_canonical_root(&canonical_root);
-        Ok(Self { root, identity })
+        // tempfile passes both names directly to Win32 during promotion.
+        // Use the verbatim root for all Windows storage operations so the
+        // temporary and final paths share the directory bound by the identity.
+        let operation_root = if cfg!(windows) {
+            canonical_root
+        } else {
+            configured_root.clone()
+        };
+        Self {
+            root: configured_root,
+            operation_root,
+            identity,
+        }
     }
 
     /// Returns the configured root.
@@ -471,9 +487,13 @@ impl FilesystemCaptureStorage {
         &self.root
     }
 
+    pub(crate) fn operation_root(&self) -> &Path {
+        &self.operation_root
+    }
+
     fn object_path(&self, file_name: &str) -> Result<PathBuf, CaptureError> {
         validate_file_name(file_name)?;
-        Ok(self.root.join(file_name))
+        Ok(self.operation_root.join(file_name))
     }
 
     fn open_verified_exact_object(
@@ -573,15 +593,20 @@ impl FilesystemCaptureStorage {
     }
 
     fn observe_storage_once(&self) -> Result<CaptureStorageSnapshot, CaptureError> {
-        let entries = fs::read_dir(&self.root)
-            .map_err(|source| CaptureError::io("monitor_capture_directory", &self.root, source))?;
+        let entries = fs::read_dir(&self.operation_root).map_err(|source| {
+            CaptureError::io("monitor_capture_directory", &self.operation_root, source)
+        })?;
         let mut finalized_bytes = 0_u64;
         let mut temporary_bytes = 0_u64;
         let mut finalized_file_count = 0_u64;
         let mut temporary_file_count = 0_u64;
         for entry in entries {
             let entry = entry.map_err(|source| {
-                CaptureError::io("monitor_capture_directory_entry", &self.root, source)
+                CaptureError::io(
+                    "monitor_capture_directory_entry",
+                    &self.operation_root,
+                    source,
+                )
             })?;
             let name = entry.file_name().into_string().map_err(|_| {
                 CaptureError::UnexpectedStorageEntry {
@@ -623,8 +648,12 @@ impl FilesystemCaptureStorage {
                 })?;
             }
         }
-        let available_bytes = fs4::available_space(&self.root).map_err(|source| {
-            CaptureError::io("query_capture_available_space", &self.root, source)
+        let available_bytes = fs4::available_space(&self.operation_root).map_err(|source| {
+            CaptureError::io(
+                "query_capture_available_space",
+                &self.operation_root,
+                source,
+            )
         })?;
         Ok(CaptureStorageSnapshot::new(
             available_bytes,
@@ -673,13 +702,17 @@ impl FilesystemCaptureStorage {
         if maximum_objects == 0 {
             return Err(CaptureError::InvalidInventoryLimit);
         }
-        let entries = fs::read_dir(&self.root).map_err(|source| {
-            CaptureError::io("inventory_capture_directory", &self.root, source)
+        let entries = fs::read_dir(&self.operation_root).map_err(|source| {
+            CaptureError::io("inventory_capture_directory", &self.operation_root, source)
         })?;
         let mut objects = Vec::with_capacity(maximum_objects.min(1_024));
         for entry in entries {
             let entry = entry.map_err(|source| {
-                CaptureError::io("inventory_capture_directory_entry", &self.root, source)
+                CaptureError::io(
+                    "inventory_capture_directory_entry",
+                    &self.operation_root,
+                    source,
+                )
             })?;
             if objects.len() == maximum_objects {
                 return Err(CaptureError::StorageInventoryLimitExceeded {
@@ -710,10 +743,10 @@ impl FilesystemCaptureStorage {
                 kind,
             });
         }
-        let available_bytes = fs4::available_space(&self.root).map_err(|source| {
+        let available_bytes = fs4::available_space(&self.operation_root).map_err(|source| {
             CaptureError::io(
                 "query_capture_inventory_available_space",
-                &self.root,
+                &self.operation_root,
                 source,
             )
         })?;
@@ -732,8 +765,10 @@ impl CaptureStorage for FilesystemCaptureStorage {
         let mut temporary = Builder::new()
             .prefix(&temporary_prefix)
             .suffix(".tmp")
-            .tempfile_in(&self.root)
-            .map_err(|source| CaptureError::io("create_temporary_capture", &self.root, source))?;
+            .tempfile_in(&self.operation_root)
+            .map_err(|source| {
+                CaptureError::io("create_temporary_capture", &self.operation_root, source)
+            })?;
 
         temporary.as_file_mut().write_all(bytes).map_err(|source| {
             CaptureError::io("write_temporary_capture", temporary.path(), source)
@@ -757,7 +792,7 @@ impl CaptureStorage for FilesystemCaptureStorage {
         finalized
             .sync_all()
             .map_err(|source| CaptureError::io("sync_final_capture", &final_path, source))?;
-        sync_directory(&self.root)?;
+        sync_directory(&self.operation_root)?;
         Ok(())
     }
 
@@ -776,12 +811,13 @@ impl CaptureStorage for FilesystemCaptureStorage {
     }
 
     fn list_file_names(&self) -> Result<Vec<String>, CaptureError> {
-        let entries = fs::read_dir(&self.root)
-            .map_err(|source| CaptureError::io("list_capture_directory", &self.root, source))?;
+        let entries = fs::read_dir(&self.operation_root).map_err(|source| {
+            CaptureError::io("list_capture_directory", &self.operation_root, source)
+        })?;
         let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|source| {
-                CaptureError::io("read_capture_directory_entry", &self.root, source)
+                CaptureError::io("read_capture_directory_entry", &self.operation_root, source)
             })?;
             let file_type = entry.file_type().map_err(|source| {
                 CaptureError::io("inspect_capture_directory_entry", entry.path(), source)
@@ -867,7 +903,7 @@ impl CaptureStorageDeletion for FilesystemCaptureStorage {
                 ));
             }
         }
-        sync_directory(&self.root)?;
+        sync_directory(&self.operation_root)?;
         match fs::symlink_metadata(&path) {
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
                 Ok(CaptureStorageDeletionDisposition::Deleted)
@@ -1161,6 +1197,51 @@ mod tests {
         storage.write_immutable("object.bin", b"first")?;
         assert!(storage.write_immutable("object.bin", b"second").is_err());
         assert_eq!(storage.read("object.bin")?, b"first");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn immutable_capture_promotes_through_a_long_temporary_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::windows::ffi::OsStrExt;
+
+        use crate::CaptureFormatV2StagingStorage;
+
+        let temporary = TempDir::new()?;
+        let parent_length = temporary.path().as_os_str().encode_wide().count();
+        let padding = 175_usize.saturating_sub(parent_length + 1).max(1);
+        let configured_root = temporary.path().join("r".repeat(padding));
+        let storage = FilesystemCaptureStorage::new(&configured_root)?;
+        let name = format!("{}.eewc", "a".repeat(64));
+        assert_eq!(storage.root(), configured_root);
+        storage.write_immutable(&name, b"original bytes")?;
+        assert!(matches!(
+            storage.write_immutable(&name, b"attempted replacement"),
+            Err(crate::CaptureError::ImmutableObjectExists { .. })
+        ));
+        let alias = configured_root.join(".");
+        let reopened = FilesystemCaptureStorage::open_existing(&alias)?;
+        assert_eq!(reopened.root(), alias);
+        assert_eq!(storage.storage_identity(), reopened.storage_identity());
+        assert_eq!(reopened.read(&name)?, b"original bytes");
+
+        let mut stage = reopened.create_staging(&name)?;
+        assert!(capture_temporary_file_belongs_to(stage.file_name(), &name)?);
+        let staged = b"pending packet";
+        let length = u64::try_from(staged.len())?;
+        let append = stage.append_synced_verified(staged, length)?;
+        assert_eq!(append.resulting_bytes, length);
+        assert_eq!(stage.read_all_bounded(length)?, staged);
+        let snapshot = reopened.inventory(2)?.snapshot();
+        assert_eq!(snapshot.finalized_file_count(), 1);
+        assert_eq!(snapshot.temporary_file_count(), 1);
+        assert_eq!(snapshot.temporary_bytes(), length);
+        stage.remove_exact(
+            length,
+            ContentHash::from_bytes(Sha256::digest(staged).into()),
+        )?;
+        assert_eq!(reopened.list_file_names()?, [name]);
         Ok(())
     }
 

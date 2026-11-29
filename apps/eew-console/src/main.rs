@@ -1596,9 +1596,7 @@ impl eframe::App for Console {
                     screenshot::argument("--screenshot-cell"),
                 ) {
                     self.field_pinned = cell.split_once(',').and_then(|(row, column)| {
-                        let field = field_ui::fields(&self.projected)
-                            .into_iter()
-                            .find(|f| f.id() == id.id())?;
+                        let field = id.resolve(&self.projected)?;
                         field
                             .grid()
                             .cell_center(row.parse().ok()?, column.parse().ok()?)

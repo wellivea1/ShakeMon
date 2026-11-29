@@ -27,7 +27,7 @@ pub struct HostSourcePolicy {
     point: GeoPoint,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostSourceAssessment {
     pub schema_version: String,
@@ -42,6 +42,9 @@ pub struct HostSourceAssessment {
     pub valid_until_utc_nanos: Option<i64>,
     pub warning_capability: bool,
 }
+
+pub const HOST_SOURCE_ASSESSMENT_SCHEMA: &str =
+    "eew.regional-conditional-source-policy-evaluation/1";
 
 fn error(reason: impl std::fmt::Display) -> BackendError {
     crate::site::SiteRegistryError::Projection {
@@ -201,7 +204,7 @@ impl HostSourcePolicy {
             .map(|(f, a)| f.min(a));
         let mono_cutoff = expiry_monotonic.map(|site| site.min(timing.expiry_monotonic));
         let mut assessment = HostSourceAssessment {
-            schema_version: "eew.regional-conditional-source-policy-evaluation/1".to_owned(),
+            schema_version: HOST_SOURCE_ASSESSMENT_SCHEMA.to_owned(),
             evaluated_at: reading,
             policy_sha256: self.policy_sha256,
             target: self.target,

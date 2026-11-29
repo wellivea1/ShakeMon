@@ -4247,6 +4247,7 @@ async fn authored_regional_source_run(
     locations: &[(f64, f64)],
     case: AuthoredSourceCase,
 ) -> Result<(), Box<dyn Error>> {
+    use eew_backend::site::policy::source_inspection;
     use eew_core::{Clock, ManualClock};
     use eew_domain::{DurationNanos, MonotonicTimestamp};
     use eew_protocol::{ProductEnvelope, ProductKind};
@@ -4558,6 +4559,10 @@ async fn authored_regional_source_run(
         product.product_kind == ProductKind::SiteImpact
             && product.payload_schema_version == eew_products::site_arrival::SCHEMA
     };
+    let is_inspection = |product: &ProductEnvelope| {
+        product.product_kind == ProductKind::SiteImpact
+            && product.payload_schema_version == source_inspection::SCHEMA
+    };
     let is_source = |product: &ProductEnvelope| {
         matches!(
             product.product_kind,
@@ -4598,7 +4603,9 @@ async fn authored_regional_source_run(
                 let products = snapshot
                     .products
                     .into_iter()
-                    .filter(|product| is_source(product) || is_site_arrival(product))
+                    .filter(|product| {
+                        is_source(product) || is_site_arrival(product) || is_inspection(product)
+                    })
                     .filter(|product| product.lifecycle.is_current())
                     .collect::<Vec<_>>();
                 let site_refs = products.iter().filter(|product| is_site_arrival(product));
@@ -4613,7 +4620,26 @@ async fn authored_regional_source_run(
                             sources.iter().any(|source| !source["values"].is_null())
                         })
                 });
+                let exact_inspection = products
+                    .iter()
+                    .find(|product| is_inspection(product))
+                    .and_then(|product| {
+                        serde_json::from_value::<source_inspection::Inspection>(
+                            product.payload.clone(),
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|view| {
+                        view.stream_epoch == snapshot.stream_epoch
+                            && view.service_instance_id == snapshot.service_instance_id
+                            && view
+                                .bind(&target, |id| {
+                                    products.iter().find(|product| product.product_id == *id)
+                                })
+                                .is_some()
+                    });
                 if matched_site
+                    && exact_inspection
                     && products.iter().any(|product| {
                         product.product_kind == ProductKind::SourceRevision
                             && product.payload["magnitude"]["value"].is_number()
@@ -4749,7 +4775,165 @@ async fn authored_regional_source_run(
             &source["site_references"]["journal"],
             Some(8 * 1024 * 1024),
         )?;
-        for product in presented {
+        let inspections: Vec<_> = presented
+            .iter()
+            .filter(|product| is_inspection(product))
+            .collect();
+        let [inspection] = inspections.as_slice() else {
+            return Err("one selected-site inspection should have been published".into());
+        };
+        let inspection: source_inspection::Inspection =
+            serde_json::from_value(inspection.payload.clone())?;
+        let site = service
+            .site_registry()
+            .get(&inspection.site_id)
+            .ok_or("registered inspection site")?;
+        let parent = |id: &eew_protocol::OpaqueId| {
+            presented.iter().find(|product| product.product_id == *id)
+        };
+        let bound = inspection
+            .bind(site, parent)
+            .ok_or("current inspection binding")?;
+        let mut changed_site = site.clone();
+        changed_site.label.push_str(" edited");
+        assert!(inspection.bind(&changed_site, parent).is_none());
+        let readback = inspection
+            .readback
+            .as_ref()
+            .ok_or("durable conditional assessment")?;
+        let mut changed_parent = parent(&readback.original.lineage[0].id)
+            .ok_or("original forecast")?
+            .clone();
+        changed_parent.status_reason = Some("changed original bytes".into());
+        assert!(
+            inspection
+                .bind(site, |id| {
+                    if *id == changed_parent.product_id {
+                        Some(&changed_parent)
+                    } else {
+                        parent(id)
+                    }
+                })
+                .is_none()
+        );
+        let serialized_hash =
+            |bytes: Vec<u8>| eew_domain::ContentHash::from_bytes(Sha256::digest(bytes).into());
+        let repin_assessment = |readback: &mut source_inspection::Readback| {
+            readback.cut.assessment_sha256 =
+                serialized_hash(serde_json::to_vec(&readback.original)?);
+            readback.cut.evaluation_sha256 =
+                serialized_hash(serde_json::to_vec(&readback.original.payload)?);
+            Ok::<_, serde_json::Error>(())
+        };
+        // The ordinary route accepts its configured profile with no explicit
+        // site override. Change only the wrapper profile after binding an
+        // authored explicit site and its matching assessment digest.
+        assert!(site.local_decision_profile_id.is_none());
+        let mut explicit_site = site.clone();
+        let profile = OpaqueId::new("policy_profile", "authored.conditional.policy")?;
+        explicit_site.local_decision_profile_id = Some(profile.clone());
+        let mut explicit = inspection.clone();
+        explicit.profile_id = profile.as_str().into();
+        let explicit_readback = explicit
+            .readback
+            .as_mut()
+            .ok_or("explicit profile readback")?;
+        explicit_readback.original.payload["target"]["snapshot_sha256"] =
+            serde_json::to_value(serialized_hash(serde_json::to_vec(&explicit_site)?))?;
+        repin_assessment(explicit_readback)?;
+        assert!(explicit.bind(&explicit_site, parent).is_some());
+        explicit.profile_id = "substituted.policy".into();
+        assert!(explicit.bind(&explicit_site, parent).is_none());
+
+        // The other hypothesis has a valid original source of its own.
+        // Re-pinning it and its original event identity cannot bind it to
+        // the retained assessment's source from the first event.
+        let [_, _, source_pin, hypothesis_pin] = readback.original.lineage.as_slice() else {
+            return Err("four original assessment parents required".into());
+        };
+        let mut foreign_source = parent(&source_pin.id).ok_or("original source")?.clone();
+        let mut foreign_hypothesis = parent(&hypothesis_pin.id)
+            .ok_or("original hypothesis")?
+            .clone();
+        let mut foreign_event = readback.event;
+        foreign_event.event_id.sequence = foreign_event
+            .event_id
+            .sequence
+            .checked_add(1)
+            .ok_or("second authored event sequence")?;
+        let stem = format!(
+            "event.{}.{}",
+            foreign_event.event_id.authority_sha256.to_hex(),
+            foreign_event.event_id.sequence
+        );
+        foreign_source.product_id = OpaqueId::new("product_id", format!("{stem}.source"))?;
+        foreign_source.payload["product_id"] = json!(foreign_source.product_id);
+        foreign_hypothesis.product_id = OpaqueId::new("product_id", format!("{stem}.hypothesis"))?;
+        foreign_hypothesis.payload["hypothesis_id"] = json!(stem);
+        foreign_hypothesis.payload["event_lifecycle"]["identity"] = json!(foreign_event);
+        assert_eq!(
+            eewd::source_event::match_revision(&foreign_source, &foreign_hypothesis)?,
+            foreign_event
+        );
+        let mut mixed = inspection.clone();
+        let mixed_readback = mixed.readback.as_mut().ok_or("mixed event readback")?;
+        mixed_readback.original.lineage[3] = eewd::source_event::envelope_pin(&foreign_hypothesis)?;
+        mixed_readback.event = foreign_event;
+        repin_assessment(mixed_readback)?;
+        assert!(
+            mixed
+                .bind(site, |id| {
+                    if *id == foreign_hypothesis.product_id {
+                        Some(&foreign_hypothesis)
+                    } else {
+                        parent(id)
+                    }
+                })
+                .is_none()
+        );
+
+        let evaluated = bound.assessment.evaluated_at;
+        assert!(bound.current_at(
+            evaluated.monotonic,
+            eew_protocol::ProtocolTimestamp::from_utc(evaluated.utc.utc()),
+        ));
+        assert!(!bound.current_at(evaluated.monotonic, bound.parent_cutoff_utc));
+        assert!(!bound.current_at(
+            bound.parent_cutoff_monotonic,
+            eew_protocol::ProtocolTimestamp::from_utc(evaluated.utc.utc()),
+        ));
+        let publication = root
+            .path()
+            .join("runs/a/regional-conditional-source-decisions");
+        let cut_bytes =
+            fs::read(publication.join(format!("cut-{:08}.json", readback.cut.ordinal)))?;
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&cut_bytes)),
+            readback.cut.sha256.to_hex()
+        );
+        let cut: Value = serde_json::from_slice(&cut_bytes)?;
+        assert_eq!(
+            cut["decision_view"]["acknowledged_head"],
+            serde_json::to_value(readback.cut.acknowledged_head)?
+        );
+        assert_eq!(cut["decision_revisions"], json!([]));
+        assert_eq!(cut["acknowledgement_observed_clock"], Value::Null);
+        assert_eq!(
+            cut["reference_payload_sha256"],
+            readback.cut.assessment_sha256.to_hex()
+        );
+        assert_eq!(
+            fs::read(
+                publication
+                    .join("content")
+                    .join(format!("{}.bin", readback.cut.assessment_sha256.to_hex()))
+            )?,
+            serde_json::to_vec(&readback.original)?,
+        );
+        for product in presented
+            .into_iter()
+            .filter(|product| !is_inspection(product))
+        {
             let original = serde_json::to_value(&product)?;
             let owner = if is_prediction(&product) {
                 &forecast_rows
@@ -4778,6 +4962,13 @@ async fn authored_regional_source_run(
             }
             epoch = snapshot.stream_epoch;
         };
+        assert!(
+            snapshot
+                .products
+                .iter()
+                .filter(|product| is_inspection(product))
+                .all(|product| { product.payload["readback"].is_null() })
+        );
         let terminal_site: Vec<_> = snapshot
             .products
             .iter()
