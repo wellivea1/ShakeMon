@@ -13,7 +13,7 @@ use eew_backend::{
     },
 };
 
-use crate::client::BackendView;
+use crate::{client::BackendView, projection::Projected};
 
 pub(crate) fn receipt_age(
     backend: &BackendView,
@@ -46,6 +46,15 @@ pub(crate) fn receipt_remaining(
     if !backend.waveform_viewport_supported {
         return None;
     }
+    current_receipt_remaining(backend, station, channel, now)
+}
+
+fn current_receipt_remaining(
+    backend: &BackendView,
+    station: &Station,
+    channel: &Channel,
+    now: Instant,
+) -> Option<Duration> {
     let age = receipt_age(backend, station, channel, now)?;
     Duration::from_nanos(station.health.receipt_stale_after_nanos)
         .checked_sub(age)
@@ -106,6 +115,7 @@ pub(crate) fn show(
     ui: &mut egui::Ui,
     backend: &BackendView,
     monitor: &Monitor,
+    projected: &Projected,
     now: Instant,
 ) -> Option<String> {
     ui.heading("Regional station monitor");
@@ -130,7 +140,50 @@ pub(crate) fn show(
                 let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
                 let state = input_state(backend, station, latest.is_some(), age, lease);
                 let identity = format!("{}.{}", station.network, station.station);
-                ui.strong(&identity);
+                ui.vertical(|ui| {
+                    ui.strong(&identity);
+                    for lane in station
+                        .health
+                        .configured_sources
+                        .iter()
+                        .filter_map(|source| projected.regional_count_lane(source))
+                    {
+                        let current = station
+                            .health
+                            .channels
+                            .iter()
+                            .find(|channel| channel.canonical_source == lane.canonical_source)
+                            .and_then(|channel| {
+                                let remaining =
+                                    current_receipt_remaining(backend, station, channel, now)?;
+                                let frame = lane.last_completed.as_ref()?;
+                                if !frame.matches_channel(channel)
+                                    || frame.detector_input_completed_monotonic
+                                        > backend.latest_publication_monotonic?
+                                {
+                                    return None;
+                                }
+                                let age = backend
+                                    .publication_monotonic_at(now)?
+                                    .checked_sub(frame.receipt_monotonic.nanos())?;
+                                Some((frame, remaining, Duration::from_nanos(age)))
+                            });
+                        if let Some((frame, remaining, window_age)) = current {
+                            ui.small(format!(
+                                "Last count window · {}/{} offered",
+                                frame.samples_offered, frame.source_sample_count
+                            ));
+                            ui.small(format!(
+                                "{} opening tests · {:.1} s since receipt",
+                                frame.opening_tests,
+                                window_age.as_secs_f64(),
+                            ));
+                            ui.ctx().request_repaint_after(remaining);
+                        } else {
+                            ui.small("No current count window");
+                        }
+                    }
+                });
                 ui.label(state);
                 if let Some(age) = age {
                     ui.label(format!("{:.1} s", age.as_secs_f64()));
@@ -178,10 +231,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::{
-        client::Connection,
-        projection::{Projected, development_station_health_for_tests},
-    };
+    use crate::{client::Connection, projection::development_station_health_for_tests};
     use eew_backend::live_station::{
         monitor::{PRODUCT_ID, SCHEMA},
         view::Health,
@@ -274,7 +324,7 @@ mod tests {
         for _ in 0..2 {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let selection = show(ui, &backend, held, now);
+                    let selection = show(ui, &backend, held, &projected, now);
                     assert!(selection.is_none());
                 });
             });
@@ -318,7 +368,7 @@ mod tests {
         };
         let _output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                selection = show(ui, &backend, held, now);
+                selection = show(ui, &backend, held, &projected, now);
             });
         });
         assert_eq!(selection.as_deref(), Some("FDSN:XF_DIF01_00_H_H_Z"));
@@ -356,6 +406,121 @@ mod tests {
     }
 
     #[test]
+    fn roster_reports_only_count_windows_bound_to_the_current_station_cut() {
+        use eew_backend::live_station::{count_window, vertical_counts};
+        use eew_protocol::{OpaqueId, Revision, Sha256Hex};
+
+        let now = Instant::now();
+        let backend = BackendView {
+            connection: Connection::Compatible,
+            latest_publication_monotonic: Some(MonotonicTimestamp::from_nanos(3_000_000_010)),
+            publication_received_at: now,
+            ..Default::default()
+        };
+        let source = vertical_counts::SOURCES[0].to_owned();
+        let mut station = station("CI", "original");
+        station.station = "PASC".to_owned();
+        station.health.configured_sources = vec![source.clone()];
+        station.health.channels[0].canonical_source = source.clone();
+        station.health.channels[0].receipt_monotonic =
+            MonotonicTimestamp::from_nanos(2_000_000_010);
+        station.health.observed.monotonic = MonotonicTimestamp::from_nanos(2_000_000_012);
+        let channel = &station.health.channels[0];
+        let observation = count_window::Observation {
+            capture_record_id: OpaqueId::new("capture_record_id", "d".repeat(64)).unwrap(),
+            capture_chunk_sha256: Sha256Hex::parse(&"e".repeat(64)).unwrap(),
+            miniseed_sha256: Sha256Hex::parse(&channel.payload_sha256).unwrap(),
+            transport_session: channel.transport_session.clone(),
+            metadata_snapshot_sha256: Sha256Hex::parse(&channel.snapshot_sha256).unwrap(),
+            metadata_epoch_sha256: Sha256Hex::parse(&channel.epoch_sha256).unwrap(),
+            configuration_sha256: Sha256Hex::parse(&"f".repeat(64)).unwrap(),
+            receipt_monotonic: MonotonicTimestamp::from_nanos(10),
+            detector_input_completed_monotonic: MonotonicTimestamp::from_nanos(11),
+            start_utc: channel.sample_start_utc,
+            end_exclusive_utc: channel.sample_end_utc,
+            source_first_sample_index: 0,
+            window_first_sample_index: 0,
+            source_sample_count: 100,
+            samples_offered: 0,
+            warmup_samples: 0,
+            opening_tests: 0,
+        };
+        let windows = count_window::Windows {
+            schema_version: count_window::SCHEMA.to_owned(),
+            lanes: vec![count_window::Lane {
+                canonical_source: source,
+                last_completed: Some(observation),
+            }],
+        };
+        let mut monitor = Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![station],
+        };
+        let mut station_cut = development_station_health_for_tests();
+        station_cut.product_id = OpaqueId::new("product_id", PRODUCT_ID).unwrap();
+        station_cut.payload_schema_version = SCHEMA.to_owned();
+        station_cut.payload = serde_json::to_value(&monitor).unwrap();
+        let mut detector_cut = station_cut.clone();
+        detector_cut.product_id = OpaqueId::new("product_id", count_window::PRODUCT_ID).unwrap();
+        detector_cut.payload_schema_version = count_window::SCHEMA.to_owned();
+        detector_cut.payload = serde_json::to_value(&windows).unwrap();
+        detector_cut.lineage = windows.capture_parents();
+
+        let labels = |projected: &Projected, time| {
+            let monitor = projected.regional_station_monitor().unwrap();
+            let tree = crate::a11y::tree_of(|ui| {
+                assert_eq!(show(ui, &backend, monitor, projected, time), None);
+            });
+            tree.nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let original = Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone()]);
+        let readable = labels(&original, now);
+        assert!(
+            readable.contains("Last count window · 0/100 offered"),
+            "{readable}"
+        );
+        assert!(
+            readable.contains("0 opening tests · 3.0 s since receipt"),
+            "{readable}"
+        );
+        assert!(readable.lines().any(|line| line == "1.0 s"), "{readable}");
+        let stale = labels(
+            &original,
+            now + Duration::from_nanos(monitor.stations[0].health.receipt_stale_after_nanos),
+        );
+        assert!(stale.contains("No current count window"), "{stale}");
+        assert!(!stale.contains("0/100 offered"), "{stale}");
+
+        let mut future_cut = detector_cut.clone();
+        future_cut.payload["lanes"][0]["last_completed"]["detector_input_completed_monotonic"] =
+            serde_json::to_value(MonotonicTimestamp::from_nanos(3_000_000_011)).unwrap();
+        let future = Projected::from_envelopes(&[station_cut.clone(), future_cut]);
+        let readable = labels(&future, now);
+        assert!(readable.contains("No current count window"), "{readable}");
+        assert!(!readable.contains("0/100 offered"), "{readable}");
+
+        monitor.stations[0].active_transport_session = Some("successor".to_owned());
+        monitor.stations[0].health.channels[0].transport_session = "successor".to_owned();
+        station_cut.payload = serde_json::to_value(&monitor).unwrap();
+        let successor = Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone()]);
+        let readable = labels(&successor, now);
+        assert!(readable.contains("Receiving"), "{readable}");
+        assert!(readable.contains("No current count window"), "{readable}");
+        assert!(!readable.contains("0/100 offered"), "{readable}");
+
+        detector_cut.revision = Revision::new(station_cut.revision.get() + 1).unwrap();
+        let mixed = Projected::from_envelopes(&[station_cut, detector_cut]);
+        let readable = labels(&mixed, now);
+        assert!(!readable.contains("count window"), "{readable}");
+        assert!(!readable.contains("0/100 offered"), "{readable}");
+    }
+
+    #[test]
     fn roster_reports_input_faults_and_missing_clock_separately() {
         let now = Instant::now();
         let backend = BackendView {
@@ -381,7 +546,10 @@ mod tests {
                 stations: vec![station],
             };
             let tree = crate::a11y::tree_of(|ui| {
-                assert_eq!(show(ui, &backend, &monitor, now), None);
+                assert_eq!(
+                    show(ui, &backend, &monitor, &Projected::default(), now),
+                    None
+                );
             });
             let labels = tree
                 .nodes

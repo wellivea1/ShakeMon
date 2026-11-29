@@ -916,7 +916,7 @@ impl BackendService {
                 };
                 if self.sites.recovery_required() {
                     qualification.push_str("; ");
-                    qualification.push_str(site_commands::RECOVERY_QUALIFICATION);
+                    qualification.push_str(crate::site::STORAGE_RECOVERY_QUALIFICATION);
                 }
                 qualification
             }),
@@ -1045,7 +1045,7 @@ impl BackendService {
             return Some(self.reject(
                 command,
                 ErrorCategory::StorageFailure,
-                site_commands::RECOVERY_QUALIFICATION,
+                crate::site::STORAGE_RECOVERY_QUALIFICATION,
                 Recoverability::Fatal,
             ));
         }

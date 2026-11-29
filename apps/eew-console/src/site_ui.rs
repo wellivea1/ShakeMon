@@ -6,6 +6,7 @@
 //! unavailable-impact statement always come back through typed backend products.
 
 mod detail;
+mod watch;
 
 use eew_products::site::SiteImpactUnavailableReason;
 use eew_protocol::{
@@ -42,6 +43,7 @@ pub struct State {
     observe_arrivals: bool,
     rendered_arrival: Option<VisibleArrival>,
     source_policy_time: crate::client::SitePublicationGuard,
+    watch_site: watch::Preference,
 }
 
 /// Identity of one numeric reference actually visible in the Sites viewport.
@@ -236,6 +238,29 @@ impl Editor {
 }
 
 impl State {
+    pub(crate) fn with_watch_preference(path: Option<std::path::PathBuf>) -> Self {
+        Self {
+            watch_site: watch::Preference::load(path),
+            ..Self::default()
+        }
+    }
+
+    /// A remembered target applies only to the exact current observed policy.
+    /// Archive and explicit diagnostic selections remain session-local.
+    pub(crate) fn watch_site_id(
+        &self,
+        projected: &Projected,
+        backend: &BackendView,
+    ) -> Option<&OpaqueId> {
+        if backend.mode == Some(eew_protocol::BackendMode::LiveShadow)
+            && let Some(saved) = &self.watch_site.saved
+        {
+            return (watch::Target::current(projected, backend).as_ref() == Some(saved))
+                .then_some(&saved.site);
+        }
+        self.selected_site_id()
+    }
+
     /// Current presentation-only selected site identity.
     #[must_use]
     pub fn selected_site_id(&self) -> Option<&OpaqueId> {
@@ -566,6 +591,7 @@ pub fn workspace(
 ) -> Option<Outbound> {
     state.rendered_arrival = None;
     private_header(ui, state);
+    watch_preference(ui, state, projected, backend);
     if ui.available_width() < 720. {
         let selected = crate::theme::tabs(ui, "site narrow view", &["Locations", "Assessment"]);
         let destination = ui.make_persistent_id("site narrow view");
@@ -608,6 +634,40 @@ pub fn workspace(
             });
     });
     outbound
+}
+
+fn watch_preference(ui: &mut Ui, state: &mut State, projected: &Projected, backend: &BackendView) {
+    if !state.watch_site.enabled() {
+        return;
+    }
+    let current = watch::Target::current(projected, backend);
+    if let Some(saved) = &state.watch_site.saved {
+        small(
+            ui,
+            if current.as_ref() == Some(saved) {
+                "Personal Watch will use the remembered site."
+            } else {
+                "The remembered Personal Watch site or policy is unavailable."
+            },
+        );
+    }
+    if let Some(error) = state.watch_site.error {
+        small(ui, error);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(target) = current.filter(|target| {
+            state.selected_site_id.as_ref() == Some(&target.site)
+                && state.watch_site.saved.as_ref() != Some(target)
+        }) && ui.button("Remember for Personal Watch").clicked()
+        {
+            state.watch_site.remember(target);
+        }
+        if (state.watch_site.saved.is_some() || state.watch_site.error.is_some())
+            && ui.button("Forget Personal Watch site").clicked()
+        {
+            state.watch_site.forget();
+        }
+    });
 }
 
 fn private_header(ui: &mut Ui, state: &State) {
@@ -2414,6 +2474,182 @@ mod tests {
         assert!(state.editor.is_none());
         assert!(!state.map_pick_armed());
         assert!(state.delete_confirmation.is_none());
+    }
+
+    #[test]
+    fn remembered_personal_watch_site_requires_the_same_registry_site_and_policy_after_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_backend::site::policy::current::{
+            CurrentSiteDecision, CurrentSiteDecisionStatus, PRODUCT_ID, SCHEMA, UnavailableReason,
+            WATCH_REGISTRY_LINEAGE,
+        };
+        use eew_domain::ContentHash;
+        use eew_protocol::{
+            BackendMode, LineageKind, LineageReference, ProductEnvelope, ProductKind, Sha256Hex,
+        };
+        use sha2::{Digest, Sha256};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("watch-site.json");
+        let template = crate::projection::bundled_with_site_for_tests();
+        let mut site = template
+            .sites()
+            .first()
+            .ok_or("private site fixture")?
+            .payload
+            .clone();
+        site.persistence = SitePersistencePolicy::LocalFile;
+        site.local_decision_profile_id = Some(OpaqueId::new("profile", "authored.site.policy")?);
+        let initial = crate::projection::development_station_health_for_tests();
+        let pin = |value: u8| Sha256Hex::from_content_hash(ContentHash::from_bytes([value; 32]));
+        let cut = |site: &MonitoredSite, registry: Option<Sha256Hex>, policy: u8| {
+            let mut products: Vec<ProductEnvelope> =
+                eew_backend::site::site_product_envelopes(site, &initial.producer)?
+                    .into_iter()
+                    .map(|(_, envelope)| envelope)
+                    .collect();
+            let mut decision = initial.clone();
+            decision.product_id = OpaqueId::new("product", PRODUCT_ID)?;
+            decision.product_kind = ProductKind::DiagnosticEvent;
+            decision.payload_schema_version = SCHEMA.into();
+            decision.expiry_utc = None;
+            decision.lineage.clear();
+            if let Some(sha256) = registry {
+                decision.lineage.push(LineageReference {
+                    kind: LineageKind::Configuration,
+                    id: OpaqueId::new("registry marker", WATCH_REGISTRY_LINEAGE)?,
+                    sha256: Some(sha256),
+                });
+            }
+            decision.payload = serde_json::to_value(CurrentSiteDecision {
+                schema_version: SCHEMA.to_owned(),
+                site_id: site.site_id.clone(),
+                site_revision: site.revision,
+                site_snapshot_sha256: ContentHash::from_bytes(
+                    Sha256::digest(serde_json::to_vec(site)?).into(),
+                ),
+                profile_id: site
+                    .local_decision_profile_id
+                    .as_ref()
+                    .ok_or("exact profile")?
+                    .as_str()
+                    .to_owned(),
+                policy_sha256: pin(policy).content_hash(),
+                status: CurrentSiteDecisionStatus::Unavailable {
+                    reason: UnavailableReason::AwaitingDecision,
+                },
+                experimental: true,
+                warning_capability: false,
+                protective_action_capability: false,
+            })?;
+            products.push(decision);
+            Ok::<_, Box<dyn std::error::Error>>(Projected::from_envelopes(&products))
+        };
+        let same_scope = || cut(&site, Some(pin(7)), 9);
+        let mut backend = BackendView {
+            mode: Some(BackendMode::LiveShadow),
+            connection: crate::client::Connection::Compatible,
+            service_instance_id: Some("service.first".into()),
+            stream_epoch: Some("first.epoch".into()),
+            ..BackendView::default()
+        };
+        let initial = same_scope()?;
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let frame = |input, state: &mut State, backend: &BackendView| {
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    watch_preference(ui, state, &initial, backend);
+                });
+            })
+            .platform_output
+            .accesskit_update
+        };
+        let click = |state: &mut State, backend: &BackendView, label: &str| {
+            let mut button = None;
+            for _ in 0..2 {
+                if let Some(tree) = frame(egui::RawInput::default(), state, backend) {
+                    button = tree
+                        .nodes
+                        .into_iter()
+                        .find_map(|(id, node)| (node.label() == Some(label)).then_some(id))
+                        .or(button);
+                }
+            }
+            let _readback = frame(
+                egui::RawInput {
+                    events: vec![egui::Event::AccessKitActionRequest(
+                        accesskit::ActionRequest {
+                            action: accesskit::Action::Click,
+                            target: button.ok_or("visible Personal Watch preference action")?,
+                            data: None,
+                        },
+                    )],
+                    ..Default::default()
+                },
+                state,
+                backend,
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let mut first = State::with_watch_preference(Some(path.clone()));
+        assert!(first.watch_site_id(&initial, &backend).is_none());
+        first.select_site(site.site_id.clone());
+        assert!(!path.exists());
+        click(&mut first, &backend, "Remember for Personal Watch")?;
+        let stored = std::fs::read_to_string(&path)?;
+        assert!(!stored.contains(&site.label));
+        assert!(!stored.contains("latitude_degrees"));
+        assert!(!stored.contains("status"));
+        assert!(!stored.contains("expires"));
+
+        let mut restarted = State::with_watch_preference(Some(path.clone()));
+        backend.service_instance_id = Some("service.restart".into());
+        backend.stream_epoch = Some("restart.epoch".into());
+        assert!(restarted.selected_site_id().is_none());
+        assert_eq!(
+            restarted.watch_site_id(&same_scope()?, &backend),
+            Some(&site.site_id)
+        );
+        let replacement = cut(&site, Some(pin(8)), 9)?;
+        let changed_policy = cut(&site, Some(pin(7)), 10)?;
+        let legacy = cut(&site, None, 9)?;
+        let mut revised = site.clone();
+        revised.latitude_degrees += 0.25;
+        let changed_snapshot = cut(&revised, Some(pin(7)), 9)?;
+        revised.revision = site.revision.next().ok_or("second revision")?;
+        let revised_site = cut(&revised, Some(pin(7)), 9)?;
+        for unavailable in [
+            &replacement,
+            &changed_policy,
+            &legacy,
+            &changed_snapshot,
+            &revised_site,
+        ] {
+            assert!(restarted.watch_site_id(unavailable, &backend).is_none());
+        }
+        backend.connection = crate::client::Connection::Connecting;
+        assert!(restarted.watch_site_id(&same_scope()?, &backend).is_none());
+        backend.connection = crate::client::Connection::Compatible;
+        let frozen = same_scope()?;
+        backend.qualification = Some(format!(
+            "experimental fixture; {}",
+            eew_backend::site::STORAGE_RECOVERY_QUALIFICATION
+        ));
+        assert!(restarted.watch_site_id(&frozen, &backend).is_none());
+        assert!(restarted.watch_site.saved.is_some());
+        backend.qualification = Some("experimental fixture".into());
+        assert_eq!(
+            restarted.watch_site_id(&same_scope()?, &backend),
+            Some(&site.site_id)
+        );
+
+        click(&mut restarted, &backend, "Forget Personal Watch site")?;
+        assert!(!path.exists());
+        assert!(restarted.watch_site_id(&same_scope()?, &backend).is_none());
+        Ok(())
     }
 
     #[test]

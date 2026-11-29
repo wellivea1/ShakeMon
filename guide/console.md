@@ -33,6 +33,8 @@ On a map with stations enabled, hover over a triangle to inspect its components.
 
 For a regional live-shadow channel, **Waveforms** ends the recent window at the newest retained sample time. **Station array** uses a common endpoint from the retained channels. A late record can fill a gap in either view without moving the endpoint backward. A held trace can remain visible with a stale label. Check transport receipt freshness separately in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
 
+For a configured regional count detector, **Stations** shows how many samples from the last completed window reached the detector and how many opening tests ran. The window's input receipt age appears separately from the latest channel receipt. The row withholds the window when the channel expires or changes session. Open **Waveforms** for the original window UTC and capture record.
+
 ## Network monitor
 
 The analysis **Map** opens with linked station traces. They sit beside a wide map and below a narrower one. When only station observations are available, the dock shows the readings. Use **Events** to open a published field for a particular source revision. The inspector identifies which product and native cell you are reading. **Products** and **Lineage** expose revisions, parents and model identities. **Map + alert** returns directly to the watch map.
@@ -57,6 +59,8 @@ A station observation, a field estimated from nearby stations and a source-based
 In **Sites**, **Arrivals** shows the available conditional P and S references. **Motion** keeps observed and forecast quantities separate. **Policy** shows recorded development decisions and **Review** shows later outcomes. Exact private coordinates require the explicit **Details** disclosure. The saved startup layout and the private site registry are separate. [Site persistence](reference/local-service.md)
 
 In live shadow mode, **Policy** can show a current conditional source assessment for the matching site revision and configured profile. It displays the original evaluation time, retained checkpoint, and exact input revisions. A successful assessment shows its conditional exceedance score and original lease. The display expires when that lease or any of its four inputs expires. The score includes the source model's aleatory uncertainty. Total uncertainty is unknown.
+
+In a live-shadow session with a configured observed-motion policy, select its locally saved site in **Sites**, then choose **Remember for Personal Watch**. On restart the current service must match the saved registry, site revision and policy before Watch uses that choice. The card still needs current decision evidence. Use **Forget Personal Watch site** to clear the preference. For a legacy registry, the first explicit site save in this version establishes the registry identity used by this control.
 
 ## Use replay controls
 

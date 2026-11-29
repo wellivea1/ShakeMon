@@ -361,6 +361,11 @@ fn current_site_summary(
             .any(|product| product.payload_schema_version == current::SCHEMA)
             .then(|| Summary::unavailable("Site decision evidence unavailable"));
     };
+    if backend.site_registry_recovery_required() {
+        return Some(Summary::unavailable(
+            "Monitored-site storage outcome is uncertain",
+        ));
+    }
     if !matches!(&view.status, CurrentSiteDecisionStatus::Unavailable { .. })
         && selected_site != Some(&view.site_id)
     {
@@ -1005,7 +1010,7 @@ impl Console {
             current_site_summary(
                 &self.backend,
                 &self.projected,
-                self.site_ui.selected_site_id(),
+                self.site_ui.watch_site_id(&self.projected, &self.backend),
                 WatchTime { now, site },
             )
             .and_then(|summary| summary.repaint_after)
@@ -1032,7 +1037,7 @@ impl Console {
             &self.backend,
             &self.projected,
             &self.presentations,
-            self.site_ui.selected_site_id(),
+            self.site_ui.watch_site_id(&self.projected, &self.backend),
             shareable,
             self.requests
                 .session_failure()
@@ -2545,6 +2550,8 @@ mod tests {
             products: Vec<ProductEnvelope>,
             mode: BackendMode,
             service_instance_id: OpaqueId,
+            #[serde(default)]
+            stream_epoch: Option<OpaqueId>,
             backend_publication: eew_protocol::BackendPublication,
         }
         let cut: Cut = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -2561,6 +2568,7 @@ mod tests {
             connection: Connection::Compatible,
             mode: Some(cut.mode),
             service_instance_id: Some(cut.service_instance_id.to_string()),
+            stream_epoch: cut.stream_epoch.map(|epoch| epoch.to_string()),
             products: cut.products.into(),
             latest_publication_monotonic: Some(publication.at_monotonic),
             latest_message_transit: Some(transit),
@@ -2769,12 +2777,74 @@ mod tests {
         ] {
             assert!(details.contains(&evidence), "{evidence}: {details}");
         }
+        let registry_identity = |name| {
+            let path = root.path().join(name);
+            let mut registry = eew_backend::site::SiteRegistry::load_local_file(&path, 2)?;
+            let exact_site = &stored_site.payload;
+            let saved = registry.create(exact_site.as_draft(), exact_site.created_utc)?;
+            assert_eq!(
+                &saved, exact_site,
+                "the authored store must match the original r1 site"
+            );
+            let state: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            Ok::<eew_protocol::Sha256Hex, Box<dyn std::error::Error>>(serde_json::from_value(
+                state["registry_identity"].clone(),
+            )?)
+        };
+        let registry_a = registry_identity("registry-a.json")?;
+        let registry_b = registry_identity("registry-b.json")?;
+        assert_ne!(registry_a, registry_b);
+        // The retained publication predates registry markers. The in-memory
+        // controls add only the newly persisted marker to the original cut.
+        let with_registry = |registry| {
+            let mut backend = update.clone();
+            let mut products = backend.products.to_vec();
+            let policy = products
+                .iter_mut()
+                .find(|product| product.product_id.as_str() == current::PRODUCT_ID)
+                .ok_or("retained current site policy")?;
+            policy
+                .lineage
+                .retain(|reference| reference.id.as_str() != current::WATCH_REGISTRY_LINEAGE);
+            policy.lineage.push(eew_protocol::LineageReference {
+                kind: eew_protocol::LineageKind::Configuration,
+                id: OpaqueId::new("registry marker", current::WATCH_REGISTRY_LINEAGE)?,
+                sha256: Some(registry),
+            });
+            policy.validate()?;
+            backend.products = products.into();
+            Ok::<_, Box<dyn std::error::Error>>(backend)
+        };
+        let preference = root.path().join("watch-site.json");
+        crate::setup::save_preference(
+            &preference,
+            &serde_json::json!({
+                "registry": registry_a,
+                "site": &site,
+                "revision": revised_view.site_revision,
+                "snapshot": eew_protocol::Sha256Hex::from_content_hash(revised_view.site_snapshot_sha256),
+                "profile": &revised_view.profile_id,
+                "policy": eew_protocol::Sha256Hex::from_content_hash(revised_view.policy_sha256),
+            }),
+        )?;
         let (ctx, mut console, now, wall) = watch_card_fixture(
             root.path(),
-            update.clone(),
-            Some(&site),
+            with_registry(registry_a)?,
+            None,
             Duration::ZERO,
             true,
+        );
+        console.site_ui = crate::site_ui::State::with_watch_preference(Some(preference));
+        console.reconcile_workspace();
+        console
+            .site_ui
+            .reconcile(&console.projected, &console.backend);
+        assert!(console.site_ui.selected_site_id().is_none());
+        assert_eq!(
+            console
+                .site_ui
+                .watch_site_id(&console.projected, &console.backend),
+            Some(&site)
         );
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
@@ -2805,15 +2875,54 @@ mod tests {
         assert!(!console.operator.details && console.field_pinned.is_none());
         let selection = console
             .selected_field
-            .as_ref()
+            .clone()
             .ok_or("Watch map inspection")?;
-        let Some(field_ui::NativeField::Direct(grid)) = selection.resolve(&update_projection)
+        let Some(field_ui::NativeField::Direct(grid)) = selection.resolve(&console.projected)
         else {
             return Err("expected the admitted original motion field".into());
         };
         assert_eq!(grid.revision, parent.revision.get());
         let manual_field = field_ui::Selection::product(grid.product_id.clone());
         let cell = grid.config.grid.cell_center(0, 0)?;
+        console.field_pinned = Some(cell);
+        let _frame = ctx.run(egui::RawInput::default(), |ctx| {
+            console.refresh_watch_field(ctx, now, wall);
+        });
+        assert_eq!(console.selected_field.as_ref(), Some(&selection));
+        assert_eq!(console.field_pinned, Some(cell));
+
+        // Keep the other bindings fixed so the different registry alone can
+        // withhold an already opened Watch field.
+        let replacement = with_registry(registry_b)?;
+        let projection_b = Projected::from_envelopes(&replacement.products);
+        assert!(selection.has_current_watch_binding(&projection_b));
+        let original_backend =
+            std::mem::replace(&mut console.backend, std::sync::Arc::new(replacement));
+        let original_projection = std::mem::replace(&mut console.projected, projection_b);
+        assert!(
+            console
+                .site_ui
+                .watch_site_id(&console.projected, &console.backend)
+                .is_none()
+        );
+        let _frame = ctx.run(egui::RawInput::default(), |ctx| {
+            let alert = console.alert_state(ctx, now, wall);
+            assert_eq!(alert.title, "Alert status unavailable");
+            assert_eq!(alert.detail, "Select the monitored site for this policy");
+            console.refresh_watch_field(ctx, now, wall);
+        });
+        assert!(console.field_pinned.is_none());
+        assert!(
+            console
+                .selected_field
+                .as_ref()
+                .is_some_and(|field| field.resolve(&console.projected).is_none())
+        );
+        assert!(manual_field.resolve(&console.projected).is_some());
+        console.backend = original_backend;
+        console.projected = original_projection;
+        console.selected_field = Some(selection.clone());
+
         let only_science = update
             .products
             .iter()
@@ -2991,6 +3100,16 @@ mod tests {
             "{missing_clock}"
         );
 
+        // The recovery snapshot retains the original active envelope. Its
+        // storage qualification must withhold the card before the next poll.
+        let mut recovery = update.clone();
+        recovery.qualification = Some(eew_backend::site::STORAGE_RECOVERY_QUALIFICATION.to_owned());
+        let uncertain = watch_card_text(root.path(), recovery, Some(&site), Duration::ZERO);
+        assert!(
+            uncertain.contains("Monitored-site storage outcome is uncertain"),
+            "{uncertain}"
+        );
+
         let mut disconnected = update;
         disconnected.connection = Connection::Disconnected {
             since: disconnected.publication_received_at,
@@ -3007,6 +3126,7 @@ mod tests {
             &altered,
             &rerouted,
             &missing_clock,
+            &uncertain,
             &offline,
         ] {
             assert!(

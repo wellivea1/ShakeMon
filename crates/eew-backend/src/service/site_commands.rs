@@ -2,7 +2,7 @@
 use super::{
     BackendError, BackendService, Command, CommandOutcome, Delta, ErrorCategory, Recoverability,
 };
-use crate::site::{SiteRegistry, SiteRegistryError};
+use crate::site::{STORAGE_RECOVERY_QUALIFICATION, SiteRegistry, SiteRegistryError};
 use eew_protocol::{CommandResult, CommandType, MonitoredSite, SitePersistencePolicy};
 
 /// The existing publication/reset cut is also used to preflight an asynchronous
@@ -36,8 +36,6 @@ impl PendingSiteChange {
         }
     }
 }
-
-pub(super) const RECOVERY_QUALIFICATION: &str = "MONITORED-SITE STORAGE OUTCOME UNCERTAIN; SITE PRODUCTS ARE LAST COMMITTED STATE; RESTART AND RELOAD REGISTRY BEFORE CHANGES";
 
 pub(super) fn mutation(kind: CommandType) -> bool {
     matches!(
@@ -297,7 +295,7 @@ impl BackendService {
                 ErrorCategory::CommandRejected
             },
             &if recovery {
-                format!("{RECOVERY_QUALIFICATION}: {error}")
+                format!("{STORAGE_RECOVERY_QUALIFICATION}: {error}")
             } else {
                 format!("site change was not committed: {error}")
             },

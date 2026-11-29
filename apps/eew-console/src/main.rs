@@ -756,6 +756,7 @@ impl Console {
             session.is_none() && requested_view.is_none(),
         );
         let home = setup.current();
+        let site_ui = site_ui::State::with_watch_preference(setup.watch_site_path());
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -809,7 +810,7 @@ impl Console {
             context_render_cache: ContextRenderCache::default(),
             context_render_error: None,
             map_interactions: map_interaction::Controller::default(),
-            site_ui: site_ui::State::default(),
+            site_ui,
             archive_inspector: archive_inspector::Inspector::default(),
         }
     }
@@ -2096,8 +2097,13 @@ impl Console {
                     }),
                     View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
                         if let Some(monitor) = console.projected.regional_station_monitor()
-                            && let Some(source) =
-                                station_monitor::show(ui, &console.backend, monitor, display_now)
+                            && let Some(source) = station_monitor::show(
+                                ui,
+                                &console.backend,
+                                monitor,
+                                &console.projected,
+                                display_now,
+                            )
                         {
                             console.live_waveform.select(&source);
                             console.selected_channel = Some(source);

@@ -116,6 +116,7 @@ fn lost_create_storage_acknowledgement_latches_and_restart_loads_actual_file() {
     assert_eq!(backend.sequence(), sequence);
     assert!(backend.sites.is_empty());
     assert!(backend.sites.recovery_required());
+    assert_eq!(backend.sites.registry_identity(), None);
     let snapshot = outcome.snapshot.unwrap();
     assert!(
         snapshot
@@ -145,6 +146,10 @@ fn lost_create_storage_acknowledgement_latches_and_restart_loads_actual_file() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), actual_file);
     let mut restarted = persistent_service(&path);
+    let recovered_registry_identity = restarted
+        .sites
+        .registry_identity()
+        .expect("v2 file identity");
     assert!(!restarted.sites.recovery_required());
     assert_eq!(restarted.sites.len(), 1);
     assert!(
@@ -162,6 +167,14 @@ fn lost_create_storage_acknowledgement_latches_and_restart_loads_actual_file() {
             .id
             .as_str(),
         "site.local.00000000000000000002"
+    );
+    assert_eq!(
+        restarted.sites.registry_identity(),
+        Some(recovered_registry_identity)
+    );
+    assert_eq!(
+        persistent_service(&path).sites.registry_identity(),
+        Some(recovered_registry_identity)
     );
 }
 

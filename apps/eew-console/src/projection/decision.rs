@@ -2,9 +2,9 @@
 
 use eew_backend::site::policy::current::{
     CurrentSiteDecision, CurrentSiteDecisionStatus, DirectMotionParent, PRODUCT_ID, SCHEMA,
-    below_issue_threshold,
+    UnavailableReason, WATCH_REGISTRY_LINEAGE, below_issue_threshold,
 };
-use eew_protocol::ProductKind;
+use eew_protocol::{LineageKind, ProductKind, Sha256Hex, SitePersistencePolicy};
 
 use super::Projected;
 
@@ -62,12 +62,18 @@ pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, 
     })
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct CurrentSiteProjection {
+    pub(super) view: CurrentSiteDecision,
+    pub(super) registry: Option<Sha256Hex>,
+}
+
 /// Bind the current record to the selected service's original site and grid
 /// bodies once per coherent product set, outside the Watch rendering loop.
 pub(super) fn project_current(
     projected: &Projected,
     envelopes: &[ProductEnvelope],
-) -> Option<CurrentSiteDecision> {
+) -> Option<CurrentSiteProjection> {
     let mut candidates = envelopes
         .iter()
         .filter(|product| product.payload_schema_version == SCHEMA);
@@ -149,7 +155,29 @@ pub(super) fn project_current(
         }
         CurrentSiteDecisionStatus::Unavailable { .. } => {}
     }
-    Some(view)
+    let registry_matches = !matches!(
+        &view.status,
+        CurrentSiteDecisionStatus::Unavailable {
+            reason: UnavailableReason::RegistryMismatch
+        }
+    );
+    let registry = site()
+        .filter(|_| registry_matches)
+        .filter(|site| {
+            site.persistence == SitePersistencePolicy::LocalFile && view.matches_site(site)
+        })
+        .and_then(|_| {
+            let mut markers = product
+                .lineage
+                .iter()
+                .filter(|item| item.id.as_str() == WATCH_REGISTRY_LINEAGE);
+            let marker = markers.next()?;
+            if marker.kind != LineageKind::Configuration || markers.next().is_some() {
+                return None;
+            }
+            marker.sha256
+        });
+    Some(CurrentSiteProjection { view, registry })
 }
 
 #[cfg(test)]

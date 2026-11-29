@@ -263,6 +263,28 @@ fn process(program: &Path) -> Command {
     command
 }
 
+fn regional_relay(
+    daemon: &Path,
+    endpoint: &str,
+    key: &Path,
+    directory: &Path,
+    declaration_sha256: &str,
+) -> Command {
+    let mut command = process(daemon);
+    command
+        .args([
+            "--serve",
+            "--endpoint",
+            endpoint,
+            "--development-signing-key",
+        ])
+        .arg(key)
+        .arg("--regional-policy")
+        .arg(directory)
+        .arg(declaration_sha256);
+    command
+}
+
 fn cuts(directory: &Path) -> Result<Vec<Value>> {
     let mut files: Vec<_> = fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
     files.sort_by_key(fs::DirEntry::file_name);
@@ -480,22 +502,18 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         .to_owned();
     let relay_log = path.join("relay.log");
     let mut relay = ChildGuard(
-        process(Path::new(&daemon))
-            .args([
-                "--serve",
-                "--endpoint",
-                &endpoint,
-                "--development-signing-key",
-            ])
-            .arg(&key)
-            .arg("--regional-policy")
-            .arg(&directory)
-            .arg(&declaration_sha)
-            .stdout(Stdio::from(fs::File::create(
-                path.join("relay-stdout.log"),
-            )?))
-            .stderr(Stdio::from(fs::File::create(&relay_log)?))
-            .spawn()?,
+        regional_relay(
+            Path::new(&daemon),
+            &endpoint,
+            &key,
+            &directory,
+            &declaration_sha,
+        )
+        .stdout(Stdio::from(fs::File::create(
+            path.join("relay-stdout.log"),
+        )?))
+        .stderr(Stdio::from(fs::File::create(&relay_log)?))
+        .spawn()?,
     );
     let transcript = path.join("source-decisions-received.jsonl");
     let mut observer = ChildGuard(
@@ -696,13 +714,12 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
     let after_loss = wait_for(&directory, 6).await?;
     let view: DecisionView = serde_json::from_value(after_loss[5]["decision_view"].clone())?;
     let owner = view.recorded_owner()?.context("loss checkpoint")?;
-    assert_eq!(
-        owner
-            .records()
-            .filter(|record| !record.state.is_terminal())
-            .count(),
-        1
-    );
+    let survivors = owner
+        .records()
+        .filter(|record| !record.state.is_terminal())
+        .collect::<Vec<_>>();
+    assert_eq!(survivors.len(), 1);
+    assert_eq!(survivors[0].basis.event_refs, [events[1].identity]);
     manual.advance(DurationNanos::from_nanos(3_000_000_000))?;
     wait_for(&directory, 7).await?;
     assert_eq!(sites.finish().await["journal_terminal_state"], "closed");
@@ -818,14 +835,137 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         final_view.acknowledged_head,
     )?;
     assert!(!retained.has_unacknowledged_tail());
-    assert!(
-        final_view
-            .recorded_owner()?
-            .context("final checkpoint")?
-            .records()
-            .all(|record| record.state.is_terminal())
-    );
+    let terminal_owner = final_view.recorded_owner()?.context("final checkpoint")?;
+    let terminal_records = terminal_owner.records().collect::<Vec<_>>();
+    assert_eq!(terminal_records.len(), events.len());
+    for (event, action) in events
+        .iter()
+        .zip([DecisionAction::Cancel, DecisionAction::Expire])
+    {
+        let record = terminal_records
+            .iter()
+            .find(|record| record.basis.event_refs == [event.identity])
+            .context("terminal record for exact registered event revision")?;
+        assert_eq!(record.action, action);
+        assert!(record.state.is_terminal());
+    }
     drop(retained);
+
+    // Restart the normal relay on the same stopped publication. The independent
+    // receiver resumes from the exact transcript of both original lifecycles.
+    relay.0.kill()?;
+    let _ = relay.0.wait()?;
+    #[cfg(windows)]
+    let resumed_endpoint = format!("{endpoint}-resume");
+    #[cfg(unix)]
+    let resumed_endpoint = path
+        .join("resumed.sock")
+        .to_str()
+        .context("resumed socket path")?
+        .to_owned();
+    let resumed_transcript = path.join("source-decisions-resumed.jsonl");
+    let prior_digest = hash(&fs::read(&transcript)?);
+    {
+        let resumed_log = path.join("resumed-relay.log");
+        let log = fs::File::create(&resumed_log)?;
+        let _resumed_relay = ChildGuard(
+            regional_relay(
+                Path::new(&daemon),
+                &resumed_endpoint,
+                &key,
+                &directory,
+                &declaration_sha,
+            )
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .spawn()?,
+        );
+        let reopened = process(Path::new(&receiver))
+            .args([
+                "--json",
+                "decision",
+                "receive-shadow",
+                "--endpoint",
+                &resumed_endpoint,
+                "--trusted-key",
+                public,
+                "--resume-from",
+            ])
+            .arg(&transcript)
+            .args(["--resume-sha256", &prior_digest, "--output"])
+            .arg(&resumed_transcript)
+            .args([
+                "--maximum-updates",
+                "1",
+                "--maximum-sessions",
+                "16",
+                "--deadline-millis",
+                "8000",
+            ])
+            .output()?;
+        assert!(
+            reopened.status.success(),
+            "{}
+{}",
+            String::from_utf8_lossy(&reopened.stderr),
+            fs::read_to_string(resumed_log)?
+        );
+    }
+    assert_eq!(hash(&fs::read(&transcript)?), prior_digest);
+    let resumed = fs::read_to_string(&resumed_transcript)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(resumed[0]["resumed_transcript_sha256"], prior_digest);
+    let mut resumed_cuts = resumed.iter().filter(|row| row["adopted"] == true);
+    let recovered = resumed_cuts.next().context("resumed terminal cut")?;
+    assert!(resumed_cuts.next().is_none());
+    let before_restart = adopted.last().context("terminal cut before restart")?;
+    assert_eq!(recovered["continuity"], "same_cut_reconstructed");
+    assert_eq!(
+        recovered["logical_sequence"],
+        before_restart["logical_sequence"]
+    );
+    assert_eq!(
+        recovered
+            .get("acknowledged_decision")
+            .context("resumed decision owner")?,
+        before_restart
+            .get("acknowledged_decision")
+            .context("original decision owner")?
+    );
+    let challenge = |rows: &[Value], session: &Value| -> Result<Sha256Hex> {
+        let request = rows
+            .iter()
+            .find(|row| row["record_type"] == "session_request" && &row["session"] == session)
+            .context("original signed session challenge")?;
+        Ok(serde_json::from_value(
+            request["request"]["session_nonce"].clone(),
+        )?)
+    };
+    assert_ne!(
+        challenge(&received, &before_restart["session"])?,
+        challenge(&resumed, &recovered["session"])?
+    );
+    let snapshot: Value = serde_json::from_str(
+        recovered["wire"]["message_utf8"]
+            .as_str()
+            .context("signed resumed snapshot")?,
+    )?;
+    assert_eq!(
+        snapshot["products"][0]["payload"],
+        published[7]["decision_view"]
+    );
+    assert_eq!(snapshot["products"][0]["revision"], published[7]["ordinal"]);
+    let old_footer = received.last().context("closed original transcript")?;
+    let new_footer = resumed.last().context("closed resumed transcript")?;
+    assert_ne!(
+        old_footer["regional_resume"]["cut"]["service"],
+        new_footer["regional_resume"]["cut"]["service"]
+    );
+    assert_eq!(new_footer["state_updates"], 1);
+    assert_eq!(new_footer["warning_capability"], false);
+    assert_eq!(new_footer["protective_action_capability"], false);
     let verified = process(Path::new(&receiver))
         .args(["--json", "decision", "verify-events", "--root"])
         .arg(directory.join("decisions"))
@@ -892,6 +1032,10 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
             public,
             &declaration_sha,
         )?;
+        fs::copy(
+            &resumed_transcript,
+            Path::new(&output).join("resumed-receiver.jsonl"),
+        )?;
         fs::write(
             Path::new(&output).join("registered-event-binding.json"),
             verified.stdout,
@@ -925,20 +1069,16 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         let refusal_log = path.join(format!("refusal-{label}.log"));
         let log = fs::File::create(&refusal_log)?;
         let mut refusal = ChildGuard(
-            process(Path::new(&daemon))
-                .args([
-                    "--serve",
-                    "--endpoint",
-                    &refusal_endpoint,
-                    "--development-signing-key",
-                ])
-                .arg(&key)
-                .arg("--regional-policy")
-                .arg(&directory)
-                .arg(&declaration_sha)
-                .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log))
-                .spawn()?,
+            regional_relay(
+                Path::new(&daemon),
+                &refusal_endpoint,
+                &key,
+                &directory,
+                &declaration_sha,
+            )
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .spawn()?,
         );
         assert!(!wait_child(&mut refusal).await?.success(), "{label}");
         let error = fs::read_to_string(&refusal_log)?;
@@ -948,7 +1088,8 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
     println!(
         "{}",
         json!({"signed_cuts":adopted.len(),"actions":actions,"scoped_cancellation":true,
-        "tampered_forecast_refused":true,"tampered_original_event_refused":true,"registered_event_references":references.len(),"warning_capability":false,"qualification":RELEASE_STAGE_ID})
+        "resumed_exact_terminal_cut":true,"tampered_forecast_refused":true,"tampered_original_event_refused":true,
+        "registered_event_references":references.len(),"warning_capability":false,"qualification":RELEASE_STAGE_ID})
     );
     Ok(())
 }

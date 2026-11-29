@@ -138,6 +138,7 @@ dependencies = [
  "eew-station",
  "flate2",
  "miniseed-rs",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
