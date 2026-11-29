@@ -1,9 +1,12 @@
 //! Operator inspection of recent retained raw samples from an attached backend.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use eew_backend::{
-    LinkState, Representation, WaveformViewport,
+    FEED_HEALTH_SCHEMA, FeedHealth, LinkState, Representation, WaveformViewport,
     live_station::view::{Channel, Health},
 };
 
@@ -78,11 +81,46 @@ fn viewport_window(viewport: &WaveformViewport) -> Window {
     )
 }
 
+/// The station census counts only deliveries from one active transport
+/// session, but names no session. Each reported channel is a possible witness
+/// only if it was still inside the lease when the station state was observed.
+fn delivering_session<'a>(health: &'a Health, feed: Option<&FeedHealth>) -> Option<&'a str> {
+    let feed = feed?;
+    if feed.feed_id != "development.station"
+        || feed.schema_version != FEED_HEALTH_SCHEMA
+        || feed.link_state != LinkState::Connected
+        || feed.stations.delivering == 0
+        || usize::try_from(feed.stations.named).ok()? != health.configured_sources.len()
+    {
+        return None;
+    }
+    let mut possible_counts = BTreeMap::new();
+    for channel in &health.channels {
+        if health
+            .observed
+            .monotonic
+            .nanos()
+            .checked_sub(channel.receipt_monotonic.nanos())
+            .is_some_and(|age| age <= health.receipt_stale_after_nanos)
+        {
+            *possible_counts
+                .entry(channel.transport_session.as_str())
+                .or_insert(0) += 1;
+        }
+    }
+    let mut possible_sessions = possible_counts
+        .into_iter()
+        .filter_map(|(session, count)| (count >= feed.stations.delivering).then_some(session));
+    let identified = possible_sessions.next()?;
+    possible_sessions.next().is_none().then_some(identified)
+}
+
 /// Expire retained data from the backend's original receipt boundary. Local
 /// elapsed time only schedules and clears presentation freshness.
 fn receipt_remaining(
     backend: &BackendView,
     health: &Health,
+    feed: Option<&FeedHealth>,
     channel: &Channel,
     now: Instant,
 ) -> Option<Duration> {
@@ -92,6 +130,7 @@ fn receipt_remaining(
         || health.finished
         || health.failure_category.is_some()
         || health.processing.failure.is_some()
+        || delivering_session(health, feed) != Some(channel.transport_session.as_str())
     {
         return None;
     }
@@ -172,7 +211,7 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
     }
-    let remaining = receipt_remaining(backend, health, channel, now);
+    let remaining = receipt_remaining(backend, health, console.projected.feed(), channel, now);
     if let Some(delay) = remaining {
         ui.ctx().request_repaint_after(delay);
     }
@@ -252,6 +291,20 @@ mod tests {
         health
     }
 
+    fn feed(named: u32, delivering: u32) -> FeedHealth {
+        FeedHealth {
+            feed_id: "development.station".to_owned(),
+            link_state: LinkState::Connected,
+            stations: eew_backend::StationCensus {
+                named,
+                delivering,
+                degraded: delivering,
+                silent: named - delivering,
+            },
+            ..FeedHealth::bundled()
+        }
+    }
+
     #[test]
     fn only_coherent_advertisement_can_choose_a_live_viewport_window() {
         let now = Instant::now();
@@ -289,6 +342,7 @@ mod tests {
         let now = Instant::now();
         let mut health = health();
         health.receipt_stale_after_nanos = 50;
+        let feed = Some(&feed(1, 1));
         let mut backend = BackendView {
             connection: Connection::Compatible,
             waveform_viewport_supported: true,
@@ -298,30 +352,82 @@ mod tests {
         };
         let channel = &health.channels[0];
         assert_eq!(
-            receipt_remaining(&backend, &health, channel, now),
+            receipt_remaining(&backend, &health, feed, channel, now),
             Some(Duration::from_nanos(40))
         );
         let deadline = now + Duration::from_nanos(40);
         assert_eq!(
-            receipt_remaining(&backend, &health, channel, deadline),
+            receipt_remaining(&backend, &health, feed, channel, deadline),
             None
         );
         backend.latest_publication_monotonic = Some(MonotonicTimestamp::from_nanos(58));
         backend.publication_received_at = deadline;
         assert_eq!(
-            receipt_remaining(&backend, &health, channel, deadline),
+            receipt_remaining(&backend, &health, feed, channel, deadline),
             None
         );
         backend.latest_publication_monotonic = Some(MonotonicTimestamp::from_nanos(9));
         assert_eq!(
-            receipt_remaining(&backend, &health, channel, deadline),
+            receipt_remaining(&backend, &health, feed, channel, deadline),
             None
         );
         backend.latest_publication_monotonic = Some(MonotonicTimestamp::from_nanos(18));
         health.transport_link = LinkState::Reconnecting;
         assert_eq!(
-            receipt_remaining(&backend, &health, &health.channels[0], deadline),
+            receipt_remaining(&backend, &health, feed, &health.channels[0], deadline),
             None
         );
+    }
+
+    #[test]
+    fn connected_successor_requires_delivery_evidence_for_the_selected_channel() {
+        let now = Instant::now();
+        let backend = BackendView {
+            connection: Connection::Compatible,
+            waveform_viewport_supported: true,
+            latest_publication_monotonic: Some(MonotonicTimestamp::from_nanos(12)),
+            publication_received_at: now,
+            ..Default::default()
+        };
+        let mut health = health();
+        let age_if_current = |health: &Health, feed: Option<&FeedHealth>, index: usize| {
+            receipt_remaining(&backend, health, feed, &health.channels[index], now)
+        };
+
+        // The predecessor's locally unexpired receipt is current while it is
+        // the unique witness. A new connected transport may deliver nothing.
+        assert!(age_if_current(&health, Some(&feed(1, 1)), 0).is_some());
+        assert!(age_if_current(&health, Some(&feed(1, 0)), 0).is_none());
+        assert!(age_if_current(&health, None, 0).is_none());
+
+        let mut successor = health.channels[0].clone();
+        successor.canonical_source = "FDSN:XF_DIF01_00_H_H_E".to_owned();
+        successor.transport_session = "successor.session".to_owned();
+        successor.receipt_monotonic = MonotonicTimestamp::from_nanos(10);
+        health
+            .configured_sources
+            .push(successor.canonical_source.clone());
+        health.channels.push(successor.clone());
+        health.validate().unwrap();
+
+        // One reported delivery cannot identify which of two plausible
+        // sessions is active. Neither trace may use a fresh label.
+        assert!(age_if_current(&health, Some(&feed(2, 1)), 0).is_none());
+        assert!(age_if_current(&health, Some(&feed(2, 1)), 1).is_none());
+
+        successor.canonical_source = "FDSN:XF_DIF01_00_H_H_N".to_owned();
+        health
+            .configured_sources
+            .push(successor.canonical_source.clone());
+        health.channels.push(successor);
+        health.validate().unwrap();
+        assert!(age_if_current(&health, Some(&feed(3, 2)), 0).is_none());
+        assert!(age_if_current(&health, Some(&feed(3, 2)), 1).is_some());
+
+        // Once the selected channel itself has a successor receipt, it can
+        // regain freshness through the now-unambiguous station census.
+        health.channels[0].transport_session = "successor.session".to_owned();
+        health.channels[0].receipt_monotonic = MonotonicTimestamp::from_nanos(10);
+        assert!(age_if_current(&health, Some(&feed(3, 3)), 0).is_some());
     }
 }
