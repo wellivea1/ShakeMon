@@ -1195,17 +1195,23 @@ fn preflight_document(
                     });
                 }
                 if profile == StationXmlAdmissionProfile::ProviderAsciiLatin1V6 {
+                    if !document.starts_with(b"<?xml") {
+                        return Err(invalid_xml("XML declaration must begin the document"));
+                    }
                     let declaration_text = std::str::from_utf8(&declaration)
                         .map_err(|_| StationXmlError::InvalidUtf8)?;
                     let attributes = BytesStart::from_content(declaration_text, "xml".len());
+                    let mut standalone_seen = false;
                     for attribute in attributes.attributes() {
                         let attribute =
                             attribute.map_err(|error| invalid_xml(error.to_string()))?;
-                        if !matches!(
-                            attribute.key.as_ref(),
-                            b"version" | b"encoding" | b"standalone"
-                        ) {
-                            return Err(invalid_xml("unsupported XML declaration attribute"));
+                        match attribute.key.as_ref() {
+                            b"version" => {}
+                            b"encoding" if !standalone_seen => {}
+                            b"standalone" if matches!(attribute.value.as_ref(), b"yes" | b"no") => {
+                                standalone_seen = true;
+                            }
+                            _ => return Err(invalid_xml("invalid XML declaration attribute")),
                         }
                     }
                 }
@@ -3303,6 +3309,51 @@ mod tests {
             error.downcast_ref::<StationXmlError>(),
             Some(StationXmlError::DocumentTooLarge { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_latin1_profile_requires_a_well_formed_xml_declaration() -> Result<(), Box<dyn Error>> {
+        let original = String::from_utf8(document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            SENSITIVITY,
+        )))?;
+        let read = |source: &str| {
+            admit_stationxml(
+                source.as_bytes(),
+                provenance()?
+                    .with_admission_profile(StationXmlAdmissionProfile::ProviderAsciiLatin1V6),
+                StationXmlLimits::default(),
+            )
+            .map_err(Into::<Box<dyn Error>>::into)
+        };
+        let valid = original.replace(
+            r#"encoding="UTF-8""#,
+            r#"encoding="ISO-8859-1" standalone="yes""#,
+        );
+        assert!(
+            read(&valid)?
+                .admission_conventions()
+                .is_some_and(|conventions| { conventions.ascii_latin1_declaration })
+        );
+        let malformed = [
+            (
+                "standalone value",
+                valid.replace(r#"standalone="yes""#, r#"standalone="true""#),
+            ),
+            (
+                "attribute order",
+                valid.replace(
+                    r#"encoding="ISO-8859-1" standalone="yes""#,
+                    r#"standalone="yes" encoding="ISO-8859-1""#,
+                ),
+            ),
+            ("declaration placement", format!("<!-- prefix -->{valid}")),
+        ];
+        for (case, input) in malformed {
+            assert!(read(&input).is_err(), "admitted malformed {case}");
+        }
         Ok(())
     }
 
