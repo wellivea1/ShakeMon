@@ -24,7 +24,7 @@ visible throughout the app.
 | **Events** | Inspect published hypotheses, source revisions and retained lifecycle records. Open an original linked arrival or shaking field in the map inspector. | A reviewed catalogue source and a modelled estimate are separate records. |
 | **Products** | Inspect published products, revisions and retained lifecycle/decision records. | Bookkeeping records and development previews are not delivered warnings. |
 | **Stations** | Read station observations, candidate detections, phase picks and development conversions. | A candidate or pick is not an associated event; unavailable motion is not zero. |
-| **Waveforms** | Inspect historical traces and their detection/pick markers. | Read the trace's own units and source identity; raw counts are not physical ground motion. |
+| **Waveforms** | Inspect replay traces and pick markers or the selected live station's recent counts. | Read the trace's own units and source identity; raw counts are not physical ground motion. |
 | **Sites** | Manage local monitored locations and inspect their separate references. | A nominal point or containing grid cell is not a qualified site-impact estimate. |
 | **Lineage** | Follow the original inputs and identities behind a result. | Revisions and different scientific tracks should stay distinguishable. |
 
@@ -34,6 +34,13 @@ channel. **Open waveform** from an observation reveals that exact channel when i
 trace is available. You can then scroll elsewhere without losing the selection.
 The waveform cursor and station markers follow the backend's replay data time.
 When that time is unavailable, the raw traces remain available for inspection.
+
+For a regional station served by the local daemon, select an admitted channel in
+**Waveforms**. The plot asks for the last 30 seconds on that channel's original
+sample clock. It shows retained counts, leaves missing spans blank, and keeps
+the last plotted trace with a stale label if new samples stop arriving.
+**System status → Station processing** shows the separate host receipt time
+and current delivery state. [Regional setup](live-development.md)
 
 ## Inspect the map without changing the science
 
