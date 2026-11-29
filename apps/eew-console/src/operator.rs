@@ -195,6 +195,7 @@ struct Summary {
     detail: Cow<'static, str>,
     level: Option<crate::alerts::Level>,
     repaint_after: Option<Duration>,
+    show_site_evidence: bool,
 }
 
 impl Summary {
@@ -204,6 +205,7 @@ impl Summary {
             detail: detail.into(),
             level: None,
             repaint_after: None,
+            show_site_evidence: false,
         }
     }
 
@@ -268,6 +270,7 @@ fn summary(
                     // A recorded checkpoint does not establish a current site lease.
                     level: None,
                     repaint_after: None,
+                    show_site_evidence: false,
                 };
             }
         }
@@ -308,6 +311,7 @@ fn summary(
             .into(),
             level: Some(presentation.level),
             repaint_after: None,
+            show_site_evidence: false,
         };
     }
     if let Some(terminal) = legacy_terminal(backend) {
@@ -320,6 +324,7 @@ fn summary(
             .into(),
             level: None,
             repaint_after: None,
+            show_site_evidence: false,
         };
     }
     if backend.products.iter().any(|p| {
@@ -385,6 +390,7 @@ fn current_site_summary(
                 detail: format!("Revision {} · observed motion", record.identity.revision).into(),
                 level: Some(crate::alerts::Level::Watch),
                 repaint_after: Some(remaining),
+                show_site_evidence: true,
             }
         }
         CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
@@ -408,6 +414,7 @@ fn current_site_summary(
                 detail: "Selected site · observed motion".into(),
                 level: None,
                 repaint_after: Some(remaining),
+                show_site_evidence: true,
             }
         }
         CurrentSiteDecisionStatus::Terminal { record, .. } => Summary {
@@ -415,6 +422,7 @@ fn current_site_summary(
             detail: format!("Revision {} · observed motion", record.identity.revision).into(),
             level: None,
             repaint_after: None,
+            show_site_evidence: true,
         },
         CurrentSiteDecisionStatus::Unavailable { reason } => Summary::unavailable(match reason {
             UnavailableReason::AwaitingDecision => {
@@ -704,15 +712,14 @@ pub(super) fn alerts_workspace(c: &mut Console, ui: &mut Ui, now: Instant) {
         &["Current", "History", "Display preview"],
     ) {
         0 => {
-            let (headline, detail, level) =
-                c.alert_state(ui.ctx(), now, crate::client::now_timestamp().ok());
+            let alert = c.alert_state(ui.ctx(), now, crate::client::now_timestamp().ok());
             if alert_face(
                 ui,
                 ui.available_width().min(350.),
                 &format!("Experimental · {}", mode(c.backend.mode)),
-                &headline,
-                &detail,
-                level,
+                &alert.title,
+                &alert.detail,
+                alert.level,
                 Some("Map"),
             ) {
                 c.operator.dismiss();
@@ -953,7 +960,7 @@ impl Console {
         ctx: &egui::Context,
         now: Instant,
         wall: Option<ProtocolTimestamp>,
-    ) -> (String, String, Option<crate::alerts::Level>) {
+    ) -> Summary {
         let shareable = self
             .screenshot
             .as_ref()
@@ -995,11 +1002,7 @@ impl Console {
         if let Some(delay) = summary.repaint_after {
             ctx.request_repaint_after(delay);
         }
-        (
-            summary.title.into_owned(),
-            summary.detail.into_owned(),
-            summary.level,
-        )
+        summary
     }
     pub(super) fn watch_card(&mut self, ctx: &egui::Context, now: Instant) {
         self.watch_card_at(ctx, now, crate::client::now_timestamp().ok());
@@ -1011,8 +1014,8 @@ impl Console {
         now: Instant,
         wall: Option<ProtocolTimestamp>,
     ) {
-        let (title, detail, level) = self.alert_state(ctx, now, wall);
-        if level.is_some() {
+        let alert = self.alert_state(ctx, now, wall);
+        if alert.level.is_some() {
             self.setup.defer_for_active_alert();
         }
         let shareable = self
@@ -1035,9 +1038,9 @@ impl Console {
                     ui,
                     maxw,
                     &format!("Experimental · {}", mode(self.backend.mode)),
-                    &title,
-                    &detail,
-                    level,
+                    &alert.title,
+                    &alert.detail,
+                    alert.level,
                     (!shareable).then_some(action),
                 ) {
                     self.setup.close();
@@ -1080,7 +1083,7 @@ impl Console {
                             .max_height((pos.y - viewport.top() - 14.).max(80.))
                             .show(ui, |ui| {
                                 if self.setup.current().profile == crate::setup::Profile::Personal {
-                                    self.personal_monitor_details(ui);
+                                    self.personal_monitor_details(ui, alert.show_site_evidence);
                                     ui.separator();
                                     egui::CollapsingHeader::new("Workspaces and map layers")
                                         .id_salt("optional watch tools")
@@ -1110,13 +1113,16 @@ impl Console {
         }
     }
 
-    fn personal_monitor_details(&mut self, ui: &mut Ui) {
+    fn personal_monitor_details(&mut self, ui: &mut Ui, show_site_evidence: bool) {
         ui.strong("Alert monitor");
         crate::setup::service_facts(
             ui,
             mode(self.backend.mode),
             self.backend.connection.description(),
         );
+        if show_site_evidence {
+            self.site_decision_details(ui);
+        }
         if !self.projected.decision_views().is_empty() {
             egui::CollapsingHeader::new("Recorded decision details").show(ui, |ui| {
                 views::decision_details(ui, &self.projected, None);
@@ -1143,6 +1149,65 @@ impl Console {
             });
         }
         crate::setup::display_test(ui, &mut self.operator.monitor_test);
+    }
+
+    fn site_decision_details(&self, ui: &mut Ui) {
+        let Some(view) = self.projected.current_site_decision() else {
+            return;
+        };
+        let Some(site) = self.projected.site(&view.site_id) else {
+            return;
+        };
+        let (cut, record, motion) = match &view.status {
+            CurrentSiteDecisionStatus::Active {
+                record,
+                parent,
+                cut_sha256,
+                valid_until_utc_nanos,
+                ..
+            } => (
+                cut_sha256,
+                Some(record),
+                Some((parent, valid_until_utc_nanos)),
+            ),
+            CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+                parent,
+                cut_sha256,
+                valid_until_utc_nanos,
+                ..
+            } => (cut_sha256, None, Some((parent, valid_until_utc_nanos))),
+            CurrentSiteDecisionStatus::Terminal { record, cut_sha256 } => {
+                (cut_sha256, Some(record), None)
+            }
+            CurrentSiteDecisionStatus::Unavailable { .. } => return,
+        };
+        ui.separator();
+        ui.strong("Selected site evidence");
+        theme::stacked_field(
+            ui,
+            "Monitored site",
+            &format!("{} · revision {}", site.payload.label, view.site_revision),
+        );
+        theme::stacked_field(ui, "Observed-motion policy", &view.profile_id);
+        if let Some(record) = record {
+            theme::stacked_field(
+                ui,
+                "Decision sequence and revision",
+                &format!(
+                    "{} · revision {}",
+                    record.identity.decision_id.sequence, record.identity.revision
+                ),
+            );
+        }
+        if let Some((parent, expiry)) = motion {
+            theme::stacked_field(
+                ui,
+                "Original motion field",
+                &format!("{} · revision {}", parent.product_id, parent.revision),
+            );
+            theme::stacked_field(ui, "Recorded validity limit UTC (ns)", &expiry.to_string());
+        }
+        theme::stacked_field(ui, "Committed cut SHA-256", &cut.to_hex());
     }
 
     fn watch_tools(&mut self, ui: &mut Ui) {
@@ -1975,6 +2040,16 @@ mod tests {
         selected_site: Option<&OpaqueId>,
         elapsed_since_cut: Duration,
     ) -> String {
+        watch_card_readback(root, backend, selected_site, elapsed_since_cut, false)
+    }
+
+    fn watch_card_readback(
+        root: &std::path::Path,
+        backend: BackendView,
+        selected_site: Option<&OpaqueId>,
+        elapsed_since_cut: Duration,
+        details_open: bool,
+    ) -> String {
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
         crate::apply_theme(&ctx);
@@ -1984,6 +2059,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let mut console = Console::new(&ctx, endpoint, false);
+        console.operator.details = details_open;
         let now = backend.publication_received_at + elapsed_since_cut;
         let wall = backend.latest_message_transit.as_ref().and_then(|timing| {
             let eew_protocol::UtcBoundaryEvidence::Observed { at_utc, .. } =
@@ -2575,20 +2651,40 @@ mod tests {
 
         let update = load("update")?;
         let update_projection = Projected::from_envelopes(&update.products);
-        let revised = update_projection
+        let revised_view = update_projection
             .current_site_decision()
             .ok_or("bound update")?;
         let CurrentSiteDecisionStatus::Active {
             record: revised,
             parent,
+            cut_sha256,
             valid_until_monotonic,
             ..
-        } = &revised.status
+        } = &revised_view.status
         else {
             return Err("expected an admitted update".into());
         };
         assert_eq!(initial.identity.decision_id, revised.identity.decision_id);
         assert!(revised.identity.revision > initial.identity.revision);
+        let details = watch_card_readback(
+            root.path(),
+            update.clone(),
+            Some(&site),
+            Duration::ZERO,
+            true,
+        );
+        let stored_site = update_projection
+            .site(&site)
+            .ok_or("selected site record")?;
+        for evidence in [
+            "Selected site evidence".to_owned(),
+            stored_site.payload.label.clone(),
+            revised_view.profile_id.clone(),
+            format!("{} · revision {}", parent.product_id, parent.revision),
+            cut_sha256.to_hex(),
+        ] {
+            assert!(details.contains(&evidence), "{evidence}: {details}");
+        }
         for (backend, revision) in [
             (issue, initial.identity.revision),
             (update.clone(), revised.identity.revision),
@@ -2622,10 +2718,27 @@ mod tests {
             "{stalled}"
         );
         assert!(!stalled.contains("Active site decision"), "{stalled}");
+        let stalled_details = watch_card_readback(
+            root.path(),
+            update.clone(),
+            Some(&site),
+            current::PUBLICATION_TIMEOUT,
+            true,
+        );
+        assert!(
+            !stalled_details.contains("Selected site evidence"),
+            "{stalled_details}"
+        );
         let unselected = watch_card_text(root.path(), update.clone(), None, Duration::ZERO);
         assert!(
             unselected.contains("Select the monitored site"),
             "{unselected}"
+        );
+        let unselected_details =
+            watch_card_readback(root.path(), update.clone(), None, Duration::ZERO, true);
+        assert!(
+            !unselected_details.contains("Selected site evidence"),
+            "{unselected_details}"
         );
         let mut missing_parent = update.clone();
         missing_parent.products = update

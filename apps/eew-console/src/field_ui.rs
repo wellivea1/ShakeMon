@@ -294,6 +294,14 @@ pub(crate) fn cell_picker(
     let Some(original) = selection.resolve(projected) else {
         return;
     };
+    native_cell_picker(ui, original, held);
+}
+
+pub(crate) fn native_cell_picker(
+    ui: &mut egui::Ui,
+    original: NativeField<'_>,
+    held: &mut Option<GeoPoint>,
+) {
     let grid = original.grid();
     let (mut row, mut column, _) = held
         .as_ref()
@@ -580,7 +588,7 @@ pub(crate) fn inspect_native_field(
                 if prediction_current(&f.input_prediction, clock, live) {
                     field(
                         ui,
-                        "MMI",
+                        "Cell-centre MMI",
                         &cell.estimate.as_ref().map_or_else(
                             || format!("Unavailable: {:?}", cell.unavailable_reason),
                             |p| format!("{:.3} MMI ({:?})", p.value, p.basis),

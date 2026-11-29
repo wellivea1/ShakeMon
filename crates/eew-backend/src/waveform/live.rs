@@ -6,15 +6,57 @@ use std::{
 };
 
 use eew_core::NormalizedWaveformRecord;
-use eew_domain::ContentHash;
+use eew_domain::{ContentHash, UtcTimestamp};
 use eew_ingest::MiniSeedSamples;
 use eew_protocol::{LineageKind, LineageReference, OpaqueId, Sha256Hex};
+use serde::{Deserialize, Serialize};
 
 use super::{Representation, SampleRun, ViewportRequest, WaveformViewport, build_from_runs};
 
-const CHANNEL_LIMIT: usize = 16;
+pub(crate) const CHANNEL_LIMIT: usize = 16;
 const RUN_LIMIT: usize = 256;
 const SAMPLE_LIMIT: usize = 32_768;
+
+pub const LIVE_WAVEFORM_SUPPORT_SCHEMA: &str = "eew.product.live-waveform-support/1";
+pub const LIVE_WAVEFORM_SUPPORT_PRODUCT_ID: &str = "development.station.waveform-support";
+
+/// The newest retained sample boundary and the revision of the bounded buffer.
+/// A changed revision can fill gaps without advancing the time boundary.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveWaveformSupportChannel {
+    pub canonical_source: String,
+    pub retained_revision: u64,
+    pub end_exclusive_utc: UtcTimestamp,
+}
+
+/// Readback hints scoped to one live attachment. Waveform replies carry the
+/// original capture lineage and exact sample coverage.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveWaveformSupport {
+    pub schema_version: String,
+    pub channels: Vec<LiveWaveformSupportChannel>,
+}
+
+impl LiveWaveformSupport {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.schema_version == LIVE_WAVEFORM_SUPPORT_SCHEMA
+            && self.channels.len() <= CHANNEL_LIMIT * crate::live_station::monitor::MAX_STATIONS
+            && valid_channels(&self.channels)
+    }
+}
+
+pub(crate) fn valid_channels(channels: &[LiveWaveformSupportChannel]) -> bool {
+    channels.iter().all(|channel| {
+        channel.retained_revision > 0
+            && !channel.canonical_source.is_empty()
+            && channel.canonical_source.len() <= 1024
+    }) && channels
+        .windows(2)
+        .all(|pair| pair[0].canonical_source < pair[1].canonical_source)
+}
 
 /// Process-local raw history for a bounded live station attachment.
 /// The producer can refuse a busy buffer and continue capture. Viewports
@@ -26,6 +68,7 @@ pub struct LiveWaveformHistory(Arc<Mutex<BTreeMap<String, Channel>>>);
 struct Channel {
     runs: VecDeque<Arc<RetainedRun>>,
     samples: usize,
+    revision: u64,
 }
 
 #[derive(Debug)]
@@ -33,11 +76,16 @@ struct RetainedRun {
     original_sha256: ContentHash,
     capture: LineageReference,
     samples: SampleRun,
+    end_exclusive_utc: UtcTimestamp,
 }
 
 impl LiveWaveformHistory {
-    /// Offer original integer counts after verified capture admission.
-    pub fn retain(&self, record: &NormalizedWaveformRecord) -> Result<(), &'static str> {
+    /// Offer original integer counts after verified capture admission. Return
+    /// the updated support only when the retained buffer changed.
+    pub fn retain(
+        &self,
+        record: &NormalizedWaveformRecord,
+    ) -> Result<Option<LiveWaveformSupportChannel>, &'static str> {
         let receipt = record
             .capture()
             .ok_or("live waveform requires a verified capture receipt")?;
@@ -53,8 +101,8 @@ impl LiveWaveformHistory {
             sample_rate_hz: original.effective_sample_rate_hz(),
             values: counts.iter().copied().map(f64::from).collect(),
         };
-        if run.end_exclusive_nanos() != Some(original.expected_next_sample_time_utc().unix_nanos())
-        {
+        let end_exclusive_utc = original.expected_next_sample_time_utc();
+        if run.end_exclusive_nanos() != Some(end_exclusive_utc.unix_nanos()) {
             return Err("live waveform sample grid cannot represent the original timing");
         }
         let capture = LineageReference {
@@ -72,6 +120,7 @@ impl LiveWaveformHistory {
                 original_sha256: original.raw_sha256(),
                 capture,
                 samples: run,
+                end_exclusive_utc,
             },
         )
     }
@@ -89,17 +138,28 @@ impl LiveWaveformHistory {
                 .map_err(|_| "authored capture identity is invalid")?,
             sha256: None,
         };
+        let end = run
+            .end_exclusive_nanos()
+            .ok_or("invalid authored sample range")?;
+        let end_exclusive_utc =
+            UtcTimestamp::from_unix_nanos(end).map_err(|_| "invalid authored sample end")?;
         self.retain_run(
             source,
             RetainedRun {
                 original_sha256: hash,
                 capture,
                 samples: run,
+                end_exclusive_utc,
             },
         )
+        .map(|_| ())
     }
 
-    fn retain_run(&self, source: &str, run: RetainedRun) -> Result<(), &'static str> {
+    fn retain_run(
+        &self,
+        source: &str,
+        run: RetainedRun,
+    ) -> Result<Option<LiveWaveformSupportChannel>, &'static str> {
         let mut history = self
             .0
             .try_lock()
@@ -113,8 +173,12 @@ impl LiveWaveformHistory {
             .iter()
             .any(|existing| existing.original_sha256 == run.original_sha256)
         {
-            return Ok(());
+            return Ok(None);
         }
+        let revision = channel
+            .revision
+            .checked_add(1)
+            .ok_or("live waveform revisions exhausted")?;
         while channel.runs.len() == RUN_LIMIT
             || channel.samples + run.samples.values.len() > SAMPLE_LIMIT
         {
@@ -125,8 +189,19 @@ impl LiveWaveformHistory {
             channel.samples -= removed.samples.values.len();
         }
         channel.samples += run.samples.values.len();
+        let end_exclusive_utc = channel
+            .runs
+            .iter()
+            .fold(run.end_exclusive_utc, |latest, retained| {
+                latest.max(retained.end_exclusive_utc)
+            });
         channel.runs.push_back(Arc::new(run));
-        Ok(())
+        channel.revision = revision;
+        Ok(Some(LiveWaveformSupportChannel {
+            canonical_source: source.to_owned(),
+            retained_revision: revision,
+            end_exclusive_utc,
+        }))
     }
 
     pub(crate) fn viewport(
@@ -149,10 +224,7 @@ impl LiveWaveformHistory {
                 .iter()
                 .filter(|run| {
                     run.samples.start_utc < request.end_exclusive_utc
-                        && run
-                            .samples
-                            .end_exclusive_nanos()
-                            .is_some_and(|end| end > request.start_utc.unix_nanos())
+                        && run.end_exclusive_utc > request.start_utc
                 })
                 .cloned()
                 .collect::<Vec<_>>()

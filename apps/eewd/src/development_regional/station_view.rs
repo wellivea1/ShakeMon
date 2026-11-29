@@ -256,6 +256,7 @@ impl StationViewRequest {
             products: Arc::from([]),
             active_transport_session: None,
             count_lane: None,
+            waveform_support: Vec::new(),
         }));
         let (waveforms, retain_products) = match &mut self.scope {
             Scope::Fixed {
@@ -539,11 +540,16 @@ impl Publisher {
                 .contains(&channel.canonical_source)
                 .then_some((record, channel))
         });
-        if let (Some((record, _)), Some(history)) = (&witness, &self.waveforms)
-            && let Err(reason) = history.retain(record)
-        {
-            tracing::debug!(%reason, "regional station waveform retention refused");
-        }
+        let support =
+            witness
+                .as_ref()
+                .zip(self.waveforms.as_ref())
+                .and_then(|((record, _), history)| {
+                    history.retain(record).unwrap_or_else(|reason| {
+                        tracing::debug!(%reason, "regional station waveform retention refused");
+                        None
+                    })
+                });
         let retained = if self.retain_products {
             self.retain_observations(products)
         } else {
@@ -557,6 +563,16 @@ impl Publisher {
             };
             let mut changed = finished || view.health.failure_category != category;
             view.health.failure_category = category;
+            if let Some(support) = support {
+                let channels = &mut view.waveform_support;
+                match channels
+                    .binary_search_by(|old| old.canonical_source.cmp(&support.canonical_source))
+                {
+                    Ok(index) => channels[index] = support,
+                    Err(index) => channels.insert(index, support),
+                }
+                changed = true;
+            }
             if let Some(processing) = processing
                 && view.health.processing != *processing
             {

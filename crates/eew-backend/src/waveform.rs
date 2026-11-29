@@ -16,7 +16,11 @@
 
 mod live;
 
-pub use live::LiveWaveformHistory;
+pub(crate) use live::{CHANNEL_LIMIT, valid_channels as valid_live_waveform_channels};
+pub use live::{
+    LIVE_WAVEFORM_SUPPORT_PRODUCT_ID, LIVE_WAVEFORM_SUPPORT_SCHEMA, LiveWaveformHistory,
+    LiveWaveformSupport, LiveWaveformSupportChannel,
+};
 
 use eew_domain::UtcTimestamp;
 use serde::{Deserialize, Serialize};

@@ -31,7 +31,7 @@ The personal view is a map and one card at the lower left. Read the source line 
 
 On a map with stations enabled, hover over a triangle to inspect its components. Click to pin the preview or follow the station into **Station array** or **Waveforms**. An open triangle can have a known position and unknown sample coverage. A clock beside it reports receipt freshness separately. A gap breaks the trace. Click a channel or use the keyboard to inspect its identity and timing. In **Stations**, the observation inspector exposes the original window, component peaks and waveform links.
 
-For a regional live-shadow channel, **Waveforms** requests the recent window on that channel's sample clock. A held trace can remain visible with a stale label. Check host receipt status in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
+For a regional live-shadow channel, **Waveforms** ends the recent window at the newest retained sample time. **Station array** uses a common endpoint from the retained channels. A late record can fill a gap in either view without moving the endpoint backward. A held trace can remain visible with a stale label. Check transport receipt freshness separately in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
 
 ## Network monitor
 
@@ -55,6 +55,8 @@ A station observation, a field estimated from nearby stations and a source-based
 ### Keep sites private
 
 In **Sites**, **Arrivals** shows the available conditional P and S references. **Motion** keeps observed and forecast quantities separate. **Policy** shows recorded development decisions and **Review** shows later outcomes. Exact private coordinates require the explicit **Details** disclosure. The saved startup layout and the private site registry are separate. [Site persistence](reference/local-service.md)
+
+In live shadow mode, **Policy** can show a current conditional source assessment for the matching site revision and configured profile. It displays the original evaluation time, retained checkpoint, and exact input revisions. A successful assessment shows its conditional exceedance score and original lease. The display expires when that lease or any of its four inputs expires. The score includes the source model's aleatory uncertainty. Total uncertainty is unknown.
 
 ## Use replay controls
 

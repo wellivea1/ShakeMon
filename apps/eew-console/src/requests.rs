@@ -2,7 +2,12 @@
 
 use crate::client::{BackendClient, BackendView, Connection, Request, delivery::Phase};
 use eew_protocol::{CommandStatus, OpaqueId};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+pub(crate) const LIVE_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(crate) struct UiRequests {
@@ -32,6 +37,8 @@ struct ViewportIntent {
     points: u32,
     command: Option<OpaqueId>,
     used: bool,
+    retained_revision: Option<u64>,
+    last_request: Option<Instant>,
 }
 #[derive(Eq, PartialEq)]
 struct ViewportKey {
@@ -178,7 +185,7 @@ impl UiRequests {
         channels: &[String],
         window: (i64, i64),
         points: u32,
-        has_viewport: impl Fn(&str, u32) -> bool,
+        evidence: impl Fn(&str, u32) -> (bool, Option<u64>),
     ) -> bool {
         let Some(generation) = backend.coherent_replay_generation() else {
             return false;
@@ -195,7 +202,7 @@ impl UiRequests {
             self.viewports.retain(|source, intent| {
                 match intent.command.as_ref().and_then(|id| backend.delivery(id)) {
                     Some(Phase::Acknowledged(CommandStatus::Completed)) => {
-                        has_viewport(source, intent.points)
+                        evidence(source, intent.points).0
                     }
                     Some(Phase::Acknowledged(
                         CommandStatus::Failed | CommandStatus::Rejected | CommandStatus::Superseded,
@@ -205,12 +212,32 @@ impl UiRequests {
             });
         }
         self.viewport_generation = generation;
+        let now = Instant::now();
         let mut retry = false;
         for source in channels {
+            let (_, retained_revision) = evidence(source, points);
+            if backend.live_waveform_support_advertised && retained_revision.is_none() {
+                continue;
+            }
             let intent = self.viewports.entry(source.clone()).or_default();
             intent.used = true;
             if points > intent.points {
                 intent.points = points;
+                intent.command = None;
+            }
+            if intent.retained_revision != retained_revision {
+                if intent.command.is_some()
+                    && (matches!(
+                        intent.command.as_ref().and_then(|id| backend.delivery(id)),
+                        Some(Phase::Queued | Phase::Sent)
+                    ) || intent.last_request.is_some_and(|sent| {
+                        now.saturating_duration_since(sent) < LIVE_REFRESH_INTERVAL
+                    }))
+                {
+                    retry = true;
+                    continue;
+                }
+                intent.retained_revision = retained_revision;
                 intent.command = None;
             }
             let command = &mut intent.command;
@@ -224,6 +251,9 @@ impl UiRequests {
                         maximum_points: intent.points,
                     },
                 );
+                if command.is_some() {
+                    intent.last_request = Some(now);
+                }
                 retry |= command.is_none();
             } else if command.as_ref().is_some_and(|id| {
                 matches!(

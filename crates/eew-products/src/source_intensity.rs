@@ -214,7 +214,7 @@ impl SourceIntensityField {
             .require_cell_length(self.cells.len(), "source intensity cells")?;
         for (cell, input) in self.cells.iter().zip(&parent.cells) {
             let expected = convert_cell(parent, input)?;
-            if !cells_match(cell, &expected) {
+            if !matches_conversion(cell, &expected) {
                 return Err(invalid(
                     "intensity must match its original prediction and preserve unknown total uncertainty",
                 ));
@@ -311,12 +311,16 @@ fn optional_close(a: Option<f64>, b: Option<f64>) -> bool {
         _ => false,
     }
 }
-fn cells_match(a: &IntensityCell, b: &IntensityCell) -> bool {
+/// Compares a published value with the reference conversion, allowing for
+/// floating-point rounding across math libraries.
+#[must_use]
+pub fn matches_conversion(a: &IntensityCell, b: &IntensityCell) -> bool {
     optional_close(
         a.point_hypocentral_rupture_distance_km,
         b.point_hypocentral_rupture_distance_km,
     ) && a.unavailable_reason == b.unavailable_reason
         && a.total_sigma_mmi.is_none()
+        && b.total_sigma_mmi.is_none()
         && match (&a.component_conversion, &b.component_conversion) {
             (Some(a), Some(b)) => {
                 close(a.ln_larger_over_gmroti50, b.ln_larger_over_gmroti50)

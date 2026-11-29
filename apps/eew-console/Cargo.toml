@@ -21,6 +21,7 @@ eframe = { version = "0.33", default-features = false, features = [
 eew-domain.workspace = true
 eew-map-context.workspace = true
 eew-products.workspace = true
+eew-source.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -49,7 +50,6 @@ wgpu = { version = "27.0.1", default-features = false, features = [
 [dev-dependencies]
 allocation-counter = "=0.8.1"
 ring.workspace = true
-eew-source.workspace = true
 eew-core.workspace = true
 # `a11y` reads the accessibility tree egui produces, so it names egui's roles.
 # Held at the version egui itself resolves, so the roles compared are the same

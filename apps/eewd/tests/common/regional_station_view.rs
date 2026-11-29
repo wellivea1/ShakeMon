@@ -8,7 +8,7 @@ use eew_backend::{
         monitor,
         view::{Channel, Health, SCHEMA, View},
     },
-    waveform::LiveWaveformHistory,
+    waveform::{GapSpan, LiveWaveformHistory},
 };
 use eew_core::Clock;
 use eew_protocol::{
@@ -17,6 +17,8 @@ use eew_protocol::{
     Sha256Hex, WaveformRepresentation, WaveformViewportRequest,
 };
 use tokio::sync::oneshot;
+
+const WAVEFORM_SUPPORT_PRODUCT_ID: &str = "development.station.waveform-support";
 
 async fn wait_for_view(
     receiver: &mut watch::Receiver<Arc<View>>,
@@ -451,7 +453,15 @@ fn request_viewport(
     channel: &Channel,
     label: &str,
 ) -> Result<PublishedViewport, Box<dyn Error>> {
-    let outcome = viewport_command(service, viewport_for(channel), label)?;
+    request_viewport_range(service, viewport_for(channel), label)
+}
+
+fn request_viewport_range(
+    service: &mut BackendService,
+    request: ViewportRequest,
+    label: &str,
+) -> Result<PublishedViewport, Box<dyn Error>> {
+    let outcome = viewport_command(service, request, label)?;
     assert_eq!(
         outcome.result.status,
         CommandStatus::Completed,
@@ -679,6 +689,276 @@ fn monitor_cut(service: &mut BackendService) -> Result<monitor::Monitor, Box<dyn
     let monitor: monitor::Monitor = serde_json::from_value(product.payload.clone())?;
     monitor.validate()?;
     Ok(monitor)
+}
+
+fn retained_waveform_support(
+    service: &mut BackendService,
+    source: &str,
+) -> Result<(u64, UtcTimestamp), Box<dyn Error>> {
+    const SCHEMA: &str = "eew.product.live-waveform-support/1";
+    let snapshot = service.snapshot();
+    let product = snapshot
+        .products
+        .iter()
+        .find(|product| product.product_id.as_str() == WAVEFORM_SUPPORT_PRODUCT_ID)
+        .ok_or("missing live waveform support")?;
+    assert_eq!(product.product_kind, ProductKind::StationState);
+    assert_eq!(product.payload_schema_version, SCHEMA);
+    assert_eq!(product.payload["schema_version"], SCHEMA);
+    let channel = product.payload["channels"]
+        .as_array()
+        .and_then(|channels| {
+            channels
+                .iter()
+                .find(|channel| channel["canonical_source"] == source)
+        })
+        .ok_or("missing retained waveform channel")?;
+    Ok((
+        channel["retained_revision"]
+            .as_u64()
+            .ok_or("missing retained waveform revision")?,
+        serde_json::from_value(channel["end_exclusive_utc"].clone())?,
+    ))
+}
+
+async fn wait_for_sample_end(
+    receiver: &mut watch::Receiver<Arc<View>>,
+    end_utc: UtcTimestamp,
+) -> Result<(), Box<dyn Error>> {
+    wait_for_view(receiver, |view| {
+        view.health
+            .channels
+            .first()
+            .is_some_and(|channel| channel.sample_end_utc == end_utc)
+    })
+    .await?;
+    Ok(())
+}
+
+fn original_timed_counts(
+    record: &eew_ingest::AdmittedMiniSeedRecord,
+) -> Result<Vec<(i64, f64)>, Box<dyn Error>> {
+    let eew_ingest::MiniSeedSamples::Integer(counts) = record.samples() else {
+        return Err("expected original authored integer counts".into());
+    };
+    let start = record.start_time_utc().unix_nanos();
+    let period = (record.expected_next_sample_time_utc().unix_nanos() - start)
+        / i64::try_from(counts.len())?;
+    Ok((start..)
+        .step_by(usize::try_from(period)?)
+        .zip(counts.iter().copied().map(f64::from))
+        .collect())
+}
+
+#[tokio::test]
+async fn localhost_regional_monitor_fills_a_late_waveform_gap_at_the_retained_frontier()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let a = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let b = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        &STATIONS[..2],
+        &metadata("2000", "Authored late waveform gap"),
+    )?;
+    replace_profile_limits(
+        &path,
+        "max_duration_millis = 5000",
+        "max_duration_millis = 20000",
+    )?;
+    replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 15000")?;
+    let station = STATIONS[1];
+    let early = frame(station, "HHZ", 0, 1, 10)?;
+    let newer = frame(station, "HHZ", 2, 2, 30)?;
+    let late = frame(station, "HHZ", 1, 3, 20)?;
+    let early_original = decode_original(&early)?;
+    let newer_original = decode_original(&newer)?;
+    let late_original = decode_original(&late)?;
+
+    let clock = Arc::new(SystemClock::new());
+    let (stop, stopped) = watch::channel(false);
+    let (request, ready) = eewd::development_regional::StationViewRequest::monitor();
+    let run_clock = clock.clone();
+    let context = ConfigValidationContext::new(None, root.path().to_owned());
+    let producer = producer()?;
+    let run = tokio::spawn(async move {
+        eewd::development_regional::run_with_admission(
+            &path,
+            &context,
+            producer,
+            run_clock,
+            stopped,
+            Default::default(),
+            eewd::development_regional::RegionalRunAdmission {
+                station_view: Some(request),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    let connect = async |listener: TcpListener| -> Result<_, Box<dyn Error>> {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(stream)
+    };
+    let (subscriptions, _primary_peer, mut peer) =
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::try_join!(async { Ok(ready.await?) }, connect(a), connect(b))
+        })
+        .await??;
+    let mut receiver = subscriptions
+        .iter()
+        .find(|subscription| subscription.station.station() == station)
+        .ok_or("missing secondary station subscription")?
+        .receiver
+        .clone();
+    let mut service = empty_backend(clock)?;
+    service.attach_development_regional_station_monitor(subscriptions)?;
+
+    peer.write_all(&early).await?;
+    peer.write_all(&newer).await?;
+    let end_exclusive_utc = newer_original.expected_next_sample_time_utc();
+    wait_for_sample_end(&mut receiver, end_exclusive_utc).await?;
+    let before = monitor_cut(&mut service)?;
+    let newer_channel = &before.stations[1].health.channels[0];
+    assert_eq!(
+        newer_channel.canonical_source,
+        newer_original.source().source().canonical()
+    );
+    let (initial_revision, initial_frontier) =
+        retained_waveform_support(&mut service, &newer_channel.canonical_source)?;
+    assert_eq!(initial_frontier, newer_channel.sample_end_utc);
+    let request = ViewportRequest {
+        canonical_source: newer_channel.canonical_source.clone(),
+        representation: Representation::RawCounts,
+        start_utc: early_original.start_time_utc(),
+        end_exclusive_utc,
+        maximum_points: 300,
+    };
+    let gapped = request_viewport_range(&mut service, request.clone(), "gapped")?;
+
+    peer.write_all(&late).await?;
+    wait_for_sample_end(&mut receiver, late_original.expected_next_sample_time_utc()).await?;
+    let delta = service
+        .poll_development_live_station()?
+        .ok_or("late record must publish a new station cut")?;
+    assert!(
+        delta
+            .changes
+            .iter()
+            .any(|change| { change.product.product_id.as_str() == WAVEFORM_SUPPORT_PRODUCT_ID })
+    );
+    let after = monitor_cut(&mut service)?;
+    let late_channel = &after.stations[1].health.channels[0];
+    assert!(!after.stations[1].health.warning_capability);
+    assert_eq!(
+        late_channel.canonical_source,
+        newer_channel.canonical_source
+    );
+    assert!(late_channel.receipt_monotonic > newer_channel.receipt_monotonic);
+    assert!(late_channel.sample_end_utc < newer_channel.sample_end_utc);
+    assert_eq!(
+        late_channel.transport_session,
+        newer_channel.transport_session
+    );
+    let (after_revision, after_frontier) =
+        retained_waveform_support(&mut service, &late_channel.canonical_source)?;
+    assert!(after_revision > initial_revision);
+    assert_eq!(after_frontier, initial_frontier);
+    let filled = request_viewport_range(&mut service, request.clone(), "filled")?;
+
+    stop.send_replace(true);
+    assert_eq!(run.await??["status"], "stopped");
+
+    let early_counts = original_timed_counts(&early_original)?;
+    let newer_counts = original_timed_counts(&newer_original)?;
+    let late_counts = original_timed_counts(&late_original)?;
+    assert_eq!(gapped.viewport.reduction, Reduction::MinMaxEnvelope);
+    assert_eq!(gapped.viewport.input_sample_count, 200);
+    assert_eq!(
+        gapped.viewport.gaps,
+        [GapSpan {
+            start_unix_nanos: early_original.expected_next_sample_time_utc().unix_nanos(),
+            end_exclusive_unix_nanos: newer_original.start_time_utc().unix_nanos(),
+        }]
+    );
+    let columns = gapped.viewport.columns.iter().map(|column| {
+        assert_eq!(column.sample_count, 1);
+        assert_eq!(column.minimum, column.maximum);
+        (column.start_unix_nanos, column.minimum)
+    });
+    assert!(
+        columns.eq(early_counts.iter().chain(&newer_counts).copied()),
+        "gapped envelope changed original counts or sample times"
+    );
+    assert_eq!(filled.viewport.reduction, Reduction::ExactSamples);
+    assert_eq!(filled.viewport.input_sample_count, 300);
+    assert!(filled.viewport.gaps.is_empty());
+    let filled_counts = (filled.viewport.returned_start_unix_nanos..)
+        .step_by(10_000_000)
+        .zip(filled.viewport.samples.iter().copied());
+    assert!(
+        filled_counts.eq(early_counts
+            .into_iter()
+            .chain(late_counts)
+            .chain(newer_counts)),
+        "gap fill changed original counts or sample times"
+    );
+    for trace in [&gapped.viewport, &filled.viewport] {
+        assert_eq!(trace.canonical_source, request.canonical_source);
+        assert_eq!(trace.units.as_deref(), Some("counts"));
+        assert_eq!(trace.sample_rate_hz, 100.0);
+        assert_eq!(
+            trace.requested_start_unix_nanos,
+            request.start_utc.unix_nanos()
+        );
+        assert_eq!(
+            trace.requested_end_exclusive_unix_nanos,
+            after_frontier.unix_nanos()
+        );
+        assert_eq!(
+            trace.returned_end_exclusive_unix_nanos,
+            after_frontier.unix_nanos() - 10_000_000 + 1
+        );
+    }
+
+    let storage = FilesystemCaptureStorage::new(root.path().join("runs/b/raw"))?;
+    let captures = verify_capture_directory(&storage)?;
+    assert_eq!(captures.len(), 3);
+    assert_eq!(gapped.lineage.len(), 2);
+    assert_eq!(filled.lineage.len(), 3);
+    for (packet, channel) in [
+        (&early, None),
+        (&newer, Some(newer_channel)),
+        (&late, Some(late_channel)),
+    ] {
+        let original = captures
+            .iter()
+            .find(|capture| capture.record().payload() == packet.as_slice())
+            .ok_or("missing byte-exact authored capture")?;
+        let receipt = original.receipt();
+        let lineage = LineageReference {
+            kind: LineageKind::CaptureSegment,
+            id: OpaqueId::new("capture_record_id", &receipt.record_id)?,
+            sha256: Some(Sha256Hex::parse(&receipt.chunk_id)?),
+        };
+        assert!(filled.lineage.contains(&lineage));
+        assert_eq!(gapped.lineage.contains(&lineage), packet != &late);
+        if let Some(channel) = channel {
+            let metadata = original.record().metadata();
+            assert_eq!(channel.capture_record_id, receipt.record_id);
+            assert_eq!(channel.payload_sha256, receipt.payload_sha256);
+            assert_eq!(channel.receipt_monotonic, metadata.arrival_monotonic());
+            assert_eq!(channel.receipt_utc, metadata.arrival_utc());
+        }
+    }
+    Ok(())
 }
 
 async fn station_batch(

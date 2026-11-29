@@ -82,12 +82,16 @@ impl BackendService {
             None => owner.checked = None,
             _ => {}
         }
-        if owner.latest.has_changed().is_err()
-            || !owner
-                .checked
-                .as_ref()
-                .is_some_and(|(_, bound)| bound.current_at(now.monotonic, utc))
-        {
+        let mut current = false;
+        if let Some((key, bound)) = &owner.checked {
+            let (monotonic_cutoff, utc_cutoff) = bound.display_cutoffs();
+            if now.monotonic >= monotonic_cutoff || utc >= utc_cutoff {
+                owner.elapsed_cut = Some(key.cut_sha256);
+            }
+            current =
+                owner.elapsed_cut != Some(key.cut_sha256) && bound.current_at(now.monotonic, utc);
+        }
+        if owner.latest.has_changed().is_err() || !current {
             inspection.readback = None;
         }
         let id = identity(PRODUCT_ID)?;

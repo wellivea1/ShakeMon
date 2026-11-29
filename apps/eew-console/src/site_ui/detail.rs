@@ -123,7 +123,7 @@ fn source_policy_inspection(
     };
     ui.ctx().request_repaint_after(remaining);
     heading(ui, "Conditional source assessment");
-    exact_field(ui, "Result", "Source prediction unavailable");
+    source_assessment_outcome(ui, &view.bound);
     exact_field(ui, "Policy", &view.original.profile_id);
     exact_field(ui, "Policy SHA-256", &view.original.policy_sha256.to_hex());
     exact_field(
@@ -142,7 +142,6 @@ fn source_policy_inspection(
             .nanos()
             .to_string(),
     );
-    exact_field(ui, "Score / assessment lease", "Unavailable / none");
     if let Some(lead) = view.bound.assessment.score.nominal_s_lead_s {
         exact_field(
             ui,
@@ -178,18 +177,48 @@ fn source_policy_inspection(
             original.cut.acknowledged_head.commit_sha256.to_hex(),
         ),
     );
-    for (name, parent) in ["Forecast", "Site arrival", "Source", "Hypothesis"]
+    for ((name, parent), revision) in ["Forecast", "Site arrival", "Source", "Hypothesis"]
         .into_iter()
         .zip(&original.original.lineage)
+        .zip(view.bound.parent_revisions)
     {
         if let Some(pin) = parent.sha256 {
-            exact_field(ui, name, &format!("{} · {}", parent.id, pin));
+            exact_field(
+                ui,
+                name,
+                &format!("{} · revision {} · {}", parent.id, revision, pin),
+            );
         }
     }
     small(
         ui,
         "Experimental inspection. The service attests to the retained cut and checkpoint. Host clocks are unqualified. Warning and protective action are disabled.",
     );
+}
+
+fn source_assessment_outcome(ui: &mut Ui, bound: &BoundAssessment) {
+    let score = &bound.assessment.score;
+    if let (Some(value), Some((monotonic, utc))) = (score.value, bound.assessment_cutoff) {
+        exact_field(ui, "Result", "Conditional model score available");
+        exact_field(
+            ui,
+            "Exceedance score",
+            &format!("{value:.6e} · {}", score.units),
+        );
+        exact_field(ui, "Original assessment lease UTC", &utc.to_string());
+        exact_field(
+            ui,
+            "Original assessment lease monotonic ns",
+            &monotonic.nanos().to_string(),
+        );
+        small(
+            ui,
+            "The score includes the model's aleatory uncertainty. Total uncertainty is unknown.",
+        );
+    } else {
+        exact_field(ui, "Result", "Source prediction unavailable");
+        exact_field(ui, "Score / assessment lease", "Unavailable / none");
+    }
 }
 
 fn source_inspection_remaining(
@@ -209,12 +238,13 @@ fn source_inspection_remaining(
     if observed.utc_nanos < evaluated.utc.utc().unix_nanos() {
         return None;
     }
+    let (monotonic_cutoff, utc_cutoff) = bound.display_cutoffs();
     backend
         .site_publication_remaining(
             Some(observed),
             evaluated.monotonic,
-            bound.parent_cutoff_monotonic,
-            bound.parent_cutoff_utc.unix_nanos(),
+            monotonic_cutoff,
+            utc_cutoff.unix_nanos(),
         )
         .ok()
 }
@@ -328,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_source_inspection_spends_transit_and_both_parent_cutoffs()
+    fn conditional_source_inspection_spends_transit_and_original_cutoffs()
     -> Result<(), Box<dyn std::error::Error>> {
         use eew_backend::site::policy::{
             ConditionUnavailable, HOST_SOURCE_ASSESSMENT_SCHEMA, HostSourceAssessment, PolicyScore,
@@ -375,9 +405,31 @@ mod tests {
                 valid_until_utc_nanos: None,
                 warning_capability: false,
             },
+            parent_revisions: [eew_protocol::Revision::FIRST; 4],
             parent_cutoff_monotonic: stamp(1_500_000_000),
             parent_cutoff_utc: utc(600_000_000)?,
+            assessment_cutoff: None,
         };
+        let outcome_labels = |bound: &BoundAssessment| {
+            crate::a11y::tree_of(|ui| source_assessment_outcome(ui, bound))
+                .nodes
+                .into_iter()
+                .flat_map(|(_, node)| {
+                    [
+                        node.label().map(str::to_owned),
+                        node.value().map(str::to_owned),
+                    ]
+                })
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let refusal = outcome_labels(&bound);
+        assert!(
+            refusal
+                .iter()
+                .any(|label| label == "Source prediction unavailable"),
+            "{refusal:?}"
+        );
         let start = Instant::now();
         let writer = BackendPublication::host_unqualified(reference, stamp(1_100_000_000));
         let transit = MessageTransitTiming::current_with_publication(
@@ -441,6 +493,33 @@ mod tests {
             Some(Duration::from_millis(600))
         );
         backend.publication_received_at = start + Duration::from_millis(1_100);
+        assert_eq!(at(&backend, &bound, &mut guard, fresh_wall), None);
+
+        backend.publication_received_at = start + Duration::from_millis(150);
+        let lease_utc = utc(350_000_000)?;
+        let lease_monotonic = stamp(1_300_000_000);
+        bound.assessment.score.value = Some(0.75);
+        bound.assessment.score.unavailable = None;
+        bound.assessment.valid_until_monotonic = Some(lease_monotonic);
+        bound.assessment.valid_until_utc_nanos = Some(lease_utc.unix_nanos());
+        bound.assessment_cutoff = Some((lease_monotonic, lease_utc));
+        let scored = outcome_labels(&bound);
+        for expected in [
+            "7.500000e-1 · conditional model aleatory probability",
+            "1300000000",
+            &lease_utc.to_string(),
+        ] {
+            assert!(scored.iter().any(|label| label == expected), "{scored:?}");
+        }
+        guard = SitePublicationGuard::default();
+        assert_eq!(
+            at(&backend, &bound, &mut guard, fresh_wall),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(
+            at(&backend, &bound, &mut guard, Some(utc(350_000_000)?)),
+            None
+        );
         assert_eq!(at(&backend, &bound, &mut guard, fresh_wall), None);
         Ok(())
     }

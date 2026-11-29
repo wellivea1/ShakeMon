@@ -189,6 +189,7 @@ fn decode(envelope: &ProductEnvelope) -> Option<Input> {
         source_intensity::FIELD_SCHEMA => {
             let f: SourceIntensityField = serde_json::from_value(envelope.payload.clone()).ok()?;
             (f.validate().is_ok()
+                && f.input_prediction.source.live_timing.is_none()
                 && f.product_id == envelope.product_id.as_str()
                 && u64::from(f.revision) == envelope.revision.get())
             .then(|| Input::Mmi(Box::new(f)))
@@ -964,6 +965,64 @@ pub(crate) mod tests {
         s.lifecycle = LifecycleState::Cancelled;
         assert!(convert(&s, field.measure).is_err());
     }
+    #[test]
+    fn nominal_replay_refuses_intensity_with_live_source_timing() {
+        use eew_domain::MonotonicTimestamp;
+        use eew_products::source_v2::{LIVE_CLOCK_BASIS, LiveSourceTiming};
+
+        let mut envelope = authored_parents()
+            .into_iter()
+            .find(|e| e.payload_schema_version == source_intensity::FIELD_SCHEMA)
+            .unwrap();
+        let mut field: SourceIntensityField = serde_json::from_value(envelope.payload).unwrap();
+        let source = &mut field.input_prediction.source;
+        let published = instant(2_000_000_000).utc();
+        source.schema_version = SourceRevisionV2::LIVE_SCHEMA.to_owned();
+        source.live_timing = Some(LiveSourceTiming {
+            fitting_performed: true,
+            session_start_utc: origin().utc(),
+            fitting_started_utc: published,
+            fitting_started_monotonic: MonotonicTimestamp::from_nanos(8),
+            fitting_completed_utc: published,
+            fitting_completed_monotonic: MonotonicTimestamp::from_nanos(9),
+            published_utc: published,
+            published_monotonic: MonotonicTimestamp::from_nanos(10),
+            expiry_monotonic: MonotonicTimestamp::from_nanos(8_000_000_010),
+            clock_basis: LIVE_CLOCK_BASIS.to_owned(),
+            data_age_qualified: false,
+        });
+        field.input_prediction.source_payload_sha256 = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&serde_json::to_value(source).unwrap()).unwrap())
+        );
+        field.input_prediction_payload_sha256 = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&serde_json::to_value(&field.input_prediction).unwrap())
+                    .unwrap()
+            )
+        );
+        field.validate().unwrap();
+        envelope.payload = serde_json::to_value(field).unwrap();
+
+        let mut store = store();
+        store.apply(Operation::Upsert, envelope).unwrap();
+        let outputs = products(
+            &store,
+            &[&site()],
+            &producer(),
+            instant(3_000_000_000),
+            3_000_000_000,
+            1_048_576,
+            None,
+        )
+        .unwrap();
+        let reference: NominalSiteMotion =
+            serde_json::from_value(outputs[0].1.payload.clone()).unwrap();
+        assert_eq!(reference.state, ReferenceState::InputValidationRefused);
+        assert!(reference.tracks.is_empty());
+    }
+
     #[test]
     fn nominal_site_original_inputs_leases_identity_and_privacy_are_preserved() {
         let mut store = store();

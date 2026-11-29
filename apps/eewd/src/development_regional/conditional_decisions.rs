@@ -397,6 +397,17 @@ impl Worker {
                     Some((admitted, retired)),
                 )?;
             }
+            if let Some(inspection) = &self.inspection {
+                inspection.send_if_modified(|latest| {
+                    if latest.as_ref().is_some_and(|readback| {
+                        readback.original.product_id == change.assessment.product_id
+                    }) {
+                        *latest = None;
+                        return true;
+                    }
+                    false
+                });
+            }
             return Ok(());
         };
         ensure!(
@@ -508,21 +519,24 @@ impl Worker {
                 .any(|r| r.action == DecisionAction::Expire)
             {
                 if let Some(inspection) = &self.inspection {
+                    let scored = bounds.is_some() && evaluation.score.value.is_some();
                     let unsupported = published.revisions.is_empty()
                         && evaluation.score.unavailable
                             == Some(ConditionUnavailable::SourcePredictionUnavailable);
-                    drop(inspection.send_replace(unsupported.then(|| Readback {
-                        original: change.assessment.clone(),
-                        cut: CutPin {
-                            ordinal: published.ordinal,
-                            sha256: published.sha256,
-                            registration_sha256: published.registration_sha256,
-                            acknowledged_head: published.acknowledged_head,
-                            assessment_sha256: assessment,
-                            evaluation_sha256: evaluation_hash,
-                        },
-                        event: parents.event.identity,
-                    })));
+                    drop(
+                        inspection.send_replace((scored || unsupported).then(|| Readback {
+                            original: change.assessment.clone(),
+                            cut: CutPin {
+                                ordinal: published.ordinal,
+                                sha256: published.sha256,
+                                registration_sha256: published.registration_sha256,
+                                acknowledged_head: published.acknowledged_head,
+                                assessment_sha256: assessment,
+                                evaluation_sha256: evaluation_hash,
+                            },
+                            event: parents.event.identity,
+                        })),
+                    );
                 }
                 break;
             }
