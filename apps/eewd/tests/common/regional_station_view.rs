@@ -18,6 +18,9 @@ use eew_protocol::{
 };
 use tokio::sync::oneshot;
 
+#[path = "regional_scale.rs"]
+mod regional_scale;
+
 const WAVEFORM_SUPPORT_PRODUCT_ID: &str = "development.station.waveform-support";
 
 async fn wait_for_view(
