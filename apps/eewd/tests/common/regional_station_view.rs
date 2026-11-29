@@ -705,6 +705,91 @@ async fn station_batch(
 }
 
 #[tokio::test]
+async fn localhost_regional_monitor_and_peers_wait_for_the_full_initial_checkpoint()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let a = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let b = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let stations = &STATIONS[..2];
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        stations,
+        &metadata("2000", "Authored regional checkpoint readiness"),
+    )?;
+    let (request, ready) = eewd::development_regional::StationViewRequest::monitor();
+    let (stop, stopped) = watch::channel(false);
+    let context = ConfigValidationContext::new(None, root.path().to_owned());
+    let run_producer = producer()?;
+    let run = tokio::spawn(async move {
+        eewd::development_regional::run_with_admission(
+            &path,
+            &context,
+            run_producer,
+            Arc::new(SystemClock::new()),
+            stopped,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                checkpoint: true,
+                ..Default::default()
+            },
+            eewd::development_regional::RegionalRunAdmission {
+                station_view: Some(request),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    let checkpoint = root.path().join("runs/a/checkpoint.json");
+    let observe_peer = |listener: TcpListener| {
+        let checkpoint = &checkpoint;
+        async move {
+            let (mut stream, _) = listener.accept().await?;
+            let bytes = fs::read(checkpoint)?;
+            negotiate(&mut stream)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok::<_, anyhow::Error>((stream, bytes))
+        }
+    };
+    let observe_monitor = async {
+        let subscriptions = ready.await?;
+        Ok::<_, anyhow::Error>((subscriptions, fs::read(&checkpoint)?))
+    };
+    let observations = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::try_join!(observe_monitor, observe_peer(a), observe_peer(b))
+    })
+    .await;
+    stop.send_replace(true);
+    let result = run.await??;
+    let ((subscriptions, monitor_pin), (_a, a_pin), (_b, b_pin)) = observations??;
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(
+        subscriptions
+            .iter()
+            .map(|subscription| subscription.station.station())
+            .collect::<Vec<_>>(),
+        stations
+    );
+    for bytes in [monitor_pin, a_pin, b_pin] {
+        let checkpoint: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(checkpoint["state"], "confirmed_native_progress");
+        let rows = checkpoint["stations"]
+            .as_array()
+            .ok_or("checkpoint roster")?;
+        assert_eq!(rows.len(), stations.len());
+        for (row, station) in rows.iter().zip(stations) {
+            assert_eq!(row["network"], "XF");
+            assert_eq!(row["station"], *station);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn localhost_regional_monitor_covers_multiplexed_stations_and_scopes_loss_and_waveforms()
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
