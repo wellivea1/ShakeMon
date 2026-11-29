@@ -816,6 +816,10 @@ async fn session(
         u64::from(DEFAULT_MAX_FRAME_BYTES),
     )
     .map_err(|error| error.to_string())?;
+    hello.supported_product_schema_versions.extend([
+        eew_products::source_prediction::FIELD_SCHEMA.to_owned(),
+        eew_products::source_intensity::FIELD_SCHEMA.to_owned(),
+    ]);
     hello
         .supported_product_schema_versions
         .push(DECISION_VIEW_SCHEMA.to_owned());
@@ -2438,13 +2442,22 @@ mod tests {
             let request: SignedSessionRequest = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES)
                 .await
                 .expect("client hello");
-            assert!(
-                request
-                    .hello
-                    .supported_product_schema_versions
-                    .iter()
-                    .any(|schema| schema == DECISION_VIEW_SCHEMA)
-            );
+            for schema in [
+                "eew.product.ground-motion-grid/1",
+                eew_products::source_prediction::FIELD_SCHEMA,
+                eew_products::source_intensity::FIELD_SCHEMA,
+                DECISION_VIEW_SCHEMA,
+                eew_backend::site::policy::current::SCHEMA,
+            ] {
+                assert!(
+                    request
+                        .hello
+                        .supported_product_schema_versions
+                        .iter()
+                        .any(|offered| offered == schema),
+                    "native client hello omitted {schema}"
+                );
+            }
             let mut sender = signer.session(request.session_nonce);
             let at = now_timestamp().expect("host time");
             let service = OpaqueId::new("test", "relay.regional.test").expect("service");
