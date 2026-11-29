@@ -6055,7 +6055,9 @@ mod tests {
         assert_eq!(archived.source_magnitudes()[0].payload, local);
         let history = text(&archived, 2.0);
         assert!(
-            history.contains("Input availability age 1.0 s"),
+            history.contains("Input availability age")
+                && history.contains("1.0 s")
+                && !history.contains("Unqualified host/source clocks"),
             "{history}"
         );
         Ok(())
