@@ -691,6 +691,15 @@ impl BackendService {
                     .product_schema_versions
                     .push(eew_products::site_arrival::SCHEMA.to_owned());
             }
+            if self
+                .live_station
+                .as_ref()
+                .is_some_and(|station| station.regional_source_inspection.is_some())
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(crate::site::policy::source_inspection::SCHEMA.to_owned());
+            }
             if let Some(regional) = self
                 .live_station
                 .as_ref()

@@ -131,6 +131,9 @@ pub(super) fn start(
     config: Configuration,
     started: ClockReading,
     clock: Arc<AuthorityClock>,
+    inspection: Option<
+        tokio::sync::watch::Sender<Option<eew_backend::site::policy::source_inspection::Readback>>,
+    >,
 ) -> Result<(Run, Parents)> {
     let original_hash = hash(&config.original);
     let mut original = ImmutableObjectWriter::create(root, CONFIG_NAME)?;
@@ -153,6 +156,7 @@ pub(super) fn start(
         &config.policy,
         started,
         clock.clone(),
+        inspection,
     )?;
     selection["signed_decisions"] = decisions.declaration.clone();
     let assessments = derived::Run::start(

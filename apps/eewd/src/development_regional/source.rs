@@ -286,6 +286,11 @@ pub(super) fn start(
         Publisher::new_regional(&producer, bytes, &selection.authority, started.utc.utc())?
     };
     header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
+    let (inspection, inspection_view) = policy
+        .as_ref()
+        .filter(|_| source_ready.is_some())
+        .map(|config| eew_backend::site::policy::source_inspection::channel(&config.policy))
+        .map_or((None, None), |(send, receive)| (Some(send), Some(receive)));
     let policy = policy
         .map(|config| {
             ensure!(
@@ -308,6 +313,7 @@ pub(super) fn start(
                 config,
                 started,
                 clock.clone(),
+                inspection,
             )
         })
         .transpose()?;
@@ -372,6 +378,7 @@ pub(super) fn start(
                 source,
                 prediction: prediction_view,
                 sites: site_view,
+                conditional_inspection: inspection_view,
             }))
             .unwrap_or(());
     }

@@ -192,6 +192,7 @@ pub struct Projected {
     lifecycle_views: Vec<LifecycleProjection>,
     decision_views: Vec<DecisionProjection>,
     current_site_decision: Option<eew_backend::site::policy::current::CurrentSiteDecision>,
+    source_inspection: Option<site_policy::SourceInspection>,
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     site_motion: Vec<StationProduct<eew_products::site_motion::NominalSiteMotion>>,
@@ -509,6 +510,10 @@ impl Projected {
         self.stations.len() + self.station_motion.len()
     }
 
+    pub(crate) fn source_inspection(&self) -> Option<&site_policy::SourceInspection> {
+        self.source_inspection.as_ref()
+    }
+
     /// The live status counter excludes archive availability notices.
     pub(crate) fn display_withheld_count(&self) -> usize {
         if self.backend_mode == Some(eew_protocol::BackendMode::ArchiveReplay) {
@@ -553,6 +558,12 @@ impl Projected {
         projected.bind_site_motion(envelopes);
         projected.bind_motion_envelopes(envelopes);
         site_policy::bind(&mut projected, envelopes);
+        projected.source_inspection = site_policy::bind_source_inspection(&projected, envelopes);
+        if let Some(held) = projected.ledger.iter_mut().find(|entry| {
+            entry.payload_schema_version == eew_backend::site::policy::source_inspection::SCHEMA
+        }) {
+            held.drawn = projected.source_inspection.is_some();
+        }
         projected.current_site_decision = decision::project_current(&projected, envelopes);
         if let Some(held) = projected.ledger.iter_mut().find(|entry| {
             entry.payload_schema_version == eew_backend::site::policy::current::SCHEMA
@@ -1066,6 +1077,13 @@ impl Projected {
                         return false;
                     }
                 }
+            }
+            EnvelopeKind::SiteImpact
+                if envelope.payload_schema_version
+                    == eew_backend::site::policy::source_inspection::SCHEMA =>
+            {
+                // The inspection is joined to all four original parents below.
+                return false;
             }
             EnvelopeKind::SiteImpact => {
                 let impact = decode!(SiteImpactUnavailable);

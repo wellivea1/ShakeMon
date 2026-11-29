@@ -63,6 +63,9 @@ pub(super) fn panel(
             super::nominal_site_motion(ui, projected, site, backend);
             super::motion_envelopes(ui, projected, site, backend);
         }
+        Tab::Policy if backend.mode == Some(eew_protocol::BackendMode::LiveShadow) => {
+            source_policy_inspection(ui, projected, site, backend);
+        }
         Tab::Policy => super::site_policy_preview(ui, projected, site, backend),
         Tab::Review => super::post_event_site_review(ui, projected, site),
         Tab::Details => {
@@ -71,6 +74,120 @@ pub(super) fn panel(
         }
     }
     None
+}
+
+fn source_policy_inspection(
+    ui: &mut Ui,
+    projected: &Projected,
+    site: &MonitoredSite,
+    backend: &BackendView,
+) {
+    use eew_domain::MonotonicTimestamp;
+    use eew_protocol::{ProtocolTimestamp, UtcBoundaryEvidence};
+
+    let current = projected.source_inspection().filter(|view| {
+        backend.connection.is_current()
+            && site.active
+            && site.site_id == view.original.site_id
+            && site.revision == view.original.site_revision
+            && backend.service_instance_id.as_deref()
+                == Some(view.original.service_instance_id.as_str())
+            && backend.stream_epoch.as_deref() == Some(view.original.stream_epoch.as_str())
+    });
+    let current = current.filter(|view| {
+        let Some(monotonic) = backend.publication_monotonic_at(std::time::Instant::now()) else {
+            return false;
+        };
+        let Some(UtcBoundaryEvidence::Observed { at_utc, .. }) = backend
+            .latest_message_transit
+            .as_ref()
+            .map(|transit| &transit.backend_publication_utc)
+        else {
+            return false;
+        };
+        view.bound
+            .current_at(MonotonicTimestamp::from_nanos(monotonic), *at_utc)
+    });
+    let Some((view, original)) = current.and_then(|view| {
+        view.original
+            .readback
+            .as_ref()
+            .map(|original| (view, original))
+    }) else {
+        small(
+            ui,
+            "No applicable conditional source assessment in the current site view.",
+        );
+        return;
+    };
+    heading(ui, "Conditional source assessment");
+    exact_field(ui, "Result", "Source prediction unavailable");
+    exact_field(ui, "Policy", &view.original.profile_id);
+    exact_field(ui, "Policy SHA-256", &view.original.policy_sha256.to_hex());
+    exact_field(
+        ui,
+        "Original assessment UTC",
+        &ProtocolTimestamp::from_utc(view.bound.assessment.evaluated_at.utc.utc()).to_string(),
+    );
+    exact_field(
+        ui,
+        "Original assessment monotonic ns",
+        &view
+            .bound
+            .assessment
+            .evaluated_at
+            .monotonic
+            .nanos()
+            .to_string(),
+    );
+    exact_field(ui, "Score / assessment lease", "Unavailable / none");
+    if let Some(lead) = view.bound.assessment.score.nominal_s_lead_s {
+        exact_field(
+            ui,
+            "Modeled nominal S lead at evaluation",
+            &format!("{lead:+.3} s"),
+        );
+    }
+    exact_field(
+        ui,
+        "Parent cutoff UTC",
+        &view.bound.parent_cutoff_utc.to_string(),
+    );
+    exact_field(
+        ui,
+        "Parent cutoff monotonic ns",
+        &view.bound.parent_cutoff_monotonic.nanos().to_string(),
+    );
+    exact_field(
+        ui,
+        "Retained cut",
+        &format!(
+            "{} · {}",
+            original.cut.ordinal,
+            original.cut.sha256.to_hex()
+        ),
+    );
+    exact_field(
+        ui,
+        "Acknowledged checkpoint head",
+        &format!(
+            "{} · {}",
+            original.cut.acknowledged_head.sequence,
+            original.cut.acknowledged_head.commit_sha256.to_hex(),
+        ),
+    );
+    for (name, parent) in ["Forecast", "Site arrival", "Source", "Hypothesis"]
+        .into_iter()
+        .zip(&original.original.lineage)
+    {
+        if let Some(pin) = parent.sha256 {
+            exact_field(ui, name, &format!("{} · {}", parent.id, pin));
+        }
+    }
+    small(
+        ui,
+        "Experimental inspection of a retained assessment. Host clocks are unqualified. Warning and protective action are disabled.",
+    );
 }
 
 fn overview(ui: &mut Ui, projected: &Projected, site: &MonitoredSite, backend: &BackendView) {
@@ -127,7 +244,7 @@ fn overview(ui: &mut Ui, projected: &Projected, site: &MonitoredSite, backend: &
     super::site_impact_statement(ui, projected, site);
     small(
         ui,
-        "Policy contains recorded local previews; Review contains separate later outcomes. Neither sends a warning or enables protective action.",
+        "Policy shows available development assessments or recorded previews. Review shows separate later outcomes.",
     );
 }
 
@@ -135,6 +252,43 @@ fn overview(ui: &mut Ui, projected: &Projected, site: &MonitoredSite, backend: &
 mod tests {
     use super::*;
     use crate::client::Connection;
+
+    #[test]
+    fn live_policy_tab_withholds_an_absent_conditional_assessment()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let projected = crate::projection::bundled_with_site_for_tests();
+        let sites = projected.sites();
+        let site = &sites.first().ok_or("authored site")?.payload;
+        let backend = BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: Connection::Compatible,
+            ..BackendView::default()
+        };
+        let text = crate::a11y::tree_of(|ui| {
+            let _rendered = panel(ui, &mut Tab::Policy, &projected, site, &backend, false);
+        })
+        .nodes
+        .into_iter()
+        .flat_map(|(_, node)| {
+            [
+                node.label().map(str::to_owned),
+                node.value().map(str::to_owned),
+            ]
+        })
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+        assert!(
+            text.contains("No applicable conditional source assessment"),
+            "{text}"
+        );
+        assert!(!text.contains("Score / assessment lease"), "{text}");
+        assert!(
+            !text.contains("recorded development policy preview"),
+            "{text}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn two_site_catalogue_labels_are_visible_in_the_workspace() {

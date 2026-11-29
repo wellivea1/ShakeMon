@@ -731,9 +731,10 @@ async fn session(
     hello
         .supported_product_schema_versions
         .push(DECISION_VIEW_SCHEMA.to_owned());
-    hello
-        .supported_product_schema_versions
-        .push(eew_backend::site::policy::current::SCHEMA.to_owned());
+    hello.supported_product_schema_versions.extend([
+        eew_backend::site::policy::current::SCHEMA.to_owned(),
+        eew_backend::site::policy::source_inspection::SCHEMA.to_owned(),
+    ]);
     let authentication_clock = Arc::new(AuthenticationClock::new());
     let mut receiver = None;
     let mut site_hello = local_ipc_endpoint(endpoint).then(Instant::now);

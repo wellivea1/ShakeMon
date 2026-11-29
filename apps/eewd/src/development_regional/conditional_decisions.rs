@@ -19,7 +19,10 @@ use eew_backend::{
         CONDITIONAL_SOURCE_EVENT_CUT_SCHEMA as CUT,
         CONDITIONAL_SOURCE_EVENT_DECLARATION_SCHEMA as DECLARATION,
     },
-    site::policy::{HostSourceAssessment, HostSourcePolicy, PolicyProfile},
+    site::policy::{
+        ConditionUnavailable, HostSourceAssessment, HostSourcePolicy, PolicyProfile,
+        source_inspection::{CutPin, Readback},
+    },
 };
 use eew_core::{
     Clock, ClockReading, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DecisionAction, DecisionBasis,
@@ -94,6 +97,10 @@ pub(super) struct Run {
 }
 
 impl Run {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the existing ledger inputs and optional inspection"
+    )]
     pub(super) fn start(
         root: &Path,
         minimum_free: u64,
@@ -102,6 +109,7 @@ impl Run {
         policy: &HostSourcePolicy,
         started: ClockReading,
         clock: Arc<AuthorityClock>,
+        inspection: Option<tokio::sync::watch::Sender<Option<Readback>>>,
     ) -> Result<Self> {
         let (dispatch, inputs) = Dispatch::channel("conditional source decisions", clock.clone());
         let end = Arc::new(AtomicU8::new(FINISH_PENDING));
@@ -114,6 +122,7 @@ impl Run {
             started,
             clock,
         )?;
+        worker.inspection = inspection;
         worker.control("started", Control::Idle, None)?;
         let (send, done) = oneshot::channel();
         let stop = end.clone();
@@ -176,6 +185,15 @@ struct Worker {
     ordinal: usize,
     previous: Option<String>,
     revisions: usize,
+    inspection: Option<tokio::sync::watch::Sender<Option<Readback>>>,
+}
+
+struct PublishedCut {
+    revisions: Vec<DecisionLifecycleRecord>,
+    ordinal: u64,
+    sha256: ContentHash,
+    registration_sha256: ContentHash,
+    acknowledged_head: eew_core::DecisionLifecycleLedgerHead,
 }
 
 struct Cut<'a> {
@@ -262,6 +280,7 @@ impl Worker {
                 ordinal: 0,
                 previous: None,
                 revisions: 0,
+                inspection: None,
             },
             json!({"directory":DIRECTORY,"declaration_sha256":digest(&bytes).to_hex()}),
         ))
@@ -271,7 +290,7 @@ impl Worker {
         &mut self,
         cut: &Cut<'_>,
         command: impl FnOnce(ClockReading) -> Option<DecisionLifecycleCommand>,
-    ) -> Result<Vec<DecisionLifecycleRecord>> {
+    ) -> Result<PublishedCut> {
         ensure!(
             self.ordinal < MAX_CUTS,
             "conditional decision cut capacity reached"
@@ -295,7 +314,8 @@ impl Worker {
         }))?;
         self.publication
             .write(&format!("cut-{next:08}.json"), &bytes, false)?;
-        self.previous = Some(digest(&bytes).to_hex());
+        let cut_sha256 = digest(&bytes);
+        self.previous = Some(cut_sha256.to_hex());
         self.ordinal = next;
         self.revisions += revisions.len();
         self.active.retain(|_, id| {
@@ -304,7 +324,13 @@ impl Worker {
                 .record(*id)
                 .is_some_and(|r| !r.state.is_terminal())
         });
-        Ok(revisions)
+        Ok(PublishedCut {
+            revisions,
+            ordinal: u64::try_from(next)?,
+            sha256: cut_sha256,
+            acknowledged_head: view.acknowledged_head,
+            registration_sha256: view.registration_sha256,
+        })
     }
 
     fn control(
@@ -455,7 +481,7 @@ impl Worker {
                 .valid_until_monotonic
                 .zip(evaluation.valid_until_utc_nanos)
                 .filter(|_| change.assessment.lifecycle.is_current());
-            let revisions = self.publish(
+            let published = self.publish(
                 &Cut {
                     reading: self.clock.now()?,
                     ..cut
@@ -472,11 +498,32 @@ impl Worker {
                     )
                 },
             )?;
-            if let Some(current) = revisions.iter().find(|r| !r.state.is_terminal()) {
+            if let Some(current) = published.revisions.iter().find(|r| !r.state.is_terminal()) {
                 self.active
                     .insert(change.forecast_id.clone(), current.identity.decision_id);
             }
-            if !revisions.iter().any(|r| r.action == DecisionAction::Expire) {
+            if !published
+                .revisions
+                .iter()
+                .any(|r| r.action == DecisionAction::Expire)
+            {
+                if let Some(inspection) = &self.inspection {
+                    let unsupported = published.revisions.is_empty()
+                        && evaluation.score.unavailable
+                            == Some(ConditionUnavailable::SourcePredictionUnavailable);
+                    drop(inspection.send_replace(unsupported.then(|| Readback {
+                        original: change.assessment.clone(),
+                        cut: CutPin {
+                            ordinal: published.ordinal,
+                            sha256: published.sha256,
+                            registration_sha256: published.registration_sha256,
+                            acknowledged_head: published.acknowledged_head,
+                            assessment_sha256: assessment,
+                            evaluation_sha256: evaluation_hash,
+                        },
+                        event: parents.event.identity,
+                    })));
+                }
                 break;
             }
         }
@@ -523,6 +570,9 @@ impl Worker {
                     }
                     Work::Changes(_) => {}
                     Work::End => {
+                        if let Some(inspection) = &self.inspection {
+                            drop(inspection.send_replace(None));
+                        }
                         ended = true;
                         self.withdraw_all()?;
                     }
