@@ -699,15 +699,14 @@ impl Projected {
                             .as_ref()
                             .is_some_and(|h| h.to_hex() == field.input_prediction_payload_sha256)
                 });
-                let parent_payload_matches =
-                    envelope
-                        .payload
-                        .get("input_prediction")
-                        .is_some_and(|embedded| {
-                            serde_json::to_vec(embedded).is_ok_and(|bytes| {
-                                format!("{:x}", Sha256::digest(bytes))
-                                    == field.input_prediction_payload_sha256
-                            }) && envelopes
+                let parent_payload_matches = envelope
+                    .payload
+                    .get("input_prediction")
+                    .and_then(|payload| serde_json::to_vec(payload).ok())
+                    .is_some_and(|embedded| {
+                        format!("{:x}", Sha256::digest(&embedded))
+                            == field.input_prediction_payload_sha256
+                            && envelopes
                                 .iter()
                                 .filter(|original| {
                                     original.lifecycle.is_current()
@@ -717,8 +716,11 @@ impl Projected {
                                         && original.product_id.as_str() == parent.product_id
                                         && original.revision.get() == u64::from(parent.revision)
                                 })
-                                .all(|original| &original.payload == embedded)
-                        });
+                                .all(|original| {
+                                    serde_json::to_vec(&original.payload)
+                                        .is_ok_and(|bytes| bytes == embedded)
+                                })
+                    });
                 if field.validate().is_err()
                     || field.product_id != envelope.product_id.as_str()
                     || u64::from(field.revision) != envelope.revision.get()
@@ -4113,6 +4115,23 @@ mod tests {
                 .len()
         };
         assert_eq!(verify(std::slice::from_ref(child)), 1);
+        let mut signed_zero_parent = parent.clone();
+        signed_zero_parent.payload["source"]["origin_time"]["nominal_s"] = serde_json::json!(-0.0);
+        assert_eq!(signed_zero_parent.payload, parent.payload);
+        assert_ne!(
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&signed_zero_parent.payload)?)
+            ),
+            original.input_prediction_payload_sha256
+        );
+        let signed_zero_cut = Projected::from_envelopes(&[signed_zero_parent, child.clone()]);
+        assert_eq!(signed_zero_cut.source_predictions().len(), 1);
+        assert!(
+            signed_zero_cut.source_intensities().is_empty(),
+            "equal JSON values can differ on the producer's payload hash basis"
+        );
+
         let mut other_config = input.config.clone();
         other_config.reference_site.vs30_mps = 450.0;
         let other_prediction = eew_source::ground_motion::predict_field(
