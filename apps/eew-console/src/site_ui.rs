@@ -31,6 +31,7 @@ const DISPLAY_COORDINATE_ROUND_TRIP_TOLERANCE_DEGREES: f64 =
 /// Client-local state for the bounded GIS-2 site workflow.
 #[derive(Default)]
 pub struct State {
+    service_instance_id: Option<String>,
     selected_site_id: Option<OpaqueId>,
     detail_tab: detail::Tab,
     editor: Option<Editor>,
@@ -342,6 +343,27 @@ impl State {
 
     /// Reconciles local workflow state with typed products and bounded answers.
     pub fn reconcile(&mut self, projected: &Projected, backend: &BackendView) {
+        if backend.connection.is_current()
+            && let Some(id) = &backend.service_instance_id
+            && self.service_instance_id.as_ref() != Some(id)
+            && self.service_instance_id.replace(id.clone()).is_some()
+        {
+            // Site IDs are allocated within a daemon's registry. An independent
+            // registry can use the same ID and revision for a different site.
+            self.selected_site_id = None;
+            self.pending = None;
+            self.delete_confirmation = None;
+            self.notice = None;
+            if self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| matches!(editor.mode, EditorMode::Replace { .. }))
+            {
+                self.editor = None;
+                self.map_pick_armed = false;
+            }
+        }
+
         if let Some(pending) = self.pending.clone()
             && let Some(result) = backend.command_result(&pending.command_id).cloned()
         {
@@ -2383,6 +2405,64 @@ mod tests {
         assert!(state.editor.is_none());
         assert!(!state.map_pick_armed());
         assert!(state.delete_confirmation.is_none());
+    }
+
+    #[test]
+    fn site_selection_survives_a_same_service_reconnect_and_withholds_a_reused_registry_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::Connection;
+        use eew_backend::site::{SiteRegistry, site_product_envelopes};
+
+        let template = crate::projection::bundled_with_site_for_tests();
+        let producer = crate::projection::development_station_health_for_tests().producer;
+        let site = |latitude_degrees| -> Result<_, Box<dyn std::error::Error>> {
+            let mut draft = template.sites()[0].payload.as_draft();
+            draft.latitude_degrees = latitude_degrees;
+            let site = SiteRegistry::ephemeral(2)?.create(draft, at(1))?;
+            let envelopes = site_product_envelopes(&site, &producer)?.map(|(_, envelope)| envelope);
+            Ok((site, Projected::from_envelopes(&envelopes)))
+        };
+        let (original, first) = site(35.25)?;
+        let (replacement, second) = site(34.25)?;
+        assert_eq!(original.site_id, replacement.site_id);
+        assert_eq!(original.revision, replacement.revision);
+        assert_ne!(original, replacement);
+        assert_eq!(
+            second.site(&original.site_id).map(|site| &site.payload),
+            Some(&replacement)
+        );
+
+        let mut state = State::default();
+        let mut backend = BackendView {
+            connection: Connection::Compatible,
+            service_instance_id: Some("service.first.registry".to_owned()),
+            stream_epoch: Some("archive.1".to_owned()),
+            ..Default::default()
+        };
+        state.reconcile(&first, &backend);
+        state.select_site(original.site_id.clone());
+        state.editor = Some(Editor::from_site(&original));
+        state.delete_confirmation = Some((original.site_id.clone(), original.revision));
+        backend.connection = Connection::Disconnected {
+            since: std::time::Instant::now(),
+        };
+        state.reconcile(&first, &backend);
+        backend.connection = Connection::Compatible;
+        backend.stream_epoch = Some("archive.2".to_owned());
+        state.reconcile(&first, &backend);
+        assert_eq!(state.selected_site_id(), Some(&original.site_id));
+        assert!(state.editor.is_some());
+        assert!(state.delete_confirmation.is_some());
+
+        backend.service_instance_id = Some("service.second.registry".to_owned());
+        state.reconcile(&second, &backend);
+        assert!(state.selected_site_id().is_none());
+        assert!(state.editor.is_none());
+        assert!(state.delete_confirmation.is_none());
+        state.select_for_capture(&second, replacement.site_id.as_str(), "overview", false);
+        state.reconcile(&second, &backend);
+        assert_eq!(state.selected_site_id(), Some(&replacement.site_id));
+        Ok(())
     }
 
     #[test]
