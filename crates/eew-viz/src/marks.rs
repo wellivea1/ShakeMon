@@ -134,12 +134,16 @@ pub fn push_stations(
         });
 
         if health.is_readable() {
-            let fill = match surface_measure {
-                Some(measure) if measures_agree(measure, &observation.measure) => {
-                    let (position, _) = ramp::normalise(measure, observation.value);
+            let fill = match surface_measure.and_then(|measure| {
+                measure
+                    .legacy_unit_scale(&observation.measure, &observation.units)
+                    .map(|scale| (measure, scale))
+            }) {
+                Some((measure, scale)) => {
+                    let (position, _) = ramp::normalise(measure, observation.value * scale);
                     ramp::field_colour(position)
                 }
-                _ => neutral::SURFACE_3,
+                None => neutral::SURFACE_3,
             };
             scene.push(Command::Disc {
                 centre,
@@ -226,15 +230,6 @@ impl StationHealth {
     pub const fn is_readable(self) -> bool {
         matches!(self, Self::Reporting | Self::Clipped)
     }
-}
-
-/// Whether an observation's measure matches the dominant surface.
-fn measures_agree(measure: Measure, label: &str) -> bool {
-    let expected = match measure {
-        Measure::Pga => "PGA",
-        Measure::Pgv => "PGV",
-    };
-    label.eq_ignore_ascii_case(expected)
 }
 
 /// Length of one arm of a pin bracket, in pixels.
@@ -358,9 +353,10 @@ pub fn push_pin(
     row: u32,
     column: u32,
 ) {
+    let origin = projection.grid_content(grid);
     let (cell_width, cell_height) = projection.cell_size(grid);
-    let left = projection.content().x + narrow_u32(column) * cell_width;
-    let top = projection.content().y + narrow_u32(row) * cell_height;
+    let left = origin.x + narrow_u32(column) * cell_width;
+    let top = origin.y + narrow_u32(row) * cell_height;
     let right = left + cell_width;
     let bottom = top + cell_height;
     let arm = PIN_ARM_PX.min(cell_width / 2.0).min(cell_height / 2.0);
@@ -432,5 +428,84 @@ mod tests {
         let mut scene = Scene::new(400, 400, neutral::CANVAS);
         push_site_marker(&mut scene, &projection(), 45.0, -117.5, true, false);
         assert!(scene.commands().is_empty());
+    }
+
+    #[test]
+    fn pinned_cell_brackets_follow_grid_content_when_map_bounds_are_wider()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let outer = Grid::new("outer", 34.0, 37.0, -119.0, -116.0, 6, 6)?;
+        let inner = Grid::new("inner", 35.0, 36.0, -118.0, -117.0, 4, 4)?;
+        let transform = DisplayTransform::fit_grid(&outer, Rect::new(0.0, 0.0, 600.0, 600.0), 1.0)?;
+        let mut scene = Scene::new(600, 600, neutral::CANVAS);
+        push_pin(&mut scene, &transform, &inner, 1, 2);
+        let corners: Vec<Point> = scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::Polyline { points, colour, .. }
+                    if *colour == map::MARKER && points.len() == 3 =>
+                {
+                    Some(points[1])
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(corners.len(), 4);
+        let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let max_x = corners
+            .iter()
+            .map(|p| p.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let max_y = corners
+            .iter()
+            .map(|p| p.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let centre = transform.project_point(&inner.cell_center(1, 2)?);
+        assert!(((min_x + max_x) / 2.0 - centre.x).abs() < 1e-3);
+        assert!(((min_y + max_y) / 2.0 - centre.y).abs() < 1e-3);
+        Ok(())
+    }
+
+    #[test]
+    fn station_markers_scale_si_units_and_keep_unknown_units_neutral()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let location = eew_products::geometry::GeoPoint::new(35.5, -117.5, 0.0)?;
+        let station = |value: f64, units: &str| StationObservation {
+            observation_id: format!("obs-{units}"),
+            station_id: "STA1".to_owned(),
+            location,
+            measure: "PGA".to_owned(),
+            units: units.to_owned(),
+            component: "geometric_mean_horizontal".to_owned(),
+            value,
+            sigma_ln: 0.3,
+            causality: eew_products::ground_motion::Causality::Causal,
+            data_age_s: 1.0,
+            clipped: false,
+            quality: "ok".to_owned(),
+        };
+        let fill_of = |obs: StationObservation| -> Option<Rgb> {
+            let mut scene = Scene::new(400, 400, neutral::CANVAS);
+            push_stations(&mut scene, &projection(), &[obs], Some(Measure::Pga));
+            scene
+                .commands()
+                .iter()
+                .rev()
+                .find_map(|command| match command {
+                    Command::Disc { radius, colour, .. }
+                        if (*radius - STATION_RADIUS_PX).abs() < f32::EPSILON =>
+                    {
+                        Some(*colour)
+                    }
+                    _ => None,
+                })
+        };
+        let cm_fill = fill_of(station(100.0, "cm/s^2")).ok_or("cm fill")?;
+        let si_fill = fill_of(station(1.0, "m/s^2")).ok_or("si fill")?;
+        let unknown_fill = fill_of(station(1.0, "g")).ok_or("unknown fill")?;
+        assert_eq!(si_fill, cm_fill);
+        assert_eq!(unknown_fill, neutral::SURFACE_3);
+        Ok(())
     }
 }
