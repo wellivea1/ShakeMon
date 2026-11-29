@@ -10,8 +10,10 @@ use eew_backend::{
     live_station::view::{Channel, Health},
 };
 
+use eew_protocol::{LineageReference, Sha256Hex};
+
 use super::{MarkerProjection, TimeScope, Trace, utc_label};
-use crate::{Console, client::BackendView, nanos_points};
+use crate::{Console, client::BackendView, nanos_points, theme};
 
 const WINDOW_NANOS: i64 = 30_000_000_000;
 const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
@@ -148,6 +150,47 @@ pub(crate) fn receipt_remaining(
     (remaining > 0).then(|| Duration::from_nanos(remaining))
 }
 
+fn show_custody(
+    ui: &mut egui::Ui,
+    active_transport_session: Option<&str>,
+    channel: &Channel,
+    capture_parents: &[LineageReference],
+) {
+    theme::stacked_field(
+        ui,
+        "Active transport session",
+        active_transport_session.unwrap_or("Unavailable"),
+    );
+    ui.strong("Latest admitted channel receipt");
+    theme::stacked_field(ui, "Receipt transport session", &channel.transport_session);
+    theme::stacked_field(ui, "Capture record", &channel.capture_record_id);
+    theme::stacked_field(
+        ui,
+        "Host receipt UTC",
+        &utc_label(channel.receipt_utc.utc().unix_nanos()),
+    );
+
+    ui.strong("Capture parents in displayed window");
+    if capture_parents.is_empty() {
+        ui.label("Unavailable");
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("window capture parents")
+            .max_height(160.0)
+            .show(ui, |ui| {
+                for parent in capture_parents {
+                    theme::stacked_field(ui, "Capture record", parent.id.as_str());
+                    let digest = parent.sha256.map(Sha256Hex::to_hex);
+                    theme::stacked_field(
+                        ui,
+                        "Chunk SHA-256",
+                        digest.as_deref().unwrap_or("Unavailable"),
+                    );
+                }
+            });
+    }
+}
+
 pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     ui.heading("Live waveforms");
     ui.label("Experimental station input · raw counts · host clock unqualified");
@@ -218,10 +261,13 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     };
     let source = &channel.canonical_source;
     let latest = latest_window(channel);
-    let retained = console.projected.viewport(source).filter(|viewport| {
-        viewport.representation == Representation::RawCounts
-            && viewport.units.as_deref() == Some("counts")
-    });
+    let retained = console
+        .projected
+        .viewport_with_capture_parents(source)
+        .filter(|(viewport, _)| {
+            viewport.representation == Representation::RawCounts
+                && viewport.units.as_deref() == Some("counts")
+        });
     if let Some((window, repaint_after)) = live.request_window(backend, source, latest, now) {
         if let Some(delay) = repaint_after {
             ui.ctx().request_repaint_after(delay);
@@ -233,7 +279,7 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
             window,
             nanos_points(ui.available_width()),
             |_, points| {
-                retained.is_some_and(|viewport| {
+                retained.is_some_and(|(viewport, _)| {
                     viewport_window(viewport) == window
                         && viewport.envelope_bin_count.is_none_or(|n| n >= points)
                 })
@@ -255,7 +301,7 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     if !backend.waveform_viewport_supported {
         ui.label(unsupported);
     }
-    let Some(viewport) = retained else {
+    let Some((viewport, capture_parents)) = retained else {
         if backend.waveform_viewport_supported {
             ui.label(if backend.connection.is_current() {
                 "No raw waveform viewport received for this channel."
@@ -278,6 +324,15 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
         utc_label(window.0),
         utc_label(window.1),
     ));
+    if let Some(station) = regional {
+        let active_transport_session = station
+            .active_transport_session
+            .as_deref()
+            .filter(|_| backend.connection.is_current());
+        egui::CollapsingHeader::new("Capture records").show(ui, |ui| {
+            show_custody(ui, active_transport_session, channel, capture_parents);
+        });
+    }
     super::show(
         ui,
         &[Trace {
@@ -297,8 +352,13 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::{client::Connection, projection::development_station_health_for_tests};
+    use crate::{
+        client::Connection,
+        projection::{Projected, development_station_health_for_tests},
+    };
+    use eew_backend::waveform::{SampleRun, ViewportRequest, build_viewport};
     use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+    use eew_protocol::{LineageKind, OpaqueId, ProductEnvelope, Revision};
 
     fn health() -> Health {
         let original = development_station_health_for_tests();
@@ -340,6 +400,146 @@ mod tests {
             },
             ..FeedHealth::bundled()
         }
+    }
+
+    fn capture_parent(id: &str, sha256: &str) -> LineageReference {
+        LineageReference {
+            kind: LineageKind::CaptureSegment,
+            id: OpaqueId::new("capture_record_id", id).unwrap(),
+            sha256: Some(Sha256Hex::parse(sha256).unwrap()),
+        }
+    }
+
+    fn viewport_envelope(
+        source: &str,
+        starts: &[i64],
+        parents: &[LineageReference],
+    ) -> ProductEnvelope {
+        let at_second = |second| UtcTimestamp::from_unix_nanos(second * 1_000_000_000).unwrap();
+        let runs = starts
+            .iter()
+            .map(|&second| SampleRun {
+                start_utc: at_second(second),
+                sample_rate_hz: 100.0,
+                values: vec![1.0; 100],
+            })
+            .collect::<Vec<_>>();
+        let request = ViewportRequest {
+            canonical_source: source.to_owned(),
+            representation: Representation::RawCounts,
+            start_utc: at_second(12),
+            end_exclusive_utc: at_second(42),
+            maximum_points: 300,
+        };
+        let viewport = build_viewport(&request, &runs, None).unwrap();
+        let fixture = development_station_health_for_tests();
+        let mut envelope = eew_backend::scenario::viewport_envelope(
+            &fixture.producer,
+            fixture.created_utc,
+            &format!("viewport.{source}"),
+            Revision::FIRST,
+            &viewport,
+        )
+        .unwrap();
+        envelope.lineage.extend_from_slice(parents);
+        envelope
+    }
+
+    fn custody_text(
+        active_session: Option<&str>,
+        channel: &Channel,
+        parents: &[LineageReference],
+    ) -> String {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut text = String::new();
+        for _ in 0..2 {
+            let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_custody(ui, active_session, channel, parents);
+                });
+            });
+            if let Some(tree) = frame.platform_output.accesskit_update {
+                text = tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, node)| [node.label(), node.value()])
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn warm_waveform_custody_reports_both_parents_and_the_independent_latest_receipt() {
+        let mut channel = health().channels.remove(0);
+        channel.transport_session = "warm.successor.session".to_owned();
+        channel.capture_record_id = "latest.admitted.record".to_owned();
+        let predecessor = capture_parent("predecessor.record", &"a".repeat(64));
+        let successor = capture_parent("successor.record", &"b".repeat(64));
+        let originals = [predecessor, successor];
+        let source = &channel.canonical_source;
+        let envelope = viewport_envelope(source, &[39, 41], &originals);
+        let projected = Projected::from_envelopes(&[envelope]);
+        let (viewport, parents) = projected.viewport_with_capture_parents(source).unwrap();
+        assert_eq!(projected.viewport(source), Some(viewport));
+        assert_eq!(viewport.input_sample_count, 200);
+        assert_eq!(viewport.gaps.len(), 2);
+        assert_eq!(viewport.gaps[1].start_unix_nanos, 40_000_000_000);
+        assert_eq!(viewport.gaps[1].end_exclusive_unix_nanos, 41_000_000_000);
+        assert_eq!(parents, &originals);
+
+        let text = custody_text(Some(&channel.transport_session), &channel, parents);
+        for expected in [
+            "Latest admitted channel receipt",
+            "Capture parents in displayed window",
+            "Host receipt UTC",
+            "warm.successor.session",
+            "latest.admitted.record",
+            "predecessor.record",
+            "successor.record",
+            &"a".repeat(64),
+            &"b".repeat(64),
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("session.open"), "{text}");
+    }
+
+    #[test]
+    fn cold_waveform_custody_reports_only_the_selected_fresh_parent() {
+        let mut channel = health().channels.remove(0);
+        channel.transport_session = "cold.new.session".to_owned();
+        channel.capture_record_id = "cold.fresh.record".to_owned();
+        let source = &channel.canonical_source;
+        let other = viewport_envelope(
+            "FDSN:XF_DIF01_00_H_H_E",
+            &[39],
+            &[capture_parent("unrelated.channel.record", &"c".repeat(64))],
+        );
+        let awaiting = Projected::from_envelopes(std::slice::from_ref(&other));
+        assert!(awaiting.viewport_with_capture_parents(source).is_none());
+
+        let fresh = [capture_parent(&channel.capture_record_id, &"d".repeat(64))];
+        let response = viewport_envelope(source, &[41], &fresh);
+        let projected = Projected::from_envelopes(&[other, response]);
+        let (viewport, parents) = projected.viewport_with_capture_parents(source).unwrap();
+        assert_eq!(projected.viewport(source), Some(viewport));
+        assert_eq!(viewport.input_sample_count, 100);
+        assert_eq!(viewport.gaps.len(), 1);
+        assert_eq!(viewport.gaps[0].end_exclusive_unix_nanos, 41_000_000_000);
+        assert_eq!(parents, &fresh);
+
+        let text = custody_text(Some(&channel.transport_session), &channel, parents);
+        for expected in ["cold.new.session", "cold.fresh.record", &"d".repeat(64)] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("unrelated.channel.record"), "{text}");
+        assert!(!text.contains("predecessor.record"), "{text}");
     }
 
     #[test]

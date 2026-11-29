@@ -49,8 +49,11 @@ current receipt until the selected session delivers again. Open the waveform
 from a station row, or choose the exact channel under **Waveforms**. Each station
 has a separate bounded raw-count preview, with retention for up to 16 channels.
 The console can show a retained trace from a lost or stale session as last
-observed. The **Station processing** details under **Connection and alerts** follow the
-first descriptor assignment in monitor mode.
+observed. Expand **Capture records** in **Waveforms** to see the selected
+channel's latest admitted receipt and the verified capture records behind the
+displayed window. A window can include counts retained across a transport
+reconnect. The **Station processing** details under **Connection and alerts**
+follow the first descriptor assignment in monitor mode.
 
 An explicit regional monitor can use the plain journal with
 [regional working state](reference/native-working-state.md). With
