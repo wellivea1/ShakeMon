@@ -1429,162 +1429,6 @@ fn station_arrivals(
     arrivals
 }
 
-#[cfg(test)]
-mod station_arrival_tests {
-    use super::*;
-    use eew_products::grid::Grid;
-
-    fn arrival(
-        source_revision: &str,
-        phase: Phase,
-        grid: Grid,
-        nominal_s: Vec<f64>,
-    ) -> ArrivalField {
-        ArrivalField {
-            schema_version: ArrivalField::SCHEMA.to_owned(),
-            product_id: format!("{source_revision}.{}", phase.label()),
-            source_revision_id: source_revision.to_owned(),
-            phase,
-            source_representation: "fixture".to_owned(),
-            velocity_model_id: "fixture".to_owned(),
-            controlling_patch_id: vec![None; grid.cell_count()],
-            extrapolated: vec![false; grid.cell_count()],
-            grid,
-            earliest_s: nominal_s.clone(),
-            latest_s: nominal_s.clone(),
-            nominal_s,
-            evidence_class: "synthetic".to_owned(),
-        }
-    }
-
-    #[test]
-    fn station_arrivals_use_each_phases_own_shifted_grid() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let point = GeoPoint::new(1.125, 1.0, 0.0)?;
-        let p_grid = Grid::new("fixture-p", 0.0, 4.0, 0.0, 6.0, 2, 3)?;
-        let s_grid = Grid::new("fixture-s", 0.5, 2.5, 0.75, 2.75, 4, 2)?;
-        let p = arrival(
-            "event.a:1",
-            Phase::P,
-            p_grid,
-            vec![20., 21., 22., 23., 24., 25.],
-        );
-        let s = arrival(
-            "event.a:1",
-            Phase::S,
-            s_grid,
-            vec![40., 41., 42., 43., 44., 45., 46., 47.],
-        );
-        assert_eq!(
-            station_arrivals(&[&s, &p], &point, &StationArrivalScope::Automatic),
-            [
-                (Phase::P, StationArrival::Nominal(23.)),
-                (Phase::S, StationArrival::Nominal(44.))
-            ]
-        );
-        let p_only = GeoPoint::new(3.0, 1.0, 0.0)?;
-        assert_eq!(
-            station_arrivals(&[&p, &s], &p_only, &StationArrivalScope::Automatic),
-            [
-                (Phase::P, StationArrival::Nominal(20.)),
-                (Phase::S, StationArrival::Unavailable)
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn station_arrivals_preserve_s_only_and_expose_competing_sources()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let grid = Grid::new("fixture", 0.0, 2.0, 0.0, 2.0, 1, 1)?;
-        let point = grid.cell_center(0, 0)?;
-        let s = arrival("event.s:1", Phase::S, grid.clone(), vec![10.]);
-        let other_s = arrival("event.other:1", Phase::S, grid.clone(), vec![20.]);
-        let p = arrival("event.other:1", Phase::P, grid, vec![5.]);
-        let scope = StationArrivalScope::Automatic;
-        assert_eq!(
-            station_arrivals(&[&s], &point, &scope),
-            [
-                (Phase::P, StationArrival::Unavailable),
-                (Phase::S, StationArrival::Nominal(10.))
-            ]
-        );
-        assert_eq!(
-            station_arrivals(&[&other_s, &s], &point, &scope),
-            [
-                (Phase::P, StationArrival::Unavailable),
-                (Phase::S, StationArrival::Ambiguous)
-            ]
-        );
-        assert_eq!(
-            station_arrivals(&[&p, &s], &point, &scope),
-            [
-                (Phase::P, StationArrival::Ambiguous),
-                (Phase::S, StationArrival::Ambiguous)
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn station_arrivals_bind_selected_source_revision_without_fallback()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut envelopes = crate::projection::bundled_envelopes_for_tests(6_000_000_000);
-        let mut projected = Projected::from_envelopes(&envelopes);
-        let original = projected
-            .arrival_fields()
-            .into_iter()
-            .find(|field| {
-                field.phase == Phase::P && field.source_revision_id == "event.demo.source:1"
-            })
-            .ok_or("authored original arrival")?;
-        let selection =
-            Selection::from_event(&projected, &original.product_id, "event.demo.source", 1)
-                .ok_or("authored original event selection")?;
-        let grid = Grid::new("fixture", 0.0, 2.0, 0.0, 2.0, 1, 1)?;
-        let point = grid.cell_center(0, 0)?;
-        let p = arrival("event.demo.source:1", Phase::P, grid.clone(), vec![5.]);
-        let newer_s = arrival("event.demo.source:2", Phase::S, grid.clone(), vec![10.]);
-        let other_s = arrival("other.source:1", Phase::S, grid, vec![80.]);
-        let expected = [
-            (Phase::P, StationArrival::Nominal(5.)),
-            (Phase::S, StationArrival::Unavailable),
-        ];
-        let choices = [&p, &newer_s, &other_s];
-        assert_eq!(
-            station_arrivals(
-                &choices,
-                &point,
-                &StationArrivalScope::selected(&projected, Some(&selection))
-            ),
-            expected
-        );
-        projected.map_source = Some("event.demo.source".to_owned());
-        assert_eq!(
-            station_arrivals(
-                &choices,
-                &point,
-                &StationArrivalScope::selected(&projected, None)
-            ),
-            expected
-        );
-        envelopes.retain(|item| item.product_kind != eew_protocol::ProductKind::SourceRevision);
-        let without_original = Projected::from_envelopes(&envelopes);
-        assert_eq!(
-            station_arrivals(
-                &choices,
-                &point,
-                &StationArrivalScope::selected(&without_original, Some(&selection))
-            ),
-            [
-                (Phase::P, StationArrival::Unavailable),
-                (Phase::S, StationArrival::Unavailable)
-            ]
-        );
-        Ok(())
-    }
-}
-
 fn station_records(
     ui: &mut Ui,
     projected: &Projected,
@@ -2430,4 +2274,160 @@ fn magnitude_input_age(
     let offset =
         (i128::from(available.unix_nanos()) - i128::from(origin.unix_nanos())) as f64 / 1e9;
     (clock_s - offset).max(0.0)
+}
+
+#[cfg(test)]
+mod station_arrival_tests {
+    use super::*;
+    use eew_products::grid::Grid;
+
+    fn arrival(
+        source_revision: &str,
+        phase: Phase,
+        grid: Grid,
+        nominal_s: Vec<f64>,
+    ) -> ArrivalField {
+        ArrivalField {
+            schema_version: ArrivalField::SCHEMA.to_owned(),
+            product_id: format!("{source_revision}.{}", phase.label()),
+            source_revision_id: source_revision.to_owned(),
+            phase,
+            source_representation: "fixture".to_owned(),
+            velocity_model_id: "fixture".to_owned(),
+            controlling_patch_id: vec![None; grid.cell_count()],
+            extrapolated: vec![false; grid.cell_count()],
+            grid,
+            earliest_s: nominal_s.clone(),
+            latest_s: nominal_s.clone(),
+            nominal_s,
+            evidence_class: "synthetic".to_owned(),
+        }
+    }
+
+    #[test]
+    fn station_arrivals_use_each_phases_own_shifted_grid() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let point = GeoPoint::new(1.125, 1.0, 0.0)?;
+        let p_grid = Grid::new("fixture-p", 0.0, 4.0, 0.0, 6.0, 2, 3)?;
+        let s_grid = Grid::new("fixture-s", 0.5, 2.5, 0.75, 2.75, 4, 2)?;
+        let p = arrival(
+            "event.a:1",
+            Phase::P,
+            p_grid,
+            vec![20., 21., 22., 23., 24., 25.],
+        );
+        let s = arrival(
+            "event.a:1",
+            Phase::S,
+            s_grid,
+            vec![40., 41., 42., 43., 44., 45., 46., 47.],
+        );
+        assert_eq!(
+            station_arrivals(&[&s, &p], &point, &StationArrivalScope::Automatic),
+            [
+                (Phase::P, StationArrival::Nominal(23.)),
+                (Phase::S, StationArrival::Nominal(44.))
+            ]
+        );
+        let p_only = GeoPoint::new(3.0, 1.0, 0.0)?;
+        assert_eq!(
+            station_arrivals(&[&p, &s], &p_only, &StationArrivalScope::Automatic),
+            [
+                (Phase::P, StationArrival::Nominal(20.)),
+                (Phase::S, StationArrival::Unavailable)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn station_arrivals_preserve_s_only_and_expose_competing_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let grid = Grid::new("fixture", 0.0, 2.0, 0.0, 2.0, 1, 1)?;
+        let point = grid.cell_center(0, 0)?;
+        let s = arrival("event.s:1", Phase::S, grid.clone(), vec![10.]);
+        let other_s = arrival("event.other:1", Phase::S, grid.clone(), vec![20.]);
+        let p = arrival("event.other:1", Phase::P, grid, vec![5.]);
+        let scope = StationArrivalScope::Automatic;
+        assert_eq!(
+            station_arrivals(&[&s], &point, &scope),
+            [
+                (Phase::P, StationArrival::Unavailable),
+                (Phase::S, StationArrival::Nominal(10.))
+            ]
+        );
+        assert_eq!(
+            station_arrivals(&[&other_s, &s], &point, &scope),
+            [
+                (Phase::P, StationArrival::Unavailable),
+                (Phase::S, StationArrival::Ambiguous)
+            ]
+        );
+        assert_eq!(
+            station_arrivals(&[&p, &s], &point, &scope),
+            [
+                (Phase::P, StationArrival::Ambiguous),
+                (Phase::S, StationArrival::Ambiguous)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn station_arrivals_bind_selected_source_revision_without_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut envelopes = crate::projection::bundled_envelopes_for_tests(6_000_000_000);
+        let mut projected = Projected::from_envelopes(&envelopes);
+        let original = projected
+            .arrival_fields()
+            .into_iter()
+            .find(|field| {
+                field.phase == Phase::P && field.source_revision_id == "event.demo.source:1"
+            })
+            .ok_or("authored original arrival")?;
+        let selection =
+            Selection::from_event(&projected, &original.product_id, "event.demo.source", 1)
+                .ok_or("authored original event selection")?;
+        let grid = Grid::new("fixture", 0.0, 2.0, 0.0, 2.0, 1, 1)?;
+        let point = grid.cell_center(0, 0)?;
+        let p = arrival("event.demo.source:1", Phase::P, grid.clone(), vec![5.]);
+        let newer_s = arrival("event.demo.source:2", Phase::S, grid.clone(), vec![10.]);
+        let other_s = arrival("other.source:1", Phase::S, grid, vec![80.]);
+        let expected = [
+            (Phase::P, StationArrival::Nominal(5.)),
+            (Phase::S, StationArrival::Unavailable),
+        ];
+        let choices = [&p, &newer_s, &other_s];
+        assert_eq!(
+            station_arrivals(
+                &choices,
+                &point,
+                &StationArrivalScope::selected(&projected, Some(&selection))
+            ),
+            expected
+        );
+        projected.map_source = Some("event.demo.source".to_owned());
+        assert_eq!(
+            station_arrivals(
+                &choices,
+                &point,
+                &StationArrivalScope::selected(&projected, None)
+            ),
+            expected
+        );
+        envelopes.retain(|item| item.product_kind != eew_protocol::ProductKind::SourceRevision);
+        let without_original = Projected::from_envelopes(&envelopes);
+        assert_eq!(
+            station_arrivals(
+                &choices,
+                &point,
+                &StationArrivalScope::selected(&without_original, Some(&selection))
+            ),
+            [
+                (Phase::P, StationArrival::Unavailable),
+                (Phase::S, StationArrival::Unavailable)
+            ]
+        );
+        Ok(())
+    }
 }
