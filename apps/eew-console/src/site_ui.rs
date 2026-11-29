@@ -38,6 +38,20 @@ pub struct State {
     delete_confirmation: Option<(OpaqueId, Revision)>,
     pending: Option<Pending>,
     notice: Option<Notice>,
+    observe_arrivals: bool,
+    rendered_arrival: Option<VisibleArrival>,
+}
+
+/// Identity of one numeric reference actually visible in the Sites viewport.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct VisibleArrival {
+    pub site_id: OpaqueId,
+    pub site_revision: Revision,
+    pub product_id: OpaqueId,
+    pub product_revision: Revision,
+    pub original_source: eew_products::site_arrival::OriginalParent,
+    pub p_sensitivity_s: [f64; 3],
+    pub s_sensitivity_s: [f64; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -238,7 +252,14 @@ impl State {
     /// Presentation-only selection for bounded native screenshot review. The
     /// site must already be in the original backend cut; this never saves a
     /// draft, changes a site revision, or creates a scientific reference.
-    pub(crate) fn select_for_capture(&mut self, projected: &Projected, id: &str, tab: &str) {
+    pub(crate) fn select_for_capture(
+        &mut self,
+        projected: &Projected,
+        id: &str,
+        tab: &str,
+        observe_arrivals: bool,
+    ) {
+        self.observe_arrivals = observe_arrivals;
         self.selected_site_id = projected
             .sites()
             .iter()
@@ -250,6 +271,10 @@ impl State {
         {
             self.detail_tab = tab;
         }
+    }
+
+    pub(crate) fn take_rendered_arrival(&mut self) -> Option<VisibleArrival> {
+        self.rendered_arrival.take()
     }
 
     /// Whether the next eligible map click should fill the local draft.
@@ -516,6 +541,7 @@ pub fn workspace(
     backend: &BackendView,
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
+    state.rendered_arrival = None;
     private_header(ui, state);
     if ui.available_width() < 720. {
         let selected = crate::theme::tabs(ui, "site narrow view", &["Locations", "Assessment"]);
@@ -752,7 +778,14 @@ fn selected_detail(
             }
         });
         if state.editor.is_none() {
-            detail::panel(ui, &mut state.detail_tab, projected, &site.payload, backend);
+            state.rendered_arrival = detail::panel(
+                ui,
+                &mut state.detail_tab,
+                projected,
+                &site.payload,
+                backend,
+                state.observe_arrivals,
+            );
         }
     }
 
@@ -1079,15 +1112,17 @@ fn site_impact_statement(ui: &mut Ui, projected: &Projected, site: &MonitoredSit
     }
 }
 
-pub(crate) fn nominal_site_arrivals(
+fn nominal_site_arrivals(
     ui: &mut Ui,
     projected: &Projected,
     site: &MonitoredSite,
-    backend: &crate::client::BackendView,
-) {
+    backend: &BackendView,
+    observe: bool,
+) -> Option<VisibleArrival> {
     use eew_products::site_arrival::SiteReferenceClock;
     heading(ui, "Backend conditional nominal P/S references");
     small(ui, eew_products::site_arrival::QUALIFICATION);
+    let mut visible = None;
     let references = projected.site_arrivals_for(&site.site_id, site.revision, backend);
     if references.is_empty() {
         exact_field(
@@ -1105,7 +1140,7 @@ pub(crate) fn nominal_site_arrivals(
                 product.payload.state, product.payload.parent_count
             ),
         );
-        exact_field(
+        let reference_row = exact_field(
             ui,
             "Product / revision",
             &format!("{} / {}", product.product_id, product.revision),
@@ -1114,11 +1149,13 @@ pub(crate) fn nominal_site_arrivals(
             SiteReferenceClock::Replay {
                 evaluated_replay_nanos,
                 ..
-            } => exact_field(
-                ui,
-                "Clock",
-                &format!("recorded replay position {evaluated_replay_nanos} ns"),
-            ),
+            } => {
+                exact_field(
+                    ui,
+                    "Clock",
+                    &format!("recorded replay position {evaluated_replay_nanos} ns"),
+                );
+            }
             SiteReferenceClock::Live {
                 clock_basis,
                 published_utc,
@@ -1135,7 +1172,7 @@ pub(crate) fn nominal_site_arrivals(
         let available =
             backend.connection.is_current() && site.active && product.lifecycle.is_current();
         for source in &product.payload.sources {
-            exact_field(
+            let parent_row = exact_field(
                 ui,
                 "Original source / revision / hash",
                 &format!(
@@ -1166,9 +1203,10 @@ pub(crate) fn nominal_site_arrivals(
                     "Nominal surface slant distance",
                     &format!("{:.3} km", values.slant_distance_km),
                 );
+                let mut observed_rect = reference_row.union(parent_row);
                 for (phase, times) in [("P", values.p_sensitivity_s), ("S", values.s_sensitivity_s)]
                 {
-                    exact_field(
+                    let value_row = exact_field(
                         ui,
                         &format!("{phase} fast / nominal / slow sensitivity"),
                         &format!(
@@ -1176,6 +1214,22 @@ pub(crate) fn nominal_site_arrivals(
                             times[0], times[1], times[2]
                         ),
                     );
+                    observed_rect = observed_rect.union(value_row);
+                }
+                if observe
+                    && visible.is_none()
+                    && ui.is_visible()
+                    && ui.clip_rect().contains_rect(observed_rect)
+                {
+                    visible = Some(VisibleArrival {
+                        site_id: site.site_id.clone(),
+                        site_revision: site.revision,
+                        product_id: product.product_id.clone(),
+                        product_revision: product.revision,
+                        original_source: source.source.clone(),
+                        p_sensitivity_s: values.p_sensitivity_s,
+                        s_sensitivity_s: values.s_sensitivity_s,
+                    });
                 }
             } else {
                 exact_field(
@@ -1186,6 +1240,7 @@ pub(crate) fn nominal_site_arrivals(
             }
         }
     }
+    visible
 }
 
 pub(crate) fn nominal_site_motion(
@@ -2028,19 +2083,23 @@ pub(crate) fn field_references(
             FieldLease::Replay {
                 published_s,
                 expiry_s,
-            } => exact_field(
-                ui,
-                "Published / lease expiry replay seconds",
-                &format!("{published_s:.1} / {expiry_s:.1}"),
-            ),
+            } => {
+                exact_field(
+                    ui,
+                    "Published / lease expiry replay seconds",
+                    &format!("{published_s:.1} / {expiry_s:.1}"),
+                );
+            }
             FieldLease::Live {
                 published_ns,
                 expiry_ns,
-            } => exact_field(
-                ui,
-                "Original publication / lease expiry (same-process monotonic ns)",
-                &format!("{published_ns} / {expiry_ns}"),
-            ),
+            } => {
+                exact_field(
+                    ui,
+                    "Original publication / lease expiry (same-process monotonic ns)",
+                    &format!("{published_ns} / {expiry_ns}"),
+                );
+            }
         }
         small(ui, &row.basis);
         egui::CollapsingHeader::new("Reference provenance and qualification")
@@ -2062,7 +2121,7 @@ fn small(ui: &mut Ui, text: &str) {
     );
 }
 
-fn exact_field(ui: &mut Ui, label: &str, value: &str) {
+fn exact_field(ui: &mut Ui, label: &str, value: &str) -> egui::Rect {
     ui.horizontal_top(|ui| {
         let label_width = (ui.available_width() * 0.4).min(180.0);
         ui.allocate_ui_with_layout(
@@ -2088,7 +2147,9 @@ fn exact_field(ui: &mut Ui, label: &str, value: &str) {
             )
             .wrap(),
         );
-    });
+    })
+    .response
+    .rect
 }
 
 #[cfg(test)]

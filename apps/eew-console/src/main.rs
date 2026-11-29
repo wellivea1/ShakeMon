@@ -1464,7 +1464,15 @@ impl eframe::App for Console {
                 self.map_context.ready().is_some() && atlas_ready,
                 &self.backend,
             );
-            if capture.take_setup(ready_for_capture) {
+            let site_arrival_focus = capture.site_arrival_target();
+            let capture_site_present = site_arrival_focus.is_none_or(|id| {
+                self.projected
+                    .sites()
+                    .iter()
+                    .any(|site| site.payload.site_id.as_str() == id)
+            });
+            if capture.take_setup(ready_for_capture && capture_site_present) {
+                let observe_arrivals = capture.site_arrival_target().is_some();
                 let capture_view = screenshot::argument("--screenshot-view");
                 let map_sites = capture_view.as_deref() == Some("map-sites");
                 if let Some(view) = capture_view.as_deref().and_then(View::for_capture) {
@@ -1543,11 +1551,16 @@ impl eframe::App for Console {
                         self.view = View::Sites;
                     }
                     if let Some(id) = screenshot::argument("--screenshot-site") {
+                        let site_tab = screenshot::argument("--screenshot-site-tab");
                         self.site_ui.select_for_capture(
                             &self.projected,
                             &id,
-                            &screenshot::argument("--screenshot-site-tab")
-                                .unwrap_or_else(|| "overview".to_owned()),
+                            if observe_arrivals {
+                                "arrivals"
+                            } else {
+                                site_tab.as_deref().unwrap_or("overview")
+                            },
+                            observe_arrivals,
                         );
                     }
                 }
@@ -1703,12 +1716,19 @@ impl eframe::App for Console {
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.
         self.handle_keys(ctx);
+        let viewport_site_arrival = self.site_ui.take_rendered_arrival().filter(|_| {
+            self.view == View::Sites
+                && !self.system_visible
+                && !self.shortcuts_visible
+                && !self.operator.open_recording
+        });
         if let Some(capture) = self.screenshot.as_mut() {
             capture.update(
                 ctx,
                 ready_for_capture,
                 &self.backend,
                 viewport_decision_rows,
+                viewport_site_arrival,
             );
         }
     }

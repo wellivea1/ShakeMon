@@ -53,6 +53,21 @@ To inspect actual IPC loss or recovery, use `--screenshot-connection lost` or
 These wait for an observed disconnect; receipts retain the service/epoch at
 the screenshot request. The same 30-second capture deadline applies.
 
+### Capture one signed live Site arrival reference
+
+Use an explicit local sender pin and private Sites capture to wait for the
+selected site's current numeric P/S reference. This uses the Arrivals tab.
+
+~~~sh
+eew-console --trusted-backend-key PUBLIC_KEY_HEX --screenshot private-site.png --screenshot-view sites --screenshot-site SITE_ID --screenshot-focus site-arrivals --screenshot-include-private-sites
+~~~
+
+The receipt names the original site, reference, and source revisions. It
+requires their visible identity and the authenticated service and stream to stay
+current through renderer readback. A changed, expired, clipped or unavailable
+reference withholds active PNG evidence. The 30-second screenshot deadline
+still applies. This measures renderer readback on an unqualified host clock.
+
 ### Inspect recorded decisions in a renderer readback
 
 Use `--screenshot-view decisions --screenshot-include-private-sites` to
