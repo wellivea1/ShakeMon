@@ -2392,11 +2392,7 @@ impl Console {
             && self.layers.is_on(Layer::Stations)
             && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
         {
-            self.tab = SideTab::Inspect;
-            self.selected_motion = Some(id);
-            self.field_pinned = None;
-            self.inspector_visible = true;
-            self.pinned = None;
+            self.open_motion_inspector(id);
         } else if !self.site_ui.map_pick_armed()
             && self.layers.is_on(Layer::Stations)
             && let Some(proj) = projection

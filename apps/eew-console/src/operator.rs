@@ -2022,8 +2022,17 @@ impl Console {
         pinned: bool,
         now: Instant,
     ) {
+        let cursor =
+            waveform_view::replay_cursor(&self.backend, self.backend.replay_clock_stale_at(now));
+        let motion = if pinned && self.view == View::Map {
+            cursor
+                .and_then(|time| station_array::current_archive_motion(&self.projected, s, time))
+                .cloned()
+        } else {
+            None
+        };
         let w = 245_f32.min(bounds.width() - 12.);
-        let h = if pinned { 178. } else { 143. };
+        let h = if pinned { 178. } else { 143. } + if motion.is_some() { 24. } else { 0. };
         let x = if at.x + w + 16. < bounds.right() {
             at.x + 14.
         } else {
@@ -2044,8 +2053,6 @@ impl Console {
         if let Some(window) = win {
             station_array::admit_traces(self, &channels, w, window, ui.ctx());
         }
-        let cursor =
-            waveform_view::replay_cursor(&self.backend, self.backend.replay_clock_stale_at(now));
         let popup = egui::Area::new("station trace inspector".into())
             .order(egui::Order::Foreground)
             .movable(false)
@@ -2135,6 +2142,13 @@ impl Console {
                                     station_array::inspect_instrument(self, s);
                                 }
                             });
+                            if let Some(motion) = motion
+                                && ui.small_button("Inspect original motion").clicked()
+                            {
+                                self.open_motion_inspector(motion);
+                                self.operator.station = None;
+                                self.operator.hover = None;
+                            }
                         }
                     });
             });
@@ -2388,6 +2402,160 @@ mod tests {
                 .select_for_capture(&console.projected, site.as_str(), "", false);
         }
         (ctx, console, now, wall)
+    }
+
+    #[test]
+    fn pinned_raw_map_popup_opens_only_exact_archive_motion() {
+        const ACTION: &str = "Inspect original motion";
+        let root = tempfile::tempdir().unwrap();
+        let mut motion = projection::authored_motion_fixture();
+        let expected_id = OpaqueId::new("fixture", "authored.motion.current").unwrap();
+        motion.product_id = expected_id.clone();
+        motion.payload["observation_id"] = expected_id.as_str().into();
+        let start = motion.created_utc.unix_nanos();
+        let mut geography = Vec::new();
+        let mut channels = Vec::new();
+        for (input, axis) in motion.payload["inputs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(["Z", "N", "E"])
+        {
+            let source = format!("FDSN:XF_TEST_00_H_H_{axis}");
+            input["canonical_source"] = source.clone().into();
+            geography.push(serde_json::json!({
+                "source": source,
+                "latitude": 34.0,
+                "longitude": -118.0,
+                "start_unix_nanos": start - 20_000_000,
+                "end_exclusive_unix_nanos": start + 1_000_000_000,
+                "snapshot_sha256": input["metadata_snapshot_sha256"],
+                "epoch_sha256": input["metadata_epoch_sha256"]
+            }));
+            channels.push(source);
+        }
+        let mut previous = motion.clone();
+        previous.product_id = OpaqueId::new("fixture", "authored.motion.other").unwrap();
+        previous.payload["observation_id"] = previous.product_id.as_str().into();
+        // Same station, location, and channels with one different original snapshot.
+        previous.payload["inputs"][0]["metadata_snapshot_sha256"] = "f".repeat(64).into();
+        let mut session = motion.clone();
+        session.product_id = OpaqueId::new("fixture", "authored.session").unwrap();
+        session.product_kind = ProductKind::HistoricalSession;
+        session.payload_schema_version = eew_backend::historical::HISTORICAL_SESSION_SCHEMA.into();
+        session.payload = serde_json::json!({
+            "schema_version": session.payload_schema_version,
+            "channels": channels,
+            "channel_geography": geography,
+        });
+        let backend = BackendView {
+            connection: Connection::Compatible,
+            mode: Some(BackendMode::ArchiveReplay),
+            clock: Some(ClockState {
+                state: ClockRunState::Paused,
+                observed_at_utc: motion.created_utc,
+                data_time_utc: Some(motion.created_utc),
+                replay_position_ns: Some(0),
+                clock_uncertainty_ns: 0,
+                rate: Rate::ORIGINAL,
+            }),
+            products: vec![session.clone(), previous.clone(), motion.clone()].into(),
+            ..Default::default()
+        };
+        let (ctx, mut console, now, _) =
+            watch_card_fixture(root.path(), backend, None, Duration::ZERO, false);
+        console.view = View::Map;
+        console.selected_motion = Some(previous.product_id.clone());
+        let station = station_array::stations(&console.projected, Some(start))
+            .into_iter()
+            .find(|station| station.key == "XF.TEST.00.HH")
+            .expect("admitted raw archive station");
+        let render = |console: &mut Console, pinned, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 420.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        console.station_popup(
+                            ui,
+                            ui.max_rect(),
+                            &station,
+                            pos2(200., 140.),
+                            pinned,
+                            now,
+                        );
+                    });
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .map_or_else(Vec::new, |update| update.nodes)
+        };
+        // The Area can require a sizing pass before its controls appear in accessibility.
+        let controls = |console: &mut Console, pinned| {
+            let mut nodes = render(console, pinned, Vec::new());
+            nodes.extend(render(console, pinned, Vec::new()));
+            nodes
+        };
+        let hover = controls(&mut console, false);
+        assert!(
+            hover
+                .iter()
+                .any(|(_, node)| node.value() == Some(station.key.as_str()))
+        );
+        assert!(!hover.iter().any(|(_, node)| node.label() == Some(ACTION)));
+        console.operator.station = Some(station.key.clone());
+
+        let mut missing = session.clone();
+        let _ = missing.payload["channel_geography"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("epoch_sha256");
+        console.projected = Projected::from_envelopes(&[missing, motion.clone()]);
+        let missing = controls(&mut console, true);
+        for label in ["Station array", "Waveforms", "Inspect"] {
+            assert!(missing.iter().any(|(_, node)| node.label() == Some(label)));
+        }
+        assert!(!missing.iter().any(|(_, node)| node.label() == Some(ACTION)));
+        let mut competing = previous.clone();
+        competing.payload["inputs"] = motion.payload["inputs"].clone();
+        console.projected =
+            Projected::from_envelopes(&[session.clone(), competing, motion.clone()]);
+        assert_eq!(console.projected.station_motion().len(), 2);
+        let ambiguous = controls(&mut console, true);
+        assert!(
+            !ambiguous
+                .iter()
+                .any(|(_, node)| node.label() == Some(ACTION))
+        );
+
+        console.projected = Projected::from_envelopes(&[session, previous, motion]);
+        assert_eq!(console.projected.station_motion().len(), 2);
+        let pinned = controls(&mut console, true);
+        let (target, button) = pinned
+            .iter()
+            .find(|(_, node)| node.label() == Some(ACTION))
+            .expect("original motion button is available to accessibility");
+        assert!(button.supports_action(accesskit::Action::Focus));
+        drop(render(
+            &mut console,
+            true,
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target: *target,
+                    data: None,
+                },
+            )],
+        ));
+        assert_eq!(console.selected_motion, Some(expected_id));
+        assert_eq!(console.view, View::Map);
+        assert_eq!(console.tab, SideTab::Inspect);
+        assert!(console.inspector_visible);
+        assert!(console.operator.station.is_none());
     }
 
     #[test]

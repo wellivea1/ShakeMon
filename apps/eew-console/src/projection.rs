@@ -2955,6 +2955,9 @@ pub(crate) fn bundled_with_external_reference_for_tests() -> Projected {
 }
 
 #[cfg(test)]
+pub(super) use tests::motion_fixture as authored_motion_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::Projected;
 
@@ -3577,7 +3580,7 @@ mod tests {
         }
     }
 
-    fn motion_fixture() -> ProductEnvelope {
+    pub(crate) fn motion_fixture() -> ProductEnvelope {
         let mut item = envelope(
             "motion.1",
             ProductKind::StationGroundMotion,
