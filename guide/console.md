@@ -56,6 +56,8 @@ A station observation, a field estimated from nearby stations and a source-based
 
 In **Sites**, **Arrivals** shows the available conditional P and S references. **Motion** keeps observed and forecast quantities separate. **Policy** shows recorded development decisions and **Review** shows later outcomes. Exact private coordinates require the explicit **Details** disclosure. The saved startup layout and the private site registry are separate. [Site persistence](reference/local-service.md)
 
+In live shadow mode, **Policy** can show a current conditional source assessment for the matching site revision and configured profile. It displays the original evaluation time, retained checkpoint, and exact input revisions. A successful assessment shows its conditional exceedance score and original lease. The display expires when that lease or any of its four inputs expires. The score includes the source model's aleatory uncertainty. Total uncertainty is unknown.
+
 ## Use replay controls
 
 In an expanded replay workspace, use the bottom controls to play, pause, step or seek. Publications appear at their recorded or declared availability times. **Last observed** identifies a held replay position when its running clock goes stale. Live shadow uses the station and service clocks. **F1** lists current shortcuts and **F11** toggles fullscreen. [Playback and seeking](historical-replay.md#playback-and-seeking)

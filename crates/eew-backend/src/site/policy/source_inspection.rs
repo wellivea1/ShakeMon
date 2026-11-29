@@ -1,8 +1,8 @@
-//! Read-only view of the latest applicable durable conditional source refusal.
+//! Read-only view of the latest applicable durable conditional source assessment.
 
 use super::{ConditionUnavailable, HostSourceAssessment, site_identity};
 use eew_core::{DecisionLifecycleLedgerHead, EventLifecycleRef};
-use eew_domain::{ContentHash, MonotonicTimestamp};
+use eew_domain::{ContentHash, MonotonicTimestamp, UtcTimestamp};
 use eew_products::{
     site_arrival::{NominalSiteArrivals, SiteReferenceClock},
     source_v2::LiveSourceTiming,
@@ -53,18 +53,29 @@ pub struct Inspection {
 #[derive(Clone, Debug)]
 pub struct BoundAssessment {
     pub assessment: HostSourceAssessment,
+    pub parent_revisions: [Revision; 4],
     pub parent_cutoff_monotonic: MonotonicTimestamp,
     pub parent_cutoff_utc: ProtocolTimestamp,
+    pub assessment_cutoff: Option<(MonotonicTimestamp, ProtocolTimestamp)>,
 }
 
 impl BoundAssessment {
-    /// These are parent availability bounds. The refused assessment has no lease.
+    /// The display ends at the first parent or assessment deadline on either clock.
+    #[must_use]
+    pub fn display_cutoffs(&self) -> (MonotonicTimestamp, ProtocolTimestamp) {
+        let parents = (self.parent_cutoff_monotonic, self.parent_cutoff_utc);
+        self.assessment_cutoff.map_or(parents, |(monotonic, utc)| {
+            (parents.0.min(monotonic), parents.1.min(utc))
+        })
+    }
+
     #[must_use]
     pub fn current_at(&self, monotonic: MonotonicTimestamp, utc: ProtocolTimestamp) -> bool {
+        let (monotonic_cutoff, utc_cutoff) = self.display_cutoffs();
         monotonic >= self.assessment.evaluated_at.monotonic
             && utc.utc() >= self.assessment.evaluated_at.utc.utc()
-            && monotonic < self.parent_cutoff_monotonic
-            && utc < self.parent_cutoff_utc
+            && monotonic < monotonic_cutoff
+            && utc < utc_cutoff
     }
 }
 
@@ -79,6 +90,47 @@ fn source_cutoff(product: &ProductEnvelope) -> Option<MonotonicTimestamp> {
         serde_json::from_value(product.payload["live_timing"].clone()).ok()?;
     timing.validate().ok()?;
     Some(timing.expiry_monotonic)
+}
+
+fn assessment_cutoff(
+    original: &ProductEnvelope,
+    assessment: &HostSourceAssessment,
+) -> Option<Option<(MonotonicTimestamp, ProtocolTimestamp)>> {
+    let score = &assessment.score;
+    let evaluated = assessment.evaluated_at;
+    match (score.value, score.unavailable) {
+        (Some(value), None) if (0.0..=1.0).contains(&value) => {
+            let monotonic = assessment.valid_until_monotonic?;
+            let utc = ProtocolTimestamp::from_utc(
+                UtcTimestamp::from_unix_nanos(assessment.valid_until_utc_nanos?).ok()?,
+            );
+            let duration = monotonic.nanos().checked_sub(evaluated.monotonic.nanos())?;
+            let utc_duration = utc
+                .unix_nanos()
+                .checked_sub(evaluated.utc.utc().unix_nanos())?;
+            (duration > 0
+                && u64::try_from(utc_duration).ok()? == duration
+                && original.lifecycle == Lifecycle::Active
+                && original.expiry_utc == Some(utc)
+                && score
+                    .source_model_median_si
+                    .is_some_and(|v| v.is_finite() && v > 0.0)
+                && score
+                    .source_model_aleatory_sigma_ln
+                    .is_some_and(|v| v.is_finite() && v > 0.0)
+                && score
+                    .nominal_s_lead_s
+                    .is_some_and(|v| v.is_finite() && v > 0.0))
+            .then_some(Some((monotonic, utc)))
+        }
+        (None, Some(ConditionUnavailable::SourcePredictionUnavailable)) => (original.lifecycle
+            == Lifecycle::Expired
+            && original.expiry_utc == Some(ProtocolTimestamp::from_utc(evaluated.utc.utc()))
+            && assessment.valid_until_monotonic.is_none()
+            && assessment.valid_until_utc_nanos.is_none())
+        .then_some(None),
+        _ => None,
+    }
 }
 
 impl Inspection {
@@ -111,16 +163,12 @@ impl Inspection {
             || original.payload_schema_version != super::HOST_SOURCE_ASSESSMENT_SCHEMA
             || assessment.schema_version != super::HOST_SOURCE_ASSESSMENT_SCHEMA
             || original.revision != Revision::FIRST
-            || original.lifecycle != Lifecycle::Expired
             || original.created_utc != evaluated_utc
             || original.effective_utc != evaluated_utc
-            || original.expiry_utc != Some(evaluated_utc)
             || assessment.warning_capability
-            || assessment.score.value.is_some()
-            || assessment.score.unavailable
-                != Some(ConditionUnavailable::SourcePredictionUnavailable)
-            || assessment.valid_until_monotonic.is_some()
-            || assessment.valid_until_utc_nanos.is_some()
+            || assessment.score.units != super::host_source::UNITS
+            || assessment.score.total_uncertainty_known
+            || assessment.score.physically_unwarnable.is_some()
             || readback.cut.ordinal < 2
             || readback.cut.acknowledged_head.sequence == 0
             || digest(original)? != readback.cut.assessment_sha256
@@ -128,6 +176,7 @@ impl Inspection {
         {
             return None;
         }
+        let assessment_cutoff = assessment_cutoff(original, &assessment)?;
         let [forecast_pin, arrival_pin, source_pin, hypothesis_pin] = original.lineage.as_slice()
         else {
             return None;
@@ -200,8 +249,15 @@ impl Inspection {
             .min(hypothesis.expiry_utc?);
         let result = BoundAssessment {
             assessment,
+            parent_revisions: [
+                forecast.revision,
+                arrivals.revision,
+                source.revision,
+                hypothesis.revision,
+            ],
             parent_cutoff_monotonic,
             parent_cutoff_utc,
+            assessment_cutoff,
         };
         result
             .current_at(result.assessment.evaluated_at.monotonic, evaluated_utc)
@@ -217,13 +273,14 @@ pub(crate) struct BindingKey {
     pub(crate) parents: [Revision; 4],
 }
 
-/// Independent in-process subscription to the last promoted refusal.
+/// Independent in-process subscription to the last promoted assessment.
 pub struct Receiver {
     pub(crate) site: MonitoredSite,
     pub(crate) profile_id: String,
     pub(crate) policy_sha256: ContentHash,
     pub(crate) latest: tokio::sync::watch::Receiver<Option<Readback>>,
     pub(crate) checked: Option<(BindingKey, BoundAssessment)>,
+    pub(crate) elapsed_cut: Option<ContentHash>,
 }
 
 pub fn channel(
@@ -238,6 +295,7 @@ pub fn channel(
             policy_sha256: policy.policy_sha256(),
             latest,
             checked: None,
+            elapsed_cut: None,
         },
     )
 }

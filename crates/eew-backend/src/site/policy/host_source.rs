@@ -17,7 +17,7 @@ use eew_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const UNITS: &str = "conditional model aleatory probability";
+pub(super) const UNITS: &str = "conditional model aleatory probability";
 
 pub struct HostSourcePolicy {
     site: MonitoredSite,

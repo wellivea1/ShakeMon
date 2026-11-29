@@ -348,7 +348,7 @@ fn retain_control(
     reason = "opt-in check retains counted signed evidence"
 )]
 async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<()> {
-    use eew_backend::decision::DecisionView;
+    use eew_backend::{decision::DecisionView, site::policy::source_inspection};
     use eew_core::{DecisionAction, DecisionLifecycleRecord};
 
     let daemon = std::env::var_os("EEW_TEST_DAEMON").context("eewd binary")?;
@@ -391,6 +391,19 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         }]}
     }))?;
     let policy = HostSourcePolicy::new(&config, started)?;
+    let site_snapshot = policy.site().clone();
+    let (inspection_sender, _) = source_inspection::channel(&policy);
+    let mut inspection_receiver = inspection_sender.subscribe();
+    let inspection = source_inspection::Inspection {
+        schema_version: source_inspection::SCHEMA.to_owned(),
+        site_id: site_snapshot.site_id.clone(),
+        site_revision: site_snapshot.revision,
+        profile_id: policy.profile().policy_id.clone(),
+        policy_sha256: policy.policy_sha256(),
+        readback: None,
+        service_instance_id: OpaqueId::new("service_instance_id", "authored-conditional")?,
+        stream_epoch: OpaqueId::new("stream_epoch", "authored-epoch")?,
+    };
     let (run, parents) = start(
         path,
         0,
@@ -402,7 +415,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         },
         started,
         clock.clone(),
-        None,
+        Some(inspection_sender),
     )?;
     let sites: site_arrivals::Selection =
         file_selection(path, "target-input.json", &json!([site]))?;
@@ -590,6 +603,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         &events[1],
     )?;
     let mut current = BTreeMap::new();
+    let mut readbacks = Vec::new();
     for (original, expected) in [(&original_a, 2), (&original_b, 4)] {
         source_prediction::offer(&forecasts.dispatch, original, true);
         current.extend(original.iter().map(|p| (p.product_id.clone(), p.clone())));
@@ -604,6 +618,76 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
                 fs::read_to_string(path.join("relay-stdout.log")).unwrap_or_default(),
             )
         })?;
+        let expected_cut = u64::try_from(expected)?;
+        let readback = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(readback) = inspection_receiver.borrow_and_update().clone()
+                    && readback.cut.ordinal >= expected_cut
+                {
+                    return Ok::<_, anyhow::Error>(readback);
+                }
+                inspection_receiver.changed().await?;
+            }
+        })
+        .await??;
+        let bytes = fs::read(directory.join(format!("cut-{:08}.json", readback.cut.ordinal)))?;
+        assert_eq!(hash(&bytes), readback.cut.sha256.to_hex());
+        let durable: Value = serde_json::from_slice(&bytes)?;
+        let published_view: DecisionView =
+            serde_json::from_value(durable["decision_view"].clone())?;
+        assert_eq!(
+            published_view.registration_sha256,
+            readback.cut.registration_sha256
+        );
+        assert_eq!(
+            published_view.acknowledged_head,
+            readback.cut.acknowledged_head
+        );
+        assert_eq!(
+            durable["reference_payload_sha256"],
+            readback.cut.assessment_sha256.to_hex()
+        );
+        assert_eq!(
+            durable["evaluation_sha256"],
+            readback.cut.evaluation_sha256.to_hex()
+        );
+        let mut parents: BTreeMap<_, ProductEnvelope> = readback
+            .original
+            .lineage
+            .iter()
+            .map(|pin| {
+                let digest = pin.sha256.context("conditional assessment parent digest")?;
+                let file = directory
+                    .join("content")
+                    .join(format!("{}.bin", digest.to_hex()));
+                let parent = fs::read(file)?;
+                assert_eq!(hash(&parent), digest.to_hex());
+                Ok((pin.id.clone(), serde_json::from_slice(&parent)?))
+            })
+            .collect::<Result<_>>()?;
+        let source_id = readback.original.lineage[2].id.clone();
+        let mut inspection = inspection.clone();
+        inspection.readback = Some(readback);
+        let bound = inspection
+            .bind(&site_snapshot, |id| parents.get(id))
+            .context("bound scored assessment")?;
+        let score = bound.assessment.score.value.context("conditional score")?;
+        assert!((0.5..=1.0).contains(&score));
+        let (mono, utc) = bound
+            .assessment_cutoff
+            .context("original assessment lease")?;
+        let evaluation = bound.assessment.evaluated_at;
+        let evaluated = ProtocolTimestamp::from_utc(evaluation.utc.utc());
+        assert!(bound.current_at(evaluation.monotonic, evaluated));
+        assert!(!bound.current_at(mono, evaluated));
+        assert!(!bound.current_at(evaluation.monotonic, utc));
+        parents.remove(&source_id).context("original source")?;
+        assert!(
+            inspection
+                .bind(&site_snapshot, |id| parents.get(id))
+                .is_none()
+        );
+        readbacks.push(inspection);
     }
     for lost in original_a {
         current.remove(&lost.product_id);
@@ -625,6 +709,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
     assert_eq!(forecasts.finish().await["journal_terminal_state"], "closed");
     drop(parents);
     let summary = run.finish(true).await;
+    assert!(inspection_receiver.borrow().is_none());
     assert_eq!(
         summary["signed_decisions"]["terminal"], "upstream_closed",
         "{summary:#}"
@@ -810,6 +895,10 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         fs::write(
             Path::new(&output).join("registered-event-binding.json"),
             verified.stdout,
+        )?;
+        fs::write(
+            Path::new(&output).join("scored-site-readbacks.json"),
+            serde_json::to_vec_pretty(&readbacks)?,
         )?;
     }
     let issued = cut["reference_payload_sha256"]
