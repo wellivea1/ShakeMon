@@ -11,10 +11,12 @@ use crate::{
     theme, views, waveform_view,
 };
 use eew_backend::{
+    LinkState,
     decision::{DECISION_VIEW_SCHEMA, DecisionViewScope},
     live_station::view::{REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE},
+    site::policy::{EVALUATIONS_SCHEMA, PREVIEW_SCHEMA, PreviewRow, PreviewScope},
 };
-use eew_protocol::{BackendMode, Lifecycle, ProductEnvelope, ProductKind};
+use eew_protocol::{BackendMode, Lifecycle, OpaqueId, ProductEnvelope, ProductKind};
 use eew_viz::{
     camera::{DisplayTransform, GeographicBounds},
     layers::Layer,
@@ -181,20 +183,16 @@ struct Summary {
 }
 
 impl Summary {
-    fn quiet() -> Self {
+    fn inactive(title: &'static str, detail: impl Into<Cow<'static, str>>) -> Self {
         Self {
-            title: "No active alert".into(),
-            detail: "Local delivery disabled".into(),
+            title: title.into(),
+            detail: detail.into(),
             attention: false,
         }
     }
 
     fn unavailable(reason: &'static str) -> Self {
-        Self {
-            title: "Alert status unavailable".into(),
-            detail: reason.into(),
-            attention: false,
-        }
+        Self::inactive("Alert status unavailable", reason)
     }
 }
 
@@ -202,8 +200,10 @@ fn summary(
     backend: &BackendView,
     projected: &Projected,
     presentations: &[Presentation],
+    selected_site: Option<&OpaqueId>,
     replay_clock_stale: bool,
     shareable_capture: bool,
+    fallback_detail: Option<&str>,
 ) -> Summary {
     if shareable_capture {
         return Summary::unavailable("Decision data omitted from shareable capture");
@@ -290,14 +290,147 @@ fn summary(
             attention: false,
         };
     }
-    if backend
-        .products
-        .iter()
-        .any(|p| p.product_kind == ProductKind::ExperimentalDecision)
-    {
+    if backend.products.iter().any(|p| {
+        p.product_kind == ProductKind::ExperimentalDecision
+            && !matches!(
+                p.payload_schema_version.as_str(),
+                PREVIEW_SCHEMA | EVALUATIONS_SCHEMA
+            )
+    }) {
         return Summary::unavailable("Decision preview unavailable");
     }
-    Summary::quiet()
+    if let Some(detail) = fallback_detail {
+        return Summary::inactive("Policy unavailable", detail.to_owned());
+    }
+    match backend.mode {
+        Some(BackendMode::ArchiveReplay) => {
+            recorded_site_summary(backend, projected, selected_site)
+        }
+        Some(BackendMode::LiveShadow) if no_current_input(backend, projected) => Summary::inactive(
+            "Insufficient input",
+            "No current receipts on monitored inputs",
+        ),
+        Some(BackendMode::LiveShadow) => {
+            Summary::inactive("Policy unavailable", "No live site policy result")
+        }
+        _ => Summary::inactive("Policy unavailable", "No current site policy result"),
+    }
+}
+
+fn no_current_input(backend: &BackendView, projected: &Projected) -> bool {
+    // The regional feed census describes the selected transport. A roster can
+    // still have a verified current receipt from another station.
+    if let Some(monitor) = projected.regional_station_monitor() {
+        return monitor.stations.iter().all(|station| {
+            let health = &station.health;
+            health.transport_link != LinkState::Connected
+                || health.finished
+                || health.failure_category.is_some()
+                || health.processing.failure.is_some()
+                || health
+                    .channels
+                    .iter()
+                    .filter(|channel| {
+                        station.active_transport_session.as_deref()
+                            == Some(channel.transport_session.as_str())
+                    })
+                    .all(|channel| {
+                        crate::station_monitor::receipt_age(
+                            backend,
+                            station,
+                            channel,
+                            backend.publication_received_at,
+                        )
+                        .is_some_and(|age| {
+                            age >= Duration::from_nanos(health.receipt_stale_after_nanos)
+                        })
+                    })
+        });
+    }
+    !backend
+        .products
+        .iter()
+        .any(|p| p.payload_schema_version == eew_backend::live_station::monitor::SCHEMA)
+        && projected.feed().is_some_and(|feed| {
+            feed.feed_id == "development.station"
+                && feed.schema_version == eew_backend::FEED_HEALTH_SCHEMA
+                && feed.stations.named > 0
+                && feed.stations.delivering == 0
+                && feed.stations.silent == feed.stations.named
+        })
+}
+
+fn recorded_site_summary(
+    backend: &BackendView,
+    projected: &Projected,
+    selected_site: Option<&OpaqueId>,
+) -> Summary {
+    let unavailable = |reason| Summary::inactive("Policy unavailable", reason);
+    let preview = match projected.site_policy_previews() {
+        [] => return unavailable("No recorded site policy preview"),
+        [preview] => preview,
+        _ => return unavailable("Multiple recorded site policy previews"),
+    };
+    let policy = &preview.product.payload;
+    if preview.product.lifecycle != Lifecycle::Active || policy.scope != PreviewScope::Evaluated {
+        return unavailable("The recorded policy preview could not evaluate this cut");
+    }
+    if preview
+        .records
+        .iter()
+        .any(|record| !record.state.is_terminal())
+    {
+        return unavailable("Active record in the recorded policy preview");
+    }
+    let Some(site) = selected_site
+        .and_then(|id| projected.site(id))
+        .map(|site| &site.payload)
+        .filter(|site| site.active)
+    else {
+        return unavailable("No active monitored site selected");
+    };
+    let Some(profile) = site.local_decision_profile_id.as_ref().and_then(|id| {
+        policy
+            .config
+            .profiles
+            .iter()
+            .find(|profile| profile.policy_id == id.as_str())
+    }) else {
+        return unavailable("No applicable policy profile for the selected site");
+    };
+    if !backend.clock.is_some_and(|clock| {
+        clock.replay_position_ns == Some(policy.evaluated_replay_nanos)
+            && clock
+                .data_time_utc
+                .is_some_and(|time| time.unix_nanos() == policy.evaluated_unix_nanos)
+    }) {
+        return unavailable("Policy preview is outside the current replay cut");
+    }
+    let mut rows = policy.rows.iter().enumerate().filter(|(_, row)| {
+        let evaluation = &row.evaluation;
+        evaluation.site_id == site.site_id.as_str()
+            && evaluation.site_revision == site.revision.get()
+            && evaluation.policy_id == profile.policy_id
+    });
+    let evaluated_below_threshold = |(index, row): (usize, &PreviewRow)| {
+        preview.bound_rows.get(index) == Some(&true)
+            && row.desired_level.is_none()
+            && row.evaluation.score.unavailable.is_none()
+            && row.evaluation.score.value.is_some_and(|score| {
+                profile
+                    .levels
+                    .first()
+                    .is_some_and(|level| score < level.issue_score)
+            })
+    };
+    if rows.next().is_some_and(evaluated_below_threshold) && rows.all(evaluated_below_threshold) {
+        Summary::inactive(
+            "Site evaluated below threshold",
+            "Selected site · recorded policy preview",
+        )
+    } else {
+        unavailable("No below-threshold result for the selected site")
+    }
 }
 
 fn legacy_terminal(backend: &BackendView) -> Option<&ProductEnvelope> {
@@ -635,20 +768,15 @@ impl Console {
             &self.backend,
             &self.projected,
             &self.presentations,
+            self.site_ui.selected_site_id(),
             stale,
             shareable,
-        );
-        let detail = if !shareable && summary.title == "No active alert" {
             self.requests
                 .session_failure()
                 .or(self.requests.opening_session().then_some("Opening replay"))
                 .or(journal_pressure(&self.projected))
-                .or(self.operator.withdrawal.as_deref())
-                .unwrap_or(summary.detail.as_ref())
-                .to_owned()
-        } else {
-            summary.detail.into_owned()
-        };
+                .or(self.operator.withdrawal.as_deref()),
+        );
         let level = summary.attention.then(|| {
             self.presentations
                 .iter()
@@ -656,7 +784,11 @@ impl Console {
                 .max()
                 .unwrap_or(crate::alerts::Level::Watch)
         });
-        (summary.title.into_owned(), detail, level)
+        (
+            summary.title.into_owned(),
+            summary.detail.into_owned(),
+            level,
+        )
     }
     pub(super) fn watch_card(&mut self, ctx: &egui::Context, stale: bool) {
         let (title, detail, level) = self.alert_state(stale);
@@ -1470,6 +1602,7 @@ impl Console {
 mod tests {
     use super::*;
     use crate::{client::Connection, projection};
+    use eew_protocol::{ClockRunState, ClockState, ProtocolTimestamp, Rate, Revision};
 
     #[test]
     fn watch_status_preserves_the_admitted_decision_and_withholds_an_incoherent_cut() {
@@ -1481,7 +1614,7 @@ mod tests {
         };
         let projected = Projected::from_envelopes(&backend.products);
         let record = &projected.decision_views()[0].records[0];
-        let card = summary(&backend, &projected, &[], false, false);
+        let card = summary(&backend, &projected, &[], None, false, false, None);
         assert_eq!(card.title, "Active decision record");
         assert_eq!(
             card.detail,
@@ -1493,16 +1626,16 @@ mod tests {
         );
         assert!(card.attention);
         assert_eq!(
-            summary(&backend, &projected, &[], false, true).detail,
+            summary(&backend, &projected, &[], None, false, true, None).detail,
             "Decision data omitted from shareable capture"
         );
         assert_eq!(
-            summary(&backend, &projected, &[], true, false).title,
+            summary(&backend, &projected, &[], None, true, false, None).title,
             "Alert status unavailable"
         );
         backend.connection = Connection::Resnapshotting;
         assert_eq!(
-            summary(&backend, &projected, &[], false, false).title,
+            summary(&backend, &projected, &[], None, false, false, None).title,
             "Alert status unavailable"
         );
     }
@@ -1528,5 +1661,267 @@ mod tests {
             journal_pressure(&Projected::from_envelopes(&[fixture])),
             None
         );
+    }
+
+    fn watch_card_text(
+        root: &std::path::Path,
+        backend: BackendView,
+        selected_site: Option<&OpaqueId>,
+        stale: bool,
+    ) -> String {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let endpoint = root
+            .join("watch-fallback.sock")
+            .to_string_lossy()
+            .into_owned();
+        let mut console = Console::new(&ctx, endpoint, false);
+        console.projected = Projected::from_envelopes(&backend.products);
+        console.backend = std::sync::Arc::new(backend);
+        if let Some(site) = selected_site {
+            console
+                .site_ui
+                .select_for_capture(&console.projected, site.as_str(), "", false);
+        }
+        let mut text = String::new();
+        for _ in 0..2 {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
+                    ..Default::default()
+                },
+                |ctx| console.watch_card(ctx, stale),
+            );
+            if let Some(tree) = frame.platform_output.accesskit_update {
+                for label in tree.nodes.iter().filter_map(|(_, node)| node.label()) {
+                    text.push_str(label);
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn watch_card_exposes_insufficient_input_and_unavailable_policy_instead_of_quiet()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let fixture = projection::development_station_health_for_tests();
+        let mut input = eew_backend::FeedHealth {
+            feed_id: "development.station".to_owned(),
+            link_state: LinkState::Connected,
+            source_kind: eew_backend::SourceKind::LiveStream,
+            clock_quality: eew_backend::ClockQuality::HostUnqualified,
+            stations: eew_backend::StationCensus {
+                named: 2,
+                delivering: 0,
+                degraded: 0,
+                silent: 2,
+            },
+            ..eew_backend::FeedHealth::bundled()
+        };
+        let live =
+            |input: &eew_backend::FeedHealth| -> Result<BackendView, eew_backend::BackendError> {
+                Ok(BackendView {
+                    connection: Connection::Compatible,
+                    mode: Some(BackendMode::LiveShadow),
+                    products: vec![eew_backend::scenario::feed_envelope(
+                        &fixture.producer,
+                        fixture.created_utc,
+                        Revision::FIRST,
+                        input,
+                    )?]
+                    .into(),
+                    ..Default::default()
+                })
+            };
+        let awaiting = watch_card_text(root.path(), live(&input)?, None, false);
+        assert!(awaiting.contains("Insufficient input"), "{awaiting}");
+        assert!(
+            awaiting.contains("No current receipts on monitored inputs"),
+            "{awaiting}"
+        );
+        input.stations.delivering = 1;
+        input.stations.silent = 1;
+        let receiving = watch_card_text(root.path(), live(&input)?, None, false);
+        assert!(receiving.contains("Policy unavailable"), "{receiving}");
+        assert!(
+            receiving.contains("No live site policy result"),
+            "{receiving}"
+        );
+        let archived = watch_card_text(
+            root.path(),
+            BackendView {
+                connection: Connection::Compatible,
+                mode: Some(BackendMode::ArchiveReplay),
+                products: projection::bundled_envelopes_for_tests(0).into(),
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+        assert!(archived.contains("Policy unavailable"), "{archived}");
+        assert!(
+            archived.contains("No recorded site policy preview"),
+            "{archived}"
+        );
+        for text in [&awaiting, &receiving, &archived] {
+            assert!(!text.contains("No active alert"), "{text}");
+            assert!(!text.contains("Site evaluated below threshold"), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn watch_card_checks_the_regional_roster_before_reporting_zero_receipts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_backend::live_station::{
+            monitor::{Monitor, PRODUCT_ID, SCHEMA, Station},
+            view::{Channel, Health},
+        };
+        use eew_domain::{EvidenceClass, UtcTimestamp};
+
+        let root = tempfile::tempdir()?;
+        let mut roster = projection::development_station_health_for_tests();
+        let mut primary: Health = serde_json::from_value(roster.payload.clone())?;
+        primary.transport_link = LinkState::Connected;
+        primary.finished = false;
+        primary.failure_category = None;
+        let mut secondary = primary.clone();
+        let channel = "FDSN:XF_DIF02_00_H_H_Z".to_owned();
+        secondary.configured_sources = vec![channel.clone()];
+        secondary.channels = vec![Channel {
+            canonical_source: channel,
+            provider: "authored".to_owned(),
+            endpoint: "localhost".to_owned(),
+            transport_session: "secondary".to_owned(),
+            capture_record_id: "authored.record.1".to_owned(),
+            payload_sha256: "a".repeat(64),
+            snapshot_sha256: "b".repeat(64),
+            epoch_sha256: "c".repeat(64),
+            latitude_degrees: 0.,
+            longitude_degrees: 0.,
+            elevation_meters: 0.,
+            sample_start_utc: UtcTimestamp::from_unix_nanos(1)?,
+            sample_end_utc: UtcTimestamp::from_unix_nanos(2)?,
+            receipt_utc: secondary.observed.utc,
+            receipt_monotonic: secondary.observed.monotonic,
+            evidence_class: EvidenceClass::SyntheticFaultInjection,
+        }];
+        let mut monitor = Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![
+                Station {
+                    network: "XF".to_owned(),
+                    station: "DIF01".to_owned(),
+                    active_transport_session: Some("primary".to_owned()),
+                    health: primary,
+                },
+                Station {
+                    network: "XF".to_owned(),
+                    station: "DIF02".to_owned(),
+                    active_transport_session: Some("secondary".to_owned()),
+                    health: secondary,
+                },
+            ],
+        };
+        let input = eew_backend::FeedHealth {
+            feed_id: "development.station".to_owned(),
+            stations: eew_backend::StationCensus {
+                named: 1,
+                silent: 1,
+                ..Default::default()
+            },
+            ..eew_backend::FeedHealth::bundled()
+        };
+        let feed = eew_backend::scenario::feed_envelope(
+            &roster.producer,
+            roster.created_utc,
+            Revision::FIRST,
+            &input,
+        )?;
+        roster.product_id = OpaqueId::new("monitor", PRODUCT_ID)?;
+        roster.payload_schema_version = SCHEMA.to_owned();
+        let mut backend = BackendView {
+            connection: Connection::Compatible,
+            mode: Some(BackendMode::LiveShadow),
+            latest_publication_monotonic: Some(monitor.stations[1].health.observed.monotonic),
+            ..Default::default()
+        };
+        roster.payload = serde_json::to_value(&monitor)?;
+        backend.products = vec![feed.clone(), roster.clone()].into();
+        let receiving = watch_card_text(root.path(), backend.clone(), None, false);
+        assert!(
+            receiving.contains("No live site policy result"),
+            "{receiving}"
+        );
+        assert!(!receiving.contains("Insufficient input"), "{receiving}");
+        monitor.stations[1].active_transport_session = Some("replacement".to_owned());
+        roster.payload = serde_json::to_value(&monitor)?;
+        backend.products = vec![feed, roster].into();
+        let awaiting = watch_card_text(root.path(), backend, None, false);
+        assert!(awaiting.contains("Insufficient input"), "{awaiting}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an exact retained archive cut with a bound numeric no-action policy row"]
+    fn watch_card_reports_only_the_selected_site_below_threshold_at_the_recorded_cut()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let products: Vec<ProductEnvelope> = serde_json::from_slice(&std::fs::read(
+            std::env::var("EEW_WATCH_QUIET_SITE_INPUT")?,
+        )?)?;
+        let projected = Projected::from_envelopes(&products);
+        let [preview] = projected.site_policy_previews() else {
+            return Err("expected one recorded policy preview".into());
+        };
+        let selected = OpaqueId::new("site_id", std::env::var("EEW_WATCH_QUIET_SITE_ID")?)?;
+        let policy = &preview.product.payload;
+        let at = ProtocolTimestamp::from_utc(eew_domain::UtcTimestamp::from_unix_nanos(
+            policy.evaluated_unix_nanos,
+        )?);
+        let mut backend = BackendView {
+            connection: Connection::Compatible,
+            mode: Some(BackendMode::ArchiveReplay),
+            clock: Some(ClockState {
+                state: ClockRunState::Paused,
+                observed_at_utc: at,
+                data_time_utc: Some(at),
+                replay_position_ns: Some(policy.evaluated_replay_nanos),
+                clock_uncertainty_ns: 0,
+                rate: Rate::ORIGINAL,
+            }),
+            products: products.into(),
+            ..Default::default()
+        };
+        let current = watch_card_text(root.path(), backend.clone(), Some(&selected), false);
+        assert!(
+            current.contains("Site evaluated below threshold"),
+            "{current}"
+        );
+        assert!(
+            current.contains("Selected site · recorded policy preview"),
+            "{current}"
+        );
+        let unselected = watch_card_text(root.path(), backend.clone(), None, false);
+        assert!(
+            unselected.contains("No active monitored site selected"),
+            "{unselected}"
+        );
+        let stalled = watch_card_text(root.path(), backend.clone(), Some(&selected), true);
+        assert!(stalled.contains("Alert status unavailable"), "{stalled}");
+        backend.clock = None;
+        let incoherent = watch_card_text(root.path(), backend, Some(&selected), false);
+        assert!(
+            incoherent.contains("Policy preview is outside the current replay cut"),
+            "{incoherent}"
+        );
+        for text in [&unselected, &stalled, &incoherent] {
+            assert!(!text.contains("Site evaluated below threshold"), "{text}");
+        }
+        Ok(())
     }
 }
