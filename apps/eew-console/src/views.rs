@@ -2040,9 +2040,11 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
                 ui,
                 "Extent",
                 &format!(
-                    "{} \u{2013} {}",
+                    "{} to {} latitude · {} to {} longitude",
                     format::coordinate(grid.min_latitude_deg()),
-                    format::coordinate(grid.max_latitude_deg())
+                    format::coordinate(grid.max_latitude_deg()),
+                    format::coordinate(grid.min_longitude_deg()),
+                    format::coordinate(grid.max_longitude_deg())
                 ),
             );
         }

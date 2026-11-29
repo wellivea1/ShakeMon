@@ -156,12 +156,13 @@ impl Observations {
             "Reporting stations",
             &self.data.stations.len().to_string(),
         );
-        ui.label("Inspect a station");
+        let code_label = ui.label("Inspect a station");
         ui.add(
             egui::TextEdit::singleline(selected)
                 .char_limit(7)
                 .hint_text("Click a point or enter its station code"),
-        );
+        )
+        .labelled_by(code_label.id);
         if let Some(s) = self.data.stations.iter().find(|s| s.code == *selected) {
             station_name_font(ui.ctx());
             ui.label(&s.name);

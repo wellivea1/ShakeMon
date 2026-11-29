@@ -71,6 +71,10 @@ pub(super) fn short_channel(source: &str) -> String {
 fn axis(source: &str) -> char {
     short_channel(source).chars().last().unwrap_or('?')
 }
+pub(super) fn sort_channels(channels: &mut [String]) {
+    channels
+        .sort_by_cached_key(|source| (identity(source).0, channel_order(source).0, source.clone()));
+}
 fn channel_order(source: &str) -> (u8, &str) {
     (
         match axis(source) {
@@ -210,6 +214,7 @@ pub(super) fn coverage(station: &Station, projected: &Projected, time: Option<i6
 pub(super) struct Array {
     pub ready: bool,
     pub station: Option<String>,
+    instrument_record: Option<String>,
     observations: bool,
     filter: String,
     axis: Option<char>,
@@ -221,8 +226,15 @@ pub(super) struct Array {
     live_window: Option<(Instant, (i64, i64))>,
 }
 impl Array {
+    pub(super) fn set_inspection_time(&mut self, time: Option<i64>) {
+        self.local_time = time;
+    }
+    pub(super) fn clear_cursor(&mut self) {
+        self.local_time = None;
+    }
     pub(super) fn reset_session(&mut self) {
         self.station = None;
+        self.instrument_record = None;
         self.ready = false;
         self.local_time = None;
         self.range_anchor = None;
@@ -244,18 +256,31 @@ pub(super) fn admit_traces(
     if console.projected.is_live_shadow() && !console.backend.waveform_viewport_supported {
         return;
     }
+    if let Some((since, prior)) = console.array.live_window
+        && console
+            .projected
+            .development_station_health()
+            .is_some_and(|h| {
+                h.channels
+                    .iter()
+                    .any(|c| c.sample_end_utc.unix_nanos() > prior.1)
+            })
+    {
+        ctx.request_repaint_after(Duration::from_millis(500).saturating_sub(since.elapsed()));
+    }
     if console.requests.viewports(
         &console.client,
         &console.backend,
         sources,
         window,
         crate::nanos_points(width.clamp(96., 1600.)),
-        |source| {
+        |source, points| {
             console.projected.viewport(source).is_some_and(|v| {
                 (
                     v.requested_start_unix_nanos,
                     v.requested_end_exclusive_unix_nanos,
                 ) == window
+                    && v.envelope_bin_count.is_none_or(|n| n >= points)
             })
         },
     ) {
@@ -385,14 +410,21 @@ pub(super) fn hatch(p: &egui::Painter, rect: Rect, dark: bool) {
         x += 8.;
     }
 }
-fn amplitude(value: f64) -> String {
+pub(super) fn amplitude(value: f64) -> String {
     let abs = value.abs();
     if abs >= 1_000_000. {
         format!("{:.2}M", value / 1_000_000.)
     } else if abs >= 10_000. {
         format!("{:.1}k", value / 1000.)
-    } else {
+    } else if value.fract() == 0. || abs >= 1000. {
         format!("{value:.0}")
+    } else if abs < 0.001 {
+        format!("{value:.2e}")
+    } else {
+        format!("{value:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
     }
 }
 
@@ -418,6 +450,7 @@ pub(super) fn trace(
     if !ui.is_rect_visible(rect) {
         return None;
     }
+
     let dark = ui.visuals().dark_mode;
     let secondary = crate::theme::paint(eew_viz::tokens::neutral::TEXT_SECONDARY);
     let p = ui.painter_at(rect);
@@ -511,26 +544,29 @@ pub(super) fn trace(
                     flush(&mut run);
                 }
                 Reduction::MinMaxEnvelope => {
+                    let mut mesh = egui::Mesh::default();
                     for (i, column) in columns.iter().enumerate() {
                         if let Some((lo, hi)) = column {
-                            let px = rect.left() + (i as f32 + 0.5) * step;
+                            let left = rect.left() + i as f32 * step;
                             let top = y(*hi);
                             let bottom = y(*lo);
-                            p.rect_filled(
+                            let extra =
+                                ((1.5 / ui.ctx().pixels_per_point()) - (bottom - top)).max(0.) / 2.;
+                            mesh.add_colored_rect(
                                 Rect::from_min_max(
-                                    pos2(px - step * 0.5, top),
-                                    pos2(px + step * 0.5, bottom.max(top + 1.)),
+                                    pos2(left, top - extra),
+                                    pos2(left + step, bottom + extra),
                                 ),
-                                0.,
                                 colour,
                             );
                         }
                     }
+                    p.add(egui::Shape::mesh(mesh));
                 }
             }
             if let Some(header) = header.filter(|r| r.width() > 82.) {
                 let label = format!(
-                    "{} … {} {}",
+                    "{} – {} {}",
                     amplitude(range.0),
                     amplitude(range.1),
                     v.units.as_deref().unwrap_or("units unknown")
@@ -572,6 +608,36 @@ pub(super) fn trace(
             ),
         );
     }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            1.,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+        let key = ui.input_mut(|i| {
+            for (key, step) in [
+                (egui::Key::ArrowLeft, -1),
+                (egui::Key::ArrowRight, 1),
+                (egui::Key::Enter, 0),
+                (egui::Key::Space, 0),
+            ] {
+                if i.consume_key(egui::Modifiers::NONE, key) {
+                    return Some(step);
+                }
+            }
+            None
+        });
+        if let Some(step) = key {
+            let delta = b.saturating_sub(a);
+            return Some(
+                cursor
+                    .unwrap_or(a.saturating_add(delta / 2))
+                    .saturating_add(i64::from(step) * (delta / 100).max(1))
+                    .clamp(a, b - 1),
+            );
+        }
+    }
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Other,
@@ -603,35 +669,64 @@ pub(super) fn trace(
     None
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Normalized horizontal coordinates map to bounded pixel columns."
-)]
 fn sample_columns(v: &WaveformViewport, a: i64, b: i64, count: usize) -> Vec<Option<(f64, f64)>> {
-    let mut cols = vec![None; count];
-    let mut add = |t: i64, lo: f64, hi: f64| {
-        if t < a || t >= b || !lo.is_finite() || !hi.is_finite() {
+    let mut columns = vec![None; count];
+    let span = i128::from(b) - i128::from(a);
+    if span <= 0 || count == 0 {
+        return columns;
+    }
+    let pixels = i128::try_from(count).unwrap_or(i128::MAX);
+    let mut add = |start: i64, end: i64, low: f64, high: f64| {
+        let left = start.max(a);
+        let right = end.min(b);
+        if left >= right || !low.is_finite() || !high.is_finite() {
             return;
         }
-        let index = ((fraction(t, a, b) * count as f32) as usize).min(count - 1);
-        let (min, max) = cols[index].unwrap_or((lo, hi));
-        cols[index] = Some((f64::min(min, lo), f64::max(max, hi)));
+        let px = |t: i64| (i128::from(t) - i128::from(a)) * pixels;
+        let first = usize::try_from(px(left) / span).unwrap_or(count);
+        let after = usize::try_from((px(right) + span - 1) / span)
+            .unwrap_or(count)
+            .min(count);
+        for slot in &mut columns[first.min(after)..after] {
+            let (lo, hi) = slot.unwrap_or((low, high));
+            *slot = Some((f64::min(lo, low), f64::max(hi, high)));
+        }
     };
     match v.reduction {
+        Reduction::ExactSamples => {
+            waveform_view::exact_samples(v, |t, value, _| add(t, t.saturating_add(1), value, value))
+        }
         Reduction::MinMaxEnvelope => {
-            for c in &v.columns {
-                if c.sample_count > 0 {
-                    add(c.start_unix_nanos, c.minimum, c.maximum);
+            for column in &v.columns {
+                if column.sample_count == 0 {
+                    continue;
                 }
+                let (start, end) = v.envelope_interval(column).unwrap_or((
+                    column.start_unix_nanos,
+                    column.start_unix_nanos.saturating_add(1),
+                ));
+                let mut next = start.max(v.returned_start_unix_nanos);
+                let end = end.min(v.returned_end_exclusive_unix_nanos);
+                let first = v
+                    .gaps
+                    .partition_point(|g| g.end_exclusive_unix_nanos <= next);
+                for gap in v.gaps[first..]
+                    .iter()
+                    .take_while(|g| g.start_unix_nanos < end)
+                {
+                    add(
+                        next,
+                        end.min(gap.start_unix_nanos),
+                        column.minimum,
+                        column.maximum,
+                    );
+                    next = next.max(gap.end_exclusive_unix_nanos);
+                }
+                add(next, end, column.minimum, column.maximum);
             }
         }
-        Reduction::ExactSamples => {
-            waveform_view::exact_samples(v, |t, value, _| add(t, value, value))
-        }
     }
-    cols
+    columns
 }
 
 #[expect(
@@ -694,6 +789,28 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
     }
     console.array.page = console.array.page.min(stations.len().saturating_sub(1)) / n * n;
     ui.horizontal_wrapped(|ui| {
+        if !wide {
+            ui.menu_button("Stations", |ui| {
+                ui.set_min_width(150.);
+                egui::ScrollArea::vertical()
+                    .max_height(210.)
+                    .show(ui, |ui| {
+                        for (i, s) in stations.iter().enumerate() {
+                            if ui
+                                .selectable_label(
+                                    console.array.station.as_ref() == Some(&s.key),
+                                    &s.key,
+                                )
+                                .clicked()
+                            {
+                                console.array.station = Some(s.key.clone());
+                                console.array.page = i / n * n;
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+        }
         if wide
             && ui
                 .selectable_label(!console.array.list_hidden, "Station list")
@@ -702,7 +819,7 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
             console.array.list_hidden = !console.array.list_hidden;
         }
         ui.strong("Component comparison");
-        egui::ComboBox::from_id_salt("array component")
+        let selector = egui::ComboBox::from_id_salt("array component")
             .selected_text(
                 console
                     .array
@@ -719,7 +836,11 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
                     ui.selectable_value(&mut console.array.axis, Some(c), c.to_string());
                 }
             });
-        egui::ComboBox::from_id_salt("array span")
+        ui.ctx()
+            .accesskit_node_builder(selector.response.id, |node| {
+                node.set_label("Station array component")
+            });
+        let selector = egui::ComboBox::from_id_salt("array span")
             .selected_text(match console.array.span_seconds {
                 Some(10) => "10 s",
                 Some(60) => "60 s",
@@ -739,6 +860,10 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
                         console.array.live_window = None;
                     }
                 }
+            });
+        ui.ctx()
+            .accesskit_node_builder(selector.response.id, |node| {
+                node.set_label("Station array time window")
             });
         if stations.len() > n {
             if ui
@@ -792,6 +917,19 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
             .is_live_shadow()
             .then(|| window.map(|r| r.1 - 1))
             .flatten()
+    });
+    egui::TopBottomPanel::bottom("array time basis").show_inside(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(t) = console.array.local_time {
+                ui.monospace(format!("Inspection · {} UTC", time_label(t)));
+                if ui.small_button("Follow data time").clicked() {
+                    console.array.local_time = None;
+                }
+            } else if let Some(t) = cursor {
+                ui.monospace(format!("{} UTC", time_label(t)));
+            }
+            ui.weak("Sample time · raw counts · independent channel scales");
+        });
     });
     let axis_filter = console.array.axis;
     let rows = visible
@@ -871,11 +1009,28 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
                                                         coverage(
                                                             station,
                                                             &console.projected,
-                                                            cursor,
+                                                            station_sample_time(
+                                                                station,
+                                                                &console.projected,
+                                                                cursor,
+                                                            ),
                                                         ),
                                                         false,
-                                                        false,
+                                                        stale_receipt(
+                                                            console,
+                                                            station,
+                                                            now,
+                                                            ui.ctx(),
+                                                        ),
                                                         console.operator.dark,
+                                                    );
+                                                }
+                                                if hit.has_focus() {
+                                                    ui.painter().rect_stroke(
+                                                        r,
+                                                        1.,
+                                                        ui.visuals().selection.stroke,
+                                                        egui::StrokeKind::Inside,
                                                     );
                                                 }
                                                 hit.widget_info(|| {
@@ -956,21 +1111,6 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
                 }
             })
         });
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        ui.weak("Sample time · UTC    Raw counts · independent channel scales");
-        if let Some(t) = cursor {
-            ui.monospace(time_label(t));
-        }
-    });
-    if let Some(t) = console.array.local_time {
-        ui.horizontal(|ui| {
-            ui.monospace(format!("Inspection cursor · {} UTC", time_label(t)));
-            if ui.small_button("Follow data time").clicked() {
-                console.array.local_time = None;
-            }
-        });
-    }
 }
 fn locator_transform(
     point: GeoPoint,
@@ -1004,6 +1144,117 @@ fn locate(console: &mut Console, station: &Station) {
     }
 }
 
+/// Opens the original instrument identity regardless of map zoom and hit-test order.
+pub(super) fn inspect_instrument(console: &mut Console, station: &Station) {
+    console.array.instrument_record = Some(station.key.clone());
+    console.array.observations = false;
+    console.array.station = Some(station.key.clone());
+    console.operator.station = None;
+    console.inspector_visible = false;
+    console.view = View::Stations;
+}
+
+fn instrument_record(console: &mut Console, ui: &mut Ui, station: &Station) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.heading(&station.key);
+        if ui.small_button("Close record").clicked() {
+            console.array.instrument_record = None;
+        }
+    });
+    if let Some(p) = station.location {
+        ui.monospace(format!(
+            "{:.5}°, {:.5}°",
+            p.latitude_deg(),
+            p.longitude_deg()
+        ));
+    } else {
+        ui.weak("Admitted position unavailable");
+    }
+    if !station.channels.is_empty() {
+        if let Some(span) = window(console, Instant::now()) {
+            admit_traces(
+                console,
+                &station.channels,
+                ui.available_width().min(640.),
+                span,
+                ui.ctx(),
+            );
+        }
+        ui.add_space(4.);
+        for source in &station.channels {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(RichText::new(source).monospace())
+                    .on_hover_text("Open channel waveform")
+                    .clicked()
+                {
+                    console.selected_channel = Some(source.clone());
+                    console.live_waveform.select(source);
+                    console.reveal_waveform_channel = true;
+                    console.view = View::Waveforms;
+                }
+                if let Some(v) = raw_view(&console.projected, source) {
+                    ui.weak(format!(
+                        "{} Hz · {} · {}–{} UTC",
+                        v.sample_rate_hz,
+                        v.units.as_deref().unwrap_or("units unknown"),
+                        time_label(v.returned_start_unix_nanos),
+                        time_label(v.returned_end_exclusive_unix_nanos)
+                    ));
+                } else {
+                    ui.weak("No returned waveform");
+                }
+            });
+        }
+    }
+    let mut has_motion = false;
+    for rec in console.projected.station_motion() {
+        if rec
+            .payload
+            .inputs
+            .iter()
+            .any(|source| station.channels.contains(&source.canonical_source))
+        {
+            has_motion = true;
+            if ui
+                .button(format!("Inspect motion · {}", rec.product_id))
+                .clicked()
+            {
+                console.selected_motion = Some(rec.product_id.clone());
+                console.selected_station_observation = None;
+                console.inspector_visible = true;
+                console.tab = crate::SideTab::Inspect;
+            }
+        }
+    }
+    for obs in console.projected.stations().iter().filter(|obs| {
+        obs.station_id == station.name
+            && station.location.is_some_and(|p| {
+                p.latitude_deg() == obs.location.latitude_deg()
+                    && p.longitude_deg() == obs.location.longitude_deg()
+            })
+    }) {
+        has_motion = true;
+        if ui
+            .button(format!(
+                "Inspect {} · {:.2} {}",
+                obs.measure, obs.value, obs.units
+            ))
+            .clicked()
+        {
+            console.selected_station_observation = Some(obs.observation_id.clone());
+            console.selected_motion = None;
+            console.view = View::Map;
+            console.inspector_visible = true;
+            console.tab = crate::SideTab::Inspect;
+        }
+    }
+    if !has_motion {
+        ui.weak("No published motion observation for this instrument.");
+    }
+}
+
 /// Returns true when the original observation ledger is selected.
 pub(super) fn inventory(console: &mut Console, ui: &mut Ui) -> bool {
     ui.horizontal_wrapped(|ui| {
@@ -1033,6 +1284,14 @@ pub(super) fn inventory(console: &mut Console, ui: &mut Ui) -> bool {
         }
         return false;
     }
+    let visible: Vec<_> = list
+        .iter()
+        .filter(|s| s.key.to_lowercase().contains(&filter))
+        .collect();
+    if visible.is_empty() {
+        ui.weak("No instruments match this filter.");
+        return false;
+    }
     egui::ScrollArea::horizontal()
         .id_salt("station inventory")
         .show(ui, |ui| {
@@ -1051,11 +1310,16 @@ pub(super) fn inventory(console: &mut Console, ui: &mut Ui) -> bool {
                         ui.strong(label);
                     }
                     ui.end_row();
-                    for station in list
-                        .iter()
-                        .filter(|s| s.key.to_lowercase().contains(&filter))
-                    {
-                        ui.monospace(&station.key);
+                    for station in &visible {
+                        if ui
+                            .selectable_label(
+                                console.array.instrument_record.as_ref() == Some(&station.key),
+                                RichText::new(&station.key).monospace(),
+                            )
+                            .clicked()
+                        {
+                            console.array.instrument_record = Some(station.key.clone());
+                        }
                         ui.label(if station.channels.is_empty() {
                             "Unavailable".into()
                         } else {
@@ -1070,7 +1334,11 @@ pub(super) fn inventory(console: &mut Console, ui: &mut Ui) -> bool {
                             || "Unavailable".into(),
                             |p| format!("{:.3}°, {:.3}°", p.latitude_deg(), p.longitude_deg()),
                         ));
-                        let label = match coverage(station, &console.projected, time) {
+                        let label = match coverage(
+                            station,
+                            &console.projected,
+                            station_sample_time(station, &console.projected, time),
+                        ) {
                             Coverage::Available => "Samples present",
                             Coverage::Partial => "Partial",
                             Coverage::Gap => "Gap",
@@ -1096,6 +1364,13 @@ pub(super) fn inventory(console: &mut Console, ui: &mut Ui) -> bool {
                     }
                 });
         });
+    if let Some(key) = console.array.instrument_record.clone() {
+        if let Some(station) = list.iter().find(|s| s.key == key) {
+            instrument_record(console, ui, station);
+        } else {
+            ui.weak(format!("{key} · instrument unavailable in this cut"));
+        }
+    }
     false
 }
 
@@ -1140,23 +1415,30 @@ pub(super) fn dock(console: &mut Console, ui: &mut Ui, beside: bool) {
         );
     }
     let count = sources.len();
-    let height = (if beside {
-        ui.available_height() / count as f32
-    } else {
-        ui.available_height()
-    } - 30.)
-        .clamp(24., 230.);
+    let available = ui.available_height();
+    let clock_height = if span.is_some() { 20. } else { 0. };
+    let height = ((available - clock_height) / if beside { count as f32 } else { 1. } - 36.)
+        .clamp(22., 230.);
     let mut lane = |ui: &mut Ui, s: &Station, source: &str| {
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(console.operator.station.as_ref() == Some(&s.key), &s.key)
-                .clicked()
-            {
-                console.operator.station = Some(s.key.clone());
-                console.array.station = Some(s.key.clone());
-            }
-            ui.label(RichText::new(short_channel(source)).size(11.).weak());
-        });
+        let right = ui.max_rect().right();
+        let header = ui
+            .horizontal(|ui| {
+                if ui
+                    .selectable_label(console.operator.station.as_ref() == Some(&s.key), &s.name)
+                    .on_hover_text(&s.key)
+                    .clicked()
+                {
+                    console.operator.station = Some(s.key.clone());
+                    console.array.station = Some(s.key.clone());
+                }
+                ui.label(RichText::new(short_channel(source)).size(11.).weak());
+            })
+            .response
+            .rect;
+        let range = Rect::from_min_max(
+            pos2(header.right() + 6., header.top()),
+            pos2(right, header.bottom()),
+        );
         if let Some(t) = trace(
             ui,
             source,
@@ -1164,18 +1446,31 @@ pub(super) fn dock(console: &mut Console, ui: &mut Ui, beside: bool) {
             span,
             time,
             height,
-            None,
+            Some(range),
         ) {
             console.array.local_time = Some(t);
             console.array.station = Some(s.key.clone());
             console.view = View::Array;
         }
     };
+    if let Some((a, b)) = span {
+        ui.small(format!(
+            "{}–{} UTC · raw counts",
+            time_label(a),
+            time_label(b)
+        ));
+    }
     if beside {
-        for (s, source) in visible.iter().zip(&sources) {
-            lane(ui, s, source);
-            ui.separator();
-        }
+        egui::ScrollArea::vertical()
+            .id_salt("beside traces")
+            .max_height((available - clock_height).max(28.))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (s, source) in visible.iter().zip(&sources) {
+                    lane(ui, s, source);
+                    ui.separator();
+                }
+            });
     } else {
         ui.columns(count, |cols| {
             for ((ui, s), source) in cols.iter_mut().zip(visible).zip(&sources) {
@@ -1185,6 +1480,43 @@ pub(super) fn dock(console: &mut Console, ui: &mut Ui, beside: bool) {
     }
 }
 
+fn newest_recorded_sample(v: &WaveformViewport, record_start: i64, record_end: i64) -> Option<i64> {
+    let sample = v.returned_end_exclusive_unix_nanos.checked_sub(1)?;
+    (v.input_sample_count > 0 && record_start <= sample && sample < record_end).then_some(sample)
+}
+pub(super) fn station_sample_time(
+    station: &Station,
+    p: &Projected,
+    replay: Option<i64>,
+) -> Option<i64> {
+    if !p.is_live_shadow() {
+        return replay;
+    }
+    p.development_station_health()?
+        .channels
+        .iter()
+        .filter(|ch| station.channels.contains(&ch.canonical_source))
+        .filter_map(|ch| {
+            newest_recorded_sample(
+                raw_view(p, &ch.canonical_source)?,
+                ch.sample_start_utc.unix_nanos(),
+                ch.sample_end_utc.unix_nanos(),
+            )
+        })
+        .max()
+}
+pub(super) fn stale_receipt(
+    console: &Console,
+    station: &Station,
+    now: Instant,
+    ctx: &egui::Context,
+) -> bool {
+    console.projected.is_live_shadow()
+        && station
+            .channels
+            .iter()
+            .any(|source| live_label(console, source, now, ctx) != "Latest receipt")
+}
 pub(super) fn live_label(
     console: &Console,
     source: &str,
@@ -1235,11 +1567,21 @@ mod tests {
             representation:eew_backend::Representation::RawCounts,reduction:Reduction::ExactSamples,
             requested_start_unix_nanos:0,requested_end_exclusive_unix_nanos:10_000_000_000,
             returned_start_unix_nanos:0,returned_end_exclusive_unix_nanos:10_000_000_000,
-            sample_rate_hz:1.,input_sample_count:4,output_point_count:4,units:Some("counts".into()),
+            sample_rate_hz:1.,input_sample_count:4,output_point_count:4,envelope_bin_count:None,units:Some("counts".into()),
             samples:vec![1.,2.,80.,100.],columns:vec![],
             gaps:serde_json::from_value(serde_json::json!([{"start_unix_nanos":2000000000i64,"end_exclusive_unix_nanos":8000000000i64}])).unwrap(),
             reduction_method:"exact".into(),
         }
+    }
+    #[test]
+    fn live_station_coverage_uses_an_observed_sample_inside_the_latest_record() {
+        let mut v = exact();
+        v.returned_end_exclusive_unix_nanos = 9_000_000_001;
+        assert_eq!(
+            newest_recorded_sample(&v, 8_000_000_000, 10_000_000_000),
+            Some(9_000_000_000)
+        );
+        assert!(newest_recorded_sample(&v, 10_000_000_000, 12_000_000_000).is_none());
     }
     #[test]
     fn preview_uses_original_times_after_a_sample_gap() {
@@ -1252,6 +1594,39 @@ mod tests {
         assert_eq!(known_sample(&v, 2_000_000_000), Some(false));
         assert_eq!(known_sample(&v, 8_000_000_000), Some(true));
         assert_eq!(known_sample(&v, 10_000_000_000), None);
+    }
+    #[test]
+    fn reduced_quiet_bins_keep_their_original_time_support_and_break_at_true_gaps() {
+        let mut v = exact();
+        v.reduction = Reduction::MinMaxEnvelope;
+        v.samples.clear();
+        v.envelope_bin_count = Some(2);
+        v.columns = vec![
+            eew_backend::EnvelopeColumn {
+                start_unix_nanos: 0,
+                minimum: 2.,
+                maximum: 2.,
+                sample_count: 2,
+            },
+            eew_backend::EnvelopeColumn {
+                start_unix_nanos: 5_000_000_000,
+                minimum: 3.,
+                maximum: 3.,
+                sample_count: 2,
+            },
+        ];
+        for width in [10, 100, 640] {
+            let cols = sample_columns(&v, 0, 10_000_000_000, width);
+            assert!(cols[..width / 5].iter().all(|v| *v == Some((2., 2.))));
+            assert!(cols[width / 5..4 * width / 5].iter().all(Option::is_none));
+            assert!(cols[4 * width / 5..].iter().all(|v| *v == Some((3., 3.))));
+        }
+        let mut old = serde_json::to_value(&v).expect("viewport");
+        old.as_object_mut()
+            .expect("object")
+            .remove("envelope_bin_count");
+        let old: WaveformViewport = serde_json::from_value(old).expect("old viewport");
+        assert!(old.envelope_interval(&old.columns[0]).is_none());
     }
     #[test]
     fn instruments_preserve_network_location_family_and_original_axes() {

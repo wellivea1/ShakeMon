@@ -61,6 +61,7 @@ pub(super) struct Workspace {
     pub current_capture: bool,
     recording_path: String,
     pub focus_trace: bool,
+    pub capture_alert_update: bool,
 }
 impl Workspace {
     pub(super) fn dismiss(&mut self) {
@@ -252,10 +253,14 @@ fn summary(
         return Summary {
             title: "Local decision preview".into(),
             detail: match expiry {
-                Some(time) => format!("Revision {} · expiry {time}", presentation.revision),
+                Some(time) => format!(
+                    "Revision {} · {} · expiry {time}",
+                    presentation.revision, presentation.producer.component
+                ),
                 None => format!(
-                    "Revision {} · {}",
+                    "Revision {} · {} · {}",
                     presentation.revision,
+                    presentation.producer.component,
                     presentation.level.label()
                 ),
             }
@@ -266,7 +271,11 @@ fn summary(
     if let Some(terminal) = legacy_terminal(backend) {
         return Summary {
             title: format!("{:?} decision preview", terminal.lifecycle).into(),
-            detail: format!("Revision {}", terminal.revision).into(),
+            detail: format!(
+                "Revision {} · {}",
+                terminal.revision, terminal.producer.component
+            )
+            .into(),
             attention: false,
         };
     }
@@ -356,6 +365,14 @@ fn alert_face(
     clicked
 }
 pub(super) fn alerts_workspace(c: &mut Console, ui: &mut Ui) {
+    if std::mem::take(&mut c.operator.capture_alert_update) {
+        let pages = ui.make_persistent_id("alert pages");
+        let state = ui.make_persistent_id("alert example");
+        ui.data_mut(|d| {
+            d.insert_temp(pages, 2usize);
+            d.insert_temp(state, 2usize);
+        });
+    }
     match theme::tabs(
         ui,
         "alert pages",
@@ -496,6 +513,9 @@ impl Console {
         )
     }
     pub(super) fn reconcile_workspace(&mut self) {
+        if !self.backend.connection.is_current() {
+            return;
+        }
         let scope = (
             self.backend.service_instance_id.clone(),
             self.backend.stream_epoch.clone(),
@@ -510,6 +530,19 @@ impl Console {
             self.operator.hover = None;
             self.operator.withdrawal = None;
             self.array.reset_session();
+            self.pinned = None;
+            self.field_pinned = None;
+            self.selected_field = None;
+            self.selected_motion = None;
+            self.selected_station_observation = None;
+            self.selected_jma_station.clear();
+            self.selected_channel = None;
+            self.operator.focus_trace = false;
+            self.reveal_waveform_channel = false;
+            self.map_camera = None;
+            self.map_camera_error = None;
+            self.map_interactions = Default::default();
+            self.live_waveform = Default::default();
         }
     }
     pub(super) fn command_strip(&mut self, ctx: &egui::Context, stale: bool) {
@@ -643,6 +676,7 @@ impl Console {
         self.operator.card_rect = Some(area.response.rect);
         if self.operator.watch_science
             && !self.operator.details
+            && self.has_scalar_data()
             && (self.operator.intensity || self.projected.map_field_info(self.measure).is_some())
         {
             let (corner, offset) = if viewport.width() > 850. {
@@ -694,7 +728,7 @@ impl Console {
                                     "Published event and shaking layers",
                                 );
                                 ui.checkbox(&mut self.operator.dark, "Night palette");
-                                if self.operator.watch_science {
+                                if self.operator.watch_science && self.has_scalar_data() {
                                     self.choose_measure(ui);
                                     self.field_key(ui);
                                 }
@@ -727,6 +761,16 @@ impl Console {
         }
     }
 
+    pub(super) fn has_scalar_data(&self) -> bool {
+        self.projected
+            .map_field_info(eew_viz::ramp::Measure::Pga)
+            .is_some()
+            || self
+                .projected
+                .map_field_info(eew_viz::ramp::Measure::Pgv)
+                .is_some()
+            || !self.projected.source_intensities().is_empty()
+    }
     pub(super) fn choose_measure(&mut self, ui: &mut Ui) {
         use eew_viz::ramp::Measure::{Pga, Pgv};
         let label = match (self.operator.intensity, self.measure) {
@@ -735,7 +779,7 @@ impl Console {
             (true, Pga) => "MMI · PGA",
             (true, Pgv) => "MMI · PGV",
         };
-        egui::ComboBox::from_id_salt("map display measure")
+        let selector = egui::ComboBox::from_id_salt("map display measure")
             .selected_text(label)
             .width(96.)
             .show_ui(ui, |ui| {
@@ -753,6 +797,10 @@ impl Console {
                         self.operator.intensity = i;
                     }
                 }
+            });
+        ui.ctx()
+            .accesskit_node_builder(selector.response.id, |node| {
+                node.set_label("Displayed shaking measure")
             });
     }
     pub(super) fn field_key(&self, ui: &mut Ui) {
@@ -777,7 +825,7 @@ impl Console {
                                 Align2::CENTER_CENTER,
                                 label,
                                 FontId::monospace(9.5),
-                                Color32::BLACK,
+                                theme::composited_ink(blend, colour, alpha),
                             );
                             resp.on_hover_text(format!("Modified Mercalli class {label}"));
                         }
@@ -814,18 +862,24 @@ impl Console {
             .resizable(true)
             .default_width(395.)
             .show(ctx, |ui| {
-                ui.label("Session descriptor");
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut self.operator.recording_path)
-                        .id_salt("recording descriptor")
-                        .hint_text("Paste or drop a session JSON file")
-                        .desired_width(f32::INFINITY),
-                );
+                let path_label = ui.label("Session descriptor");
+                let input = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.operator.recording_path)
+                            .id_salt("recording descriptor")
+                            .hint_text("Paste or drop a session JSON file")
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(path_label.id);
                 let supported = self.backend.can_open_replay();
                 if !supported {
                     ui.label("Archive opening is unavailable for this connection.");
                 }
+                if !self.backend.connection.is_current() {
+                    ui.weak("Connect to the service to open a recording.");
+                }
                 let valid = supported
+                    && self.backend.connection.is_current()
                     && !self.operator.recording_path.trim().is_empty()
                     && self.operator.recording_path.len() <= ARCHIVE_PATH_BYTE_LIMIT
                     && !self.requests.opening_session();
@@ -952,37 +1006,74 @@ impl Console {
         if let Some(sc) = &scientific {
             paint::paint_scene(&p, sc.marks());
             if self.layers.is_on(Layer::Source) {
-                for source in self.projected.source_estimates() {
-                    if let Some(loc) = source.geometry.hypocenter() {
-                        paint::source_target(&p, screen(tx, loc));
+                let sources = self
+                    .projected
+                    .source_revisions()
+                    .iter()
+                    .map(|s| &s.geometry)
+                    .chain(
+                        self.projected
+                            .source_estimates()
+                            .iter()
+                            .map(|s| &s.geometry),
+                    );
+                for geometry in sources {
+                    match geometry {
+                        eew_products::source::SourceGeometry::ExternalReviewedSource {
+                            hypocenter,
+                            provider,
+                        } => {
+                            let duplicate = self.projected.catalogue_map_origin().is_some_and(
+                                |(authority, point)| authority == provider && point == hypocenter,
+                            );
+                            if !duplicate {
+                                reserved.extend(paint::catalogue_origin(
+                                    &p,
+                                    tx.project_point(hypocenter),
+                                    provider,
+                                ));
+                            }
+                        }
+                        other => {
+                            if let Some(loc) = other.hypocenter() {
+                                paint::source_target(&p, screen(tx, loc));
+                            }
+                        }
                     }
                 }
             }
             if show_stations {
-                let observed = self.projected.stations().iter().map(|s| s.location).chain(
-                    self.projected.station_motion().iter().filter_map(|s| {
-                        let measurement = match self.measure {
-                            eew_viz::ramp::Measure::Pga => &s.payload.pga,
-                            eew_viz::ramp::Measure::Pgv => &s.payload.pgv,
-                        };
-                        measurement.peaks.as_ref().and(s.payload.location)
-                    }),
-                );
-                for loc in observed {
-                    let mark = screen(tx, &loc) + vec2(-8., 5.);
-                    if frame.contains(mark) {
-                        let r = Rect::from_center_size(mark, vec2(6., 6.));
-                        p.rect_filled(r, 0., Color32::from_rgb(48, 87, 72));
-                        p.rect_stroke(
-                            r.expand(0.7),
-                            0.,
-                            Stroke::new(1.2_f32, Color32::from_rgb(238, 239, 219)),
-                            egui::StrokeKind::Middle,
-                        );
+                let observed = self.projected.stations().iter().map(|s| {
+                    (
+                        s.location,
+                        true,
+                        s.clipped,
+                        self.selected_station_observation.as_deref()
+                            == Some(s.observation_id.as_str()),
+                    )
+                });
+                let measured = self.projected.station_motion().iter().filter_map(|s| {
+                    let reading = match self.measure {
+                        eew_viz::ramp::Measure::Pga => &s.payload.pga,
+                        eew_viz::ramp::Measure::Pgv => &s.payload.pgv,
+                    };
+                    Some((
+                        s.payload.location?,
+                        reading.peaks.is_some(),
+                        s.payload.clipped == Some(true),
+                        self.selected_motion.as_ref() == Some(&s.product_id),
+                    ))
+                });
+                for (loc, available, clipped, selected) in observed.chain(measured) {
+                    let at = screen(tx, &loc) + vec2(-9., 6.);
+                    if frame.contains(at) {
+                        paint::station_motion_mark(&p, at, available, clipped, selected);
                     }
                 }
             }
-            if let Some((authority, point)) = self.projected.catalogue_map_origin() {
+            if self.layers.is_on(Layer::Source)
+                && let Some((authority, point)) = self.projected.catalogue_map_origin()
+            {
                 reserved.extend(paint::catalogue_origin(
                     &p,
                     tx.project_point(point),
@@ -1037,22 +1128,8 @@ impl Console {
         });
         for (s, at) in &points {
             let chosen = self.operator.station.as_ref() == Some(&s.key);
-            let live = self.projected.is_live_shadow();
-            let sample_time = if live {
-                self.projected.development_station_health().and_then(|h| {
-                    h.channels
-                        .iter()
-                        .filter(|c| s.channels.contains(&c.canonical_source))
-                        .map(|c| c.sample_end_utc.unix_nanos() - 1)
-                        .max()
-                })
-            } else {
-                cursor
-            };
-            let stale = live
-                && s.channels.iter().any(|source| {
-                    station_array::live_label(self, source, now, ui.ctx()) != "Latest receipt"
-                });
+            let sample_time = station_array::station_sample_time(s, &self.projected, cursor);
+            let stale = station_array::stale_receipt(self, s, now, ui.ctx());
             symbol(
                 &p,
                 *at,
@@ -1301,11 +1378,7 @@ impl Console {
                                     self.view = View::Waveforms;
                                 }
                                 if ui.small_button("Inspect").clicked() {
-                                    self.view = View::Map;
-                                    self.choose_map_point(Point::new(at.x, at.y));
-                                    self.inspector_visible = true;
-                                    self.tab = SideTab::Inspect;
-                                    self.operator.station = None;
+                                    station_array::inspect_instrument(self, s);
                                 }
                             });
                         }

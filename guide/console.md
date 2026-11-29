@@ -77,6 +77,8 @@ UTC windows and explicit waveform choices. The **Inspector** button opens or clo
 
 Choose **PGA**, **PGV**, **MMI from PGA** or **MMI from PGV** in the map toolbar. The docked key describes the original track, measure and unit. MMI needs a published conversion linked to the selected source prediction and revision. An unavailable field leaves the geography visible.
 
+Waveform envelopes retain the original time-bin width and extremes. An empty interval in the recording breaks the trace at every display width. Expanded waveform lanes and the linked station dock show numeric bounds and units.
+
 Each native cell has one data color and a consistent opacity over the terrain. **Layers → Field opacity** controls the blend. **Native cell outlines** shows the actual product resolution. Missing cells have no fill. Roads, labels and positions use the same geographic projection as the product. Extrapolation and age have separate marks and toggles. **Geographic coordinate lines** is an optional geographic reference.
 
 Hover over a station triangle to see up to three original components. Click to pin the preview, open **Station array** or **Waveforms**, or inspect the station. Filled, half-filled, barred and open triangles distinguish sample coverage at the cursor. In the map toolbar, **Station trace dock** opens linked traces below the map or beside it on wide windows. **Stations** also lists instruments without a geographic position. External catalog origins use a labelled diamond.

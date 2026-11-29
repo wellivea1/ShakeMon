@@ -183,6 +183,12 @@ fn native_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, Came
                     GeoPoint::new(ch.latitude_degrees, ch.longitude_degrees, 0.0).ok()
                 }),
         )
+        .chain(
+            projected
+                .source_revisions()
+                .iter()
+                .filter_map(|s| s.geometry.hypocenter().copied()),
+        )
         .chain(projected.hypocenter().copied())
         .chain(projected.patches().iter().map(|p| p.center))
         .chain(

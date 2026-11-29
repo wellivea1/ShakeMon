@@ -203,44 +203,105 @@ pub(super) fn catalogue_origin(painter: &Painter, point: Point, authority: &str)
     if !painter.clip_rect().contains(anchor) {
         return None;
     }
-    let ink = solid(eew_viz::tokens::neutral::TEXT_PRIMARY);
+    let ink = crate::theme::paint(eew_viz::tokens::neutral::TEXT_PRIMARY);
     let galley = painter.layout_no_wrap(
         format!("Reviewed epicentre · {authority}"),
-        FontId::proportional(12.0),
+        FontId::proportional(12.),
         ink,
     );
-    let rect = Rect::from_min_size(
-        anchor + egui::vec2(12.0, -galley.size().y / 2.0),
-        galley.size(),
-    );
-    let back = solid(eew_viz::tokens::neutral::CANVAS);
-    let diamond = vec![
-        anchor + egui::vec2(0., -6.),
-        anchor + egui::vec2(6., 0.),
-        anchor + egui::vec2(0., 6.),
-        anchor + egui::vec2(-6., 0.),
-    ];
-    painter.add(egui::Shape::convex_polygon(
-        diamond.clone(),
-        back,
-        Stroke::new(4_f32, back),
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        diamond,
-        back,
-        Stroke::new(1.6_f32, ink),
-    ));
-    painter.circle_filled(anchor, 1.4, ink);
+    let mark = Rect::from_center_size(anchor, egui::vec2(15., 15.));
+    catalogue_mark(painter, anchor);
+    let Some(rect) = catalogue_caption_rect(painter.clip_rect().shrink(4.), mark, galley.size())
+    else {
+        return Some(mark);
+    };
     painter.rect_filled(
         rect.expand(3.0),
         2.0,
-        solid(eew_viz::tokens::neutral::SURFACE_1),
+        crate::theme::paint(eew_viz::tokens::neutral::SURFACE_1),
     );
     painter.galley(rect.min, galley, ink);
-    Some(
-        rect.expand(4.0)
-            .union(Rect::from_center_size(anchor, egui::vec2(15.0, 15.0))),
-    )
+    Some(rect.expand(4.).union(mark))
+}
+
+fn catalogue_caption_rect(clip: Rect, mark: Rect, size: egui::Vec2) -> Option<Rect> {
+    if !clip.is_positive() || size.x > clip.width() || size.y > clip.height() {
+        return None;
+    }
+    let aligned = egui::pos2(
+        (mark.center().x - size.x / 2.).clamp(clip.left(), clip.right() - size.x),
+        (mark.center().y - size.y / 2.).clamp(clip.top(), clip.bottom() - size.y),
+    );
+    [
+        egui::pos2(mark.right() + 5., aligned.y),
+        egui::pos2(mark.left() - size.x - 5., aligned.y),
+        egui::pos2(aligned.x, mark.top() - size.y - 5.),
+        egui::pos2(aligned.x, mark.bottom() + 5.),
+    ]
+    .into_iter()
+    .map(|p| Rect::from_min_size(p, size))
+    .find(|r| clip.contains_rect(*r))
+}
+
+pub(super) fn catalogue_mark(p: &Painter, at: Pos2) {
+    let ink = crate::theme::paint(eew_viz::tokens::neutral::TEXT_PRIMARY);
+    let back = crate::theme::paint(eew_viz::tokens::neutral::SURFACE_1);
+    let corners = vec![
+        at + egui::vec2(0., -6.),
+        at + egui::vec2(6., 0.),
+        at + egui::vec2(0., 6.),
+        at + egui::vec2(-6., 0.),
+    ];
+    p.add(egui::Shape::convex_polygon(
+        corners.clone(),
+        back,
+        Stroke::new(4_f32, back),
+    ));
+    p.add(egui::Shape::convex_polygon(
+        corners,
+        back,
+        Stroke::new(1.6_f32, ink),
+    ));
+    p.circle_filled(at, 1.4, ink);
+}
+pub(super) fn station_motion_mark(
+    p: &Painter,
+    at: Pos2,
+    available: bool,
+    clipped: bool,
+    selected: bool,
+) {
+    let r = Rect::from_center_size(at, egui::vec2(7.6, 7.6));
+    let ink = crate::theme::paint(eew_viz::tokens::neutral::ACCENT);
+    let casing = crate::theme::paint(eew_viz::tokens::neutral::CANVAS);
+    let mut vertices = vec![r.left_top()];
+    if clipped {
+        vertices.extend([
+            r.right_top() - egui::vec2(3., 0.),
+            r.right_top() + egui::vec2(0., 3.),
+        ]);
+    } else {
+        vertices.push(r.right_top());
+    }
+    vertices.extend([r.right_bottom(), r.left_bottom()]);
+    p.add(egui::Shape::convex_polygon(
+        vertices.clone(),
+        casing,
+        Stroke::new(3.6_f32, casing),
+    ));
+    p.add(egui::Shape::convex_polygon(
+        vertices,
+        if available { ink } else { casing },
+        Stroke::new(1.35_f32, ink),
+    ));
+    if selected {
+        p.rect_stroke(
+            r.expand(3.),
+            1.,
+            Stroke::new(1.3_f32, ink),
+            egui::StrokeKind::Outside,
+        );
+    }
 }
 
 /// Paints only the land and water fill from an admitted context scene.
@@ -537,6 +598,28 @@ mod tests {
         for command in [field, front] {
             assert!(!is_context_base(&command));
             assert!(!is_context_detail(&command));
+        }
+    }
+}
+
+#[cfg(test)]
+mod catalogue_layout_tests {
+    use super::*;
+    #[test]
+    fn origin_caption_fits_at_each_edge_and_preserves_the_marker() {
+        let clip = Rect::from_min_size(egui::pos2(20., 10.), egui::vec2(240., 160.));
+        for p in [
+            egui::pos2(24., 12.),
+            egui::pos2(255., 82.),
+            clip.center(),
+            egui::pos2(140., 166.),
+        ] {
+            let mark = Rect::from_center_size(p, egui::vec2(15., 15.));
+            let r = catalogue_caption_rect(clip, mark, egui::vec2(150., 16.))
+                .expect("room for an origin caption");
+            assert!(clip.contains_rect(r));
+            assert!(!r.expand(3.).intersects(mark));
+            assert!(catalogue_caption_rect(clip, mark, egui::vec2(320., 16.)).is_none());
         }
     }
 }

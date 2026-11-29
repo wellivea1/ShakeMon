@@ -14,6 +14,24 @@ thread_local! { static NIGHT: std::cell::Cell<bool> = const { std::cell::Cell::n
 pub(super) fn select_palette(night: bool) {
     NIGHT.set(night);
 }
+pub(super) fn composited_ink(base: Color32, overlay: Rgb, alpha: f32) -> Color32 {
+    let relative = |under: u8, over: u8| {
+        let c = (f32::from(under) * (1. - alpha) + f32::from(over) * alpha) / 255.;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let light = 0.2126 * relative(base.r(), overlay.r)
+        + 0.7152 * relative(base.g(), overlay.g)
+        + 0.0722 * relative(base.b(), overlay.b);
+    if light > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
 pub fn paint(colour: Rgb) -> Color32 {
     let night = NIGHT.get();
     let role = match (colour.r, colour.g, colour.b) {

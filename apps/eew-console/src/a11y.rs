@@ -735,6 +735,20 @@ mod tests {
     /// screen-reader user nothing, so each row carries its name *and* the
     /// evidential basis that says what class of claim the layer makes.
     #[test]
+    fn native_field_selector_announces_its_purpose() {
+        let projected = bundled_for_tests();
+        let mut selected = None;
+        let tree = tree_of(|ui| {
+            let _changed = crate::field_ui::picker(ui, &projected, &mut selected);
+        });
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Native scientific field"))
+        );
+    }
+
+    #[test]
     fn every_layer_row_announces_its_name_and_basis() {
         let bundled: Projected = bundled_for_tests();
         let mut layers = LayerSet::default();
@@ -743,14 +757,25 @@ mod tests {
 
         for layer in Layer::all() {
             assert!(
-                mentions(&found, layer.label()),
+                mentions(
+                    &found,
+                    match layer {
+                        Layer::Stations => "Stations and observations",
+                        Layer::Source => "Event origins",
+                        _ => layer.label(),
+                    }
+                ),
                 "the {} row has no accessible name: {found:?}",
                 layer.label()
             );
         }
         // The basis is the part that keeps a modelled curve from reading as a
         // measurement, so it has to be announced too.
-        for basis in ["Model estimated", "Measured at stations", "Display aid"] {
+        for basis in [
+            "Model estimated",
+            "sample coverage and measured motion",
+            "Display aid",
+        ] {
             assert!(
                 mentions(&found, basis),
                 "no row announced the basis {basis:?}: {found:?}"

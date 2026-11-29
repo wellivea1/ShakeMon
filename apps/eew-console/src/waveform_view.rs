@@ -516,6 +516,18 @@ pub fn lane_accessible_label(
     label
 }
 
+fn amplitude_range(v: &WaveformViewport) -> String {
+    let (min, max) = extremes(v);
+    if !min.is_finite() || !max.is_finite() {
+        return "Amplitude unavailable".into();
+    }
+    format!(
+        "{} – {} {}",
+        crate::station_array::amplitude(min),
+        crate::station_array::amplitude(max),
+        v.units.as_deref().unwrap_or("unknown units")
+    )
+}
 fn trace_description(trace: &Trace<'_>) -> String {
     let units = trace.viewport.units.as_deref().unwrap_or("unknown units");
     let reduction = match trace.viewport.reduction {
@@ -523,9 +535,10 @@ fn trace_description(trace: &Trace<'_>) -> String {
         Reduction::MinMaxEnvelope => "min/max envelope",
     };
     format!(
-        "Waveform {}. {units}; {reduction}; {} gap(s).",
+        "Waveform {}. {units}; {reduction}; {} gap(s). Amplitude {}.",
         trace.canonical_source,
-        trace.viewport.gaps.len()
+        trace.viewport.gaps.len(),
+        amplitude_range(trace.viewport)
     )
 }
 
@@ -760,9 +773,16 @@ pub(super) fn show(
                     FontId::new(theme::SMALL_PT, FontFamily::Proportional),
                     paint(neutral::TEXT_SECONDARY),
                 );
+                painter.text(
+                    egui::pos2(available.min.x + 8., top + 36.),
+                    egui::Align2::LEFT_TOP,
+                    amplitude_range(trace.viewport),
+                    FontId::monospace(10.5),
+                    paint(neutral::TEXT_SECONDARY),
+                );
                 if !trace.viewport.gaps.is_empty() {
                     painter.text(
-                        egui::pos2(available.min.x + 8.0, top + 36.0),
+                        egui::pos2(available.min.x + 8.0, top + 50.0),
                         egui::Align2::LEFT_TOP,
                         format!("{} gap(s)", trace.viewport.gaps.len()),
                         FontId::new(theme::SMALL_PT, FontFamily::Proportional),
@@ -784,7 +804,14 @@ pub(super) fn show(
                     "Markers withheld".to_owned()
                 };
                 painter.text(
-                    egui::pos2(available.min.x + 8.0, top + 52.0),
+                    egui::pos2(
+                        available.min.x + 8.0,
+                        top + if trace.viewport.gaps.is_empty() {
+                            52.0
+                        } else {
+                            66.0
+                        },
+                    ),
                     egui::Align2::LEFT_TOP,
                     marker_count,
                     FontId::new(theme::SMALL_PT, FontFamily::Proportional),
@@ -1548,6 +1575,7 @@ mod tests {
             sample_rate_hz: 100.0,
             input_sample_count: 100,
             output_point_count: 100,
+            envelope_bin_count: None,
             units: Some("counts".to_owned()),
             samples,
             columns,

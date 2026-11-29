@@ -9,10 +9,18 @@ use eew_viz::{
 use egui::{RichText, Ui};
 use theme::{paint, section};
 
+fn map_mark_row(ui: &mut Ui, label: &str, draw: impl FnOnce(&egui::Painter, egui::Pos2)) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(28., 23.), egui::Sense::hover());
+        draw(ui.painter(), r.center());
+        ui.label(label);
+    });
+}
+
 impl Console {
     pub(super) fn system_window(&mut self, ctx: &egui::Context) {
         let mut open = self.system_visible;
-        egui::Window::new("System status")
+        egui::Window::new("Connection and alerts")
             .open(&mut open)
             .default_width(364.0)
             .max_height((ctx.content_rect().height() - 130.0).max(180.0))
@@ -21,7 +29,7 @@ impl Console {
                 match theme::tabs(
                     ui,
                     "system status tabs",
-                    &["Connection", "Sources", "Display"],
+                    &["Connection", "Alerts", "Sources", "Display"],
                 ) {
                     0 => {
                         ui.horizontal(|ui| {
@@ -41,6 +49,14 @@ impl Console {
                         panels::status_rail(ui, &self.backend, &self.projected);
                     }
                     1 => {
+                        if let Some(id) = panels::alerts(ui, &self.alerts, &self.presentations) {
+                            self.alerts.acknowledge(&id);
+                        }
+                        if ui.button("Open Alerts workspace").clicked() {
+                            self.view = View::Alerts;
+                        }
+                    }
+                    2 => {
                         panels::external_reference(ui, &self.projected);
                         if ui.button("Open lineage").clicked() {
                             self.view = View::Provenance;
@@ -169,39 +185,69 @@ impl Console {
                     .projected
                     .map_field_info(self.measure)
                     .map(|(kind, _, _, _)| kind);
-                if field.is_none() {
-                    theme::note(ui, "No scalar field is available for this measure.");
+                use eew_viz::layers::Layer;
+                if self.layers.is_on(Layer::Field) {
+                    if field.is_some() || self.operator.intensity {
+                        self.field_key(ui);
+                    } else {
+                        theme::note(ui, "No scalar field is available for this measure.");
+                    }
                 }
-                panels::legend(ui, &legend::map_legend(self.surface(), field, &self.layers));
-                ui.separator();
-                section(ui, "Seismic stations");
-                use crate::station_array::Coverage;
-                for (coverage, selected, stale, text) in [
-                    (Coverage::Unknown, false, false, "Inventory only"),
-                    (
-                        Coverage::Available,
-                        false,
-                        false,
-                        "All components available",
-                    ),
-                    (Coverage::Partial, false, false, "Some components available"),
-                    (Coverage::Gap, false, false, "Known sample gap"),
-                    (Coverage::Unknown, false, true, "Last observed"),
-                    (Coverage::Available, true, false, "Selected instrument"),
-                ] {
-                    ui.horizontal(|ui| {
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(28., 23.), egui::Sense::hover());
-                        crate::operator::symbol(
-                            ui.painter(),
-                            r.center(),
-                            coverage,
-                            selected,
-                            stale,
-                            self.operator.dark,
-                        );
-                        ui.label(text);
-                    });
+                let mut key = legend::map_legend(self.surface(), field, &self.layers);
+                key.sections.retain(|s| {
+                    !matches!(s.layer, Layer::Field | Layer::Context | Layer::Stations)
+                });
+                if self.layers.is_on(Layer::Source) {
+                    map_mark_row(
+                        ui,
+                        "Reviewed catalog epicentre",
+                        crate::paint::catalogue_mark,
+                    );
+                }
+                if self.layers.is_on(Layer::Stations) {
+                    section(ui, "Seismic stations");
+                    use crate::station_array::Coverage;
+                    for (coverage, selected, stale, text) in [
+                        (Coverage::Unknown, false, false, "Inventory only"),
+                        (
+                            Coverage::Available,
+                            false,
+                            false,
+                            "All components available",
+                        ),
+                        (Coverage::Partial, false, false, "Some components available"),
+                        (Coverage::Gap, false, false, "Known sample gap"),
+                        (Coverage::Unknown, false, true, "Stale receipt"),
+                        (Coverage::Available, true, false, "Selected instrument"),
+                    ] {
+                        map_mark_row(ui, text, |p, at| {
+                            crate::operator::symbol(
+                                p,
+                                at,
+                                coverage,
+                                selected,
+                                stale,
+                                self.operator.dark,
+                            )
+                        });
+                    }
+                    for (value, clipped, selected, label) in [
+                        (true, false, false, "Measured motion"),
+                        (false, false, false, "Measure unavailable"),
+                        (true, true, false, "Clipped observation"),
+                        (true, false, true, "Selected observation"),
+                    ] {
+                        map_mark_row(ui, label, |p, at| {
+                            crate::paint::station_motion_mark(p, at, value, clipped, selected)
+                        });
+                    }
+                    if let Some(bulletin) = self.projected.jma_bulletin() {
+                        bulletin.legend(ui);
+                    }
+                }
+                if !key.sections.is_empty() {
+                    egui::CollapsingHeader::new("Source, arrival and cell marks")
+                        .show(ui, |ui| panels::legend(ui, &key));
                 }
             }
             SideTab::Sites => {
@@ -258,7 +304,7 @@ impl Console {
                         self.operator.linked_dock = !self.operator.linked_dock;
                     }
                     if self.operator.linked_dock && ui.available_width() > 540. {
-                        egui::ComboBox::from_id_salt("station dock placement")
+                        let selector = egui::ComboBox::from_id_salt("station dock placement")
                             .selected_text(if self.operator.dock_beside {
                                 "Beside map"
                             } else {
@@ -276,10 +322,19 @@ impl Console {
                                     "Beside map",
                                 );
                             });
+                        ui.ctx()
+                            .accesskit_node_builder(selector.response.id, |node| {
+                                node.set_label("Station trace dock position")
+                            });
                     }
                     ui.checkbox(&mut self.operator.dark, "Night palette");
                     ui.separator();
-                    self.choose_measure(ui);
+                    if self.has_scalar_data() {
+                        self.choose_measure(ui);
+                    } else if self.projected.jma_bulletin().is_some() {
+                        ui.label("Reported JMA intensity");
+                    }
+
                     if self.projected.jma_bulletin().is_none()
                         && self
                             .projected
@@ -307,6 +362,7 @@ impl Console {
                 });
             });
         if self.layers.is_on(eew_viz::layers::Layer::Field)
+            && self.has_scalar_data()
             && (self.operator.intensity || self.projected.map_field_info(self.measure).is_some())
         {
             egui::TopBottomPanel::bottom("geographic field key")
@@ -504,7 +560,7 @@ impl Console {
         {
             section(ui, "Displayed map");
             let mut selected = self.projected.map_source.clone();
-            egui::ComboBox::from_id_salt("map-earthquake")
+            let selector = egui::ComboBox::from_id_salt("map-earthquake")
                 .width(ui.available_width())
                 .selected_text(selected.as_deref().unwrap_or("Automatic"))
                 .show_ui(ui, |ui| {
@@ -512,6 +568,10 @@ impl Console {
                     for id in &sources {
                         ui.selectable_value(&mut selected, Some((*id).to_owned()), *id);
                     }
+                });
+            ui.ctx()
+                .accesskit_node_builder(selector.response.id, |node| {
+                    node.set_label("Displayed source")
                 });
             if selected != self.projected.map_source {
                 self.projected.map_source = selected;

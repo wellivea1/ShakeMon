@@ -175,6 +175,10 @@ pub struct WaveformViewport {
     pub input_sample_count: u32,
     /// Points in the answer.
     pub output_point_count: u32,
+    /// Original equal-time bin count, including empty bins omitted from columns.
+    /// Earlier viewport payloads did not publish their bin width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_bin_count: Option<u32>,
     /// Units, when the representation or the instrument names them.
     pub units: Option<String>,
     /// Present when the reduction was `ExactSamples`.
@@ -324,12 +328,34 @@ fn build_from_runs<'a>(
         sample_rate_hz,
         input_sample_count,
         output_point_count,
+        envelope_bin_count: (reduction == Reduction::MinMaxEnvelope)
+            .then_some(request.maximum_points),
         units: units.or_else(|| request.representation.nominal_units().map(str::to_owned)),
         samples,
         columns,
         gaps,
         reduction_method: ENVELOPE_METHOD.to_owned(),
     })
+}
+
+impl WaveformViewport {
+    /// Half-open time support of a published envelope bin, independent of the screen width.
+    #[must_use]
+    pub fn envelope_interval(&self, column: &EnvelopeColumn) -> Option<(i64, i64)> {
+        let count = i128::from(self.envelope_bin_count?);
+        let start = i128::from(self.requested_start_unix_nanos);
+        let span = i128::from(self.requested_end_exclusive_unix_nanos) - start;
+        let offset = i128::from(column.start_unix_nanos) - start;
+        if count == 0 || span <= 0 || offset < 0 || offset >= span {
+            return None;
+        }
+        let index = (offset * count + span - 1) / span;
+        if index >= count || index * span / count != offset {
+            return None;
+        }
+        let end = i64::try_from(start + (index + 1) * span / count).ok()?;
+        (end > column.start_unix_nanos).then_some((column.start_unix_nanos, end))
+    }
 }
 
 /// Complement of the clipped run coverage inside the requested range.
@@ -546,6 +572,11 @@ mod tests {
         assert_eq!(viewport.reduction, Reduction::MinMaxEnvelope);
         assert!(viewport.samples.is_empty());
         assert_eq!(viewport.input_sample_count, 200);
+        assert_eq!(viewport.envelope_bin_count, Some(300));
+        assert_eq!(
+            viewport.envelope_interval(&viewport.columns[100]),
+            Some((ORIGIN + 2_000_000_000, ORIGIN + 2_010_000_000))
+        );
         assert_eq!(
             viewport.gaps,
             vec![super::GapSpan {

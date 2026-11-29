@@ -12,7 +12,7 @@ pub(crate) struct UiRequests {
     recovery: Option<(RecoveryKey, Option<OpaqueId>)>,
     viewport_key: Option<ViewportKey>,
     viewport_generation: u64,
-    viewports: BTreeMap<String, Option<OpaqueId>>,
+    viewports: BTreeMap<String, ViewportIntent>,
     pub(crate) failure: Option<&'static str>,
 }
 
@@ -27,12 +27,17 @@ struct RecoveryKey {
     epoch: Option<String>,
     snapshot: bool,
 }
+#[derive(Default)]
+struct ViewportIntent {
+    points: u32,
+    command: Option<OpaqueId>,
+    used: bool,
+}
 #[derive(Eq, PartialEq)]
 struct ViewportKey {
     service: Option<String>,
     epoch: Option<String>,
     window: (i64, i64),
-    points: u32,
 }
 
 impl UiRequests {
@@ -46,6 +51,10 @@ impl UiRequests {
         }
     }
 
+    pub(crate) fn begin_frame(&mut self) {
+        self.viewports
+            .retain(|_, intent| std::mem::take(&mut intent.used));
+    }
     pub(crate) fn opening_session(&self) -> bool {
         self.session.is_some()
     }
@@ -169,7 +178,7 @@ impl UiRequests {
         channels: &[String],
         window: (i64, i64),
         points: u32,
-        has_viewport: impl Fn(&str) -> bool,
+        has_viewport: impl Fn(&str, u32) -> bool,
     ) -> bool {
         let Some(generation) = backend.coherent_replay_generation() else {
             return false;
@@ -178,15 +187,16 @@ impl UiRequests {
             service: backend.service_instance_id.clone(),
             epoch: backend.stream_epoch.clone(),
             window,
-            points,
         };
         if self.viewport_key.as_ref() != Some(&key) {
             self.viewport_key = Some(key);
             self.viewports.clear();
         } else if self.viewport_generation != generation {
-            self.viewports.retain(|source, command| {
-                match command.as_ref().and_then(|id| backend.delivery(id)) {
-                    Some(Phase::Acknowledged(CommandStatus::Completed)) => has_viewport(source),
+            self.viewports.retain(|source, intent| {
+                match intent.command.as_ref().and_then(|id| backend.delivery(id)) {
+                    Some(Phase::Acknowledged(CommandStatus::Completed)) => {
+                        has_viewport(source, intent.points)
+                    }
                     Some(Phase::Acknowledged(
                         CommandStatus::Failed | CommandStatus::Rejected | CommandStatus::Superseded,
                     )) => true,
@@ -195,10 +205,15 @@ impl UiRequests {
             });
         }
         self.viewport_generation = generation;
-        self.viewports.retain(|source, _| channels.contains(source));
         let mut retry = false;
         for source in channels {
-            let command = self.viewports.entry(source.clone()).or_default();
+            let intent = self.viewports.entry(source.clone()).or_default();
+            intent.used = true;
+            if points > intent.points {
+                intent.points = points;
+                intent.command = None;
+            }
+            let command = &mut intent.command;
             if command.is_none() {
                 *command = client.request_from(
                     backend,
@@ -206,7 +221,7 @@ impl UiRequests {
                         canonical_source: source.clone(),
                         start_unix_nanos: window.0,
                         end_exclusive_unix_nanos: window.1,
-                        maximum_points: points,
+                        maximum_points: intent.points,
                     },
                 );
                 retry |= command.is_none();

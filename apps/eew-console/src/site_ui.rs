@@ -503,7 +503,7 @@ pub fn panel(
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
     private_header(ui, state);
-    let outbound = site_list(ui, state, projected, backend.connection.is_current());
+    let outbound = site_list(ui, state, projected, backend.connection.is_current(), None);
     selected_detail(ui, state, projected, backend, now).or(outbound)
 }
 
@@ -517,13 +517,26 @@ pub fn workspace(
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
     private_header(ui, state);
-    if ui.available_width() < 620. {
+    if ui.available_width() < 720. {
         let selected = crate::theme::tabs(ui, "site narrow view", &["Locations", "Assessment"]);
-        return if selected == 0 {
-            site_list(ui, state, projected, backend.connection.is_current())
-        } else {
-            selected_detail(ui, state, projected, backend, now)
-        };
+        let destination = ui.make_persistent_id("site narrow view");
+        return egui::ScrollArea::vertical()
+            .id_salt(("compact site content", selected))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if selected == 0 {
+                    site_list(
+                        ui,
+                        state,
+                        projected,
+                        backend.connection.is_current(),
+                        Some(destination),
+                    )
+                } else {
+                    selected_detail(ui, state, projected, backend, now)
+                }
+            })
+            .inner;
     }
     let mut outbound = None;
     egui::SidePanel::left("locations dock")
@@ -534,7 +547,8 @@ pub fn workspace(
             egui::ScrollArea::vertical()
                 .id_salt("site choices")
                 .show(ui, |ui| {
-                    outbound = site_list(ui, state, projected, backend.connection.is_current());
+                    outbound =
+                        site_list(ui, state, projected, backend.connection.is_current(), None);
                 });
         });
     egui::CentralPanel::default().show_inside(ui, |ui| {
@@ -583,9 +597,10 @@ fn site_list(
     state: &mut State,
     projected: &Projected,
     backend_current: bool,
+    assessment: Option<egui::Id>,
 ) -> Option<Outbound> {
     let mut outbound = None;
-    ui.horizontal(|ui| {
+    ui.vertical(|ui| {
         ui.label(
             RichText::new(format!(
                 "{} saved · {} impact statement(s)",
@@ -595,7 +610,7 @@ fn site_list(
             .size(11.0)
             .color(paint(neutral::TEXT_SECONDARY)),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.horizontal(|ui| {
             if ui
                 .add_enabled(
                     state.editor.is_none() && state.pending.is_none(),
@@ -605,6 +620,9 @@ fn site_list(
                 .clicked()
             {
                 state.editor = Some(Editor::new());
+                if let Some(id) = assessment {
+                    ui.data_mut(|data| data.insert_temp(id, 1usize));
+                }
                 state.delete_confirmation = None;
                 state.notice = None;
             }
@@ -628,6 +646,9 @@ fn site_list(
                 }
             );
             if ui.selectable_label(selected, caption).clicked() && state.pending.is_none() {
+                if let Some(id) = assessment {
+                    ui.data_mut(|data| data.insert_temp(id, 1usize));
+                }
                 let site_id = site.payload.site_id.clone();
                 state.select_site(site_id.clone());
                 if backend_current {
@@ -804,18 +825,19 @@ fn editor(
         },
     );
 
-    ui.label("Label");
+    let field_label = ui.label("Label");
     ui.add(
         egui::TextEdit::singleline(&mut editor.label)
             .char_limit(eew_protocol::MAX_SITE_LABEL_CHARACTERS)
             .hint_text("Private site label"),
-    );
+    )
+    .labelled_by(field_label.id);
 
     let latitude_before = editor.latitude_degrees;
     let longitude_before = editor.longitude_degrees;
     let mut coordinate_changed = false;
     ui.horizontal(|ui| {
-        ui.label("Latitude");
+        let field_label = ui.label("Latitude");
         coordinate_changed |= ui
             .add(
                 egui::DragValue::new(&mut editor.latitude_degrees)
@@ -824,10 +846,11 @@ fn editor(
                     .fixed_decimals(6)
                     .suffix("°"),
             )
+            .labelled_by(field_label.id)
             .changed();
     });
     ui.horizontal(|ui| {
-        ui.label("Longitude");
+        let field_label = ui.label("Longitude");
         coordinate_changed |= ui
             .add(
                 egui::DragValue::new(&mut editor.longitude_degrees)
@@ -836,6 +859,7 @@ fn editor(
                     .fixed_decimals(6)
                     .suffix("°"),
             )
+            .labelled_by(field_label.id)
             .changed();
     });
     editor.reconcile_coordinate_edit(
@@ -876,23 +900,25 @@ fn editor(
     ui.checkbox(&mut editor.elevation_enabled, "Include elevation");
     if editor.elevation_enabled {
         ui.horizontal(|ui| {
-            ui.label("Elevation");
+            let field_label = ui.label("Elevation");
             ui.add(
                 egui::DragValue::new(&mut editor.elevation_metres)
                     .range(eew_protocol::MIN_ELEVATION_METRES..=eew_protocol::MAX_ELEVATION_METRES)
                     .speed(1.0)
                     .suffix(" m"),
-            );
+            )
+            .labelled_by(field_label.id);
         });
     }
     ui.horizontal(|ui| {
-        ui.label("Horizontal uncertainty");
+        let field_label = ui.label("Horizontal uncertainty");
         ui.add(
             egui::DragValue::new(&mut editor.horizontal_uncertainty_metres)
                 .range(0.0..=eew_protocol::MAX_HORIZONTAL_UNCERTAINTY_METRES)
                 .speed(1.0)
                 .suffix(" m"),
-        );
+        )
+        .labelled_by(field_label.id);
     });
     small(
         ui,
@@ -1000,8 +1026,9 @@ fn persistence_label(policy: SitePersistencePolicy) -> &'static str {
 fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(3.0);
     ui.label(
-        RichText::new(text.to_uppercase())
-            .font(FontId::new(11.0, FontFamily::Monospace))
+        RichText::new(text)
+            .strong()
+            .size(14.)
             .color(paint(neutral::TEXT_PRIMARY)),
     );
 }
@@ -2120,6 +2147,34 @@ mod tests {
         assert_eq!(editor.acquired_utc, Some(at(2)));
     }
 
+    #[test]
+    fn draft_fields_name_their_keyboard_and_accessibility_controls() {
+        let mut state = State {
+            editor: Some(Editor::new()),
+            ..State::default()
+        };
+        state.editor.as_mut().expect("draft").elevation_enabled = true;
+        let p = crate::projection::bundled_for_tests();
+        let tree = crate::a11y::tree_of(|ui| {
+            let _intent = editor(ui, &mut state, &p, Err("unqualified".to_owned()), true);
+        });
+        for label in [
+            "Label",
+            "Latitude",
+            "Longitude",
+            "Elevation",
+            "Horizontal uncertainty",
+        ] {
+            let linked = tree.nodes.iter().any(|(_, n)| {
+                n.labelled_by().iter().any(|id| {
+                    tree.nodes.iter().any(|(key, l)| {
+                        key == id && (l.label() == Some(label) || l.value() == Some(label))
+                    })
+                })
+            });
+            assert!(linked, "no input labelled by {label}");
+        }
+    }
     #[test]
     fn editor_preserves_backend_identity_revision_and_private_fields() {
         let site = MonitoredSite {

@@ -124,7 +124,11 @@ pub enum Action {
     /// which is current.
     Present(Presentation),
     /// Stop showing a decision, with the reason the producer gave.
-    Withdraw { id: OpaqueId, reason: String },
+    Withdraw {
+        id: OpaqueId,
+        reason: String,
+        producer: String,
+    },
     /// Start a bounded sound.
     StartAudio { id: OpaqueId, volume_percent: u8 },
     /// Stop any sound for this decision.
@@ -135,6 +139,7 @@ pub enum Action {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Presentation {
     pub id: OpaqueId,
+    pub producer: eew_protocol::ProducerIdentity,
     pub revision: Revision,
     pub level: Level,
     pub headline: String,
@@ -270,6 +275,7 @@ impl Router {
                 }
                 actions.push(Action::Withdraw {
                     id,
+                    producer: held.producer.component,
                     reason: "the backend restarted".to_owned(),
                 });
             }
@@ -296,11 +302,15 @@ impl Router {
             .cloned()
             .collect();
         for id in vanished {
-            if self.presented.remove(&id).is_some_and(|held| held.audible) {
+            let Some(held) = self.presented.remove(&id) else {
+                continue;
+            };
+            if held.audible {
                 actions.push(Action::StopAudio { id: id.clone() });
             }
             actions.push(Action::Withdraw {
                 id,
+                producer: held.producer.component,
                 reason: "the backend no longer holds this decision".to_owned(),
             });
         }
@@ -346,6 +356,7 @@ impl Router {
             }
             actions.push(Action::Withdraw {
                 id: id.clone(),
+                producer: envelope.producer.component.clone(),
                 reason: envelope.status_reason.clone().unwrap_or_else(|| {
                     match envelope.lifecycle {
                         Lifecycle::Cancelled => "cancelled without a stated reason".to_owned(),
@@ -392,6 +403,7 @@ impl Router {
         }
         let presentation = Presentation {
             id: id.clone(),
+            producer: envelope.producer.clone(),
             revision: envelope.revision,
             level,
             headline,
@@ -562,6 +574,7 @@ mod tests {
             actions,
             vec![Action::Withdraw {
                 id: id("decision.1"),
+                producer: "detector".into(),
                 reason: "the detection did not persist".to_owned(),
             }]
         );
@@ -585,6 +598,7 @@ mod tests {
             actions,
             vec![Action::Withdraw {
                 id: id("decision.1"),
+                producer: "detector".into(),
                 reason: "expired without a stated reason".to_owned(),
             }]
         );
@@ -729,6 +743,7 @@ mod tests {
             actions,
             vec![Action::Withdraw {
                 id: id("decision.1"),
+                producer: "detector".into(),
                 reason: "the backend restarted".to_owned(),
             }]
         );
@@ -749,6 +764,7 @@ mod tests {
             actions,
             vec![Action::Withdraw {
                 id: id("decision.1"),
+                producer: "detector".into(),
                 reason: "the backend no longer holds this decision".to_owned(),
             }]
         );

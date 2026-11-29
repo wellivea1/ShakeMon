@@ -232,7 +232,12 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
             std::slice::from_ref(source),
             window,
             nanos_points(ui.available_width()),
-            |_| retained.is_some_and(|viewport| viewport_window(viewport) == window),
+            |_, points| {
+                retained.is_some_and(|viewport| {
+                    viewport_window(viewport) == window
+                        && viewport.envelope_bin_count.is_none_or(|n| n >= points)
+                })
+            },
         ) {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }

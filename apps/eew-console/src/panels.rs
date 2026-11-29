@@ -68,6 +68,18 @@ pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: Option<ProductKind>) {
             _ => layer.basis(),
         };
 
+        let (label, description) = match layer {
+            Layer::Stations => (
+                "Stations and observations",
+                "Inventory, sample coverage and measured motion",
+            ),
+            Layer::Source => (
+                "Event origins",
+                "Model estimates and reviewed catalog locations",
+            ),
+            Layer::Field if dominant.is_none() => (layer.label(), "No scalar field published"),
+            _ => (layer.label(), basis.label()),
+        };
         let response = ui
             .horizontal(|ui| {
                 // The hue the layer paints, as a leading mark, so the row and
@@ -92,14 +104,14 @@ pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: Option<ProductKind>) {
                         egui::WidgetType::Checkbox,
                         true,
                         on,
-                        format!("{} \u{2014} {}", layer.label(), basis.label()),
+                        format!("{label} · {description}"),
                     )
                 });
                 let toggled = box_response.changed();
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new(layer.label())
+                        RichText::new(label)
                             .size(theme::BODY_PT)
                             .color(paint(if on {
                                 neutral::TEXT_PRIMARY
@@ -107,7 +119,7 @@ pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: Option<ProductKind>) {
                                 neutral::TEXT_DISABLED
                             })),
                     );
-                    note(ui, basis.label());
+                    note(ui, description);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(key) = layer.shortcut() {
@@ -1468,6 +1480,8 @@ pub fn alerts(
             );
             ui.add_space(rhythm::LABEL_GAP);
             field(ui, "Revision", &presentation.revision.get().to_string());
+            field(ui, "Producer", &presentation.producer.component);
+            field(ui, "Build", presentation.producer.build.build_id.as_str());
             if router.is_acknowledged(&presentation.id) {
                 note(ui, "Acknowledged on this machine.");
             } else if ui.button("Acknowledge").clicked() {

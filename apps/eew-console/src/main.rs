@@ -855,8 +855,9 @@ impl Console {
     /// changes. Reusing the same state avoids resetting later follow/interaction
     /// fields on every reactive frame.
     fn ensure_map_camera(&mut self, viewport: VizRect, dpi_scale: f32) {
+        let previous = self.map_camera.map(|camera| camera.fitted_bounds());
         let bounds = match scene::map_bounds(&self.projected)
-            .and_then(|bounds| bounds.map_or_else(operator::home_bounds, Ok))
+            .and_then(|bounds| bounds.or(previous).map_or_else(operator::home_bounds, Ok))
         {
             Ok(bounds) => bounds,
             Err(error) => {
@@ -1204,11 +1205,13 @@ impl Console {
                 };
             }
             Action::ToggleLegend => {
-                self.inspector_visible = true;
-                self.tab = match self.tab {
-                    SideTab::Layers => SideTab::Legend,
-                    SideTab::Inspect | SideTab::Legend | SideTab::Sites => SideTab::Layers,
-                };
+                if self.view == View::Watch {
+                    self.view = View::Map;
+                }
+                self.inspector_visible = !(self.inspector_visible && self.tab == SideTab::Legend);
+                if self.inspector_visible {
+                    self.tab = SideTab::Legend;
+                }
             }
             Action::ToggleInspector if self.view == View::Watch => {
                 self.operator.details = !self.operator.details
@@ -1216,6 +1219,8 @@ impl Console {
             Action::ToggleInspector => self.inspector_visible = !self.inspector_visible,
             Action::ClearPin => {
                 self.operator.dismiss();
+                self.array.clear_cursor();
+                self.selected_jma_station.clear();
                 self.pinned = None;
                 self.field_pinned = None;
                 self.selected_motion = None;
@@ -1234,7 +1239,7 @@ impl Console {
             && (self.operator.details || self.operator.station.is_some())
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            self.operator.dismiss();
+            self.apply(ctx, Action::ClearPin);
             ctx.request_repaint();
             return;
         }
@@ -1342,6 +1347,7 @@ fn parse_binding(keys: &str) -> Option<ParsedBinding> {
 impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.map_keyboard_focus = None;
+        self.requests.begin_frame();
         theme::select_palette(self.operator.dark);
         if ctx.style().visuals.dark_mode != self.operator.dark {
             apply_window_theme(ctx, self.operator.dark);
@@ -1447,6 +1453,25 @@ impl eframe::App for Console {
                 }
                 match screenshot::argument("--screenshot-focus").as_deref() {
                     Some("details") if self.view == View::Watch => self.operator.details = true,
+                    Some("alert-update") if self.view == View::Alerts => {
+                        self.operator.capture_alert_update = true
+                    }
+                    Some("cursor") if self.view == View::Array => self
+                        .array
+                        .set_inspection_time(waveform_view::replay_cursor(&self.backend, false)),
+                    Some("station-record") if self.view == View::Stations => {
+                        let stations = station_array::stations(
+                            &self.projected,
+                            waveform_view::replay_cursor(&self.backend, false),
+                        );
+                        let requested = screenshot::argument("--screenshot-station");
+                        if let Some(station) = stations
+                            .iter()
+                            .find(|s| requested.as_ref().is_none_or(|k| k == &s.key))
+                        {
+                            station_array::inspect_instrument(self, station);
+                        }
+                    }
                     Some("station") => {
                         if self.view == View::Watch {
                             self.operator.watch_stations = true;
@@ -1462,6 +1487,14 @@ impl eframe::App for Console {
                                 s.location.is_some() && request.as_ref().is_none_or(|k| k == &s.key)
                             })
                             .map(|s| s.key.clone());
+                    }
+                    Some("legend") if self.view == View::Map => {
+                        self.inspector_visible = true;
+                        self.tab = SideTab::Legend;
+                    }
+                    Some("layers") if self.view == View::Map => {
+                        self.inspector_visible = true;
+                        self.tab = SideTab::Layers;
                     }
                     Some("trace-dock") => self.operator.linked_dock = true,
                     Some("side-dock") => {
@@ -1537,8 +1570,12 @@ impl eframe::App for Console {
                     self.presentations.retain(|held| held.id != presentation.id);
                     self.presentations.push(presentation);
                 }
-                alerts::Action::Withdraw { id, reason } => {
-                    self.operator.withdrawal = Some(reason);
+                alerts::Action::Withdraw {
+                    id,
+                    reason,
+                    producer,
+                } => {
+                    self.operator.withdrawal = Some(format!("{producer} · {reason}"));
                     self.presentations.retain(|held| held.id != id);
                 }
                 // Audio is not delivered in this build. The gate is closed, so
@@ -1555,7 +1592,7 @@ impl eframe::App for Console {
             egui::TopBottomPanel::top("opening_replay").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Opening replay… The current session remains visible.");
+                    ui.label("Opening recording… The current session remains visible.");
                 });
             });
         }
@@ -1922,111 +1959,114 @@ impl Console {
         let mut decision_rows = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
-            .show(ctx, |ui| match self.view {
-                View::Watch => self.map(ui),
-                View::Map => self.map_workspace(ui),
-                View::Array => station_array::show(self, ui, display_now),
-                View::Alerts => self.padded_scroll(ui, "alerts", operator::alerts_workspace),
-                View::Events => self.padded_scroll(ui, "events", |console, ui| {
-                    if !console.capture_omits_private_sites()
-                        && ui.button("Inspect sealed regional journal").clicked()
-                    {
-                        console.archive_inspector.open();
-                    }
-                    if let Some(field) = event_view::show(
-                        ui,
-                        &console.projected,
-                        console.backend.mode.is_some()
-                            && (replay_clock_stale || !console.backend.connection.is_current()),
-                    ) {
-                        console.view = View::Map;
-                        console.tab = SideTab::Inspect;
-                        console.inspector_visible = true;
-                        console.selected_field = Some(field);
-                        console.field_pinned = None;
-                        console.pinned = None;
-                    }
-                }),
-                View::Products => self.padded_scroll(ui, "products", |console, ui| {
-                    if console
-                        .screenshot
-                        .as_ref()
-                        .is_some_and(screenshot::Capture::decision_focus)
-                    {
-                        views::decision_details(
+            .show(ctx, |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
+                match self.view {
+                    View::Watch => self.map(ui),
+                    View::Map => self.map_workspace(ui),
+                    View::Array => station_array::show(self, ui, display_now),
+                    View::Alerts => self.padded_scroll(ui, "alerts", operator::alerts_workspace),
+                    View::Events => self.padded_scroll(ui, "events", |console, ui| {
+                        if !console.capture_omits_private_sites()
+                            && ui.button("Inspect sealed regional journal").clicked()
+                        {
+                            console.archive_inspector.open();
+                        }
+                        if let Some(field) = event_view::show(
                             ui,
                             &console.projected,
-                            Some(decision_rows.insert(Vec::new())),
-                        );
-                        return;
-                    }
-                    let clock_s = console.clock_s();
-                    views::product_workspace(
-                        ui,
-                        &console.projected,
-                        clock_s,
-                        console.measure,
-                        &console.layers,
-                    );
-                }),
-                View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
-                    if let Some(monitor) = console.projected.regional_station_monitor()
-                        && let Some(source) =
-                            station_monitor::show(ui, &console.backend, monitor, display_now)
-                    {
-                        console.live_waveform.select(&source);
-                        console.selected_channel = Some(source);
-                        console.reveal_waveform_channel = true;
-                        console.view = View::Waveforms;
-                        return;
-                    }
-                    if !station_array::inventory(console, ui) {
-                        return;
-                    }
-                    let clock_s = console.clock_s();
-                    if let Some(selected) = views::stations(
-                        ui,
-                        &console.projected,
-                        clock_s,
-                        console.selected_motion.as_ref(),
-                    ) {
-                        console.tab = SideTab::Inspect;
-                        console.selected_station_observation = None;
-                        console.selected_motion = Some(selected);
-                        console.inspector_visible = true;
-                        console.pinned = None;
-                    }
-                }),
-                View::Waveforms => {
-                    if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
-                        waveform_view::live::show(self, ui, display_now);
-                    } else {
-                        self.waveforms(ui, replay_clock_stale);
-                    }
-                }
-                View::Sites => {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::same(9))
-                        .show(ui, |ui| {
-                            let console = &mut *self;
-                            if console.capture_omits_private_sites() {
-                                theme::note(ui, "Monitored sites are hidden in this capture.");
-                                return;
-                            }
-                            if let Some(outbound) = site_ui::workspace(
+                            console.backend.mode.is_some()
+                                && (replay_clock_stale || !console.backend.connection.is_current()),
+                        ) {
+                            console.view = View::Map;
+                            console.tab = SideTab::Inspect;
+                            console.inspector_visible = true;
+                            console.selected_field = Some(field);
+                            console.field_pinned = None;
+                            console.pinned = None;
+                        }
+                    }),
+                    View::Products => self.padded_scroll(ui, "products", |console, ui| {
+                        if console
+                            .screenshot
+                            .as_ref()
+                            .is_some_and(screenshot::Capture::decision_focus)
+                        {
+                            views::decision_details(
                                 ui,
-                                &mut console.site_ui,
                                 &console.projected,
-                                &console.backend,
-                                client::now_timestamp(),
-                            ) {
-                                console.site_ui.dispatch(outbound, &console.client);
-                            }
-                        });
+                                Some(decision_rows.insert(Vec::new())),
+                            );
+                            return;
+                        }
+                        let clock_s = console.clock_s();
+                        views::product_workspace(
+                            ui,
+                            &console.projected,
+                            clock_s,
+                            console.measure,
+                            &console.layers,
+                        );
+                    }),
+                    View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
+                        if let Some(monitor) = console.projected.regional_station_monitor()
+                            && let Some(source) =
+                                station_monitor::show(ui, &console.backend, monitor, display_now)
+                        {
+                            console.live_waveform.select(&source);
+                            console.selected_channel = Some(source);
+                            console.reveal_waveform_channel = true;
+                            console.view = View::Waveforms;
+                            return;
+                        }
+                        if !station_array::inventory(console, ui) {
+                            return;
+                        }
+                        let clock_s = console.clock_s();
+                        if let Some(selected) = views::stations(
+                            ui,
+                            &console.projected,
+                            clock_s,
+                            console.selected_motion.as_ref(),
+                        ) {
+                            console.tab = SideTab::Inspect;
+                            console.selected_station_observation = None;
+                            console.selected_motion = Some(selected);
+                            console.inspector_visible = true;
+                            console.pinned = None;
+                        }
+                    }),
+                    View::Waveforms => {
+                        if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
+                            waveform_view::live::show(self, ui, display_now);
+                        } else {
+                            self.waveforms(ui, replay_clock_stale);
+                        }
+                    }
+                    View::Sites => {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::same(9))
+                            .show(ui, |ui| {
+                                let console = &mut *self;
+                                if console.capture_omits_private_sites() {
+                                    theme::note(ui, "Monitored sites are hidden in this capture.");
+                                    return;
+                                }
+                                if let Some(outbound) = site_ui::workspace(
+                                    ui,
+                                    &mut console.site_ui,
+                                    &console.projected,
+                                    &console.backend,
+                                    client::now_timestamp(),
+                                ) {
+                                    console.site_ui.dispatch(outbound, &console.client);
+                                }
+                            });
+                    }
+                    View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
+                        views::provenance(ui, &console.projected);
+                    }),
                 }
-                View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
-                    views::provenance(ui, &console.projected);
-                }),
             });
         decision_rows
     }
@@ -2064,6 +2104,7 @@ impl Console {
     /// that may not exist in the open session.
     fn waveforms(&mut self, ui: &mut egui::Ui, replay_clock_stale: bool) {
         let mut channels = self.projected.session_channels();
+        station_array::sort_channels(&mut channels);
         ui.horizontal_wrapped(|ui| {
             ui.strong("Channel traces");
             if !channels.is_empty() {
@@ -2072,7 +2113,7 @@ impl Console {
                 } else {
                     "All channels"
                 };
-                egui::ComboBox::from_id_salt("channel focus")
+                let selector = egui::ComboBox::from_id_salt("channel focus")
                     .selected_text(label)
                     .width(170.)
                     .show_ui(ui, |ui| {
@@ -2096,6 +2137,10 @@ impl Console {
                                 self.reveal_waveform_channel = true;
                             }
                         }
+                    });
+                ui.ctx()
+                    .accesskit_node_builder(selector.response.id, |node| {
+                        node.set_label("Waveform channel")
                     });
             }
             if ui.small_button("Station array").clicked() {
@@ -2188,7 +2233,11 @@ impl Console {
             channels,
             self.waveform_window(),
             nanos_points(width),
-            |source| self.projected.viewport(source).is_some(),
+            |source, points| {
+                self.projected
+                    .viewport(source)
+                    .is_some_and(|v| v.envelope_bin_count.is_none_or(|n| n >= points))
+            },
         ) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }

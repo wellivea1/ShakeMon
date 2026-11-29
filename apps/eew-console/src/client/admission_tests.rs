@@ -159,23 +159,32 @@ fn partial_viewport_admission_retries_only_missing_channels() {
         "desired.C".to_owned(),
     ];
     let mut intents = UiRequests::default();
-    assert!(
-        intents.viewports(&client, &client.view(), &channels, (100, 200), 128, |_| {
-            false
-        })
-    );
+    assert!(intents.viewports(
+        &client,
+        &client.view(),
+        &channels,
+        (100, 200),
+        128,
+        |_, _| { false }
+    ));
     incoming.try_recv().unwrap().unwrap();
     incoming.try_recv().unwrap().unwrap();
-    assert!(
-        !intents.viewports(&client, &client.view(), &channels, (100, 200), 128, |_| {
-            false
-        })
-    );
-    assert!(
-        !intents.viewports(&client, &client.view(), &channels, (100, 200), 128, |_| {
-            false
-        })
-    );
+    assert!(!intents.viewports(
+        &client,
+        &client.view(),
+        &channels,
+        (100, 200),
+        128,
+        |_, _| { false }
+    ));
+    assert!(!intents.viewports(
+        &client,
+        &client.view(),
+        &channels,
+        (100, 200),
+        128,
+        |_, _| { false }
+    ));
     let mut desired = Vec::new();
     while let Some(queued) = incoming.try_recv().unwrap() {
         if let Request::Viewport {
@@ -200,7 +209,7 @@ fn an_interrupted_waveform_request_is_readmitted_after_coherent_reconnect() {
         "rejected".to_owned(),
     ];
     let window = (100, 200);
-    let has_viewport = |source: &str| source == "available";
+    let has_viewport = |source: &str, _points: u32| source == "available";
     assert!(!intents.viewports(
         &client,
         &client.view(),
@@ -494,4 +503,35 @@ fn failed_session_is_explicit_and_not_reexecuted_after_transport_loss() {
     mark_snapshot_compatible(Arc::make_mut(&mut client.view.lock().unwrap()));
     assert!(!intents.service(&client, &client.view()));
     assert!(incoming.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn overlapping_map_consumers_reuse_a_denser_waveform_request() {
+    let (client, incoming) = client();
+    let mut intents = UiRequests::default();
+    let channels = vec!["station.A".to_owned()];
+    for (points, expected) in [
+        (512, Some(512)),
+        (128, None),
+        (1024, Some(1024)),
+        (512, None),
+    ] {
+        intents.begin_frame();
+        assert!(!intents.viewports(
+            &client,
+            &client.view(),
+            &channels,
+            (100, 200),
+            points,
+            |_, _| true
+        ));
+        let got = incoming
+            .try_recv()
+            .expect("queue")
+            .and_then(|item| match item.request {
+                Request::Viewport { maximum_points, .. } => Some(maximum_points),
+                _ => None,
+            });
+        assert_eq!(got, expected);
+    }
 }

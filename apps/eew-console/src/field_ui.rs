@@ -120,7 +120,7 @@ pub(crate) fn picker(
         },
     );
     let mut changed = false;
-    egui::ComboBox::from_id_salt("native-field-picker")
+    let selector = egui::ComboBox::from_id_salt("native-field-picker")
         .width(ui.available_width())
         .truncate()
         .selected_text(caption)
@@ -141,6 +141,10 @@ pub(crate) fn picker(
                     changed = true;
                 }
             }
+        });
+    ui.ctx()
+        .accesskit_node_builder(selector.response.id, |node| {
+            node.set_label("Native scientific field")
         });
     changed
 }
