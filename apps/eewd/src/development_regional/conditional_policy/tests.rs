@@ -350,6 +350,7 @@ async fn late_conditional_evaluation_retains_exact_site_refusal_without_a_decisi
         },
         source::prediction::RegionalPredictionRequest,
     };
+    use eew_products::source_prediction::Measure;
 
     let root = tempfile::tempdir()?;
     let manual = Arc::new(ManualClock::new(
@@ -409,13 +410,14 @@ async fn late_conditional_evaluation_retains_exact_site_refusal_without_a_decisi
     let event = independent_event("late", clock.as_ref())?;
     let originals = native_parents("late", 34.0, &publisher.summary, started, now, &event)?;
     let source = &originals[0];
+    let pga = serde_json::to_value(Measure::Pga)?;
     let forecast = RegionalPredictionRequest::from_bytes(&serde_json::to_vec(
         &authored_forecast_request(&selection),
     )?)?
     .bind(&publisher.summary)
     .products(source, clock.as_ref())?
     .into_iter()
-    .find(|product| product.payload["measure"] == "pga")
+    .find(|product| product.payload["measure"] == pga)
     .context("original PGA forecast")?;
     let arrivals = arrival::regional_products(
         &originals,

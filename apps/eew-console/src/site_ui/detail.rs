@@ -438,6 +438,9 @@ mod tests {
         );
         bound.assessment.score.unavailable =
             Some(ConditionUnavailable::NominalLeadRequirementNotMet);
+        bound.assessment.score.source_model_median_si = Some(0.653_217_071);
+        bound.assessment.score.source_model_aleatory_sigma_ln = Some(0.564);
+        bound.assessment.score.nominal_s_lead_s = Some(-3.170_786_286);
         let late = outcome_labels(&bound);
         for expected in ["Modeled S lead requirement not met", "Unavailable / none"] {
             assert!(late.iter().any(|label| label == expected), "{late:?}");
