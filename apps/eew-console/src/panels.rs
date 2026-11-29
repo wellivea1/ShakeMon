@@ -1436,7 +1436,10 @@ pub fn alerts(
         // deliberately not delivering.
         note(ui, "External delivery disabled · experimental console");
     }
-    note(ui, "Desktop notifications, sound and speech are unavailable.");
+    note(
+        ui,
+        "Desktop notifications, sound and speech are unavailable.",
+    );
 
     let mut acknowledged = None;
     for presentation in presentations {
