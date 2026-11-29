@@ -90,8 +90,8 @@ fn snapshot(service: &mut BackendService) -> Result<(Health, FeedHealth), Box<dy
     ))
 }
 
-fn backend(
-    clock: Arc<SystemClock>,
+pub(super) fn backend(
+    clock: Arc<dyn Clock>,
     receiver: watch::Receiver<Arc<View>>,
     history: LiveWaveformHistory,
 ) -> Result<BackendService, Box<dyn Error>> {

@@ -4225,15 +4225,27 @@ async fn authored_regional_source_run(
         Ok::<_, PeerError>(())
     });
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
-    let result = eewd::development_regional::run_with_options(
+    let (request, ready) = if local_magnitude {
+        let (request, ready) = eewd::development_regional::StationViewRequest::new(
+            eew_ingest::SeedLinkStationKey::new("XF", stations[0])?,
+        );
+        (Some(request), Some(ready))
+    } else {
+        (None, None)
+    };
+    let result = eewd::development_regional::run_with_admission(
         &path,
         &context,
         producer()?,
-        clock,
+        clock.clone(),
         shutdown,
         eewd::development_regional::RegionalRunOptions {
             working_retirement: true,
             station_motion: local_magnitude,
+            ..Default::default()
+        },
+        eewd::development_regional::RegionalRunAdmission {
+            station_view: request,
             ..Default::default()
         },
     )
@@ -4300,6 +4312,58 @@ async fn authored_regional_source_run(
         "{source:#}"
     );
     let station = fs::read_to_string(station_journal)?;
+    if let Some(ready) = ready {
+        let receiver = ready.await?;
+        assert!(receiver.borrow().health.finished);
+        let mut service = station_view::backend(
+            clock,
+            receiver,
+            eew_backend::waveform::LiveWaveformHistory::default(),
+        )?;
+        let snapshot = service.snapshot();
+        let is_observation = |product: &ProductEnvelope| {
+            matches!(
+                product.product_kind,
+                ProductKind::DetectionObservation | ProductKind::PhasePick
+            )
+        };
+        let selected_originals: BTreeMap<_, _> = station
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|row| row["station"] == stations[0])
+            .flat_map(|mut row| {
+                row["products"]
+                    .take()
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .map(serde_json::from_value::<ProductEnvelope>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(is_observation)
+            .map(|product| (product.product_id.clone(), product))
+            .collect();
+        let displayed: BTreeMap<_, _> = snapshot
+            .products
+            .into_iter()
+            .filter(is_observation)
+            .map(|product| (product.product_id.clone(), product))
+            .collect();
+        assert!(
+            selected_originals
+                .values()
+                .any(|p| p.product_kind == ProductKind::PhasePick)
+        );
+        assert!(
+            selected_originals
+                .values()
+                .any(|p| p.product_kind == ProductKind::DetectionObservation)
+        );
+        assert_eq!(displayed, selected_originals);
+    }
     let magnitude = if local_magnitude {
         Some(verify_admitted_magnitude_waveforms(&station, &rows)?)
     } else {

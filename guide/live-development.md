@@ -46,6 +46,11 @@ and host UTC receipt time. After a reconnect, the current delivery count
 waits for a fresh receipt from the negotiated session. The last admitted
 receipt stays available for inspection. Events on other regional connections
 remain in the regional journal.
+The **Stations** view also presents the selected station's journal-admitted
+detection candidates and phase picks with their original timing and evidence.
+The local display keeps a bounded prefix and counts omitted batches in station
+processing diagnostics. The regional source owner and journal retain their
+independent data and admission limits.
 
 The local service can answer raw-count viewport requests for the selected
 station. Its bounded in-memory history retains admitted integer samples on

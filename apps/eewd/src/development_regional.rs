@@ -1550,6 +1550,7 @@ impl StationWorker {
             if delivery.connection == self.selected {
                 self.publish_station_view(
                     update.failure.is_none().then_some(record.as_ref()),
+                    &update.products,
                     update.failure.is_some(),
                     false,
                 );
@@ -1672,7 +1673,12 @@ impl StationWorker {
                             .extend(fields);
                     }
                     if self.publish(event, &update.products)? {
-                        self.publish_station_view(None, update.failure.is_some(), false);
+                        self.publish_station_view(
+                            None,
+                            &update.products,
+                            update.failure.is_some(),
+                            false,
+                        );
                         self.offer_source(None, &update, magnitude);
                     }
                 }
@@ -1718,16 +1724,18 @@ impl StationWorker {
     }
 
     fn publish_station_view(
-        &self,
+        &mut self,
         record: Option<&NormalizedWaveformRecord>,
+        products: &[ProductEnvelope],
         failure: bool,
         finished: bool,
     ) {
-        if let Some(view) = &self.view
+        if let Some(view) = &mut self.view
             && let Ok(observed) = self.clock.now()
         {
             view.station(
                 record,
+                products,
                 self.runtime.processing_summary(&self.key),
                 failure,
                 finished,
@@ -1800,7 +1808,7 @@ async fn run_station(
         })
         .await?;
         if finish {
-            worker.publish_station_view(None, worker.authority.failure().is_some(), true);
+            worker.publish_station_view(None, &[], worker.authority.failure().is_some(), true);
             return Ok(worker.summary());
         }
     }

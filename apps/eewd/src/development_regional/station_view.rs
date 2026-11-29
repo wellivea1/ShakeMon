@@ -13,6 +13,7 @@ use eew_backend::{
 };
 use eew_core::{Clock, ClockReading, NormalizedWaveformRecord, SeedLinkCaptureEvent};
 use eew_ingest::{SeedLinkProtocol, SeedLinkSessionConfig, SeedLinkStationKey};
+use eew_protocol::{ProductEnvelope, ProductKind};
 use tokio::sync::{oneshot, watch};
 
 type Receiver = watch::Receiver<Arc<View>>;
@@ -117,6 +118,8 @@ impl StationViewRequest {
         Ok(Publisher {
             views: sender,
             waveforms: self.waveforms,
+            remaining_products: crate::development_station::MAX_PRODUCTS,
+            remaining_product_bytes: crate::development_station::MAX_PRODUCT_BYTES - 2,
         })
     }
 }
@@ -125,6 +128,9 @@ impl StationViewRequest {
 pub(super) struct Publisher {
     views: watch::Sender<Arc<View>>,
     waveforms: Option<LiveWaveformHistory>,
+    // Only the station worker adds observations. Transport observers update link and loss.
+    remaining_products: usize,
+    remaining_product_bytes: usize,
 }
 
 impl Publisher {
@@ -191,9 +197,44 @@ impl Publisher {
         });
     }
 
+    fn retain_observations(
+        &mut self,
+        products: &[ProductEnvelope],
+    ) -> Option<Vec<ProductEnvelope>> {
+        let observations = products
+            .iter()
+            .filter(|product| {
+                matches!(
+                    product.product_kind,
+                    ProductKind::DetectionObservation | ProductKind::PhasePick
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if observations.is_empty() {
+            return Some(observations);
+        }
+        let bytes = super::derived::product_bytes(&observations)
+            .ok()
+            .map(|size| size.saturating_add(observations.len()));
+        if let Some(bytes) = bytes.filter(|size| {
+            observations.len() <= self.remaining_products && *size <= self.remaining_product_bytes
+        }) {
+            self.remaining_products -= observations.len();
+            self.remaining_product_bytes -= bytes;
+            Some(observations)
+        } else {
+            // Preserve a complete prefix of admitted station products. A later
+            // pick can cite a candidate from the batch the view could not keep.
+            self.remaining_products = 0;
+            None
+        }
+    }
+
     pub(super) fn station(
-        &self,
+        &mut self,
         record: Option<&NormalizedWaveformRecord>,
+        products: &[ProductEnvelope],
         processing: Option<&Summary>,
         failure: bool,
         finished: bool,
@@ -213,6 +254,7 @@ impl Publisher {
         {
             tracing::debug!(%reason, "regional station waveform retention refused");
         }
+        let retained = self.retain_observations(products);
         self.update(observed, |view| {
             let category = if finished && !failure {
                 view.health.failure_category.clone()
@@ -226,6 +268,20 @@ impl Publisher {
             {
                 view.health.processing = processing.clone();
                 changed = true;
+            }
+            match retained {
+                Some(observations) if !observations.is_empty() => {
+                    let mut products = view.products.to_vec();
+                    products.extend(observations);
+                    view.health.retained_products = products.len();
+                    view.products = products.into();
+                    changed = true;
+                }
+                None => {
+                    view.health.discarded_batches = view.health.discarded_batches.saturating_add(1);
+                    changed = true;
+                }
+                Some(_) => {}
             }
             if let Some((_, channel)) = witness {
                 let channels = &mut view.health.channels;
