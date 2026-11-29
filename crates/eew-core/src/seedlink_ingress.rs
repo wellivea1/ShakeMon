@@ -121,6 +121,28 @@ impl SeedLinkIngressConnection {
         capture: &VerifiedCapture,
         snapshots: &[&AdmittedStationXmlSnapshot],
     ) -> Result<SeedLinkIngressAdmission, SeedLinkIngressError> {
+        self.admit_verified_ordered(capture, snapshots, None)
+    }
+
+    /// Admits the first covered successor of a V4 reset or preserves a
+    /// proved overlap without changing the cursor. The recorded caller must
+    /// pin and verify the original journal order before using this entry point.
+    pub fn admit_verified_after_recorded_reset(
+        &mut self,
+        capture: &VerifiedCapture,
+        snapshots: &[&AdmittedStationXmlSnapshot],
+        station: &SeedLinkStationKey,
+        original_sequence: SequenceDisposition,
+    ) -> Result<SeedLinkIngressAdmission, SeedLinkIngressError> {
+        self.admit_verified_ordered(capture, snapshots, Some((station, original_sequence)))
+    }
+
+    fn admit_verified_ordered(
+        &mut self,
+        capture: &VerifiedCapture,
+        snapshots: &[&AdmittedStationXmlSnapshot],
+        recorded_reset: Option<(&SeedLinkStationKey, SequenceDisposition)>,
+    ) -> Result<SeedLinkIngressAdmission, SeedLinkIngressError> {
         let format = self.bound_frame_format(capture.record())?;
         let admitted = admit_seedlink_input(capture.record(), self.session.protocol())?;
         let station = self.subscribed_station(admitted.source(), format)?;
@@ -128,8 +150,26 @@ impl SeedLinkIngressConnection {
         let identity = capture.record().metadata().identity();
         let sequence_number = identity.sequence().get();
         let payload = ContentHash::from_bytes(Sha256::digest(capture.record().payload()).into());
-        let sequence = self.sequences.classify(&station_id, sequence_number)?;
-        if matches!(sequence, SequenceDisposition::Duplicate { .. })
+        let normalized_order = self.sequences.classify(&station_id, sequence_number)?;
+        let sequence = if let Some((expected, original)) = recorded_reset {
+            if &station != expected
+                || self.session.protocol() != SeedLinkProtocol::V4
+                || !matches!(
+                    original,
+                    SequenceDisposition::Contiguous { current, .. }
+                        | SequenceDisposition::Discontinuity { current, .. }
+                        | SequenceDisposition::Duplicate { sequence: current }
+                        | SequenceDisposition::Reordered { current, .. } if current == sequence_number
+                )
+            {
+                return Err(SeedLinkIngressError::RecordedResetOrder);
+            }
+            original
+        } else {
+            normalized_order
+        };
+        if recorded_reset.is_none()
+            && matches!(sequence, SequenceDisposition::Duplicate { .. })
             && self.latest_payload.get(&station) != Some(&payload)
         {
             return Err(SeedLinkIngressError::SequenceConflict);
@@ -143,8 +183,12 @@ impl SeedLinkIngressConnection {
             self.resume
                 .set_cursor(&self.session, &station, sequence_number)?;
             self.latest_payload.insert(station.clone(), payload);
+            // No normalized sequence state changes while metadata is refused.
+            if recorded_reset.is_some() {
+                self.sequences.observe(&station_id, 0)?;
+            }
+            self.sequences.observe(&station_id, sequence_number)?;
         }
-        self.sequences.observe(&station_id, sequence_number)?;
         Ok(SeedLinkIngressAdmission {
             station,
             sequence,
@@ -278,6 +322,8 @@ pub enum SeedLinkIngressError {
     Selector,
     #[error("the latest station sequence was reused with conflicting payload bytes")]
     SequenceConflict,
+    #[error("recorded reset continuation does not match the verified V4 station and receipt")]
+    RecordedResetOrder,
     #[error(transparent)]
     Normalization(#[from] crate::NormalizationError),
     #[error(transparent)]

@@ -1,7 +1,7 @@
 //! Read original loss observations from a caller-pinned, closed regional run.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -27,11 +27,14 @@ pub(super) struct Pin {
     sha256: String,
 }
 
+type CaptureOrderIndex = BTreeMap<String, BTreeMap<String, (u64, Value)>>;
+
 pub(super) struct OriginalLossJournal {
     pub(super) declaration: Value,
     original_run: OriginalRun,
     result: Value,
     observations: BTreeMap<(String, String), (ClockReading, u64)>,
+    captured: CaptureOrderIndex,
 }
 
 impl OriginalLossJournal {
@@ -82,6 +85,17 @@ impl OriginalLossJournal {
         );
         let segmented = result.get("segmented_journal");
         let mut observations = BTreeMap::new();
+        let expected_captures: BTreeSet<_> = config
+            .deliveries
+            .iter()
+            .map(|delivery| {
+                (
+                    delivery.connection.as_str(),
+                    delivery.manifest_sha256.as_str(),
+                )
+            })
+            .collect();
+        let mut captured: CaptureOrderIndex = BTreeMap::new();
         let mut line_count = 0;
         let mut observe = |row: Value| -> Result<()> {
             line_count += 1;
@@ -135,6 +149,23 @@ impl OriginalLossJournal {
                         .is_none(),
                     "duplicate original loss observation for one transport session"
                 );
+            } else if row["record_type"] == "capture_event"
+                && row["capture_event"]["event"] == "captured"
+                && let Some(connection) = row["connection"].as_str()
+                && let Some(digest) = row["capture_event"]["capture"]["manifest_sha256"].as_str()
+                && expected_captures.contains(&(connection, digest))
+            {
+                ensure!(
+                    captured
+                        .entry(connection.to_owned())
+                        .or_default()
+                        .insert(
+                            digest.to_owned(),
+                            (line_count, row["capture_event"].clone())
+                        )
+                        .is_none(),
+                    "duplicate original captured event for one recorded manifest"
+                );
             }
             Ok(())
         };
@@ -168,6 +199,7 @@ impl OriginalLossJournal {
             original_run,
             result,
             observations,
+            captured,
         })
     }
 
@@ -185,6 +217,11 @@ impl OriginalLossJournal {
             "capture connection does not belong to the pinned loss journal run"
         );
         Ok(())
+    }
+
+    pub(super) fn capture(&self, connection: &str, manifest_sha256: &str) -> Option<(u64, &Value)> {
+        let (line, event) = self.captured.get(connection)?.get(manifest_sha256)?;
+        Some((*line, event))
     }
 
     pub(super) fn loss(&self, connection: &str, session: &str) -> Option<(ClockReading, u64)> {

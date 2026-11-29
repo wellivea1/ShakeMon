@@ -488,6 +488,14 @@ or a refused packet fully covered by earlier admitted samples leaves the
 current station motion alone. Supply explicit processing clock advances to
 service expiry during silence.
 
+A pinned stopped regional journal can also prove an explicit SeedLink v4
+sequence reset on that station. If sequence zero was refused for a required
+metadata epoch, the recorded reader keeps the admitted cursor until a later
+receipt in the original captured sequence order normalizes successfully.
+The reader binds that order to the exact raw receipts and connection, station,
+and original session. Replay without the pinned evidence retains the ordinary
+admitted sequence checks.
+
 ### Qualified vertical counts
 
 Set `"qualified_vertical_counts": true` in the recorded **series header** to

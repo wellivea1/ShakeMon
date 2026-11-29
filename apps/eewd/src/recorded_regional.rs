@@ -9,6 +9,7 @@ pub(crate) use direct_motion::Selection as DirectMotionSelection;
 pub(crate) mod failover;
 mod policy;
 pub(crate) use policy::Selection as PolicySelection;
+mod reset_order;
 mod series;
 mod source;
 mod timing;
@@ -402,6 +403,7 @@ struct RecordedHost {
     refused: u64,
     redundant: u64,
     overlaps: u64,
+    reset_recovery: reset_order::Recovery,
     failover: Option<failover::ColdFailover>,
     source: Option<source::Track>,
     direct_motion: Option<direct_motion::Track>,
@@ -431,6 +433,7 @@ impl RecordedHost {
             refused: 0,
             redundant: 0,
             overlaps: 0,
+            reset_recovery: reset_order::Recovery::default(),
             failover: None,
             source: None,
             direct_motion: None,
@@ -475,6 +478,7 @@ impl RecordedHost {
                 delivery,
                 storages,
                 &snapshots[delivery.metadata_index],
+                None,
                 output,
             )?;
         }
@@ -486,6 +490,7 @@ impl RecordedHost {
         delivery: &Delivery,
         storages: &BTreeMap<String, Box<dyn CaptureStorage>>,
         snapshot: &AdmittedStationXmlSnapshot,
+        original_order: Option<&reset_order::VerifiedOrder>,
         output: &mut impl RecordOutput,
     ) -> Result<()> {
         self.advance_clock(delivery.processing_clock)?;
@@ -514,7 +519,22 @@ impl RecordedHost {
                 .for_historical_replay(),
         );
         let receipt = verified.receipt().clone();
-        match connection.admit_verified(&verified, &[snapshot]) {
+        let authorized_order = self.reset_recovery.sequence(
+            &delivery.connection,
+            connection.session(),
+            &verified,
+            original_order,
+        )?;
+        let admission = match &authorized_order {
+            Some((station, sequence)) => connection.admit_verified_after_recorded_reset(
+                &verified,
+                &[snapshot],
+                station,
+                *sequence,
+            ),
+            None => connection.admit_verified(&verified, &[snapshot]),
+        };
+        match admission {
             Ok(admission) => {
                 timing::mark("waveform_admitted", index);
                 let normalization = admission.record.summary();
@@ -522,6 +542,10 @@ impl RecordedHost {
                     admission.sequence,
                     SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. }
                 );
+                if !overlap && authorized_order.is_some() {
+                    self.reset_recovery
+                        .recovered(&delivery.connection, &admission.station);
+                }
                 let withheld = if !overlap && let Some(failover) = &self.failover {
                     failover.withhold(
                         &self.runtime,
@@ -640,17 +664,26 @@ impl RecordedHost {
                     let source = WaveformSourceIdentity::from_fdsn_source_id(canonical_source)?;
                     let station = SeedLinkStationKey::new(source.network(), source.station())?;
                     let sequence = verified.record().metadata().identity().sequence().get();
-                    if connection.resume().cursor(&station).is_none_or(|last| {
-                        !matches!(
-                            SequenceDisposition::following(
-                                connection.session().protocol(),
-                                last,
-                                sequence,
-                            ),
+                    let disposition =
+                        authorized_order
+                            .as_ref()
+                            .map(|(_, order)| *order)
+                            .or_else(|| {
+                                connection.resume().cursor(&station).map(|last| {
+                                    SequenceDisposition::following(
+                                        connection.session().protocol(),
+                                        last,
+                                        sequence,
+                                    )
+                                })
+                            });
+                    if !matches!(
+                        disposition,
+                        Some(
                             SequenceDisposition::Duplicate { .. }
                                 | SequenceDisposition::Reordered { .. }
                         )
-                    }) {
+                    ) {
                         let clock = ManualClock::new(
                             delivery.processing_clock.utc,
                             delivery.processing_clock.monotonic,
@@ -663,6 +696,11 @@ impl RecordedHost {
                             &clock,
                             DECLARED_STATION_EPOCH_REFUSED,
                         )? {
+                            self.reset_recovery.refused(
+                                &delivery.connection,
+                                &station,
+                                original_order,
+                            );
                             event["scope"] = json!(DECLARED_STATION_EPOCH_REFUSED);
                             event["terminal_motion_products"] = json!(terminal);
                             affected = Some((station, terminal));
