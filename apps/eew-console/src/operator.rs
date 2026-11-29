@@ -1151,7 +1151,7 @@ impl Console {
         crate::setup::display_test(ui, &mut self.operator.monitor_test);
     }
 
-    fn site_decision_details(&self, ui: &mut Ui) {
+    fn site_decision_details(&mut self, ui: &mut Ui) {
         let Some(view) = self.projected.current_site_decision() else {
             return;
         };
@@ -1199,6 +1199,7 @@ impl Console {
                 ),
             );
         }
+        theme::stacked_field(ui, "Committed cut SHA-256", &cut.to_hex());
         if let Some((parent, expiry)) = motion {
             theme::stacked_field(
                 ui,
@@ -1206,8 +1207,31 @@ impl Console {
                 &format!("{} · revision {}", parent.product_id, parent.revision),
             );
             theme::stacked_field(ui, "Recorded validity limit UTC (ns)", &expiry.to_string());
+            if let Some((field, measure)) = field_ui::Selection::from_watch(&self.projected, parent)
+            {
+                if let CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+                    score,
+                    issue_score,
+                    ..
+                } = &view.status
+                {
+                    theme::stacked_field(
+                        ui,
+                        &format!("Evaluated site {}", measure.label()),
+                        &format!("{score:.6e} {}", measure.units()),
+                    );
+                    theme::stacked_field(
+                        ui,
+                        &format!("{} issue threshold", measure.label()),
+                        &format!("{issue_score:.6e} {}", measure.units()),
+                    );
+                }
+                if ui.button("Inspect original motion field").clicked() {
+                    self.open_field_inspector(field);
+                    self.operator.details = false;
+                }
+            }
         }
-        theme::stacked_field(ui, "Committed cut SHA-256", &cut.to_hex());
     }
 
     fn watch_tools(&mut self, ui: &mut Ui) {
@@ -2050,6 +2074,43 @@ mod tests {
         elapsed_since_cut: Duration,
         details_open: bool,
     ) -> String {
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root,
+            backend,
+            selected_site,
+            elapsed_since_cut,
+            details_open,
+        );
+        let mut text = String::new();
+        for _ in 0..2 {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
+                    ..Default::default()
+                },
+                |ctx| console.watch_card_at(ctx, now, wall),
+            );
+            if let Some(tree) = frame.platform_output.accesskit_update {
+                for text_value in tree
+                    .nodes
+                    .iter()
+                    .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+                {
+                    text.push_str(text_value);
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    fn watch_card_fixture(
+        root: &std::path::Path,
+        backend: BackendView,
+        selected_site: Option<&OpaqueId>,
+        elapsed_since_cut: Duration,
+        details_open: bool,
+    ) -> (egui::Context, Console, Instant, Option<ProtocolTimestamp>) {
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
         crate::apply_theme(&ctx);
@@ -2080,27 +2141,7 @@ mod tests {
                 .site_ui
                 .select_for_capture(&console.projected, site.as_str(), "", false);
         }
-        let mut text = String::new();
-        for _ in 0..2 {
-            let frame = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
-                    ..Default::default()
-                },
-                |ctx| console.watch_card_at(ctx, now, wall),
-            );
-            if let Some(tree) = frame.platform_output.accesskit_update {
-                for text_value in tree
-                    .nodes
-                    .iter()
-                    .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
-                {
-                    text.push_str(text_value);
-                    text.push('\n');
-                }
-            }
-        }
-        text
+        (ctx, console, now, wall)
     }
 
     #[test]
@@ -2682,9 +2723,64 @@ mod tests {
             revised_view.profile_id.clone(),
             format!("{} · revision {}", parent.product_id, parent.revision),
             cut_sha256.to_hex(),
+            "Inspect original motion field".to_owned(),
         ] {
             assert!(details.contains(&evidence), "{evidence}: {details}");
         }
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            update.clone(),
+            Some(&site),
+            Duration::ZERO,
+            true,
+        );
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
+            ..Default::default()
+        };
+        let mut button = None;
+        for _ in 0..2 {
+            let output = ctx.run(input.clone(), |ctx| console.watch_card_at(ctx, now, wall));
+            if let Some(tree) = output.platform_output.accesskit_update {
+                button = tree
+                    .nodes
+                    .iter()
+                    .find_map(|(id, node)| {
+                        (node.label() == Some("Inspect original motion field")).then_some(*id)
+                    })
+                    .or(button);
+            }
+        }
+        input.events.push(egui::Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target: button.ok_or("Watch motion inspection button")?,
+                data: None,
+            },
+        ));
+        let _frame = ctx.run(input, |ctx| console.watch_card_at(ctx, now, wall));
+        assert!(console.view == View::Map && console.inspector_visible);
+        assert!(!console.operator.details && console.field_pinned.is_none());
+        let selection = console
+            .selected_field
+            .as_ref()
+            .ok_or("Watch map inspection")?;
+        let Some(field_ui::NativeField::Direct(grid)) = selection.resolve(&update_projection)
+        else {
+            return Err("expected the admitted original motion field".into());
+        };
+        assert_eq!(grid.revision, parent.revision.get());
+        let only_science = update
+            .products
+            .iter()
+            .filter(|e| e.product_id.as_str() != current::PRODUCT_ID)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            selection
+                .resolve(&Projected::from_envelopes(&only_science))
+                .is_none()
+        );
         for (backend, revision) in [
             (issue, initial.identity.revision),
             (update.clone(), revised.identity.revision),
@@ -2843,10 +2939,11 @@ mod tests {
                 assert_eq!(record, earlier);
             }
             original = Some(record.clone());
-            let card = watch_card_text(root.path(), backend, Some(&site), Duration::ZERO);
+            let card = watch_card_readback(root.path(), backend, Some(&site), Duration::ZERO, true);
             let state = format!("Site decision · {:?}", record.state);
             assert!(card.contains(&state), "{card}");
             assert!(!card.contains("Active site decision"), "{card}");
+            assert!(!card.contains("Inspect original motion field"), "{card}");
         }
         Ok(())
     }
@@ -2862,6 +2959,8 @@ mod tests {
         let view = projected.current_site_decision().ok_or("bound quiet cut")?;
         let CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
             parent,
+            score,
+            issue_score,
             valid_until_monotonic,
             ..
         } = &view.status
@@ -2872,6 +2971,21 @@ mod tests {
         let text = watch_card_text(root.path(), backend.clone(), site, Duration::ZERO);
         assert!(text.contains("Site evaluated below threshold"), "{text}");
         assert!(text.contains("Selected site · observed motion"), "{text}");
+        let details = watch_card_readback(root.path(), backend.clone(), site, Duration::ZERO, true);
+        let (_, measure) =
+            field_ui::Selection::from_watch(&projected, parent).ok_or("original motion measure")?;
+        assert!(
+            details.contains(&format!("Evaluated site {}", measure.label())),
+            "{details}"
+        );
+        assert!(
+            details.contains(&format!("{score:.6e} {}", measure.units())),
+            "{details}"
+        );
+        assert!(
+            details.contains(&format!("{issue_score:.6e} {}", measure.units())),
+            "{details}"
+        );
         let silent = watch_card_text(
             root.path(),
             backend.clone(),

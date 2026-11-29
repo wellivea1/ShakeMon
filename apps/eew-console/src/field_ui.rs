@@ -5,9 +5,10 @@ use crate::{
     projection::Projected,
     theme::{field, note, section},
 };
+use eew_backend::site::policy::current::{CurrentSiteDecisionStatus, DirectMotionParent};
 use eew_products::{
     arrival::ArrivalField,
-    direct_motion::DirectMotionNowcast,
+    direct_motion::{DirectMotionNowcast, MotionMeasure},
     geometry::GeoPoint,
     grid::Grid,
     ground_motion::{CellQuality, GroundMotionGrid},
@@ -108,6 +109,7 @@ pub(crate) struct Selection {
     id: String,
     field_origin: Option<OpaqueId>,
     original: Option<EventField>,
+    watch_parent: Option<DirectMotionParent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +125,7 @@ impl Selection {
             id,
             field_origin: None,
             original: None,
+            watch_parent: None,
         }
     }
 
@@ -131,6 +134,7 @@ impl Selection {
             id: id.to_owned(),
             field_origin: Some(field_origin.clone()),
             original: None,
+            watch_parent: None,
         }
     }
 
@@ -149,7 +153,34 @@ impl Selection {
                 source_revision,
                 field_revision,
             }),
+            watch_parent: None,
         })
+    }
+
+    pub(crate) fn from_watch(
+        projected: &Projected,
+        parent: &DirectMotionParent,
+    ) -> Option<(Self, MotionMeasure)> {
+        if watch_motion_parent(projected) != Some(parent) {
+            return None;
+        }
+        let grid = projected.direct_nowcasts().iter().find(|grid| {
+            grid.product_id == parent.product_id && grid.revision == parent.revision
+        })?;
+        let id = &grid.payload.product_id;
+        (projected.current_field_origin(id) == Some((&parent.product_id, parent.revision))).then(
+            || {
+                (
+                    Self {
+                        id: id.clone(),
+                        field_origin: Some(parent.product_id.clone()),
+                        original: None,
+                        watch_parent: Some(parent.clone()),
+                    },
+                    grid.payload.measure,
+                )
+            },
+        )
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -184,10 +215,23 @@ impl Selection {
             || self.original.as_ref().is_some_and(|original| {
                 revision != original.field_revision || !original.matches(projected, field)
             })
+            || self.watch_parent.as_ref().is_some_and(|parent| {
+                revision != parent.revision
+                    || !matches!(field, NativeField::Direct(_))
+                    || watch_motion_parent(projected) != Some(parent)
+            })
         {
             return None;
         }
         Some(field)
+    }
+}
+
+fn watch_motion_parent(projected: &Projected) -> Option<&DirectMotionParent> {
+    match &projected.current_site_decision()?.status {
+        CurrentSiteDecisionStatus::Active { parent, .. }
+        | CurrentSiteDecisionStatus::EvaluatedBelowThreshold { parent, .. } => Some(parent),
+        _ => None,
     }
 }
 
