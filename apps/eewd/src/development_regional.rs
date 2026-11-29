@@ -20,10 +20,14 @@ mod predecessor;
 pub(crate) mod raw_epochs;
 mod shadow;
 mod source;
+mod source_archive;
 mod standby;
+mod station_view;
 mod vertical_counts;
 pub use predecessor::PredecessorInput;
 pub use source::SourceSignature;
+pub use source_archive::inspect_regional_event_archive;
+pub use station_view::StationViewRequest;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,9 +52,10 @@ use eew_capture::{
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
-    GroundworkPipeline, MAX_CONFIGURATION_BYTES, ResponsePreparationCache, SeedLinkCaptureEvent,
-    SeedLinkIngressConnection, ValidatedConfig, ValidatedSeedLinkProvider,
-    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizedWaveformRecord,
+    ResponsePreparationCache, SeedLinkCaptureEvent, SeedLinkIngressConnection, ValidatedConfig,
+    ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_domain::UtcTimestamp;
@@ -206,16 +211,58 @@ impl PreparedConnection {
     }
 }
 
+struct AuthorityFailure {
+    diagnostic: String,
+    station_category: Option<&'static str>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{detail}")]
+struct JournalPressure {
+    detail: &'static str,
+    station_category: &'static str,
+}
+
+impl JournalPressure {
+    const fn byte_limit(detail: &'static str) -> Self {
+        Self {
+            detail,
+            station_category: eew_backend::live_station::view::REGIONAL_JOURNAL_BYTE_LIMIT,
+        }
+    }
+
+    const fn free_space(detail: &'static str) -> Self {
+        Self {
+            detail,
+            station_category: eew_backend::live_station::view::REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+        }
+    }
+}
+
 struct Authority {
-    failure: Mutex<Option<String>>,
+    failure: Mutex<Option<AuthorityFailure>>,
     stop: watch::Sender<bool>,
     leases: Mutex<Vec<Arc<fs::File>>>,
 }
 
 impl Authority {
     fn fail(&self, reason: impl Into<String>) {
+        self.record_failure(reason, None);
+    }
+
+    fn fail_journal(&self, reason: &'static str, error: &anyhow::Error) {
+        let category = error
+            .downcast_ref::<JournalPressure>()
+            .map(|pressure| pressure.station_category);
+        self.record_failure(reason, category);
+    }
+
+    fn record_failure(&self, reason: impl Into<String>, station_category: Option<&'static str>) {
         if let Ok(mut failure) = self.failure.lock() {
-            failure.get_or_insert_with(|| reason.into());
+            failure.get_or_insert_with(|| AuthorityFailure {
+                diagnostic: reason.into(),
+                station_category,
+            });
         }
         self.stop.send_replace(true);
     }
@@ -223,7 +270,20 @@ impl Authority {
     fn failure(&self) -> Option<String> {
         self.failure.lock().map_or_else(
             |_| Some("regional authority state poisoned".to_owned()),
-            |failure| failure.clone(),
+            |failure| failure.as_ref().map(|fault| fault.diagnostic.clone()),
+        )
+    }
+
+    fn station_failure_category(&self) -> Option<&'static str> {
+        self.failure.lock().map_or_else(
+            |_| Some(station_view::PROCESSING_FAILURE),
+            |failure| {
+                failure.as_ref().map(|fault| {
+                    fault
+                        .station_category
+                        .unwrap_or(station_view::PROCESSING_FAILURE)
+                })
+            },
         )
     }
 }
@@ -302,20 +362,24 @@ impl Journal {
         true
     }
 
-    fn seal(&self, value: Value) {
+    fn seal(&self, value: Value) -> bool {
         if let Some(terminal) = &self.terminal {
             match terminal.lock() {
                 Ok(mut slot) if !self.sealed.load(Ordering::Acquire) => {
                     *slot = Some(value);
                     self.sealed.store(true, Ordering::Release);
+                    true
                 }
-                _ => self
-                    .authority
-                    .fail("regional journal terminal state unavailable"),
+                _ => {
+                    self.authority
+                        .fail("regional journal terminal state unavailable");
+                    false
+                }
             }
         } else {
-            self.emit(value);
+            let admitted = self.try_emit(value);
             self.sealed.store(true, Ordering::Release);
+            admitted
         }
     }
 
@@ -392,7 +456,13 @@ fn start_selected_journal(
             checkpoint,
         )
     } else {
-        start_journal(path, storage.minimum_free_bytes, authority, checkpoint)
+        start_journal(
+            path,
+            storage.minimum_free_bytes,
+            MAX_JOURNAL_BYTES,
+            authority,
+            checkpoint,
+        )
     }
 }
 
@@ -559,6 +629,7 @@ async fn observe_closed_progress_witnesses<T: Send + 'static>(
 fn start_journal(
     path: &Path,
     minimum_free_bytes: u64,
+    maximum_bytes: usize,
     authority: Arc<Authority>,
     mut checkpoint: Option<checkpoint::Writer>,
 ) -> Result<(Journal, oneshot::Receiver<JournalSummary>)> {
@@ -615,16 +686,16 @@ fn start_journal(
                     bytes.push(b'\n');
                     ensure!(
                         bytes.len() <= MAX_JOURNAL_LINE_BYTES,
-                        "regional journal line capacity"
+                        JournalPressure::byte_limit("regional journal line capacity")
                     );
                     ensure!(
-                        summary.bytes_written.saturating_add(bytes.len()) <= MAX_JOURNAL_BYTES,
-                        "regional journal byte capacity"
+                        summary.bytes_written.saturating_add(bytes.len()) <= maximum_bytes,
+                        JournalPressure::byte_limit("regional journal byte capacity")
                     );
                     ensure!(
                         fs4::available_space(&directory)?
                             >= minimum_free_bytes.saturating_add(bytes.len() as u64),
-                        "regional journal storage pressure"
+                        JournalPressure::free_space("regional journal storage pressure")
                     );
                     output.write_all(&bytes)?;
                     output.flush()?;
@@ -657,7 +728,7 @@ fn start_journal(
         })();
         if let Err(error) = outcome {
             summary.failure = Some(error.to_string());
-            authority.fail("regional journal write failed");
+            authority.fail_journal("regional journal write failed", &error);
         } else {
             summary.sha256 = Some(format!("{:x}", digest.finalize()));
         }
@@ -746,6 +817,7 @@ struct StationContinuity {
     generation: Arc<AtomicU64>,
     selected_connection: String,
     standby: Option<Arc<standby::Route>>,
+    view: Option<station_view::Publisher>,
 }
 
 impl StationContinuity {
@@ -847,6 +919,7 @@ fn is_zero(value: &u64) -> bool {
 }
 
 struct StationWorker {
+    view: Option<station_view::Publisher>,
     key: SeedLinkStationKey,
     selected: String,
     runtime: RegionalStationRuntime,
@@ -1137,12 +1210,13 @@ impl StationWorker {
             .ingress
             .get(next)
             .context("standby ingress disappeared")?;
+        let observed = self.clock.now()?;
         let mut event = standby.proof.select_live(
             &mut self.runtime,
             &self.key,
             next,
             (primary.connection.session(), alternate.connection.session()),
-            self.clock.now()?,
+            observed,
         )?;
         let selected = event["status"] == "selected";
         event["loss_generation"] = json!(lost_generation);
@@ -1167,6 +1241,9 @@ impl StationWorker {
             self.journal.try_emit(event),
             "regional standby proof journal unavailable"
         );
+        if selected && let Some(view) = &self.view {
+            view.select(&self.selected, observed);
+        }
         Ok(selected)
     }
 
@@ -1542,6 +1619,17 @@ impl StationWorker {
             event["motion_failure"] = json!(reason);
         }
         if self.publish(event, &update.products)? {
+            if delivery.connection == self.selected {
+                self.publish_station_view(
+                    update.failure.is_none().then_some(record.as_ref()),
+                    &update.products,
+                    update
+                        .failure
+                        .as_ref()
+                        .map(|_| station_view::PROCESSING_FAILURE),
+                    false,
+                );
+            }
             if self.working_retirement
                 && let Some(input) = &update.input_observation
             {
@@ -1660,6 +1748,15 @@ impl StationWorker {
                             .extend(fields);
                     }
                     if self.publish(event, &update.products)? {
+                        self.publish_station_view(
+                            None,
+                            &update.products,
+                            update
+                                .failure
+                                .as_ref()
+                                .map(|_| station_view::PROCESSING_FAILURE),
+                            false,
+                        );
                         self.offer_source(None, &update, magnitude);
                     }
                 }
@@ -1702,6 +1799,27 @@ impl StationWorker {
             }
         }
         summary
+    }
+
+    fn publish_station_view(
+        &mut self,
+        record: Option<&NormalizedWaveformRecord>,
+        products: &[ProductEnvelope],
+        failure_category: Option<&'static str>,
+        finished: bool,
+    ) {
+        if let Some(view) = &mut self.view
+            && let Ok(observed) = self.clock.now()
+        {
+            view.station(
+                record,
+                products,
+                self.runtime.processing_summary(&self.key),
+                failure_category,
+                finished,
+                observed,
+            );
+        }
     }
 }
 
@@ -1768,6 +1886,12 @@ async fn run_station(
         })
         .await?;
         if finish {
+            worker.publish_station_view(
+                None,
+                &[],
+                worker.authority.station_failure_category(),
+                true,
+            );
             return Ok(worker.summary());
         }
     }
@@ -1849,6 +1973,9 @@ fn dispatch(
             route
                 .continuity
                 .break_continuity(id, false, &journal.authority);
+            if let Some(view) = &route.continuity.view {
+                view.withheld(id, enqueued_at);
+            }
             let reason = match error {
                 StationDispatchError::Full => "station_queue_full",
                 StationDispatchError::Closed => {
@@ -2207,9 +2334,18 @@ async fn run_connection(
         first.channel_capacity(),
         first.max_payload_bytes(),
     )?;
+    let station_views: Vec<_> = routes
+        .values()
+        .filter_map(|route| route.continuity.view.as_ref())
+        .collect();
     let mut observations = DevelopmentCaptureObservations::default();
     let observe = |event: &SeedLinkCaptureEvent| {
         observations.observe(event);
+        // Mark the selected transport's loss before dispatch can wake a
+        // station worker and prove a replacement route.
+        for view in &station_views {
+            view.transport(&group.id, event, clock.as_ref());
+        }
         dispatch(
             &group.id,
             group.grant.as_ref().map(|grant| grant.ordinal),
@@ -2260,6 +2396,13 @@ async fn run_connection(
         )
         .await
     };
+    if !station_views.is_empty()
+        && let Ok(observed) = clock.now()
+    {
+        for view in station_views {
+            view.disconnected(&group.id, observed);
+        }
+    }
     if matches!(&acquisition, Err(eew_core::AcquisitionError::Clock(_))) {
         authority.fail("regional acquisition authority clock failed");
     }
@@ -2531,7 +2674,7 @@ pub async fn run_with_policy_predecessor(
         options,
         RegionalRunAdmission {
             observed_policy_predecessor,
-            source_signature: None,
+            ..RegionalRunAdmission::default()
         },
     )
     .await
@@ -2543,6 +2686,7 @@ pub struct RegionalRunAdmission {
     pub observed_policy_predecessor:
         Option<crate::regional_policy_publication::recovery::Predecessor>,
     pub source_signature: Option<SourceSignature>,
+    pub station_view: Option<StationViewRequest>,
 }
 
 pub async fn run_with_admission(
@@ -2557,12 +2701,34 @@ pub async fn run_with_admission(
     let RegionalRunAdmission {
         observed_policy_predecessor,
         source_signature,
+        mut station_view,
     } = admission;
     let working_retirement = options.working_retirement;
     let predecessor = &options.predecessor;
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config = Arc::new(serde_json::from_slice::<RegionalConfig>(&descriptor)?);
     validate_shape(&config)?;
+    if let Some(fixed) = station_view
+        .as_ref()
+        .and_then(station_view::StationViewRequest::fixed)
+    {
+        let matches =
+            |network: &str, station: &str| fixed.network() == network && fixed.station() == station;
+        ensure!(
+            config
+                .stations
+                .iter()
+                .any(|station| matches(&station.network, &station.station)),
+            "regional station view requires an assigned station"
+        );
+        ensure!(
+            !config
+                .verified_standbys
+                .iter()
+                .any(|station| matches(&station.network, &station.station)),
+            "regional station view requires a fixed selected connection"
+        );
+    }
     let capture_successors = capture_grants::configured(&config.connections);
     ensure!(
         !capture_successors || (working_retirement && !options.shadow_dsp),
@@ -3112,29 +3278,38 @@ pub async fn run_with_admission(
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes_by_connection = BTreeMap::<String, BTreeMap<String, StationRoute>>::new();
     let mut workers = Vec::new();
-    let regional_direct = direct_config
-        .as_ref()
-        .map(|(selection, bytes)| {
-            let summaries = runtimes
-                .values()
-                .flat_map(RegionalStationRuntime::summaries)
-                .collect::<Vec<_>>();
-            let configurations =
-                crate::regional_station::motion_configurations(&summaries, has_verified_triplets)?;
-            nowcast::start(
-                run_directory,
-                derived::journal_storage(minimum_free, direct_journal_epochs),
-                &producer,
-                selection,
-                bytes,
-                started_at,
-                configurations,
-                clock.clone(),
-                projection_interval,
-                regional_policy.as_ref().map(|run| run.dispatch.clone()),
-            )
-        })
-        .transpose()?;
+    let nowcast_ready = station_view
+        .as_mut()
+        .and_then(station_view::StationViewRequest::take_nowcast_ready);
+    let regional_direct = if let Some((selection, bytes)) = &direct_config {
+        let summaries = runtimes
+            .values()
+            .flat_map(RegionalStationRuntime::summaries)
+            .collect::<Vec<_>>();
+        let configurations =
+            crate::regional_station::motion_configurations(&summaries, has_verified_triplets)?;
+        Some(nowcast::start(
+            run_directory,
+            derived::journal_storage(minimum_free, direct_journal_epochs),
+            &producer,
+            selection,
+            bytes,
+            started_at,
+            configurations,
+            clock.clone(),
+            projection_interval,
+            regional_policy.as_ref().map(|run| run.dispatch.clone()),
+            nowcast_ready,
+        )?)
+    } else {
+        if let Some(ready) = nowcast_ready {
+            ready.send(None).unwrap_or(());
+        }
+        None
+    };
+    let source_ready = station_view
+        .as_mut()
+        .and_then(station_view::StationViewRequest::take_source_ready);
     let regional_source = if let Some((selection, configuration)) = &source_config {
         let bindings = crate::regional_station::station_detector_bindings(
             runtimes
@@ -3154,8 +3329,12 @@ pub async fn run_with_admission(
             source_sites,
             source_prediction,
             conditional_source_policy,
+            source_ready,
         )?)
     } else {
+        if let Some(ready) = source_ready {
+            ready.send(None).unwrap_or(());
+        }
         None
     };
     for station in &config.stations {
@@ -3185,6 +3364,33 @@ pub async fn run_with_admission(
             .iter()
             .find(|standby| standby.network == key.network() && standby.station == key.station())
             .map(|standby| Arc::new(standby::Route::new(standby.connection.clone())));
+        let view = if let Some(request) = &mut station_view
+            && request.tracks(&key)
+        {
+            Some(
+                request.attach(
+                    &key,
+                    ingress
+                        .get(&selected)
+                        .context("selected station ingress")?
+                        .connection
+                        .session(),
+                    (
+                        &selected,
+                        standby_route
+                            .as_ref()
+                            .map(|route| route.connection.as_str()),
+                    ),
+                    runtime
+                        .processing_summary(&key)
+                        .context("selected station processing")?
+                        .clone(),
+                    clock.now()?,
+                )?,
+            )
+        } else {
+            None
+        };
         if standby_route.is_some() {
             runtime.enable_cold_failover();
         }
@@ -3243,6 +3449,7 @@ pub async fn run_with_admission(
                 generation: generation.clone(),
                 selected_connection: station.selected_connection.clone(),
                 standby: standby_route,
+                view: view.clone(),
             },
             queue_drops.clone(),
             config.station_queue_capacity,
@@ -3288,6 +3495,7 @@ pub async fn run_with_admission(
             })
             .transpose()?;
         let worker = StationWorker {
+            view,
             key: key.clone(),
             selected,
             runtime,
@@ -3333,6 +3541,9 @@ pub async fn run_with_admission(
             tokio::spawn(run_station(worker, receiver, slots.clone())),
             activity,
         ));
+    }
+    if let Some(request) = station_view {
+        request.finish()?;
     }
     if options.checkpoint {
         journal
@@ -4148,6 +4359,7 @@ mod tests {
                         generation: Arc::new(AtomicU64::new(0)),
                         selected_connection: selected.to_owned(),
                         standby: None,
+                        view: None,
                     },
                 },
             );
@@ -4250,6 +4462,7 @@ mod tests {
                 generation: generation.clone(),
                 selected_connection: "primary".to_owned(),
                 standby: Some(standby.clone()),
+                view: None,
             },
             queue_drops.clone(),
             1,
@@ -4356,6 +4569,187 @@ mod tests {
     }
 
     #[test]
+    fn journal_bounds_reach_the_regional_station_cut_and_a_fresh_owner_clears_them() -> Result<()> {
+        use eew_backend::{
+            BackendService, LinkState,
+            live_station::{
+                DevelopmentStationProcessor, monitor,
+                view::{
+                    Health, REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+                    SCHEMA,
+                },
+            },
+        };
+        use eew_core::ManualClock;
+        use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+        use eew_ingest::{
+            FrameLimits, SeedLinkEndpoint, SeedLinkProtocol, SeedLinkStationSubscription,
+            SeedLinkTransportSecurity,
+        };
+        use eew_protocol::{BackendMode, BuildIdentity, Limits, OpaqueId, ProtocolTimestamp};
+
+        let root = tempfile::tempdir()?;
+        let first = json!({"record_type":"authored_header"});
+        let event = json!({"record_type":"authored_diagnostic","words":"bounded work"});
+        let first_len = serde_json::to_vec(&first)?.len() + 1;
+        let event_len = serde_json::to_vec(&event)?.len() + 1;
+        let byte_limit = first_len + event_len - 1;
+        let producer = ProducerIdentity {
+            component: "fixture.pressure".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build", "fixture.pressure")?,
+                commit_sha: "0".repeat(40),
+                version: "0.1.0".to_owned(),
+                target: "authored".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: eew_protocol::Sha256Hex::from_content_hash(
+                eew_domain::ContentHash::from_bytes([0; 32]),
+            ),
+        };
+        let station = SeedLinkStationKey::new("XF", "PRESS")?;
+        let session = SeedLinkSessionConfig::new(
+            SeedLinkEndpoint::new("127.0.0.1", 18000, SeedLinkTransportSecurity::Plaintext)?,
+            SeedLinkProtocol::V4,
+            vec![SeedLinkStationSubscription::new(
+                station.clone(),
+                vec!["00_H_H_Z.D".to_owned()],
+            )?],
+            Some("ShakeMon::authored-pressure".to_owned()),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            FrameLimits::default(),
+        )?;
+        let utc = UtcTimestamp::from_unix_nanos(1_700_000_000_000_000_000)?;
+        let clock = Arc::new(ManualClock::new(
+            ServerReceiptTimestamp::new(utc),
+            MonotonicTimestamp::from_nanos(10),
+        ));
+        for (name, disk_reserve, fault) in [
+            (
+                "limited",
+                0,
+                Some((
+                    REGIONAL_JOURNAL_BYTE_LIMIT,
+                    "regional journal byte capacity",
+                )),
+            ),
+            (
+                "low-space",
+                u64::MAX,
+                Some((
+                    REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+                    "regional journal storage pressure",
+                )),
+            ),
+            ("fresh", 0, None),
+        ] {
+            let path = root.path().join(format!("{name}.jsonl"));
+            let run = authority();
+            let (mut request, ready) = StationViewRequest::monitor();
+            let processing = DevelopmentStationProcessor::new(producer.clone())?
+                .summary()
+                .clone();
+            let mut publisher = request.attach(
+                &station,
+                &session,
+                ("route.a", None),
+                processing,
+                clock.now()?,
+            )?;
+            let mut service = BackendService::new_with_publication_clock(
+                &format!("fixture.{name}"),
+                &format!("epoch.{name}"),
+                producer.clone(),
+                ProtocolTimestamp::from_utc(utc),
+                Limits {
+                    maximum_message_bytes: 16_777_216,
+                    maximum_snapshot_products: 256,
+                    maximum_delta_changes: 256,
+                    maximum_waveform_viewport_samples: 8192,
+                    journal_capacity: 256,
+                    maximum_monitored_sites: 32,
+                },
+                clock.clone(),
+            )?;
+            request.finish()?;
+            service.attach_development_regional_station_monitor(ready.blocking_recv()?)?;
+            let read_health = |service: &mut BackendService| -> Result<Health> {
+                let cut = service.snapshot();
+                assert_eq!(cut.mode, BackendMode::LiveShadow);
+                let health = cut
+                    .products
+                    .iter()
+                    .find(|p| p.payload_schema_version == SCHEMA)
+                    .context("regional station health envelope")?;
+                let health: Health = serde_json::from_value(health.payload.clone())?;
+                let monitor = cut
+                    .products
+                    .iter()
+                    .find(|product| product.payload_schema_version == monitor::SCHEMA)
+                    .context("regional monitor health envelope")?;
+                let monitor: monitor::Monitor = serde_json::from_value(monitor.payload.clone())?;
+                assert_eq!(monitor.stations.len(), 1);
+                assert_eq!(
+                    monitor.stations[0].health.failure_category,
+                    health.failure_category
+                );
+                Ok(health)
+            };
+            assert!(read_health(&mut service)?.failure_category.is_none());
+
+            let (journal, done) =
+                start_journal(&path, disk_reserve, byte_limit, run.clone(), None)?;
+            assert!(journal.try_emit(first.clone()));
+            match name {
+                "limited" => assert!(journal.try_emit(event.clone())),
+                "fresh" => assert!(journal.seal(json!({"record_type":"finalization"}))),
+                _ => {}
+            }
+            let result = done.blocking_recv()?;
+            assert_eq!(
+                result.failure.as_deref(),
+                fault.map(|(_, diagnostic)| diagnostic)
+            );
+            assert_eq!(
+                run.failure().as_deref(),
+                fault.map(|_| "regional journal write failed")
+            );
+            assert_eq!(*run.stop.borrow(), fault.is_some());
+            if name == "limited" {
+                assert_eq!(result.bytes_written, first_len);
+                assert_eq!(
+                    fs::read(&path)?,
+                    [serde_json::to_vec(&first)?, vec![b'\n']].concat()
+                );
+            }
+            if name == "fresh" {
+                assert_eq!(result.lines_written, 2);
+                assert!(result.sha256.is_some());
+            }
+            publisher.station(
+                None,
+                &[],
+                None,
+                run.station_failure_category(),
+                true,
+                clock.now()?,
+            );
+            assert!(service.poll_development_live_station()?.is_some());
+            let health = read_health(&mut service)?;
+            assert!(health.finished);
+            assert_eq!(health.transport_link, LinkState::Lost);
+            assert_eq!(
+                health.failure_category.as_deref(),
+                fault.map(|(category, _)| category)
+            );
+            assert!(!health.warning_capability);
+            assert_eq!(health.known_loss_events, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn journal_pressure_is_explicit_and_sealing_releases_retained_sender() -> Result<()> {
         let failed = authority();
         let (sender, _receiver) = synchronous::sync_channel(1);
@@ -4373,7 +4767,7 @@ mod tests {
         let root = tempfile::TempDir::new()?;
         let healthy = authority();
         let path = root.path().join("journal.jsonl");
-        let (journal, writer) = start_journal(&path, 0, healthy.clone(), None)?;
+        let (journal, writer) = start_journal(&path, 0, MAX_JOURNAL_BYTES, healthy.clone(), None)?;
         let retained_sender = journal.clone();
         journal.emit(json!({"record_type":"finalization"}));
         journal.sealed.store(true, Ordering::Release);

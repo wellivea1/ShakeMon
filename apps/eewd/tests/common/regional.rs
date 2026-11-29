@@ -207,6 +207,17 @@ pub fn qualified_count_packet(
     second: u8,
     seq: u64,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    qualified_count_packet_on_grid(channel, second, 0, 93, 100, seq)
+}
+
+pub fn qualified_count_packet_on_grid(
+    channel: &str,
+    second: u8,
+    nanosecond: u32,
+    microseconds: i8,
+    samples: usize,
+    seq: u64,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     // A separate high-amplitude packet requires a Steim frame count outside
     // the admitted secondary domain. Preserve that refusal as well as a
     // resolvable onset under the unchanged detector configuration.
@@ -215,7 +226,7 @@ pub fn qualified_count_packet(
         20 => 1000,
         _ => 1,
     };
-    let signal = (0..100)
+    let signal = (0..samples)
         .map(|i| scale * ([1, 3, 5, 2, -1, -3, -5, -2][i % 8]))
         .collect();
     let mut m = MseedRecord::new()
@@ -226,7 +237,7 @@ pub fn qualified_count_packet(
             hour: 0,
             minute: 0,
             second,
-            nanosecond: 0,
+            nanosecond,
         })
         .with_sample_rate(100.0)
         .with_encoding(EncodingFormat::Steim2)
@@ -237,7 +248,7 @@ pub fn qualified_count_packet(
     m.byte_order = ByteOrder::Big;
     let mut payload = encode(&m)?;
     assert_eq!(&payload[56..58], &1001_u16.to_be_bytes());
-    payload[61] = 93;
+    payload[61] = microseconds.to_ne_bytes()[0];
     payload[62] = 70;
     payload[63] = u8::try_from(
         payload[64..]

@@ -8,7 +8,7 @@ use eew_ingest::{
 };
 use eew_products::geometry::GeoPoint;
 
-use crate::historical::HistoricalSession;
+use crate::{BackendError, historical::HistoricalSession, preparation::checkpoint};
 use std::sync::Arc;
 
 /// Metadata support for one external observation; coordinates never come from
@@ -53,7 +53,8 @@ pub(crate) fn resolve(
     descriptor: &HistoricalSession,
     file: &eew_ingest::stp_phase::StpPhaseFile,
     snapshots: &[AdmittedStationXmlSnapshot],
-) -> Vec<HistoricalPhaseInput> {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<HistoricalPhaseInput>, BackendError> {
     let difference = descriptor.external_reference.as_ref().and_then(|catalog| {
         (catalog.event_id != file.event.event_id
             || catalog.origin_unix_nanos != file.event.origin_utc.unix_nanos())
@@ -66,9 +67,10 @@ pub(crate) fn resolve(
     let provider: Arc<str> = Arc::from(descriptor.provider.as_str());
     let endpoint: Arc<str> = Arc::from(descriptor.endpoint.as_str());
     let event = Arc::new(file.event.clone());
-    file.observations
-        .iter()
-        .map(|observation| HistoricalPhaseInput {
+    let mut inputs = Vec::with_capacity(file.observations.len());
+    for observation in &file.observations {
+        checkpoint(cancelled)?;
+        inputs.push(HistoricalPhaseInput {
             provider: Arc::clone(&provider),
             endpoint: Arc::clone(&endpoint),
             raw_file_sha256: file.raw_sha256,
@@ -76,8 +78,9 @@ pub(crate) fn resolve(
             observation: observation.clone(),
             catalog_difference: difference.clone(),
             support: support(descriptor, observation, snapshots),
-        })
-        .collect()
+        });
+    }
+    Ok(inputs)
 }
 
 fn support(

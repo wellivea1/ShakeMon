@@ -25,6 +25,8 @@ unsupported. Neither path has continuous-operation, latency or warning qualifica
 | --- | --- | --- |
 | Raw capture | `eewctl provider capture` or `eewd --development-capture` | Enabled schema-4 development profile; finite raw capture |
 | Regional station processing | `eewd --development-regional PRIVATE_DESCRIPTOR` | Compatible finite v4 profiles, original pinned metadata and explicit station assignments |
+| Regional station monitor | `eewd --serve --development-regional PRIVATE_DESCRIPTOR --regional-station-monitor` | All exact station assignments, up to 64 |
+| Regional station health in the console | `eewd --serve --development-regional PRIVATE_DESCRIPTOR --regional-station-view NETWORK STATION` | One explicitly selected station with a fixed connection |
 | Capture with metadata | `eewd --development-capture` | Also enable development StationXML |
 | Station processing | Add `--development-station-processing` | Pinned metadata and supported /5 processing inputs |
 | Local live-shadow service | `eewd --serve --development-live-shadow` | Finite capture plus metadata; separate from replay |
@@ -37,6 +39,57 @@ unsupported. Neither path has continuous-operation, latency or warning qualifica
 > keep raw data and local configuration outside Git, and use an explicit new run
 > directory. These modes do not qualify clocks, scientific accuracy, public alerts
 > or automated protective action.
+
+For an approved run with the regional monitor, open **Stations** in the console
+connected to the daemon's local endpoint. The roster lists every configured
+network and station, including routes awaiting verified input. Receipt age is
+elapsed time on the daemon's monotonic clock since its latest verified arrival
+from that station's current transport session. A loss or reconnect clears the
+current receipt until the selected session delivers again. Open the waveform
+from a station row, or choose the exact channel under **Waveforms**. Each station
+has a separate bounded raw-count preview, with retention for up to 16 channels.
+The console can show a retained trace from a lost or stale session as last
+observed. The **Station processing** details under **Connection and alerts** follow the
+first descriptor assignment in monitor mode.
+
+For a fixed station view, open **Connection and alerts → Station processing** in
+the console connected to the daemon's local endpoint. The selected station
+shows its configured channels, original admitted receipts, last sample time
+and host UTC receipt time. After a reconnect, the current delivery count
+waits for a fresh receipt from the negotiated session. The last admitted
+receipt stays available for inspection. Events on other regional connections
+remain in the regional journal.
+The **Stations** view also presents the selected station's journal-admitted
+detection candidates and phase picks with their original timing and evidence.
+The local display keeps a bounded prefix and counts omitted batches in station
+processing diagnostics. The regional source owner and journal retain their
+independent data and admission limits.
+
+If the regional descriptor enables verified source fitting, **Events** shows
+its admitted event hypotheses, source and magnitude revisions, and linked
+P/S arrival fields. The panel shows the original source publication time and
+its clock basis. Once a revision is withdrawn or its presentation lease
+expires, the current map and arrivals stop using it. See the retained event
+records for the original status. An enabled source-prediction track publishes
+its original PGA/PGV field for the matching source revision. BA08 requires a
+supported moment magnitude. With only local magnitude, the field's original
+unavailable cells remain visible for inspection.
+
+When `verified_source_sites` pins a site snapshot, start the local service with
+the matching `--site-registry` file. **Sites** shows the regional journal's
+original conditional P/S references for matching saved site revisions. Changing
+a saved site clears references for the earlier revision. Each reference stays
+tied to its original source and arrival revisions and their live lease.
+
+If the regional descriptor enables verified direct motion, the local console
+also receives the original observed PGA and PGV grids. These come from admitted
+station motion and can appear without source fitting. The map displays supported
+cells within their receipt-clock lease and withholds cells that lack coverage.
+
+The local service can answer raw-count viewport requests for an attached
+station. Its bounded in-memory history retains admitted integer samples on
+their original sample clock. The Station processing panel reports current
+delivery independently of retained waveform coverage.
 
 ## Configure and run a finite capture
 

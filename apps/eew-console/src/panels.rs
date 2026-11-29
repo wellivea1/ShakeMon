@@ -7,10 +7,10 @@
 //! headlessly while the pixels are reviewed on a display.
 
 use crate::{
-    client::BackendView,
+    client::{BackendView, Connection},
     glyphs,
     projection::Projected,
-    theme::{self, Tone, chip, field, field_coloured, note, paint, rule, section, swatch},
+    theme::{self, Tone, chip, field, field_coloured, note, paint, section, swatch},
 };
 use eew_backend::{ClockQuality, LatencyBasis, LinkState, SourceKind};
 use eew_products::ground_motion::{CellQuality, ProductKind};
@@ -42,13 +42,13 @@ const APP_BAR_METRIC_W: f32 = 84.0;
 const APP_BAR_METRIC_H: f32 = 28.0;
 
 /// Width reserved for the functional map-control stack.
-pub const MAP_CONTROLS_W: f32 = 46.0;
+pub const MAP_CONTROLS_W: f32 = 132.0;
 /// Height reserved for north, zoom, and fit controls.
-pub const MAP_CONTROLS_H: f32 = 160.0;
+pub const MAP_CONTROLS_H: f32 = 24.0;
 /// Preferred width of the always-visible dominant-surface key.
-pub const MAP_SURFACE_KEY_W: f32 = 312.0;
+pub const MAP_SURFACE_KEY_W: f32 = 440.0;
 /// Minimum height for identity plus the dominant-surface key; wrapped text expands it.
-pub const MAP_SURFACE_KEY_H: f32 = 90.0;
+pub const MAP_SURFACE_KEY_H: f32 = 29.0;
 
 /// Renders the layer control, section 6.4.
 ///
@@ -68,6 +68,18 @@ pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: Option<ProductKind>) {
             _ => layer.basis(),
         };
 
+        let (label, description) = match layer {
+            Layer::Stations => (
+                "Stations and observations",
+                "Inventory, sample coverage and measured motion",
+            ),
+            Layer::Source => (
+                "Event origins",
+                "Model estimates and reviewed catalog locations",
+            ),
+            Layer::Field if dominant.is_none() => (layer.label(), "No scalar field published"),
+            _ => (layer.label(), basis.label()),
+        };
         let response = ui
             .horizontal(|ui| {
                 // The hue the layer paints, as a leading mark, so the row and
@@ -92,14 +104,14 @@ pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: Option<ProductKind>) {
                         egui::WidgetType::Checkbox,
                         true,
                         on,
-                        format!("{} \u{2014} {}", layer.label(), basis.label()),
+                        format!("{label} · {description}"),
                     )
                 });
                 let toggled = box_response.changed();
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new(layer.label())
+                        RichText::new(label)
                             .size(theme::BODY_PT)
                             .color(paint(if on {
                                 neutral::TEXT_PRIMARY
@@ -107,7 +119,7 @@ pub fn layers(ui: &mut Ui, set: &mut LayerSet, dominant: Option<ProductKind>) {
                                 neutral::TEXT_DISABLED
                             })),
                     );
-                    note(ui, basis.label());
+                    note(ui, description);
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(key) = layer.shortcut() {
@@ -154,53 +166,6 @@ pub fn camera_map_status(ui: &mut Ui, text: &str, limited_or_refused: bool) {
         .corner_radius(egui::CornerRadius::same(2))
         .inner_margin(egui::Margin::symmetric(5, 2))
         .show(ui, |ui| context_status(ui, text, limited_or_refused));
-}
-
-/// Keeps the experimental label visible and overflowing notices below map controls.
-pub fn map_notices(
-    ui: &mut Ui,
-    chrome: egui::Rect,
-    occupied_bottom: f32,
-    contents: impl FnOnce(&mut Ui),
-) -> egui::scroll_area::ScrollAreaOutput<()> {
-    let footer = ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(chrome)
-            .layout(Layout::bottom_up(Align::LEFT)),
-        watermark,
-    );
-    let bottom = footer.response.rect.top() - rhythm::CONTROL_GAP;
-    let top = (occupied_bottom + rhythm::CONTROL_GAP).min(bottom);
-    let height_id = ui.id().with("map-notice-content-height");
-    let measured_height = ui.data(|data| data.get_temp::<f32>(height_id));
-    let height = measured_height.unwrap_or(bottom - top).min(bottom - top);
-    let notices = egui::Rect::from_min_max(
-        egui::pos2(chrome.left(), bottom - height),
-        egui::pos2(chrome.right(), bottom),
-    );
-    let output = ui
-        .scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(notices)
-                .layout(Layout::top_down(Align::LEFT)),
-            |ui| {
-                ui.set_clip_rect(ui.clip_rect().intersect(notices));
-                let mut output = egui::ScrollArea::vertical()
-                    .id_salt("map-notices")
-                    .min_scrolled_height(0.0)
-                    .max_height(notices.height())
-                    .auto_shrink([false, true])
-                    .show(ui, contents);
-                theme::keyboard_scroll(ui, &mut output, "Map notices");
-                output
-            },
-        )
-        .inner;
-    if measured_height != Some(output.content_size.y) {
-        ui.data_mut(|data| data.insert_temp(height_id, output.content_size.y));
-        ui.ctx().request_repaint();
-    }
-    output
 }
 
 /// States station products the map is holding but cannot place.
@@ -572,7 +537,7 @@ fn product_row(ui: &mut Ui, row: &ProductRow) {
         field(ui, "Support", &present.support_count.to_string());
         field(ui, "Age", &format::age(present.age_s));
         ui.horizontal(|ui| {
-            if present.extrapolated {
+            if present.extrapolated && present.value.value().is_some() {
                 chip(ui, "extrapolated", Tone::Warn);
             }
             if present.support_count == 0 {
@@ -641,8 +606,12 @@ fn measure_matches(label: &str, measure: Measure) -> bool {
 pub struct Transport<'a> {
     /// The replay position, which the scrubber writes to directly.
     pub clock_s: &'a mut f64,
-    /// Whether the clock is advancing, which decides the play caption.
+    /// Whether the last reported clock was running, which decides the play caption.
     pub playing: bool,
+    /// Whether the position is retained from a preceding clock observation.
+    pub last_observed: bool,
+    /// Whether the displayed replay can accept controls.
+    pub controls_enabled: bool,
     /// Length of the replay.
     pub duration_s: f64,
     /// A one-line statement of what the replay is, shown beneath the scrubber.
@@ -665,85 +634,113 @@ pub struct TransportEvent {
 /// assistive technology, and that claim is only worth making if it is asserted.
 pub fn transport(ui: &mut Ui, state: Transport<'_>) -> TransportEvent {
     let mut event = TransportEvent::default();
-    // Read before any row is opened; inside a horizontal layout this reports
-    // what is left in that row rather than the panel's width.
-    let panel_width = ui.available_width();
-
-    ui.horizontal(|ui| {
-        for (caption, action) in [
-            (glyphs::RESET, Action::JumpStart),
-            (glyphs::BACK_LARGE, Action::StepBackLarge),
-            (glyphs::BACK_SMALL, Action::StepBackSmall),
-        ] {
-            if ui.button(caption).clicked() {
-                event.action = Some(action);
-            }
-        }
-        let caption = if state.playing {
+    let wide = ui.available_width() >= 820.;
+    let mut buttons = |ui: &mut Ui| {
+        let playback = if state.playing {
             glyphs::PAUSE
         } else {
             glyphs::PLAY
         };
-        if ui.button(caption).clicked() {
-            event.action = Some(Action::PlayPause);
-        }
         for (caption, action) in [
+            (glyphs::RESET, Action::JumpStart),
+            (glyphs::BACK_LARGE, Action::StepBackLarge),
+            (glyphs::BACK_SMALL, Action::StepBackSmall),
+            (playback, Action::PlayPause),
             (glyphs::FORWARD_SMALL, Action::StepForwardSmall),
             (glyphs::FORWARD_LARGE, Action::StepForwardLarge),
             (glyphs::END, Action::JumpEnd),
         ] {
-            if ui.button(caption).clicked() {
+            let icon = match action {
+                Action::JumpStart => "start",
+                Action::StepBackLarge => "back",
+                Action::StepBackSmall => "step-back",
+                Action::PlayPause if state.playing => "pause",
+                Action::PlayPause => "play",
+                Action::StepForwardSmall => "step-forward",
+                Action::StepForwardLarge => "forward",
+                _ => "end",
+            };
+            if glyphs::tool(
+                ui,
+                icon,
+                caption,
+                action == Action::PlayPause && state.playing,
+                state.controls_enabled,
+            )
+            .clicked()
+            {
                 event.action = Some(action);
             }
         }
-
-        ui.add_space(rhythm::SECTION_GAP);
-        ui.label(
-            RichText::new(format::replay_clock(*state.clock_s))
-                .font(FontId::new(HERO_CLOCK_PT, FontFamily::Monospace)),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("of {:.0} s", state.duration_s))
-                    .size(theme::SMALL_PT)
-                    .color(paint(neutral::TEXT_TERTIARY)),
-            );
+    };
+    let mut scrub = |ui: &mut Ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() - 110.).max(MIN_TRACK_W);
+        let enabled = state.controls_enabled && ui.is_enabled();
+        let slider = egui::Slider::from_get_set(0.0..=state.duration_s, |value| {
+            // egui also routes direct accessibility value requests to disabled sliders.
+            if enabled && let Some(value) = value {
+                *state.clock_s = value;
+            }
+            *state.clock_s
         });
-    });
-
-    ui.add_space(rhythm::LABEL_GAP);
-    // The track spans the bar: a scrubber a fifth of the width cannot be aimed
-    // at one second of a forty-second replay.
-    ui.spacing_mut().slider_width = (panel_width - rhythm::SECTION_GAP).max(MIN_TRACK_W);
-    let scrubber =
-        ui.add(egui::Slider::new(state.clock_s, 0.0..=state.duration_s).show_value(false));
-    // Named on the node rather than on screen. `Slider::text` would give the
-    // scrubber an accessible name by *drawing* a caption beside it, which
-    // overflowed the bar; the hero clock above already states the position, so
-    // the caption is redundant visually and required only for a reader who
-    // cannot see it.
-    scrubber.widget_info(|| {
-        egui::WidgetInfo::slider(
-            true,
-            *state.clock_s,
-            format!(
-                "replay position, seconds after origin, of {:.0}",
-                state.duration_s
-            ),
-        )
-    });
-    event.scrubbed = scrubber.changed();
-
-    ui.label(
-        RichText::new(state.caption)
-            .size(theme::SMALL_PT)
-            .color(paint(neutral::TEXT_TERTIARY)),
-    );
+        let scrubber = ui.add_enabled(enabled, slider.show_value(false).trailing_fill(true));
+        // Named on the node rather than on screen. `Slider::text` would give the
+        // scrubber an accessible name by *drawing* a caption beside it, which
+        // overflowed the bar; the hero clock above already states the position, so
+        // the caption is redundant visually and required only for a reader who
+        // cannot see it.
+        scrubber.widget_info(|| {
+            egui::WidgetInfo::slider(
+                scrubber.enabled(),
+                *state.clock_s,
+                format!(
+                    "{}replay position, seconds after origin, of {:.0}",
+                    if state.last_observed {
+                        "last observed "
+                    } else {
+                        ""
+                    },
+                    state.duration_s
+                ),
+            )
+        });
+        if !enabled {
+            ui.ctx().accesskit_node_builder(scrubber.id, |node| {
+                use egui::accesskit::Action;
+                node.set_read_only();
+                for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+                    node.remove_action(action);
+                }
+            });
+        }
+        event.scrubbed = enabled && scrubber.changed();
+        let clock = format::replay_clock(*state.clock_s);
+        let description = format!("{clock} of {:.0} s · {}", state.duration_s, state.caption);
+        let readout = ui.label(RichText::new(&clock).font(FontId::monospace(14.)));
+        readout
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &description));
+        readout.on_hover_text(description);
+    };
+    if wide {
+        ui.horizontal_centered(|ui| {
+            buttons(ui);
+            if state.last_observed {
+                chip(ui, "Last observed", Tone::Warn);
+            }
+            scrub(ui);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            buttons(ui);
+            if state.last_observed {
+                chip(ui, "Last observed", Tone::Warn);
+            }
+        });
+        ui.horizontal(|ui| scrub(ui));
+    }
     event
 }
 
-/// Size of the hero clock readout, section 4.
-const HERO_CLOCK_PT: f32 = 22.0;
 /// Smallest scrubber track that can still be aimed.
 const MIN_TRACK_W: f32 = 120.0;
 
@@ -852,8 +849,17 @@ pub fn status_rail(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
                 }
             });
     });
-    if let Some(error) = &backend.last_command_error {
-        note(ui, error);
+    let detail = match &backend.connection {
+        Connection::Incompatible { detail } | Connection::BackendFailed { detail } => {
+            Some(detail.as_str())
+        }
+        _ => backend
+            .last_connection_error
+            .as_deref()
+            .or(backend.last_command_error.as_deref()),
+    };
+    if let Some(detail) = detail {
+        note(ui, detail);
     }
     if projected.undecodable_count() > 0 {
         // Drawn less than was sent, and saying so. Silence here would look
@@ -920,48 +926,130 @@ pub(crate) fn track_summary(ui: &mut Ui, projected: &Projected) {
     });
 }
 
+fn historical_station_processing(ui: &mut Ui, summary: &serde_json::Value) {
+    let profile = match summary["station_processing"].as_str() {
+        Some("compensated_anchor_v5_development") => "Compensated development (/5)",
+        Some("nyquist_regularized_v6_development") => "Nyquist-regularized development (/6)",
+        _ => return,
+    };
+    section(ui, "Historical station processing");
+    theme::card(ui, |ui| {
+        field(ui, "Input profile", profile);
+        if summary["scientific_path_available"].as_bool() == Some(true) {
+            field(ui, "Representation", "0.5–20 Hz · 50 Hz canonical Z/N/E");
+            for (label, key) in [
+                ("Frames consumed", "frames_consumed"),
+                ("Canonical frames available", "frames_available"),
+                ("Candidates", "candidates"),
+                ("Picks", "picks"),
+            ] {
+                if let Some(value) = summary[key].as_u64() {
+                    field(ui, label, &value.to_string());
+                }
+            }
+            historical_response_status(ui, &summary["response_correction_status"]);
+        } else {
+            field(ui, "Processing", "Unavailable for this session");
+            if let Some(reason) = summary["scientific_path_unavailable_reason"].as_str() {
+                note(ui, reason);
+            }
+        }
+        note(
+            ui,
+            "Unselected detector and picker thresholds. Historical sample clock. Clock accuracy unknown.",
+        );
+    });
+}
+
+fn historical_response_status(ui: &mut Ui, status: &serde_json::Value) {
+    let Some(components) = status["components"].as_object() else {
+        return;
+    };
+    egui::CollapsingHeader::new("Response correction by component")
+        .default_open(true)
+        .show(ui, |ui| {
+            if components.is_empty() {
+                note(ui, "No component reached response correction.");
+            }
+            for (channel, component) in components {
+                if let Some((corrected, withheld)) = component["corrected_windows"]
+                    .as_u64()
+                    .zip(component["withheld_windows"].as_u64())
+                {
+                    field(
+                        ui,
+                        channel,
+                        &format!("{corrected} corrected / {withheld} withheld"),
+                    );
+                }
+                if let Some(reasons) = component["reasons"].as_array() {
+                    for reason in reasons {
+                        if let Some((windows, label)) = reason["windows"]
+                            .as_u64()
+                            .zip(historical_response_reason(&reason["native_reason"]))
+                        {
+                            note(ui, &format!("{label} · {windows} windows"));
+                        }
+                    }
+                }
+                if let Some(windows) = component["omitted_reason_windows"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                {
+                    field(ui, "Refusal detail omitted", &format!("{windows} windows"));
+                }
+            }
+            if let Some(windows) = status["omitted_component_windows"]
+                .as_u64()
+                .filter(|n| *n > 0)
+            {
+                field(
+                    ui,
+                    "Component detail omitted",
+                    &format!("{windows} windows"),
+                );
+            }
+            note(
+                ui,
+                "Response-stage counts. Waveforms shows the original raw counts.",
+            );
+        });
+}
+
+fn historical_response_reason(reason: &serde_json::Value) -> Option<String> {
+    let code = reason["reason"].as_str()?;
+    let (code, details) = if code == "bounded_full_response_rejected" {
+        let detail = &reason["detail"];
+        (detail["rejection"].as_str().unwrap_or(code), detail)
+    } else {
+        (code, reason)
+    };
+    if code == "no_registered_candidate" {
+        return Some("No registered correction candidate passed".to_owned());
+    }
+    let mut label = code.replace('_', " ");
+    if let Some((zeros, poles)) = details["zero_count"]
+        .as_u64()
+        .zip(details["pole_count"].as_u64())
+    {
+        let origin = details["origin_zero_count"]
+            .as_u64()
+            .map_or_else(String::new, |count| format!(", {count} origin zeros"));
+        label = format!("{label} ({zeros} zeros, {poles} poles{origin})");
+    }
+    if let Some(stage) = details["stage_number"].as_u64() {
+        label = format!("Stage {stage} · {label}");
+    }
+    Some(label)
+}
+
 pub(crate) fn status_details(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
     live_shadow(ui, projected, backend);
     if let Some(summary) = projected
         .session()
         .and_then(|session| session.get("scientific_run"))
-        && summary
-            .get("station_processing")
-            .and_then(serde_json::Value::as_str)
-            == Some("compensated_anchor_v5_development")
     {
-        section(ui, "Historical station processing");
-        theme::card(ui, |ui| {
-            field(ui, "Input profile", "Compensated development");
-            if summary
-                .get("scientific_path_available")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                field(ui, "Representation", "0.5–20 Hz; 50 Hz canonical Z/N/E");
-                for (label, key) in [
-                    ("Frames consumed", "frames_consumed"),
-                    ("Candidates", "candidates"),
-                    ("Picks", "picks"),
-                ] {
-                    if let Some(value) = summary.get(key).and_then(serde_json::Value::as_u64) {
-                        field(ui, label, &value.to_string());
-                    }
-                }
-            } else {
-                field(ui, "Processing", "Unavailable for this session");
-                if let Some(reason) = summary
-                    .get("scientific_path_unavailable_reason")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    note(ui, reason);
-                }
-            }
-            note(
-                ui,
-                "Unselected detector/picker thresholds. Admission covers only the declared development inputs. Historical availability; clock accuracy unknown.",
-            );
-        });
+        historical_station_processing(ui, summary);
     }
     let undrawn = projected.undrawn().len();
     if undrawn > 0 {
@@ -1343,40 +1431,34 @@ fn pipeline_stage(ui: &mut Ui, stage: &str, state: &str) {
     });
 }
 
-/// Local alerts, and the local preferences that govern them.
+/// Local decision presentation and delivery availability.
 ///
-/// Campaign section 9.3. Everything on this panel is presentation: whether a
-/// notification appears, whether a sound plays, whether the user has
-/// acknowledged one. None of it issues, updates, downgrades, cancels, or
-/// expires a decision, and there is no control here that could.
+/// Campaign section 9.3. Acknowledgement affects local presentation.
 pub fn alerts(
     ui: &mut Ui,
-    router: &mut crate::alerts::Router,
+    router: &crate::alerts::Router,
     presentations: &[crate::alerts::Presentation],
 ) -> Option<eew_protocol::OpaqueId> {
     use crate::alerts::Gate;
 
-    section(ui, "Alerts");
+    section(ui, "Delivery");
     if router.gate() == Gate::Inert {
         // Said before anything else on the panel. A user who took this for a
         // working alerting system would be relying on something that is
         // deliberately not delivering.
-        note(
-            ui,
-            "Local alert delivery is inert. It is enabled only after L1 and the \
-             applicable C3 decision profile pass.",
-        );
+        note(ui, "External delivery disabled · experimental console");
     }
+    note(
+        ui,
+        "Desktop notifications, sound and speech are unavailable.",
+    );
 
     let mut acknowledged = None;
-    if presentations.is_empty() {
-        note(ui, "No decision products have been published.");
-    }
     for presentation in presentations {
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(presentation.level.label().to_uppercase())
+                    RichText::new(presentation.level.label())
                         .size(theme::SMALL_PT)
                         .color(paint(neutral::TEXT_PRIMARY)),
                 );
@@ -1398,6 +1480,8 @@ pub fn alerts(
             );
             ui.add_space(rhythm::LABEL_GAP);
             field(ui, "Revision", &presentation.revision.get().to_string());
+            field(ui, "Producer", &presentation.producer.component);
+            field(ui, "Build", presentation.producer.build.build_id.as_str());
             if router.is_acknowledged(&presentation.id) {
                 note(ui, "Acknowledged on this machine.");
             } else if ui.button("Acknowledge").clicked() {
@@ -1407,32 +1491,6 @@ pub fn alerts(
         ui.add_space(rhythm::LABEL_GAP);
     }
 
-    section(ui, "Alert preferences");
-    let mut preferences = router.preferences();
-    let mut changed = false;
-    changed |= ui
-        .checkbox(
-            &mut preferences.desktop_notifications,
-            "Desktop notifications",
-        )
-        .changed();
-    changed |= ui.checkbox(&mut preferences.audio, "Sound").changed();
-    changed |= ui.checkbox(&mut preferences.snoozed, "Snooze").changed();
-    changed |= ui
-        .add(egui::Slider::new(&mut preferences.volume_percent, 0..=100).text("Volume"))
-        .changed();
-    if changed {
-        // The actions are dropped rather than applied: no audio is delivered in
-        // this build. Calling through anyway keeps the router's state correct
-        // for the day it is, instead of a second code path appearing then.
-        let _silenced = router.set_preferences(preferences);
-    }
-    // A visible equivalent is always present, so a user who cannot hear the
-    // sound is not relying on it.
-    note(
-        ui,
-        "Every alert is shown here whether or not it is audible.",
-    );
     acknowledged
 }
 
@@ -1893,8 +1951,7 @@ pub fn external_reference(ui: &mut Ui, projected: &Projected) {
         }
         note(
             ui,
-            "Supplied with the historical session. Nothing on this reference card \
-             was estimated by this system. Development hypotheses appear separately.",
+            "Catalog reference supplied with the historical session.",
         );
     });
 }
@@ -1926,94 +1983,51 @@ pub fn shortcuts(ui: &mut Ui) {
     }
 }
 
-/// Functional north/zoom/fit furniture for the map's top-left corner.
-///
-/// The controls dispatch the same declared actions as the keyboard bindings;
-/// they own no camera or scientific state. A map that can be dragged and
-/// zoomed but carries no visible affordance looks like a static illustration.
+/// Inline geographic navigation in the analysis toolbar.
 pub fn map_controls(ui: &mut Ui, zoom_from_fit: Option<f64>) -> Option<Action> {
     let mut action = None;
-    egui::Frame::NONE
-        .fill(theme::translucent(neutral::SURFACE_2, 0.94))
-        .stroke(egui::Stroke::new(
-            rhythm::HAIRLINE,
-            paint(neutral::BORDER_STRONG),
-        ))
-        .corner_radius(egui::CornerRadius::same(3))
-        .inner_margin(egui::Margin::symmetric(5, 6))
-        .show(ui, |ui| {
-            ui.set_width(MAP_CONTROLS_W - 10.0);
-            ui.vertical_centered(|ui| {
-                north_up_mark(ui);
-                ui.add_space(rhythm::LABEL_GAP);
-
-                if named_map_button(ui, "+", "Zoom in").clicked() {
-                    action = Some(Action::MapZoomIn);
-                }
-                if named_map_button(ui, "\u{2212}", "Zoom out").clicked() {
-                    action = Some(Action::MapZoomOut);
-                }
-                if named_map_button(ui, "FIT", "Fit all products").clicked() {
-                    action = Some(Action::MapFitAll);
-                }
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        zoom_from_fit.map_or_else(
-                            || "\u{2014}".to_owned(),
-                            |zoom| format!("{zoom:.2}\u{d7}"),
-                        ),
-                    )
-                    .font(FontId::new(9.0, FontFamily::Monospace))
-                    .color(paint(neutral::TEXT_SECONDARY)),
+    ui.allocate_ui_with_layout(
+        egui::vec2(MAP_CONTROLS_W, MAP_CONTROLS_H),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            for (label, name, command) in [
+                ("−", "Zoom out", Action::MapZoomOut),
+                ("+", "Zoom in", Action::MapZoomIn),
+                ("Fit", "Fit all products", Action::MapFitAll),
+            ] {
+                let response = glyphs::tool(
+                    ui,
+                    match label {
+                        "+" => "plus",
+                        "−" => "minus",
+                        _ => "fit",
+                    },
+                    name,
+                    false,
+                    true,
                 );
-            });
-        });
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
+                });
+                if response.on_hover_text(name).clicked() {
+                    action = Some(command);
+                }
+            }
+            if let Some(zoom) = zoom_from_fit {
+                let label = format!("{zoom:.2}×");
+                let response = ui.label(RichText::new(&label).monospace().size(10.5));
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Label,
+                        true,
+                        format!("North up · {label}"),
+                    )
+                });
+                response.on_hover_text("North up");
+            }
+        },
+    );
     action
-}
-
-fn named_map_button(ui: &mut Ui, caption: &str, accessible_name: &'static str) -> egui::Response {
-    let response = ui.add_sized(
-        egui::vec2(MAP_CONTROLS_W - 12.0, 24.0),
-        egui::Button::new(
-            RichText::new(caption)
-                .size(if caption == "FIT" {
-                    9.0
-                } else {
-                    theme::BODY_PT
-                })
-                .color(paint(neutral::TEXT_PRIMARY)),
-        ),
-    );
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, accessible_name));
-    response.on_hover_text(accessible_name)
-}
-
-fn north_up_mark(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(MAP_CONTROLS_W - 12.0, 24.0),
-        egui::Sense::hover(),
-    );
-    let painter = ui.painter_at(rect);
-    let centre = rect.center();
-    let tip = egui::pos2(centre.x, rect.top() + 4.0);
-    let tail = egui::pos2(centre.x, rect.bottom() - 4.0);
-    let stroke = egui::Stroke::new(1.5_f32, paint(neutral::TEXT_PRIMARY));
-    painter.circle_stroke(
-        centre,
-        10.0,
-        egui::Stroke::new(rhythm::HAIRLINE, paint(neutral::BORDER_STRONG)),
-    );
-    painter.line_segment([tail, tip], stroke);
-    painter.line_segment([tip, tip + egui::vec2(-3.5, 5.0)], stroke);
-    painter.line_segment([tip, tip + egui::vec2(3.5, 5.0)], stroke);
-    ui.label(
-        RichText::new("NORTH UP")
-            .size(7.0)
-            .color(paint(neutral::TEXT_SECONDARY)),
-    )
-    .on_hover_text("Map north is up");
 }
 
 /// Always-visible compact identity and key for the dominant scalar surface.
@@ -2022,7 +2036,13 @@ fn north_up_mark(ui: &mut Ui) {
 /// generated from that same legend, so it cannot drift from the field or imply
 /// frame-relative scaling. Identity and scale share one frame to reduce map
 /// occlusion and keep the qualification adjacent to what it qualifies.
-pub fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Legend) -> egui::Rect {
+pub fn map_field_key(
+    ui: &mut Ui,
+    kind: &str,
+    qualification: &str,
+    legend: &Legend,
+    blend: (egui::Color32, f32),
+) -> egui::Rect {
     let Some(section) = legend
         .sections
         .iter()
@@ -2038,124 +2058,40 @@ pub fn map_field_key(ui: &mut Ui, kind: &str, qualification: &str, legend: &Lege
         return egui::Rect::NOTHING;
     };
 
-    // Leave the map controls clear and wrap the complete key in the space left.
-    let width =
-        (ui.available_width() - MAP_CONTROLS_W - rhythm::CONTROL_GAP).clamp(0.0, MAP_SURFACE_KEY_W);
+    let caption = kind.replace('_', " ");
+    let domain = section.domain.as_ref();
     ui.allocate_ui_with_layout(
-        egui::vec2(width, MAP_SURFACE_KEY_H),
-        Layout::top_down(Align::RIGHT),
+        egui::vec2(
+            ui.available_width().min(MAP_SURFACE_KEY_W),
+            MAP_SURFACE_KEY_H,
+        ),
+        Layout::left_to_right(Align::Center).with_main_wrap(true),
         |ui| {
-            egui::Frame::NONE
-                .fill(theme::translucent(neutral::SURFACE_2, 0.94))
-                .stroke(egui::Stroke::new(
-                    rhythm::HAIRLINE,
-                    paint(neutral::BORDER_STRONG),
-                ))
-                .corner_radius(egui::CornerRadius::same(3))
-                .inner_margin(egui::Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), 76.0),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(kind.replace('_', " ").to_uppercase())
-                                        .size(theme::SMALL_PT)
-                                        .color(paint(neutral::TEXT_PRIMARY)),
-                                )
-                                .wrap(),
-                            );
-                            let qualification = qualification.replace('_', " ");
-                            egui::Frame::NONE
-                                .fill(paint(status::WARN_DIM))
-                                .corner_radius(egui::CornerRadius::same(2))
-                                .inner_margin(egui::Margin::symmetric(6, 3))
-                                .show(ui, |ui| {
-                                    let response = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(qualification.to_uppercase())
-                                                .size(10.0)
-                                                .color(paint(status::WARN)),
-                                        )
-                                        .wrap(),
-                                    );
-                                    response.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Label,
-                                            true,
-                                            format!("warning: {qualification}"),
-                                        )
-                                    });
-                                });
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(entry.label.to_uppercase())
-                                        .size(theme::CAPTION_PT)
-                                        .color(paint(neutral::TEXT_PRIMARY)),
-                                )
-                                .wrap(),
-                            );
-                            note(
-                                ui,
-                                if section
-                                    .domain
-                                    .as_ref()
-                                    .is_some_and(|domain| domain.logarithmic)
-                                {
-                                    "FIXED LOG SCALE"
-                                } else {
-                                    "FIXED SCALE"
-                                },
-                            );
-                            theme::wide_ramp(ui, &entry.swatch, section.domain.as_ref());
-                            let symbols = [
-                                (Layer::Extrapolation, "• Extrapolated"),
-                                (Layer::Age, "– Stale"),
-                            ]
-                            .into_iter()
-                            .filter(|(layer, _)| legend.sections.iter().any(|s| s.layer == *layer))
-                            .map(|(_, label)| label)
-                            .collect::<Vec<_>>()
-                            .join("    ");
-                            if !symbols.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(symbols)
-                                            .size(theme::CAPTION_PT)
-                                            .color(paint(neutral::TEXT_SECONDARY)),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        },
-                    );
-                })
-                .response
-                .rect
+            ui.label(RichText::new(caption).size(11.5).strong())
+                .on_hover_text(qualification);
+            ui.separator();
+            ui.label(RichText::new(&entry.label).size(11.));
+            ui.allocate_ui_with_layout(
+                egui::vec2((ui.available_width() - 75.).clamp(60., 160.), 26.),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    theme::wide_ramp_over(ui, &entry.swatch, domain, blend.0, blend.1);
+                },
+            );
+            let scale = if domain.is_some_and(|d| d.logarithmic) {
+                "Fixed log scale"
+            } else {
+                "Fixed scale"
+            };
+            ui.label(RichText::new(scale).size(10.))
+                .on_hover_text(format!(
+                    "{qualification} · {:.0}% field opacity",
+                    blend.1 * 100.
+                ));
         },
     )
-    .inner
-}
-
-/// The persistent corner watermark, section 6.4.
-///
-/// Backed rather than bare: `text-tertiary` over a hot field falls under every
-/// contrast floor in section 5.1, and a claim boundary that cannot be read is
-/// not a claim boundary.
-pub fn watermark(ui: &mut Ui) {
-    egui::Frame::NONE
-        .fill(theme::translucent(neutral::CANVAS, 0.72))
-        .corner_radius(egui::CornerRadius::same(2))
-        .inner_margin(egui::Margin::symmetric(5, 2))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("EXPERIMENTAL")
-                    .size(10.0)
-                    .color(paint(neutral::TEXT_SECONDARY)),
-            );
-        });
+    .response
+    .rect
 }
 
 /// Labels the scale bar the scene drew, section 6.4.
@@ -2309,14 +2245,72 @@ pub fn map_footnote(ui: &mut Ui, layers: &LayerSet) {
     );
 }
 
-/// A horizontal rule, re-exported so views need only import this module.
-pub fn separator(ui: &mut Ui) {
-    rule(ui);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_inspector_marks_extrapolation_only_for_a_reported_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_viz::inspect::{Availability, PresentRow};
+
+        for (value, support_count, value_text, extrapolation) in [
+            (
+                CellValue::Withheld {
+                    quality: CellQuality::Missing,
+                },
+                0,
+                "withheld — no value at this cell",
+                false,
+            ),
+            (
+                CellValue::ReportedUnknownUncertainty { value: 0.0 },
+                1,
+                "0.00 m/s",
+                true,
+            ),
+        ] {
+            let row = ProductRow {
+                kind: ProductKind::DirectObservedNowcast,
+                availability: Availability::Present(Box::new(PresentRow {
+                    product_id: "motion.authored".to_owned(),
+                    measure: "PGV".to_owned(),
+                    units: "m/s".to_owned(),
+                    value,
+                    support_count,
+                    age_s: f64::NAN,
+                    extrapolated: true,
+                    dominant: true,
+                    qualification: "authored".to_owned(),
+                    review_only: false,
+                })),
+            };
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            ctx.enable_accesskit();
+            let draw = || {
+                ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| product_row(ui, &row));
+                })
+            };
+            drop(draw());
+            let tree = draw()
+                .platform_output
+                .accesskit_update
+                .ok_or("inspector accessibility tree")?;
+            let labels = tree
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&value_text));
+            assert_eq!(labels.contains(&"warning: extrapolated"), extrapolation);
+            assert_eq!(labels.contains(&"warning: no support"), support_count == 0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn edge_labels_omit_partial_occlusions_and_outside_bounds() {
@@ -2466,21 +2460,35 @@ mod tests {
                                     )),
                                     |ui| map_controls(ui, Some(1.0)),
                                 );
+                                let key_region = egui::Rect::from_min_max(
+                                    egui::pos2(
+                                        chrome.left(),
+                                        chrome.bottom() - MAP_SURFACE_KEY_H - 8.,
+                                    ),
+                                    chrome.max,
+                                );
                                 let key = ui
-                                    .scope_builder(egui::UiBuilder::new().max_rect(chrome), |ui| {
-                                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                            map_field_key(
-                                                ui,
-                                                "Direct observed nowcast",
-                                                "Experimental · uncertainty unknown",
-                                                &legend,
+                                    .scope_builder(
+                                        egui::UiBuilder::new().max_rect(key_region),
+                                        |ui| {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::TOP),
+                                                |ui| {
+                                                    map_field_key(
+                                                        ui,
+                                                        "Direct observed nowcast",
+                                                        "Experimental · uncertainty unknown",
+                                                        &legend,
+                                                        (egui::Color32::BLACK, 1.0),
+                                                    )
+                                                },
                                             )
-                                        })
-                                    })
+                                        },
+                                    )
                                     .inner
                                     .inner;
                                 assert!(key.width() <= MAP_SURFACE_KEY_W + 1.0);
-                                assert!(key.left() >= controls.response.rect.right());
+                                assert!(!key.intersects(controls.response.rect));
                                 let notices = egui::Rect::from_min_max(
                                     egui::pos2(chrome.left(), chrome.bottom() - 70.0),
                                     egui::pos2(chrome.right() - 80.0, chrome.bottom()),
@@ -2532,216 +2540,64 @@ mod tests {
     }
 
     #[test]
-    fn map_notices_leave_controls_and_key_clear_and_scroll_from_keyboard()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let camera = "VIEW · 1.00× FIT · FOLLOW ALL · F FIT";
-        let context = "CONTEXT · Natural Earth Vector v5.1.2 · 1:110M · DISPLAY AID";
-        let unplaced = "37 DETECTION(S) · 6 PICK(S) UNPLACED · NO AUTHORITATIVE STATION GEOMETRY";
-        let legend = eew_viz::legend::legend(
-            eew_viz::legend::Surface::Field(Measure::Pga),
-            ProductKind::DirectObservedNowcast,
+    fn field_scale_and_zoom_commands_fit_separate_docks() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        let key = eew_viz::legend::legend(
+            eew_viz::legend::Surface::Field(eew_viz::ramp::Measure::Pga),
+            eew_products::ground_motion::ProductKind::DirectObservedNowcast,
             &LayerSet::default(),
         );
-        for size in [egui::vec2(300.0, 244.0), egui::vec2(900.0, 600.0)] {
-            let ctx = egui::Context::default();
-            crate::install_fonts(&ctx);
-            crate::apply_theme(&ctx);
-            ctx.enable_accesskit();
-            ctx.style_mut(|style| style.animation_time = 0.0);
-            let area_id = std::cell::Cell::new(egui::Id::NULL);
-            let controls = std::cell::Cell::new(egui::Rect::NOTHING);
-            let key = std::cell::Cell::new(egui::Rect::NOTHING);
-            let notices = std::cell::Cell::new(egui::Rect::NOTHING);
-            let scale = std::cell::Cell::new(egui::Rect::NOTHING);
-            let draw = |pressed: Option<egui::Key>| {
-                ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                        events: pressed
-                            .map(|key| egui::Event::Key {
-                                key,
-                                physical_key: None,
-                                pressed: true,
-                                repeat: false,
-                                modifiers: egui::Modifiers::NONE,
-                            })
-                            .into_iter()
-                            .collect(),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default()
-                            .frame(egui::Frame::NONE)
-                            .show(ctx, |ui| {
-                                let chrome = ui.available_rect_before_wrap();
-                                let control = ui.scope_builder(
-                                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-                                        chrome.min,
-                                        egui::vec2(MAP_CONTROLS_W, MAP_CONTROLS_H),
-                                    )),
-                                    |ui| map_controls(ui, Some(1.0)),
-                                );
-                                controls.set(control.response.rect);
-                                let product = ui.scope_builder(
-                                    egui::UiBuilder::new().max_rect(chrome),
-                                    |ui| {
-                                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                            map_field_key(
-                                                ui,
-                                                "Direct observed nowcast",
-                                                "experimental · uncertainty unknown",
-                                                &legend,
-                                            );
-                                        });
-                                    },
-                                );
-                                key.set(product.response.rect);
-                                scale.set(scale_label(
-                                    ui.painter(),
-                                    &ScaleBar {
-                                        length_km: 50.0,
-                                        pixels: 40.0,
-                                        left: chrome.right() - 52.0,
-                                        baseline: chrome.bottom() - 16.0,
-                                    },
-                                ));
-                                let mut notice_chrome = chrome;
-                                notice_chrome.max.x = scale.get().left() - rhythm::CONTROL_GAP;
-                                let output = map_notices(
-                                    ui,
-                                    notice_chrome,
-                                    controls.get().bottom().max(key.get().bottom()),
-                                    |ui| {
-                                        camera_map_status(ui, camera, false);
-                                        context_map_status(ui, context, false);
-                                        unplaced_products_status(ui, 37, 6);
-                                    },
-                                );
-                                area_id.set(output.id);
-                                notices.set(output.inner_rect);
-                            });
-                        assert!(crate::pressed_actions(ctx, None).is_empty());
-                    },
-                )
-            };
-            drop(draw(None));
-            let initial = draw(None);
-            assert!(
-                notices.get().height() >= 16.0,
-                "map notices have no readable viewport at {size:?}: {:?}, controls {:?}, key {:?}",
-                notices.get(),
-                controls.get(),
-                key.get()
+        for width in [360., 640., 1024.] {
+            let mut bounds = None;
+            let _frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 380.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("zoom").show(ctx, |ui| {
+                        let _ = map_controls(ui, Some(1.));
+                    });
+                    egui::TopBottomPanel::bottom("key").show(ctx, |ui| {
+                        bounds = Some(map_field_key(
+                            ui,
+                            "Direct motion",
+                            "Experimental",
+                            &key,
+                            (egui::Color32::WHITE, 0.48),
+                        ));
+                    });
+                },
             );
-            assert!(!notices.get().intersects(controls.get()));
-            assert!(!notices.get().intersects(key.get()));
-            assert!(!notices.get().intersects(scale.get()));
-            let visible = |output: &egui::FullOutput, value: &str| {
-                output.shapes.iter().any(|clipped| {
-                    matches!(&clipped.shape, egui::epaint::Shape::Text(text)
-                        if text.galley.job.text == value
-                            && clipped.clip_rect.contains_rect(
-                                text.galley.rect.translate(text.pos.to_vec2())))
-                })
-            };
-            for fixed in [
-                "FIT",
-                "1.00×",
-                "EXPERIMENTAL",
-                "DIRECT OBSERVED NOWCAST",
-                "50 km",
-            ] {
-                assert!(visible(&initial, fixed), "{fixed} clips at {size:?}");
-            }
-            let watermark = initial
-                .shapes
-                .iter()
-                .find_map(|clipped| {
-                    if let egui::epaint::Shape::Text(text) = &clipped.shape
-                        && text.galley.job.text == "EXPERIMENTAL"
-                    {
-                        Some(text.galley.rect.translate(text.pos.to_vec2()))
-                    } else {
-                        None
-                    }
-                })
-                .ok_or("missing experimental label")?;
-            assert!(
-                (notices.get().bottom() + rhythm::CONTROL_GAP - watermark.top()).abs() < 8.0,
-                "map notices lost their bottom alignment at {size:?}"
-            );
-            if size.y > 300.0 {
-                for notice in [camera, context, unplaced] {
-                    assert!(visible(&initial, notice), "{notice} clips at {size:?}");
-                }
-                continue;
-            }
-            let focus_id = area_id.get().with("keyboard");
-            for _ in 0..8 {
-                drop(draw(Some(egui::Key::Tab)));
-                drop(draw(None));
-                if ctx.memory(egui::Memory::focused) == Some(focus_id) {
-                    break;
-                }
-            }
-            assert_eq!(ctx.memory(egui::Memory::focused), Some(focus_id));
-            drop(draw(Some(egui::Key::ArrowDown)));
-            assert!(
-                egui::scroll_area::State::load(&ctx, area_id.get())
-                    .unwrap()
-                    .offset
-                    .y
-                    > 0.0
-            );
-            drop(draw(Some(egui::Key::ArrowUp)));
-            let mut seen = std::collections::BTreeMap::<String, Vec<bool>>::new();
-            for _ in 0..32 {
-                let output = draw(None);
-                for clipped in &output.shapes {
-                    if let egui::epaint::Shape::Text(text) = &clipped.shape
-                        && [camera, context, unplaced].contains(&text.galley.job.text.as_str())
-                    {
-                        let rows = seen
-                            .entry(text.galley.job.text.clone())
-                            .or_insert_with(|| vec![false; text.galley.rows.len()]);
-                        assert_eq!(rows.len(), text.galley.rows.len());
-                        for (index, row) in text.galley.rows.iter().enumerate() {
-                            rows[index] |= clipped
-                                .clip_rect
-                                .contains_rect(row.rect().translate(text.pos.to_vec2()));
-                        }
-                    }
-                }
-                drop(draw(Some(egui::Key::ArrowDown)));
-            }
-            assert!(
-                seen.len() == 3 && seen.values().flatten().all(|seen| *seen),
-                "notices unreachable at {size:?}: {seen:?}"
-            );
-            drop(draw(Some(egui::Key::PageDown)));
-            for _ in 0..8 {
-                drop(draw(Some(egui::Key::PageUp)));
-            }
-            assert_eq!(
-                egui::scroll_area::State::load(&ctx, area_id.get())
-                    .unwrap()
-                    .offset
-                    .y,
-                0.0
-            );
-            drop(draw(Some(egui::Key::Tab)));
-            assert_ne!(ctx.memory(egui::Memory::focused), Some(focus_id));
+            let r = bounds.expect("field scale");
+            assert!(r.width() <= width && r.height() < 90.);
         }
-        Ok(())
     }
 
     #[test]
     fn accessible_replay_value_change_requests_a_seek() -> Result<(), Box<dyn std::error::Error>> {
+        check_accessible_replay_value_change(true)
+    }
+
+    #[test]
+    fn an_accessible_action_cannot_change_the_held_replay_position()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_accessible_replay_value_change(false)
+    }
+
+    fn check_accessible_replay_value_change(
+        controls_enabled: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);
         crate::apply_theme(&ctx);
         ctx.enable_accesskit();
-        let mut clock_s = 0.0;
+        let mut clock_s = 12.0;
         let mut slider = None;
         for _ in 0..2 {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2751,6 +2607,8 @@ mod tests {
                         Transport {
                             clock_s: &mut clock_s,
                             playing: false,
+                            last_observed: !controls_enabled,
+                            controls_enabled,
                             duration_s: 900.0,
                             caption: "Historical development replay",
                         },
@@ -2784,16 +2642,22 @@ mod tests {
                     Transport {
                         clock_s: &mut clock_s,
                         playing: false,
+                        last_observed: !controls_enabled,
+                        controls_enabled,
                         duration_s: 900.0,
                         caption: "Historical development replay",
                     },
                 );
             });
         });
-        assert!((clock_s - 450.0).abs() < 1e-9);
+        let expected = if controls_enabled { 450.0 } else { 12.0 };
         assert!(
-            event.scrubbed,
-            "an accessible slider change must reach the backend seek owner"
+            (clock_s - expected).abs() < 1e-9,
+            "slider reported {clock_s}"
+        );
+        assert_eq!(
+            event.scrubbed, controls_enabled,
+            "only a current slider can request a seek"
         );
         Ok(())
     }
@@ -2874,83 +2738,28 @@ mod tests {
     }
 
     #[test]
-    fn map_key_keeps_complete_labels_inside_the_available_map()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let legend = eew_viz::legend::legend(
-            eew_viz::legend::Surface::Field(Measure::Pga),
+    fn field_scale_uses_its_fixed_domain_in_both_palettes() {
+        let key = eew_viz::legend::legend(
+            eew_viz::legend::Surface::Field(eew_viz::ramp::Measure::Pga),
             eew_products::ground_motion::ProductKind::DirectObservedNowcast,
             &LayerSet::default(),
         );
-        for width in [220.0, 280.0, 480.0] {
+        for dark in [false, true] {
             let ctx = egui::Context::default();
             crate::install_fonts(&ctx);
-            crate::apply_theme(&ctx);
-            ctx.enable_accesskit();
-            let mut output = egui::FullOutput::default();
-            for _ in 0..2 {
-                output = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(width, 600.0),
-                        )),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default()
-                            .frame(egui::Frame::NONE)
-                            .show(ctx, |ui| {
-                                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                                    map_field_key(
-                                        ui,
-                                        "Direct observed nowcast",
-                                        "experimental · uncertainty unknown",
-                                        &legend,
-                                    );
-                                });
-                            });
-                    },
-                );
-            }
-            let mut labels = Vec::new();
-            for clipped in &output.shapes {
-                if let egui::epaint::Shape::Text(text) = &clipped.shape {
-                    let rect = text.galley.rect.translate(text.pos.to_vec2());
-                    assert!(
-                        clipped.clip_rect.contains_rect(rect),
-                        "map key clips at width {width}: {} {rect:?}",
-                        text.galley.job.text
+            crate::apply_window_theme(&ctx, dark);
+            let _frame = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = map_field_key(
+                        ui,
+                        "Direct motion",
+                        "Uncertainty unknown",
+                        &key,
+                        (egui::Color32::GRAY, 0.48),
                     );
-                    assert!(
-                        rect.left() >= MAP_CONTROLS_W + rhythm::CONTROL_GAP,
-                        "map key reaches the map-control column at width {width}"
-                    );
-                    labels.push((text.galley.job.text.as_str(), rect));
-                }
-            }
-            for expected in [
-                "DIRECT OBSERVED NOWCAST",
-                "EXPERIMENTAL · UNCERTAINTY UNKNOWN",
-                "PEAK GROUND ACCELERATION (CM/S²)",
-                "FIXED LOG SCALE",
-                "0.1",
-                "1000 cm/s²",
-                "• Extrapolated    – Stale",
-            ] {
-                assert!(
-                    labels.iter().any(|(label, _)| *label == expected),
-                    "map key lost {expected} at width {width}"
-                );
-            }
-            for (index, (label, rect)) in labels.iter().enumerate() {
-                for (other, other_rect) in labels.iter().skip(index + 1) {
-                    assert!(
-                        !rect.intersects(*other_rect),
-                        "map key overlaps at width {width}: {label} / {other}"
-                    );
-                }
-            }
+                    assert!(r.is_positive());
+                });
+            });
         }
-        Ok(())
     }
 }

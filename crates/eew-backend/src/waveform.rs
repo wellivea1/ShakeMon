@@ -6,16 +6,17 @@
 //! Instead a client asks for a time range at a resolution it can draw, and the
 //! backend answers with a bounded representation of exactly that range.
 //!
-//! Two representations, chosen by arithmetic rather than by preference. When
-//! the range holds no more samples than the client can draw, it gets the
-//! samples. When it holds more, it gets a deterministic minimum/maximum
-//! envelope: one pair per output column, computed from a fixed partition of the
-//! range, so the same request always produces the same answer and two clients
-//! drawing the same span see the same picture.
+//! An exact sample array needs one contiguous time grid and enough points to
+//! draw it. Other ranges use a deterministic minimum/maximum envelope: one
+//! pair per output column, computed from a fixed partition of the range.
 //!
 //! What it never does is quietly substitute one thing for another. A viewport
 //! says which representation it is, how many samples went into it, where the
 //! gaps are, and what it could not answer.
+
+mod live;
+
+pub use live::LiveWaveformHistory;
 
 use eew_domain::UtcTimestamp;
 use serde::{Deserialize, Serialize};
@@ -72,8 +73,7 @@ impl SampleRun {
     }
 
     /// The instant of sample `index`.
-    fn instant_of(&self, index: usize) -> Option<i64> {
-        let period = self.period_nanos()?;
+    fn instant_of(&self, index: usize, period: i64) -> Option<i64> {
         i64::try_from(index)
             .ok()?
             .checked_mul(period)
@@ -132,7 +132,7 @@ impl Representation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reduction {
-    /// Every sample in the range, unreduced.
+    /// Contiguous sample values at the returned start and sample rate.
     ExactSamples,
     /// One minimum/maximum pair per output column.
     MinMaxEnvelope,
@@ -169,11 +169,16 @@ pub struct WaveformViewport {
     /// What was answered, which may be narrower.
     pub returned_start_unix_nanos: i64,
     pub returned_end_exclusive_unix_nanos: i64,
+    /// Rate of the first returned sample's run. Column times govern envelopes.
     pub sample_rate_hz: f64,
     /// Samples that went into the answer.
     pub input_sample_count: u32,
     /// Points in the answer.
     pub output_point_count: u32,
+    /// Original equal-time bin count, including empty bins omitted from columns.
+    /// Earlier viewport payloads did not publish their bin width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope_bin_count: Option<u32>,
     /// Units, when the representation or the instrument names them.
     pub units: Option<String>,
     /// Present when the reduction was `ExactSamples`.
@@ -212,6 +217,14 @@ pub fn build_viewport(
     runs: &[SampleRun],
     units: Option<String>,
 ) -> Result<WaveformViewport, ViewportError> {
+    build_from_runs(request, runs, units)
+}
+
+fn build_from_runs<'a>(
+    request: &ViewportRequest,
+    runs: impl IntoIterator<Item = &'a SampleRun>,
+    units: Option<String>,
+) -> Result<WaveformViewport, ViewportError> {
     let start = request.start_utc.unix_nanos();
     let end = request.end_exclusive_utc.unix_nanos();
     if end <= start {
@@ -230,56 +243,72 @@ pub fn build_viewport(
     // Every sample inside the range, with its instant, in time order. Runs may
     // arrive in any order and may overlap the range partially.
     let mut selected: Vec<(i64, f64)> = Vec::new();
-    let mut sample_rate = None;
+    let mut first = None;
+    let mut covered = Vec::new();
     for run in runs {
         // The rate is checked once per run, before any of its samples are
         // placed: a run whose period cannot be computed would otherwise
         // contribute nothing and look like an empty run.
-        if run.period_nanos().is_none() {
+        let Some(period) = run.period_nanos() else {
             return Err(ViewportError::UnusableSampleRate {
                 observed: run.sample_rate_hz,
             });
-        }
-        sample_rate.get_or_insert(run.sample_rate_hz);
+        };
+        let run_start = run.start_utc.unix_nanos();
+        let mut covered_until = run_start;
         for (index, value) in run.values.iter().enumerate() {
-            let Some(instant) = run.instant_of(index) else {
-                continue;
+            let Some(instant) = run.instant_of(index, period) else {
+                break;
             };
-            if instant >= start && instant < end {
+            if instant >= end {
+                break;
+            }
+            covered_until = instant.saturating_add(period);
+            if instant >= start {
+                if first.is_none_or(|(earliest, _, _)| instant < earliest) {
+                    first = Some((instant, run.sample_rate_hz, period));
+                }
                 selected.push((instant, *value));
             }
         }
+        let covered_from = run_start.max(start);
+        let covered_until = covered_until.min(end);
+        if covered_from < covered_until {
+            covered.push((covered_from, covered_until));
+        }
     }
-    if selected.is_empty() {
+    let Some((returned_start, sample_rate_hz, period)) = first else {
         return Err(ViewportError::NoCoverage);
-    }
+    };
     selected.sort_by_key(|(instant, _)| *instant);
     // One value per instant. Where runs overlap, the first is kept, matching
     // the first-owner rule the assembler uses on records.
     selected.dedup_by_key(|(instant, _)| *instant);
 
-    let sample_rate_hz = sample_rate.unwrap_or(0.0);
-    let returned_start = selected.first().map_or(start, |(instant, _)| *instant);
     let returned_end = selected.last().map_or(end, |(instant, _)| *instant + 1);
     let input_sample_count = u32::try_from(selected.len()).unwrap_or(u32::MAX);
 
-    let gaps = find_gaps(&selected, start, end, runs);
+    let gaps = find_gaps(covered, start, end);
+    let contiguous = !gaps.iter().any(|gap| {
+        gap.start_unix_nanos < returned_end && gap.end_exclusive_unix_nanos > returned_start
+    }) && selected
+        .windows(2)
+        .all(|pair| pair[0].0.checked_add(period) == Some(pair[1].0));
 
-    let (reduction, samples, columns) = if selected.len() <= request.maximum_points as usize {
-        // It fits. Sending the samples themselves is both smaller and more
-        // truthful than an envelope of one sample per column.
-        (
-            Reduction::ExactSamples,
-            selected.iter().map(|(_, value)| *value).collect(),
-            Vec::new(),
-        )
-    } else {
-        (
-            Reduction::MinMaxEnvelope,
-            Vec::new(),
-            envelope(&selected, start, end, request.maximum_points),
-        )
-    };
+    let (reduction, samples, columns) =
+        if contiguous && selected.len() <= request.maximum_points as usize {
+            (
+                Reduction::ExactSamples,
+                selected.iter().map(|(_, value)| *value).collect(),
+                Vec::new(),
+            )
+        } else {
+            (
+                Reduction::MinMaxEnvelope,
+                Vec::new(),
+                envelope(&selected, start, end, request.maximum_points),
+            )
+        };
 
     let output_point_count = if matches!(reduction, Reduction::ExactSamples) {
         u32::try_from(samples.len()).unwrap_or(u32::MAX)
@@ -299,6 +328,8 @@ pub fn build_viewport(
         sample_rate_hz,
         input_sample_count,
         output_point_count,
+        envelope_bin_count: (reduction == Reduction::MinMaxEnvelope)
+            .then_some(request.maximum_points),
         units: units.or_else(|| request.representation.nominal_units().map(str::to_owned)),
         samples,
         columns,
@@ -307,26 +338,39 @@ pub fn build_viewport(
     })
 }
 
-/// Spans inside the requested range that no sample covers.
-///
-/// A gap is not the same as a flat line, and a client drawing one as the other
-/// would show an instrument reporting zero where it reported nothing.
-fn find_gaps(selected: &[(i64, f64)], start: i64, end: i64, runs: &[SampleRun]) -> Vec<GapSpan> {
-    let mut gaps = Vec::new();
-    let period = runs
-        .iter()
-        .find_map(SampleRun::period_nanos)
-        .unwrap_or(1_000_000);
+impl WaveformViewport {
+    /// Half-open time support of a published envelope bin, independent of the screen width.
+    #[must_use]
+    pub fn envelope_interval(&self, column: &EnvelopeColumn) -> Option<(i64, i64)> {
+        let count = i128::from(self.envelope_bin_count?);
+        let start = i128::from(self.requested_start_unix_nanos);
+        let span = i128::from(self.requested_end_exclusive_unix_nanos) - start;
+        let offset = i128::from(column.start_unix_nanos) - start;
+        if count == 0 || span <= 0 || offset < 0 || offset >= span {
+            return None;
+        }
+        let index = (offset * count + span - 1) / span;
+        if index >= count || index * span / count != offset {
+            return None;
+        }
+        let end = i64::try_from(start + (index + 1) * span / count).ok()?;
+        (end > column.start_unix_nanos).then_some((column.start_unix_nanos, end))
+    }
+}
 
+/// Complement of the clipped run coverage inside the requested range.
+fn find_gaps(mut covered: Vec<(i64, i64)>, start: i64, end: i64) -> Vec<GapSpan> {
+    let mut gaps = Vec::new();
+    covered.sort_unstable();
     let mut cursor = start;
-    for (instant, _) in selected {
-        if *instant > cursor {
+    for (covered_from, covered_until) in covered {
+        if covered_from > cursor {
             gaps.push(GapSpan {
                 start_unix_nanos: cursor,
-                end_exclusive_unix_nanos: *instant,
+                end_exclusive_unix_nanos: covered_from,
             });
         }
-        cursor = instant.saturating_add(period).max(cursor);
+        cursor = cursor.max(covered_until);
     }
     if cursor < end {
         gaps.push(GapSpan {
@@ -344,44 +388,38 @@ fn find_gaps(selected: &[(i64, f64)], start: i64, end: i64, runs: &[SampleRun]) 
 /// same request over the same data always produces the same columns, whatever
 /// order the runs arrived in and whichever ones were missing.
 fn envelope(selected: &[(i64, f64)], start: i64, end: i64, columns: u32) -> Vec<EnvelopeColumn> {
-    let span = end.saturating_sub(start).max(1);
-    let count = i64::from(columns.max(1));
-    let mut built: Vec<Option<EnvelopeColumn>> = vec![None; columns.max(1) as usize];
+    let start = i128::from(start);
+    let span = i128::from(end) - start;
+    let count = i128::from(columns);
+    let mut built: Vec<Option<EnvelopeColumn>> = vec![None; columns as usize];
 
     for (instant, value) in selected {
-        let offset = instant.saturating_sub(start).max(0);
-        // Integer arithmetic throughout: a float partition would put a sample
-        // in a different column on a different machine.
-        let index = offset
-            .saturating_mul(count)
-            .checked_div(span)
-            .unwrap_or(0)
-            .clamp(0, count - 1);
-        let Ok(index) = usize::try_from(index) else {
+        let offset = i128::from(*instant) - start;
+        // Both products fit even for the full i64 clock range and the maximum
+        // column count. Widen before multiplying so late samples keep their bin.
+        let bin = offset * count / span;
+        let Ok(index) = usize::try_from(bin) else {
             continue;
         };
-        let column_start = start.saturating_add(
-            i64::try_from(index)
-                .unwrap_or(0)
-                .saturating_mul(span)
-                .checked_div(count)
-                .unwrap_or(0),
-        );
-        match built.get_mut(index).and_then(Option::as_mut) {
+        let Some(slot) = built.get_mut(index) else {
+            continue;
+        };
+        match slot {
             Some(column) => {
                 column.minimum = column.minimum.min(*value);
                 column.maximum = column.maximum.max(*value);
                 column.sample_count = column.sample_count.saturating_add(1);
             }
             None => {
-                if let Some(slot) = built.get_mut(index) {
-                    *slot = Some(EnvelopeColumn {
-                        start_unix_nanos: column_start,
-                        minimum: *value,
-                        maximum: *value,
-                        sample_count: 1,
-                    });
-                }
+                let Ok(column_start) = i64::try_from(start + bin * span / count) else {
+                    continue;
+                };
+                *slot = Some(EnvelopeColumn {
+                    start_unix_nanos: column_start,
+                    minimum: *value,
+                    maximum: *value,
+                    sample_count: 1,
+                });
             }
         }
     }
@@ -434,6 +472,25 @@ mod tests {
         // Counts name their own unit, and saying "counts" is saying there is no
         // physical one.
         assert_eq!(viewport.units.as_deref(), Some("counts"));
+    }
+
+    #[test]
+    fn viewport_edges_and_exact_rate_follow_the_runs_in_the_requested_range() {
+        let outside = SampleRun {
+            sample_rate_hz: 20.0,
+            ..run(-1_000_000_000, vec![20.0])
+        };
+        let req = ViewportRequest {
+            start_utc: utc(3_000_000),
+            ..request(30_000_000, 10)
+        };
+        let viewport = build_viewport(&req, &[outside, run(0, vec![10.0, 11.0, 12.0])], None)
+            .expect("a viewport");
+        assert_eq!(viewport.reduction, Reduction::ExactSamples);
+        assert_eq!(viewport.sample_rate_hz.to_bits(), 100.0_f64.to_bits());
+        assert_eq!(viewport.returned_start_unix_nanos, ORIGIN + 10_000_000);
+        assert_eq!(viewport.samples, vec![11.0, 12.0]);
+        assert!(viewport.gaps.is_empty());
     }
 
     #[test]
@@ -512,19 +569,20 @@ mod tests {
             None,
         )
         .expect("a viewport");
-        assert!(
-            !viewport.gaps.is_empty(),
-            "the middle second has no samples and must be reported as a gap"
+        assert_eq!(viewport.reduction, Reduction::MinMaxEnvelope);
+        assert!(viewport.samples.is_empty());
+        assert_eq!(viewport.input_sample_count, 200);
+        assert_eq!(viewport.envelope_bin_count, Some(300));
+        assert_eq!(
+            viewport.envelope_interval(&viewport.columns[100]),
+            Some((ORIGIN + 2_000_000_000, ORIGIN + 2_010_000_000))
         );
-        let gap = viewport
-            .gaps
-            .iter()
-            .max_by_key(|gap| gap.end_exclusive_unix_nanos - gap.start_unix_nanos);
-        let gap = gap.expect("a gap");
-        let width = gap.end_exclusive_unix_nanos - gap.start_unix_nanos;
-        assert!(
-            (width - 1_000_000_000).abs() < 20_000_000,
-            "the reported gap is {width} ns"
+        assert_eq!(
+            viewport.gaps,
+            vec![super::GapSpan {
+                start_unix_nanos: ORIGIN + 1_000_000_000,
+                end_exclusive_unix_nanos: ORIGIN + 2_000_000_000,
+            }]
         );
     }
 

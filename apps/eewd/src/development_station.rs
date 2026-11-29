@@ -2,11 +2,11 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
 use eew_backend::live_station::DevelopmentStationProcessor;
-use eew_core::{Clock, NormalizedWaveformRecord};
+use eew_core::{Clock, NormalizedWaveformRecord, SeedLinkCaptureEvent};
 use eew_protocol::{
     OpaqueId, ProducerIdentity, ProductEnvelope, RevisionJournal,
     store::{Applied, ProductStore},
@@ -42,10 +42,16 @@ pub struct Owner {
     discarded_batches: u64,
     failure: Option<&'static str>,
     loss: Arc<AtomicU64>,
-    link: Arc<AtomicU8>,
+    link: tokio::sync::watch::Sender<TransportLink>,
     observed_loss: u64,
     channels: std::collections::BTreeMap<String, eew_backend::live_station::view::Channel>,
     live: Option<LiveView>,
+}
+
+enum TransportLink {
+    Reconnecting,
+    Connected(Arc<str>),
+    Lost,
 }
 
 struct LiveView {
@@ -69,7 +75,7 @@ impl Owner {
             discarded_batches: 0,
             failure: None,
             loss: Arc::new(AtomicU64::new(0)),
-            link: Arc::new(AtomicU8::new(0)),
+            link: tokio::sync::watch::channel(TransportLink::Reconnecting).0,
             observed_loss: 0,
             channels: std::collections::BTreeMap::new(),
             live: None,
@@ -239,9 +245,17 @@ impl Owner {
         finished: bool,
         products: Arc<[ProductEnvelope]>,
     ) -> Result<eew_backend::live_station::view::View, eew_backend::BackendError> {
+        let (transport_link, active_transport_session) = match &*self.link.borrow() {
+            TransportLink::Reconnecting => (eew_backend::LinkState::Reconnecting, None),
+            TransportLink::Connected(session) => {
+                (eew_backend::LinkState::Connected, Some(Arc::clone(session)))
+            }
+            TransportLink::Lost => (eew_backend::LinkState::Lost, None),
+        };
         Ok(eew_backend::live_station::view::View {
             version,
             products,
+            active_transport_session,
             health: eew_backend::live_station::view::Health {
                 observed: self.clock.now()?,
                 schema_version: if self.processor.source_summary().is_some() {
@@ -262,11 +276,7 @@ impl Owner {
                 channels: self.channels.values().cloned().collect(),
                 configured_sources: sources,
                 receipt_stale_after_nanos: stale,
-                transport_link: match self.link.load(Ordering::Acquire) {
-                    1 => eew_backend::LinkState::Connected,
-                    2 => eew_backend::LinkState::Lost,
-                    _ => eew_backend::LinkState::Reconnecting,
-                },
+                transport_link,
                 known_loss_events: self.loss.load(Ordering::Acquire),
                 retained_products: self.products.len(),
                 discarded_batches: self.discarded_batches,
@@ -313,7 +323,9 @@ impl Owner {
         };
         let observed = view.health.observed;
         view.health.observed = previous.health.observed;
-        if view.health == previous.health {
+        if view.health == previous.health
+            && view.active_transport_session == previous.active_transport_session
+        {
             return;
         }
         view.health.observed = observed;
@@ -337,8 +349,21 @@ impl Owner {
         Arc::clone(&self.loss)
     }
 
-    pub(crate) fn link_signal(&self) -> Arc<AtomicU8> {
-        Arc::clone(&self.link)
+    pub(crate) fn link_observer(&self) -> impl Fn(&SeedLinkCaptureEvent) + use<> {
+        let link = self.link.clone();
+        move |event| {
+            let state = match event {
+                SeedLinkCaptureEvent::ConnectionAttempted { .. }
+                | SeedLinkCaptureEvent::ReconnectScheduled { .. } => TransportLink::Reconnecting,
+                SeedLinkCaptureEvent::Connected { session_id, .. } => {
+                    TransportLink::Connected(Arc::from(session_id.as_str()))
+                }
+                SeedLinkCaptureEvent::TransportFailure { .. }
+                | SeedLinkCaptureEvent::StorageProbeFailure { .. } => TransportLink::Lost,
+                _ => return,
+            };
+            link.send_replace(state);
+        }
     }
 
     /// Failure notification does not wait for a possibly stalled scientific worker.
@@ -600,6 +625,54 @@ mod tests {
                 eew_domain::MonotonicTimestamp::from_nanos(0),
             )),
         )?)
+    }
+
+    #[test]
+    fn negotiated_session_survives_coalesced_capture_link_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut owner = owner()?;
+        let view = owner.connect_live_view(
+            eew_backend::live_station::view::InputMode::InjectedFixture,
+            vec!["FDSN:XF_DIF01_00_H_H_Z".to_owned()],
+            5_000_000_000,
+        )?;
+        let observe = owner.link_observer();
+        let connected = |connection_attempt, session_id: &str| SeedLinkCaptureEvent::Connected {
+            connection_attempt,
+            session_id: session_id.to_owned(),
+            security: eew_ingest::TransportSecurityState::PlaintextUnauthenticated,
+            peer_address: None,
+            server_software: "authored".to_owned(),
+            server_version: "1".to_owned(),
+            server_organization: "fixture".to_owned(),
+        };
+        observe(&connected(1, "authored.1"));
+        owner.publish_live_view(false);
+        assert_eq!(
+            view.borrow().active_transport_session.as_deref(),
+            Some("authored.1")
+        );
+
+        observe(&SeedLinkCaptureEvent::TransportFailure {
+            connection_attempt: 1,
+            session_id: Some("authored.1".to_owned()),
+            category: "authored_transport_loss",
+            message: "authored".to_owned(),
+        });
+        observe(&SeedLinkCaptureEvent::ConnectionAttempted {
+            connection_attempt: 2,
+        });
+        observe(&connected(2, "authored.2"));
+        owner.publish_live_view(false);
+        assert_eq!(
+            view.borrow().health.transport_link,
+            eew_backend::LinkState::Connected
+        );
+        assert_eq!(
+            view.borrow().active_transport_session.as_deref(),
+            Some("authored.2")
+        );
+        Ok(())
     }
 
     fn producer() -> Result<ProducerIdentity, Box<dyn std::error::Error>> {

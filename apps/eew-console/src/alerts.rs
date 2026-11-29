@@ -95,7 +95,6 @@ impl Gate {
 /// All of it presentation. None of it changes what a decision says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Preferences {
-    pub desktop_notifications: bool,
     pub audio: bool,
     /// Zero silences without disabling: a muted alert still presents visibly.
     pub volume_percent: u8,
@@ -106,7 +105,6 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            desktop_notifications: true,
             audio: false,
             volume_percent: 60,
             // Never snoozed by default. A console that started silent would
@@ -126,7 +124,11 @@ pub enum Action {
     /// which is current.
     Present(Presentation),
     /// Stop showing a decision, with the reason the producer gave.
-    Withdraw { id: OpaqueId, reason: String },
+    Withdraw {
+        id: OpaqueId,
+        reason: String,
+        producer: String,
+    },
     /// Start a bounded sound.
     StartAudio { id: OpaqueId, volume_percent: u8 },
     /// Stop any sound for this decision.
@@ -137,6 +139,7 @@ pub enum Action {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Presentation {
     pub id: OpaqueId,
+    pub producer: eew_protocol::ProducerIdentity,
     pub revision: Revision,
     pub level: Level,
     pub headline: String,
@@ -185,16 +188,12 @@ impl Router {
         self.gate
     }
 
-    #[must_use]
-    pub const fn preferences(&self) -> Preferences {
-        self.preferences
-    }
-
     /// Changes local presentation preferences.
     ///
     /// Returns the actions that follow: disabling audio stops what is playing.
     /// It never changes what a decision says, only what this machine does about
     /// it.
+    #[cfg(test)]
     pub fn set_preferences(&mut self, preferences: Preferences) -> Vec<Action> {
         let silence = !preferences.audio || preferences.snoozed;
         self.preferences = preferences;
@@ -276,6 +275,7 @@ impl Router {
                 }
                 actions.push(Action::Withdraw {
                     id,
+                    producer: held.producer.component,
                     reason: "the backend restarted".to_owned(),
                 });
             }
@@ -302,11 +302,15 @@ impl Router {
             .cloned()
             .collect();
         for id in vanished {
-            if self.presented.remove(&id).is_some_and(|held| held.audible) {
+            let Some(held) = self.presented.remove(&id) else {
+                continue;
+            };
+            if held.audible {
                 actions.push(Action::StopAudio { id: id.clone() });
             }
             actions.push(Action::Withdraw {
                 id,
+                producer: held.producer.component,
                 reason: "the backend no longer holds this decision".to_owned(),
             });
         }
@@ -352,6 +356,7 @@ impl Router {
             }
             actions.push(Action::Withdraw {
                 id: id.clone(),
+                producer: envelope.producer.component.clone(),
                 reason: envelope.status_reason.clone().unwrap_or_else(|| {
                     match envelope.lifecycle {
                         Lifecycle::Cancelled => "cancelled without a stated reason".to_owned(),
@@ -398,6 +403,7 @@ impl Router {
         }
         let presentation = Presentation {
             id: id.clone(),
+            producer: envelope.producer.clone(),
             revision: envelope.revision,
             level,
             headline,
@@ -506,6 +512,26 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action, Action::StartAudio { .. }))
         );
+
+        let shown = std::slice::from_ref(present(&actions)[0]);
+        let tree = crate::a11y::tree_of(|ui| {
+            crate::panels::alerts(ui, &router, shown);
+        });
+        assert!(
+            tree.nodes.iter().all(|(_, node)| !matches!(
+                node.role(),
+                accesskit::Role::CheckBox | accesskit::Role::Slider
+            )),
+            "the shipped panel offers output controls without a delivery consumer"
+        );
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.label().into_iter().chain(node.value()).any(|text| {
+                text.contains("Desktop notifications, sound and speech are unavailable")
+            })
+        }));
+        assert!(tree.nodes.iter().any(|(_, node)| {
+            node.role() == accesskit::Role::Button && node.label() == Some("Acknowledge")
+        }));
     }
 
     #[test]
@@ -548,6 +574,7 @@ mod tests {
             actions,
             vec![Action::Withdraw {
                 id: id("decision.1"),
+                producer: "detector".into(),
                 reason: "the detection did not persist".to_owned(),
             }]
         );
@@ -571,6 +598,7 @@ mod tests {
             actions,
             vec![Action::Withdraw {
                 id: id("decision.1"),
+                producer: "detector".into(),
                 reason: "expired without a stated reason".to_owned(),
             }]
         );
@@ -651,7 +679,7 @@ mod tests {
         assert_eq!(marked, vec![Action::Present(stale)]);
         let shown = present(&marked)[0];
         let tree = crate::a11y::tree_of(|ui| {
-            crate::panels::alerts(ui, &mut router, std::slice::from_ref(shown));
+            crate::panels::alerts(ui, &router, std::slice::from_ref(shown));
         });
         assert!(tree.nodes.iter().any(|(_, node)| {
             node.label()
@@ -715,6 +743,7 @@ mod tests {
             actions,
             vec![Action::Withdraw {
                 id: id("decision.1"),
+                producer: "detector".into(),
                 reason: "the backend restarted".to_owned(),
             }]
         );
@@ -735,6 +764,7 @@ mod tests {
             actions,
             vec![Action::Withdraw {
                 id: id("decision.1"),
+                producer: "detector".into(),
                 reason: "the backend no longer holds this decision".to_owned(),
             }]
         );
@@ -803,10 +833,6 @@ mod tests {
             Preferences {
                 audio: true,
                 snoozed: true,
-                ..Preferences::default()
-            },
-            Preferences {
-                desktop_notifications: false,
                 ..Preferences::default()
             },
         ] {

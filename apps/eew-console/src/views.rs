@@ -11,7 +11,6 @@
 
 use crate::{
     paint::paint_surface,
-    panels,
     projection::{Projected, StationProduct},
     theme::{self, Tone, chip, field, note, paint, section},
 };
@@ -33,8 +32,16 @@ use egui::{Align, FontFamily, FontId, Layout, RichText, Ui};
 /// Which destination the navigation rail has selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    /// The replay map.
+    /// Geographic watch and local alert card.
+    Watch,
+    /// Map analysis with layers and inspection.
     Map,
+    /// Synchronized component columns grouped by station and instrument.
+    Array,
+    /// Current and recorded decisions.
+    Alerts,
+    /// Event hypotheses, source revisions and their original linked fields.
+    Events,
     /// Whole surfaces compared across product kinds.
     Products,
     /// Every station observation as a table.
@@ -53,6 +60,12 @@ impl View {
     }
 
     pub(crate) fn for_capture(name: &str) -> Option<Self> {
+        if matches!(name, "watch" | "map-alert") {
+            return Some(Self::Watch);
+        }
+        if name == "array" {
+            return Some(Self::Array);
+        }
         if name == "decisions" {
             return Some(Self::Products);
         }
@@ -62,9 +75,13 @@ impl View {
     }
 
     /// Every destination, in rail order.
-    pub const fn all() -> [Self; 6] {
+    pub const fn all() -> [Self; 10] {
         [
+            Self::Watch,
             Self::Map,
+            Self::Array,
+            Self::Alerts,
+            Self::Events,
             Self::Products,
             Self::Stations,
             Self::Waveforms,
@@ -76,7 +93,11 @@ impl View {
     /// The label under the glyph.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Watch => "Map + alert",
             Self::Map => "Map",
+            Self::Array => "Station array",
+            Self::Alerts => "Alerts",
+            Self::Events => "Events",
             Self::Products => "Products",
             Self::Stations => "Stations",
             Self::Waveforms => "Waveforms",
@@ -86,178 +107,67 @@ impl View {
     }
 }
 
-/// Draws the navigation rail, one row per destination.
-///
-/// Glyphs are drawn rather than typed: a bundled text font has no icon set,
-/// and a glyph that renders as a missing-character box on one machine is worse
-/// than no glyph at all.
-pub fn nav_rail(ui: &mut Ui, current: &mut View) {
-    for view in View::all() {
-        let active = *current == view;
-        let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), 60.0));
-        let response = ui.interact(rect, view.focus_id(), egui::Sense::click());
-        if response.clicked() {
-            *current = view;
-        }
-        // The rail is drawn with the painter, which produces no accessible node
-        // on its own: four navigation destinations were invisible to assistive
-        // technology while looking perfectly good on screen.
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel,
-                true,
-                active,
-                view.label(),
-            )
-        });
-        let hovered = response.hovered();
-        let painter = ui.painter_at(rect);
-
-        if active {
-            painter.rect_filled(
-                rect.shrink2(egui::vec2(3.0, 2.0)),
-                4.0,
-                paint(neutral::SELECTION_BG),
-            );
-            // A left accent bar, so the active destination is legible without
-            // relying on the fill difference alone.
-            painter.rect_filled(
-                egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
-                0.0,
-                paint(neutral::ACCENT),
-            );
-        } else if hovered {
-            painter.rect_filled(rect, 0.0, paint(neutral::SURFACE_1));
-        }
-        if response.has_focus() {
-            painter.rect_stroke(
-                rect.shrink(3.0),
-                0.0,
-                egui::Stroke::new(2.0_f32, paint(neutral::ACCENT)),
-                egui::StrokeKind::Inside,
-            );
-        }
-
-        let tint = if active {
-            neutral::TEXT_PRIMARY
+/// Compact workspace chooser shared by the watch card and desktop command strip.
+pub fn destinations(ui: &mut Ui, current: &mut View) {
+    let views = View::all();
+    let columns = if ui.available_width() >= 265. { 2 } else { 1 };
+    for row in views.chunks(columns) {
+        if columns == 1 {
+            destination(ui, current, row[0]);
         } else {
-            neutral::TEXT_SECONDARY
-        };
-        let glyph_centre = egui::pos2(rect.center().x, rect.top() + 22.0);
-        glyph(&painter, view, glyph_centre, tint);
-
-        painter.text(
-            egui::pos2(rect.center().x, rect.bottom() - 13.0),
-            egui::Align2::CENTER_CENTER,
-            view.label(),
-            FontId::new(theme::SMALL_PT, FontFamily::Proportional),
-            paint(tint),
-        );
-        response.on_hover_text(view.label());
+            ui.columns(columns, |cols| {
+                for (col, view) in cols.iter_mut().zip(row) {
+                    destination(col, current, *view);
+                }
+            });
+        }
     }
 }
-
-/// Draws a destination's glyph as plain geometry.
-fn glyph(painter: &egui::Painter, view: View, centre: egui::Pos2, tint: eew_viz::color::Rgb) {
-    let stroke = egui::Stroke::new(1.2_f32, paint(tint));
-    let size = 7.0_f32;
-    match view {
-        View::Map => {
-            // A grid: what the map is.
-            for offset in [-size, 0.0, size] {
-                painter.line_segment(
-                    [
-                        egui::pos2(centre.x - size, centre.y + offset),
-                        egui::pos2(centre.x + size, centre.y + offset),
-                    ],
-                    stroke,
-                );
-                painter.line_segment(
-                    [
-                        egui::pos2(centre.x + offset, centre.y - size),
-                        egui::pos2(centre.x + offset, centre.y + size),
-                    ],
-                    stroke,
-                );
-            }
-        }
-        View::Products => {
-            // Four panes: small multiples.
-            for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                painter.rect_stroke(
-                    egui::Rect::from_center_size(
-                        egui::pos2(centre.x + dx * 4.0, centre.y + dy * 4.0),
-                        egui::vec2(6.0, 6.0),
-                    ),
-                    0.0,
-                    stroke,
-                    egui::StrokeKind::Middle,
-                );
-            }
-        }
-        View::Stations => {
-            // The station triangle used on every seismic map.
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(centre.x, centre.y - size),
-                    egui::pos2(centre.x + size, centre.y + size * 0.7),
-                    egui::pos2(centre.x - size, centre.y + size * 0.7),
-                ],
-                egui::Color32::TRANSPARENT,
-                stroke,
-            ));
-        }
-        View::Waveforms => {
-            // A trace: what the view draws. Geometry rather than a glyph,
-            // because a bundled text font has no icon set and a missing
-            // character box is worse than no icon at all.
-            let mut previous = egui::pos2(centre.x - size, centre.y);
-            for (step, height) in [(0.4_f32, 0.3_f32), (0.8, -1.0), (1.2, 0.8), (2.0, 0.0)] {
-                let next = egui::pos2(
-                    centre.x - size + size * step,
-                    centre.y + size * height * 0.6,
-                );
-                painter.line_segment([previous, next], stroke);
-                previous = next;
-            }
-        }
-        View::Sites => {
-            painter.circle_stroke(egui::pos2(centre.x, centre.y - 2.0), 5.0, stroke);
-            painter.circle_filled(egui::pos2(centre.x, centre.y - 2.0), 1.5, paint(tint));
-            painter.line_segment(
-                [
-                    egui::pos2(centre.x - 3.5, centre.y + 1.5),
-                    egui::pos2(centre.x, centre.y + size),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(centre.x + 3.5, centre.y + 1.5),
-                    egui::pos2(centre.x, centre.y + size),
-                ],
-                stroke,
-            );
-        }
-        View::Provenance => {
-            // A chain of links descending: what produced what.
-            for y in [centre.y - size, centre.y, centre.y + size] {
-                painter.line_segment(
-                    [
-                        egui::pos2(centre.x - size, y),
-                        egui::pos2(centre.x + size * 0.2, y),
-                    ],
-                    stroke,
-                );
-            }
-            painter.line_segment(
-                [
-                    egui::pos2(centre.x - size, centre.y - size),
-                    egui::pos2(centre.x - size, centre.y + size),
-                ],
-                stroke,
-            );
-        }
+fn destination(ui: &mut Ui, current: &mut View, view: View) {
+    let active = *current == view;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(104.), 23.),
+        egui::Sense::hover(),
+    );
+    let response = ui.interact(rect, view.focus_id(), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            active,
+            view.label(),
+        )
+    });
+    let painter = ui.painter_at(rect);
+    if active || response.hovered() {
+        painter.rect_filled(
+            rect,
+            2.,
+            paint(if active {
+                neutral::SELECTION_BG
+            } else {
+                neutral::SURFACE_2
+            }),
+        );
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(1.),
+            2.,
+            egui::Stroke::new(1.5_f32, paint(neutral::ACCENT)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.text(
+        rect.left_center() + egui::vec2(7., 0.),
+        egui::Align2::LEFT_CENTER,
+        view.label(),
+        FontId::proportional(13.),
+        paint(neutral::TEXT_PRIMARY),
+    );
+    if response.clicked() {
+        *current = view;
+        ui.close();
     }
 }
 
@@ -275,52 +185,7 @@ pub fn products(
     layers: &LayerSet,
 ) {
     source_magnitude_observations(ui, projected, clock_s);
-    ui.add_space(rhythm::SECTION_GAP);
-    section(ui, "Surfaces by product kind");
-    note(
-        ui,
-        "Each panel renders the same region at the same clock. \
-         A kind with no panel produced nothing in this run.",
-    );
-    ui.add_space(rhythm::CONTROL_GAP);
-
-    let columns = f32::from(COLUMNS);
-    // The scroll area's own width, less the gaps between cards. `available_width`
-    // is read here, before any row is opened: inside a horizontal layout it
-    // reports what is left in that row, which is how the first card came to be
-    // sized for the whole panel.
-    let width = ((ui.available_width() - rhythm::CONTROL_GAP * columns) / columns).max(160.0);
-    let card_height = (width * 0.62).clamp(110.0, 240.0);
-
-    let kinds = [
-        ProductKind::SourcePrediction,
-        ProductKind::ObservationUpdated,
-        ProductKind::DirectObservedNowcast,
-        ProductKind::Fused,
-        ProductKind::FinalizedReference,
-    ];
-
-    let mut index = 0;
-    while index < kinds.len() {
-        ui.horizontal_top(|ui| {
-            for kind in kinds.iter().skip(index).take(usize::from(COLUMNS)) {
-                // The layout is stated rather than inherited. A child ui built
-                // inside a horizontal row inherits that row's direction, so the
-                // card's own label-and-value rows flowed sideways across the
-                // panel instead of stacking.
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, card_height + CARD_TEXT_H),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        product_card(ui, projected, *kind, clock_s, measure, layers, card_height);
-                    },
-                );
-            }
-        });
-        index += usize::from(COLUMNS);
-    }
-
-    ui.add_space(rhythm::SECTION_GAP);
+    surface_comparison(ui, projected, clock_s, measure, layers);
     direct_nowcast_details(ui, projected);
     source_prediction_details(ui, projected);
     source_intensity_details(ui, projected);
@@ -331,6 +196,77 @@ pub fn products(
     decision_details(ui, projected, None);
     ui.add_space(rhythm::SECTION_GAP);
     product_ledger(ui, projected);
+}
+
+pub(super) fn product_workspace(
+    ui: &mut Ui,
+    projected: &Projected,
+    clock: f64,
+    measure: Measure,
+    layers: &LayerSet,
+) {
+    match theme::tabs(
+        ui,
+        "product selector",
+        &["Fields", "Stations", "History", "All records"],
+    ) {
+        0 => {
+            surface_comparison(ui, projected, clock, measure, layers);
+            egui::CollapsingHeader::new("Field inputs and uncertainty").show(ui, |ui| {
+                direct_nowcast_details(ui, projected);
+                source_prediction_details(ui, projected);
+                source_intensity_details(ui, projected);
+            });
+        }
+        1 => {
+            source_magnitude_observations(ui, projected, clock);
+            station_product_details(ui, projected);
+        }
+        2 => product_ledger(ui, projected),
+        _ => products(ui, projected, clock, measure, layers),
+    }
+}
+fn surface_comparison(
+    ui: &mut Ui,
+    projected: &Projected,
+    clock: f64,
+    measure: Measure,
+    layers: &LayerSet,
+) {
+    let kinds = [
+        ProductKind::SourcePrediction,
+        ProductKind::ObservationUpdated,
+        ProductKind::DirectObservedNowcast,
+        ProductKind::Fused,
+        ProductKind::FinalizedReference,
+    ];
+    let mut present = Vec::new();
+    let mut absent = Vec::new();
+    for kind in kinds {
+        if (kind == ProductKind::SourcePrediction && projected.source_prediction(measure).is_some())
+            || (kind == ProductKind::DirectObservedNowcast
+                && projected.direct_nowcast(measure).is_some())
+            || projected.motions().iter().any(|f| f.product_kind == kind)
+        {
+            present.push(kind);
+        } else {
+            absent.push(kind.label().replace('_', " "));
+        }
+    }
+    if present.is_empty() {
+        ui.label("No scalar fields published.");
+    }
+    for row in present.chunks(if ui.available_width() > 760. { 2 } else { 1 }) {
+        ui.columns(row.len(), |cols| {
+            for (ui, kind) in cols.iter_mut().zip(row) {
+                let h = (ui.available_width() * 0.38).clamp(100., 265.);
+                product_card(ui, projected, *kind, clock, measure, layers, h);
+            }
+        });
+    }
+    if !absent.is_empty() {
+        ui.weak(format!("Unavailable · {}", absent.join(", ")));
+    }
 }
 
 pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
@@ -1132,19 +1068,6 @@ const fn lifecycle_label(lifecycle: eew_protocol::Lifecycle) -> &'static str {
     }
 }
 
-/// Height reserved under a thumbnail for its heading and statistics.
-///
-/// Fixed, so a card with a longer model identifier cannot make its row taller
-/// than its neighbour and stagger the grid.
-const CARD_TEXT_H: f32 = 132.0;
-
-/// Panels per row in the product comparison.
-///
-/// Held as a `u8` so both uses — a slice length and a width divisor — are
-/// reached by total conversions rather than by a second constant that has to
-/// be kept in step.
-const COLUMNS: u8 = 2;
-
 fn product_card(
     ui: &mut Ui,
     projected: &Projected,
@@ -1157,7 +1080,7 @@ fn product_card(
     theme::card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(kind.label().replace('_', " ").to_uppercase())
+                RichText::new(kind.label().replace('_', " "))
                     .size(theme::SMALL_PT)
                     .color(paint(neutral::TEXT_PRIMARY)),
             );
@@ -1181,127 +1104,123 @@ fn product_card(
             .into_iter()
             .find(|candidate| candidate.product_kind == kind);
         if direct.is_none() && source.is_none() && grid.is_none() {
-            let (rect, _) = ui.allocate_exact_size(
+            ui.weak("Unavailable");
+            return;
+        }
+        // Each preview retains its own native grid and spatial support.
+        let preview = |ui: &mut Ui| {
+            let (rect, response) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), height),
                 egui::Sense::hover(),
             );
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, paint(neutral::CANVAS));
-            painter.rect_stroke(
-                rect,
-                0.0,
-                egui::Stroke::new(rhythm::HAIRLINE, paint(neutral::HAIRLINE)),
-                egui::StrokeKind::Inside,
+            let viewport = VizRect::new(rect.min.x, rect.min.y, rect.width(), rect.height());
+            let thumbnail = crate::scene::build_product_preview(
+                projected,
+                kind,
+                viewport,
+                ui.ctx().pixels_per_point(),
+                clock_s,
+                measure,
+                layers,
             );
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "not produced",
-                FontId::new(theme::SMALL_PT, FontFamily::Proportional),
-                paint(neutral::TEXT_TERTIARY),
-            );
-            note(ui, "No product of this kind exists in this run.");
-            return;
-        };
-
-        // Each card paints its named product on that product's native grid.
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), height),
-            egui::Sense::hover(),
-        );
-        let viewport = VizRect::new(rect.min.x, rect.min.y, rect.width(), rect.height());
-        let thumbnail = crate::scene::build_product_preview(
-            projected,
-            kind,
-            viewport,
-            ui.ctx().pixels_per_point(),
-            clock_s,
-            measure,
-            layers,
-        );
-        let accessible_thumbnail = match &thumbnail {
+            let accessible_thumbnail = match &thumbnail {
             Ok(_) => "Scientific product map thumbnail. Regional fitted display; no basemap; camera state is presentation only.".to_owned(),
             Err(error) => format!("Scientific product map thumbnail unavailable. {error}"),
         };
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_thumbnail.clone())
-        });
-        match thumbnail {
-            Ok(scene) => paint_surface(&ui.painter_at(rect), &scene),
-            Err(error) => {
-                ui.painter_at(rect).text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    error.to_string(),
-                    FontId::new(theme::SMALL_PT, FontFamily::Proportional),
-                    paint(neutral::TEXT_SECONDARY),
-                );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Label,
+                    true,
+                    accessible_thumbnail.clone(),
+                )
+            });
+            match thumbnail {
+                Ok(scene) => paint_surface(&ui.painter_at(rect), &scene),
+                Err(error) => {
+                    ui.painter_at(rect).text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        error.to_string(),
+                        FontId::new(theme::SMALL_PT, FontFamily::Proportional),
+                        paint(neutral::TEXT_SECONDARY),
+                    );
+                }
             }
-        }
-
-        ui.add_space(rhythm::LABEL_GAP);
-        if let Some(frame) = direct {
-            field(
-                ui,
-                "Measure",
-                &format!("{} {}", frame.measure.label(), frame.measure.units()),
-            );
-            field(
-                ui,
-                "Cells reported",
-                &format!(
-                    "{} / {}",
-                    frame.cells.iter().filter(|c| c.value_si.is_some()).count(),
-                    frame.cells.len()
-                ),
-            );
-            field(ui, "Model", &frame.model_id);
-            field(ui, "Uncertainty", "unknown spatial and total uncertainty");
-            note(
-                ui,
-                "Experimental local envelope; correlated windows; no warning capability.",
-            );
-            return;
-        }
-        if let Some(source) = source {
-            field(
-                ui,
-                "Measure",
-                &format!("{:?} {}", source.measure, source.units),
-            );
-            field(
-                ui,
-                "Cells reported",
-                &format!(
-                    "{} / {}",
-                    source
-                        .cells
-                        .iter()
-                        .filter(|c| c.prediction.is_some())
-                        .count(),
-                    source.cells.len()
-                ),
-            );
-            field(ui, "Model", &source.config.model_id);
-            field(
-                ui,
-                "Uncertainty",
-                "conditional model scatter; total uncertainty unknown",
-            );
-            note(ui, &source.qualification);
-            return;
-        }
-        let Some(grid) = grid else {
-            return;
         };
-        let supported = grid.supported_cell_count();
-        let total = grid.grid.cell_count();
-        field(ui, "Measure", &format!("{} {}", grid.measure, grid.units));
-        field(ui, "Cells reported", &format!("{supported} / {total}"));
-        field(ui, "Model", &grid.model_id);
-        ui.horizontal(|ui| {
-            chip(ui, &grid.qualification.replace('_', " "), Tone::Warn);
-        });
+        let readings = |ui: &mut Ui| {
+            if let Some(frame) = direct {
+                field(
+                    ui,
+                    "Measure",
+                    &format!("{} {}", frame.measure.label(), frame.measure.units()),
+                );
+                field(
+                    ui,
+                    "Cells reported",
+                    &format!(
+                        "{} / {}",
+                        frame.cells.iter().filter(|c| c.value_si.is_some()).count(),
+                        frame.cells.len()
+                    ),
+                );
+                field(ui, "Model", &frame.model_id);
+                field(ui, "Uncertainty", "unknown spatial and total uncertainty");
+                note(
+                    ui,
+                    "Experimental local envelope; correlated windows; no warning capability.",
+                );
+                return;
+            }
+            if let Some(source) = source {
+                field(
+                    ui,
+                    "Measure",
+                    &format!("{:?} {}", source.measure, source.units),
+                );
+                field(
+                    ui,
+                    "Cells reported",
+                    &format!(
+                        "{} / {}",
+                        source
+                            .cells
+                            .iter()
+                            .filter(|c| c.prediction.is_some())
+                            .count(),
+                        source.cells.len()
+                    ),
+                );
+                field(ui, "Model", &source.config.model_id);
+                field(
+                    ui,
+                    "Uncertainty",
+                    "conditional model scatter; total uncertainty unknown",
+                );
+                note(ui, &source.qualification);
+                return;
+            }
+            let Some(grid) = grid else {
+                return;
+            };
+            let supported = grid.supported_cell_count();
+            let total = grid.grid.cell_count();
+            field(ui, "Measure", &format!("{} {}", grid.measure, grid.units));
+            field(ui, "Cells reported", &format!("{supported} / {total}"));
+            field(ui, "Model", &grid.model_id);
+            ui.horizontal(|ui| {
+                chip(ui, &grid.qualification.replace('_', " "), Tone::Warn);
+            });
+        };
+        if ui.available_width() > 600. {
+            ui.columns(2, |columns| {
+                preview(&mut columns[0]);
+                readings(&mut columns[1]);
+            });
+        } else {
+            preview(ui);
+            ui.add_space(rhythm::LABEL_GAP);
+            readings(ui);
+        }
     });
 }
 
@@ -2110,7 +2029,7 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
                 field(ui, "Records admitted", &count("records_read"));
                 field(ui, "Records refused", &count("records_refused"));
             }
-            None => field(ui, "Name", crate::scene::REPLAY_LABEL),
+            None => field(ui, "Session descriptor", format::UNAVAILABLE),
         }
     }
     match projected.grid() {
@@ -2121,9 +2040,11 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
                 ui,
                 "Extent",
                 &format!(
-                    "{} \u{2013} {}",
+                    "{} to {} latitude · {} to {} longitude",
                     format::coordinate(grid.min_latitude_deg()),
-                    format::coordinate(grid.max_latitude_deg())
+                    format::coordinate(grid.max_latitude_deg()),
+                    format::coordinate(grid.min_longitude_deg()),
+                    format::coordinate(grid.max_longitude_deg())
                 ),
             );
         }
@@ -2155,7 +2076,7 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(grid.product_kind.label().replace('_', " ").to_uppercase())
+                    RichText::new(grid.product_kind.label().replace('_', " "))
                         .size(theme::SMALL_PT)
                         .color(paint(neutral::TEXT_PRIMARY)),
                 );
@@ -2187,28 +2108,12 @@ pub fn provenance(ui: &mut Ui, projected: &Projected) {
         ui.add_space(rhythm::LABEL_GAP);
     }
 
-    section(ui, "What this is not");
-    // Two different situations, and one sentence cannot describe both. Telling
-    // a reader that records from a named archive came from a bundled fixture is
-    // the same class of error as the reverse, and this is the panel where it
-    // would be believed.
-    note(
-        ui,
-        if projected.is_live_shadow() {
-            "These are original experimental finite live-shadow products with separate source and motion bases. Captured inputs, unselected detection and authored configurations do not establish calibrated accuracy, timely coverage or warning latency. No product is operationally qualified; warning delivery and protective action remain disabled."
-        } else if projected.session().is_some() {
-            "Archive waveform lanes and separately published development products retain their own inputs, units, phases, clocks and model bases. Raw traces do not become physical ground motion merely because a separate physical product exists. Scientific selection, calibration, operational qualification and warning capability remain incomplete."
-        } else {
-            "Every value above comes from a bundled fixture and a \
-             project-authored synthetic attenuation relation. Nothing here has \
-             been validated against recorded ground motion, no product is \
-             operationally qualified, and the system has no warning capability."
-        },
-    );
-    ui.add_space(rhythm::CONTROL_GAP);
-    panels::separator(ui);
-    ui.add_space(rhythm::CONTROL_GAP);
-    note(ui, eew_viz::DISCLAIMER);
+    section(ui, "Qualification");
+    field(ui, "Operation", "Experimental");
+    field(ui, "Protective action", "Disabled");
+    if projected.is_live_shadow() {
+        field(ui, "Host UTC", "Unqualified");
+    }
 }
 
 fn source_magnitude_observations(ui: &mut Ui, projected: &Projected, clock_s: f64) {

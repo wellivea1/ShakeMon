@@ -8,7 +8,7 @@
 //! Every function here takes a [`Projected`] and a replay position, both of
 //! which came from the backend. None of them computes a scientific value.
 
-use eew_products::arrival::Phase;
+use eew_products::{arrival::Phase, geometry::GeoPoint};
 use eew_viz::{
     camera::{
         CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, GeographicBounds,
@@ -52,6 +52,7 @@ pub struct SceneOptions<'a> {
     pub measure: Measure,
     pub layers: &'a LayerSet,
     pub pinned: Option<(u32, u32)>,
+    pub show_sites: bool,
     pub selected_site_id: Option<&'a str>,
     pub selected_motion_id: Option<&'a str>,
 }
@@ -168,6 +169,26 @@ fn native_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, Came
                 .iter()
                 .filter_map(|s| s.payload.location),
         )
+        .chain(
+            projected
+                .channel_geography
+                .iter()
+                .filter_map(crate::station_array::Epoch::position),
+        )
+        .chain(
+            projected
+                .live_station_healths()
+                .flat_map(|h| h.channels.iter())
+                .filter_map(|ch| {
+                    GeoPoint::new(ch.latitude_degrees, ch.longitude_degrees, 0.0).ok()
+                }),
+        )
+        .chain(
+            projected
+                .source_revisions()
+                .iter()
+                .filter_map(|s| s.geometry.hypocenter().copied()),
+        )
         .chain(projected.hypocenter().copied())
         .chain(projected.patches().iter().map(|p| p.center))
         .chain(
@@ -236,9 +257,9 @@ fn native_bounds(projected: &Projected) -> Result<Option<GeographicBounds>, Came
     }
     // A single point or collinear group still needs a non-degenerate camera.
     // Respect the existing regional/domain limits without moving any point.
-    let latitude_padding = ((north - south) * 0.05).max(0.05);
-    let longitude_padding = (longitude_span * 0.05)
-        .max(0.05)
+    let latitude_padding = ((north - south) * 0.10).max(0.12);
+    let longitude_padding = (longitude_span * 0.10)
+        .max(0.12)
         .min((180.0 - longitude_span) / 2.0);
     GeographicBounds::new(
         (south - latitude_padding).max(-REGIONAL_LATITUDE_LIMIT_DEG),
@@ -255,11 +276,20 @@ pub fn map_projection(
     projected: &Projected,
     camera: Option<&MapCameraState>,
 ) -> Option<DisplayTransform> {
-    map_bounds(projected)
-        .ok()
-        .flatten()
-        .zip(camera)
-        .and_then(|(bounds, camera)| camera.display_transform_for_bounds(bounds).ok())
+    let bounds = map_bounds(projected).ok()??;
+    camera?.display_transform_for_bounds(bounds).ok()
+}
+
+/// Geography remains navigable even when the last scientific lease expires.
+pub(super) fn geographic_projection(
+    projected: &Projected,
+    camera: Option<&MapCameraState>,
+) -> Option<DisplayTransform> {
+    let camera = camera?;
+    let bounds = map_bounds(projected)
+        .ok()?
+        .unwrap_or_else(|| camera.fitted_bounds());
+    camera.display_transform_for_bounds(bounds).ok()
 }
 
 /// Textual equivalent of the client-local camera state.
@@ -444,8 +474,10 @@ pub fn inspect(
         {
             row.availability = if compatible {
                 let cell = field.cells.get(inspection.target.index)?;
-                let current = clock_s >= field.source.generated_time_s
-                    && field.source.expiry_time_s.is_some_and(|t| clock_s < t);
+                let live = projected.is_live_shadow() && field.source.live_timing.is_some();
+                let current = live
+                    || (clock_s >= field.source.generated_time_s
+                        && field.source.expiry_time_s.is_some_and(|t| clock_s < t));
                 let value = cell
                     .prediction
                     .as_ref()
@@ -462,7 +494,11 @@ pub fn inspect(
                         |value| CellValue::ReportedUnknownUncertainty { value },
                     ),
                     support_count: 0,
-                    age_s: (clock_s - field.source.generated_time_s).max(0.0),
+                    age_s: if live {
+                        f64::NAN
+                    } else {
+                        (clock_s - field.source.generated_time_s).max(0.0)
+                    },
                     extrapolated: true,
                     dominant: !projected.map_prefers_direct(),
                     qualification: format!(
@@ -565,9 +601,17 @@ pub fn build_layers(
             );
         } else if !projected.map_prefers_direct()
             && let Some(field) = projected.map_prediction(options.measure)
-            && let Some(clock_s) = clock_s
         {
-            push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
+            if projected.is_live_shadow() {
+                eew_viz::fields::push_live_source_prediction(
+                    &mut surface,
+                    &projection,
+                    field,
+                    &fields,
+                );
+            } else if let Some(clock_s) = clock_s {
+                push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
+            }
         } else if projected.map_source.is_none()
             && projected.direct_nowcasts().is_empty()
             && let Some(motion) = projected.legacy_motion_for(options.measure)
@@ -636,15 +680,17 @@ pub fn build_layers(
             );
         }
     }
-    for site in projected.sites() {
-        push_site_marker(
-            &mut marks,
-            &projection,
-            site.payload.latitude_degrees,
-            site.payload.longitude_degrees,
-            site.payload.active,
-            options.selected_site_id == Some(site.payload.site_id.as_str()),
-        );
+    if options.show_sites {
+        for site in projected.sites() {
+            push_site_marker(
+                &mut marks,
+                &projection,
+                site.payload.latitude_degrees,
+                site.payload.longitude_degrees,
+                site.payload.active,
+                options.selected_site_id == Some(site.payload.site_id.as_str()),
+            );
+        }
     }
     // The pin is drawn last and unconditionally: it marks what the reader
     // chose, and hiding it behind a layer toggle would let the inspector report
@@ -714,13 +760,22 @@ pub fn build_product_preview(
                     &options,
                 );
             } else if let Some(field) = source {
-                eew_viz::fields::push_source_prediction(
-                    &mut picture,
-                    &transform,
-                    field,
-                    clock_s,
-                    &options,
-                );
+                if projected.is_live_shadow() {
+                    eew_viz::fields::push_live_source_prediction(
+                        &mut picture,
+                        &transform,
+                        field,
+                        &options,
+                    );
+                } else {
+                    eew_viz::fields::push_source_prediction(
+                        &mut picture,
+                        &transform,
+                        field,
+                        clock_s,
+                        &options,
+                    );
+                }
             } else if let Some(grid) = grid {
                 eew_viz::fields::push_ground_motion_grid(
                     &mut picture,
@@ -912,6 +967,7 @@ mod tests {
                 measure: Measure::Pga,
                 layers: &LayerSet::default(),
                 pinned: None,
+                show_sites: true,
                 selected_site_id: None,
                 selected_motion_id: None,
             },
@@ -944,6 +1000,7 @@ mod tests {
             measure: Measure::Pga,
             layers: &enabled,
             pinned: None,
+            show_sites: true,
             selected_site_id: None,
             selected_motion_id: None,
         };
@@ -1007,6 +1064,7 @@ mod tests {
                 measure: Measure::Pga,
                 layers: &LayerSet::default(),
                 pinned: None,
+                show_sites: true,
                 selected_site_id: None,
                 selected_motion_id: None,
             },
@@ -1045,6 +1103,7 @@ mod tests {
                 measure: Measure::Pga,
                 layers: &LayerSet::default(),
                 pinned: None,
+                show_sites: true,
                 selected_site_id: None,
                 selected_motion_id: None,
             },
@@ -1094,6 +1153,7 @@ mod tests {
             measure: Measure::Pga,
             layers: &layers,
             pinned: None,
+            show_sites: true,
             selected_site_id: None,
             selected_motion_id: None,
         };
@@ -1255,6 +1315,7 @@ mod tests {
                 measure: Measure::Pga,
                 layers: &layers,
                 pinned: None,
+                show_sites: true,
                 selected_site_id: None,
                 selected_motion_id: None,
             },

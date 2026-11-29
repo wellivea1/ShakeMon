@@ -799,6 +799,15 @@ impl RegionalStationRuntime {
             })
             .collect()
     }
+
+    pub(crate) fn processing_summary(
+        &self,
+        key: &SeedLinkStationKey,
+    ) -> Option<&eew_backend::live_station::Summary> {
+        self.stations
+            .get(key)
+            .map(|station| station.processor.summary())
+    }
 }
 
 #[derive(Debug, Serialize)]

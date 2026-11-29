@@ -140,6 +140,14 @@ wait of five seconds. A source entry can override the shared assembly settings
 using an object with `source` and `assembly` fields. This lets a longer-packet
 channel use a longer bound while the other channel uses the shared settings.
 
+The experimental `precision_aligned_channel_or_deadline` selection uses the
+same seven-second ceiling. It releases complete windows when each sample has
+one original owner and the existing channel processor accepts the encoded
+timing precision and continuity. Partial windows, true gaps and overlap still
+follow the ordered deadline path. This value is available only to the verified
+regional working-state count lane. The observed timing improvement comes
+from historical replays with authored record-availability clocks.
+
 The `qualified_vertical_count_update` journal rows
 carry raw lineage, window release, valid sample counts, threshold tests, and
 experimental count-domain candidates. Each station result records the selected
@@ -349,6 +357,30 @@ and checkpoint hashes. A missing clock, accounting discrepancy, or content
 mismatch exits with an error. This comparison begins at journaled grids.
 Source-clock accuracy and field warning latency require separate evidence.
 
+### Inspect an original regional event cut
+
+Keep the stopped run directory and the independently recorded SHA-256 values
+for `result.json` and `regional-source.journal/finalization.jsonl`. Select the
+original processing monotonic time in nanoseconds from the source journal.
+
+```sh
+cargo run -p eewd -- --inspect-regional-event-archive /path/to/run/result.json RESULT_SHA256 SOURCE_FINALIZATION_SHA256 PROCESSING_NS
+```
+
+When several cuts share that clock, add `--regional-event-archive-ordinal`
+with the original zero-based journal ordinal. The header is ordinal zero. The
+command checks the accounting and all source segment pins before it returns
+the selected original batch, including its source, magnitude, P/S arrival or
+cancellation envelopes as published. It retains the original station admission,
+source processing, and regional run clocks. Host UTC remains unqualified.
+This is a read-only inspection of the recorded source history. Historical
+waveform reconstruction uses its own replay path and authority.
+
+In the desktop console, choose **Events** → **Inspect sealed regional
+journal** and enter the same inputs. The inspector uses `eewd` beside the
+running `eew-console` executable. The recorded source, magnitude, P/S fields,
+and cancellation details appear in a separate read-only window.
+
 ## Native source and arrivals
 
 With `--regional-working-state`, the descriptor can include
@@ -465,19 +497,29 @@ declares PGA or PGV, a positive SI exceedance threshold, a minimum nominal S
 lead, explicit levels and a maximum lease. Its velocity model matches the
 regional source configuration.
 
-`regional-conditional-source-policy.journal` retains each assessment's two
-original envelope hashes. Evaluation joins the same source revision across the
-projections and checks both leases. Compatible inputs yield conditional model
-aleatory probability through the lead cutoff. An unavailable prediction can
-still carry the modeled nominal lead. These private assessments are
-experimental diagnostic products with warning capability disabled.
+`regional-conditional-source-policy.journal` pins each assessment's original
+forecast, arrival, source and event-hypothesis envelopes. Evaluation joins the
+same source revision across the projections and checks both leases. Compatible
+inputs yield conditional model aleatory probability through the lead cutoff.
+An unavailable prediction can still carry the modeled nominal lead. These
+private assessments are experimental diagnostic products with warning
+capability disabled.
 
-The same selection opens a private `regional-conditional-source-decisions`
-directory. Its separate bounded worker retains the admitted assessment and
-both original envelopes. It records acknowledged issue, revision, withdrawal
-and expiry for each source and site. Each decision lease also respects the
-original UTC and monotonic deadlines. The daemon records the directory name
-and exact declaration SHA-256 in `signed_decisions.declaration`.
+The same selection registers the source event owner in the fresh run's private
+`regional-source-events` directory. The source worker adopts an event batch
+after the existing ledger commits and acknowledges its original command and
+clock. It withholds the batch if acknowledgement misses the source update
+deadline. The header and final source summary identify the registration and
+acknowledged head under `registered_event_ledger`.
+
+The separate bounded worker in `regional-conditional-source-decisions` retains
+the admitted assessment and its four original envelopes. It records
+acknowledged issue, revision, withdrawal and expiry for each source and site.
+Each issue and update cites the exact typed event revision. Each decision lease
+respects the original UTC and monotonic deadlines. The daemon records the
+directory and declaration SHA-256 in `signed_decisions.declaration`. With both
+roots stopped, independently retained anchors can be checked with
+[`eewctl decision verify-events`](ledgers.md).
 
 Use `eewd --serve --endpoint LOCAL_ENDPOINT --development-signing-key KEY
 --regional-policy ABSOLUTE_DECISION_DIRECTORY DECLARATION_SHA256` to follow

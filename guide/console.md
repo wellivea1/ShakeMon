@@ -6,6 +6,8 @@ Think of the console as a way to inspect what the background service knows at a
 particular point in a replay or development run. The service owns the data and
 clock; the window presents them.
 
+The window opens on **Map + alert**. A single card gives the local alert state, the operating mode and, when available, its data time. Open **Details** to enter a workspace, show station traces, add published shaking and event layers, or open a recording. The **Map + alert** command in every workspace takes you back.
+
 ## Start with the mode and health
 
 Before reading a result, check whether you are looking at an **authored demo**,
@@ -20,10 +22,14 @@ visible throughout the app.
 
 | View | Use it to… | Keep in mind |
 | --- | --- | --- |
+| **Map + alert** | Monitor the map and one local alert card. | Connection loss makes alert status unavailable. |
+| **Station array** | Compare original components across one to three instruments. | Columns share a UTC window. Each channel has its own amplitude scale. |
+| **Alerts** | Inspect local presentations, decision history or a display preview. | Display previews exercise the card locally. |
 | **Map** | Inspect original fields and select admitted station observations against offline geographic context. | A station marker, a direct-motion field and a source estimate have different meanings. |
+| **Events** | Inspect published hypotheses, source revisions and retained lifecycle records. Open an original linked arrival or shaking field in the map inspector. | A reviewed catalogue source and a modelled estimate are separate records. |
 | **Products** | Inspect published products, revisions and retained lifecycle/decision records. | Bookkeeping records and development previews are not delivered warnings. |
 | **Stations** | Read station observations, candidate detections, phase picks and development conversions. | A candidate or pick is not an associated event; unavailable motion is not zero. |
-| **Waveforms** | Inspect historical traces and their detection/pick markers. | Read the trace's own units and source identity; raw counts are not physical ground motion. |
+| **Waveforms** | Inspect replay traces and pick markers or the selected live station's recent counts. | Read the trace's own units and source identity; raw counts are not physical ground motion. |
 | **Sites** | Manage local monitored locations and inspect their separate references. | A nominal point or containing grid cell is not a qualified site-impact estimate. |
 | **Lineage** | Follow the original inputs and identities behind a result. | Revisions and different scientific tracks should stay distinguishable. |
 
@@ -31,6 +37,15 @@ In **Waveforms**, scroll the channel lanes while session provenance stays below
 the plot. Tab moves focus through the original channels; Space selects the focused
 channel. **Open waveform** from an observation reveals that exact channel when its
 trace is available. You can then scroll elsewhere without losing the selection.
+The waveform cursor and station markers follow the backend's replay data time.
+When that time is unavailable, the raw traces remain available for inspection.
+
+For a regional station served by the local daemon, select an admitted channel in
+**Waveforms**. The plot asks for the last 30 seconds on that channel's original
+sample clock. It shows retained counts, leaves missing spans blank, and keeps
+the last plotted trace with a stale label if new samples stop arriving.
+**Connection and alerts → Station processing** shows the separate host receipt time
+and current delivery state. [Regional setup](live-development.md)
 
 ## Inspect the map without changing the science
 
@@ -60,23 +75,32 @@ UTC windows and explicit waveform choices. The **Inspector** button opens or clo
 
 ## Work with the map
 
-Choose **PGA** or **PGV** above the map to display a published field in its own measure. The key identifies the displayed track, units and scale. A field with an unknown unit or a different measure is withheld. Hold a cell or select a station marker to inspect it. The station strip below the map provides the same selection by keyboard, including native observations without a geographic position.
+Choose **PGA**, **PGV**, **MMI from PGA** or **MMI from PGV** in the map toolbar. The docked key describes the original track, measure and unit. MMI needs a published conversion linked to the selected source prediction and revision. An unavailable field leaves the geography visible.
 
-Every filled block has one colour from the published value for its native cell. Its face is opaque so background terrain cannot change the apparent measurement. Roads, labels and quality marks are drawn separately. **Layers → Show native cell edges** makes the product resolution visible. **Geographic coordinate lines** adds a separate latitude/longitude reference. When the backend has published stations and no field yet, the map fits the original station locations and draws points. For direct motion, an empty cell can mean no eligible station within the configured radius. A dot inside a native cell marks extrapolation. A short dash marks stale data. Both can appear in the same cell and have matching map keys. The inspector reports the native grid dimensions and how many cells have published values. PGA and PGV use physical units. MMI is an ordinal intensity scale.
+Waveform envelopes retain the original time-bin width and extremes. An empty interval in the recording breaks the trace at every display width. Expanded waveform lanes and the linked station dock show numeric bounds and units.
 
-A waveform replay with a reviewed catalogue origin can open a geographic map before any shaking field is available. Its marker names the external authority.
+Each native cell has one data color and a consistent opacity over the terrain. **Layers → Field opacity** controls the blend. **Native cell outlines** shows the actual product resolution. Missing cells have no fill. Roads, labels and positions use the same geographic projection as the product. Extrapolation and age have separate marks and toggles. **Geographic coordinate lines** is an optional geographic reference.
+
+Hover over a station triangle to see up to three original components. Click to pin the preview, open **Station array** or **Waveforms**, or inspect the station. Filled, half-filled, barred and open triangles distinguish sample coverage at the cursor. In the map toolbar, **Station trace dock** opens linked traces below the map or beside it on wide windows. **Stations** also lists instruments without a geographic position. External catalog origins use a labelled diamond.
 
 For conditional source forecasts, the backend can generate an event-centred grid at each earthquake revision. In the map inspector, **Displayed map** lets you follow one earthquake when several source tracks or a direct station field are available. **Automatic** returns to the overview. The fit, legend and cell inspector use the chosen field. [Source-model coverage](reference/source-models.md#inspect-conditional-ground-motion-scenarios)
 
 The bundled regional demo computes PGA at the centres of a 58-row by 70-column grid at 0.1° spacing. It publishes an authored shaking footprint out to 300 km. Centres beyond 110 km are extrapolated, centres beyond 135 km carry a stale age, and a sector east-southeast of the source has missing coverage beyond 110 km. All four grid edges lie outside the footprint. The map shows the geographic context beyond it. The earlier 30-by-30 reference replay retains its original 165 km limit. A direct-motion field samples eligible station inputs at the centres of its configured grid. The radius, age, clipping and input-quality rules can leave adjacent centres without a value. A purple or cyan arrival band belongs to the separate S or P timing layer.
 
-**System status** in the app bar opens the connection details, input health, processing history and local alert preferences from any view. The map uses an offline Natural Earth basemap and adds shaded relief, major roads and place names across the western US from 31–43°N and 125–112°W. These layers provide geographic context for the native product grids. [Cartographic sources and coverage](../assets/map-context/western-us/README.md)
+**Connection and alerts** opens connection details, input health, processing history and local decision review. Reach it from **Details** on the watch map or **Tools** in a workspace. Desktop
+notifications, sound and speech are unavailable in this build.
+
+The offline atlas covers the world, with regional terrain for the western US and Japan and detailed coast, streets and place names in the Los Angeles South Bay. The geographic map remains available when the service disconnects. [Cartographic sources and coverage](../assets/map-context/operator/README.md)
 
 ## Use replay controls
 
 Play, pause, step, seek and reset act through the background service. Revisions
 appear at their declared availability times, and expiry remains part of replay.
 The controls are withheld in development live-shadow mode.
+
+If a running replay stops receiving clock updates, the console labels the held
+position **Last observed**. A confirmed pause keeps its recorded position while
+the service stays connected.
 
 Forward and backward navigation do not yet establish complete historical policy
 equivalence. See [replay behavior and limits](historical-replay.md#playback-and-seeking)

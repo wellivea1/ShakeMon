@@ -27,6 +27,7 @@ pub use eew_detect::refine::WindowPosition as RefinementWindowPosition;
 pub use eew_station::StationProcessorConfig;
 
 pub mod displacement;
+pub mod monitor;
 pub mod motion;
 pub mod nowcast;
 pub mod vertical_counts;

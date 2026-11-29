@@ -110,7 +110,8 @@ pub(super) fn start(
     started: ClockReading,
     clock: Arc<AuthorityClock>,
     policy: Option<conditional_policy::Parents>,
-) -> Result<Run> {
+    show_on_desktop: bool,
+) -> Result<(Run, Option<arrival::RegionalSiteArrivalsReceiver>)> {
     let site_hash = hash(&configuration.bytes);
     let mut original = ImmutableObjectWriter::create(root, CONFIG_NAME)?;
     original.write(&configuration.bytes)?;
@@ -129,7 +130,15 @@ pub(super) fn start(
     selection["configuration_sha256"] = json!(producer.configuration_sha256);
     selection["site_count"] = json!(configuration.sites.len());
     selection["maximum_projection_bytes"] = json!(OUTPUT_BYTES);
+    let (view, receiver) = if show_on_desktop {
+        let (view, receiver) =
+            arrival::regional_publication_channel(&producer, source, &configuration.sites)?;
+        (Some(view), Some(receiver))
+    } else {
+        (None, None)
+    };
     let engine = References {
+        view,
         producer,
         source: source.clone(),
         sites: configuration.sites,
@@ -147,16 +156,27 @@ pub(super) fn start(
         None,
     )?;
     run.dispatch.offer(Work(Vec::new()));
-    Ok(run)
+    Ok((run, receiver))
 }
 
 pub(super) struct References {
+    view: Option<live::RegionalSourceSender>,
     producer: ProducerIdentity,
     source: live::Summary,
     sites: Vec<MonitoredSite>,
     parents: Vec<ProductEnvelope>,
     previous: BTreeMap<OpaqueId, ProductEnvelope>,
     policy: Option<conditional_policy::Parents>,
+}
+
+impl References {
+    fn publish_to_view(&self, products: &[ProductEnvelope]) {
+        if let Some(view) = &self.view
+            && let Err(error) = view.offer_admitted(products)
+        {
+            tracing::warn!(%error, "regional site arrival desktop relay withheld");
+        }
+    }
 }
 
 impl derived::Track for References {
@@ -220,6 +240,14 @@ impl derived::Track for References {
         if let Some(policy) = &self.policy {
             policy.arrivals(heads);
         }
+    }
+
+    fn admitted_batch(&self, products: &[ProductEnvelope]) {
+        self.publish_to_view(products);
+    }
+
+    fn terminal_admitted(&self, products: &[ProductEnvelope]) {
+        self.publish_to_view(products);
     }
 
     fn stopped(&self) {

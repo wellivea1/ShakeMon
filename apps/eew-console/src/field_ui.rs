@@ -78,7 +78,7 @@ impl<'a> NativeField<'a> {
             Self::Motion(f) => &f.grid,
         }
     }
-    fn label(self) -> String {
+    pub(crate) fn label(self) -> String {
         match self {
             Self::Arrival(f) => format!("Conditional {} · {}", f.phase.label(), self.id()),
             Self::Direct(f) => format!("Direct {} · {}", f.measure.label(), self.id()),
@@ -120,7 +120,7 @@ pub(crate) fn picker(
         },
     );
     let mut changed = false;
-    egui::ComboBox::from_id_salt("native-field-picker")
+    let selector = egui::ComboBox::from_id_salt("native-field-picker")
         .width(ui.available_width())
         .truncate()
         .selected_text(caption)
@@ -141,6 +141,10 @@ pub(crate) fn picker(
                     changed = true;
                 }
             }
+        });
+    ui.ctx()
+        .accesskit_node_builder(selector.response.id, |node| {
+            node.set_label("Native scientific field")
         });
     changed
 }
@@ -194,7 +198,11 @@ fn direct_current(value: &DirectMotionNowcast, clock: Option<f64>, live: bool) -
     })
 }
 
-fn prediction_current(value: &SourcePredictionField, clock: Option<f64>, live: bool) -> bool {
+pub(super) fn prediction_current(
+    value: &SourcePredictionField,
+    clock: Option<f64>,
+    live: bool,
+) -> bool {
     !live
         && clock.is_some_and(|now| {
             now >= value.source.generated_time_s
@@ -366,7 +374,7 @@ pub(crate) fn inspector(
                 &format!("{}:{}", f.source.product_id, f.source.revision),
             );
             if let Some(cell) = f.cells.get(index) {
-                if prediction_current(f, clock, live) {
+                if (live && f.source.live_timing.is_some()) || prediction_current(f, clock, live) {
                     field(
                         ui,
                         "Original median",

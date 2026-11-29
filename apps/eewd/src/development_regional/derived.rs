@@ -150,6 +150,7 @@ pub(super) trait Track: Send + 'static {
     }
     fn admitted(&self, _heads: &BTreeMap<OpaqueId, ProductEnvelope>) {}
     fn admitted_batch(&self, _products: &[ProductEnvelope]) {}
+    fn terminal_admitted(&self, _products: &[ProductEnvelope]) {}
     fn stopped(&self) {}
     fn summary(&self) -> Value;
 }
@@ -686,10 +687,13 @@ impl<Engine: Track> Worker<Engine> {
         if self.recovered_publication_leases > 0 {
             result["recovered_publication_leases"] = json!(self.recovered_publication_leases);
         }
-        self.journal.seal(json!({
+        if self.journal.seal(json!({
             "record_type":"finalization","processing_clock":reading,
             "products":terminal,"projection":result,"warning_capability":false,
-        }));
+        })) && let Some(products) = terminal
+        {
+            self.engine.terminal_admitted(&products);
+        }
         result
     }
 }

@@ -21,12 +21,23 @@ fn original_on(
     second: u8,
     seq: u64,
 ) -> Result<Value, Box<dyn Error>> {
+    original_in_session(storage, provider, channel, second, seq, "authored-count")
+}
+
+fn original_in_session(
+    storage: &Arc<FilesystemCaptureStorage>,
+    provider: &str,
+    channel: &str,
+    second: u8,
+    seq: u64,
+    session: &str,
+) -> Result<Value, Box<dyn Error>> {
     let wire = crate::regional_fixture::qualified_count_packet(channel, second, seq)?;
     let source = "SEEDLINK:CI_PASC:00_H_H_Z.2D";
     let identity = RecordIdentity::new(
         ProviderId::new(format!("provider-{provider}"))?,
         EndpointId::new(format!("seedlink4+plaintext://{provider}.invalid:18000"))?,
-        TransportSessionId::new("authored-count")?,
+        TransportSessionId::new(session)?,
         SourceIdentity::new(source, source)?,
         RecordSequence::new(seq)?,
     );
@@ -126,6 +137,111 @@ fn recorded_count_assembly_compares_coverage_and_deadline_at_the_same_wait()
     header["qualified_vertical_counts"]["maximum_wait_nanos"] = json!(5_000_000_001_u64);
     fs::write(&index_path, format!("{header}\n{tail}"))?;
     assert!(run_series(&index_path, &root.join("refused"), producer()?).is_err());
+
+    header["qualified_vertical_counts"] = json!({
+        "release": "precision_aligned_channel_or_deadline",
+        "maximum_wait_nanos": 5_000_000_000_u64,
+    });
+    fs::write(&index_path, format!("{header}\n{tail}"))?;
+    let unsupported = root.join("unsupported-precision-release");
+    let error = run_series(&index_path, &unsupported, producer()?).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires verified regional working-state ingress")
+    );
+    assert!(!unsupported.exists());
+    Ok(())
+}
+
+#[test]
+fn verified_change_between_closed_captures_reaches_registered_count_reset()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let (mut descriptor, _) = count_fixture(root)?;
+    let config = br#"{"authored_fixture":true}"#;
+    let profile = b"# authored vertical count fixture";
+    let mut controls = Vec::new();
+    for (epoch, session) in ["authored-count-first", "authored-count-second"]
+        .into_iter()
+        .enumerate()
+    {
+        let capture = root.join(format!("capture-{epoch}"));
+        let storage = Arc::new(FilesystemCaptureStorage::new(capture.join("raw"))?);
+        descriptor["connections"][0]["capture_directory"] = json!(storage.root());
+        let delivery = original_in_session(
+            &storage,
+            "a",
+            "HHZ",
+            u8::try_from(epoch)?,
+            u64::try_from(epoch)? + 1,
+            session,
+        )?;
+        descriptor["deliveries"] = json!([delivery]);
+        descriptor["finish_clock"] = json!(clock(70_000_000_000)?);
+        fs::write(capture.join("regional-config.json"), config)?;
+        fs::write(capture.join("station-profile-0.toml"), profile)?;
+        let started = serde_json::to_vec(&json!({
+            "connection":"a","provider_id":"provider-a","execution_mode":"development_regional_provider",
+            "started_at":clock(0)?,"endpoint_id":"seedlink4+plaintext://a.invalid:18000",
+            "subscriptions":[{"station":"CI_PASC","selectors":["00_H_H_Z.2D"]}],
+            "descriptor_sha256":format!("{:x}", Sha256::digest(config)),
+            "original_profile_sha256":[format!("{:x}", Sha256::digest(profile))],
+            "warning_capability":false,
+        }))?;
+        let result = serde_json::to_vec(&json!({
+            "connection":"a","failure":null,"unresolved_complete_frames":0,"original_profiles":1,
+            "read_back_verified_records":1,
+            "observations":{"captured_frames":1,"connection_attempts":1,"transport_failures":0},
+            "acquisition":{"captured_frames":1,"reconnects_scheduled":0,"warning_capability":false},
+        }))?;
+        fs::write(capture.join("start.json"), &started)?;
+        fs::write(capture.join("connection-result.json"), &result)?;
+        let mut segment = pin(&root.join(format!("{epoch}.json")), &descriptor)?;
+        segment["closed_capture_epochs"] = json!({
+            "a":{"start_sha256":format!("{:x}", Sha256::digest(started)),
+                 "result_sha256":format!("{:x}", Sha256::digest(result))},
+        });
+        controls.push(segment);
+    }
+    controls.push(json!({"record_type":"finish","processing_clock":clock(70_000_000_000)?}));
+    let index_path = root.join("index.jsonl");
+    index(&index_path, &controls, 2, 8 * 1024 * 1024)?;
+    let text = fs::read_to_string(&index_path)?;
+    let (header, tail) = text.split_once('\n').ok_or("header")?;
+    let mut header: Value = serde_json::from_str(header)?;
+    header["qualified_vertical_counts"] = json!(true);
+    fs::write(&index_path, format!("{header}\n{tail}"))?;
+    let output = root.join("replay");
+    let report = run_series(&index_path, &output, producer()?)?;
+    assert_eq!(
+        report["qualified_vertical_counts"]["streams"][0]["resets"],
+        1
+    );
+    let boundary: Vec<Value> = rows(
+        &output.join("segment-00000001.jsonl"),
+        &[
+            "capture_epoch",
+            "connection_loss",
+            "qualified_vertical_count_reset",
+        ],
+    )?
+    .iter()
+    .map(|line| serde_json::from_str(line))
+    .collect::<Result<_, _>>()?;
+    let [epoch, loss, reset] = boundary.as_slice() else {
+        return Err(format!("expected one boundary and one reset, got {boundary:?}").into());
+    };
+    assert_eq!(epoch["session_changed"], true);
+    assert_eq!(epoch["prior_session"], "authored-count-first");
+    assert_eq!(epoch["original_session"], "authored-count-second");
+    assert_eq!(loss["sample_loss"], "unknown");
+    assert_eq!(loss["cause"], "original_transport_session_changed");
+    assert_eq!(reset["reason"], loss["cause"]);
+    assert_eq!(reset["processing_clock"], loss["processing_clock"]);
+    assert_eq!(reset["canonical_source"], "FDSN:CI_PASC_00_H_H_Z");
+    assert!(reset["failure"].is_null());
     Ok(())
 }
 
@@ -219,6 +335,7 @@ fn qualified_counts_emit_independent_candidates_and_preserve_closed_input_after_
                 Some("qualified_vertical_count_reset") => {
                     resets += 1;
                     assert_eq!(row["discarded_pending_records"], 0);
+                    assert_eq!(row["reason"], "declared_connection_loss");
                 }
                 Some("qualified_vertical_count_frame") => {
                     let frame = &row["input"];

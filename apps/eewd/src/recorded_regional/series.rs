@@ -724,11 +724,20 @@ fn record_connection_loss(
         "affected_stations": affected, "closed_progress_preserved": true,
         "sample_loss": "unknown", "evidence_class": "authored",
     });
+    let reason = match cause {
+        LossCause::Declared => "declared_connection_loss",
+        LossCause::WithinClosedCapture(boundary) if boundary.original_session.is_none() => {
+            "original_transport_session_ended"
+        }
+        LossCause::BetweenClosedCaptures | LossCause::WithinClosedCapture(_) => {
+            "original_transport_session_changed"
+        }
+    };
     if !matches!(cause, LossCause::Declared) {
-        loss["cause"] = json!("original_transport_session_changed");
+        loss["cause"] = json!(reason);
         loss["evidence_class"] = json!("component_only");
     }
-    let count_cause = if let LossCause::WithinClosedCapture(boundary) = cause {
+    if let LossCause::WithinClosedCapture(boundary) = cause {
         if let Some((_, line)) = boundary.original_observation {
             loss["boundary_basis"] = json!("original_host_loss_observation");
             loss["original_journal_line"] = json!(line);
@@ -736,15 +745,7 @@ fn record_connection_loss(
             loss["boundary_basis"] = json!("first_verified_receipt_in_new_session");
         }
         loss["original_receipt_boundary"] = serde_json::to_value(boundary)?;
-        if boundary.original_session.is_none() {
-            loss["cause"] = json!("original_transport_session_ended");
-            "original_transport_session_ended"
-        } else {
-            "original_transport_session_changed"
-        }
-    } else {
-        "declared_connection_loss"
-    };
+    }
     let terminal = if station_motion {
         let clock = ManualClock::new(reading.utc, reading.monotonic);
         let products = host.runtime.withdraw_recorded_motion(connection, &clock)?;
@@ -755,14 +756,7 @@ fn record_connection_loss(
     };
     file.record(&loss)?;
     if let Some(track) = &mut host.vertical_counts {
-        track.loss(
-            connection,
-            reading,
-            host.deliveries,
-            count_cause,
-            None,
-            file,
-        )?;
+        track.loss(connection, reading, host.deliveries, reason, None, file)?;
     }
     host.observe_direct_motion(&terminal, reading, file)?;
     Ok(stations)

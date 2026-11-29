@@ -110,6 +110,12 @@ dependencies and development dependencies for the selected workspace. The output
 directory must exist and each filename must be new.
 [CycloneDX 1.6 JSON specification](https://cyclonedx.org/docs/1.6/json/).
 
+Add `--verify-crate-cache` before `--output` to check the original cached `.crate`
+archives against their locked SHA-256 values. This mode uses the registry cache
+that corresponds to each package resolved by Cargo. It refuses missing or
+changed archives before writing the SBOM and marks successful verification in
+the output. Unpacked source and built binaries require separate verification.
+
 Use uv 0.11.17 and the Python interpreter pinned in the reference workspace to
 generate its locked offline research dependency inventory.
 
@@ -120,10 +126,25 @@ cargo xtask provenance python-sbom --output target/python-reference.cdx.json
 The CycloneDX 1.5 output preserves uv’s dependency graph across all extras and
 groups, records the original `uv.lock` and `pyproject.toml` digests, and lists
 the locked URLs and expected SHA-256 values for wheels and source distributions.
-The export uses the lock metadata without downloading distributions. Python
-build-isolation dependencies and license review remain outside this inventory.
+The export uses the lock metadata without downloading distributions. Isolated
+build requirements have exact versions in `pyproject.toml`. The optional
+hash-checked build uses the original pinned build wheels in a local wheelhouse.
+[Python package build instructions](../research/eew-reference/README.md#usage).
 [uv export documentation](https://docs.astral.sh/uv/concepts/projects/export/).
 
 Retain the exact source revision and output digests with the review. A complete
 release review still requires artifact-specific inventories, other release
 inputs, notice and source obligations, and signed provenance.
+
+To verify an existing unprefixed Git source tar, supply the full commit object ID
+and the original tar file.
+
+```sh
+cargo xtask provenance verify-source-tar COMMIT --archive PATH_TO_SOURCE_TAR
+```
+
+Use `--archive -` to read from a binary-safe pipe. The verifier compares the
+original bytes with the local `git archive --format=tar` export for that commit,
+including Git's configured export attributes. It returns the matched tar SHA-256,
+length, commit, tree, and Git version. Review distribution rights, notices, and
+release signatures separately.

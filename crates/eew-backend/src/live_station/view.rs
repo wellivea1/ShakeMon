@@ -8,6 +8,8 @@ use eew_protocol::ProductEnvelope;
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "eew.product.development-station-health/1";
+pub const REGIONAL_JOURNAL_BYTE_LIMIT: &str = "regional_journal_byte_capacity";
+pub const REGIONAL_JOURNAL_FREE_SPACE_RESERVE: &str = "regional_journal_free_space_reserve";
 pub const MOTION_SCHEMA: &str = "eew.product.development-station-health/2";
 pub const NOWCAST_SCHEMA: &str = "eew.product.development-station-health/3";
 pub const SOURCE_SCHEMA: &str = "eew.product.development-station-health/4";
@@ -216,4 +218,7 @@ pub struct View {
     pub version: u64,
     pub health: Health,
     pub products: Arc<[ProductEnvelope]>,
+    /// Exact negotiated session used to evaluate current delivery. Retained
+    /// channels can still witness earlier sessions.
+    pub active_transport_session: Option<Arc<str>>,
 }

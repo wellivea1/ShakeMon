@@ -1,0 +1,118 @@
+Experimental Earthquake Early Warning Groundwork
+
+Project license
+---------------
+
+Project-authored material in this repository, including source code, build and
+test tooling, documentation, and synthetic fixtures, is made available under
+the GNU General Public License version 3 only (SPDX: GPL-3.0-only), unless a
+file says otherwise. The complete license text is in LICENSE.
+
+No copyright-holder identity is inferred from Git author configuration. The
+working history currently contains one configured author identity, but public
+release still requires a maintainer review of authorship and authority.
+
+Material outside that grant
+---------------------------
+
+The GPL-3.0-only grant does not change or supply rights for:
+
+* third-party Rust crates, developer tools, or GitHub Actions, which retain
+  their respective licenses and notices;
+* provider-derived station metadata, waveforms, catalogs, or service content;
+* external standards, papers, reference catalogs, figures, or copied text;
+* models, model weights, datasets, scientific coefficients, calibration
+  packages, maps, or population products; or
+* a file that carries a different license or an explicit exclusion.
+
+EarthScope libmseed 3.5.4 is used only as an external differential reference
+for project-authored synthetic miniSEED fixtures. Its source and binaries are
+not included or linked into platform components; libmseed retains its
+Apache-2.0 license. The tracked oracle source and synthetic corpus are
+project-authored material under the project license.
+
+The western US display overlay uses a geographic crop of Natural Earth Shaded
+Relief Basic and selected Natural Earth major roads and populated places.
+Source identities, public-domain terms and the offline build recipe are in
+`assets/map-context/western-us/README.md`. Made with Natural Earth.
+
+Natural Earth Vector release v5.1.2 is the pinned source for the bundled
+low-detail cartographic context package. Natural Earth states that the
+raster and vector map data distributed from its website are in the public
+domain and may be modified and redistributed; attribution is not required. The
+project nevertheless retains the citation "Made with Natural Earth." The
+tracked source inventory contains URLs, exact identities, rights metadata, and
+build parameters. The upstream GeoJSON and terms payloads are not included.
+`assets/map-context/natural-earth-v5.1.2/context-v1.json` is a deterministic
+derived package of the five pinned 1:110m data inputs; the package manifest,
+semantic style, and build recipe retain exact hashes, provenance, limitations,
+and attribution. The derived data remains subject to Natural Earth's public-
+domain statement; project-authored format, generator, manifest, style, and test
+material remain under the project license. No renderer or official-boundary
+endorsement is included by the package.
+
+SciPy 1.18.0 and NumPy 2.5.2 are used only as offline differential references
+for project-authored synthetic causal-passband, response-correction, and
+causal-resampling fixtures and for the separately invoked private Gate-A
+comparison. ObsPy 1.5.0 supplies the offline evalresp/response-removal reference;
+its transitive Matplotlib installation writes private review aids only. These
+packages do not enter the Rust production runtime, are not response-removal or
+warning fallbacks, and retain their own licenses. Their source and binaries are
+not included in this repository. The public tests, configurations, generators,
+and synthetic observations are project-authored material under the project
+license; no provider waveform or StationXML body is redistributed.
+
+The official FDSN StationXML 1.2 reference documentation is used as the
+external standards reference for azimuth (clockwise from true north) and dip
+(positive down, with -90 degrees vertical up) semantics. The documentation and
+schema are not copied into or redistributed by this repository and retain
+their own terms.
+
+The public EarthScope MUSTANG `cross_talk` metric description is used only as a
+conceptual reference for inspecting zero-lag channel correlation. Its text,
+implementation, service output, and provider data are not copied or
+redistributed here. The project-authored causal rolling calculation does not
+claim MUSTANG metric equivalence or retrieve MUSTANG data.
+
+No provider-derived waveform or station-metadata body is included in the
+public source boundary. Internal user-supplied reference catalogs are
+reference-only records with unresolved redistribution rights and are excluded
+from that boundary.
+
+Third-party and release obligations
+-----------------------------------
+
+Cargo.lock and fuzz/Cargo.lock identify the current locked Rust dependency
+graphs. Dependency licenses are checked by cargo-deny. The internal provenance
+inventory records package checksums and observed license files, but it is not a
+complete release SBOM or legal opinion. Before a public binary or source release,
+the project must generate and review a complete dependency notice/SBOM bundle,
+retain required attributions, provide Corresponding Source as required by the
+GPL, and resolve any UNKNOWN rights for material included in that release.
+
+This license and notice do not establish provider permission, patent freedom to
+operate, scientific validity, operational qualification, or earthquake warning
+capability.
+
+USGS nshmp-haz commit 35e140b8eb665e35d373dbd4a96d2204ce7f2592 supplies
+public-domain BA08 coefficient values and NGA-West1 regression expectations
+under its LICENSE.md declaration. The reference calculator independently
+implements the named original Boore-Atkinson (2008) equations. The filtered
+ba08-usgs-reference.json fixture preserves that source and declaration;
+project-authored interface, implementation and test code use the project license.
+No Java runtime, upstream source, dependent library, paper or natural waveform is
+bundled. Coefficient/reference conformance does not select an operational model,
+calibrate this platform, convert its ML to Mw, establish site properties, or
+authorize warning use. See https://pubs.usgs.gov/publication/70000554 and
+https://github.com/usgs/nshmp-haz/blob/35e140b8eb665e35d373dbd4a96d2204ce7f2592/LICENSE.md.
+
+USGS-authored ShakeMap commit 24eb3ff3274a475f4189160a3eb37b90114770ed
+supplies the Boore-Kishida (2017) LargerGM50 PGA/PGV coefficient values and
+filtered component-conversion regression expectations under its public-domain
+and worldwide CC0-1.0 declaration. The narrow Rust and independent Python
+implementations use those values; no upstream runtime, dependent library,
+paper or natural record is bundled. The source-intensity fixture retains
+provenance. Conditional conversion conformance does not select regional models,
+calibrate total uncertainty or authorize warnings. See
+https://pubs.usgs.gov/publication/70191692 and
+https://github.com/mhearne-usgs/shakemap/blob/24eb3ff3274a475f4189160a3eb37b90114770ed/LICENSE.md.

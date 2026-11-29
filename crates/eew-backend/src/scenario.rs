@@ -849,6 +849,24 @@ pub fn viewport_envelope(
     revision: Revision,
     viewport: &crate::waveform::WaveformViewport,
 ) -> Result<ProductEnvelope, BackendError> {
+    viewport_envelope_with_lineage(
+        producer,
+        origin,
+        product_id,
+        revision,
+        viewport,
+        vec![lineage(LineageKind::InputLedger, "session.open")?],
+    )
+}
+
+pub(crate) fn viewport_envelope_with_lineage(
+    producer: &ProducerIdentity,
+    origin: ProtocolTimestamp,
+    product_id: &str,
+    revision: Revision,
+    viewport: &crate::waveform::WaveformViewport,
+    lineage: Vec<LineageReference>,
+) -> Result<ProductEnvelope, BackendError> {
     envelope(
         producer,
         origin,
@@ -857,7 +875,7 @@ pub fn viewport_envelope(
         crate::waveform::WAVEFORM_VIEWPORT_SCHEMA,
         revision,
         Lifecycle::Active,
-        vec![lineage(LineageKind::InputLedger, "session.open")?],
+        lineage,
         serde_json::to_value(viewport).map_err(|_| BackendError::ScenarioUnavailable {
             part: "waveform viewport",
         })?,

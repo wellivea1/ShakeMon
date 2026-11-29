@@ -16,7 +16,8 @@ use anyhow::{Result, ensure};
 use eew_backend::{
     decision::{
         BackendDecision, BackendDecisionSettings, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
-        CONDITIONAL_SOURCE_CUT_SCHEMA as CUT, CONDITIONAL_SOURCE_DECLARATION_SCHEMA as DECLARATION,
+        CONDITIONAL_SOURCE_EVENT_CUT_SCHEMA as CUT,
+        CONDITIONAL_SOURCE_EVENT_DECLARATION_SCHEMA as DECLARATION,
     },
     site::policy::{HostSourceAssessment, HostSourcePolicy, PolicyProfile},
 };
@@ -38,6 +39,8 @@ use super::{
     },
 };
 
+use crate::source_event;
+
 const DIRECTORY: &str = "regional-conditional-source-decisions";
 const FINISH_PENDING: u8 = 0;
 const FINISH_CLOSED: u8 = 1;
@@ -47,6 +50,7 @@ const FINISH_LOST: u8 = 2;
 pub(super) struct Parents {
     pub(super) forecast: ProductEnvelope,
     pub(super) arrivals: ProductEnvelope,
+    pub(super) event: Arc<source_event::Emission>,
 }
 
 #[derive(Clone)]
@@ -72,6 +76,8 @@ impl derived::Input for Work {
             if let Some(parents) = &change.parents {
                 bytes = bytes.saturating_add(serde_json::to_vec(&parents.forecast)?.len());
                 bytes = bytes.saturating_add(serde_json::to_vec(&parents.arrivals)?.len());
+                bytes = bytes.saturating_add(serde_json::to_vec(&parents.event.source)?.len());
+                bytes = bytes.saturating_add(serde_json::to_vec(&parents.event.hypothesis)?.len());
             }
             Ok(bytes)
         })
@@ -388,6 +394,18 @@ impl Worker {
                 && arrival == evaluation.arrival_envelope_sha256.content_hash(),
             "conditional decision original parent differs"
         );
+        let source_pin = source_event::envelope_pin(&parents.event.source)?;
+        let hypothesis_pin = source_event::envelope_pin(&parents.event.hypothesis)?;
+        ensure!(
+            source_pin.sha256 == evaluation.source_envelope_sha256
+                && change.assessment.lineage.get(2) == Some(&source_pin)
+                && change.assessment.lineage.get(3) == Some(&hypothesis_pin),
+            "conditional decision original source event differs"
+        );
+        self.publication
+            .retain(&serde_json::to_vec(&parents.event.source)?)?;
+        self.publication
+            .retain(&serde_json::to_vec(&parents.event.hypothesis)?)?;
         let assessment = self
             .publication
             .retain(&serde_json::to_vec(&change.assessment)?)?;
@@ -402,7 +420,7 @@ impl Worker {
             evaluation_sha256: evaluation_hash,
             targets: vec![self.target],
             evidence_refs: evidence,
-            event_refs: Vec::new(),
+            event_refs: vec![parents.event.identity],
         };
         let cut = Cut {
             trigger: "assessment",
@@ -417,6 +435,16 @@ impl Worker {
                 .get(&change.forecast_id)
                 .and_then(|id| self.owner.owner().record(*id))
                 .cloned();
+            ensure!(
+                live.as_ref().is_none_or(|record| record
+                    .basis
+                    .event_refs
+                    .as_slice()
+                    .first()
+                    .is_some_and(|event| event.event_id == parents.event.identity.event_id
+                        && event.revision <= parents.event.identity.revision,)),
+                "conditional decision event changed identity or regressed"
+            );
             let level = self
                 .profile
                 .level_for(evaluation.score.value, live.as_ref().map(|r| r.level));

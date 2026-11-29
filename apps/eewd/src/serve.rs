@@ -326,6 +326,126 @@ pub(super) async fn run(
     outcome.and(capture_outcome).and(owner_outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_regional_station_view(
+    path: PathBuf,
+    context: eew_core::ConfigValidationContext,
+    producer: ProducerIdentity,
+    options: eewd::development_regional::RegionalRunOptions,
+    mut admission: eewd::development_regional::RegionalRunAdmission,
+    station: Option<eew_ingest::SeedLinkStationKey>,
+    endpoint: String,
+    service_instance_id: Option<String>,
+    site_registry_path: Option<PathBuf>,
+    signing_key: Option<PathBuf>,
+) -> Result<()> {
+    let signer = signing_key
+        .as_deref()
+        .map(load_development_signer)
+        .transpose()?;
+    let mut listener = Endpoint::bind(&endpoint)
+        .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
+    let clock = std::sync::Arc::new(eew_core::SystemClock::new());
+    let mut service = build_service(
+        &service_instance_id.unwrap_or_else(|| runtime_identity("service")),
+        &runtime_identity("epoch"),
+        site_registry_path,
+        clock.clone(),
+    )?;
+    use eewd::development_regional::StationViewRequest;
+    let (request, fixed, monitor) = if let Some(station) = station {
+        let (request, ready) = StationViewRequest::new(station);
+        let history = eew_backend::waveform::LiveWaveformHistory::default();
+        (
+            request.with_waveforms(history.clone()),
+            Some((ready, history)),
+            None,
+        )
+    } else {
+        let (request, ready) = StationViewRequest::monitor();
+        (request, None, Some(ready))
+    };
+    let (request, source_ready) = request.with_regional_source();
+    let (request, nowcast_ready) = request.with_regional_nowcast();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    admission.station_view = Some(request);
+    let mut capture = tokio::spawn(async move {
+        eewd::development_regional::run_with_admission(
+            &path, &context, producer, clock, stopped, options, admission,
+        )
+        .await
+    });
+    let attach = async {
+        if let Some((ready, history)) = fixed {
+            let receiver = ready.await.context("regional station view did not start")?;
+            service.attach_development_live_station_with_waveforms(receiver, history)?;
+        } else if let Some(ready) = monitor {
+            let subscriptions = ready
+                .await
+                .context("regional station monitor did not start")?;
+            service.attach_development_regional_station_monitor(subscriptions)?;
+        }
+        Ok(true)
+    };
+    let startup = tokio::select! {
+        ready = attach => ready,
+        stopped = tokio::signal::ctrl_c() => stopped.map(|()| false).context("wait for operator stop"),
+    };
+    let outcome =
+        match startup {
+            Ok(true) => async {
+                if let Some(source) = source_ready
+                    .await
+                    .context("regional source view did not start")?
+                {
+                    source.attach(&mut service)?;
+                }
+                if let Some(nowcast) = nowcast_ready
+                    .await
+                    .context("regional direct-motion view did not start")?
+                {
+                    service.attach_development_regional_nowcast(nowcast)?;
+                }
+                let (execution, mut owner) = ExecutionHandle::spawn(service);
+                let mut owner_finished = false;
+                let outcome = tokio::select! {
+                    result = serve_clients(&mut listener, &execution, signer) => result,
+                    result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
+                    result = &mut owner => {
+                        owner_finished = true;
+                        result.context("join regional station backend owner")?;
+                        Err(anyhow::anyhow!("regional station backend owner stopped unexpectedly"))
+                    },
+                };
+                stop.send_replace(true);
+                if owner_finished {
+                    outcome
+                } else {
+                    outcome.and(drain_execution_owner(execution, owner).await)
+                }
+            }
+            .await,
+            Ok(false) => Ok(()),
+            Err(error) => Err(error),
+        };
+    stop.send_replace(true);
+    let capture_result =
+        match tokio::time::timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, &mut capture).await
+        {
+            Ok(result) => result.context("join regional station capture")?,
+            Err(_) => {
+                capture.abort();
+                anyhow::bail!("regional station capture shutdown outcome unknown");
+            }
+        };
+    let report = capture_result?;
+    anyhow::ensure!(
+        report["status"] == "stopped",
+        "regional station capture failed; see the retained regional result"
+    );
+    outcome
+}
+
 async fn drain_execution_owner(
     execution: ExecutionHandle,
     owner: tokio::task::JoinHandle<BackendService>,

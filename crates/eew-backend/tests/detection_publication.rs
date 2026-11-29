@@ -891,6 +891,46 @@ fn prepared_detection_schedule_handoff_preserves_bodies_without_allocating()
 }
 
 #[test]
+fn session_geography_contains_only_recorded_channels_in_their_metadata_epoch()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-recorded-station-geography")?;
+    let path = write_session(&scratch, true)?;
+    let descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut backend = service()?;
+    open(&mut backend, &path)?;
+    let products = backend.store().products();
+    let epochs = products
+        .iter()
+        .find_map(|e| e.payload["channel_geography"].as_array())
+        .ok_or("missing channel positions")?;
+    let mut sources = Vec::new();
+    for e in epochs {
+        sources.push(e["source"].as_str().ok_or("missing station identity")?);
+        assert_eq!(
+            e["start_unix_nanos"].as_i64(),
+            Some(descriptor.start_unix_nanos)
+        );
+        assert_eq!(
+            e["end_exclusive_unix_nanos"].as_i64(),
+            Some(descriptor.end_exclusive_unix_nanos)
+        );
+        assert!(e["latitude"].as_f64().is_some() && e["longitude"].as_f64().is_some());
+        for k in ["epoch_sha256", "snapshot_sha256"] {
+            assert_eq!(e[k].as_str().map(str::len), Some(64));
+        }
+    }
+    assert_eq!(
+        sources,
+        [
+            "FDSN:XF_DET01_00_H_H_E",
+            "FDSN:XF_DET01_00_H_H_N",
+            "FDSN:XF_DET01_00_H_H_Z"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_verified_session_runs_the_detector_and_says_what_it_found() -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("eew-detection-publication-runs")?;
     let descriptor = write_session(&scratch, true)?;
@@ -1147,6 +1187,10 @@ fn exercise_live_station_bridge(
     let mut view = View {
         version: 0,
         products: Arc::from([]),
+        active_transport_session: channels
+            .iter()
+            .max_by_key(|c| c.receipt_monotonic)
+            .map(|c| Arc::from(c.transport_session.as_str())),
         health: Health {
             observed: clock.now()?,
             schema_version: if source.is_some() {
@@ -1890,6 +1934,168 @@ fn explicit_compensated_processing_reaches_actual_products_and_repeats()
     assert_eq!(summary.station_processing, selected.station_processing);
     assert_eq!(summary.frames_consumed, Some(0));
     assert!(!summary.warning_capability);
+    Ok(())
+}
+
+#[test]
+fn explicit_nyquist_processing_admits_authored_archive_motion() -> Result<(), Box<dyn Error>> {
+    use eew_backend::{HISTORICAL_SESSION_SCHEMA_V6, historical::SessionError};
+    use std::fmt::Write as _;
+
+    let scratch = Scratch::new("eew-nyquist-archive")?;
+    let path = write_session(&scratch, true)?;
+    let mut descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    descriptor.schema_version = HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+
+    // The same public authored degree-five roots used by the component reference.
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/scipy-response-correction/v3/reference.json"
+    ))?;
+    let mut roots = String::new();
+    for (element, key) in [("Zero", "sensor_zeros"), ("Pole", "sensor_poles")] {
+        for (index, root) in reference["configuration"][key]
+            .as_array()
+            .ok_or("invalid authored root array")?
+            .iter()
+            .enumerate()
+        {
+            write!(
+                roots,
+                r#"<{element} number="{index}"><Real>{}</Real><Imaginary>{}</Imaginary></{element}>"#,
+                root[0], root[1],
+            )?;
+        }
+    }
+    let mut metadata = String::new();
+    let original = metadata_document();
+    let mut sections = original.split(r#"<Zero number="0">"#);
+    metadata.push_str(sections.next().ok_or("missing authored metadata")?);
+    for section in sections {
+        let (_, tail) = section
+            .split_once("</PolesZeros>")
+            .ok_or("missing stage end")?;
+        metadata.push_str(&roots);
+        metadata.push_str("</PolesZeros>");
+        metadata.push_str(tail);
+    }
+    descriptor.expected_stream_registry = Some(expected_stream_registry(metadata.as_bytes())?);
+    let lead_seconds = 35_usize;
+    descriptor.end_exclusive_unix_nanos += i64::try_from(lead_seconds)? * 1_000_000_000;
+    for (file, (channel, trace)) in descriptor
+        .files
+        .iter_mut()
+        .zip(CHANNELS.iter().zip(traces()))
+    {
+        let mut counts = vec![0; lead_seconds * 100];
+        counts.extend(trace);
+        let bytes = channel_object(channel, &counts)?;
+        fs::write(&file.path, &bytes)?;
+        file.sha256 = hex(&Sha256::digest(&bytes));
+    }
+    let station_xml = descriptor
+        .files
+        .last_mut()
+        .ok_or("missing authored metadata file")?;
+    fs::write(&station_xml.path, &metadata)?;
+    station_xml.sha256 = hex(&Sha256::digest(metadata.as_bytes()));
+
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut default = service()?;
+    open(&mut default, &path)?;
+    let default_summary = default
+        .detection_summary()
+        .ok_or("missing default summary")?;
+    assert_eq!(default_summary.station_processing, None);
+    assert_eq!(
+        default_summary.schema_version,
+        "eew.detection-run.summary/2"
+    );
+    assert_eq!(default_summary.candidates, 0);
+
+    descriptor.station_motion_development = Some(Default::default());
+    descriptor.station_processing =
+        Some(HistoricalStationProcessing::CompensatedAnchorV5Development);
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut compensated = service()?;
+    open(&mut compensated, &path)?;
+    let compensated_summary = compensated
+        .detection_summary()
+        .ok_or("missing /5 summary")?;
+    assert_eq!(compensated_summary.candidates, 0);
+    assert_eq!(
+        compensated_summary
+            .station_motion
+            .as_ref()
+            .ok_or("missing /5 motion summary")?
+            .native_measurements,
+        0
+    );
+
+    descriptor.station_processing =
+        Some(HistoricalStationProcessing::NyquistRegularizedV6Development);
+    let mut wrong_schema = descriptor.clone();
+    wrong_schema.station_motion_development = None;
+    wrong_schema.schema_version = HISTORICAL_SESSION_SCHEMA_V5.to_owned();
+    assert!(matches!(
+        eew_backend::historical::verify(wrong_schema),
+        Err(SessionError::NyquistStationProcessingRequiresSchema6)
+    ));
+    let mut advanced_mode = descriptor.clone();
+    advanced_mode
+        .station_motion_development
+        .as_mut()
+        .ok_or("missing fixture motion")?
+        .local_magnitude_development = true;
+    assert!(matches!(
+        eew_backend::historical::verify(advanced_mode),
+        Err(SessionError::InvalidMotionConfig { .. })
+    ));
+
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let mut selected = service()?;
+    let epoch = open(&mut selected, &path)?;
+    let summary = selected.detection_summary().ok_or("missing /6 summary")?;
+    assert!(summary.scientific_path_available);
+    assert_eq!(summary.station_processing, descriptor.station_processing);
+    assert_ne!(
+        summary.configuration_sha256,
+        compensated_summary.configuration_sha256
+    );
+    let duration = u64::try_from(TOTAL_SECONDS + lead_seconds)?;
+    assert_eq!(summary.frames_consumed, Some(duration));
+    assert!(!summary.warning_capability);
+    let motion = summary
+        .station_motion
+        .as_ref()
+        .ok_or("missing /6 motion summary")?;
+    assert!(motion.native_measurements > 0, "{motion:?}");
+    let pipeline_sha256 = summary.configuration_sha256.clone();
+    let check_cut = |backend: &BackendService| -> Result<Vec<String>, Box<dyn Error>> {
+        let products = backend.store().products();
+        let mut motion = Vec::new();
+        for product in products
+            .iter()
+            .filter(|product| product.product_kind == ProductKind::StationGroundMotion)
+        {
+            let observation: eew_products::ground_motion_v2::StationMotionObservation =
+                serde_json::from_value(product.payload.clone())?;
+            observation.validate()?;
+            if observation.pgv.peaks.is_some() {
+                assert_eq!(observation.pipeline_configuration_sha256, pipeline_sha256);
+                assert_eq!(observation.inputs.len(), 3);
+                motion.push(serde_json::to_string(product)?);
+            }
+        }
+        motion.sort();
+        assert!(!motion.is_empty());
+        Ok(motion)
+    };
+    let at = (duration - 1) * 1_000_000_000;
+    let epoch = seek_to(&mut selected, &epoch, at)?;
+    let first = check_cut(&selected)?;
+    let epoch = seek_to(&mut selected, &epoch, 0)?;
+    seek_to(&mut selected, &epoch, at)?;
+    assert_eq!(first, check_cut(&selected)?);
     Ok(())
 }
 
@@ -2974,6 +3180,10 @@ fn live_source_saved_site_arrivals_use_actual_pipeline_and_deletion_preserves_na
     let view = View {
         version: 0,
         products: Arc::from(prefix.clone()),
+        active_transport_session: channels
+            .iter()
+            .max_by_key(|c| c.receipt_monotonic)
+            .map(|c| Arc::from(c.transport_session.as_str())),
         health: Health {
             schema_version: eew_backend::live_station::view::SOURCE_SCHEMA.to_owned(),
             input_mode: InputMode::InjectedFixture,
@@ -4377,6 +4587,9 @@ async fn check_private_replay_reconstruction(
         return Ok(());
     }
     let mut restarted = construct("epoch.restarted")?;
+    // A corrupted recorded binding is refused before rebuilding the archive.
+    let unavailable = descriptor.with_extension("pending-recovery-check");
+    fs::rename(&descriptor, &unavailable)?;
     let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
     corrupted
         .replay
@@ -4389,10 +4602,14 @@ async fn check_private_replay_reconstruction(
         .ok_or("maximum")?
         .payload["reference_payload_sha256"] = serde_json::json!("f".repeat(64));
     let before = restarted.snapshot();
+    let refusal = restarted
+        .attach_reconstruction_file(writer.clone(), Some(corrupted))
+        .err()
+        .ok_or("changed maximum reference digest must be refused")?;
     assert!(
-        restarted
-            .attach_reconstruction_file(writer.clone(), Some(corrupted))
-            .is_err()
+        refusal
+            .to_string()
+            .contains("maximum reference payload differs")
     );
     assert_eq!(
         restarted.mode(),
@@ -4419,10 +4636,14 @@ async fn check_private_replay_reconstruction(
         .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
         .ok_or("evaluation companion")?
         .payload["warning_capability"] = serde_json::json!(true);
+    let refusal = restarted
+        .attach_reconstruction_file(writer.clone(), Some(corrupted))
+        .err()
+        .ok_or("unqualified evaluation authority must be refused")?;
     assert!(
-        restarted
-            .attach_reconstruction_file(writer.clone(), Some(corrupted))
-            .is_err()
+        refusal
+            .to_string()
+            .contains("invalid original evaluation custody header")
     );
     assert_eq!(
         restarted
@@ -4433,6 +4654,8 @@ async fn check_private_replay_reconstruction(
             .collect::<Vec<_>>(),
         before.products
     );
+    assert!(restarted.reconstruction_file().is_none());
+    fs::rename(&unavailable, &descriptor)?;
     restarted
         .attach_reconstruction_file(writer.clone(), checkpoint)
         .map_err(|e| format!("pressure={pressure}; {e}"))?;

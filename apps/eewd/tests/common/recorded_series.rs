@@ -2,7 +2,13 @@
 mod recorded_policy_receiver;
 #[path = "recorded_counts.rs"]
 mod registered_counts;
-use std::{error::Error, fs, ops::Range, path::Path, sync::Arc};
+use std::{
+    error::Error,
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use eewd::recorded_regional::{run_selected, run_series};
 use serde_json::{Value, json};
@@ -966,11 +972,7 @@ fn check_recorded_observed_policy(
     Ok(())
 }
 
-#[test]
-fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss()
--> Result<(), Box<dyn Error>> {
-    let temp = TempDir::new()?;
-    let root = temp.path();
+fn recorded_source_loss_inputs(root: &Path) -> Result<(PathBuf, Value), Box<dyn Error>> {
     let mut first = fixture(root, 29)?;
     let raw = Arc::new(FilesystemCaptureStorage::open_existing(root.join("raw"))?);
     first["connections"] = json!([connection_json("a", raw.root())]);
@@ -1000,12 +1002,42 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     let terminal = json!({"record_type":"finish","processing_clock":second["finish_clock"]});
     let plain = root.join("plain.jsonl");
     index(&plain, &[one, two, terminal], 2, 32 * 1024 * 1024)?;
+    Ok((plain, first))
+}
+
+fn revalidated_recorded_source_config() -> Value {
+    let mut config = source_config();
+    config["source"]["fitting"]["additional_depths_km"] = json!([5.0, 20.0]);
+    config["source"]["fitting"]["search_strategy"] = json!("revalidate_previous_fits_v1");
+    config
+}
+
+fn limited_recorded_source_index(root: &Path, plain: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let mut limited_config = source_config();
+    limited_config["source"]["maximum_total_evaluations"] = json!(1);
+    let limited_source = root.join("limited-source.json");
+    let limited_bytes = serde_json::to_vec(&limited_config)?;
+    fs::write(&limited_source, &limited_bytes)?;
+    let limited_index = root.join("limited.jsonl");
+    write_source_index(
+        plain,
+        &limited_index,
+        &limited_source,
+        &format!("{:x}", Sha256::digest(&limited_bytes)),
+        None,
+    )?;
+    Ok(limited_index)
+}
+
+#[test]
+fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let (plain, _before_loss) = recorded_source_loss_inputs(root)?;
 
     let source_ref = root.join("original-source.json");
-    let mut declared_source = source_config();
-    let depths = json!([5.0, 20.0]);
-    declared_source["source"]["fitting"]["additional_depths_km"] = depths.clone();
-    declared_source["source"]["fitting"]["search_strategy"] = json!("revalidate_previous_fits_v1");
+    let declared_source = revalidated_recorded_source_config();
     let source_bytes = serde_json::to_vec_pretty(&declared_source)?;
     fs::write(&source_ref, &source_bytes)?;
     let sha = format!("{:x}", Sha256::digest(&source_bytes));
@@ -1055,19 +1087,7 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
         result["native_source"]["source"]["births"]
     );
     assert_eq!(rolling["native_source"]["active_hypotheses"], 0);
-    let mut limited_config = source_config();
-    limited_config["source"]["maximum_total_evaluations"] = json!(1);
-    let limited_source = root.join("limited-source.json");
-    let limited_bytes = serde_json::to_vec(&limited_config)?;
-    fs::write(&limited_source, &limited_bytes)?;
-    let limited_index = root.join("limited.jsonl");
-    write_source_index(
-        &plain,
-        &limited_index,
-        &limited_source,
-        &format!("{:x}", Sha256::digest(&limited_bytes)),
-        None,
-    )?;
+    let limited_index = limited_recorded_source_index(root, &plain)?;
     let limited_output = root.join("limited");
     let limited = run_series(&limited_index, &limited_output, producer()?)?;
     assert_eq!(limited["native_source"]["source"]["enabled"], false);
@@ -1084,7 +1104,7 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
     assert_eq!(science["original_config_sha256"], sha);
     assert_eq!(
         science["config"]["source"]["fitting"]["additional_depths_km"],
-        depths
+        json!([5.0, 20.0])
     );
     assert_eq!(
         science["config"]["source"]["fitting"]["search_strategy"],
@@ -1227,6 +1247,16 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
                 .as_str()
                 .is_some_and(|error| error.contains("capacity")))
     );
+    Ok(())
+}
+
+#[test]
+fn recorded_source_work_limits_preserve_motion_and_resume_at_declared_clock()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let (plain, first) = recorded_source_loss_inputs(root)?;
+    let limited_index = limited_recorded_source_index(root, &plain)?;
     let motion_index = root.join("motion-only.jsonl");
     let combined_index = root.join("motion-and-limited-source.jsonl");
     select_motion(&plain, &motion_index)?;
@@ -1284,6 +1314,7 @@ fn recorded_native_source_uses_original_picks_and_withdraws_at_the_declared_loss
         );
         assert!(!product.lifecycle.is_current());
     }
+    let mut declared_source = revalidated_recorded_source_config();
     declared_source["source"]["maximum_updates"] = json!(1);
     let budget_config = root.join("bounded-source.json");
     let budget_bytes = serde_json::to_vec(&declared_source)?;

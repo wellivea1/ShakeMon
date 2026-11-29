@@ -15,6 +15,7 @@ eew-capture.workspace = true
 eew-core.workspace = true
 eew-domain.workspace = true
 eew-ingest.workspace = true
+eew-products.workspace = true
 eew-protocol.workspace = true
 flate2.workspace = true
 fs4.workspace = true
@@ -28,7 +29,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-eew-products.workspace = true
 time.workspace = true
 miniseed-rs.workspace = true
 ring.workspace = true

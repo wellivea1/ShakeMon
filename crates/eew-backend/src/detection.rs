@@ -49,9 +49,11 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     BackendError,
-    historical::{ReferenceKind, VerifiedSession},
+    historical::{HistoricalStationProcessing, ReferenceKind, VerifiedSession},
     scenario::ScheduledProduct,
 };
+
+mod response_status;
 
 #[cfg(test)]
 mod magnitude_natural_tests;
@@ -79,7 +81,9 @@ pub struct DetectionRunSummary {
     pub schema_version: &'static str,
     /// Actual explicit input selection; absent on the unchanged legacy summary.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub station_processing: Option<crate::historical::HistoricalStationProcessing>,
+    pub station_processing: Option<HistoricalStationProcessing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_correction_status: Option<response_status::ResponseStatus>,
     /// Frames actually offered to StationProcessor, including unavailable ones.
     /// Pipeline emissions can include a final frame not returned by the runner.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,7 +144,7 @@ pub struct DetectionRunSummary {
 #[derive(Clone, Debug)]
 struct RunContext {
     motion_summary: Option<crate::station_motion::MotionRunSummary>,
-    station_processing: Option<crate::historical::HistoricalStationProcessing>,
+    station_processing: Option<HistoricalStationProcessing>,
     records_admitted: u64,
     records_refused: u64,
     records_normalized: u64,
@@ -199,6 +203,7 @@ impl DetectionRun {
                 station_motion: motion_summary,
                 schema_version: summary_schema(context.station_processing),
                 station_processing: context.station_processing,
+                response_correction_status: None,
                 frames_consumed: context.station_processing.map(|_| 0),
                 runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
                 scientific_path_available: false,
@@ -626,9 +631,15 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
     let session_start_nanos = session_origin.utc().unix_nanos();
     let replay = result.summary().clone();
     let frames_consumed = result.frames().len();
+    let mut response_correction_status = context
+        .station_processing
+        .map(|_| response_status::ResponseStatus::default());
     for frame in result.into_frames() {
         crate::preparation::checkpoint(cancelled)?;
         observe_frame(&frame);
+        if let Some(status) = &mut response_correction_status {
+            status.observe(&frame);
+        }
         if let Some(publisher) = motion.as_mut() {
             scheduled.extend_products(publisher.observe(&frame)?, cancelled)?;
         }
@@ -719,6 +730,7 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
             station_motion: motion_summary,
             schema_version: summary_schema(context.station_processing),
             station_processing: context.station_processing,
+            response_correction_status,
             frames_consumed: context
                 .station_processing
                 .map(|_| u64::try_from(frames_consumed).unwrap_or(u64::MAX)),
@@ -884,9 +896,7 @@ fn offset_ns(session_start_nanos: i64, instant_nanos: i64) -> u64 {
     u64::try_from(instant_nanos.saturating_sub(session_start_nanos)).unwrap_or(0)
 }
 
-fn summary_schema(
-    selection: Option<crate::historical::HistoricalStationProcessing>,
-) -> &'static str {
+fn summary_schema(selection: Option<HistoricalStationProcessing>) -> &'static str {
     if selection.is_some() {
         "eew.detection-run.summary/3"
     } else {
@@ -895,13 +905,13 @@ fn summary_schema(
 }
 
 pub(crate) fn detector_input_config(
-    selection: Option<crate::historical::HistoricalStationProcessing>,
+    selection: Option<HistoricalStationProcessing>,
     maximum_windows_per_record: usize,
 ) -> Result<eew_core::DetectorInputPipelineConfig, BackendError> {
     let invalid = |error: &dyn std::fmt::Display| BackendError::HistoricalSessionInvalid {
         reason: format!("the detector-input configuration is unusable: {error}"),
     };
-    // Explicit /5 uses the same bounded assembly configuration as the admitted
+    // Explicit profiles use the same bounded assembly configuration as the admitted
     // physical development consumer. Released sessions keep their old limits.
     let (maximum_pending_records, maximum_pending_windows) = if selection.is_some() {
         (512, 2_048)
@@ -928,11 +938,14 @@ pub(crate) fn detector_input_config(
         eew_core::ComponentCoherenceConfig::new(2, 32, 32, 4_096)
             .map_err(|error| invalid(&error))?,
     );
-    Ok(if selection.is_some() {
-        config.with_response_correction_profile(
-            eew_core::ResponseCorrectionProfile::CompensatedAnchorV5,
-        )
-    } else {
-        config
-    })
+    let profile = match selection {
+        None => return Ok(config),
+        Some(HistoricalStationProcessing::CompensatedAnchorV5Development) => {
+            eew_core::ResponseCorrectionProfile::CompensatedAnchorV5
+        }
+        Some(HistoricalStationProcessing::NyquistRegularizedV6Development) => {
+            eew_core::ResponseCorrectionProfile::NyquistRegularizedV6
+        }
+    };
+    Ok(config.with_response_correction_profile(profile))
 }

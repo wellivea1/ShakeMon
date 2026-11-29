@@ -4,7 +4,8 @@
 //! advance a backend clock, or grant scientific freshness/clock qualification.
 
 use crate::client::{BackendView, Connection};
-use eew_protocol::{BackendMode, ProductEnvelope, ProductKind};
+use eew_products::{source_prediction::SourcePredictionField, source_v2::SourceRevisionV2};
+use eew_protocol::{BackendMode, LineageKind, ProductEnvelope, ProductKind};
 use std::time::{Duration, Instant};
 
 // Read original clock fields without a production scientific-core dependency.
@@ -48,6 +49,55 @@ pub(crate) fn motion_lease(product: &ProductEnvelope) -> Option<(u64, u64)> {
     Some((published, published.checked_add(duration)?))
 }
 
+/// A native live forecast is current only alongside its exact original parent.
+pub(super) fn prediction_has_current_source(
+    backend: &BackendView,
+    field: &SourcePredictionField,
+    now: Option<u64>,
+) -> bool {
+    use sha2::{Digest, Sha256};
+
+    if !backend.connection.is_current()
+        || !field.source.live_timing.as_ref().is_some_and(|timing| {
+            now.is_some_and(|now| {
+                now >= timing.published_monotonic.nanos() && now < timing.expiry_monotonic.nanos()
+            })
+        })
+    {
+        return false;
+    }
+    let Some((prediction, parent)) = backend
+        .products
+        .iter()
+        .find(|p| p.product_id.as_str() == field.product_id)
+        .zip(backend.products.iter().find(|p| {
+            p.product_kind == ProductKind::SourceRevision
+                && p.product_id.as_str() == field.source.product_id
+                && p.revision.get() == u64::from(field.source.revision)
+                && p.payload_schema_version == SourceRevisionV2::LIVE_SCHEMA
+                && p.lifecycle.is_current()
+        }))
+    else {
+        return false;
+    };
+    prediction
+        .expiry_utc
+        .zip(parent.expiry_utc)
+        .is_some_and(|(field, source)| field <= source)
+        && serde_json::to_value(&field.source).is_ok_and(|body| body == parent.payload)
+        && serde_json::to_vec(&parent.payload).is_ok_and(|bytes| {
+            format!("{:x}", Sha256::digest(bytes)) == field.source_payload_sha256
+        })
+        && serde_json::to_vec(parent).is_ok_and(|bytes| {
+            let digest = format!("{:x}", Sha256::digest(bytes));
+            prediction.lineage.iter().any(|pin| {
+                pin.kind == LineageKind::Product
+                    && pin.id == parent.product_id
+                    && pin.sha256.is_some_and(|hash| hash.to_hex() == digest)
+            })
+        })
+}
+
 pub(crate) fn next_repaint_after(backend: &BackendView, now: Instant) -> Option<Duration> {
     if backend.mode != Some(BackendMode::LiveShadow) || backend.connection != Connection::Compatible
     {
@@ -56,21 +106,23 @@ pub(crate) fn next_repaint_after(backend: &BackendView, now: Instant) -> Option<
     if now < backend.publication_received_at {
         return backend.publication_received_at.checked_duration_since(now);
     }
-    let elapsed = u64::try_from(
-        now.checked_duration_since(backend.publication_received_at)?
-            .as_nanos(),
-    )
-    .ok()?;
-    let current = backend
-        .latest_publication_monotonic?
-        .nanos()
-        .checked_add(elapsed)?;
+    let current = backend.publication_monotonic_at(now)?;
     backend
         .products
         .iter()
         .filter(|product| product.lifecycle.is_current())
         .filter_map(|product| {
             let (published, expiry) = match product.product_kind {
+                ProductKind::GroundMotionGrid
+                    if product.payload_schema_version
+                        == eew_products::direct_motion::LIVE_SCHEMA =>
+                {
+                    let timing = product.payload.get("live_timing")?;
+                    (
+                        Some(timing.get("completed_monotonic")?.as_u64()?),
+                        Some(timing.get("expiry_monotonic")?.as_u64()?),
+                    )
+                }
                 ProductKind::SourceRevision
                 | ProductKind::EventHypothesis
                 | ProductKind::ArrivalField

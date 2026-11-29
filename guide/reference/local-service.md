@@ -77,6 +77,8 @@ the console with `cargo run -p eew-console -- --trusted-backend-key PUBLIC_KEY_H
 using the public pin emitted by the key command. The output contains no private
 key bytes and existing key files are never overwritten. Up to eight distinct pins
 can be supplied by repeating the console flag during explicit manual rotation.
+An invalid pin stops connection startup. Open **System status** in the console
+to see the configuration error.
 
 Pinned connections reject unsigned/tampered, expired, replayed or out-of-order
 messages. Reconnect uses a fresh challenge and the existing state snapshot;

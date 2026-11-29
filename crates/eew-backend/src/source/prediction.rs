@@ -1,4 +1,7 @@
 //! Source-child publication; no magnitude conversion, observation update or lease renewal.
+mod publication;
+pub use publication::{RegionalPredictionReceiver, RegionalPredictionSender};
+
 use super::error;
 use crate::{BackendError, scenario::ScheduledProduct};
 use eew_core::{Clock, ClockReading};

@@ -26,11 +26,38 @@ use eew_viz::{
 };
 
 use crate::{
+    client::BackendView,
     projection::StationProduct,
     theme::{self, paint},
 };
 use eew_viz::layout::rhythm;
 use egui::{FontFamily, FontId, RichText};
+
+pub(crate) mod live;
+
+#[derive(Clone, Copy)]
+pub(super) enum TimeScope {
+    Replay(Option<i64>),
+    Live,
+}
+
+impl TimeScope {
+    const fn replay_cursor(self) -> Option<i64> {
+        match self {
+            Self::Replay(cursor) => cursor,
+            Self::Live => None,
+        }
+    }
+
+    fn status(self, markers: &MarkerProjection, traces: &[Trace<'_>]) -> String {
+        match self {
+            Self::Replay(cursor) => marker_status_text(markers, traces, cursor),
+            Self::Live => {
+                "Original sample UTC. Station markers are unavailable in live waveforms.".to_owned()
+            }
+        }
+    }
+}
 
 /// Height of one component's trace lane.
 const LANE_H: f32 = 96.0;
@@ -194,14 +221,28 @@ impl MarkerProjection {
         trace: &Trace<'_>,
         cursor_unix_nanos: Option<i64>,
     ) -> Vec<&'a WaveformMarker> {
+        let Some(cursor) = cursor_unix_nanos else {
+            return Vec::new();
+        };
         self.markers
             .iter()
             .filter(|marker| marker_is_on_trace(marker, trace))
-            .filter(|marker| {
-                cursor_unix_nanos.is_none_or(|cursor| marker.available_unix_nanos <= cursor)
-            })
+            .filter(|marker| marker.available_unix_nanos <= cursor)
             .collect()
     }
+}
+
+/// The backend's current archive data time on the waveform's UTC axis.
+pub(crate) fn replay_cursor(backend: &BackendView, replay_clock_stale: bool) -> Option<i64> {
+    let clock = backend.clock?;
+    if replay_clock_stale
+        || !backend.connection.is_current()
+        || backend.mode != Some(eew_protocol::BackendMode::ArchiveReplay)
+        || clock.state == eew_protocol::ClockRunState::Stalled
+    {
+        return None;
+    }
+    clock.data_time_utc.map(|time| time.utc().unix_nanos())
 }
 
 /// Projects current detections and picks onto exact current-schema contributor
@@ -356,6 +397,9 @@ pub fn marker_status_text(
     traces: &[Trace<'_>],
     cursor_unix_nanos: Option<i64>,
 ) -> String {
+    let Some(cursor) = cursor_unix_nanos else {
+        return "Replay data time unavailable. Waveform cursor and station markers are withheld. Station observations. No event association. No warning capability.".to_owned();
+    };
     let mut lane_marks = 0_usize;
     let mut future_marks = 0_usize;
     let mut records = BTreeSet::new();
@@ -368,7 +412,7 @@ pub fn marker_status_text(
             .iter()
             .filter(|marker| marker_is_on_trace(marker, trace))
         {
-            if cursor_unix_nanos.is_some_and(|cursor| marker.available_unix_nanos > cursor) {
+            if marker.available_unix_nanos > cursor {
                 future_marks += 1;
                 continue;
             }
@@ -379,14 +423,17 @@ pub fn marker_status_text(
         }
     }
 
-    let mut status = if lane_marks == 0 {
-        "No exact station marker is available in these lanes at this replay position.".to_owned()
+    let mut status = format!("Replay data time {}. ", utc_label(cursor));
+    if lane_marks == 0 {
+        status.push_str(
+            "No exact station marker is available in these lanes at this replay position.",
+        );
     } else {
-        format!(
+        status.push_str(&format!(
             "{lane_marks} exact lane mark(s) from {} current station product(s).",
             records.len()
-        )
-    };
+        ));
+    }
     if future_marks > 0 {
         status.push_str(&format!(
             " {future_marks} lane mark(s) withheld until their backend publication time."
@@ -422,18 +469,11 @@ pub fn lane_accessible_label(
     projection: &MarkerProjection,
     cursor_unix_nanos: Option<i64>,
 ) -> String {
-    let units = trace.viewport.units.as_deref().unwrap_or("unknown units");
-    let reduction = match trace.viewport.reduction {
-        Reduction::ExactSamples => "exact samples",
-        Reduction::MinMaxEnvelope => "min/max envelope",
-    };
-    let mut label = format!(
-        "Waveform {}. {units}; {reduction}; {} gap(s).",
-        trace.canonical_source,
-        trace.viewport.gaps.len()
-    );
+    let mut label = trace_description(trace);
     let visible = projection.visible_for(trace, cursor_unix_nanos);
-    if visible.is_empty() {
+    if cursor_unix_nanos.is_none() {
+        label.push_str(" Replay data time unavailable. Station markers are withheld.");
+    } else if visible.is_empty() {
         label.push_str(
             " No exact detection or phase-pick marker is visible at this replay position.",
         );
@@ -476,20 +516,46 @@ pub fn lane_accessible_label(
     label
 }
 
+fn amplitude_range(v: &WaveformViewport) -> String {
+    let (min, max) = extremes(v);
+    if !min.is_finite() || !max.is_finite() {
+        return "Amplitude unavailable".into();
+    }
+    format!(
+        "{} – {} {}",
+        crate::station_array::amplitude(min),
+        crate::station_array::amplitude(max),
+        v.units.as_deref().unwrap_or("unknown units")
+    )
+}
+fn trace_description(trace: &Trace<'_>) -> String {
+    let units = trace.viewport.units.as_deref().unwrap_or("unknown units");
+    let reduction = match trace.viewport.reduction {
+        Reduction::ExactSamples => "exact samples",
+        Reduction::MinMaxEnvelope => "min/max envelope",
+    };
+    format!(
+        "Waveform {}. {units}; {reduction}; {} gap(s). Amplitude {}.",
+        trace.canonical_source,
+        trace.viewport.gaps.len(),
+        amplitude_range(trace.viewport)
+    )
+}
+
 /// Registers one selectable, named widget per painted lane.
 ///
 /// The trace itself is painter output and emits no accessibility node. Keeping
 /// this interaction beside the marker projection makes the visible lane and
 /// its textual equivalent consume the same exact mapping.
-pub fn interact_lanes(
+pub(super) fn interact_lanes(
     ui: &mut egui::Ui,
     available: egui::Rect,
     traces: &[Trace<'_>],
     projection: &MarkerProjection,
-    cursor_unix_nanos: Option<i64>,
+    scope: TimeScope,
     selected_channel: &mut Option<String>,
 ) -> Option<egui::Rect> {
-    let status = marker_status_text(projection, traces, cursor_unix_nanos);
+    let status = scope.status(projection, traces);
     let canvas = ui.allocate_rect(available, egui::Sense::hover());
     canvas.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -510,7 +576,10 @@ pub fn interact_lanes(
             ui.id().with(("waveform-lane", trace.canonical_source)),
             egui::Sense::click(),
         );
-        let accessible = lane_accessible_label(trace, projection, cursor_unix_nanos);
+        let accessible = match scope {
+            TimeScope::Replay(cursor) => lane_accessible_label(trace, projection, cursor),
+            TimeScope::Live => trace_description(trace),
+        };
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::SelectableLabel,
@@ -536,11 +605,11 @@ pub fn interact_lanes(
 /// The complete waveform surface: a fixed provenance footer and one lane
 /// viewport. Scientific samples, marker projection and per-lane scales are
 /// unchanged; scrolling only changes which original channels are in view.
-pub fn show(
+pub(super) fn show(
     ui: &mut egui::Ui,
     traces: &[Trace<'_>],
     markers: &MarkerProjection,
-    cursor: Option<i64>,
+    scope: TimeScope,
     selected_channel: &mut Option<String>,
     reveal_selection: &mut bool,
     footer: Option<&str>,
@@ -556,17 +625,75 @@ pub fn show(
                 );
             });
     }
-    let marker_status = marker_status_text(markers, traces, cursor);
-    ui.label(
-        RichText::new(format!("WAVEFORM MARKERS \u{2014} {marker_status}"))
-            .size(theme::SMALL_PT)
-            .color(paint(if markers.notices().is_empty() {
-                neutral::TEXT_SECONDARY
-            } else {
-                status::WARN
-            })),
-    );
+    let cursor = scope.replay_cursor();
+    let caption = match scope {
+        TimeScope::Replay(Some(time)) => {
+            let visible = markers
+                .markers
+                .iter()
+                .filter(|m| {
+                    m.available_unix_nanos <= time
+                        && traces.iter().any(|t| marker_is_on_trace(m, t))
+                })
+                .count();
+            format!("Phase evidence · {visible} visible markers")
+        }
+        TimeScope::Replay(None) => "Phase evidence · data time unavailable".to_owned(),
+        TimeScope::Live => "Phase evidence · live station".to_owned(),
+    };
+    ui.horizontal_wrapped(|ui| {
+        egui::CollapsingHeader::new(caption)
+            .id_salt("waveform phase evidence")
+            .show(ui, |ui| {
+                theme::note(ui, &scope.status(markers, traces));
+            });
+        if !markers.notices().is_empty() {
+            ui.colored_label(
+                paint(status::WARN),
+                format!("{} marker notices", markers.notices().len()),
+            );
+        }
+    });
     ui.add_space(rhythm::LABEL_GAP);
+    let span = traces
+        .iter()
+        .map(|t| t.viewport.requested_start_unix_nanos)
+        .min()
+        .zip(
+            traces
+                .iter()
+                .map(|t| t.viewport.requested_end_exclusive_unix_nanos)
+                .max(),
+        );
+    if let Some((start, end)) = span.filter(|(a, b)| b > a) {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.), egui::Sense::hover());
+        let left = rect.left() + LABEL_W;
+        let width = (rect.right() - left).max(1.);
+        ui.painter().text(
+            rect.left_center() + egui::vec2(6., 0.),
+            egui::Align2::LEFT_CENTER,
+            "Sample time · UTC",
+            FontId::monospace(10.5),
+            paint(neutral::TEXT_SECONDARY),
+        );
+        let mut right = left - 1.;
+        for tick in crate::station_array::ticks(start, end) {
+            let x = left + crate::station_array::fraction(tick, start, end) * width;
+            let origin = x.clamp(left, (rect.right() - 58.).max(left));
+            if origin < right {
+                continue;
+            }
+            ui.painter().text(
+                egui::pos2(origin, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                crate::station_array::time_label(tick),
+                FontId::monospace(10.),
+                paint(neutral::TEXT_SECONDARY),
+            );
+            right = origin + 58.;
+        }
+    }
     let selection_key = ui.id().with("waveform-visible-selection");
     let previous = ui.data_mut(|data| data.get_temp::<String>(selection_key));
     egui::ScrollArea::vertical()
@@ -588,7 +715,7 @@ pub fn show(
                 available.height(),
             );
             let focused_lane =
-                interact_lanes(ui, available, traces, markers, cursor, selected_channel);
+                interact_lanes(ui, available, traces, markers, scope, selected_channel);
             if (*reveal_selection || previous.as_deref() != selected_channel.as_deref())
                 && let Some(index) = traces
                     .iter()
@@ -606,7 +733,7 @@ pub fn show(
                 *reveal_selection = false;
             }
             let scene = build(traces, markers, plot, cursor, selected_channel.as_deref());
-            crate::paint::paint_scene(ui.painter(), &scene);
+            paint_native_stack(ui, &scene, available, traces);
             if let Some(rect) = focused_lane {
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
@@ -646,14 +773,24 @@ pub fn show(
                     FontId::new(theme::SMALL_PT, FontFamily::Proportional),
                     paint(neutral::TEXT_SECONDARY),
                 );
+                painter.text(
+                    egui::pos2(available.min.x + 8., top + 36.),
+                    egui::Align2::LEFT_TOP,
+                    amplitude_range(trace.viewport),
+                    FontId::monospace(10.5),
+                    paint(neutral::TEXT_SECONDARY),
+                );
                 if !trace.viewport.gaps.is_empty() {
                     painter.text(
-                        egui::pos2(available.min.x + 8.0, top + 36.0),
+                        egui::pos2(available.min.x + 8.0, top + 50.0),
                         egui::Align2::LEFT_TOP,
                         format!("{} gap(s)", trace.viewport.gaps.len()),
                         FontId::new(theme::SMALL_PT, FontFamily::Proportional),
                         paint(status::WARN),
                     );
+                }
+                if matches!(scope, TimeScope::Live) {
+                    continue;
                 }
                 let visible = markers.visible_for(trace, cursor);
                 let detections = visible
@@ -661,10 +798,22 @@ pub fn show(
                     .filter(|marker| matches!(marker.kind, MarkerKind::Detection { .. }))
                     .count();
                 let picks = visible.len().saturating_sub(detections);
+                let marker_count = if cursor.is_some() {
+                    format!("{detections} crossing \u{b7} {picks} pick onset")
+                } else {
+                    "Markers withheld".to_owned()
+                };
                 painter.text(
-                    egui::pos2(available.min.x + 8.0, top + 52.0),
+                    egui::pos2(
+                        available.min.x + 8.0,
+                        top + if trace.viewport.gaps.is_empty() {
+                            52.0
+                        } else {
+                            66.0
+                        },
+                    ),
                     egui::Align2::LEFT_TOP,
-                    format!("{detections} crossing \u{b7} {picks} pick onset"),
+                    marker_count,
                     FontId::new(theme::SMALL_PT, FontFamily::Proportional),
                     paint(if visible.is_empty() {
                         neutral::TEXT_TERTIARY
@@ -685,6 +834,100 @@ pub fn show(
             data.remove::<String>(selection_key);
         }
     });
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "A nonnegative screen ordinate selects its painted channel lane."
+)]
+fn paint_native_stack(ui: &egui::Ui, scene: &Scene, bounds: egui::Rect, traces: &[Trace<'_>]) {
+    let painter = ui.painter_at(bounds);
+    let dark = ui.visuals().dark_mode;
+    let clip = painter.clip_rect();
+    let ink_for = |y: f32| {
+        let index = ((y - bounds.top()) / (LANE_H + LANE_GAP)).floor().max(0.) as usize;
+        traces.get(index).map_or(paint(neutral::TEXT_PRIMARY), |t| {
+            crate::station_array::component_color(t.canonical_source, dark)
+        })
+    };
+    for cmd in scene.commands() {
+        match cmd {
+            Command::FilledRect {
+                x,
+                y,
+                width,
+                height,
+                colour,
+                ..
+            } if *colour == neutral::SURFACE_2 || *colour == neutral::SURFACE_3 => {
+                let r = egui::Rect::from_min_size(egui::pos2(*x, *y), egui::vec2(*width, *height));
+                if !clip.intersects(r) {
+                    continue;
+                }
+                let fill = if *colour == neutral::SURFACE_3 {
+                    paint(neutral::SELECTION_BG)
+                } else {
+                    paint(neutral::CANVAS)
+                };
+                painter.rect_filled(r, 0., fill);
+                painter.hline(
+                    r.x_range(),
+                    r.bottom(),
+                    egui::Stroke::new(0.7_f32, paint(neutral::HAIRLINE)),
+                );
+            }
+            Command::Hatch {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                crate::station_array::hatch(
+                    &painter,
+                    egui::Rect::from_min_size(egui::pos2(*x, *y), egui::vec2(*width, *height)),
+                    dark,
+                );
+            }
+            Command::Polyline { colour, .. } if *colour == neutral::CANVAS => {}
+            Command::Polyline { points, colour, .. } if *colour == neutral::TEXT_PRIMARY => {
+                if let Some(first) = points.first()
+                    && first.y >= clip.top() - LANE_H
+                    && first.y <= clip.bottom() + LANE_H
+                {
+                    painter.add(egui::Shape::line(
+                        points.iter().map(|p| egui::pos2(p.x, p.y)).collect(),
+                        egui::Stroke::new(1_f32, ink_for(first.y)),
+                    ));
+                }
+            }
+            Command::Polyline { points, colour, .. }
+                if *colour == status::INFO && points.len() == 2 && points[0].x == points[1].x =>
+            {
+                painter.vline(
+                    points[0].x,
+                    points[0].y..=points[1].y,
+                    egui::Stroke::new(
+                        1_f32,
+                        if dark {
+                            egui::Color32::from_rgb(243, 186, 118)
+                        } else {
+                            egui::Color32::from_rgb(160, 78, 43)
+                        },
+                    ),
+                );
+            }
+            Command::Disc {
+                centre,
+                radius,
+                colour,
+            } if *colour == neutral::TEXT_PRIMARY => {
+                painter.circle_filled(egui::pos2(centre.x, centre.y), *radius, ink_for(centre.y));
+            }
+            _ => crate::paint::paint_command(&painter, cmd),
+        }
+    }
 }
 
 fn marker_is_on_trace(marker: &WaveformMarker, trace: &Trace<'_>) -> bool {
@@ -858,22 +1101,9 @@ pub fn build(
         let (minimum, maximum) = extremes(trace.viewport);
         match trace.viewport.reduction {
             Reduction::ExactSamples => {
-                let period = period_nanos(trace.viewport);
-                let points: Vec<Point> = trace
-                    .viewport
-                    .samples
-                    .iter()
-                    .enumerate()
-                    .map(|(sample, value)| {
-                        let instant = trace.viewport.returned_start_unix_nanos.saturating_add(
-                            period.saturating_mul(i64::try_from(sample).unwrap_or(i64::MAX)),
-                        );
-                        Point::new(x_for(instant), lane.y_for(*value, minimum, maximum))
-                    })
-                    .collect();
-                if points.len() >= 2 {
-                    scene.push_cased_polyline(points, neutral::TEXT_PRIMARY, neutral::CANVAS, None);
-                }
+                push_exact_samples(&mut scene, trace.viewport, |instant, value| {
+                    Point::new(x_for(instant), lane.y_for(value, minimum, maximum))
+                });
             }
             Reduction::MinMaxEnvelope => {
                 // One vertical stroke per column, between that column's
@@ -916,6 +1146,62 @@ pub fn build(
         );
     }
     scene
+}
+
+/// The backend returns packed values, with their missing spans kept separately.
+/// Resume at each gap's end and start a new stroke at the next original sample.
+fn push_exact_samples(
+    scene: &mut Scene,
+    viewport: &WaveformViewport,
+    point_at: impl Fn(i64, f64) -> Point,
+) {
+    let mut points = Vec::new();
+    exact_samples(viewport, |instant, value, break_before| {
+        if break_before {
+            push_exact_run(scene, std::mem::take(&mut points));
+        }
+        points.push(point_at(instant, value));
+    });
+    push_exact_run(scene, points);
+}
+
+/// Visit packed exact samples in sample time. The first sample after a reported
+/// gap starts a new run in every native waveform surface.
+pub(super) fn exact_samples(viewport: &WaveformViewport, mut visit: impl FnMut(i64, f64, bool)) {
+    let period = period_nanos(viewport);
+    let mut instant = viewport.returned_start_unix_nanos;
+    let mut gaps = viewport.gaps.iter().peekable();
+    for &value in &viewport.samples {
+        let mut new_run = false;
+        while gaps
+            .peek()
+            .is_some_and(|gap| gap.start_unix_nanos <= instant)
+        {
+            if let Some(gap) = gaps.next()
+                && gap.end_exclusive_unix_nanos > instant
+            {
+                instant = gap.end_exclusive_unix_nanos;
+                new_run = true;
+            }
+        }
+        if instant >= viewport.returned_end_exclusive_unix_nanos {
+            break;
+        }
+        visit(instant, value, new_run);
+        instant = instant.saturating_add(period);
+    }
+}
+
+fn push_exact_run(scene: &mut Scene, points: Vec<Point>) {
+    match points.as_slice() {
+        [] => {}
+        [centre] => scene.push(Command::Disc {
+            centre: *centre,
+            radius: 1.5,
+            colour: neutral::TEXT_PRIMARY,
+        }),
+        _ => scene.push_cased_polyline(points, neutral::TEXT_PRIMARY, neutral::CANVAS, None),
+    }
 }
 
 fn push_uncertainty_band(
@@ -1207,10 +1493,14 @@ fn ratio_usize(value: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        MarkerKind, MarkerNotice, MarkerProjection, Trace, build, extremes, interact_lanes,
-        lane_accessible_label, lane_top, marker_status_text, project_markers, required_height,
+        MarkerKind, MarkerNotice, MarkerProjection, TimeScope, Trace, build, extremes,
+        interact_lanes, lane_accessible_label, lane_top, marker_status_text, project_markers,
+        replay_cursor, required_height,
     };
-    use crate::projection::StationProduct;
+    use crate::{
+        client::{BackendView, Connection},
+        projection::StationProduct,
+    };
     use eew_backend::{EnvelopeColumn, GapSpan, Reduction, Representation, WaveformViewport};
     use eew_domain::{DurationNanos, MonotonicTimestamp, UtcTimestamp};
     use eew_products::{
@@ -1228,7 +1518,10 @@ mod tests {
             StationUtcBoundaries,
         },
     };
-    use eew_protocol::{Lifecycle, OpaqueId, ProtocolTimestamp, Revision};
+    use eew_protocol::{
+        BackendMode, ClockRunState, ClockState, Lifecycle, OpaqueId, ProtocolTimestamp, Rate,
+        Revision,
+    };
     use eew_viz::{
         layout::Rect,
         raster::{Command, Frame, rasterize},
@@ -1282,6 +1575,7 @@ mod tests {
             sample_rate_hz: 100.0,
             input_sample_count: 100,
             output_point_count: 100,
+            envelope_bin_count: None,
             units: Some("counts".to_owned()),
             samples,
             columns,
@@ -1467,6 +1761,9 @@ mod tests {
     #[test]
     fn a_trace_draws_and_a_gap_draws_differently_from_a_flat_line() {
         let mut with_gap = viewport(Reduction::ExactSamples);
+        with_gap.samples.drain(30..50);
+        with_gap.input_sample_count = 80;
+        with_gap.output_point_count = 80;
         with_gap.gaps = vec![GapSpan {
             start_unix_nanos: ORIGIN + 300_000_000,
             end_exclusive_unix_nanos: ORIGIN + 500_000_000,
@@ -1492,13 +1789,25 @@ mod tests {
         // be indistinguishable from a lane nobody asked for, and zero is a
         // value the instrument did not report.
         assert_eq!(hatches, 1);
-        assert!(
-            scene
-                .commands()
-                .iter()
-                .any(|command| matches!(command, eew_viz::raster::Command::Polyline { .. })),
-            "the trace itself must be drawn"
-        );
+        let samples: Vec<_> = scene
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                eew_viz::raster::Command::Polyline { points, colour, .. }
+                    if *colour == eew_viz::tokens::neutral::TEXT_PRIMARY =>
+                {
+                    Some(points)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(samples.len(), 2, "the stroke must break at the gap");
+        assert_eq!(samples[0].len(), 30);
+        assert_eq!(samples[1].len(), 50);
+        let plot = 800.0 - super::LABEL_W;
+        assert!((samples[0][29].x - (super::LABEL_W + plot * 0.29)).abs() < 0.1);
+        assert!((samples[1][0].x - (super::LABEL_W + plot * 0.50)).abs() < 0.1);
+        assert!((samples[1][49].x - (super::LABEL_W + plot * 0.99)).abs() < 0.1);
     }
 
     #[test]
@@ -1617,6 +1926,14 @@ mod tests {
             viewport: &viewport,
         };
 
+        assert!(
+            projection.visible_for(&trace, None).is_empty(),
+            "retained markers have no replay visibility without an authoritative data time"
+        );
+        let unavailable = lane_accessible_label(&trace, &projection, None);
+        assert!(unavailable.contains("Replay data time unavailable"));
+        assert!(!unavailable.contains("candidate.exact"));
+
         // Both retained evidence instants are earlier than 550 ms, but neither
         // product has been published then.
         assert!(
@@ -1624,7 +1941,32 @@ mod tests {
                 .visible_for(&trace, Some(ORIGIN + 550_000_000))
                 .is_empty()
         );
-        let candidate_only = projection.visible_for(&trace, Some(ORIGIN + 650_000_000));
+        let clock = ClockState {
+            state: ClockRunState::Paused,
+            observed_at_utc: ProtocolTimestamp::from_utc(utc(0)),
+            data_time_utc: Some(ProtocolTimestamp::from_utc(utc(650_000_000))),
+            replay_position_ns: Some(800_000_000),
+            clock_uncertainty_ns: 0,
+            rate: Rate::ORIGINAL,
+        };
+        let backend = BackendView {
+            mode: Some(BackendMode::ArchiveReplay),
+            connection: Connection::Compatible,
+            clock: Some(clock),
+            ..BackendView::default()
+        };
+        let cursor = replay_cursor(&backend, false);
+        assert_eq!(cursor, Some(ORIGIN + 650_000_000));
+        assert_eq!(replay_cursor(&backend, true), None);
+        let relative_only = BackendView {
+            clock: Some(ClockState {
+                data_time_utc: None,
+                ..clock
+            }),
+            ..backend
+        };
+        assert_eq!(replay_cursor(&relative_only, false), None);
+        let candidate_only = projection.visible_for(&trace, cursor);
         assert_eq!(candidate_only.len(), 1);
         assert!(matches!(
             candidate_only[0].kind,
@@ -1633,7 +1975,7 @@ mod tests {
         let both = projection.visible_for(&trace, Some(ORIGIN + 750_000_000));
         assert_eq!(both.len(), 2);
         assert!(
-            marker_status_text(&projection, &[trace], Some(ORIGIN + 650_000_000))
+            marker_status_text(&projection, &[trace], cursor)
                 .contains("1 lane mark(s) withheld until their backend publication time")
         );
     }
@@ -1896,7 +2238,7 @@ mod tests {
                         ui,
                         traces,
                         &MarkerProjection::default(),
-                        Some(ORIGIN + 800_000_000),
+                        TimeScope::Replay(Some(ORIGIN + 800_000_000)),
                         selected,
                         reveal,
                         Some(NAVIGATION_FOOTER),
@@ -2109,7 +2451,7 @@ mod tests {
                             viewport,
                         }],
                         projection,
-                        Some(ORIGIN + 800_000_000),
+                        TimeScope::Replay(Some(ORIGIN + 800_000_000)),
                         selected,
                     );
                     result = Some((click, expected_id, focused_rect));

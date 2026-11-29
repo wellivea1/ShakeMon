@@ -80,10 +80,7 @@ impl Observations {
 
     pub fn paint(&self, painter: &egui::Painter, proj: DisplayTransform, selected: Option<&str>) {
         let mut pinned = None;
-        let mut start = 0_u32;
         let mut mesh = egui::Mesh::default();
-        let directions = [0_u8, 1, 2, 3, 4, 5, 6, 7]
-            .map(|i| egui::Vec2::angled(f32::from(i) * std::f32::consts::FRAC_PI_4));
         for s in &self.data.stations {
             let pos = proj.project(s.latitude_deg, s.longitude_deg);
             let center = Pos2::new(pos.x, pos.y);
@@ -97,21 +94,24 @@ impl Observations {
                 _ => 5.1,
             };
             let color = colour(s.class);
-            mesh.colored_vertex(center, color);
-            for direction in directions {
-                mesh.colored_vertex(center + size * direction, color);
-            }
-            for i in 0..8 {
-                mesh.add_triangle(start, start + 1 + i, start + 1 + (i + 1) % 8);
-            }
-            start += 9;
+            let r = egui::Rect::from_center_size(center, egui::vec2(size * 2., size * 2.));
+            mesh.add_colored_rect(r.expand(0.7), Color32::from_rgb(43, 59, 56));
+            mesh.add_colored_rect(r, color);
             if selected == Some(&s.code) {
                 pinned = Some(center);
             }
         }
         painter.add(egui::Shape::mesh(mesh));
         if let Some(center) = pinned {
-            painter.circle_stroke(center, 8.0, Stroke::new(2.0_f32, Color32::WHITE));
+            for x in [-1., 1.] {
+                for y in [-1., 1.] {
+                    let c = center + egui::vec2(9. * x, 9. * y);
+                    painter.add(egui::Shape::line(
+                        vec![c - egui::vec2(3. * x, 0.), c, c - egui::vec2(0., 3. * y)],
+                        Stroke::new(1.6_f32, Color32::from_rgb(39, 83, 82)),
+                    ));
+                }
+            }
         }
     }
 
@@ -137,7 +137,11 @@ impl Observations {
                 ui.horizontal(|ui| {
                     let (r, _) =
                         ui.allocate_exact_size(egui::vec2(8.0, 12.0), egui::Sense::hover());
-                    ui.painter().circle_filled(r.center(), 3.4, colour(class));
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(r.center(), egui::vec2(7., 7.)),
+                        0.,
+                        colour(class),
+                    );
                     ui.label(RichText::new(class.label()).small());
                 });
             }
@@ -152,12 +156,13 @@ impl Observations {
             "Reporting stations",
             &self.data.stations.len().to_string(),
         );
-        ui.label("Inspect a station");
+        let code_label = ui.label("Inspect a station");
         ui.add(
             egui::TextEdit::singleline(selected)
                 .char_limit(7)
                 .hint_text("Click a point or enter its station code"),
-        );
+        )
+        .labelled_by(code_label.id);
         if let Some(s) = self.data.stations.iter().find(|s| s.code == *selected) {
             station_name_font(ui.ctx());
             ui.label(&s.name);

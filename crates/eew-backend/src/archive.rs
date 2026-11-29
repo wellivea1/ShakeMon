@@ -60,6 +60,46 @@ impl ArchiveRead {
         &self.external_phases
     }
 
+    /// Positions of metadata epochs actually joined to archived records. Both bounds
+    /// are clipped to the recording, so older epochs cannot locate later channels.
+    pub(crate) fn channel_geography(
+        &self,
+        descriptor: &crate::historical::HistoricalSession,
+    ) -> Vec<serde_json::Value> {
+        let mut epochs = BTreeMap::new();
+        for record in &self.normalized {
+            let epoch = record.metadata().epoch();
+            let source = epoch.source().canonical();
+            let key = (source, epoch.snapshot_sha256(), epoch.epoch_sha256());
+            let start = epoch
+                .start_utc()
+                .unix_nanos()
+                .max(i128::from(descriptor.start_unix_nanos));
+            let session_end = i128::from(descriptor.end_exclusive_unix_nanos);
+            let end = epoch
+                .end_utc()
+                .map_or(session_end, |t| t.unix_nanos().min(session_end));
+            if start >= end {
+                continue;
+            }
+            // A nonempty intersection lies inside the descriptor's i64 time interval.
+            if let (Ok(start), Ok(end)) = (i64::try_from(start), i64::try_from(end)) {
+                epochs.entry(key).or_insert_with(|| {
+                    serde_json::json!({
+                        "source": source,
+                        "latitude": epoch.latitude_degrees(),
+                        "longitude": epoch.longitude_degrees(),
+                        "start_unix_nanos": start,
+                        "end_exclusive_unix_nanos": end,
+                        "snapshot_sha256": epoch.snapshot_sha256().to_hex(),
+                        "epoch_sha256": epoch.epoch_sha256().to_hex()
+                    })
+                });
+            }
+        }
+        epochs.into_values().collect()
+    }
+
     /// The normalized records, for the detector path.
     #[must_use]
     pub fn normalized(&self) -> &[std::sync::Arc<eew_core::NormalizedWaveformRecord>] {
@@ -182,7 +222,8 @@ pub(crate) fn read_session_cancellable(
                 &descriptor,
                 phases,
                 &metadata.snapshots,
-            ));
+                cancelled,
+            )?);
         }
         let bytes =
             file.take_verified_bytes()
@@ -330,8 +371,17 @@ fn counts_of(samples: &MiniSeedSamples) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArchiveRead, counts_of};
+    use super::{ArchiveRead, counts_of, read_session_cancellable};
+    use crate::{
+        BackendError,
+        historical::{
+            FileReference, HISTORICAL_SESSION_SCHEMA_V3, HistoricalSession, ReferenceKind,
+            verify_file_path,
+        },
+    };
     use eew_ingest::MiniSeedSamples;
+    use sha2::{Digest, Sha256};
+    use std::{cell::Cell, error::Error, fs};
 
     #[test]
     fn every_encoding_becomes_counts_without_losing_a_value() {
@@ -363,5 +413,65 @@ mod tests {
         // A channel nobody read has no runs, which is different from a channel
         // that read zero-length runs.
         assert!(read.runs_for("FDSN:XF_TEST_00_H_H_Z").is_empty());
+    }
+
+    #[test]
+    fn cancellation_during_the_last_external_phase_file_refuses_the_archive()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let written = crate::demo_session::write(directory.path())?;
+        let before_phases = Cell::new(0);
+        let mut verified = verify_file_path(&written.descriptor)?;
+        let baseline = read_session_cancellable(&mut verified, &|| {
+            before_phases.set(before_phases.get() + 1);
+            false
+        })?;
+        let mut descriptor: HistoricalSession =
+            serde_json::from_slice(&fs::read(&written.descriptor)?)?;
+        descriptor.schema_version = HISTORICAL_SESSION_SCHEMA_V3.to_owned();
+        let phases = b"700001 eq l 2017/01/10,00:00:00.003 34.0 -118.0 10.0 1.2 l 1.0\n\
+            XF DEMO HHZ 00 34.0 -118.0 100.0 P c. i 0.8 3.0 0.072\n\
+            XF DEMO HHZ 00 34.0 -118.0 100.0 S c. i 0.8 3.0 0.122\n";
+        let phase_name = "last-authored.phase";
+        fs::write(directory.path().join(phase_name), phases)?;
+        descriptor.files.push(FileReference {
+            metadata_source_url: None,
+            kind: ReferenceKind::ExternalStpPhases,
+            path: phase_name.into(),
+            sha256: format!("{:x}", Sha256::digest(phases)),
+            canonical_source: None,
+        });
+        fs::write(&written.descriptor, serde_json::to_vec(&descriptor)?)?;
+
+        let mut verified = verify_file_path(&written.descriptor)?;
+        let checks = Cell::new(0);
+        // Allow the last file's entry checkpoint and the first observation.
+        let stop_at = before_phases.get() + 3;
+        let archive = read_session_cancellable(&mut verified, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= stop_at
+        });
+        assert!(
+            matches!(archive, Err(BackendError::PreparationCancelled)),
+            "external phase join returned after {} checkpoints, cancellation armed for {stop_at}",
+            checks.get()
+        );
+        assert_eq!(checks.get(), stop_at);
+        assert_eq!(
+            verified
+                .files_mut()
+                .last_mut()
+                .ok_or("missing phase file")?
+                .take_verified_bytes()
+                .as_deref(),
+            Some(phases.as_slice())
+        );
+
+        let retried = super::read_session(&mut verify_file_path(&written.descriptor)?)?;
+        assert_eq!(retried.records_read(), baseline.records_read());
+        assert_eq!(retried.external_phases().len(), 2);
+        assert_eq!(retried.external_phases()[0].observation.detailed_phase, "P");
+        assert_eq!(retried.external_phases()[1].observation.detailed_phase, "S");
+        Ok(())
     }
 }

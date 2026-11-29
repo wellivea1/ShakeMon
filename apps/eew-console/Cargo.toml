@@ -21,9 +21,10 @@ eframe = { version = "0.33", default-features = false, features = [
 eew-domain.workspace = true
 eew-map-context.workspace = true
 eew-products.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 eew-protocol.workspace = true
 eew-backend.workspace = true
 eew-viz.workspace = true

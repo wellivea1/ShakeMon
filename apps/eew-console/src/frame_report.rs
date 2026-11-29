@@ -372,7 +372,8 @@ mod tests {
         report.setup = Setup::Ready;
         let mut backend = view(BackendMode::OfflineDemo, 2_000_000_000);
         assert!(report.ready(&backend, 40.0));
-        backend.received_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        backend.publication_received_at =
+            std::time::Instant::now() - std::time::Duration::from_secs(1);
         if let Some(clock) = &mut backend.clock {
             clock.clock_uncertainty_ns = 0;
         }

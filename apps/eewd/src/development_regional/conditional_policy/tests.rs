@@ -7,9 +7,15 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use eew_backend::source::live::Publisher;
-use eew_core::{ManualClock, RELEASE_STAGE_ID};
-use eew_domain::{DurationNanos, ServerReceiptTimestamp};
+use eew_backend::{
+    lifecycle::{BackendLifecycle, BackendLifecycleSettings},
+    source::live::Publisher,
+};
+use eew_core::{
+    EventBirth, EventLifecycleCommand, EventLifecycleLimits, EventLifecycleOwner,
+    EventLifecycleProducer, EventLifecycleRecord, ManualClock, RELEASE_STAGE_ID,
+};
+use eew_domain::{ContentHash, DurationNanos, EvidenceClass, ServerReceiptTimestamp};
 use eew_products::{
     arrival::{ArrivalField, ArrivalFieldRequest, Phase, point_source_arrival_field},
     geometry::GeoPoint,
@@ -51,17 +57,44 @@ fn original_config() -> Value {
     })
 }
 
+fn authored_birth(label: &str) -> Result<EventLifecycleCommand> {
+    Ok(EventLifecycleCommand::Birth(EventBirth {
+        evidence_refs: vec![ContentHash::from_hex(&hash(label.as_bytes()))?],
+        lease: DurationNanos::from_nanos(10_000_000_000),
+    }))
+}
+
+fn independent_event(label: &str, clock: &dyn Clock) -> Result<EventLifecycleRecord> {
+    let mut owner = EventLifecycleOwner::new(
+        ContentHash::from_hex(&hash(label.as_bytes()))?,
+        ContentHash::from_hex(&hash(b"authored-conditional-clock"))?,
+        EvidenceClass::ComponentOnly,
+        EventLifecycleLimits::new(2, 4, 4)?,
+    );
+    owner
+        .apply(authored_birth(label)?, clock)?
+        .into_iter()
+        .next()
+        .context("authored event birth")
+}
+
 fn native_parents(
     label: &str,
     latitude: f64,
     source: &eew_backend::source::live::Summary,
     started: ClockReading,
     published: ClockReading,
+    event: &EventLifecycleRecord,
 ) -> Result<Vec<ProductEnvelope>> {
     let cfg = &source.config.source.fitting;
     let point = GeoPoint::new(latitude, -118.0, 10.0)?;
-    let source_id = format!("authored.{label}.source");
-    let deadline = 20_000_000_000_u64;
+    let deadline = event.expires_at_monotonic.nanos();
+    let stem = format!(
+        "event.{}.{}",
+        event.identity.event_id.authority_sha256.to_hex(),
+        event.identity.event_id.sequence
+    );
+    let source_id = format!("{stem}.source");
     let timing = json!({
         "fitting_performed":true,"session_start_utc":started.utc.utc(),"fitting_started_utc":published.utc.utc(),
         "fitting_started_monotonic":published.monotonic,"fitting_completed_utc":published.utc.utc(),
@@ -99,19 +132,36 @@ fn native_parents(
         "geometry":{"representation":"point_source","hypocenter":point},
         "effective_time_s":10.0,"generated_time_s":10.0,"origin_time":{"nominal_s":1.25},
         "magnitude":{"state":"provisional_uncalibrated","value":6.0,"scale":"Mw"},
-        "lifecycle":"stable","evidence_class":"component_only","expiry_time_s":20.0,
+        "lifecycle":"growing","evidence_class":"component_only","expiry_time_s":20.0,
         "model_hashes":[["development-consumed-config/1",source.configuration_sha256]],
         "input_observation_ids":[format!("authored.{label}.pick")],
         "qualification":"authored source geometry and Mw for engineering conformance","live_timing":timing,
     });
     let checked: SourceRevisionV2 = serde_json::from_value(body.clone())?;
     checked.validate()?;
-    let mut products = vec![envelope(
+    let hypothesis = envelope(
+        &format!("{stem}.hypothesis"),
+        ProductKind::EventHypothesis,
+        source_event::HYPOTHESIS_SCHEMA,
+        json!({
+            "schema_version":source_event::HYPOTHESIS_SCHEMA,"hypothesis_id":stem,
+            "lifecycle":"growing","revisions":[1],
+            "assigned_pick_ids":checked.input_observation_ids,
+            "live_timing":timing,"experimental":true,"warning_capability":false,
+            "event_lifecycle":event,
+        }),
+    )?;
+    let original = envelope(
         &source_id,
         ProductKind::SourceRevision,
         SourceRevisionV2::LIVE_SCHEMA,
         serde_json::to_value(&checked)?,
-    )?];
+    )?;
+    assert_eq!(
+        source_event::match_revision(&original, &hypothesis)?,
+        event.identity
+    );
+    let mut products = vec![original, hypothesis];
     for phase in [Phase::P, Phase::S] {
         let id = format!("authored.{label}.{}", phase.label());
         let field = point_source_arrival_field(
@@ -136,6 +186,49 @@ fn native_parents(
         )?);
     }
     Ok(products)
+}
+
+#[test]
+fn original_source_event_match_refuses_foreign_revisions_and_assignments() -> Result<()> {
+    let manual = ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_795_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    );
+    let start = manual.now()?;
+    let publisher = Publisher::new_regional(
+        &producer()?,
+        &serde_json::to_vec(&original_config())?,
+        "authored-source-event-originals",
+        start.utc.utc(),
+    )?;
+    manual.advance(DurationNanos::from_nanos(10_000_000_000))?;
+    let a = native_parents(
+        "a",
+        34.0,
+        &publisher.summary,
+        start,
+        manual.now()?,
+        &independent_event("a", &manual)?,
+    )?;
+    let b = native_parents(
+        "b",
+        33.99,
+        &publisher.summary,
+        start,
+        manual.now()?,
+        &independent_event("b", &manual)?,
+    )?;
+    let [original, hypothesis, ..] = a.as_slice() else {
+        anyhow::bail!("missing authored source event");
+    };
+    assert!(source_event::match_revision(original, &b[1]).is_err());
+    let mut wrong_revision = hypothesis.clone();
+    wrong_revision.payload["event_lifecycle"]["identity"]["revision"] = json!(2);
+    assert!(source_event::match_revision(original, &wrong_revision).is_err());
+    let mut wrong_assignment = hypothesis.clone();
+    wrong_assignment.payload["assigned_pick_ids"] = json!(["unrelated-pick"]);
+    assert!(source_event::match_revision(original, &wrong_assignment).is_err());
+    Ok(())
 }
 
 fn file_selection<T: serde::de::DeserializeOwned>(
@@ -312,7 +405,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
     )?;
     let sites: site_arrivals::Selection =
         file_selection(path, "target-input.json", &json!([site]))?;
-    let sites = site_arrivals::start(
+    let (sites, _) = site_arrivals::start(
         path,
         0,
         producer()?,
@@ -321,6 +414,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         started,
         clock.clone(),
         Some(parents.clone()),
+        false,
     )?;
     let request: source_prediction::Selection = file_selection(
         path,
@@ -331,7 +425,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
             "reference_site":{"vs30_mps":760.0,"label":"authored uniform reference rock"},"selected_sa_periods_s":[]
         }),
     )?;
-    let forecasts = source_prediction::start(
+    let (forecasts, _) = source_prediction::start(
         path,
         0,
         request.read()?,
@@ -339,6 +433,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         started,
         clock,
         Some(parents.clone()),
+        false,
     )?;
     let declaration = &run.decisions.declaration;
     let directory = path.join(
@@ -433,13 +528,69 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         }
     })
     .await??;
+    let event_root = path.join("events");
+    let mut event_ledger = BackendLifecycle::open_or_create(
+        &event_root,
+        BackendLifecycleSettings {
+            evidence_class: EvidenceClass::ComponentOnly,
+            producer: EventLifecycleProducer {
+                software_sha256: crate::current_binary_hash()?,
+                configuration_sha256: ContentHash::from_hex(
+                    &publisher.summary.configuration_sha256,
+                )?,
+            },
+            max_events: 2,
+            max_evidence_refs: 4,
+            max_lineage_refs: 4,
+            max_commits: 16,
+            max_storage_bytes: 4 * 1024 * 1024,
+        },
+        ContentHash::from_hex(&hash(b"authored-source-events"))?,
+        ContentHash::from_hex(&hash(b"authored-conditional-clock"))?,
+        manual.clone(),
+    )?;
+    let event_registration = hash(&fs::read(event_root.join("registration.json"))?);
     manual.advance(DurationNanos::from_nanos(10_000_000_000))?;
     let published = manual.now()?;
-    let original_a = native_parents("a", 34.0, &publisher.summary, started, published)?;
-    let original_b = native_parents("b", 33.99, &publisher.summary, started, published)?;
+    let mut events = Vec::new();
+    for label in ["a", "b"] {
+        event_ledger.submit(authored_birth(label)?)?;
+        let record = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(receipt) = event_ledger.poll()? {
+                    break receipt
+                        .revisions
+                        .into_iter()
+                        .next()
+                        .context("registered event birth");
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await??;
+        events.push(record);
+    }
+    let event_head = event_ledger.head();
+    event_ledger.close().await?;
+    let original_a = native_parents(
+        "a",
+        34.0,
+        &publisher.summary,
+        started,
+        published,
+        &events[0],
+    )?;
+    let original_b = native_parents(
+        "b",
+        33.99,
+        &publisher.summary,
+        started,
+        published,
+        &events[1],
+    )?;
     let mut current = BTreeMap::new();
     for (original, expected) in [(&original_a, 2), (&original_b, 4)] {
-        source_prediction::offer(&forecasts.dispatch, original);
+        source_prediction::offer(&forecasts.dispatch, original, true);
         current.extend(original.iter().map(|p| (p.product_id.clone(), p.clone())));
         site_arrivals::offer(&sites.dispatch, &current);
         wait_for(&directory, expected).await.with_context(|| {
@@ -508,7 +659,41 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         assert_eq!(product["revision"], expected["ordinal"]);
         let revisions: Vec<DecisionLifecycleRecord> =
             serde_json::from_value(expected["decision_revisions"].clone())?;
-        actions.extend(revisions.into_iter().map(|record| record.action));
+        for record in revisions {
+            assert_eq!(record.basis.event_refs.len(), 1);
+            if matches!(
+                record.action,
+                DecisionAction::Issue | DecisionAction::Update
+            ) {
+                let assessment = expected["reference_payload_sha256"]
+                    .as_str()
+                    .context("signed assessment pin")?;
+                let envelope: ProductEnvelope = serde_json::from_slice(&fs::read(
+                    directory.join("content").join(format!("{assessment}.bin")),
+                )?)?;
+                let [_, _, source, hypothesis] = envelope.lineage.as_slice() else {
+                    anyhow::bail!("assessment missing original event pins");
+                };
+                let read = |lineage: &LineageReference| -> Result<ProductEnvelope> {
+                    let digest = lineage.sha256.context("original event digest")?;
+                    let bytes = fs::read(
+                        directory
+                            .join("content")
+                            .join(format!("{}.bin", digest.to_hex())),
+                    )?;
+                    assert_eq!(hash(&bytes), digest.to_hex());
+                    Ok(serde_json::from_slice(&bytes)?)
+                };
+                assert_eq!(
+                    record.basis.event_refs,
+                    [source_event::match_revision(
+                        &read(source)?,
+                        &read(hypothesis)?
+                    )?]
+                );
+            }
+            actions.push(record.action);
+        }
     }
     for action in [
         DecisionAction::Issue,
@@ -555,6 +740,64 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
             .all(|record| record.state.is_terminal())
     );
     drop(retained);
+    let verified = process(Path::new(&receiver))
+        .args(["--json", "decision", "verify-events", "--root"])
+        .arg(directory.join("decisions"))
+        .args([
+            "--registration-sha256",
+            &final_view.registration_sha256.to_hex(),
+            "--acknowledged-sequence",
+            &final_view.acknowledged_head.sequence.to_string(),
+            "--acknowledged-commit-sha256",
+            &final_view.acknowledged_head.commit_sha256.to_hex(),
+            "--event-root",
+        ])
+        .arg(&event_root)
+        .args([
+            "--event-registration-sha256",
+            &event_registration,
+            "--event-acknowledged-sequence",
+            &event_head.sequence.to_string(),
+            "--event-acknowledged-commit-sha256",
+            &event_head.commit_sha256.to_hex(),
+        ])
+        .output()?;
+    assert!(
+        verified.status.success(),
+        "{}
+{}",
+        String::from_utf8_lossy(&verified.stdout),
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let event_report: Value = serde_json::from_slice(&verified.stdout)?;
+    assert_eq!(
+        event_report["status"],
+        "all_declared_event_references_matched"
+    );
+    assert_eq!(
+        event_report["event_reference_binding"]["all_matches_within_acknowledged_prefixes"],
+        true
+    );
+    let references = event_report["event_reference_binding"]["references"]
+        .as_array()
+        .context("event references")?;
+    assert_eq!(references.len(), events.len());
+    for event in events {
+        let identity = serde_json::to_value(event.identity)?;
+        let row = references
+            .iter()
+            .find(|row| row["reference"] == identity)
+            .context("emitted event identity")?;
+        let exact = ContentHash::from_hex(&hash(&serde_json::to_vec(&event)?))?;
+        assert_eq!(
+            row["matched_revision"]["canonical_record_sha256"],
+            serde_json::to_value(exact)?
+        );
+        assert_eq!(
+            row["matched_revision"]["emission_within_acknowledged_prefix"],
+            true
+        );
+    }
     if let Some(output) = std::env::var_os("EEW_TEST_SOURCE_POLICY_EVIDENCE") {
         retain_control(
             Path::new(&output),
@@ -563,53 +806,59 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
             public,
             &declaration_sha,
         )?;
+        fs::write(
+            Path::new(&output).join("registered-event-binding.json"),
+            verified.stdout,
+        )?;
     }
-    let eval = cut["evaluation_sha256"]
+    let issued = cut["reference_payload_sha256"]
         .as_str()
-        .context("issued evaluation")?;
-    let eval: Value = serde_json::from_slice(&fs::read(
-        directory.join("content").join(format!("{eval}.bin")),
+        .context("issued assessment")?;
+    let assessment: ProductEnvelope = serde_json::from_slice(&fs::read(
+        directory.join("content").join(format!("{issued}.bin")),
     )?)?;
-    let forecast = eval["forecast_envelope_sha256"]
-        .as_str()
-        .context("issued forecast pin")?;
-    fs::write(
-        directory.join("content").join(format!("{forecast}.bin")),
-        b"changed authored forecast",
-    )?;
-    #[cfg(windows)]
-    let refusal_endpoint = format!("{endpoint}-tampered");
-    #[cfg(unix)]
-    let refusal_endpoint = path
-        .join("bad.sock")
-        .to_str()
-        .context("tamper-check socket path")?
-        .to_owned();
-    let refusal_log = path.join("refusal.log");
-    let log = fs::File::create(&refusal_log)?;
-    let mut refusal = ChildGuard(
-        process(Path::new(&daemon))
-            .args([
-                "--serve",
-                "--endpoint",
-                &refusal_endpoint,
-                "--development-signing-key",
-            ])
-            .arg(key)
-            .arg("--regional-policy")
-            .arg(&directory)
-            .arg(declaration_sha)
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .spawn()?,
-    );
-    assert!(!wait_child(&mut refusal).await?.success());
-    let error = fs::read_to_string(&refusal_log)?;
-    assert!(error.contains("content hash mismatch"), "{error}");
+    for (index, label) in [(0, "forecast"), (2, "source"), (3, "hypothesis")] {
+        let digest = assessment.lineage[index].sha256.context("original pin")?;
+        let original = directory
+            .join("content")
+            .join(format!("{}.bin", digest.to_hex()));
+        let saved = fs::read(&original)?;
+        fs::write(&original, format!("changed authored {label}"))?;
+        #[cfg(windows)]
+        let refusal_endpoint = format!("{endpoint}-tampered-{label}");
+        #[cfg(unix)]
+        let refusal_endpoint = path
+            .join(format!("bad-{label}.sock"))
+            .to_str()
+            .context("tamper-check socket path")?
+            .to_owned();
+        let refusal_log = path.join(format!("refusal-{label}.log"));
+        let log = fs::File::create(&refusal_log)?;
+        let mut refusal = ChildGuard(
+            process(Path::new(&daemon))
+                .args([
+                    "--serve",
+                    "--endpoint",
+                    &refusal_endpoint,
+                    "--development-signing-key",
+                ])
+                .arg(&key)
+                .arg("--regional-policy")
+                .arg(&directory)
+                .arg(&declaration_sha)
+                .stdout(Stdio::from(log.try_clone()?))
+                .stderr(Stdio::from(log))
+                .spawn()?,
+        );
+        assert!(!wait_child(&mut refusal).await?.success(), "{label}");
+        let error = fs::read_to_string(&refusal_log)?;
+        assert!(error.contains("content hash mismatch"), "{label}: {error}");
+        fs::write(original, saved)?;
+    }
     println!(
         "{}",
         json!({"signed_cuts":adopted.len(),"actions":actions,"scoped_cancellation":true,
-        "tampered_forecast_refused":true,"warning_capability":false,"qualification":RELEASE_STAGE_ID})
+        "tampered_forecast_refused":true,"tampered_original_event_refused":true,"registered_event_references":references.len(),"warning_capability":false,"qualification":RELEASE_STAGE_ID})
     );
     Ok(())
 }

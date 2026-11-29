@@ -13,8 +13,10 @@ use eew_backend::{
     decision::{
         BackendDecision, CONDITIONAL_SOURCE_CONTROL_SCHEMA as CONTROL,
         CONDITIONAL_SOURCE_CUT_SCHEMA as CUT, CONDITIONAL_SOURCE_DECLARATION_SCHEMA as DECLARATION,
-        DECISION_VIEW_SCHEMA, DecisionView, REGIONAL_CLOCK_RECOVERY_LINEAGE,
-        REGIONAL_CLOCK_RECOVERY_REASON, REGIONAL_SUCCESSOR_LINEAGE,
+        CONDITIONAL_SOURCE_EVENT_CUT_SCHEMA as EVENT_CUT,
+        CONDITIONAL_SOURCE_EVENT_DECLARATION_SCHEMA as EVENT_DECLARATION, DECISION_VIEW_SCHEMA,
+        DecisionView, REGIONAL_CLOCK_RECOVERY_LINEAGE, REGIONAL_CLOCK_RECOVERY_REASON,
+        REGIONAL_SUCCESSOR_LINEAGE,
     },
     site::policy::{HostObservedPolicy, HostSourceAssessment, HostSourcePolicy},
 };
@@ -35,6 +37,7 @@ use eewd::regional_policy_publication::{
     recovery::{Pin, Predecessor, Retirement},
     validate_publication_epochs,
 };
+use eewd::source_event;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -127,7 +130,7 @@ impl Cut {
         ensure!(
             matches!(
                 self.schema_version.as_str(),
-                "eew.development-regional.observed-policy-cut/2" | CUT
+                "eew.development-regional.observed-policy-cut/2" | CUT | EVENT_CUT
             ),
             "regional decision cut schema differs"
         );
@@ -250,7 +253,7 @@ impl Chain {
         ensure!(
             matches!(
                 declaration.schema_version.as_str(),
-                LEGACY_OBSERVED_POLICY | EPOCHED_OBSERVED_POLICY | DECLARATION
+                LEGACY_OBSERVED_POLICY | EPOCHED_OBSERVED_POLICY | DECLARATION | EVENT_DECLARATION
             ) && !declaration.warning_capability
                 && !declaration.authority.is_empty()
                 && declaration.authority.len() <= 256
@@ -275,7 +278,10 @@ impl Chain {
             source_policy: None,
             epochs: layout.map(|_| EpochReader::default()),
         };
-        if chain.declaration.schema_version == DECLARATION {
+        if matches!(
+            chain.declaration.schema_version.as_str(),
+            DECLARATION | EVENT_DECLARATION
+        ) {
             let bytes = chain.read_content(config).await?;
             chain.source_policy =
                 Some(HostSourcePolicy::new(&bytes, chain.declaration.started_at)?);
@@ -461,10 +467,17 @@ impl Chain {
         let file_sha256 = digest(&bytes);
         let cut: Cut = serde_json::from_slice(&bytes)?;
         let conditional = self.source_policy.is_some();
+        let expected_conditional_schema = match self.declaration.schema_version.as_str() {
+            EVENT_DECLARATION => Some(EVENT_CUT),
+            DECLARATION => Some(CUT),
+            _ => None,
+        };
         ensure!(
-            conditional == (cut.schema_version == CUT)
-                && (layout.is_none()
-                    || cut.schema_version == "eew.development-regional.observed-policy-cut/2")
+            expected_conditional_schema.map_or_else(
+                || !matches!(cut.schema_version.as_str(), CUT | EVENT_CUT),
+                |expected| cut.schema_version == expected,
+            ) && (layout.is_none()
+                || cut.schema_version == "eew.development-regional.observed-policy-cut/2")
                 && if conditional {
                     cut.grid_admission_clock.is_none()
                         && matches!(cut.trigger.as_str(), "assessment" | "assessment_removed")
@@ -794,7 +807,8 @@ impl Chain {
             ensure!(
                 revision.basis.policy_sha256 == cut.policy_sha256.content_hash()
                     && revision.basis.policy_class == eew_core::DecisionPolicyClass::Human
-                    && revision.basis.event_refs.is_empty(),
+                    && revision.basis.event_refs.len()
+                        == usize::from(cut.schema_version == EVENT_CUT),
                 "regional decision revision exceeds the human policy scope"
             );
             self.verify_content(revision.basis.evaluation_sha256)
@@ -944,12 +958,35 @@ impl Chain {
                 .read_content(evaluation.arrival_envelope_sha256.content_hash())
                 .await?,
         )?;
+        assessment.validate()?;
+        let original_event = if cut.schema_version == EVENT_CUT {
+            let [_, _, source_pin, hypothesis_pin] = assessment.lineage.as_slice() else {
+                anyhow::bail!("conditional assessment lacks its original source event");
+            };
+            let source_digest = source_pin.sha256.context("missing source envelope pin")?;
+            let hypothesis_digest = hypothesis_pin
+                .sha256
+                .context("missing hypothesis envelope pin")?;
+            let source: ProductEnvelope =
+                serde_json::from_slice(&self.read_content(source_digest.content_hash()).await?)?;
+            let hypothesis: ProductEnvelope = serde_json::from_slice(
+                &self.read_content(hypothesis_digest.content_hash()).await?,
+            )?;
+            ensure!(
+                Some(source_digest) == evaluation.source_envelope_sha256
+                    && *source_pin == source_event::envelope_pin(&source)?
+                    && *hypothesis_pin == source_event::envelope_pin(&hypothesis)?,
+                "conditional source or hypothesis envelope identity differs"
+            );
+            Some(source_event::match_revision(&source, &hypothesis)?)
+        } else {
+            None
+        };
         let profile = self
             .source_policy
             .as_ref()
             .context("missing conditional policy")?;
         let reproduced = profile.assess(&forecast, &arrivals, evaluation.evaluated_at)?;
-        assessment.validate()?;
         let deadline_utc = evaluation.valid_until_utc_nanos;
         ensure!(
             evaluation.target == target
@@ -967,7 +1004,7 @@ impl Chain {
                 && assessment.lifecycle.is_current() == deadline_utc.is_some()
                 && assessment.expiry_utc.map(ProtocolTimestamp::unix_nanos)
                     == Some(deadline_utc.unwrap_or(assessment.created_utc.unix_nanos()))
-                && assessment.lineage.len() == 2
+                && assessment.lineage.len() == if original_event.is_some() { 4 } else { 2 }
                 && assessment
                     .lineage
                     .iter()
@@ -1003,7 +1040,8 @@ impl Chain {
             }
             ensure!(
                 revision.basis.evaluation_sha256 == cut.evaluation_sha256.content_hash()
-                    && revision.basis.evidence_refs == evidence,
+                    && revision.basis.evidence_refs == evidence
+                    && revision.basis.event_refs == original_event.as_slice(),
                 "conditional decision lacks both exact original parents"
             );
             if let Some(old) = &previous {
@@ -1015,8 +1053,17 @@ impl Chain {
                         .await?,
                 )?;
                 ensure!(
-                    previous_forecast.product_id == forecast.product_id,
-                    "conditional decision revision crosses source identities"
+                    previous_forecast.product_id == forecast.product_id
+                        && old
+                            .basis
+                            .event_refs
+                            .iter()
+                            .zip(&revision.basis.event_refs)
+                            .all(|(before, after)| {
+                                before.event_id == after.event_id
+                                    && before.revision <= after.revision
+                            }),
+                    "conditional decision revision crosses source identities or regresses the event revision"
                 );
             }
             if !revision.state.is_terminal() {

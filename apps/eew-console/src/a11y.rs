@@ -89,6 +89,117 @@ mod tests {
     }
 
     #[test]
+    fn the_status_rail_exposes_the_refusal_that_kept_the_backend_unavailable() {
+        use crate::client::{BackendView, Connection};
+
+        let pin = crate::backend_trust_arguments(
+            ["--trusted-backend-key", "malformed-pin"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect_err("malformed public key refused");
+        let version = "The peer selected an unsupported protocol version.";
+        for (connection, failure, earlier_error) in [
+            (
+                Connection::BackendFailed {
+                    detail: pin.clone(),
+                },
+                pin.as_str(),
+                None,
+            ),
+            (
+                Connection::Incompatible {
+                    detail: version.to_owned(),
+                },
+                version,
+                Some("an earlier command error".to_owned()),
+            ),
+        ] {
+            let label = connection.label().to_lowercase();
+            let backend = BackendView {
+                connection,
+                last_command_error: earlier_error,
+                ..BackendView::default()
+            };
+            let projected = crate::projection::Projected::default();
+            let text = readable(&super::tree_of(|ui| {
+                crate::panels::status_rail(ui, &backend, &projected);
+            }));
+            assert!(text.contains(&label), "{text}");
+            assert!(text.contains(&failure.to_lowercase()), "{text}");
+            assert!(!text.contains("an earlier command error"), "{text}");
+            assert!(!text.contains("malformed-pin"), "{text}");
+        }
+    }
+
+    #[test]
+    fn replay_timeline_requires_a_backend_position_and_mode_correct_bounds() {
+        use crate::client::{BackendView, Connection};
+        use eew_protocol::{BackendMode, ClockRunState, ClockState, ProtocolTimestamp, Rate};
+
+        let observe = |backend: &BackendView, session: Option<&serde_json::Value>| {
+            let tree = super::tree_of(|ui| {
+                crate::replay_timeline(
+                    ui,
+                    backend,
+                    session,
+                    false,
+                    !backend.connection.is_current(),
+                );
+            });
+            let slider = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Slider)
+                .and_then(|(_, node)| node.numeric_value());
+            (readable(&tree), slider)
+        };
+        let mut backend = BackendView::default();
+        let (text, slider) = observe(&backend, None);
+        assert!(text.contains("replay state unavailable"));
+        assert!(!text.contains("t+00.00") && !text.contains("bundled"));
+        assert_eq!(slider, None);
+
+        backend.mode = Some(BackendMode::OfflineDemo);
+        backend.connection = Connection::Compatible;
+        let (text, slider) = observe(&backend, None);
+        assert!(text.contains("replay position unavailable"));
+        assert!(!text.contains("t+00.00") && !text.contains("bundled"));
+        assert_eq!(slider, None);
+
+        backend.clock = Some(ClockState {
+            state: ClockRunState::Paused,
+            observed_at_utc: ProtocolTimestamp::parse("2026-08-19T06:00:00Z").expect("clock"),
+            data_time_utc: None,
+            replay_position_ns: Some(0),
+            clock_uncertainty_ns: 0,
+            rate: Rate::ORIGINAL,
+        });
+        let (text, slider) = observe(&backend, None);
+        assert!(text.contains("t+00.00") && text.contains("bundled deterministic scenario"));
+        assert_eq!(slider, Some(0.0));
+
+        backend.mode = Some(BackendMode::ArchiveReplay);
+        let (text, slider) = observe(&backend, None);
+        assert!(text.contains("replay duration unavailable"));
+        assert!(!text.contains("bundled"));
+        assert_eq!(slider, None);
+        let archive = serde_json::json!({
+            "session_id": "fixture-archive",
+            "evidence_class": "authored",
+            "start_unix_nanos": 0,
+            "end_exclusive_unix_nanos": 30_000_000_000_i64
+        });
+        backend.connection = Connection::Disconnected {
+            since: std::time::Instant::now(),
+        };
+        let (text, slider) = observe(&backend, Some(&archive));
+        assert!(text.contains("last observed") && text.contains("fixture-archive"));
+        assert!(text.contains("of 30 s") && !text.contains("bundled"));
+        assert_eq!(slider, Some(0.0));
+    }
+
+    #[test]
     fn live_lineage_and_pipeline_cannot_claim_a_bundled_replay() {
         let backend = crate::client::BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
@@ -121,6 +232,91 @@ mod tests {
         }
     }
     use super::{HARNESS_SIZE, tree_of};
+
+    #[test]
+    fn historical_response_profile_and_component_refusal_reach_operator_status() {
+        for (profile, source, observed, frames, corrected, expected, native_reason) in [
+            (
+                "compensated_anchor_v5_development",
+                "FDSN:CI_PDR__H_H_Z",
+                240_u64,
+                0_u64,
+                0_u64,
+                [
+                    "compensated development (/5)",
+                    "no registered correction candidate passed",
+                ],
+                serde_json::json!({
+                    "reason": "bounded_full_response_rejected",
+                    "detail": {"rejection":"no_registered_candidate"},
+                }),
+            ),
+            (
+                "nyquist_regularized_v6_development",
+                "FDSN:CI_LAF__H_H_Z",
+                241,
+                240,
+                241,
+                [
+                    "nyquist-regularized development (/6)",
+                    "241 corrected / 0 withheld",
+                ],
+                serde_json::Value::Null,
+            ),
+            (
+                "nyquist_regularized_v6_development",
+                "FDSN:CI_RPV__H_H_E",
+                240,
+                0,
+                0,
+                [
+                    "nyquist-regularized development (/6)",
+                    "stage 1 · unsupported root cardinality (2 zeros, 5 poles)",
+                ],
+                serde_json::json!({
+                    "reason":"unsupported_root_cardinality", "stage_number":1,
+                    "zero_count":2, "pole_count":5,
+                }),
+            ),
+        ] {
+            let withheld = observed - corrected;
+            let reasons = if native_reason.is_null() {
+                Vec::new()
+            } else {
+                vec![serde_json::json!({"native_reason": native_reason, "windows": withheld})]
+            };
+            let mut session = crate::projection::development_station_health_for_tests();
+            session.product_kind = eew_protocol::ProductKind::HistoricalSession;
+            session.payload_schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA.to_owned();
+            session.payload = serde_json::json!({"scientific_run":{
+                "station_processing": profile,
+                "scientific_path_available": true,
+                "frames_consumed": observed,
+                "frames_available": frames,
+                "response_correction_status": {"components": {(source): {
+                    "corrected_windows": corrected, "withheld_windows": withheld, "reasons": reasons,
+                }}},
+            }});
+            let projected = crate::projection::Projected::from_envelopes(&[session]);
+            let text = readable(&tree_of(|ui| {
+                crate::panels::status_details(
+                    ui,
+                    &crate::client::BackendView::default(),
+                    &projected,
+                )
+            }));
+            for label in [
+                "historical sample clock",
+                "canonical frames available",
+                "original raw counts",
+                &source.to_ascii_lowercase(),
+                expected[0],
+                expected[1],
+            ] {
+                assert!(text.contains(label), "missing {label}: {text}");
+            }
+        }
+    }
 
     #[test]
     fn development_station_health_and_clock_limits_reach_accessibility_tree() {
@@ -407,7 +603,7 @@ mod tests {
                             viewport,
                         }],
                         markers,
-                        Some(cursor_unix_nanos),
+                        waveform_view::TimeScope::Replay(Some(cursor_unix_nanos)),
                         &mut selected,
                     );
                 });
@@ -435,13 +631,15 @@ mod tests {
         let mut clock = 7.5_f64;
 
         let update = tree_of(|ui| {
-            views::nav_rail(ui, &mut view);
+            views::destinations(ui, &mut view);
             panels::layers(ui, &mut layers, bundled.dominant());
             panels::transport(
                 ui,
                 Transport {
                     clock_s: &mut clock,
                     playing: false,
+                    last_observed: false,
+                    controls_enabled: true,
                     duration_s: 40.0,
                     caption: "bundled deterministic scenario",
                 },
@@ -522,7 +720,7 @@ mod tests {
     #[test]
     fn every_navigation_destination_is_reachable() {
         let mut view = View::Map;
-        let update = tree_of(|ui| views::nav_rail(ui, &mut view));
+        let update = tree_of(|ui| views::destinations(ui, &mut view));
         let found = labels(&update);
         for destination in View::all() {
             assert!(
@@ -537,6 +735,20 @@ mod tests {
     /// screen-reader user nothing, so each row carries its name *and* the
     /// evidential basis that says what class of claim the layer makes.
     #[test]
+    fn native_field_selector_announces_its_purpose() {
+        let projected = bundled_for_tests();
+        let mut selected = None;
+        let tree = tree_of(|ui| {
+            let _changed = crate::field_ui::picker(ui, &projected, &mut selected);
+        });
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Native scientific field"))
+        );
+    }
+
+    #[test]
     fn every_layer_row_announces_its_name_and_basis() {
         let bundled: Projected = bundled_for_tests();
         let mut layers = LayerSet::default();
@@ -545,14 +757,25 @@ mod tests {
 
         for layer in Layer::all() {
             assert!(
-                mentions(&found, layer.label()),
+                mentions(
+                    &found,
+                    match layer {
+                        Layer::Stations => "Stations and observations",
+                        Layer::Source => "Event origins",
+                        _ => layer.label(),
+                    }
+                ),
                 "the {} row has no accessible name: {found:?}",
                 layer.label()
             );
         }
         // The basis is the part that keeps a modelled curve from reading as a
         // measurement, so it has to be announced too.
-        for basis in ["Model estimated", "Measured at stations", "Display aid"] {
+        for basis in [
+            "Model estimated",
+            "sample coverage and measured motion",
+            "Display aid",
+        ] {
             assert!(
                 mentions(&found, basis),
                 "no row announced the basis {basis:?}: {found:?}"
@@ -564,35 +787,65 @@ mod tests {
     /// pointer, and the scrubber is not an anonymous slider.
     #[test]
     fn the_transport_row_is_fully_named() {
-        let mut clock = 12.0_f64;
-        let update = tree_of(|ui| {
-            panels::transport(
-                ui,
-                Transport {
-                    clock_s: &mut clock,
-                    playing: false,
-                    duration_s: 40.0,
-                    caption: "bundled deterministic scenario",
-                },
-            );
-        });
-        let found = controls(&update);
-
-        let buttons = found
-            .iter()
-            .filter(|(role, _)| *role == accesskit::Role::Button)
-            .count();
-        assert!(
-            buttons >= 7,
-            "expected the seven transport buttons, found {buttons}: {found:?}"
-        );
-        assert!(
-            found
+        for (last_observed, controls_enabled) in [(false, true), (true, true), (true, false)] {
+            let mut clock = 12.0_f64;
+            let update = tree_of(|ui| {
+                panels::transport(
+                    ui,
+                    Transport {
+                        clock_s: &mut clock,
+                        playing: last_observed,
+                        last_observed,
+                        controls_enabled,
+                        duration_s: 40.0,
+                        caption: "bundled deterministic scenario",
+                    },
+                );
+            });
+            let found = controls(&update);
+            let buttons = found
                 .iter()
-                .any(|(role, label)| *role == accesskit::Role::Slider
-                    && label.contains("replay position")),
-            "the scrubber must be a named slider: {found:?}"
-        );
+                .filter(|(role, _)| *role == accesskit::Role::Button)
+                .count();
+            assert!(
+                buttons >= 7,
+                "expected the seven transport buttons, found {buttons}: {found:?}"
+            );
+            let label = if last_observed {
+                "last observed replay position"
+            } else {
+                "replay position"
+            };
+            assert!(
+                found.iter().any(|(role, name)| *role == accesskit::Role::Slider && name.starts_with(label)),
+                "the scrubber must be a named slider: {found:?}"
+            );
+            assert!(update.nodes.iter().all(|(_, node)| {
+                !matches!(
+                    node.role(),
+                    accesskit::Role::Button | accesskit::Role::Slider
+                ) || node.is_disabled() != controls_enabled
+            }));
+            let (_, scrubber) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Slider)
+                .expect("the replay slider is present");
+            assert_eq!(scrubber.is_read_only(), !controls_enabled);
+            for action in [
+                accesskit::Action::SetValue,
+                accesskit::Action::Increment,
+                accesskit::Action::Decrement,
+            ] {
+                assert_eq!(scrubber.supports_action(action), controls_enabled);
+            }
+            let text = readable(&update);
+            assert_eq!(text.contains("last observed"), last_observed, "{text}");
+            assert!(
+                text.contains("t+12.00"),
+                "retained position unavailable: {text}"
+            );
+        }
     }
 
     /// Section 10: the inspector is the map's complete textual equivalent, so
@@ -717,6 +970,7 @@ mod tests {
                 motion.product_kind.label(),
                 &motion.qualification,
                 &legend,
+                (egui::Color32::WHITE, 0.48),
             );
         });
         let text = readable(&update);
@@ -1145,13 +1399,15 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1200.0, 800.0));
-                    views::nav_rail(ui, view);
+                    views::destinations(ui, view);
                     panels::layers(ui, layers, dominant);
                     panels::transport(
                         ui,
                         Transport {
                             clock_s: clock,
                             playing: false,
+                            last_observed: false,
+                            controls_enabled: true,
                             duration_s: 40.0,
                             caption: "bundled deterministic scenario",
                         },

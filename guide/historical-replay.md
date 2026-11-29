@@ -12,8 +12,13 @@ by the system.
 
 ## Open a local session
 
-Start the service as described in [your first run](getting-started.md), then
-launch the console with a descriptor:
+Start the service as described in [your first run](getting-started.md). Open
+**Details** on the watch map or **Tools** in an expanded workspace, then choose
+**Open recording…**. Enter the local descriptor path and choose **Open recording**.
+The current session stays visible during verification and remains open if the
+backend rejects the archive.
+
+You can also open a descriptor when launching the console:
 
 ```sh
 cargo run -p eew-console -- --session "ABSOLUTE_PATH_TO_SESSION_JSON"
@@ -41,6 +46,59 @@ or reinterpret older inputs.
 A schema-6 session can include one SHA-256-pinned file of kind `reviewed_jma_intensities` alongside its `external_reference`. The JSON file uses `eew.reference.jma-station-intensities/1`. Its `catalog_event_id` must match the reviewed event. It carries the original bulletin and station-epoch SHA-256 values and up to 8,192 unique station reports. Each report supplies a seven-digit station code, name, latitude, longitude and original JMA intensity class. [Bulletin fields and supported classes](../crates/eew-products/src/jma_bulletin.rs)
 
 In **Map**, choose **View final JMA bulletin** to move to the end of the historical replay. The map fits the reporting stations and the reviewed epicentre. The colour key uses the JMA scale. Click a station or enter its code in the inspector to read its class and coordinates. Rewinding before the end removes the retrospective layer. This presentation has no assumed live availability times for the station reports.
+
+### Archived agency origin inspection
+
+If your permitted local archive has an original USGS ComCat FDSN event GeoJSON
+detail and its discovery receipt, inspect the archived origin metadata offline:
+
+```sh
+cargo run -p eewctl -- --json provider agency-event \
+  --comcat-detail "ABSOLUTE_PATH_TO_DETAIL" \
+  --discovery-receipt "ABSOLUTE_PATH_TO_DISCOVERY_JSON"
+```
+
+The discovery JSON is an array of retrieval entries. The matching entry carries
+the original filename, requested and final USGS FDSN event query URL, HTTP status,
+size, SHA-256, and UTC retrieval timestamp. The URLs must identify the FDSN
+event query for the reported ComCat event. The inspector checks the retained
+bytes against the local record. Archive use and distribution rights are
+determined separately.
+
+The result labels each source/code/update-time revision as retrospective agency
+reference evidence. It preserves agency event identifiers and keeps the catalog
+origin, reported origin, catalog update, product update, and retrieval clocks
+distinct. Separate agency issue and effective times are unavailable from this
+origin metadata. The command leaves replay and alert state untouched.
+
+Add `--shakemap-stationlist "ABSOLUTE_PATH_TO_STATIONLIST_JSON"` to inspect a
+retained station list alongside its event detail. The original bytes must match
+the content length and SHA-256 of a unique ShakeMap revision in the retained
+detail, and the station list must identify the same event. The inspection counts
+macroseismic rows and identifies their PGA and PGV summaries that match values
+derived from reported intensity. Measured instrumental amplitudes require
+separate admission, even when the list contains rows of other types.
+
+### Archived GlobalQuake input inspection
+
+Use a pinned historical session to check the station routing boundary for the
+archived GlobalQuake baseline.
+
+```sh
+cargo run -p eewctl -- --json replay globalquake-input --session "ABSOLUTE_PATH_TO_SESSION_JSON"
+```
+
+The command verifies the session's original file hashes and reads the waveform
+records through the historical backend. It reports full channel identities,
+sample-time bounds, and available StationXML epoch digests. Record bounds
+include the full original packets that intersect the session.
+
+The [archived reader](https://github.com/xspanger3770/GlobalQuake/blob/c96985c86d5fb10c05d46054b0efc27d9cab7f53/GlobalQuakeCore/src/main/java/globalquake/core/seedlink/SeedlinkNetworksReader.java)
+routes by network and station, so multiple channel or location choices sharing
+that pair are reported as collisions. Select a shared single-channel roster
+explicitly before a matched run. This inspection uses historical sample UTC.
+Actual archived receiver admission, availability clocks and scientific outcomes
+require a separately recorded matched execution.
 
 ### External phase references
 
@@ -91,6 +149,23 @@ For EarthScope StationXML with an IRIS namespace declaration and a station
 timestamp and count-unit conventions. The annotation stays in the original
 hashed document and does not provide waveform identity, units, orientation or
 response data. Omit the selection to use the legacy admission profile.
+
+### Explicit Nyquist-regularized processing
+
+A schema-6 descriptor may set
+`"station_processing": "nyquist_regularized_v6_development"` for the
+six-zero/eleven-pole velocity response family with exactly two origin zeros.
+It uses the existing causal /6 response limits, expected-stream registry,
+complete triplet coverage, and sample-derived replay clock. Publishable
+station motion uses the same explicit profile. The setting supports
+experimental detection, station motion, and optional post-event review.
+The historical system source, local magnitude, MMI, direct nowcast, motion
+envelope, and site-policy modes retain their compensated /5 prerequisites.
+
+The detection summary reports the selected profile and pipeline hash. The
+historical descriptor continues to pin the original waveform and metadata
+bytes. This replay provides modeled sample-clock availability and unselected
+scientific products.
 
 ### Long original records
 

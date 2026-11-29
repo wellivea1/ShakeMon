@@ -29,8 +29,10 @@ use super::{
 };
 use std::collections::BTreeMap;
 
-const JOURNAL_NAME: &str = "regional-source.journal";
-const CONFIG_NAME: &str = "regional-source-config.json";
+pub(super) const JOURNAL_NAME: &str = "regional-source.journal";
+const EVENT_LEDGER_DIRECTORY: &str = "regional-source-events";
+
+pub(super) const CONFIG_NAME: &str = "regional-source-config.json";
 const SIGNATURE_NAME: &str = "regional-source-config.sig";
 
 /// Caller-supplied detached source signature and independently trusted key.
@@ -255,10 +257,11 @@ pub(super) fn start(
     sites: Option<site_arrivals::Configuration>,
     prediction: Option<source_prediction::Configuration>,
     policy: Option<conditional_policy::Configuration>,
+    source_ready: Option<super::station_view::SourceReady>,
 ) -> Result<Run> {
     let bytes = &config.original;
     let mut header = json!({"selection":declaration(selection, config)});
-    let publisher = if station_scoped {
+    let mut publisher = if station_scoped {
         header["station_detector_configurations"] =
             json!(crate::regional_station::station_detector_pins(&bindings));
         let make_publisher = if selection.local_magnitude {
@@ -290,6 +293,14 @@ pub(super) fn start(
                     if velocity_model == &publisher.summary.config.source.fitting.model),
                 "conditional source policy velocity model differs from the regional source"
             );
+            publisher.register_event_ledger(
+                &root.join(EVENT_LEDGER_DIRECTORY),
+                crate::current_binary_hash()?,
+                clock.clone(),
+            )?;
+            header["registered_event_ledger"] = event_anchor_summary(
+                publisher.event_ledger_anchor().context("missing registered event startup anchor")?,
+            );
             conditional_policy::start(
                 root,
                 minimum_free_bytes,
@@ -310,9 +321,12 @@ pub(super) fn start(
                 started,
                 clock.clone(),
                 policy.as_ref().map(|(_, parents)| parents.clone()),
+                source_ready.is_some(),
             )
         })
         .transpose()?;
+    let (prediction, prediction_view) =
+        prediction.map_or((None, None), |(run, receiver)| (Some(run), receiver));
     let sites = sites
         .map(|sites| {
             site_arrivals::start(
@@ -324,9 +338,17 @@ pub(super) fn start(
                 started,
                 clock.clone(),
                 policy.as_ref().map(|(_, parents)| parents.clone()),
+                source_ready.is_some(),
             )
         })
         .transpose()?;
+    let (sites, site_view) = sites.map_or((None, None), |(run, receiver)| (Some(run), receiver));
+    let (view, ready) = if let Some(ready) = source_ready {
+        let (sender, receiver) = publisher.regional_publication_channel()?;
+        (Some(sender), Some((ready, receiver)))
+    } else {
+        (None, None)
+    };
     let receiver_reoffer_at = Arc::new(AtomicU64::new(0));
     let source = derived::Run::start(
         root,
@@ -336,12 +358,23 @@ pub(super) fn start(
             receiver_reoffer_at: receiver_reoffer_at.clone(),
             sites: sites.as_ref().map(|run| run.dispatch.clone()),
             prediction: prediction.as_ref().map(|run| run.dispatch.clone()),
+            conditional_event_custody: policy.is_some(),
+            view,
         },
         started,
         clock,
         header,
         None,
     )?;
+    if let Some((ready, source)) = ready {
+        ready
+            .send(Some(super::station_view::RegionalSourceViews {
+                source,
+                prediction: prediction_view,
+                sites: site_view,
+            }))
+            .unwrap_or(());
+    }
     Ok(Run {
         source,
         receiver_reoffer_at,
@@ -356,6 +389,18 @@ pub(super) struct Source {
     receiver_reoffer_at: Arc<AtomicU64>,
     sites: Option<site_arrivals::Dispatch>,
     prediction: Option<source_prediction::Dispatch>,
+    conditional_event_custody: bool,
+    view: Option<eew_backend::source::live::RegionalSourceSender>,
+}
+
+impl Source {
+    fn publish_to_view(&self, products: &[ProductEnvelope]) {
+        if let Some(view) = &self.view
+            && let Err(error) = view.offer_admitted(products)
+        {
+            tracing::debug!(%error, "regional source presentation unavailable");
+        }
+    }
 }
 
 impl derived::Input for Work {
@@ -491,18 +536,35 @@ impl derived::Track for Source {
     }
 
     fn admitted_batch(&self, products: &[ProductEnvelope]) {
+        self.publish_to_view(products);
         if let Some(prediction) = &self.prediction {
-            source_prediction::offer(prediction, products);
+            source_prediction::offer(prediction, products, self.conditional_event_custody);
         }
+    }
+
+    fn terminal_admitted(&self, products: &[ProductEnvelope]) {
+        self.publish_to_view(products);
     }
 
     fn summary(&self) -> Value {
         let mut summary = json!(&self.publisher.summary);
+        if let Some(anchor) = self.publisher.event_ledger_anchor() {
+            summary["registered_event_ledger"] = event_anchor_summary(anchor);
+        }
         if let Some(refusals) = self.publisher.availability_refusals() {
             summary["input_availability_refusals"] = json!(refusals);
         }
         summary
     }
+}
+
+fn event_anchor_summary(anchor: eew_backend::source::live::RegisteredSourceEventAnchor) -> Value {
+    json!({
+        "directory": EVENT_LEDGER_DIRECTORY,
+        "registration_sha256": anchor.registration_sha256.to_hex(),
+        "acknowledged_sequence": anchor.acknowledged_head.sequence,
+        "acknowledged_commit_sha256": anchor.acknowledged_head.commit_sha256.to_hex(),
+    })
 }
 
 #[cfg(test)]

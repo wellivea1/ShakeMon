@@ -1,28 +1,22 @@
-//! Native console shell for experimental EEW replay and analysis.
-//!
-//! This is the application frame described by `planning/14` section 3.1: the
-//! persistent claim boundary, the app bar, the navigation rail, the body, and
-//! the transport bar, painted with the tokens and rhythm from `eew-viz`.
-//!
-//! The frame decides where things sit. What they say is decided in `eew-viz`,
-//! which has no window and can therefore be tested exhaustively: the legend
-//! comes from `legend::legend`, the inspector from `inspect::probe`, the
-//! keyboard from `keymap::BINDINGS`. A panel here that invented a value would
-//! be a panel that no test could reach.
+//! Native ShakeMon console for geographic monitoring and waveform analysis.
 
 #![forbid(unsafe_code)]
 
 mod a11y;
 mod alerts;
+mod archive_inspector;
 mod atlas;
+mod brand;
 mod client;
 mod context;
+mod event_view;
 mod field_ui;
 mod frame_report;
 mod glyphs;
 mod jma_map;
 mod map_interaction;
 mod motion_ui;
+mod operator;
 mod paint;
 mod panels;
 mod projection;
@@ -31,6 +25,8 @@ mod scene;
 mod screenshot;
 mod site_fields;
 mod site_ui;
+mod station_array;
+mod station_monitor;
 mod theme;
 mod views;
 mod waveform_view;
@@ -40,7 +36,6 @@ use frame_report::FrameReport;
 
 use eew_products::grid::Grid;
 use eew_viz::{
-    DISCLAIMER,
     camera::{CameraError, FollowMode, MapCameraState},
     context::{ContextRenderCache, ContextRenderError, ContextRenderLimits, RenderedContext},
     inspect::{Hold, Inspection},
@@ -87,9 +82,7 @@ fn main() -> eframe::Result<()> {
     let size = if let Some(size) = screenshot::argument("--screenshot-size").and_then(|s| {
         let (width, height) = s.split_once(',')?;
         let size = [width.parse::<f32>().ok()?, height.parse::<f32>().ok()?];
-        size.iter()
-            .all(|v| v.is_finite() && *v >= 800.0 && *v <= 3840.0)
-            .then_some(size)
+        ((640.0..=3840.0).contains(&size[0]) && (420.0..=3840.0).contains(&size[1])).then_some(size)
     }) {
         size
     } else if frame_report_argument().is_some() {
@@ -99,11 +92,9 @@ fn main() -> eframe::Result<()> {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(brand::icon())
             .with_inner_size(size)
-            .with_min_inner_size([
-                chrome::MAP_MIN_W + chrome::RAIL_COLLAPSED_W + NAV_RAIL_W,
-                chrome::MAP_MIN_H + chrome::DISCLAIMER_H + chrome::APP_BAR_H + chrome::TIMELINE_H,
-            ])
+            .with_min_inner_size([640.0, 420.0])
             .with_title(if context_glyph_review {
                 "EEW Context Glyph Review \u{2014} display aid only"
             } else {
@@ -123,7 +114,6 @@ fn main() -> eframe::Result<()> {
                 Box::new(Console::new(
                     &cc.egui_ctx,
                     backend_endpoint()?,
-                    size[0],
                     include_private_sites,
                 ))
             };
@@ -283,9 +273,6 @@ impl eframe::App for ContextGlyphReview {
     }
 }
 
-/// Width of the destination rail.
-const NAV_RAIL_W: f32 = 72.0;
-
 /// The console's name, as the application bar states it.
 ///
 /// Deliberately not a version string. A version in the bar invites a reader to
@@ -294,11 +281,7 @@ const NAV_RAIL_W: f32 = 72.0;
 const APP_NAME: &str = "ShakeMon";
 
 /// The one-line statement of what the replay is, shown under the scrubber.
-const TRANSPORT_CAPTION: &str = concat!(
-    "Bundled deterministic scenario \u{b7} ",
-    "source prediction from a project-authored synthetic relation \u{b7} ",
-    "development-unqualified"
-);
+const TRANSPORT_CAPTION: &str = "Bundled deterministic scenario · experimental source model";
 
 /// Installs the bundled typefaces from `planning/14` section 4.
 ///
@@ -338,6 +321,10 @@ fn install_fonts(ctx: &egui::Context) {
 
 /// Applies the Console palette and rhythm from `planning/14`.
 fn apply_theme(ctx: &egui::Context) {
+    apply_window_theme(ctx, false);
+}
+fn apply_window_theme(ctx: &egui::Context, night: bool) {
+    theme::select_palette(night);
     let mut style = (*ctx.style()).clone();
 
     style.text_styles = [
@@ -365,7 +352,11 @@ fn apply_theme(ctx: &egui::Context) {
     .into();
 
     let visuals = &mut style.visuals;
-    visuals.dark_mode = true;
+    *visuals = if night {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     visuals.panel_fill = paint(neutral::SURFACE_1);
     visuals.window_fill = paint(neutral::SURFACE_3);
     visuals.extreme_bg_color = paint(neutral::CANVAS);
@@ -398,7 +389,12 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_stroke = Stroke::new(2.0_f32, paint(neutral::ACCENT));
 
     style.spacing.item_spacing = egui::vec2(rhythm::CONTROL_GAP, rhythm::CONTROL_GAP);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.button_padding = egui::vec2(7., 3.);
+    style.spacing.interact_size.y = 23.;
+    style.spacing.item_spacing = egui::vec2(6., 4.);
+    style.spacing.window_margin = egui::Margin::same(9);
+    visuals.window_corner_radius = CornerRadius::same(3);
+    visuals.window_stroke = Stroke::new(1_f32, paint(neutral::BORDER_STRONG));
 
     ctx.set_style(style);
 }
@@ -461,6 +457,74 @@ fn historical_replay_duration_seconds(session: &serde_json::Value) -> Option<f64
     }
     let span = end.checked_sub(start)?;
     (span > 0).then(|| seconds(span))
+}
+
+fn published_replay_duration(
+    backend: &client::BackendView,
+    session: Option<&serde_json::Value>,
+) -> Option<f64> {
+    match backend.mode? {
+        eew_protocol::BackendMode::OfflineDemo => Some(REPLAY_WINDOW_S),
+        eew_protocol::BackendMode::ArchiveReplay => historical_replay_duration_seconds(session?),
+        eew_protocol::BackendMode::LiveShadow => None,
+    }
+}
+
+fn replay_timeline(
+    ui: &mut egui::Ui,
+    backend: &client::BackendView,
+    session: Option<&serde_json::Value>,
+    show_jma_bulletin: bool,
+    last_observed: bool,
+) -> Option<(panels::TransportEvent, f64)> {
+    use eew_protocol::BackendMode;
+
+    if backend.mode == Some(BackendMode::LiveShadow) {
+        ui.label("Development live shadow · finite capture · host clocks unqualified · no warning delivery");
+        return None;
+    }
+    let Some(mut position) = backend.position_s() else {
+        ui.label(if backend.mode.is_none() {
+            "Replay state unavailable."
+        } else {
+            "Replay position unavailable."
+        });
+        return None;
+    };
+    let Some(duration) = published_replay_duration(backend, session) else {
+        ui.label("Replay duration unavailable.");
+        return None;
+    };
+    let caption = if backend.mode == Some(BackendMode::OfflineDemo) {
+        TRANSPORT_CAPTION.to_owned()
+    } else if show_jma_bulletin {
+        "Historical replay · Final JMA station intensity bulletin · Reviewed catalogue origin"
+            .to_owned()
+    } else {
+        let session = session?;
+        format!(
+            "Historical session {} · {} · raw counts as admitted",
+            session["session_id"].as_str().unwrap_or("unnamed"),
+            session["evidence_class"]
+                .as_str()
+                .unwrap_or("unstated")
+                .replace('_', " ")
+        )
+    };
+    // The slider edits a copy. Only the next backend publication can move
+    // the authoritative playhead.
+    let event = panels::transport(
+        ui,
+        panels::Transport {
+            clock_s: &mut position,
+            playing: backend.is_playing(),
+            last_observed,
+            controls_enabled: backend.connection.is_current(),
+            duration_s: duration,
+            caption: &caption,
+        },
+    );
+    Some((event, position))
 }
 
 /// How many output columns a window of `width` pixels can show.
@@ -530,15 +594,15 @@ fn frame_report_argument() -> Option<usize> {
 fn backend_trust_arguments(
     arguments: impl Iterator<Item = String>,
 ) -> Result<Option<Vec<eew_protocol::signed::TrustedBackendKey>>, String> {
+    const PIN_FORMAT: &str =
+        "--trusted-backend-key requires a 64-character lowercase hexadecimal Ed25519 public key";
     let mut arguments = arguments;
     let mut keys = Vec::new();
     while let Some(argument) = arguments.next() {
         if argument == "--trusted-backend-key" {
-            let value = arguments
-                .next()
-                .ok_or("--trusted-backend-key requires lowercase public-key hex")?;
+            let value = arguments.next().ok_or(PIN_FORMAT)?;
             let key = eew_protocol::signed::TrustedBackendKey::from_hex(&value)
-                .map_err(|e| e.to_string())?;
+                .map_err(|_| PIN_FORMAT.to_owned())?;
             if keys.len() >= 8 || keys.contains(&key) {
                 return Err("at most eight distinct backend key pins are supported".to_owned());
             }
@@ -617,6 +681,7 @@ struct Console {
     /// is a selection a user cannot rely on.
     selected_channel: Option<String>,
     reveal_waveform_channel: bool,
+    live_waveform: waveform_view::live::LiveWaveform,
     /// Exact original window identity; expiry does not leave its values visible.
     selected_motion: Option<eew_protocol::OpaqueId>,
     selected_station_observation: Option<String>,
@@ -627,7 +692,9 @@ struct Console {
     field_pinned: Option<eew_products::geometry::GeoPoint>,
     system_visible: bool,
     cell_edges: bool,
-    atlas: Option<Result<atlas::Atlas, String>>,
+    atlas: atlas::Atlas,
+    operator: operator::Workspace,
+    array: station_array::Array,
     /// Which destination the rail has selected.
     view: View,
     /// Which side pane is showing.
@@ -666,6 +733,7 @@ struct Console {
     map_interactions: map_interaction::Controller,
     /// Private-site selection and drafts; saved state remains backend-owned.
     site_ui: site_ui::State,
+    archive_inspector: archive_inspector::Inspector,
 }
 
 impl Console {
@@ -674,12 +742,7 @@ impl Console {
     /// The context rather than nothing: the connection worker uses it to ask
     /// for a frame when the backend says something, which is what lets a paused
     /// console draw nothing at all until there is something to draw.
-    fn new(
-        context: &egui::Context,
-        endpoint: String,
-        initial_width: f32,
-        include_private_sites: bool,
-    ) -> Self {
+    fn new(context: &egui::Context, endpoint: String, include_private_sites: bool) -> Self {
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -696,6 +759,7 @@ impl Console {
             requests: requests::UiRequests::new(session_argument()),
             selected_channel: None,
             reveal_waveform_channel: false,
+            live_waveform: waveform_view::live::LiveWaveform::default(),
             selected_motion: None,
             selected_station_observation: None,
             selected_jma_station: String::new(),
@@ -703,15 +767,19 @@ impl Console {
             field_pinned: None,
             system_visible: false,
             cell_edges: false,
-            atlas: None,
-            view: if screenshot::argument("--screenshot-view").as_deref() == Some("waveforms") {
-                View::Waveforms
-            } else {
-                View::Map
+            atlas: atlas::Atlas::start(context),
+            operator: {
+                let mut w = operator::Workspace::default();
+                w.current_capture = std::env::args().any(|s| s == "--screenshot-at-current");
+                w
             },
+            array: station_array::Array::default(),
+            view: screenshot::argument("--screenshot-view")
+                .as_deref()
+                .and_then(View::for_capture)
+                .unwrap_or(View::Watch),
             tab: SideTab::Inspect,
-            // Reserve room for a regional map beside the navigation and inspector.
-            inspector_visible: initial_width >= 1120.0,
+            inspector_visible: false,
             shortcuts_visible: false,
             layers: {
                 let mut layers = LayerSet::default();
@@ -730,6 +798,7 @@ impl Console {
             context_render_error: None,
             map_interactions: map_interaction::Controller::default(),
             site_ui: site_ui::State::default(),
+            archive_inspector: archive_inspector::Inspector::default(),
         }
     }
 }
@@ -786,11 +855,14 @@ impl Console {
     /// changes. Reusing the same state avoids resetting later follow/interaction
     /// fields on every reactive frame.
     fn ensure_map_camera(&mut self, viewport: VizRect, dpi_scale: f32) {
-        let bounds = match scene::map_bounds(&self.projected) {
-            Ok(Some(bounds)) => bounds,
-            other => {
+        let previous = self.map_camera.map(|camera| camera.fitted_bounds());
+        let bounds = match scene::map_bounds(&self.projected)
+            .and_then(|bounds| bounds.or(previous).map_or_else(operator::home_bounds, Ok))
+        {
+            Ok(bounds) => bounds,
+            Err(error) => {
                 self.map_camera = None;
-                self.map_camera_error = other.err();
+                self.map_camera_error = Some(error);
                 return;
             }
         };
@@ -836,8 +908,8 @@ impl Console {
                 &mut self.map_interactions,
             );
             scene::map_bounds(projected)
+                .and_then(|bounds| bounds.map_or_else(operator::home_bounds, Ok))
                 .ok()
-                .flatten()
                 .zip(camera.as_mut())
                 .map(|(bounds, camera)| interactions.apply(camera, bounds, command))
         };
@@ -910,7 +982,7 @@ impl Console {
             return None;
         }
         let loaded = self.map_context.ready()?;
-        let projection = scene::map_projection(&self.projected, self.map_camera.as_ref())?;
+        let projection = scene::geographic_projection(&self.projected, self.map_camera.as_ref())?;
         let reserved = scene::context_label_avoidance(
             &self.projected,
             self.map_camera.as_ref(),
@@ -1038,16 +1110,19 @@ impl Console {
         // advances by stepping every frame, and a step that paused would stop
         // the replay it was asked to advance.
         if self.backend.is_playing() {
-            self.client.request(client::Request::Pause);
+            self.client
+                .request_from(&self.backend, client::Request::Pause);
         }
         if delta_s >= 0.0 {
-            self.client.request(client::Request::StepForward(step_ns));
+            self.client
+                .request_from(&self.backend, client::Request::StepForward(step_ns));
         } else {
             // Backwards is a seek, because only the backend knows where the
             // position is: subtracting locally would be computing replay time.
-            self.client.request(client::Request::SeekTo(nanos(
-                self.clock_s() - delta_s.abs(),
-            )));
+            self.client.request_from(
+                &self.backend,
+                client::Request::SeekTo(nanos(self.clock_s() - delta_s.abs())),
+            );
         }
     }
 
@@ -1056,17 +1131,18 @@ impl Console {
     /// Every branch is reachable from `BINDINGS`, and the exhaustive match is
     /// what keeps a new action from being added without a way to trigger it.
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
-        if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow)
-            && matches!(
-                action,
-                Action::PlayPause
-                    | Action::StepBackSmall
-                    | Action::StepForwardSmall
-                    | Action::StepBackLarge
-                    | Action::StepForwardLarge
-                    | Action::JumpStart
-                    | Action::JumpEnd
-            )
+        if matches!(
+            action,
+            Action::PlayPause
+                | Action::StepBackSmall
+                | Action::StepForwardSmall
+                | Action::StepBackLarge
+                | Action::StepForwardLarge
+                | Action::JumpStart
+                | Action::JumpEnd
+        ) && (!self.backend.connection.is_current()
+            || self.backend.position_s().is_none()
+            || published_replay_duration(&self.backend, self.projected.session()).is_none())
         {
             return;
         }
@@ -1076,9 +1152,11 @@ impl Console {
                 // its clock is doing, so a request that is refused leaves the
                 // control showing the truth rather than the intent.
                 if self.backend.is_playing() {
-                    self.client.request(client::Request::Pause);
+                    self.client
+                        .request_from(&self.backend, client::Request::Pause);
                 } else {
-                    self.client.request(client::Request::Play);
+                    self.client
+                        .request_from(&self.backend, client::Request::Play);
                 }
             }
             Action::StepBackSmall => self.step(-0.1),
@@ -1086,15 +1164,18 @@ impl Console {
             Action::StepBackLarge => self.step(-1.0),
             Action::StepForwardLarge => self.step(1.0),
             Action::JumpStart => {
-                self.client.request(client::Request::Reset);
+                self.client
+                    .request_from(&self.backend, client::Request::Reset);
             }
             // The end of the replay is the backend's to know. Asking for a
             // position past it is answered by clamping there, which is one
             // round trip instead of a duration this process would have to
             // learn and keep in step.
             Action::JumpEnd => {
-                self.client
-                    .request(client::Request::SeekTo(nanos(SECONDS_PER_HOUR)));
+                self.client.request_from(
+                    &self.backend,
+                    client::Request::SeekTo(nanos(SECONDS_PER_HOUR)),
+                );
             }
             Action::MapPanNorth
             | Action::MapPanSouth
@@ -1113,6 +1194,9 @@ impl Console {
             Action::ToggleS => self.layers.toggle(Layer::SFront),
             Action::ToggleRupture => self.layers.toggle(Layer::Rupture),
             Action::ToggleBands => self.layers.toggle(Layer::Bands),
+            Action::ToggleStations if self.view == View::Watch => {
+                self.operator.watch_stations = !self.operator.watch_stations
+            }
             Action::ToggleStations => self.layers.toggle(Layer::Stations),
             Action::CycleMeasure => {
                 self.measure = match self.measure {
@@ -1121,14 +1205,22 @@ impl Console {
                 };
             }
             Action::ToggleLegend => {
-                self.inspector_visible = true;
-                self.tab = match self.tab {
-                    SideTab::Layers => SideTab::Legend,
-                    SideTab::Inspect | SideTab::Legend | SideTab::Sites => SideTab::Layers,
-                };
+                if self.view == View::Watch {
+                    self.view = View::Map;
+                }
+                self.inspector_visible = !(self.inspector_visible && self.tab == SideTab::Legend);
+                if self.inspector_visible {
+                    self.tab = SideTab::Legend;
+                }
+            }
+            Action::ToggleInspector if self.view == View::Watch => {
+                self.operator.details = !self.operator.details
             }
             Action::ToggleInspector => self.inspector_visible = !self.inspector_visible,
             Action::ClearPin => {
+                self.operator.dismiss();
+                self.array.clear_cursor();
+                self.selected_jma_station.clear();
                 self.pinned = None;
                 self.field_pinned = None;
                 self.selected_motion = None;
@@ -1141,6 +1233,16 @@ impl Console {
 
     /// Translates key presses into actions using the table the overlay renders.
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if !self.operator.open_recording
+            && !self.system_visible
+            && !self.shortcuts_visible
+            && (self.operator.details || self.operator.station.is_some())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.apply(ctx, Action::ClearPin);
+            ctx.request_repaint();
+            return;
+        }
         let pressed = pressed_actions(ctx, self.map_keyboard_focus);
         if !pressed.is_empty() {
             ctx.request_repaint();
@@ -1245,7 +1347,13 @@ fn parse_binding(keys: &str) -> Option<ParsedBinding> {
 impl eframe::App for Console {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.map_keyboard_focus = None;
+        self.requests.begin_frame();
+        theme::select_palette(self.operator.dark);
+        if ctx.style().visuals.dark_mode != self.operator.dark {
+            apply_window_theme(ctx, self.operator.dark);
+        }
         self.map_context.poll();
+        self.atlas.poll();
 
         // The backend's answer for this frame, taken once so every panel in it
         // draws the same state. Reading it twice could show a status strip and
@@ -1256,18 +1364,22 @@ impl eframe::App for Console {
             None => backend,
         };
         let display_now = std::time::Instant::now();
+        let replay_clock_stale = self.backend.replay_clock_stale_at(display_now);
         self.projection_cache
             .refresh(&self.backend, display_now, &mut self.projected);
         if let Some(delay) = self.projection_cache.repaint_after(display_now) {
             ctx.request_repaint_after(delay);
         }
+        self.reconcile_workspace();
         self.site_ui.reconcile(&self.projected, &self.backend);
         if self.projected.jma_bulletin().is_none() {
             self.selected_jma_station.clear();
         }
 
+        let atlas_ready = self.atlas.settled();
         let context_ready = scene::map_bounds(&self.projected).is_ok_and(|bounds| bounds.is_some())
-            && self.map_context.ready().is_some();
+            && self.map_context.ready().is_some()
+            && atlas_ready;
         let live_report = self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow);
         // Screenshot setup remains independent of whether a CPU report was requested.
         let report_representative_ready = (live_report && self.backend.connection.is_current()
@@ -1279,7 +1391,9 @@ impl eframe::App for Console {
         let replay_end = self.replay_duration_s();
         let mut active_capture_ready = false;
         if let Some(report) = self.frame_report.as_mut() {
-            report.prepare(&self.backend, |request| self.client.request(request));
+            report.prepare(&self.backend, |request| {
+                self.client.request_from(&self.backend, request)
+            });
             let ready = report.ready(&self.backend, replay_end) && context_ready;
             active_capture_ready = ready && !self.projected.arrival_fields().is_empty();
             if report.record(
@@ -1306,13 +1420,29 @@ impl eframe::App for Console {
                         })
                 })
             });
-        let capture_ready =
-            report_representative_ready || active_capture_ready || waveform_capture_ready;
+        let current_ready = self.atlas.settled()
+            && self.backend.connection.is_current()
+            && self.backend.mode.is_some()
+            && !self.requests.opening_session();
+        let workspace_capture_ready = self.screenshot.is_some()
+            && current_ready
+            && match self.view {
+                View::Watch => true,
+                View::Array => self.array.ready,
+                _ => self.operator.current_capture,
+            };
+        // Wait for the same cartography an operator sees after the progressive load.
+        let geographic_view = matches!(self.view, View::Watch | View::Map | View::Array);
+        let capture_ready = (!geographic_view || atlas_ready)
+            && (report_representative_ready
+                || active_capture_ready
+                || waveform_capture_ready
+                || workspace_capture_ready);
         let mut ready_for_capture = false;
         if let Some(capture) = self.screenshot.as_mut() {
             ready_for_capture = capture.ready(
                 capture_ready,
-                self.map_context.ready().is_some(),
+                self.map_context.ready().is_some() && atlas_ready,
                 &self.backend,
             );
             if capture.take_setup(ready_for_capture) {
@@ -1320,6 +1450,59 @@ impl eframe::App for Console {
                 let map_sites = capture_view.as_deref() == Some("map-sites");
                 if let Some(view) = capture_view.as_deref().and_then(View::for_capture) {
                     self.view = view;
+                }
+                match screenshot::argument("--screenshot-focus").as_deref() {
+                    Some("details") if self.view == View::Watch => self.operator.details = true,
+                    Some("alert-update") if self.view == View::Alerts => {
+                        self.operator.capture_alert_update = true
+                    }
+                    Some("cursor") if self.view == View::Array => self
+                        .array
+                        .set_inspection_time(waveform_view::replay_cursor(&self.backend, false)),
+                    Some("station-record") if self.view == View::Stations => {
+                        let stations = station_array::stations(
+                            &self.projected,
+                            waveform_view::replay_cursor(&self.backend, false),
+                        );
+                        let requested = screenshot::argument("--screenshot-station");
+                        if let Some(station) = stations
+                            .iter()
+                            .find(|s| requested.as_ref().is_none_or(|k| k == &s.key))
+                        {
+                            station_array::inspect_instrument(self, station);
+                        }
+                    }
+                    Some("station") => {
+                        if self.view == View::Watch {
+                            self.operator.watch_stations = true;
+                        }
+                        let stations = station_array::stations(
+                            &self.projected,
+                            waveform_view::replay_cursor(&self.backend, false),
+                        );
+                        let request = screenshot::argument("--screenshot-station");
+                        self.operator.station = stations
+                            .iter()
+                            .find(|s| {
+                                s.location.is_some() && request.as_ref().is_none_or(|k| k == &s.key)
+                            })
+                            .map(|s| s.key.clone());
+                    }
+                    Some("legend") if self.view == View::Map => {
+                        self.inspector_visible = true;
+                        self.tab = SideTab::Legend;
+                    }
+                    Some("layers") if self.view == View::Map => {
+                        self.inspector_visible = true;
+                        self.tab = SideTab::Layers;
+                    }
+                    Some("trace-dock") => self.operator.linked_dock = true,
+                    Some("side-dock") => {
+                        self.operator.linked_dock = true;
+                        self.operator.dock_beside = true;
+                    }
+                    Some("night") => self.operator.dark = true,
+                    _ => {}
                 }
                 if screenshot::argument("--screenshot-focus").as_deref() == Some("navigation") {
                     ctx.memory_mut(|memory| memory.request_focus(self.view.focus_id()));
@@ -1340,7 +1523,11 @@ impl eframe::App for Console {
                     }
                 }
                 self.selected_field = screenshot::argument("--screenshot-field");
+                if map_sites {
+                    self.view = View::Map;
+                }
                 if self.selected_field.is_some() || map_sites {
+                    self.view = View::Map;
                     self.inspector_visible = true;
                 }
                 if let (Some(id), Some(cell)) = (
@@ -1364,7 +1551,8 @@ impl eframe::App for Console {
         // is stale when the console is not following the backend, or when the
         // backend says its own input is not current: an alert drawn over either
         // must not read as a live one.
-        let feed_stale = !self.backend.connection.is_current()
+        let feed_stale = replay_clock_stale
+            || !self.backend.connection.is_current()
             || self
                 .projected
                 .feed()
@@ -1382,7 +1570,12 @@ impl eframe::App for Console {
                     self.presentations.retain(|held| held.id != presentation.id);
                     self.presentations.push(presentation);
                 }
-                alerts::Action::Withdraw { id, .. } => {
+                alerts::Action::Withdraw {
+                    id,
+                    reason,
+                    producer,
+                } => {
+                    self.operator.withdrawal = Some(format!("{producer} · {reason}"));
                     self.presentations.retain(|held| held.id != id);
                 }
                 // Audio is not delivered in this build. The gate is closed, so
@@ -1395,17 +1588,33 @@ impl eframe::App for Console {
         if self.requests.service(&self.client, &self.backend) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        if self.requests.opening_session() {
+        if self.view != View::Watch && self.requests.opening_session() {
             egui::TopBottomPanel::top("opening_replay").show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Opening replayâ€¦ The current session remains visible.");
+                    ui.label("Opening recording… The current session remains visible.");
                 });
             });
         }
-        if let Some(failure) = self.requests.failure {
+        if self.view != View::Watch
+            && let Some(failure) = self.requests.failure
+        {
             egui::TopBottomPanel::top("request_delivery_failure").show(ctx, |ui| {
                 ui.label(egui::RichText::new(failure).color(paint(status::WARN)));
+            });
+        }
+        if self.view != View::Watch
+            && let Some(failure) = self.requests.session_failure()
+        {
+            egui::TopBottomPanel::top("archive_open_failure").show(ctx, |ui| {
+                ui.label(RichText::new("Archive open failed").color(paint(status::WARN)));
+                if !self
+                    .screenshot
+                    .as_ref()
+                    .is_some_and(screenshot::Capture::omits_private_sites)
+                {
+                    ui.label(failure);
+                }
             });
         }
 
@@ -1417,27 +1626,33 @@ impl eframe::App for Console {
         // nothing. Repainting merely because a backend is connected burned
         // about four percent of a core doing nothing, which planning document
         // 14 section 11 forbids.
-        if self.backend.is_playing()
-            && self.backend.connection.is_current()
-            && self.backend.may_animate()
-        {
+        if self.backend.may_animate_at(display_now) {
             ctx.request_repaint();
         }
 
-        self.disclaimer(ctx);
-        self.app_bar(ctx);
-        self.transport(ctx);
-        self.nav_rail(ctx);
+        if self.view != View::Watch {
+            self.command_strip(ctx, replay_clock_stale);
+            if self.backend.mode != Some(eew_protocol::BackendMode::LiveShadow) {
+                self.transport(ctx, replay_clock_stale);
+            }
+        }
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
         }
-        let viewport_decision_rows = self.body(ctx);
+        let viewport_decision_rows = self.body(ctx, replay_clock_stale, display_now);
         let viewport_decision_rows = if self.system_visible || self.shortcuts_visible {
             None
         } else {
             viewport_decision_rows
         };
+        if self.view == View::Watch {
+            self.watch_card(ctx, replay_clock_stale);
+        }
         self.system_window(ctx);
+        if self.view == View::Events && !self.capture_omits_private_sites() {
+            self.archive_inspector.window(ctx);
+        }
+        self.open_recording_window(ctx);
         self.shortcut_overlay(ctx);
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
@@ -1484,7 +1699,7 @@ mod binding_tests {
                     |ctx| {
                         ctx.memory_mut(|memory| memory.request_focus(destination.focus_id()));
                         egui::SidePanel::left("navigation-under-review").show(ctx, |ui| {
-                            views::nav_rail(ui, &mut current);
+                            views::destinations(ui, &mut current);
                         });
                         actions = pressed_actions(ctx, None);
                     },
@@ -1699,297 +1914,161 @@ mod binding_tests {
 }
 
 impl Console {
-    /// Section 8.5: always visible, never dismissable.
-    fn disclaimer(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("disclaimer")
-            .exact_height(chrome::DISCLAIMER_H)
-            .frame(
-                egui::Frame::NONE
-                    .fill(paint(status::WARN_DIM))
-                    .inner_margin(egui::Margin::symmetric(rhythm::PANEL_PADDING_INSET, 0)),
-            )
-            .show(ctx, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) { "EXPERIMENTAL LIVE SHADOW · HOST CLOCK UNQUALIFIED · PROTECTIVE ACTION DISABLED" } else { DISCLAIMER })
-                            .size(theme::SMALL_PT)
-                            .color(paint(status::WARN)),
-                    );
-                });
-            });
-    }
-
-    fn app_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("app_bar")
-            .exact_height(chrome::APP_BAR_H)
-            .frame(
-                egui::Frame::NONE
-                    .fill(paint(neutral::SURFACE_1))
-                    .inner_margin(egui::Margin::symmetric(rhythm::PANEL_PADDING_INSET, 0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    // The console's identity over what it is currently doing,
-                    // as the reference designs stack a product name over a
-                    // subtitle. The subtitle is the mode rather than a tagline:
-                    // a reader looking up should learn what they are being
-                    // shown, and that it is a replay is the important part.
-                    panels::app_bar_identity(
-                        ui,
-                        APP_NAME,
-                        match self.backend.mode {
-                            Some(eew_protocol::BackendMode::LiveShadow) => {
-                                "Development live shadow"
-                            }
-                            Some(eew_protocol::BackendMode::ArchiveReplay) => "Historical replay",
-                            Some(eew_protocol::BackendMode::OfflineDemo) => "Authored demo",
-                            _ => "Waiting for backend mode",
-                        },
-                    );
-                    ui.add_space(rhythm::SECTION_GAP);
-                    // The link, in the position the references give a system
-                    // status pill. Driven by the backend's own connection
-                    // state, so a stale or dropped link reads here first.
-                    let (link_text, link_tone) = self.link_summary();
-                    chip(ui, &link_text, link_tone);
-                    if let Some(feed) = self.projected.feed() {
-                        match feed.link_state {
-                            eew_backend::LinkState::Lost => chip(ui, "Input lost", Tone::Fail),
-                            eew_backend::LinkState::Reconnecting => {
-                                chip(ui, "Input reconnecting", Tone::Warn)
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(glyphs::KEYS).clicked() {
-                            self.shortcuts_visible = !self.shortcuts_visible;
-                        }
-                        if ui
-                            .selectable_label(self.system_visible, "System status")
-                            .clicked()
-                        {
-                            self.system_visible = !self.system_visible;
-                        }
-                        if matches!(self.view, View::Map | View::Stations)
-                            && panels::side_column_toggle(ui, self.inspector_visible)
-                        {
-                            self.inspector_visible = !self.inspector_visible;
-                        }
-                        if let Some(health) = self.projected.development_station_health()
-                            && (health.known_loss_events > 0
-                                || health.discarded_batches > 0
-                                || health.failure_category.is_some())
-                        {
-                            chip(
-                                ui,
-                                &format!(
-                                    "Loss {} / discarded {}{}",
-                                    health.known_loss_events,
-                                    health.discarded_batches,
-                                    if health.failure_category.is_some() {
-                                        " Â· failure"
-                                    } else {
-                                        ""
-                                    }
-                                ),
-                                Tone::Warn,
-                            );
-                        }
-                        if !self.presentations.is_empty()
-                            && ui
-                                .button(format!("Alerts ({})", self.presentations.len()))
-                                .clicked()
-                        {
-                            self.system_visible = true;
-                        }
-                        if ui.available_width() < 275.0 {
-                            return;
-                        }
-                        // Standing quantities, right to left in the order the
-                        // references place them: the clock outermost, then the
-                        // counts. Only numbers this console actually holds --
-                        // an online/total station ratio would need a station
-                        // registry that does not exist, and inventing the
-                        // denominator is how a partial network comes to look
-                        // complete.
-                        let _replay_metric = panels::app_bar_metric(
-                            ui,
-                            "clock",
-                            &if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
-                                "unqualified".to_owned()
-                            } else {
-                                self.backend.position_s().map_or_else(
-                                    || eew_viz::format::UNAVAILABLE.to_owned(),
-                                    eew_viz::format::replay_clock,
-                                )
-                            },
-                            None,
-                        );
-                        ui.add_space(rhythm::CONTROL_GAP);
-                        let _product_metric = panels::app_bar_metric(
-                            ui,
-                            "products",
-                            &self.backend.products.len().to_string(),
-                            None,
-                        );
-                        ui.add_space(rhythm::CONTROL_GAP);
-                        let (label, count) = self
-                            .projected
-                            .jma_bulletin()
-                            .filter(|_| self.view == View::Map)
-                            .map_or(("observations", self.projected.observation_count()), |b| {
-                                ("JMA reports", b.data.stations.len())
-                            });
-                        let _station_metric =
-                            panels::app_bar_metric(ui, label, &count.to_string(), None);
-                    });
-                });
-            });
-    }
-
-    fn transport(&mut self, ctx: &egui::Context) {
+    fn transport(&mut self, ctx: &egui::Context, replay_clock_stale: bool) {
         egui::TopBottomPanel::bottom("timeline")
-            .exact_height(chrome::TIMELINE_H)
+            .exact_height(if ctx.available_rect().width() >= 890. {
+                40.
+            } else {
+                66.
+            })
             .frame(
                 egui::Frame::NONE
                     .fill(paint(neutral::SURFACE_1))
                     .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET)),
             )
             .show(ctx, |ui| {
-                // The scrub position is a copy. What the user drags is a
-                // request; where the playhead actually sits is whatever the
-                // backend last reported, so a refused or lost seek shows the
-                // truth rather than the intent.
-                // The caption states what is actually loaded. Leaving the
-                // bundled demo's description under a real session would
-                // describe a synthetic relation to someone looking at their own
-                // archived records.
-                if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
-                    ui.label("Development live shadow Â· finite capture Â· host clocks unqualified Â· no warning delivery");
-                    return;
-                }
-                let caption = self.projected.session().map_or_else(
-                    || TRANSPORT_CAPTION.to_owned(),
-                    |session| {
-                        if self.view==View::Map && self.projected.jma_bulletin().is_some() {
-                            return "Historical replay · Final JMA station intensity bulletin · Reviewed catalogue origin".to_owned();
-                        }
-                        format!(
-                            "Historical session {} \u{b7} {} \u{b7} raw counts as admitted",
-                            session
-                                .get("session_id")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("unnamed"),
-                            session
-                                .get("evidence_class")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or("unstated")
-                                .replace('_', " ")
-                        )
-                    },
-                );
-                let duration_s = self.replay_duration_s();
-                let mut scrub_s = self.clock_s();
-                let event = panels::transport(
+                let Some((event, scrub_s)) = replay_timeline(
                     ui,
-                    panels::Transport {
-                        clock_s: &mut scrub_s,
-                        playing: self.backend.is_playing(),
-                        duration_s,
-                        caption: &caption,
-                    },
-                );
+                    &self.backend,
+                    self.projected.session(),
+                    self.view == View::Map && self.projected.jma_bulletin().is_some(),
+                    replay_clock_stale,
+                ) else {
+                    return;
+                };
                 if let Some(action) = event.action {
                     self.apply(ctx, action);
                 }
                 if event.scrubbed {
                     // Scrubbing pauses first, so a drag does not race the frame
                     // loop's steps for the same position.
-                    self.client.request(client::Request::Pause);
-                    self.client.request(client::Request::SeekTo(nanos(scrub_s)));
+                    self.client
+                        .request_from(&self.backend, client::Request::Pause);
+                    self.client
+                        .request_from(&self.backend, client::Request::SeekTo(nanos(scrub_s)));
                 }
             });
     }
 
-    fn nav_rail(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("nav_rail")
-            .exact_width(NAV_RAIL_W)
-            .resizable(false)
-            .frame(
-                egui::Frame::NONE
-                    .fill(paint(neutral::CANVAS))
-                    .inner_margin(egui::Margin::ZERO),
-            )
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                views::nav_rail(ui, &mut self.view);
-            });
-    }
-
-    fn body(&mut self, ctx: &egui::Context) -> Option<Vec<serde_json::Value>> {
+    fn body(
+        &mut self,
+        ctx: &egui::Context,
+        replay_clock_stale: bool,
+        display_now: std::time::Instant,
+    ) -> Option<Vec<serde_json::Value>> {
         let mut decision_rows = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
-            .show(ctx, |ui| match self.view {
-                View::Map => self.map_workspace(ui),
-                View::Products => self.padded_scroll(ui, "products", |console, ui| {
-                    if console
-                        .screenshot
-                        .as_ref()
-                        .is_some_and(screenshot::Capture::decision_focus)
-                    {
-                        views::decision_details(
+            .show(ctx, |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
+                match self.view {
+                    View::Watch => self.map(ui),
+                    View::Map => self.map_workspace(ui),
+                    View::Array => station_array::show(self, ui, display_now),
+                    View::Alerts => self.padded_scroll(ui, "alerts", operator::alerts_workspace),
+                    View::Events => self.padded_scroll(ui, "events", |console, ui| {
+                        if !console.capture_omits_private_sites()
+                            && ui.button("Inspect sealed regional journal").clicked()
+                        {
+                            console.archive_inspector.open();
+                        }
+                        if let Some(field) = event_view::show(
                             ui,
                             &console.projected,
-                            Some(decision_rows.insert(Vec::new())),
+                            console.backend.mode.is_some()
+                                && (replay_clock_stale || !console.backend.connection.is_current()),
+                        ) {
+                            console.view = View::Map;
+                            console.tab = SideTab::Inspect;
+                            console.inspector_visible = true;
+                            console.selected_motion = None;
+                            console.selected_station_observation = None;
+                            console.selected_field = Some(field);
+                            console.field_pinned = None;
+                            console.pinned = None;
+                        }
+                    }),
+                    View::Products => self.padded_scroll(ui, "products", |console, ui| {
+                        if console
+                            .screenshot
+                            .as_ref()
+                            .is_some_and(screenshot::Capture::decision_focus)
+                        {
+                            views::decision_details(
+                                ui,
+                                &console.projected,
+                                Some(decision_rows.insert(Vec::new())),
+                            );
+                            return;
+                        }
+                        let clock_s = console.clock_s();
+                        views::product_workspace(
+                            ui,
+                            &console.projected,
+                            clock_s,
+                            console.measure,
+                            &console.layers,
                         );
-                        return;
+                    }),
+                    View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
+                        if let Some(monitor) = console.projected.regional_station_monitor()
+                            && let Some(source) =
+                                station_monitor::show(ui, &console.backend, monitor, display_now)
+                        {
+                            console.live_waveform.select(&source);
+                            console.selected_channel = Some(source);
+                            console.reveal_waveform_channel = true;
+                            console.view = View::Waveforms;
+                            return;
+                        }
+                        if !station_array::inventory(console, ui) {
+                            return;
+                        }
+                        let clock_s = console.clock_s();
+                        if let Some(selected) = views::stations(
+                            ui,
+                            &console.projected,
+                            clock_s,
+                            console.selected_motion.as_ref(),
+                        ) {
+                            console.tab = SideTab::Inspect;
+                            console.selected_station_observation = None;
+                            console.selected_motion = Some(selected);
+                            console.inspector_visible = true;
+                            console.pinned = None;
+                        }
+                    }),
+                    View::Waveforms => {
+                        if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
+                            waveform_view::live::show(self, ui, display_now);
+                        } else {
+                            self.waveforms(ui, replay_clock_stale);
+                        }
                     }
-                    let clock_s = console.clock_s();
-                    views::products(
-                        ui,
-                        &console.projected,
-                        clock_s,
-                        console.measure,
-                        &console.layers,
-                    );
-                }),
-                View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
-                    let clock_s = console.clock_s();
-                    if let Some(selected) = views::stations(
-                        ui,
-                        &console.projected,
-                        clock_s,
-                        console.selected_motion.as_ref(),
-                    ) {
-                        console.tab = SideTab::Inspect;
-                        console.selected_station_observation = None;
-                        console.selected_motion = Some(selected);
-                        console.inspector_visible = true;
-                        console.pinned = None;
+                    View::Sites => {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::same(9))
+                            .show(ui, |ui| {
+                                let console = &mut *self;
+                                if console.capture_omits_private_sites() {
+                                    theme::note(ui, "Monitored sites are hidden in this capture.");
+                                    return;
+                                }
+                                if let Some(outbound) = site_ui::workspace(
+                                    ui,
+                                    &mut console.site_ui,
+                                    &console.projected,
+                                    &console.backend,
+                                    client::now_timestamp(),
+                                ) {
+                                    console.site_ui.dispatch(outbound, &console.client);
+                                }
+                            });
                     }
-                }),
-                View::Waveforms => self.waveforms(ui),
-                View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
-                    if console.capture_omits_private_sites() {
-                        theme::note(ui, "Monitored sites are hidden in this capture.");
-                        return;
-                    }
-                    if let Some(outbound) = site_ui::workspace(
-                        ui,
-                        &mut console.site_ui,
-                        &console.projected,
-                        &console.backend,
-                        client::now_timestamp(),
-                    ) {
-                        console.site_ui.dispatch(outbound, &console.client);
-                    }
-                }),
-                View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
-                    views::provenance(ui, &console.projected);
-                }),
+                    View::Provenance => self.padded_scroll(ui, "provenance", |console, ui| {
+                        views::provenance(ui, &console.projected);
+                    }),
+                }
             });
         decision_rows
     }
@@ -2013,8 +2092,7 @@ impl Console {
                     .id_salt(id.to_owned())
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.heading(self.view.label());
-                        ui.add_space(8.0);
+                        ui.set_min_width(ui.available_width());
                         contents(self, ui);
                     });
             });
@@ -2026,27 +2104,69 @@ impl Console {
     /// whatever the console happens to have drawn before. A console that
     /// requested channels of its own choosing would be asking about material
     /// that may not exist in the open session.
-    fn waveforms(&mut self, ui: &mut egui::Ui) {
-        let channels = self.projected.session_channels();
-
-        if channels.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.30);
-                ui.heading("Waveforms");
-                ui.add_space(8.0);
-                ui.label(if self.projected.session().is_some() {
-                    "The open session contains no waveform channels."
+    fn waveforms(&mut self, ui: &mut egui::Ui, replay_clock_stale: bool) {
+        let mut channels = self.projected.session_channels();
+        station_array::sort_channels(&mut channels);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Channel traces");
+            if !channels.is_empty() {
+                let label = if self.operator.focus_trace {
+                    self.selected_channel.as_deref().unwrap_or("All channels")
                 } else {
-                    "Open a historical session to view recorded traces."
-                });
-                if self.projected.session().is_none() {
-                    ui.add_space(8.0);
-                    ui.monospace("eew-console --session <descriptor.json>");
-                }
+                    "All channels"
+                };
+                let selector = egui::ComboBox::from_id_salt("channel focus")
+                    .selected_text(label)
+                    .width(170.)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(!self.operator.focus_trace, "All channels")
+                            .clicked()
+                        {
+                            self.operator.focus_trace = false;
+                        }
+                        for ch in &channels {
+                            if ui
+                                .selectable_label(
+                                    self.operator.focus_trace
+                                        && self.selected_channel.as_ref() == Some(ch),
+                                    ch,
+                                )
+                                .clicked()
+                            {
+                                self.selected_channel = Some(ch.clone());
+                                self.operator.focus_trace = true;
+                                self.reveal_waveform_channel = true;
+                            }
+                        }
+                    });
+                ui.ctx()
+                    .accesskit_node_builder(selector.response.id, |node| {
+                        node.set_label("Waveform channel")
+                    });
+            }
+            if ui.small_button("Station array").clicked() {
+                self.view = View::Array;
+            }
+        });
+        ui.separator();
+        if channels.is_empty() {
+            ui.weak(if self.projected.session().is_some() {
+                "No channels in this recording."
+            } else {
+                "No historical recording open."
             });
+            if ui.button("Open recording").clicked() {
+                self.operator.open_recording = true;
+            }
             return;
         }
-
+        if self.operator.focus_trace
+            && let Some(ch) = &self.selected_channel
+            && channels.contains(ch)
+        {
+            channels.retain(|s| s == ch);
+        }
         // One request per channel per window, and only when the window changed.
         // Asking every frame would turn a resize into a request storm.
         self.request_viewports(&channels, ui.available_width(), ui.ctx());
@@ -2073,19 +2193,7 @@ impl Console {
 
         let markers =
             waveform_view::project_markers(self.projected.detections(), self.projected.picks());
-        let cursor = self.backend.clock.and_then(|clock| {
-            clock
-                .replay_position_ns
-                .and_then(|position| i64::try_from(position).ok())
-                .map(|position| {
-                    traces.first().map_or(position, |trace| {
-                        trace
-                            .viewport
-                            .requested_start_unix_nanos
-                            .saturating_add(position)
-                    })
-                })
-        });
+        let cursor = waveform_view::replay_cursor(&self.backend, replay_clock_stale);
         let footer = self.projected.session().map(|session| {
             let evidence = session
                 .get("evidence_class")
@@ -2099,10 +2207,7 @@ impl Console {
                 .get("records_refused")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0);
-            let mut strip = format!(
-                "SESSION {identity} \u{b7} {} \u{b7} raw counts as admitted",
-                evidence.replace('_', " ")
-            );
+            let mut strip = format!("{identity} · {} · raw counts", evidence.replace('_', " "));
             if refused > 0 {
                 // Said here rather than only in the status rail: a reader
                 // looking at a thin trace needs to know the thinness was
@@ -2115,7 +2220,7 @@ impl Console {
             ui,
             &traces,
             &markers,
-            cursor,
+            waveform_view::TimeScope::Replay(cursor),
             &mut self.selected_channel,
             &mut self.reveal_waveform_channel,
             footer.as_deref(),
@@ -2130,6 +2235,11 @@ impl Console {
             channels,
             self.waveform_window(),
             nanos_points(width),
+            |source, points| {
+                self.projected
+                    .viewport(source)
+                    .is_some_and(|v| v.envelope_bin_count.is_none_or(|n| n >= points))
+            },
         ) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -2151,438 +2261,109 @@ impl Console {
             .unwrap_or((0, 1))
     }
 
-    fn map(&mut self, ui: &mut egui::Ui) {
-        let available = ui.available_rect_before_wrap();
-        let inset = rhythm::PANEL_PADDING;
-        let map_controls_rect = egui::Rect::from_min_size(
-            egui::pos2(available.left() + inset, available.top() + inset),
-            egui::vec2(panels::MAP_CONTROLS_W, panels::MAP_CONTROLS_H),
-        );
-        self.map_viewport = VizRect::new(
-            available.min.x,
-            available.min.y,
-            available.width(),
-            available.height(),
-        );
-        self.ensure_map_camera(self.map_viewport, ui.ctx().pixels_per_point());
-
-        let response = ui
-            .allocate_rect(available, egui::Sense::click_and_drag())
-            .on_hover_cursor(if self.site_ui.map_pick_armed() {
-                egui::CursorIcon::Crosshair
-            } else {
-                egui::CursorIcon::Grab
-            });
-        self.map_keyboard_focus = Some(response.id);
-
-        let scientific_layers = scene::build_layers(
-            &self.projected,
-            self.map_camera.as_ref(),
-            self.map_viewport,
-            self.backend.position_s(),
-            scene::SceneOptions {
-                cell_edges: self.cell_edges,
-                measure: self.measure,
-                layers: &self.layers,
-                pinned: self.pinned.as_ref().map(|cell| (cell.row, cell.column)),
-                selected_site_id: self
-                    .site_ui
-                    .selected_site_id()
-                    .map(eew_protocol::OpaqueId::as_str),
-                selected_motion_id: self
-                    .selected_motion
-                    .as_ref()
-                    .map(eew_protocol::OpaqueId::as_str),
-            },
-        );
-        let rendered_context = self.rendered_context(
-            scene::pixels(available.right().ceil()),
-            scene::pixels(available.bottom().ceil()),
-        );
-        let camera_text = scene::camera_status_text_with_context(
-            &self.projected,
-            self.map_camera.as_ref(),
-            self.map_camera_error,
-            rendered_context.is_some(),
-        );
-        let (camera_note, camera_limited) = self.camera_map_note();
-        let catalogue_note = self.projected.catalogue_map_origin().map_or_else(String::new, |(authority,point)|
-            format!("Reviewed catalogue epicentre from {authority}, {:.3} degrees latitude, {:.3} degrees longitude.",point.latitude_deg(),point.longitude_deg()));
-        let accessible_map = format!(
-            "{camera_text} {camera_note}. {catalogue_note} {} {} {} {}",
-            self.context_accessibility_text(rendered_context.as_deref()),
-            site_ui::map_accessibility_text(&self.projected, self.site_ui.selected_site_id(),),
-            motion_ui::accessibility_text(&self.projected, self.selected_motion.as_ref()),
-            field_ui::accessibility_text(
-                &self.projected,
-                self.selected_field.as_deref(),
-                self.field_pinned.as_ref()
-            )
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, accessible_map.clone())
-        });
-        if let Some(context) = rendered_context.as_deref() {
-            paint::paint_context_base(ui.painter(), context.scene());
-        }
+    fn choose_map_point(&mut self, point: Point) {
         let projection = scene::map_projection(&self.projected, self.map_camera.as_ref());
-        let map_painter = ui.painter_at(available);
-        let regional =
-            projection.filter(|p| rendered_context.is_some() && atlas::visible(*p, available));
-        if let Some(projection) = regional
-            && let Ok(atlas) = self
-                .atlas
-                .get_or_insert_with(|| atlas::Atlas::load(ui.ctx()))
-        {
-            atlas.relief(&map_painter, projection);
-        }
-        paint::paint_surface(&map_painter, scientific_layers.surface());
-        if let Some(context) = rendered_context.as_deref() {
-            paint::paint_context_detail(ui.painter(), context.scene());
-            if let (Some(projection), Some(Ok(atlas))) = (regional, self.atlas.as_ref()) {
-                atlas.roads(&map_painter, projection);
+        let captured = projection.is_some_and(|projection| {
+            let content = projection.content();
+            let inside = point.x >= content.x
+                && point.x <= content.right()
+                && point.y >= content.y
+                && point.y <= content.bottom();
+            if !inside || !self.site_ui.map_pick_armed() {
+                return false;
             }
-        }
-        if self.layers.is_on(Layer::Stations)
-            && let Some((review, proj)) = self.projected.jma_bulletin().zip(projection)
+            let (latitude, longitude) = projection.unproject(point);
+            self.site_ui
+                .accept_map_pick(latitude, longitude, client::now_timestamp())
+        });
+        self.selected_station_observation = None;
+        self.selected_jma_station.clear();
+        if captured {
+            self.selected_motion = None;
+            self.field_pinned = None;
+            self.tab = SideTab::Sites;
+            self.inspector_visible = true;
+            self.pinned = None;
+        } else if self.map_shows_private_sites()
+            && let Some(site_id) = scene::site_at(&self.projected, self.map_camera.as_ref(), point)
         {
-            review.paint(&map_painter, proj, Some(self.selected_jma_station.as_str()));
-        }
-        paint::paint_scene(ui.painter(), scientific_layers.marks());
-        let reference_label = self
-            .projected
-            .catalogue_map_origin()
-            .zip(projection)
-            .and_then(|((authority, point), proj)| {
-                paint::catalogue_origin(&map_painter, proj.project_point(point), authority)
-            });
-        if self.layers.is_on(Layer::Stations)
-            && let (Some(id), Some(proj)) =
-                (self.selected_station_observation.as_deref(), projection)
-            && let Some(station) = self
+            self.selected_motion = None;
+            self.field_pinned = None;
+            self.site_ui.select_from_map(
+                site_id,
+                self.backend.connection.is_current(),
+                &self.client,
+            );
+            self.tab = SideTab::Sites;
+            self.inspector_visible = true;
+            self.pinned = None;
+        } else if !self.site_ui.map_pick_armed()
+            && self.layers.is_on(Layer::Stations)
+            && let Some((review, proj)) = self.projected.jma_bulletin().zip(projection)
+            && let Some(station) = review.station_at(proj, point)
+        {
+            self.selected_jma_station.clone_from(&station.code);
+            self.selected_motion = None;
+            self.field_pinned = None;
+            self.pinned = None;
+            self.selected_field = None;
+            self.inspector_visible = true;
+            self.tab = SideTab::Inspect;
+        } else if !self.site_ui.map_pick_armed()
+            && self.layers.is_on(Layer::Stations)
+            && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
+        {
+            self.tab = SideTab::Inspect;
+            self.selected_motion = Some(id);
+            self.field_pinned = None;
+            self.inspector_visible = true;
+            self.pinned = None;
+        } else if !self.site_ui.map_pick_armed()
+            && self.layers.is_on(Layer::Stations)
+            && let Some(proj) = projection
+            && let Some((_, observation)) = self
                 .projected
                 .stations()
                 .iter()
-                .find(|s| s.observation_id == id)
-        {
-            let anchor = proj.project_point(&station.location);
-            map_painter.circle_stroke(
-                egui::pos2(anchor.x, anchor.y),
-                12.0,
-                egui::Stroke::new(2.0_f32, paint(neutral::ACCENT)),
-            );
-        }
-        if let (Some(id), Some(point)) = (&self.selected_field, &self.field_pinned) {
-            let mut held = eew_viz::raster::Scene::new(
-                scientific_layers.marks().width(),
-                scientific_layers.marks().height(),
-                neutral::CANVAS,
-            );
-            field_ui::push_held_cell(
-                &mut held,
-                &self.projected,
-                id,
-                point,
-                self.map_camera.as_ref(),
-            );
-            paint::paint_scene(ui.painter(), &held);
-        }
-
-        // An empty canvas and a canvas with nothing on it look identical, and
-        // they mean opposite things: one is a backend that has published no
-        // geography yet, the other is a map drawn over a region where nothing
-        // is happening. The map says which.
-        if self.map_camera.is_none() || self.map_camera_error.is_some() {
-            ui.painter().text(
-                available.center(),
-                egui::Align2::CENTER_CENTER,
-                self.map_camera_error.map_or_else(
-                    || match self.backend.connection {
-                        client::Connection::Compatible
-                            if !self.projected.station_motion().is_empty() =>
-                        {
-                            "No admitted motion positions for this map. Inspect observations in Stations."
-                                .to_owned()
-                        }
-                        client::Connection::Compatible => {
-                            "No geographic product has been published yet.".to_owned()
-                        }
-                        client::Connection::Connecting => "Connecting to the backend".to_owned(),
-                        _ => "No backend state to draw.".to_owned(),
-                    },
-                    |error| error.to_string(),
-                ),
-                FontId::new(theme::BODY_PT, FontFamily::Proportional),
-                paint(neutral::TEXT_SECONDARY),
-            );
-        }
-
-        // Map chrome sits above the scene: identity top-right, watermark and
-        // hidden-layer notice bottom-left.
-        let chrome_rect = egui::Rect::from_min_max(
-            egui::pos2(available.left() + inset, available.top() + inset),
-            egui::pos2(available.right() - inset, available.bottom() - inset),
-        );
-        // Graticule and scale labels first: they belong to the frame, and a
-        // chip drawn over them should win.
-        let scale_rect = scene::scale_bar(&self.projected, self.map_camera.as_ref())
-            .map(|bar| panels::scale_label(&map_painter, &bar));
-        let zoom_from_fit = self.map_camera.map(MapCameraState::zoom_from_fit);
-        let map_controls = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(map_controls_rect), |ui| {
-                panels::map_controls(ui, zoom_from_fit)
-            });
-
-        let key_rect = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(chrome_rect), |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    // No product, no chip. An identity chip with nothing behind it
-                    // would name a measure and a model the console was never sent.
-                    if let Some((kind, _, _, qualification)) =
-                        self.projected.map_field_info(self.measure)
-                    {
-                        let key = legend::legend(self.surface(), kind, &self.layers);
-                        let caption = if self.projected.direct_nowcast(self.measure).is_some() {
-                            "Experimental · uncertainty unknown"
-                        } else if self.projected.source_prediction(self.measure).is_some() {
-                            "Experimental source model"
-                        } else {
-                            qualification
-                        };
-                        panels::map_field_key(ui, kind.label(), caption, &key)
-                    } else {
-                        egui::Rect::NOTHING
-                    }
+                .filter_map(|station| {
+                    let anchor = proj.project_point(&station.location);
+                    let distance = (point.x - anchor.x).hypot(point.y - anchor.y);
+                    (distance <= 10.0).then_some((distance, station))
                 })
-                .inner
-            })
-            .inner;
-        if let Some(action) = map_controls.inner
-            && let Some(command) = map_interaction::command_for_action(action, self.map_viewport)
+                .min_by(|(a, _), (b, _)| a.total_cmp(b))
         {
-            self.apply_map_command(command);
-        }
-        let mut notice_chrome = chrome_rect;
-        if let Some(scale) = scale_rect {
-            notice_chrome.max.x = (scale.left() - rhythm::CONTROL_GAP).max(chrome_rect.left());
-        }
-        let map_notices = panels::map_notices(
-            ui,
-            notice_chrome,
-            map_controls.response.rect.bottom().max(key_rect.bottom()),
-            |ui| {
-                panels::map_footnote(ui, &self.layers);
-                let withheld = self.projected.display_withheld_count();
-                if withheld > 0 {
-                    panels::context_map_status(
-                        ui,
-                        &format!(
-                            "LIVE DISPLAY Â· {withheld} original product(s) withheld Â· inspect Products for clock/lease/parent reasons"
-                        ),
-                        true,
-                    );
-                }
-                let (unplaced_detections, unplaced_picks) =
-                    self.projected.unplaced_station_products();
-                panels::unplaced_products_status(ui, unplaced_detections, unplaced_picks);
-                let (context_note, unavailable) =
-                    self.context_map_note(rendered_context.as_deref());
-                let context_note = match (regional, self.atlas.as_ref()) {
-                    (Some(_), Some(Ok(_))) => format!("{context_note} · Regional relief and roads"),
-                    (Some(_), Some(Err(_))) => {
-                        format!("{context_note} · Regional detail unavailable")
-                    }
-                    _ => context_note,
-                };
-                panels::context_map_status(ui, &context_note, unavailable);
-                panels::camera_map_status(ui, &camera_note, camera_limited);
-            },
-        );
-
-        // Labels avoid the scientific marks and measured map furniture. They
-        // have no hit boxes and never affect either field sampling or picking.
-        if let Some(proj) = projection {
-            let mut occupied = scene::context_label_avoidance(
-                &self.projected,
-                self.map_camera.as_ref(),
-                self.pinned.as_ref().map(|cell| cell.point),
-            )
-            .into_iter()
-            .map(|r| egui::Rect::from_min_size(egui::pos2(r.x, r.y), egui::vec2(r.width, r.height)))
-            .collect::<Vec<_>>();
-            occupied.extend([map_controls.response.rect, key_rect, map_notices.inner_rect]);
-            occupied.extend(scale_rect);
-            occupied.extend(reference_label);
-            if self.layers.is_on(Layer::Graticule) {
-                let data_rect = proj.content();
-                let rect = egui::Rect::from_min_size(
-                    egui::pos2(data_rect.x, data_rect.y),
-                    egui::vec2(data_rect.width, data_rect.height),
-                )
-                .intersect(available);
-                panels::graticule_labels(&map_painter, &proj, rect, &occupied);
-            }
-            if let Some(context) = &rendered_context {
-                paint::paint_visible_context_labels(&map_painter, context.labels(), &occupied);
-                occupied.extend(context.labels().iter().map(|l| {
-                    egui::Rect::from_center_size(
-                        egui::pos2(l.anchor.x, l.anchor.y),
-                        egui::vec2(l.bounds.width, l.bounds.height),
-                    )
-                }));
-            }
-            atlas::labels(
-                &map_painter,
-                proj,
-                &self.projected,
-                self.layers.is_on(Layer::Stations),
-                regional.and_then(|_| self.atlas.as_ref()?.as_ref().ok()),
-                rendered_context.as_ref().map_or(&[], |c| c.labels()),
-                occupied,
-            );
-        }
-        self.hovered = response
-            .hover_pos()
-            .filter(|position| {
-                !map_controls.response.rect.contains(*position)
-                    && !key_rect.contains(*position)
-                    && !map_notices.inner_rect.contains(*position)
-            })
-            .map(|position| Point::new(position.x, position.y));
-        let pointer_over_chrome = response.hover_pos().is_some_and(|position| {
-            map_controls.response.rect.contains(position)
-                || key_rect.contains(position)
-                || map_notices.inner_rect.contains(position)
-        });
-        if !pointer_over_chrome && response.dragged_by(egui::PointerButton::Primary) {
-            let delta = response.drag_delta();
-            self.apply_map_command(map_interaction::MapCommand::Pan {
-                delta_x: delta.x,
-                delta_y: delta.y,
-            });
-        }
-        if response.hovered()
-            && !pointer_over_chrome
-            && let Some(anchor) = self.hovered
-        {
-            let wheel_y = ui.ctx().input(|input| input.smooth_scroll_delta.y);
-            if let Some(command) = map_interaction::command_for_wheel(wheel_y, anchor) {
-                self.apply_map_command(command);
-                ui.ctx()
-                    .input_mut(|input| input.smooth_scroll_delta.y = 0.0);
-            }
-        }
-        if !pointer_over_chrome && response.double_clicked() {
-            response.request_focus();
-            self.apply_map_command(map_interaction::MapCommand::FitAll);
-        } else if !pointer_over_chrome
-            && response.clicked()
-            && let Some(point) = self.hovered
-        {
-            response.request_focus();
-            let projection = scene::map_projection(&self.projected, self.map_camera.as_ref());
-            let captured = projection.is_some_and(|projection| {
-                let content = projection.content();
-                let inside = point.x >= content.x
-                    && point.x <= content.right()
-                    && point.y >= content.y
-                    && point.y <= content.bottom();
-                if !inside || !self.site_ui.map_pick_armed() {
-                    return false;
-                }
-                let (latitude, longitude) = projection.unproject(point);
-                self.site_ui
-                    .accept_map_pick(latitude, longitude, client::now_timestamp())
-            });
-            self.selected_station_observation = None;
-            self.selected_jma_station.clear();
-            if captured {
-                self.selected_motion = None;
-                self.field_pinned = None;
-                self.tab = SideTab::Sites;
-                self.inspector_visible = true;
-                self.pinned = None;
-            } else if let Some(site_id) =
-                scene::site_at(&self.projected, self.map_camera.as_ref(), point)
-            {
-                self.selected_motion = None;
-                self.field_pinned = None;
-                self.site_ui.select_from_map(
-                    site_id,
-                    self.backend.connection.is_current(),
-                    &self.client,
-                );
-                self.tab = SideTab::Sites;
-                self.inspector_visible = true;
-                self.pinned = None;
-            } else if !self.site_ui.map_pick_armed()
-                && self.layers.is_on(Layer::Stations)
-                && let Some((review, proj)) = self.projected.jma_bulletin().zip(projection)
-                && let Some(station) = review.station_at(proj, point)
-            {
-                self.selected_jma_station.clone_from(&station.code);
-                self.selected_motion = None;
-                self.field_pinned = None;
-                self.pinned = None;
-                self.selected_field = None;
-                self.inspector_visible = true;
-                self.tab = SideTab::Inspect;
-            } else if !self.site_ui.map_pick_armed()
-                && self.layers.is_on(Layer::Stations)
-                && let Some(id) = scene::motion_at(&self.projected, self.map_camera.as_ref(), point)
-            {
-                self.tab = SideTab::Inspect;
-                self.selected_motion = Some(id);
-                self.field_pinned = None;
-                self.inspector_visible = true;
-                self.pinned = None;
-            } else if !self.site_ui.map_pick_armed()
-                && self.layers.is_on(Layer::Stations)
-                && let Some(proj) = projection
-                && let Some((_, observation)) = self
-                    .projected
-                    .stations()
-                    .iter()
-                    .filter_map(|station| {
-                        let anchor = proj.project_point(&station.location);
-                        let distance = (point.x - anchor.x).hypot(point.y - anchor.y);
-                        (distance <= 10.0).then_some((distance, station))
-                    })
-                    .min_by(|(a, _), (b, _)| a.total_cmp(b))
-            {
-                self.selected_station_observation = Some(observation.observation_id.clone());
-                self.selected_motion = None;
-                self.field_pinned = None;
-                self.pinned = None;
+            self.selected_station_observation = Some(observation.observation_id.clone());
+            self.selected_motion = None;
+            self.field_pinned = None;
+            self.pinned = None;
+            self.tab = SideTab::Inspect;
+            self.inspector_visible = true;
+        } else if !self.site_ui.map_pick_armed() && self.selected_field.is_some() {
+            self.selected_motion = None;
+            self.pinned = None;
+            self.tab = SideTab::Inspect;
+            self.field_pinned = projection.and_then(|p| field_ui::geographic_focus(&p, point));
+            self.inspector_visible = true;
+        } else if !self.site_ui.map_pick_armed() {
+            self.selected_motion = None;
+            // A click off the grid clears the pin rather than holding a
+            // cell the reader did not choose. Armed site capture is kept
+            // until an eligible click or explicit cancellation.
+            self.pinned = projection
+                .zip(self.projected.inspection_grid(self.measure))
+                .and_then(|(projection, grid)| {
+                    projection
+                        .cell_at(grid, point)
+                        .map(|(row, column)| HeldCell {
+                            row,
+                            column,
+                            grid: grid.clone(),
+                            point,
+                        })
+                });
+            if self.pinned.is_some() {
                 self.tab = SideTab::Inspect;
                 self.inspector_visible = true;
-            } else if !self.site_ui.map_pick_armed() && self.selected_field.is_some() {
-                self.selected_motion = None;
-                self.pinned = None;
-                self.tab = SideTab::Inspect;
-                self.field_pinned = projection.and_then(|p| field_ui::geographic_focus(&p, point));
-                self.inspector_visible = true;
-            } else if !self.site_ui.map_pick_armed() {
-                self.selected_motion = None;
-                // A click off the grid clears the pin rather than holding a
-                // cell the reader did not choose. Armed site capture is kept
-                // until an eligible click or explicit cancellation.
-                self.pinned = projection
-                    .zip(self.projected.inspection_grid(self.measure))
-                    .and_then(|(projection, grid)| {
-                        projection
-                            .cell_at(grid, point)
-                            .map(|(row, column)| HeldCell {
-                                row,
-                                column,
-                                grid: grid.clone(),
-                                point,
-                            })
-                    });
-                if self.pinned.is_some() {
-                    self.tab = SideTab::Inspect;
-                    self.inspector_visible = true;
-                }
             }
         }
     }

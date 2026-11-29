@@ -1,12 +1,4 @@
-//! Shared widget vocabulary, `planning/14` sections 3.2 and 13.
-//!
-//! Every panel is built from the handful of components here rather than from
-//! ad-hoc `ui` calls. That is what makes the separation system a system: a
-//! rule like "a section header is followed by a hairline that runs to the
-//! panel edge" holds because there is exactly one function that draws one, not
-//! because each panel remembered to.
-//!
-//! No colour is chosen in this file. Every value comes from `eew_viz::tokens`.
+//! Native control surfaces, type, measurement rows, and scientific legend keys.
 
 use eew_viz::{
     color::Rgb,
@@ -14,17 +6,61 @@ use eew_viz::{
     legend::{Domain, Swatch},
     tokens::{casing, neutral, status},
 };
-use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Layout, Rect, RichText, Stroke, Ui};
+use egui::{Align, Color32, FontFamily, FontId, Layout, Rect, RichText, Stroke, Ui};
 
-/// Converts an `eew-viz` colour token into an egui colour.
-///
-/// The console never defines a colour of its own; every value on screen comes
-/// from the token module, which is what keeps the legend and the map from
-/// drifting apart.
-pub const fn paint(colour: Rgb) -> Color32 {
-    Color32::from_rgb(colour.r, colour.g, colour.b)
+// Painter-only helpers and the egui style share the active window palette.
+// The frame sets it before drawing. Scientific ramps bypass the chrome colours.
+thread_local! { static NIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(super) fn select_palette(night: bool) {
+    NIGHT.set(night);
 }
-
+pub(super) fn composited_ink(base: Color32, overlay: Rgb, alpha: f32) -> Color32 {
+    let relative = |under: u8, over: u8| {
+        let c = (f32::from(under) * (1. - alpha) + f32::from(over) * alpha) / 255.;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let light = 0.2126 * relative(base.r(), overlay.r)
+        + 0.7152 * relative(base.g(), overlay.g)
+        + 0.0722 * relative(base.b(), overlay.b);
+    if light > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+pub fn paint(colour: Rgb) -> Color32 {
+    let night = NIGHT.get();
+    let role = match (colour.r, colour.g, colour.b) {
+        (12, 15, 20) => Some(([247, 248, 242], [20, 31, 33])),
+        (18, 22, 29) => Some(([231, 236, 230], [29, 42, 44])),
+        (26, 32, 43) => Some(([222, 229, 222], [39, 54, 55])),
+        (36, 44, 58) => Some(([245, 247, 240], [42, 58, 59])),
+        (42, 50, 63) => Some(([192, 204, 195], [59, 75, 75])),
+        (61, 71, 87) => Some(([153, 170, 160], [76, 94, 91])),
+        (233, 237, 242) => Some(([32, 53, 46], [232, 239, 231])),
+        (168, 178, 191) => Some(([68, 89, 78], [180, 197, 188])),
+        (108, 118, 132) => Some(([86, 108, 94], [153, 173, 165])),
+        (73, 82, 95) => Some(([107, 121, 111], [107, 121, 111])),
+        (108, 182, 255) => Some(([27, 91, 89], [157, 215, 192])),
+        (23, 50, 82) => Some(([205, 225, 214], [44, 77, 73])),
+        (227, 190, 106) => Some(([119, 75, 21], [227, 190, 106])),
+        (239, 98, 112) => Some(([154, 47, 52], [239, 98, 112])),
+        (65, 190, 132) => Some(([31, 102, 72], [100, 209, 164])),
+        (41, 33, 18) => Some(([241, 225, 196], [41, 33, 18])),
+        (43, 21, 26) => Some(([240, 218, 213], [43, 21, 26])),
+        (15, 36, 27) => Some(([217, 235, 217], [15, 36, 27])),
+        (20, 38, 60) => Some(([212, 231, 222], [20, 38, 60])),
+        _ => None,
+    };
+    let rgb = role.map_or([colour.r, colour.g, colour.b], |(day, dark)| {
+        if night { dark } else { day }
+    });
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
 /// Converts a token colour at partial opacity.
 #[expect(
     clippy::cast_possible_truncation,
@@ -33,7 +69,8 @@ pub const fn paint(colour: Rgb) -> Color32 {
 )]
 pub fn translucent(colour: Rgb, alpha: f32) -> Color32 {
     let byte = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(colour.r, colour.g, colour.b, byte)
+    let rgb = paint(colour);
+    Color32::from_rgba_unmultiplied(rgb.r(), rgb.g(), rgb.b(), byte)
 }
 
 /// Body text size.
@@ -54,39 +91,17 @@ pub const MONO_PT: f32 = 12.0;
 /// Fixed so a value changing from `—` to `1013.4` cannot reflow the row.
 pub const VALUE_COL_W: f32 = 96.0;
 
-/// A section header: quiet uppercase text, then a hairline to the panel edge.
-///
-/// The rule is the point. It is the cheapest of the three separation
-/// mechanisms and the one the prior prototype lacked entirely, which is most
-/// of why its panels read as an undifferentiated list.
+/// Property-sheet group with a single horizontal divider.
 pub fn section(ui: &mut Ui, text: &str) {
-    ui.add_space(rhythm::SECTION_GAP - rhythm::CONTROL_GAP);
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(text)
-                .size(14.0)
-                .strong()
-                .color(paint(neutral::TEXT_PRIMARY)),
-        );
-        let available = ui.available_width();
-        if available > rhythm::CONTROL_GAP {
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(available, rhythm::HAIRLINE),
-                egui::Sense::hover(),
-            );
-            let y = rect.center().y;
-            ui.painter().line_segment(
-                [
-                    egui::pos2(rect.left() + rhythm::LABEL_GAP, y),
-                    egui::pos2(rect.right(), y),
-                ],
-                Stroke::new(rhythm::HAIRLINE, paint(neutral::HAIRLINE)),
-            );
-        }
-    });
-    ui.add_space(rhythm::LABEL_GAP);
+    ui.add_space(4.);
+    ui.separator();
+    ui.label(
+        RichText::new(text)
+            .strong()
+            .size(12.5)
+            .color(paint(neutral::TEXT_PRIMARY)),
+    );
 }
-
 /// A label-and-value row with a reserved value column.
 pub fn field(ui: &mut Ui, label: &str, value: &str) {
     field_coloured(ui, label, value, neutral::TEXT_PRIMARY);
@@ -145,6 +160,22 @@ pub fn field_coloured(ui: &mut Ui, label: &str, value: &str, colour: Rgb) {
     });
 }
 
+/// Fixed-position tab row; its selection is local to this instance of the workspace.
+pub(super) fn tabs(ui: &mut Ui, id: &str, labels: &[&str]) -> usize {
+    let key = ui.make_persistent_id(id);
+    let mut selected = ui
+        .data(|d| d.get_temp::<usize>(key))
+        .unwrap_or(0)
+        .min(labels.len().saturating_sub(1));
+    ui.horizontal_wrapped(|ui| {
+        for (index, label) in labels.iter().enumerate() {
+            ui.selectable_value(&mut selected, index, *label);
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(key, selected));
+    ui.separator();
+    selected
+}
 /// A de-emphasised note line.
 pub fn note(ui: &mut Ui, text: &str) {
     ui.label(
@@ -197,51 +228,30 @@ impl Tone {
     }
 }
 
-/// A small uppercase state chip.
-///
-/// Chips carry the console's qualifications — `development unqualified`,
-/// `no warning capability`, `review only`, `extrapolated`, `not produced` — and
-/// they are painted rather than built from a widget, which means they emit no
-/// accessibility node of their own. Every one of them was invisible to
-/// assistive technology until this function declared one: the states a reader
-/// must not miss were exactly the states a screen reader could not reach.
+/// Status has a text label and a small colored rule. Long reasons wrap at pane width.
 pub fn chip(ui: &mut Ui, text: &str, tone: Tone) {
-    let (foreground, background) = tone.colours();
-    let galley = ui.painter().layout_no_wrap(
-        text.to_uppercase(),
-        FontId::new(CHIP_PT, FontFamily::Proportional),
-        paint(foreground),
-    );
-    let padding = egui::vec2(6.0, 3.0);
-    let (rect, response) =
-        ui.allocate_exact_size(galley.size() + padding * 2.0, egui::Sense::hover());
-    response.widget_info(|| {
+    let (ink, _) = tone.colours();
+    let result = ui.horizontal_wrapped(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(2., 12.), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0., paint(ink));
+        ui.label(RichText::new(text).size(11.5).color(paint(ink)))
+    });
+    result.inner.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Label,
             true,
             format!("{}: {text}", tone.word()),
         )
     });
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(2), paint(background));
-    ui.painter()
-        .galley(rect.min + padding, galley, paint(foreground));
 }
 
-/// Chip text size.
-const CHIP_PT: f32 = 10.0;
-
-/// Runs `contents` inside a bordered group box one elevation above the panel.
+/// Records align to the pane edge. A divider separates subsequent records.
 pub fn card<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::NONE
-        .fill(paint(neutral::SURFACE_2))
-        .stroke(Stroke::new(rhythm::HAIRLINE, paint(neutral::HAIRLINE)))
-        .corner_radius(CornerRadius::same(3))
-        .inner_margin(egui::Margin::same(rhythm::PANEL_PADDING_INSET - 2))
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(4, 3))
         .show(ui, contents)
         .inner
 }
-
 /// Height reserved for a legend swatch.
 pub const SWATCH_H: f32 = 14.0;
 /// Width reserved for a legend swatch.
@@ -258,26 +268,7 @@ pub fn swatch(ui: &mut Ui, swatch: &Swatch) {
     let painter = ui.painter_at(rect);
     match swatch {
         Swatch::SourcePoint => {
-            let centre = eew_viz::raster::Point::new(rect.center().x, rect.center().y);
-            let points =
-                eew_viz::marks::source_star_points(centre, eew_viz::marks::SOURCE_POINT_RADIUS_PX)
-                    .into_iter()
-                    .map(|point| egui::pos2(point.x, point.y))
-                    .collect::<Vec<_>>();
-            painter.add(egui::Shape::line(
-                points.clone(),
-                egui::Stroke::new(
-                    eew_viz::tokens::casing::UNDER_STROKE_PX,
-                    paint(neutral::CANVAS),
-                ),
-            ));
-            painter.add(egui::Shape::line(
-                points,
-                egui::Stroke::new(
-                    eew_viz::tokens::casing::STROKE_PX,
-                    paint(neutral::TEXT_PRIMARY),
-                ),
-            ));
+            crate::paint::source_target(ui.painter(), rect.center());
         }
         Swatch::Ramp { stops } => {
             // Total conversions throughout: a ramp long enough to lose f32
@@ -372,12 +363,22 @@ pub fn swatch(ui: &mut Ui, swatch: &Swatch) {
 /// domain from `planning/14` section 5.4. They are printed under the bar rather
 /// than in prose because a scale without stated ends is not a scale.
 pub fn wide_ramp(ui: &mut Ui, swatch: &Swatch, domain: Option<&Domain>) {
+    wide_ramp_over(ui, swatch, domain, Color32::TRANSPARENT, 1.);
+}
+pub(super) fn wide_ramp_over(
+    ui: &mut Ui,
+    swatch: &Swatch,
+    domain: Option<&Domain>,
+    back: Color32,
+    opacity: f32,
+) {
     let Swatch::Ramp { stops } = swatch else {
         return;
     };
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0., back);
     let count = u16::try_from(stops.len()).unwrap_or(u16::MAX).max(1);
     let step = rect.width() / f32::from(count);
     for (index, stop) in stops.iter().enumerate() {
@@ -388,7 +389,7 @@ pub fn wide_ramp(ui: &mut Ui, swatch: &Swatch, domain: Option<&Domain>) {
                 egui::vec2(step + 0.5, rect.height()),
             ),
             0.0,
-            paint(*stop),
+            translucent(*stop, opacity),
         );
     }
     painter.rect_stroke(

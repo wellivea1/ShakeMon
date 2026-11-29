@@ -255,6 +255,7 @@ pub struct HistoricalSession {
 #[serde(rename_all = "snake_case")]
 pub enum HistoricalStationProcessing {
     CompensatedAnchorV5Development,
+    NyquistRegularizedV6Development,
 }
 
 /// A validated descriptor registry and the exact core registry it authorizes.
@@ -594,12 +595,14 @@ pub enum SessionError {
     SourceRequiresSchema4,
     #[error("explicit station processing requires historical-session schema 5 or 6")]
     StationProcessingRequiresSchema5,
+    #[error("Nyquist-regularized station processing requires historical-session schema 6")]
+    NyquistStationProcessingRequiresSchema6,
     #[error(
         "system source configuration requires historical-session schema 6 and explicit compensated development processing"
     )]
     InvalidSystemSourceMode,
     #[error(
-        "station motion requires historical-session schema 6 and explicit compensated development processing"
+        "station motion requires historical-session schema 6 and explicit development station processing"
     )]
     InvalidMotionMode,
     #[error("invalid historical station motion configuration: {reason}")]
@@ -809,16 +812,31 @@ fn verify_cancellable(
     {
         return Err(SessionError::StationProcessingRequiresSchema5);
     }
+    let nyquist = descriptor.station_processing
+        == Some(HistoricalStationProcessing::NyquistRegularizedV6Development);
+    if nyquist && descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6 {
+        return Err(SessionError::NyquistStationProcessingRequiresSchema6);
+    }
     if let Some(config) = &descriptor.station_motion_development {
         if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
-            || descriptor.station_processing
-                != Some(HistoricalStationProcessing::CompensatedAnchorV5Development)
+            || descriptor.station_processing.is_none()
         {
             return Err(SessionError::InvalidMotionMode);
         }
         config
             .validate()
             .map_err(|reason| SessionError::InvalidMotionConfig { reason })?;
+        if nyquist
+            && (config.local_magnitude_development
+                || config.mmi_development
+                || config.direct_nowcast.is_some()
+                || config.motion_envelope_development.is_some()
+                || config.site_policy_development.is_some())
+        {
+            return Err(SessionError::InvalidMotionConfig {
+                reason: "Nyquist-regularized historical processing enables station motion and post-event review only".to_owned(),
+            });
+        }
         if config.site_policy_development.is_some()
             && !matches!(
                 descriptor.evidence_class.as_str(),

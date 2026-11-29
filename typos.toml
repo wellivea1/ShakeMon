@@ -2,6 +2,8 @@
 extend-exclude = [
   "Cargo.lock",
   "internal/",
+  # Original Natural Earth place names from the digest-verified atlas builder.
+  "assets/map-context/operator/places.json",
   "target/",
   # Binary P6 image fixtures are integrity-checked against their SHA-256
   # manifest; treating arbitrary RGB bytes as prose creates false positives.
@@ -11,6 +13,10 @@ extend-exclude = [
   # `flate` and must never rewrite the immutable evidence.
   "tools/gis-format-spike/evidence/geopackage-packaging-timing-report.json",
 ]
+
+[default.extend-identifiers]
+# Exact network, station and channel identity in the recorded-response test.
+CI_LAF__H_H_Z = "CI_LAF__H_H_Z"
 
 [default.extend-words]
 # Published Boore-Atkinson model prefix and original USGS case identities.

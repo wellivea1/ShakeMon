@@ -374,7 +374,7 @@ pub(crate) fn accessibility_text(projected: &Projected, selected: Option<&Opaque
         .filter(|p| p.payload.location.is_some())
         .count();
     format!(
-        "{located} motion observations with original positions; {} motion windows without a position; {} live products withheld. Selected motion observation: {}. Motion markers use neutral fill, not an intensity scale; a hollow marker means no PGA/PGV value, not low motion; clipping uses a notch. Select motion observations from Stations with the keyboard.",
+        "{located} motion observations with original positions; {} motion windows without a position; {} live products withheld. Selected motion observation: {}. Station squares identify observed motion. A hollow square means the displayed measure has no value. A clipped corner indicates clipping and an outer outline marks selection. Select motion observations from Stations with the keyboard.",
         projected.station_motion().len() - located,
         projected.display_withheld_count(),
         selected.map_or("none", OpaqueId::as_str)

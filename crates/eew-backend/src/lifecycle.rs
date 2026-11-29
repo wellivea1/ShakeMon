@@ -513,6 +513,13 @@ impl BackendLifecycle {
         self.head
     }
     #[must_use]
+    pub(crate) fn registration_sha256(&self) -> ContentHash {
+        self.registration_sha256
+    }
+    pub(crate) fn owner(&self) -> &EventLifecycleOwner {
+        &self.owner
+    }
+    #[must_use]
     pub fn records(&self) -> impl ExactSizeIterator<Item = &EventLifecycleRecord> {
         self.owner.records()
     }
@@ -527,6 +534,23 @@ impl BackendLifecycle {
     }
 
     pub fn submit(&mut self, command: EventLifecycleCommand) -> Result<(), BackendLifecycleError> {
+        self.queue(command, None)
+    }
+
+    /// The source owner supplies the clock attached to its original command.
+    pub(crate) fn submit_with_clock(
+        &mut self,
+        command: EventLifecycleCommand,
+        clock: &dyn Clock,
+    ) -> Result<(), BackendLifecycleError> {
+        self.queue(command, Some(clock))
+    }
+
+    fn queue(
+        &mut self,
+        command: EventLifecycleCommand,
+        clock: Option<&dyn Clock>,
+    ) -> Result<(), BackendLifecycleError> {
         if self.faulted {
             return Err(BackendLifecycleError::NeedsRecovery);
         }
@@ -536,7 +560,7 @@ impl BackendLifecycle {
         let receiver = self
             .worker
             .client
-            .try_submit(command, self.clock.as_ref())?;
+            .try_submit(command, clock.unwrap_or(self.clock.as_ref()))?;
         self.pending = Some(Pending { receiver });
         Ok(())
     }

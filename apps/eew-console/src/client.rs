@@ -63,6 +63,7 @@ const COMMAND_RESULT_CAPACITY: usize = 64;
 struct QueuedRequest {
     id: u64,
     request: Request,
+    replay_generation: Option<u64>,
 }
 
 /// How the console describes its relationship with the backend.
@@ -158,19 +159,37 @@ pub enum Request {
     SelectSite(OpaqueId),
 }
 
+impl Request {
+    fn uses_replay_frame(&self) -> bool {
+        matches!(
+            self,
+            Self::Play
+                | Self::Pause
+                | Self::StepForward(_)
+                | Self::SeekTo(_)
+                | Self::Reset
+                | Self::Viewport { .. }
+        )
+    }
+}
+
 /// The state a frame reads. Replaced whole, never edited in place.
 #[derive(Clone, Debug)]
 pub struct BackendView {
     pub mode: Option<eew_protocol::BackendMode>,
+    /// The latest coherent snapshot explicitly offers waveform reads.
+    pub(crate) waveform_viewport_supported: bool,
+    /// The latest applied snapshot explicitly offers opening a verified replay.
+    pub(crate) replay_open_supported: bool,
     pub connection: Connection,
+    /// Local identity of the connection and stream behind replay requests.
+    pub(crate) replay_generation: u64,
     /// Verified development sender fingerprint; no operator/science qualification.
     pub authentication_sha256: Option<eew_protocol::Sha256Hex>,
     /// Every product the backend currently holds, as envelopes.
     pub products: Arc<[eew_protocol::ProductEnvelope]>,
-    /// The backend's clock as of the last message.
+    /// The backend's clock as of the last applied state message.
     pub clock: Option<ClockState>,
-    /// When that clock was received, for deciding whether it may be animated.
-    pub received_at: Instant,
     /// The journal position the console has applied.
     pub sequence: u64,
     /// The stream this position is a position in.
@@ -185,6 +204,8 @@ pub struct BackendView {
     pub qualification: Option<String>,
     /// Commands still waiting for an answer.
     pub pending_commands: usize,
+    /// Failure from the latest connection attempt, retained until a coherent snapshot.
+    pub last_connection_error: Option<String>,
     /// The most recent command that failed, with its reason.
     pub last_command_error: Option<String>,
     /// Bounded validated command answers for explicit multi-frame UI workflows.
@@ -194,6 +215,7 @@ pub struct BackendView {
     /// explicitly retains unavailable publication/delivery boundaries.
     pub latest_message_transit: Option<MessageTransitTiming>,
     pub latest_publication_monotonic: Option<eew_domain::MonotonicTimestamp>,
+    /// Local monotonic receipt of the last applied snapshot or delta.
     pub publication_received_at: Instant,
 }
 
@@ -201,16 +223,19 @@ impl Default for BackendView {
     fn default() -> Self {
         Self {
             mode: None,
+            waveform_viewport_supported: false,
+            replay_open_supported: false,
             connection: Connection::Connecting,
+            replay_generation: 0,
             authentication_sha256: None,
             products: Arc::from([]),
             clock: None,
-            received_at: Instant::now(),
             sequence: 0,
             stream_epoch: None,
             service_instance_id: None,
             qualification: None,
             pending_commands: 0,
+            last_connection_error: None,
             last_command_error: None,
             command_results: VecDeque::new(),
             deliveries: VecDeque::new(),
@@ -222,6 +247,29 @@ impl Default for BackendView {
 }
 
 impl BackendView {
+    pub(crate) const fn can_open_replay(&self) -> bool {
+        self.connection.is_current() && self.replay_open_supported
+    }
+
+    pub(crate) fn coherent_replay_generation(&self) -> Option<u64> {
+        self.connection
+            .is_current()
+            .then_some(self.replay_generation)
+    }
+
+    /// Estimate elapsed display time in the backend's publication domain.
+    /// Used for local lease expiry, without qualifying the host's UTC clock.
+    pub(crate) fn publication_monotonic_at(&self, now: Instant) -> Option<u64> {
+        let elapsed = u64::try_from(
+            now.checked_duration_since(self.publication_received_at)?
+                .as_nanos(),
+        )
+        .ok()?;
+        self.latest_publication_monotonic?
+            .nanos()
+            .checked_add(elapsed)
+    }
+
     /// A retained backend answer for one locally issued command.
     #[must_use]
     pub fn command_result(&self, command_id: &OpaqueId) -> Option<&CommandResult> {
@@ -261,14 +309,32 @@ impl BackendView {
     /// anything against it would be inventing scientific time.
     #[must_use]
     pub fn may_animate(&self) -> bool {
+        self.may_animate_at(Instant::now())
+    }
+
+    pub(crate) fn may_animate_at(&self, now: Instant) -> bool {
         let Some(clock) = self.clock else {
             return false;
         };
         if !self.connection.is_current() {
             return false;
         }
-        let elapsed = self.received_at.elapsed().as_nanos();
-        u64::try_from(elapsed).is_ok_and(|elapsed| clock.may_animate_after(elapsed))
+        now.checked_duration_since(self.publication_received_at)
+            .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
+            .is_some_and(|elapsed| clock.may_animate_after(elapsed))
+    }
+
+    /// A retained replay position whose current clock state cannot be established.
+    pub(crate) fn replay_clock_stale_at(&self, now: Instant) -> bool {
+        matches!(
+            self.mode,
+            Some(eew_protocol::BackendMode::OfflineDemo | eew_protocol::BackendMode::ArchiveReplay)
+        ) && self.clock.is_some_and(|clock| {
+            clock.replay_position_ns.is_some()
+                && (!self.connection.is_current()
+                    || clock.state == ClockRunState::Stalled
+                    || (clock.state == ClockRunState::Running && !self.may_animate_at(now)))
+        })
     }
 }
 
@@ -387,6 +453,16 @@ impl BackendClient {
     /// Returns an identity only after admission. Full queues retain UI intent;
     /// unsent same-channel viewports are explicitly superseded.
     pub fn request(&self, request: Request) -> Option<OpaqueId> {
+        self.request_from(&self.view(), request)
+    }
+
+    /// Binds a replay request to the frame it was derived from.
+    pub(crate) fn request_from(&self, frame: &BackendView, request: Request) -> Option<OpaqueId> {
+        let replay_generation = if request.uses_replay_frame() {
+            Some(frame.coherent_replay_generation()?)
+        } else {
+            None
+        };
         let id = self
             .issued
             .fetch_add(1, Ordering::Relaxed)
@@ -401,10 +477,14 @@ impl BackendClient {
                 return None;
             }
         };
-        match self
-            .requests
-            .enqueue(QueuedRequest { id, request }, &self.view)
-        {
+        match self.requests.enqueue(
+            QueuedRequest {
+                id,
+                request,
+                replay_generation,
+            },
+            &self.view,
+        ) {
             Ok(()) => Some(command_id),
             Err(detail) => {
                 if let Ok(mut guard) = self.view.lock() {
@@ -481,6 +561,7 @@ fn run_worker(
 fn record_session_loss(view: &SharedView, detail: String) {
     if let Ok(mut view) = view.lock() {
         let view = Arc::make_mut(&mut view);
+        view.replay_generation = view.replay_generation.wrapping_add(1);
         // The last coherent view is kept and frozen. Discarding it would leave
         // an operator with nothing to read at the moment they most need to know
         // what was true. A protocol incompatibility is also preserved: calling
@@ -502,9 +583,7 @@ fn record_session_loss(view: &SharedView, detail: String) {
                 delivered.phase = delivery::Phase::Failed;
             }
         }
-        if view.last_command_error.is_none() {
-            view.last_command_error = Some(detail);
-        }
+        view.last_connection_error = Some(detail);
     }
 }
 
@@ -635,18 +714,38 @@ async fn session(
             let Some(queued) = queued else {
                 break;
             };
-            if regional_declaration.is_some() {
-                if let Ok(mut guard) = view.lock() {
-                    let view = Arc::make_mut(&mut guard);
+            let may_send = {
+                let Ok(mut guard) = view.lock() else {
+                    break 'connection Err("the command's local view is unavailable".to_owned());
+                };
+                let view = Arc::make_mut(&mut guard);
+                let refused = if regional_declaration.is_some() {
+                    Some("Signed regional decision observation is read-only.")
+                } else if queued
+                    .replay_generation
+                    .is_some_and(|generation| view.coherent_replay_generation() != Some(generation))
+                {
+                    Some("The backend stream changed before its request could be sent.")
+                } else if view.mode == Some(BackendMode::LiveShadow)
+                    && matches!(queued.request, Request::Viewport { .. })
+                    && !view.waveform_viewport_supported
+                {
+                    Some("The live backend does not offer waveform reads.")
+                } else {
+                    None
+                };
+                if let Some(detail) = refused {
                     delivery::record(view, queued.id, delivery::Phase::Failed);
-                    view.last_command_error =
-                        Some("Signed regional decision observation is read-only.".to_owned());
+                    view.last_command_error = Some(detail.to_owned());
+                    false
+                } else {
+                    delivery::record(view, queued.id, delivery::Phase::Sent);
+                    true
                 }
+            };
+            if !may_send {
                 wake.request();
                 continue;
-            }
-            if let Ok(mut guard) = view.lock() {
-                delivery::record(Arc::make_mut(&mut guard), queued.id, delivery::Phase::Sent);
             }
             let command = match build_command(
                 queued.request,
@@ -924,6 +1023,14 @@ fn apply_message(
             validate_snapshot_continuity(&snapshot, service_instance_id, view)?;
             let qualification = snapshot.qualification.clone();
             let mode = snapshot.mode;
+            let waveform_viewport_supported = snapshot
+                .capabilities
+                .commands
+                .contains(&CommandType::RequestWaveformViewport);
+            let replay_open_supported = snapshot
+                .capabilities
+                .commands
+                .contains(&CommandType::OpenVerifiedReplay);
             let epoch = snapshot.stream_epoch.as_str().to_owned();
             let message_id = snapshot.message_id.clone();
             let generated_utc = snapshot.generated_utc;
@@ -942,9 +1049,14 @@ fn apply_message(
                 Some(transit),
                 true,
                 |view| {
+                    if view.stream_epoch.as_deref() != Some(epoch.as_str()) {
+                        view.replay_generation = view.replay_generation.wrapping_add(1);
+                    }
                     mark_snapshot_compatible(view);
                     view.qualification = qualification;
                     view.mode = Some(mode);
+                    view.waveform_viewport_supported = waveform_viewport_supported;
+                    view.replay_open_supported = replay_open_supported;
                     view.stream_epoch = Some(epoch);
                     view.latest_publication_monotonic = Some(backend_publication.at_monotonic);
                     view.publication_received_at = Instant::now();
@@ -952,10 +1064,14 @@ fn apply_message(
             );
         }
         LogicalMessage::Delta(delta) => {
+            let follows_applied_cut = delta.previous_sequence == reducer.applied_sequence();
             let message_id = delta.message_id.clone();
             let generated_utc = delta.generated_utc;
             let backend_publication = delta.backend_publication.clone();
             match reducer.apply_delta(&delta) {
+                // The reducer accepts an idempotent resend without applying its
+                // clock. A receipt for that resend cannot refresh this cut.
+                Ok(()) if !follows_applied_cut => return Ok(()),
                 Ok(()) => {
                     let backend_publication = backend_publication.ok_or_else(|| {
                         "the delta has no backend publication boundary".to_owned()
@@ -1018,7 +1134,7 @@ fn apply_message(
                 view.pending_commands = view.pending_commands.saturating_sub(1);
                 retain_command_result(view, recorded);
                 if failed {
-                    view.last_command_error = detail;
+                    view.last_command_error = detail.clone();
                 }
                 view.connection = match recoverability {
                     Some(eew_protocol::Recoverability::RequestResnapshot) => {
@@ -1042,7 +1158,8 @@ fn apply_message(
                 recoverability,
                 Some(eew_protocol::Recoverability::Reconnect | eew_protocol::Recoverability::Fatal)
             ) {
-                return Err("the backend required the connection to end".to_owned());
+                return Err(detail
+                    .unwrap_or_else(|| "the backend required the connection to end".to_owned()));
             }
         }
         LogicalMessage::ProtocolError(error) => {
@@ -1063,14 +1180,16 @@ fn apply_message(
                     eew_protocol::Recoverability::Reconnect => Connection::Disconnected {
                         since: Instant::now(),
                     },
-                    eew_protocol::Recoverability::Fatal => Connection::Incompatible { detail },
+                    eew_protocol::Recoverability::Fatal => Connection::Incompatible {
+                        detail: detail.clone(),
+                    },
                 };
             });
             if matches!(
                 recoverability,
                 eew_protocol::Recoverability::Reconnect | eew_protocol::Recoverability::Fatal
             ) {
-                return Err("the backend required the connection to end".to_owned());
+                return Err(detail);
             }
         }
         LogicalMessage::ClientHello(_)
@@ -1126,13 +1245,11 @@ fn validate_snapshot_continuity(
 
 /// Marks the first coherent state of a connection.
 ///
-/// A connection failure is shown through `last_command_error` while the
-/// console is disconnected. Once a new snapshot has been accepted, that
-/// detail describes a session that is no longer current and must not remain
-/// beside a CONNECTED badge. Command failures from the prior session are stale
-/// for the same reason: commands are scoped to its service and stream epoch.
+/// Both the previous connection failure and earlier command errors describe
+/// the old session. A coherent snapshot starts the new session's diagnostics.
 fn mark_snapshot_compatible(view: &mut BackendView) {
     view.connection = Connection::Compatible;
+    view.last_connection_error = None;
     view.last_command_error = None;
     view.command_results.clear();
 }
@@ -1173,7 +1290,6 @@ fn publish(
         view.sequence = reducer.applied_sequence().get();
     }
     view.clock = reducer.clock();
-    view.received_at = Instant::now();
     view.service_instance_id = Some(service_instance_id.as_str().to_owned());
     if let Some(transit) = transit {
         view.latest_message_transit = Some(transit);
@@ -1562,12 +1678,17 @@ mod tests {
         let (restored, connection) = observed();
         assert_eq!(restored, expired);
         assert!(connection.is_current());
+        let prior_generation = view.lock().expect("view").coherent_replay_generation();
 
         old.stream_epoch = OpaqueId::new("test", "epoch.reopened").expect("fresh epoch");
         apply(old, &mut reconnect).expect("a new epoch owns its own sequence");
         let (new_scope, connection) = observed();
         assert_eq!(new_scope, issued);
         assert!(connection.is_current());
+        assert_ne!(
+            view.lock().expect("view").coherent_replay_generation(),
+            prior_generation
+        );
     }
 
     #[test]
@@ -1704,7 +1825,124 @@ mod tests {
         record_session_loss(&view, error.clone());
         let view = view.lock().expect("view");
         assert!(matches!(view.connection, Connection::Disconnected { .. }));
-        assert_eq!(view.last_command_error.as_deref(), Some(error.as_str()));
+        assert_eq!(view.last_connection_error.as_deref(), Some(error.as_str()));
+        assert!(view.last_command_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn reconnect_does_not_dispatch_pending_replay_controls() {
+        use super::{Wake, queue, session};
+        use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame};
+        use eew_protocol::{HelloDirection, SERVER_HELLO_SCHEMA, ServerHello};
+        use std::time::Duration;
+
+        let service = OpaqueId::new("test", "service.replay").expect("service");
+        let stream = OpaqueId::new("test", "stream.replay").expect("stream");
+        let state = snapshot(&service, &stream);
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let mut prior = eew_protocol::ClientReducer::new(client_limits());
+        apply_message(
+            LogicalMessage::Snapshot(Box::new(state.clone())),
+            &mut prior,
+            &view,
+            &service,
+        )
+        .expect("the original connection had published a replay");
+        let (commands, mut requests) = queue::channel(view.clone());
+        let client = BackendClient {
+            view: view.clone(),
+            requests: commands,
+            client_instance_id: "console.reconnect.test".to_owned(),
+            issued: AtomicU64::new(0),
+        };
+        let original_frame = client.view();
+        let pending = client.request(Request::Play).expect("accepted before loss");
+        let pending_viewport = client
+            .request(Request::Viewport {
+                canonical_source: "XX.TEST.--.HHZ".to_owned(),
+                start_unix_nanos: 0,
+                end_exclusive_unix_nanos: 1_000_000_000,
+                maximum_points: 128,
+            })
+            .expect("viewport accepted before loss");
+        record_session_loss(&view, "original pipe closed".to_owned());
+        let held_click = client.request(Request::SeekTo(7_000_000_000));
+
+        let directory = tempfile::tempdir().expect("local endpoint directory");
+        let (endpoint, listener) = local_test_listener(directory.path());
+        let wake = Wake::new(egui::Context::default());
+        let engine = session(
+            &endpoint,
+            &view,
+            &mut requests,
+            &client.client_instance_id,
+            &wake,
+            None,
+        );
+        let peer = async {
+            #[cfg(windows)]
+            let mut wire = {
+                listener.connect().await.expect("connect");
+                listener
+            };
+            #[cfg(unix)]
+            let (mut wire, _) = listener.accept().await.expect("connect");
+            let client_hello: LogicalMessage = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .expect("client hello");
+            assert!(matches!(client_hello, LogicalMessage::ClientHello(_)));
+            let hello = ServerHello {
+                schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                direction: HelloDirection::ServerToClient,
+                message_id: OpaqueId::new("test", "message.hello").expect("message"),
+                generated_utc: state.generated_utc,
+                service_instance_id: service,
+                stream_epoch: stream,
+                mode: state.mode,
+                build: console_build(),
+                selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+                capabilities: state.capabilities.clone(),
+                resnapshot_required: true,
+            };
+            for message in [
+                LogicalMessage::ServerHello(Box::new(hello)),
+                LogicalMessage::Snapshot(Box::new(state)),
+            ] {
+                write_frame(&mut wire, &message, DEFAULT_MAX_FRAME_BYTES)
+                    .await
+                    .expect("publish restored state");
+            }
+            while !client.view().connection.is_current() {
+                tokio::task::yield_now().await;
+            }
+            let late_click = client
+                .request_from(&original_frame, Request::Reset)
+                .expect("accepted while an old frame is still processing input");
+            let fresh = client
+                .request(Request::Pause)
+                .expect("fresh replay control");
+            let received: LogicalMessage = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .expect("current command");
+            assert!(
+                matches!(received, LogicalMessage::Command(command) if command.command_id == fresh),
+                "only a control from the restored replay belongs on this connection"
+            );
+            assert!(held_click.is_none());
+            for refused in [pending, pending_viewport, late_click] {
+                assert_eq!(
+                    client.view().delivery(&refused),
+                    Some(&super::delivery::Phase::Failed)
+                );
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(engine, peer);
+            assert!(result.is_err());
+        })
+        .await
+        .expect("the authored local peer completes");
     }
 
     #[tokio::test]
@@ -1832,6 +2070,7 @@ mod tests {
                     QueuedRequest {
                         id: 1,
                         request: Request::Play,
+                        replay_generation: None,
                     },
                     &view,
                 )
@@ -1920,9 +2159,10 @@ mod tests {
         let error = result.expect_err("silent signed stream must time out");
         assert!(error.contains("regional decision heartbeat"), "{error}");
         let before_loss = Arc::clone(&view.lock().expect("view").products);
-        record_session_loss(&view, error);
+        record_session_loss(&view, error.clone());
         let view = view.lock().expect("view");
         assert!(!view.connection.is_current());
+        assert_eq!(view.last_connection_error.as_deref(), Some(error.as_str()));
         assert_eq!(
             view.last_command_error.as_deref(),
             Some("Signed regional decision observation is read-only.")
@@ -2011,6 +2251,106 @@ mod tests {
     }
 
     #[test]
+    fn a_command_reply_does_not_revive_an_old_running_replay_clock() {
+        let service = OpaqueId::new("test", "service.test").expect("valid ID");
+        let stream = OpaqueId::new("test", "stream.test").expect("valid ID");
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let mut reducer = eew_protocol::ClientReducer::new(client_limits());
+        let mut start = snapshot(&service, &stream);
+        start.clock = clock(ClockRunState::Running, 7_000_000_000, 250_000_000);
+        apply_message(
+            LogicalMessage::Snapshot(Box::new(start)),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("initial snapshot");
+
+        let old = Instant::now() - std::time::Duration::from_secs(2);
+        {
+            let mut guard = view.lock().expect("view");
+            let view = Arc::make_mut(&mut guard);
+            view.publication_received_at = old;
+            assert!(!view.may_animate());
+        }
+        apply_message(
+            LogicalMessage::CommandResult(Box::new(command_result(1))),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("otherwise valid command receipt");
+        {
+            let held = view.lock().expect("view");
+            assert_eq!(held.position_s(), Some(7.0));
+            assert_eq!(held.publication_received_at, old);
+            assert!(held.replay_clock_stale_at(Instant::now()));
+            assert!(
+                !held.may_animate(),
+                "a response without a clock cannot restore freshness"
+            );
+        }
+
+        let mut paused = snapshot(&service, &stream);
+        paused.clock = clock(ClockRunState::Paused, 7_000_000_000, 0);
+        apply_message(
+            LogicalMessage::Snapshot(Box::new(paused)),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("fresh pause");
+        let held = view.lock().expect("view");
+        assert!(held.publication_received_at > old);
+        assert!(!held.replay_clock_stale_at(
+            held.publication_received_at + std::time::Duration::from_secs(5)
+        ));
+    }
+
+    #[test]
+    fn a_retransmitted_delta_does_not_refresh_its_old_replay_clock() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/local-client/v3/conformance-vectors.json"
+        ))
+        .expect("authored conformance vectors");
+        let instance = |id| {
+            vectors["fixtures"]
+                .as_array()
+                .expect("fixtures")
+                .iter()
+                .find(|fixture| fixture["id"] == id)
+                .expect("known fixture")["instance"]
+                .clone()
+        };
+        let snapshot: Snapshot = serde_json::from_value(instance("snapshot")).expect("snapshot");
+        let mut delta: Delta = serde_json::from_value(instance("delta-upsert")).expect("delta");
+        delta.clock = clock(ClockRunState::Running, 7_000_000_000, 250_000_000);
+        let service = snapshot.service_instance_id.clone();
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let mut reducer = eew_protocol::ClientReducer::new(snapshot.capabilities.limits);
+        for message in [
+            LogicalMessage::Snapshot(Box::new(snapshot)),
+            LogicalMessage::Delta(Box::new(delta.clone())),
+        ] {
+            apply_message(message, &mut reducer, &view, &service).expect("new state");
+        }
+
+        let old = Instant::now() - std::time::Duration::from_secs(2);
+        Arc::make_mut(&mut view.lock().expect("view")).publication_received_at = old;
+        apply_message(
+            LogicalMessage::Delta(Box::new(delta)),
+            &mut reducer,
+            &view,
+            &service,
+        )
+        .expect("idempotent resend");
+        let held = view.lock().expect("view");
+        assert_eq!(held.publication_received_at, old);
+        assert_eq!(held.position_s(), Some(7.0));
+        assert!(held.replay_clock_stale_at(Instant::now()));
+    }
+
+    #[test]
     fn a_console_with_no_clock_reports_no_position_rather_than_zero() {
         let view = BackendView::default();
         // Zero is a position. "The backend has not said" is not, and showing
@@ -2053,7 +2393,7 @@ mod tests {
         let view = BackendView {
             connection: Connection::Compatible,
             clock: Some(clock(ClockRunState::Running, 0, 0)),
-            received_at: Instant::now(),
+            publication_received_at: Instant::now(),
             ..BackendView::default()
         };
         // Zero uncertainty: by the time this is read, any elapsed time at all
@@ -2200,19 +2540,57 @@ mod tests {
             connection: Connection::Disconnected {
                 since: Instant::now(),
             },
-            last_command_error: Some("the old endpoint was not open".to_owned()),
+            last_connection_error: Some("the old endpoint was not open".to_owned()),
+            last_command_error: Some("an old command failed".to_owned()),
             ..BackendView::default()
         };
 
         mark_snapshot_compatible(&mut view);
 
         assert_eq!(view.connection, Connection::Compatible);
+        assert_eq!(view.last_connection_error, None);
         assert_eq!(view.last_command_error, None);
     }
 
     #[test]
-    fn the_gui_request_queue_is_bounded_and_reports_saturation() {
+    fn system_status_reports_the_latest_connection_failure_over_an_old_command_error() {
         let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let first = "the endpoint was absent";
+        let latest = "backend signing key is not trusted";
+        record_session_loss(&view, first.to_owned());
+        {
+            let mut guard = view.lock().expect("view");
+            Arc::make_mut(&mut guard).last_command_error = Some("an old command failed".to_owned());
+        }
+        record_session_loss(&view, latest.to_owned());
+        let view = view.lock().expect("view");
+        assert_eq!(view.last_connection_error.as_deref(), Some(latest));
+        assert_eq!(
+            view.last_command_error.as_deref(),
+            Some("an old command failed")
+        );
+        assert!(matches!(view.connection, Connection::Disconnected { .. }));
+        let projected = crate::projection::Projected::default();
+        let tree = crate::a11y::tree_of(|ui| crate::panels::status_rail(ui, &view, &projected));
+        let text: Vec<_> = tree
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+            .collect();
+        assert!(text.iter().any(|label| label.contains(latest)));
+        assert!(
+            !text
+                .iter()
+                .any(|label| label.contains(first) || label.contains("an old command failed"))
+        );
+    }
+
+    #[test]
+    fn the_gui_request_queue_is_bounded_and_reports_saturation() {
+        let view = Arc::new(Mutex::new(Arc::new(BackendView {
+            connection: Connection::Compatible,
+            ..BackendView::default()
+        })));
         let (requests, incoming) = super::queue::channel(Arc::clone(&view));
         let client = BackendClient {
             view: Arc::clone(&view),

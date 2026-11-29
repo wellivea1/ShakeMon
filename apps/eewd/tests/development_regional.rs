@@ -1,7 +1,13 @@
 //! Production daemon/connector coverage against authored loopback peers only.
 //! Neither the old sample UTC nor the host receipt clock is latency evidence.
 
-use std::{error::Error, fs, path::Path, sync::Arc};
+use std::{
+    error::Error,
+    fs,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use eew_capture::{CaptureStorage, FilesystemCaptureStorage, verify_capture_directory};
 use eew_core::{ConfigValidationContext, SystemClock, ValidatedConfig};
@@ -34,6 +40,8 @@ mod host_policy;
 mod receiver_decisions;
 #[path = "common/regional.rs"]
 mod regional_fixture;
+#[path = "common/regional_station_view.rs"]
+mod station_view;
 use regional_fixture::{CHANNELS, STATIONS, frame, metadata};
 
 type PeerError = Box<dyn Error + Send + Sync>;
@@ -825,6 +833,19 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
     let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
     config["verified_journal_encoding"] = json!("gzip");
     config["verified_journal_maximum_epochs"] = json!(2);
+    // Pin the grant cuts on complete authored station windows. Capture and
+    // sync scheduling on the debug daemon can separate adjacent channels.
+    let triplets = STATIONS[..2]
+        .iter()
+        .map(|station| {
+            CHANNELS.map(|channel| format!("FDSN:XF_{station}_00_H_H_{}", &channel[2..]))
+        })
+        .collect::<Vec<_>>();
+    config["verified_station_assembly"] = json!({
+        "maximum_wait_nanos": 2_000_000_000_u64,
+        "release": "complete_triplet_or_deadline",
+        "triplets": triplets
+    });
     {
         let pin = &mut config["connections"][0]["verified_capture_successors"][0]["profiles"][0];
         let profile = pin["path"].as_str().ok_or("successor profile")?;
@@ -913,11 +934,15 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
         .await
         .map_err(|error| error.to_string())?;
     for (index, channel) in CHANNELS.iter().enumerate() {
-        successor
-            .write_all(&frame(STATIONS[0], channel, 2, index as u64 + 7, 0)?)
-            .await?;
         independent
             .write_all(&frame(STATIONS[1], channel, 1, index as u64 + 4, 0)?)
+            .await?;
+        // Exercise the grant cut when the final successor component arrives late under the default budget.
+        if index + 1 == CHANNELS.len() {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        successor
+            .write_all(&frame(STATIONS[0], channel, 2, index as u64 + 7, 0)?)
             .await?;
     }
     let after = wait_checkpoint_for(&checkpoint, |snapshot| {
@@ -1134,6 +1159,45 @@ enum RecoveryJournal {
     Gzip,
     GzipCompact,
     GzipCompactEpoch,
+}
+
+const INCOMPLETE_SEGMENT_TAIL: &[u8] = b"{authored incomplete unconfirmed tail";
+
+fn write_incomplete_segment_tail(
+    directory: &Path,
+    first_unconfirmed: usize,
+    suffix: &str,
+) -> io::Result<PathBuf> {
+    let mut ordinal = first_unconfirmed;
+    loop {
+        let path = directory.join(format!("segment-{ordinal:08}.{suffix}"));
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(INCOMPLETE_SEGMENT_TAIL)?;
+                return Ok(path);
+            }
+            // The daemon may already have written a segment beyond the pinned cut.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ordinal += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[test]
+fn incomplete_segment_fixture_preserves_existing_suffix() -> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let first = root.path().join("segment-00000002.jsonl.gz");
+    let second = root.path().join("segment-00000003.jsonl.gz");
+    fs::write(&first, b"first unconfirmed segment bytes")?;
+    fs::write(&second, b"second unconfirmed segment bytes")?;
+
+    let authored = write_incomplete_segment_tail(root.path(), 2, "jsonl.gz")?;
+
+    assert_eq!(authored, root.path().join("segment-00000004.jsonl.gz"));
+    assert_eq!(fs::read(&authored)?, INCOMPLETE_SEGMENT_TAIL);
+    assert_eq!(fs::read(&first)?, b"first unconfirmed segment bytes");
+    assert_eq!(fs::read(&second)?, b"second unconfirmed segment bytes");
+    Ok(())
 }
 
 async fn interrupted_checkpoint_case(
@@ -1377,10 +1441,8 @@ async fn interrupted_checkpoint_case(
         } else {
             directory
         };
-        use std::io::Write as _;
         let suffix = if gzip { "jsonl.gz" } else { "jsonl" };
-        fs::File::create_new(directory.join(format!("segment-{:08}.{suffix}", receipts.len())))?
-            .write_all(b"{authored incomplete unconfirmed tail")?;
+        write_incomplete_segment_tail(&directory, receipts.len(), suffix)?;
         segment_path = Some(directory.join(receipts[0]["file"].as_str().ok_or("segment name")?));
         faults.extend(["segment_file", "segment_order", "segment_path"]);
         if gzip {
@@ -1391,11 +1453,10 @@ async fn interrupted_checkpoint_case(
         }
     } else {
         // Only the selected synced prefix can certify progress.
-        use std::io::Write as _;
         fs::OpenOptions::new()
             .append(true)
             .open(original_run.join("regional.jsonl"))?
-            .write_all(b"{authored incomplete unconfirmed tail")?;
+            .write_all(INCOMPLETE_SEGMENT_TAIL)?;
     }
     for fault in faults {
         let mut altered: Value = serde_json::from_slice(&bytes)?;
@@ -2162,6 +2223,13 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
         }
         assert_eq!(result["status"], "stopped");
         assert_eq!(result["warning_capability"], false);
+        let rows = if stage > 0 {
+            verified_cold_journal(result_path.parent().ok_or("run root")?, &result)?
+        } else {
+            Vec::new()
+        };
+        let mut restored_late = 0;
+        let mut deadline_late = 0;
         for station in result["stations"].as_array().ok_or("stations")? {
             let quiet = stage == 1 && station["selected_connection"] == "a";
             assert_eq!(
@@ -2186,10 +2254,9 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
             if stage > 0 {
                 assert_eq!(working["restored_frontiers"], 1);
                 assert_eq!(working["signal_history_restored"], false);
-                assert_eq!(
-                    working["late_or_duplicate_inputs_withheld"],
-                    if quiet { 0 } else { 3 }
-                );
+                let (old, new) = verify_resumed_closed_time(station, &rows, stage, quiet)?;
+                restored_late += old;
+                deadline_late += new;
             }
         }
         if let Some((previous, hash)) = &predecessor {
@@ -2225,24 +2292,14 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
                     json!(root.path().join("runs").join(witness_run).join("raw"))
                 );
             }
-            let journal = fs::read_to_string(
-                result_path
-                    .parent()
-                    .ok_or("run root")?
-                    .join("regional.jsonl"),
-            )?;
-            let lines = journal
-                .lines()
-                .map(serde_json::from_str::<Value>)
-                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(restored_late, if stage == 1 { 9 } else { 18 });
             assert_eq!(
-                lines
-                    .iter()
+                rows.iter()
                     .filter(
                         |line| line["input_observation"]["disposition"]["disposition"] == "late"
                     )
                     .count(),
-                if stage == 1 { 9 } else { 18 }
+                restored_late + deadline_late
             );
         }
         predecessor = if stage == 2 {
@@ -2265,6 +2322,82 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
         previous_prefix = prefix;
     }
     Ok(())
+}
+
+fn verify_resumed_closed_time(
+    station: &Value,
+    rows: &[Value],
+    stage: usize,
+    quiet: bool,
+) -> Result<(usize, usize), Box<dyn Error>> {
+    let name = station["station"]
+        .as_str()
+        .ok_or("restored station identity")?;
+    assert!(STATIONS.contains(&name));
+    let selected_a = STATIONS[..3].contains(&name);
+    let connection = if selected_a { "a" } else { "b" };
+    assert_eq!(station["selected_connection"], connection);
+    let belongs = |row: &Value| row["network"] == "XF" && row["station"] == name;
+    let restored = rows
+        .iter()
+        .find(|row| row["record_type"] == "closed_progress_restored" && belongs(row))
+        .ok_or("restored station frontier")?;
+    let [old] = restored["closed_progress"]
+        .as_array()
+        .ok_or("restored progress")?
+        .as_slice()
+    else {
+        return Err("expected one restored station frontier".into());
+    };
+    // Connection a carried stage 0's frontier unchanged through the quiet
+    // stage 1. Every other active station finalized the preceding stage.
+    let previous_second = u8::try_from(if stage == 2 && selected_a { 1 } else { stage })?;
+    let previous_frontier = cold_fixture_sample_start(previous_second)?;
+    assert_eq!(old["finalized_through_start_utc"], previous_frontier);
+    let working = &station["runtime"]["working_state"];
+    let [closed] = working["closed_progress"]
+        .as_array()
+        .ok_or("current progress")?
+        .as_slice()
+    else {
+        return Err("expected one current station frontier".into());
+    };
+    assert_eq!(closed["group"], old["group"]);
+    let delivered = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row["record_type"] == "station_delivery" && belongs(row))
+        .collect::<Vec<_>>();
+    if quiet {
+        assert_eq!(closed, old);
+        assert!(delivered.is_empty());
+        assert_eq!(working["late_or_duplicate_inputs_withheld"], 0);
+        return Ok((0, 0));
+    }
+    assert_eq!(delivered.len(), CHANNELS.len() * 2);
+    assert!(
+        delivered
+            .iter()
+            .all(|(_, row)| row["connection"] == connection)
+    );
+    let (old_records, new_records) = delivered.split_at(CHANNELS.len());
+    let old_late = verify_cold_window_records(name, 0, 1, old_records, Some(previous_frontier))?;
+    assert_eq!(old_late, CHANNELS.len());
+    let fresh_second = u8::try_from(stage + 1)?;
+    let deadline_late =
+        verify_cold_window_records(name, fresh_second, CHANNELS.len() + 1, new_records, None)?;
+    assert_eq!(
+        closed["finalized_through_start_utc"],
+        cold_fixture_sample_start(fresh_second)?
+    );
+    assert_eq!(
+        working["late_or_duplicate_inputs_withheld"],
+        old_late + deadline_late
+    );
+    if deadline_late > 0 {
+        assert_eq!(station["runtime"]["processing"]["frames_available"], 0);
+    }
+    Ok((old_late, deadline_late))
 }
 
 #[tokio::test]
@@ -2538,25 +2671,25 @@ async fn wait_for_standby_row(
     journal: &Path,
     kind: &str,
     status: Option<&str>,
-) -> Result<(), PeerError> {
-    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+) -> Result<Value, PeerError> {
+    let row = tokio::time::timeout(std::time::Duration::from_secs(7), async {
         loop {
-            if fs::read_to_string(journal).is_ok_and(|rows| {
+            if let Some(row) = fs::read_to_string(journal).ok().and_then(|rows| {
                 rows.lines()
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                    .any(|row| {
+                    .find(|row| {
                         row["record_type"] == kind
                             && status.is_none_or(|wanted| row["proof"]["status"] == wanted)
                     })
             }) {
-                break;
+                return row;
             }
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
     })
     .await
     .map_err(|_| format!("standby journal did not emit {kind} ({status:?})"))?;
-    Ok(())
+    Ok(row)
 }
 
 #[tokio::test]
@@ -2585,6 +2718,16 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             .push(profile(root.path(), "b", primary_station, b_port)?);
         config["verified_standbys"] =
             json!([{"network":"XF","station":primary_station,"connection":"b"}]);
+        // This fixture requires a complete primary overlap reference. Each
+        // component waits for real disk verification before reaching assembly.
+        let triplets = [primary_station, healthy_station].map(|station| {
+            CHANNELS.map(|channel| format!("FDSN:XF_{station}_00_H_H_{}", &channel[2..]))
+        });
+        config["verified_station_assembly"] = json!({
+            "maximum_wait_nanos": 2_000_000_000_u64,
+            "release": "complete_triplet_or_deadline",
+            "triplets": triplets,
+        });
         fs::write(&path, serde_json::to_vec(&config)?)?;
         replace_profile_limits(
             &path,
@@ -2657,7 +2800,16 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             }
             progress.wait(&observed, 12).await?;
             a.shutdown().await?;
-            wait_for_standby_row(&observed, "connection_replacement", None).await?;
+            let handover = wait_for_standby_row(&observed, "connection_replacement", None).await?;
+            assert_eq!(handover["station"], primary_station);
+            assert_eq!(handover["previous_connection"], "a");
+            assert_eq!(handover["replacement_connection"], "b");
+            if conflicting {
+                assert_eq!(handover["status"], "withheld", "{handover:#}");
+                assert_eq!(handover["reason"], "replacement_occurrence_conflicts");
+            } else {
+                assert_eq!(handover["status"], "selected", "{handover:#}");
+            }
             b.write_all(&stale).await?;
             for packet in future.iter().chain(&healthy_frames[3..]) {
                 b.write_all(packet).await?;
@@ -2717,17 +2869,32 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 .find(|report| report["connection"] == name)
                 .and_then(|report| report["read_back_verified_records"].as_u64())
         };
+        let b_expected = if renew_session { 24 } else { 16 };
         assert_eq!(verified("a"), Some(6));
-        assert_eq!(verified("b"), Some(if renew_session { 24 } else { 16 }));
-        let journal_text = fs::read_to_string(journal)?;
+        assert_eq!(verified("b"), Some(b_expected));
+        let a_capture = verify_capture_directory(&FilesystemCaptureStorage::open_existing(
+            root.path().join("runs/a/raw"),
+        )?)?;
+        let b_capture = verify_capture_directory(&FilesystemCaptureStorage::open_existing(
+            root.path().join("runs/b/raw"),
+        )?)?;
+        assert_eq!(a_capture.len(), 6);
+        assert_eq!(b_capture.len(), usize::try_from(b_expected)?);
+        let rows = verified_cold_journal(journal.parent().ok_or("run root")?, &result)?;
+        let delivered = rows
+            .iter()
+            .filter(|row| row["record_type"] == "station_delivery")
+            .count();
         assert_eq!(
-            result["journal"]["sha256"],
-            format!("{:x}", Sha256::digest(journal_text.as_bytes()))
+            delivered,
+            if renew_session {
+                24
+            } else if conflicting {
+                22
+            } else {
+                21
+            }
         );
-        let rows = journal_text
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?;
         let handover = rows
             .iter()
             .position(|row| row["record_type"] == "connection_replacement")
@@ -2797,6 +2964,8 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 );
                 assert_eq!(proof["selected"]["provider"], "authored-a");
                 assert_eq!(proof["replacement"]["provider"], "authored-b");
+                verify_standby_witness_receipt(&proof["selected"], &a_capture)?;
+                verify_standby_witness_receipt(&proof["replacement"], &b_capture)?;
             }
             assert!(after.iter().any(|row| {
                 row["record_type"] == "standby_input_withheld"
@@ -2833,6 +3002,8 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 assert_eq!(old["endpoint"], new["endpoint"]);
                 assert_ne!(old["transport_session"], new["transport_session"]);
                 assert_eq!(old["sample_bits_sha256"], new["sample_bits_sha256"]);
+                verify_standby_witness_receipt(old, &b_capture)?;
+                verify_standby_witness_receipt(new, &b_capture)?;
             }
             assert!(
                 after[..index]
@@ -2859,6 +3030,19 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             );
         }
     }
+    Ok(())
+}
+
+fn verify_standby_witness_receipt(
+    witness: &Value,
+    captures: &[eew_capture::VerifiedCapture],
+) -> Result<(), Box<dyn Error>> {
+    let parent = captures
+        .iter()
+        .find(|capture| witness["record_id"] == capture.receipt().record_id)
+        .ok_or("standby proof parent is absent from verified capture")?;
+    assert_eq!(witness["manifest_sha256"], parent.receipt().manifest_sha256);
+    assert_eq!(witness["payload_sha256"], parent.receipt().payload_sha256);
     Ok(())
 }
 
@@ -3327,19 +3511,40 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
     let source = "FDSN:CI_PASC_00_H_H_Z";
     config["verified_vertical_counts"] = json!({
         "sources":[{"source":source,
-            "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":7_000_000_000_u64}}],
+            "assembly":{"release":"precision_aligned_channel_or_deadline","maximum_wait_nanos":7_000_000_000_u64}}],
         "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":5_000_000_000_u64}});
     config["verified_station_assembly"] = json!({"maximum_wait_nanos":5_000_000_000_u64,
         "release":"complete_triplet_or_deadline",
         "triplets":[["FDSN:CI_PASC_00_H_H_E","FDSN:CI_PASC_00_H_H_N",source]]});
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
-    for (release, maximum_wait_nanos) in [
-        ("complete_channel_or_deadline", 7_000_000_001_u64),
-        ("deadline", 7_000_000_000_u64),
+    for (release, maximum_wait_nanos, selected_source, refusal) in [
+        (
+            "complete_channel_or_deadline",
+            7_000_000_001_u64,
+            source,
+            "vertical count wait exceeds",
+        ),
+        (
+            "precision_aligned_channel_or_deadline",
+            7_000_000_001_u64,
+            source,
+            "vertical count wait exceeds",
+        ),
+        (
+            "deadline",
+            7_000_000_000_u64,
+            source,
+            "vertical count wait exceeds",
+        ),
+        (
+            "precision_aligned_channel_or_deadline",
+            7_000_000_000_u64,
+            "FDSN:CI_PASC_00_H_H_N",
+            "unregistered regional vertical count source",
+        ),
     ] {
         let mut invalid = config.clone();
-        invalid["verified_vertical_counts"]["sources"][0]["assembly"] =
-            json!({"release":release,"maximum_wait_nanos":maximum_wait_nanos});
+        invalid["verified_vertical_counts"]["sources"][0] = json!({"source":selected_source,"assembly":{"release":release,"maximum_wait_nanos":maximum_wait_nanos}});
         fs::write(&path, serde_json::to_vec(&invalid)?)?;
         let (_stop, shutdown) = watch::channel(false);
         let error = eewd::development_regional::run_with_options(
@@ -3355,10 +3560,7 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
         )
         .await
         .unwrap_err();
-        assert!(
-            error.to_string().contains("vertical count wait exceeds"),
-            "{error}"
-        );
+        assert!(error.to_string().contains(refusal), "{error}");
         assert!(!root.path().join("runs/a").exists());
     }
     fs::write(&path, serde_json::to_vec(&config)?)?;
@@ -3382,13 +3584,31 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
             predecessor,
             ..Default::default()
         };
-        let wires = seconds
+        let mut wires = Vec::new();
+        if directory == "a" {
+            wires.push(regional_fixture::qualified_count_packet_on_grid(
+                "HHZ", 0, 0, 93, 50, 1,
+            )?);
+            wires.push(regional_fixture::qualified_count_packet_on_grid(
+                "HHZ",
+                0,
+                500_000_000,
+                91,
+                50,
+                2,
+            )?);
+        }
+        let split_digests = wires
             .iter()
-            .enumerate()
-            .map(|(index, second)| {
-                regional_fixture::qualified_count_packet("HHZ", *second, (index + 1) as u64)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|wire| format!("{:x}", Sha256::digest(&wire[wire.len() - 512..])))
+            .collect::<Vec<_>>();
+        for second in seconds.into_iter().filter(|&second| second != 0) {
+            wires.push(regional_fixture::qualified_count_packet(
+                "HHZ",
+                second,
+                u64::try_from(wires.len())? + 1,
+            )?);
+        }
         let journal = root
             .path()
             .join("runs")
@@ -3446,11 +3666,40 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
                     > 0
             );
             assert!(counts["counters"]["candidates"].as_u64().unwrap() > 0);
-            assert_eq!(
-                updates[0]["update"]["frames"][0]["window_release"]["emission_reason"],
-                "complete_channel_coverage"
+            assert!(
+                updates[0]["update"]["frames"]
+                    .as_array()
+                    .ok_or("first split frames")?
+                    .is_empty()
             );
-            let window = &updates[0]["update"]["frames"][0]["window_release"];
+            let split = updates[1];
+            let frames = split["update"]["frames"]
+                .as_array()
+                .ok_or("joined split frames")?;
+            assert_eq!(frames.len(), 2, "{split}");
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(
+                    frame["window_release"]["emission_reason"],
+                    "complete_channel_coverage"
+                );
+                let input = &frame["input"];
+                assert_eq!(input["availability"]["state"], "available", "{input}");
+                assert_eq!(input["basis"]["canonical_source"], source);
+                let owner = &input["source_ownership"];
+                assert_eq!(owner["raw_record_sha256"], split_digests[i]);
+                assert_eq!(owner["capture_record_id"], updates[i]["capture_record_id"]);
+                assert_eq!(owner["source_first_index"], 0);
+                assert_eq!(owner["window_first_index"], 50 * i);
+                assert_eq!(owner["sample_count"], 50);
+            }
+            let first_start = updates[0]["update"]["input_observation"]["record_start_utc"]
+                .as_i64()
+                .ok_or("first original UTC")?;
+            let second_start = split["update"]["input_observation"]["record_start_utc"]
+                .as_i64()
+                .ok_or("second original UTC")?;
+            assert_eq!(second_start - first_start, 499_998_000);
+            let window = &frames[0]["window_release"];
             assert_eq!(
                 window["deadline"].as_u64().ok_or("count deadline")?
                     - window["first_observed_at"]
@@ -3460,12 +3709,15 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
             );
             let position = rows
                 .iter()
-                .position(|row| row == updates[0])
+                .position(|row| row == split)
                 .ok_or("first count update")?;
-            assert!(
+            assert_eq!(
                 rows[..position]
                     .iter()
-                    .all(|row| row["record_type"] != "station_delivery")
+                    .filter(|row| row["record_type"] == "station_delivery")
+                    .count(),
+                1,
+                "the split emitted at the second receipt before its delivery outcome"
             );
             let candidates: Vec<_> = updates
                 .iter()
@@ -3618,7 +3870,11 @@ async fn regional_source_retires_receiver_groups_and_repins_after_reconnect()
 #[tokio::test]
 async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socket()
 -> Result<(), Box<dyn Error>> {
+    use eew_core::ManualClock;
+    use eew_domain::{DurationNanos, MonotonicTimestamp};
+
     const SECONDS: u8 = 87;
+    const TRIPLET_ADVANCE: DurationNanos = DurationNanos::from_nanos(250_000_000);
     let root = TempDir::new()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -3669,12 +3925,21 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
     let old = frame(STATIONS[0], CHANNELS[0], 0, u64::try_from(count)? + 1, 0)?;
     let journal = root.path().join("runs/a/regional.jsonl");
     let observed = journal.clone();
+    // Keep the receipt UTC beyond the original metadata window. Advance the
+    // publication clock together for each triplet, independent of disk and TCP
+    // scheduling. The three components share one availability cut.
+    let clock = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    ));
+    let peer_clock = clock.clone();
     let (stop, shutdown) = watch::channel(false);
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
         negotiate(&mut stream).await?;
         let mut progress = StationDeliveryProgress::default();
         for (second, triplet) in packets.chunks_exact(CHANNELS.len()).enumerate() {
+            peer_clock.advance(TRIPLET_ADVANCE)?;
             for packet in triplet {
                 stream.write_all(packet).await?;
             }
@@ -3682,6 +3947,7 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
                 .wait(&observed, (second + 1) * CHANNELS.len())
                 .await?;
         }
+        peer_clock.advance(TRIPLET_ADVANCE)?;
         stream.write_all(&old).await?;
         progress.wait(&observed, count + 1).await?;
         stop.send_replace(true);
@@ -3699,7 +3965,7 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
         &path,
         &context,
         producer()?,
-        Arc::new(SystemClock::new()),
+        clock,
         shutdown,
         eewd::development_regional::RegionalRunOptions {
             working_retirement: true,
@@ -3729,7 +3995,8 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
     assert_eq!(source["unprocessed_accepted_batches"], 0);
     assert_eq!(
         source["processing"]["registered_epochs"],
-        32 * CHANNELS.len()
+        32 * CHANNELS.len(),
+        "{source:#}"
     );
     let rows = fs::read_to_string(journal)?;
     let late = rows
@@ -3992,6 +4259,9 @@ async fn authored_regional_source_run(
     let disjoint_clusters = case == AuthoredSourceCase::DisjointLoss;
     let work_recovery = case == AuthoredSourceCase::WorkRecovery;
     let local_magnitude = case == AuthoredSourceCase::LocalMagnitude;
+    // The opt-in desktop witness verifies 450 transport records and waits for independent
+    // source, prediction, and site owners on the authored monotonic schedule.
+    let capture_wall_millis = if local_magnitude { 120_000 } else { 60_000 };
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -4032,7 +4302,7 @@ async fn authored_regional_source_run(
     replace_profile_limits(
         &path,
         "max_duration_millis = 5000",
-        "max_duration_millis = 60000",
+        &format!("max_duration_millis = {capture_wall_millis}"),
     )?;
     replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 15000")?;
     let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -4093,55 +4363,99 @@ async fn authored_regional_source_run(
     } else {
         None
     };
-    let site_config =
-        if !work_recovery {
-            let site_time =
-                eew_protocol::ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(ORIGIN)?);
-            let mut targets = vec![("authored.target", 34.01)];
-            if disjoint_clusters {
-                targets.push(("authored.healthy", 38.01));
+    let mut desktop_registry = None;
+    let site_config = if !work_recovery {
+        let site_time =
+            eew_protocol::ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(ORIGIN)?);
+        let mut targets = vec![("authored.target", 34.01)];
+        if disjoint_clusters {
+            targets.push(("authored.healthy", 38.01));
+        }
+        targets.push(("authored.outside", 40.0));
+        let sites = if local_magnitude {
+            let mut pinned = eew_backend::site::SiteRegistry::load_local_file(
+                root.path().join("pinned-sites.json"),
+                32,
+            )?;
+            let mut desktop = eew_backend::site::SiteRegistry::load_local_file(
+                root.path().join("desktop-sites.json"),
+                32,
+            )?;
+            let mut sites = Vec::new();
+            for (label, latitude) in targets {
+                let draft = eew_protocol::MonitoredSiteDraft {
+                    label: label.to_owned(),
+                    latitude_degrees: latitude,
+                    longitude_degrees: -118.0,
+                    elevation_metres: None,
+                    horizontal_uncertainty_metres: 100.0,
+                    location_source: eew_protocol::LocationSource::Manual,
+                    location_provider: None,
+                    acquired_utc: site_time,
+                    persistence: eew_protocol::SitePersistencePolicy::LocalFile,
+                    privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                    active: true,
+                    local_decision_profile_id: None,
+                };
+                let configured = pinned.create(draft.clone(), site_time)?;
+                let registered = desktop.create(
+                    eew_protocol::MonitoredSiteDraft {
+                        latitude_degrees: if label == "authored.outside" {
+                            40.01
+                        } else {
+                            latitude
+                        },
+                        ..draft
+                    },
+                    site_time,
+                )?;
+                assert_eq!(configured.site_id, registered.site_id);
+                assert_eq!(configured.revision, registered.revision);
+                assert_eq!(configured == registered, label == "authored.target");
+                sites.push(serde_json::to_value(configured)?);
             }
-            targets.push(("authored.outside", 40.0));
-            let sites: Vec<_> = targets
-            .into_iter()
-            .map(|(id, latitude)| json!({
-                "schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
-                "site_id": id, "revision": 1, "label": id,
-                "latitude_degrees": latitude, "longitude_degrees": -118.0,
-                "horizontal_uncertainty_metres": 100.0, "location_source": "manual",
-                "acquired_utc": site_time, "created_utc": site_time, "updated_utc": site_time,
-                "persistence": "local_file", "privacy": "private_local_exact", "active": true,
-            })).collect();
-            let bytes = serde_json::to_vec(&sites)?;
-            let file = root.path().join("source-sites.json");
-            fs::write(&file, &bytes)?;
-            descriptor["verified_source_sites"] = json!({
-                "path": file, "sha256": format!("{:x}", Sha256::digest(&bytes)),
-            });
-            let policy = serde_json::to_vec(&json!({
-                "site": sites[if disjoint_clusters { 1 } else { 0 }],
-                "evidence_class": "component_only",
-                "policy": {"profiles": [{
-                    "policy_id": "authored conditional policy",
-                    "policy_class": "human",
-                    "measure": "pga",
-                    "rule": {"kind": "conditional_source", "exceedance_threshold_si": 0.1,
-                        "minimum_nominal_lead_s": 0.25,
-                        "velocity_model": source_config["source"]["fitting"]["model"]},
-                    "levels": [{"ordinal": 1, "issue_score": 0.4, "retain_score": 0.2}],
-                    "maximum_lease_nanos": 4_000_000_000_u64,
-                }]}
-            }))?;
-            let policy_path = root.path().join("conditional-source-policy.json");
-            fs::write(&policy_path, &policy)?;
-            descriptor["verified_conditional_source_policy"] = json!({
-                "path": policy_path, "sha256": format!("{:x}", Sha256::digest(&policy)),
-                "authority": "authored.regional.conditional.policy",
-            });
-            Some(bytes)
+            desktop_registry = Some(desktop);
+            sites
         } else {
-            None
+            targets.into_iter().map(|(id, latitude)| json!({
+                    "schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
+                    "site_id": id, "revision": 1, "label": id,
+                    "latitude_degrees": latitude, "longitude_degrees": -118.0,
+                    "horizontal_uncertainty_metres": 100.0, "location_source": "manual",
+                    "acquired_utc": site_time, "created_utc": site_time, "updated_utc": site_time,
+                    "persistence": "local_file", "privacy": "private_local_exact", "active": true,
+                })).collect()
         };
+        let bytes = serde_json::to_vec(&sites)?;
+        let file = root.path().join("source-sites.json");
+        fs::write(&file, &bytes)?;
+        descriptor["verified_source_sites"] = json!({
+            "path": file, "sha256": format!("{:x}", Sha256::digest(&bytes)),
+        });
+        let policy = serde_json::to_vec(&json!({
+            "site": sites[if disjoint_clusters { 1 } else { 0 }],
+            "evidence_class": "component_only",
+            "policy": {"profiles": [{
+                "policy_id": "authored conditional policy",
+                "policy_class": "human",
+                "measure": "pga",
+                "rule": {"kind": "conditional_source", "exceedance_threshold_si": 0.1,
+                    "minimum_nominal_lead_s": 0.25,
+                    "velocity_model": source_config["source"]["fitting"]["model"]},
+                "levels": [{"ordinal": 1, "issue_score": 0.4, "retain_score": 0.2}],
+                "maximum_lease_nanos": 4_000_000_000_u64,
+            }]}
+        }))?;
+        let policy_path = root.path().join("conditional-source-policy.json");
+        fs::write(&policy_path, &policy)?;
+        descriptor["verified_conditional_source_policy"] = json!({
+            "path": policy_path, "sha256": format!("{:x}", Sha256::digest(&policy)),
+            "authority": "authored.regional.conditional.policy",
+        });
+        Some(bytes)
+    } else {
+        None
+    };
     fs::write(&path, serde_json::to_vec(&descriptor)?)?;
     let clock = Arc::new(ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
@@ -4156,6 +4470,7 @@ async fn authored_regional_source_run(
     let input_a = frames(first, SECONDS)?;
     let input_b = frames(second, SECONDS)?;
     let (stop, shutdown) = watch::channel(false);
+    let (view_checked, wait_for_view) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let (accepted_a, accepted_b) = tokio::try_join!(a.accept(), b.accept())?;
         let (mut stream_a, _) = accepted_a;
@@ -4199,6 +4514,9 @@ async fn authored_regional_source_run(
             stop.send_replace(true);
             return Ok::<_, PeerError>(());
         }
+        if local_magnitude {
+            tokio::time::timeout(Duration::from_secs(12), wait_for_view).await??;
+        }
         peer_clock
             .advance(PACKET_BATCH_STEP)
             .map_err(|error| error.to_string())?;
@@ -4223,19 +4541,141 @@ async fn authored_regional_source_run(
         Ok::<_, PeerError>(())
     });
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
-    let result = eewd::development_regional::run_with_options(
-        &path,
-        &context,
-        producer()?,
-        clock,
-        shutdown,
-        eewd::development_regional::RegionalRunOptions {
-            working_retirement: true,
-            station_motion: local_magnitude,
-            ..Default::default()
-        },
-    )
-    .await?;
+    let (request, ready) = if local_magnitude {
+        let (request, ready) = eewd::development_regional::StationViewRequest::new(
+            eew_ingest::SeedLinkStationKey::new("XF", stations[0])?,
+        );
+        let (request, source_ready) = request.with_regional_source();
+        (Some(request), Some((ready, source_ready)))
+    } else {
+        (None, None)
+    };
+    let is_prediction = |product: &ProductEnvelope| {
+        product.product_kind == ProductKind::GroundMotionGrid
+            && product.payload_schema_version == eew_products::source_prediction::FIELD_SCHEMA
+    };
+    let is_site_arrival = |product: &ProductEnvelope| {
+        product.product_kind == ProductKind::SiteImpact
+            && product.payload_schema_version == eew_products::site_arrival::SCHEMA
+    };
+    let is_source = |product: &ProductEnvelope| {
+        matches!(
+            product.product_kind,
+            ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
+        ) || is_prediction(product)
+    };
+    let (run_finished, finished) = watch::channel(false);
+    let observe = async {
+        let Some((ready, source_ready)) = ready else {
+            return Ok::<_, Box<dyn Error>>(None);
+        };
+        let receiver = ready.await?;
+        let registry = desktop_registry
+            .take()
+            .ok_or("missing authored site registry")?;
+        let mut service = station_view::backend(
+            clock.clone(),
+            receiver,
+            eew_backend::waveform::LiveWaveformHistory::default(),
+            Some(registry),
+        )?;
+        assert_eq!(service.site_registry().sites().len(), 2);
+        let target = service
+            .site_registry()
+            .sites()
+            .into_iter()
+            .find(|site| site.label == "authored.target")
+            .ok_or("matching desktop site")?
+            .clone();
+        source_ready
+            .await?
+            .ok_or("configured regional source view")?
+            .attach(&mut service)?;
+        let presented = tokio::time::timeout(Duration::from_millis(capture_wall_millis), async {
+            loop {
+                service.drive_lifecycle()?;
+                let snapshot = service.snapshot();
+                let products = snapshot
+                    .products
+                    .into_iter()
+                    .filter(|product| is_source(product) || is_site_arrival(product))
+                    .filter(|product| product.lifecycle.is_current())
+                    .collect::<Vec<_>>();
+                let site_refs = products.iter().filter(|product| is_site_arrival(product));
+                assert!(site_refs.clone().all(|product| {
+                    product.payload["site_id"] == target.site_id.as_str()
+                        && product.payload["site_revision"] == target.revision.get()
+                }));
+                let matched_site = site_refs.clone().any(|product| {
+                    product.payload["sources"]
+                        .as_array()
+                        .is_some_and(|sources| {
+                            sources.iter().any(|source| !source["values"].is_null())
+                        })
+                });
+                if matched_site
+                    && products.iter().any(|product| {
+                        product.product_kind == ProductKind::SourceRevision
+                            && product.payload["magnitude"]["value"].is_number()
+                            && products.iter().any(|field| {
+                                is_prediction(field)
+                                    && field.payload["source"] == product.payload
+                                    && field.payload["cells"].as_array().is_some_and(|cells| {
+                                        !cells.is_empty()
+                                            && cells.iter().all(|cell| cell["prediction"].is_null())
+                                            && cells.iter().any(|cell| {
+                                                cell["unavailable_reason"]
+                                                    == "incompatible_magnitude"
+                                            })
+                                    })
+                            })
+                    })
+                    && [ProductKind::EventHypothesis, ProductKind::ArrivalField]
+                        .iter()
+                        .all(|kind| products.iter().any(|product| product.product_kind == *kind))
+                {
+                    return Ok::<_, eew_backend::BackendError>(products);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        view_checked
+            .send(())
+            .map_err(|()| "regional source test peer already ended")?;
+        // The service owner continues polling while the peer loss and sealed
+        // terminal cuts are in flight, even after the active display proof.
+        while !*finished.borrow() {
+            service.drive_lifecycle()?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(Some((service, presented)))
+    };
+    let run_producer = producer()?;
+    let run = async {
+        let result = eewd::development_regional::run_with_admission(
+            &path,
+            &context,
+            run_producer,
+            clock.clone(),
+            shutdown,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                station_motion: local_magnitude,
+                ..Default::default()
+            },
+            eewd::development_regional::RegionalRunAdmission {
+                station_view: request,
+                ..Default::default()
+            },
+        )
+        .await;
+        run_finished.send_replace(true);
+        result
+    };
+    let (result, presentation) = tokio::join!(run, observe);
+    let presentation = presentation?;
+    let result = result?;
     peer.await?.map_err(|error| error.to_string())?;
     assert_eq!(result["status"], "stopped", "{result:#}");
     let source = &result["verified_source"];
@@ -4298,7 +4738,117 @@ async fn authored_regional_source_run(
         "{source:#}"
     );
     let station = fs::read_to_string(station_journal)?;
+    if let Some((mut service, presented)) = presentation {
+        let forecast_rows = journal_rows(
+            &root.path().join("runs/a/regional-source-prediction.jsonl"),
+            &source["predictions"]["journal"],
+            Some(8 * 1024 * 1024),
+        )?;
+        let site_rows = journal_rows(
+            &root.path().join("runs/a/regional-site-arrivals.jsonl"),
+            &source["site_references"]["journal"],
+            Some(8 * 1024 * 1024),
+        )?;
+        for product in presented {
+            let original = serde_json::to_value(&product)?;
+            let owner = if is_prediction(&product) {
+                &forecast_rows
+            } else if is_site_arrival(&product) {
+                &site_rows
+            } else {
+                &rows
+            };
+            assert!(
+                owner
+                    .iter()
+                    .filter_map(|row| row["products"].as_array())
+                    .any(|batch| batch.contains(&original)),
+                "original regional product missing from admitted journal: {}",
+                product.product_id.as_str()
+            );
+        }
+        let mut epoch = service.snapshot().stream_epoch;
+        let snapshot = loop {
+            let delta = service.drive_lifecycle()?;
+            let snapshot = service.snapshot();
+            // A coherent epoch replacement also returns no delta. The
+            // independent site owner may still have its sealed terminal queued.
+            if delta.is_none() && snapshot.stream_epoch == epoch {
+                break snapshot;
+            }
+            epoch = snapshot.stream_epoch;
+        };
+        let terminal_site: Vec<_> = snapshot
+            .products
+            .iter()
+            .filter(|product| is_site_arrival(product))
+            .collect();
+        let [terminal] = terminal_site.as_slice() else {
+            return Err(
+                "one pinned desktop site reference should remain as terminal evidence".into(),
+            );
+        };
+        assert_eq!(terminal.lifecycle, eew_protocol::Lifecycle::Expired);
+        assert_eq!(terminal.payload["sources"], json!([]));
+        let terminal = serde_json::to_value(terminal)?;
+        assert!(
+            site_rows
+                .iter()
+                .filter_map(|row| row["products"].as_array())
+                .any(|batch| batch.contains(&terminal))
+        );
+        assert!(
+            snapshot
+                .products
+                .iter()
+                .filter(|product| is_source(product))
+                .all(|product| !product.lifecycle.is_current())
+        );
+        let is_observation = |product: &ProductEnvelope| {
+            matches!(
+                product.product_kind,
+                ProductKind::DetectionObservation | ProductKind::PhasePick
+            )
+        };
+        let selected_originals: BTreeMap<_, _> = station
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|row| row["station"] == stations[0])
+            .flat_map(|mut row| {
+                row["products"]
+                    .take()
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .map(serde_json::from_value::<ProductEnvelope>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(is_observation)
+            .map(|product| (product.product_id.clone(), product))
+            .collect();
+        let displayed: BTreeMap<_, _> = snapshot
+            .products
+            .into_iter()
+            .filter(is_observation)
+            .map(|product| (product.product_id.clone(), product))
+            .collect();
+        assert!(
+            selected_originals
+                .values()
+                .any(|p| p.product_kind == ProductKind::PhasePick)
+        );
+        assert!(
+            selected_originals
+                .values()
+                .any(|p| p.product_kind == ProductKind::DetectionObservation)
+        );
+        assert_eq!(displayed, selected_originals);
+    }
     let magnitude = if local_magnitude {
+        verify_original_source_archive(&root.path().join("runs/a"), &rows)?;
         Some(verify_admitted_magnitude_waveforms(&station, &rows)?)
     } else {
         None
@@ -4451,7 +5001,7 @@ async fn authored_regional_source_run(
             )
         })
         .transpose()?;
-    let policy_evidence = verify_conditional_policy_trajectory(root.path(), source)?;
+    let policy_evidence = verify_conditional_policy_trajectory(root.path(), source, &rows)?;
     println!(
         "{}",
         json!({
@@ -4477,11 +5027,52 @@ async fn authored_regional_source_run(
 fn verify_conditional_policy_trajectory(
     root: &Path,
     source: &Value,
+    source_rows: &[Value],
 ) -> Result<Value, Box<dyn Error>> {
+    use eew_backend::lifecycle::BackendLifecycle;
+    use eew_core::{EventLifecycleLedgerHead, EventLifecycleRecord};
+    use eew_domain::ContentHash;
     use eew_protocol::ProductEnvelope;
     use std::collections::BTreeMap;
 
     let run = root.join("runs/a");
+    let anchor = &source["processing"]["registered_event_ledger"];
+    let event_root = run.join(
+        anchor["directory"]
+            .as_str()
+            .ok_or("event ledger directory")?,
+    );
+    let registration = ContentHash::from_hex(
+        anchor["registration_sha256"]
+            .as_str()
+            .ok_or("event registration")?,
+    )?;
+    let head = EventLifecycleLedgerHead {
+        sequence: anchor["acknowledged_sequence"]
+            .as_u64()
+            .ok_or("event head sequence")?,
+        commit_sha256: ContentHash::from_hex(
+            anchor["acknowledged_commit_sha256"]
+                .as_str()
+                .ok_or("event head hash")?,
+        )?,
+    };
+    let snapshot = BackendLifecycle::read_snapshot(&event_root, registration, head)?;
+    assert!(!snapshot.has_retained_unacknowledged_tail());
+    assert_eq!(snapshot.ledger().head(), head);
+    let mut ledger_events = BTreeMap::new();
+    for sequence in 1..=head.sequence {
+        let commit: Value = serde_json::from_slice(&fs::read(
+            event_root
+                .join("ledger")
+                .join(format!("commit-{sequence:020}.json")),
+        )?)?;
+        for record in
+            serde_json::from_value::<Vec<EventLifecycleRecord>>(commit["revisions"].clone())?
+        {
+            assert!(ledger_events.insert(record.identity, record).is_none());
+        }
+    }
     let status = &source["conditional_policy"];
     assert_eq!(status["journal_terminal_state"], "closed");
     assert!(status["failure"].is_null(), "{status:#}");
@@ -4523,6 +5114,18 @@ fn verify_conditional_policy_trajectory(
             }
         }
     }
+    let mut original_events = BTreeMap::new();
+    for (index, row) in source_rows.iter().enumerate() {
+        for raw in row["products"].as_array().into_iter().flatten() {
+            let product: ProductEnvelope = serde_json::from_value(raw.clone())?;
+            let pin = eewd::source_event::envelope_pin(&product)?;
+            original_events.insert(pin.sha256.ok_or("event digest")?, (index, product));
+        }
+    }
+    assert_eq!(
+        source["predictions"]["processing"]["unmatched_event_revisions"],
+        0
+    );
     let mut paired = 0_u64;
     let mut magnitude_refusals = 0;
     for row in policy_rows {
@@ -4540,6 +5143,29 @@ fn verify_conditional_policy_trajectory(
             let source_digest = content["source_envelope_sha256"]
                 .as_str()
                 .ok_or("source hash")?;
+            let [_, _, source_pin, hypothesis_pin] = product.lineage.as_slice() else {
+                return Err("conditional assessment is missing event emission pins".into());
+            };
+            let source_hash = source_pin.sha256.ok_or("missing original source pin")?;
+            let hypothesis_hash = hypothesis_pin
+                .sha256
+                .ok_or("missing original hypothesis pin")?;
+            let (source_index, source_original) = &original_events[&source_hash];
+            let (hypothesis_index, hypothesis_original) = &original_events[&hypothesis_hash];
+            assert_eq!(source_hash.to_hex(), source_digest);
+            assert_eq!(source_index, hypothesis_index);
+            assert_eq!(
+                *source_pin,
+                eewd::source_event::envelope_pin(source_original)?
+            );
+            assert_eq!(
+                *hypothesis_pin,
+                eewd::source_event::envelope_pin(hypothesis_original)?
+            );
+            let event = eewd::source_event::match_revision(source_original, hypothesis_original)?;
+            let original: EventLifecycleRecord =
+                serde_json::from_value(hypothesis_original.payload["event_lifecycle"].clone())?;
+            assert_eq!(ledger_events.get(&event), Some(&original));
             assert_eq!(field.payload["measure"]["measure"], "pga");
             assert!(
                 arrival.payload["sources"]
@@ -4564,8 +5190,86 @@ fn verify_conditional_policy_trajectory(
     assert_eq!(status["processing"]["paired_assessments"], paired);
     Ok(
         json!({"paired_assessments": paired, "magnitude_refusals_with_lead": magnitude_refusals,
-        "scored_assessments": 0}),
+        "scored_assessments": 0, "registered_event_revision_matches": paired,
+        "acknowledged_event_commits":head.sequence}),
     )
+}
+
+fn verify_original_source_archive(run: &Path, rows: &[Value]) -> Result<(), Box<dyn Error>> {
+    use eew_domain::{ContentHash, MonotonicTimestamp};
+    use eewd::development_regional::inspect_regional_event_archive;
+
+    let result = run.join("result.json");
+    let terminal = run.join("regional-source.journal/finalization.jsonl");
+    let result_bytes = fs::read(&result)?;
+    let terminal_bytes = fs::read(&terminal)?;
+    let result_pin = ContentHash::from_bytes(Sha256::digest(&result_bytes).into());
+    let terminal_pin = ContentHash::from_bytes(Sha256::digest(&terminal_bytes).into());
+    let mut positions = [None; 2];
+    for (ordinal, row) in rows.iter().enumerate() {
+        let Some(products) = row["products"].as_array() else {
+            continue;
+        };
+        let has = |kind, lifecycle| {
+            products
+                .iter()
+                .any(|p| p["product_kind"] == kind && p["lifecycle"] == lifecycle)
+        };
+        let arrivals = |lifecycle| {
+            ["P", "S"].iter().all(|phase| {
+                products.iter().any(|p| {
+                    p["product_kind"] == "arrival_field"
+                        && p["lifecycle"] == lifecycle
+                        && p["payload"]["phase"] == *phase
+                })
+            })
+        };
+        if has("event_hypothesis", "active")
+            && arrivals("active")
+            && products.iter().any(|p| {
+                p["payload_schema_version"] == eew_backend::source::live::SOURCE_MAGNITUDE_SCHEMA
+                    && p["payload"]["estimate"]["value"].is_number()
+            })
+        {
+            positions[0] = Some((ordinal, row));
+        }
+        if has("event_hypothesis", "cancelled")
+            && has("source_revision", "cancelled")
+            && arrivals("cancelled")
+            && row["withdrawal_trigger"] == "selected_station_generation_changed"
+        {
+            positions[1] = Some((ordinal, row));
+        }
+    }
+    for position in positions {
+        let (ordinal, original) = position.ok_or("original source or loss row is missing")?;
+        let processing = original["processing_clock"]["monotonic"]
+            .as_u64()
+            .ok_or("original source clock")?;
+        let cut = inspect_regional_event_archive(
+            &result,
+            result_pin,
+            terminal_pin,
+            MonotonicTimestamp::from_nanos(processing),
+            Some(u64::try_from(ordinal)?),
+        )?;
+        assert_eq!(cut["recorded_source_cut"], *original);
+        assert_eq!(cut["warning_capability"], false);
+    }
+    let bad_pin = ContentHash::from_bytes([0; 32]);
+    let Err(refusal) = inspect_regional_event_archive(
+        &result,
+        result_pin,
+        bad_pin,
+        MonotonicTimestamp::from_nanos(0),
+        None,
+    ) else {
+        return Err("regional source finalization accepted a wrong pin".into());
+    };
+    assert!(refusal.to_string().contains("terminal SHA-256 mismatch"));
+    assert_eq!(fs::read(result)?, result_bytes);
+    assert_eq!(fs::read(terminal)?, terminal_bytes);
+    Ok(())
 }
 
 fn verify_admitted_magnitude_waveforms(
@@ -4861,6 +5565,7 @@ fn verify_site_arrival_trajectory(
     use eew_protocol::{Lifecycle, ProductEnvelope, ProductKind};
     use std::collections::BTreeMap;
 
+    let sites: Vec<eew_protocol::MonitoredSite> = serde_json::from_slice(config)?;
     let reference = &source["site_references"];
     assert_eq!(reference["journal_terminal_state"], "closed");
     assert!(reference["failure"].is_null(), "{reference:#}");
@@ -4940,7 +5645,13 @@ fn verify_site_arrival_trajectory(
                 terminal += 1;
                 continue;
             }
-            let site = payload["site_id"].as_str().ok_or("site identity")?;
+            let site_id = payload["site_id"].as_str().ok_or("site identity")?;
+            let pinned = sites
+                .iter()
+                .find(|site| site.site_id.as_str() == site_id)
+                .ok_or("site references must name a pinned target")?;
+            assert_eq!(payload["site_revision"], pinned.revision.get());
+            let site = pinned.label.as_str();
             let tracks = payload["sources"]
                 .as_array()
                 .ok_or("regional arrival references")?;
@@ -6135,18 +6846,9 @@ async fn verify_closed_grant_restart(
         resumed["predecessor"]["old_monotonic_clock_restored"],
         false
     );
+    let rows = verified_cold_journal(&root.join("runs/cold-grant-a"), &resumed)?;
     for station in resumed["stations"].as_array().ok_or("stations")? {
-        assert_eq!(station["runtime"]["working_state"]["restored_frontiers"], 1);
-        assert_eq!(
-            station["runtime"]["working_state"]["late_or_duplicate_inputs_withheld"],
-            3
-        );
-        let rotating = station["selected_connection"] == "a";
-        assert_eq!(
-            station["counters"]["processed_records"],
-            if rotating { 9 } else { 6 }
-        );
-        assert_eq!(station["runtime"]["processing"]["frames_consumed"], 1);
+        verify_cold_grant_station_windows(station, &rows)?;
     }
     let final_raw = root
         .join("runs/cold-grant-a-successor/raw")
@@ -6166,6 +6868,215 @@ async fn verify_closed_grant_restart(
     );
     assert_eq!(recorded.canonicalize()?, final_raw);
     Ok(())
+}
+
+fn verify_cold_grant_station_windows(
+    station: &Value,
+    rows: &[Value],
+) -> Result<(), Box<dyn Error>> {
+    let name = station["station"].as_str().ok_or("cold station identity")?;
+    let (connection, old_second, seconds): (&str, u8, &[u8]) = if name == STATIONS[0] {
+        ("a", 4, &[4, 7, 8])
+    } else {
+        assert_eq!(name, STATIONS[1]);
+        ("b", 1, &[1, 7])
+    };
+    assert_eq!(station["selected_connection"], connection);
+    let previous_frontier = cold_fixture_sample_start(old_second)?;
+    let belongs = |row: &Value| row["network"] == "XF" && row["station"] == name;
+    let restored = rows
+        .iter()
+        .find(|row| row["record_type"] == "closed_progress_restored" && belongs(row))
+        .ok_or("cold station restored frontier")?;
+    let [prior] = restored["closed_progress"]
+        .as_array()
+        .ok_or("restored progress")?
+        .as_slice()
+    else {
+        return Err("expected one restored instrument frontier".into());
+    };
+    assert_eq!(prior["finalized_through_start_utc"], previous_frontier);
+
+    let working = &station["runtime"]["working_state"];
+    assert_eq!(working["restored_frontiers"], 1);
+    let delivery_rows = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row["record_type"] == "station_delivery" && belongs(row))
+        .collect::<Vec<_>>();
+    let expected_deliveries = seconds.len() * CHANNELS.len();
+    assert_eq!(
+        station["counters"]["processed_records"],
+        expected_deliveries
+    );
+    assert_eq!(delivery_rows.len(), expected_deliveries);
+    let mut late = 0;
+    for (window, (&second, cohort)) in seconds
+        .iter()
+        .zip(delivery_rows.chunks_exact(CHANNELS.len()))
+        .enumerate()
+    {
+        for (_, record) in cohort {
+            assert_eq!(record["connection"], connection);
+            assert_eq!(record["generation"], u64::from(window == 2));
+        }
+        late += verify_cold_window_records(
+            name,
+            second,
+            window * CHANNELS.len() + 1,
+            cohort,
+            (window == 0).then_some(previous_frontier),
+        )?;
+    }
+    assert_eq!(working["late_or_duplicate_inputs_withheld"], late);
+    let resets = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row["record_type"] == "station_reset" && belongs(row))
+        .collect::<Vec<_>>();
+    let frames_before_fence = if connection == "a" {
+        let [(reset_index, reset)] = resets.as_slice() else {
+            return Err("expected exactly one rotating station generation reset".into());
+        };
+        assert_eq!(reset["generation"], 1);
+        assert!(
+            delivery_rows[..6]
+                .iter()
+                .all(|(index, _)| index < reset_index)
+        );
+        assert!(
+            delivery_rows[6..]
+                .iter()
+                .all(|(index, _)| index > reset_index)
+        );
+        let [cut] = reset["closed_progress_snapshot"]
+            .as_array()
+            .ok_or("reset snapshot")?
+            .as_slice()
+        else {
+            return Err("expected one rotating station at its reset".into());
+        };
+        let [closed] = cut["working_state"]["closed_progress"]
+            .as_array()
+            .ok_or("reset frontier")?
+            .as_slice()
+        else {
+            return Err("expected one group at the rotating station reset".into());
+        };
+        assert_eq!(closed["group"], prior["group"]);
+        let finalized = closed["finalized_through_start_utc"]
+            .as_i64()
+            .ok_or("reset sample frontier")?;
+        let finalized_fresh = finalized == cold_fixture_sample_start(7)?;
+        let frames = u64::from(finalized_fresh);
+        if finalized_fresh {
+            assert_eq!(cut["working_state"]["discarded_pending_records"], 0);
+        } else {
+            assert_eq!(finalized, previous_frontier);
+            assert_eq!(
+                cut["working_state"]["discarded_pending_records"],
+                CHANNELS.len()
+            );
+        }
+        assert_eq!(cut["processing"]["frames_consumed"], frames);
+        frames
+    } else {
+        assert!(resets.is_empty());
+        0
+    };
+    let [finalized] = working["closed_progress"]
+        .as_array()
+        .ok_or("final instrument frontier")?
+        .as_slice()
+    else {
+        return Err("expected exactly one final instrument frontier".into());
+    };
+    assert_eq!(finalized["group"], prior["group"]);
+    assert_eq!(
+        finalized["finalized_through_start_utc"],
+        cold_fixture_sample_start(if connection == "a" { 8 } else { 7 })?
+    );
+    assert_eq!(
+        station["runtime"]["processing"]["frames_consumed"],
+        frames_before_fence + 1
+    );
+    Ok(())
+}
+
+fn verified_cold_journal(root: &Path, result: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
+    let journal = fs::read(root.join("regional.jsonl"))?;
+    assert_eq!(
+        result["journal"]["sha256"],
+        format!("{:x}", Sha256::digest(&journal))
+    );
+    let rows = std::str::from_utf8(&journal)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(result["journal"]["lines_written"], rows.len());
+    Ok(rows)
+}
+
+fn cold_fixture_sample_start(second: u8) -> Result<i64, Box<dyn Error>> {
+    let origin = eew_protocol::ProtocolTimestamp::parse("2017-01-10T00:00:00Z")?.unix_nanos();
+    Ok(origin + i64::from(second) * 1_000_000_000)
+}
+
+fn verify_cold_window_records(
+    station: &str,
+    second: u8,
+    first_sequence: usize,
+    records: &[(usize, &Value)],
+    restored_frontier: Option<i64>,
+) -> Result<usize, Box<dyn Error>> {
+    use eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS;
+
+    assert_eq!(records.len(), CHANNELS.len());
+    let first_admission = records[0].1["assembly_started_at"]["monotonic"]
+        .as_u64()
+        .ok_or("first cold-window assembly clock")?;
+    let deadline = first_admission
+        .checked_add(DEFAULT_COMPONENT_REORDER_WINDOW_NANOS)
+        .ok_or("cold-window deadline overflow")?;
+    let sample_start = cold_fixture_sample_start(second)?;
+    let mut late = 0;
+    for (axis, (channel, (_, record))) in CHANNELS.iter().zip(records).enumerate() {
+        let sequence = u64::try_from(first_sequence + axis)?;
+        assert_eq!(record["normalization"]["transport_sequence"], sequence);
+        assert_eq!(
+            record["capture"]["payload_sha256"],
+            format!(
+                "{:x}",
+                Sha256::digest(frame(station, channel, second, sequence, 0)?)
+            )
+        );
+        let input = &record["input_observation"];
+        assert_eq!(input["capture_record_id"], record["capture"]["record_id"]);
+        assert_eq!(input["record_start_utc"], sample_start);
+        let disposition = &input["disposition"];
+        if let Some(frontier) = restored_frontier {
+            assert!(sample_start <= frontier);
+            assert_eq!(disposition["disposition"], "late");
+            assert_eq!(disposition["finalized_through_start_utc"], frontier);
+            late += 1;
+        } else {
+            let admitted = record["assembly_started_at"]["monotonic"]
+                .as_u64()
+                .ok_or("cold-window assembly clock")?;
+            if disposition["disposition"] == "late" {
+                assert!(
+                    axis > 0 && admitted >= deadline,
+                    "{station}/{second}/{channel}"
+                );
+                assert_eq!(disposition["finalized_through_start_utc"], sample_start);
+                late += 1;
+            } else {
+                assert_eq!(disposition["disposition"], "accepted_pending");
+                assert!(admitted < deadline, "{station}/{second}/{channel}");
+            }
+        }
+    }
+    Ok(late)
 }
 
 #[tokio::test]
@@ -6754,7 +7665,22 @@ async fn run_daemon_case(
     let b = TcpListener::bind("127.0.0.1:0").await?;
     let path = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
     if let Some(maximum_cell_comparisons) = direct_comparisons {
+        // This case exercises projection pressure after verified transport and
+        // complete station input. Let the authored record and comparison caps,
+        // not fixture thread or storage scheduling, determine those cuts.
+        replace_profile_limits(
+            &path,
+            "max_duration_millis = 5000",
+            "max_duration_millis = 20000",
+        )?;
         let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let triplets = STATIONS
+            .map(|station| ["Z", "N", "E"].map(|axis| format!("FDSN:XF_{station}_00_H_H_{axis}")));
+        descriptor["verified_station_assembly"] = json!({
+            "maximum_wait_nanos": 2_000_000_000_u64,
+            "release": "complete_triplet_or_deadline",
+            "triplets": triplets,
+        });
         let original = root.path().join("original-nowcast.json");
         let bytes = serde_json::to_vec(&json!({
             "grid": {"grid_id":"authored-live-nowcast","crs":"EPSG:4326","rows":3,"columns":3,
@@ -7006,7 +7932,10 @@ async fn run_daemon_case(
         assert_eq!(configured_source["refused_batches"], 0);
         assert_eq!(configured_source["unprocessed_accepted_batches"], 0);
         // Only the unaffected connection still has current receiver epochs.
-        assert_eq!(configured_source["processing"]["registered_epochs"], 9);
+        assert_eq!(
+            configured_source["processing"]["registered_epochs"], 9,
+            "{configured_source:#}"
+        );
         assert_eq!(configured_source["processing"]["source"]["births"], 0);
         assert!(
             root.path()

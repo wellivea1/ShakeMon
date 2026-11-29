@@ -137,6 +137,35 @@ check that a change did or did not alter the vector.
 Open `build/viewer.html` directly in a browser. It has the scenario inlined and
 makes no network requests of any kind.
 
+To reproduce the local research package, use uv 0.11.17 and the pinned Python
+with the build requirements already cached. Set `SOURCE_DATE_EPOCH` to the same
+source timestamp for each build.
+
+```bash
+export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+uv build --offline --no-python-downloads --python 3.14.7 --out-dir build/dist
+```
+
+uv builds the wheel from the source distribution. The isolated builder and
+its Python 3.12+ dependencies have exact versions in `pyproject.toml`.
+
+For a hash-checked build, place the six original build wheels in a local
+wheelhouse. Keep the same `SOURCE_DATE_EPOCH` and run:
+
+```bash
+uv build --offline --no-python-downloads --python 3.14.7 \
+  --no-cache --no-index --find-links "/path/to/wheelhouse" \
+  --build-constraints build-constraints.txt --require-hashes --out-dir build/dist
+```
+
+uv reads and verifies the original wheel bytes against
+[build constraints](build-constraints.txt). Distribution review remains a
+separate release step.
+
+The source distribution and wheel carry the project [license](LICENSE) and
+[notice](NOTICE). Keep these copies byte-identical with the root `LICENSE` and
+`NOTICE` when editing the repository. Dependencies retain their own licenses.
+
 The separately invoked EXP-0008 Gate-A Stage-2 tool has an exact optional
 environment and is not installed by the default package profile:
 
@@ -394,7 +423,8 @@ uncertain lead sign, and a missing presentation. Run them with
 ### Reference quality checks
 
 The automated reference-quality environment pins CPython 3.14.7 in
-`.python-version`, uv 0.11.17 in CI, and every package artifact in `uv.lock`.
+`.python-version`, uv 0.11.17 in CI, and the runtime and development dependency
+artifacts in `uv.lock`.
 Populate that exact environment once while network access is available:
 
 ```bash

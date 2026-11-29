@@ -4,7 +4,10 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::ensure;
 use anyhow::{Context, Result};
-use eew_backend::{BackendError, live_station::nowcast::Publisher};
+use eew_backend::{
+    BackendError,
+    live_station::nowcast::{Publisher, RegionalNowcastSender},
+};
 use eew_core::{Clock, ClockReading};
 use eew_domain::{ContentHash, MonotonicTimestamp};
 use eew_protocol::{OpaqueId, ProducerIdentity, ProductEnvelope, ProductKind, Sha256Hex};
@@ -94,6 +97,7 @@ pub(super) fn start(
     clock: Arc<AuthorityClock>,
     projection_interval: Option<u64>,
     policy: Option<Arc<observed_policy::Inbox>>,
+    nowcast_ready: Option<super::station_view::NowcastReady>,
 ) -> Result<Run> {
     let run_id = ContentHash::from_bytes(
         Sha256::digest(serde_json::to_vec(&(
@@ -122,12 +126,19 @@ pub(super) fn start(
         selection.maximum_cell_comparisons,
     )?;
     header["configuration_sha256"] = json!(publisher.summary.configuration_sha256);
-    Run::start(
+    let (view, ready) = if let Some(ready) = nowcast_ready {
+        let (sender, receiver) = publisher.regional_publication_channel()?;
+        (Some(sender), Some((ready, receiver)))
+    } else {
+        (None, None)
+    };
+    let run = Run::start(
         root,
         storage,
         Motion {
             publisher,
             policy,
+            view,
             input_cut: None,
             reprojection_at: None,
         },
@@ -135,12 +146,17 @@ pub(super) fn start(
         clock,
         header,
         projection_interval.map(Duration::from_millis),
-    )
+    )?;
+    if let Some((ready, receiver)) = ready {
+        ready.send(Some(receiver)).unwrap_or(());
+    }
+    Ok(run)
 }
 
 pub(super) struct Motion {
     publisher: Publisher,
     policy: Option<Arc<observed_policy::Inbox>>,
+    view: Option<RegionalNowcastSender>,
     input_cut: Option<derived::GridInputCut>,
     reprojection_at: Option<MonotonicTimestamp>,
 }
@@ -285,6 +301,19 @@ impl derived::Track for Motion {
             policy.offer(heads.values().cloned().collect());
         }
     }
+
+    fn admitted_batch(&self, products: &[ProductEnvelope]) {
+        if let Some(view) = &self.view
+            && let Err(error) = view.offer_admitted(&self.publisher, products)
+        {
+            tracing::debug!(%error, "regional direct-motion presentation unavailable");
+        }
+    }
+
+    fn terminal_admitted(&self, products: &[ProductEnvelope]) {
+        self.admitted_batch(products);
+    }
+
     fn summary(&self) -> Value {
         json!(&self.publisher.summary)
     }

@@ -28,8 +28,7 @@ impl Selection {
             Self::Enabled(false) => Ok(None),
             Self::Enabled(true) => Ok(Some(self)),
             Self::Configured(config) => {
-                eew_core::ComponentAssemblyConfig::default()
-                    .with_reorder_window_nanos(config.maximum_wait_nanos)?;
+                config.validate_recorded()?;
                 Ok(Some(self))
             }
         }

@@ -52,10 +52,12 @@ const FIXTURE_BYTES: &[u8] = include_bytes!("../../../tests/fixtures/synthetic-t
 const FIXTURE_UTC_NANOS: i64 = 1_800_000_000_000_000_000;
 const FIXTURE_MONOTONIC_NANOS: u64 = 123_456_789;
 
+mod agency_event;
 mod capture_grant;
 mod decision_content;
 mod decision_events;
 mod development_signing;
+mod globalquake_input;
 mod provider_support;
 mod shadow_receiver;
 mod warning_opportunity;
@@ -330,6 +332,18 @@ enum ProviderCommand {
         #[arg(long)]
         run_directory: PathBuf,
     },
+    /// Inspect retrospective agency origin revisions in a retained USGS ComCat GeoJSON detail.
+    AgencyEvent {
+        /// Original USGS FDSN event GeoJSON detail file.
+        #[arg(long)]
+        comcat_detail: PathBuf,
+        /// Local discovery receipt with the original file hash and retrieval provenance.
+        #[arg(long)]
+        discovery_receipt: PathBuf,
+        /// Optional original station list from a specific ShakeMap product in the detail.
+        #[arg(long)]
+        shakemap_stationlist: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -459,6 +473,13 @@ enum WaveformCommand {
 
 #[derive(Debug, Subcommand)]
 enum ReplayCommand {
+    /// Inspect archived GlobalQuake station routing for a SHA-256-pinned historical session.
+    #[command(name = "globalquake-input")]
+    GlobalQuakeInput {
+        /// Local historical replay descriptor.
+        #[arg(long)]
+        session: PathBuf,
+    },
     /// Execute a verified capture replay and optionally persist its canonical ledger.
     Run {
         /// Override the configured capture directory.
@@ -1298,6 +1319,19 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
         Command::Provider {
             command: ProviderCommand::Support { run_directory },
         } => provider_support::run(cli.json, run_directory),
+        Command::Provider {
+            command:
+                ProviderCommand::AgencyEvent {
+                    comcat_detail,
+                    discovery_receipt,
+                    shakemap_stationlist,
+                },
+        } => agency_event::run(
+            cli.json,
+            comcat_detail,
+            discovery_receipt,
+            shakemap_stationlist.as_deref(),
+        ),
         Command::Waveform {
             command:
                 WaveformCommand::Normalize {
@@ -1864,6 +1898,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             })?;
             Ok(CommandStatus::Success)
         }
+        Command::Replay {
+            command: ReplayCommand::GlobalQuakeInput { session },
+        } => globalquake_input::run(cli.json, session),
         Command::Replay {
             command:
                 ReplayCommand::Run {

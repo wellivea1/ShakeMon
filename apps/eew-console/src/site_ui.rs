@@ -503,7 +503,7 @@ pub fn panel(
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
     private_header(ui, state);
-    let outbound = site_list(ui, state, projected, backend.connection.is_current());
+    let outbound = site_list(ui, state, projected, backend.connection.is_current(), None);
     selected_detail(ui, state, projected, backend, now).or(outbound)
 }
 
@@ -517,46 +517,46 @@ pub fn workspace(
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
     private_header(ui, state);
-    if ui.available_width() < 760.0 {
-        let outbound = site_list(ui, state, projected, backend.connection.is_current());
-        return selected_detail(ui, state, projected, backend, now).or(outbound);
+    if ui.available_width() < 720. {
+        let selected = crate::theme::tabs(ui, "site narrow view", &["Locations", "Assessment"]);
+        let destination = ui.make_persistent_id("site narrow view");
+        return egui::ScrollArea::vertical()
+            .id_salt(("compact site content", selected))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if selected == 0 {
+                    site_list(
+                        ui,
+                        state,
+                        projected,
+                        backend.connection.is_current(),
+                        Some(destination),
+                    )
+                } else {
+                    selected_detail(ui, state, projected, backend, now)
+                }
+            })
+            .inner;
     }
-    let height = (ui.clip_rect().bottom() - ui.cursor().top()).max(120.0);
-    let detail_width = (ui.available_width() - 300.0).min(680.0);
     let mut outbound = None;
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(280.0, height),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.set_width(280.0);
-                egui::Frame::new()
-                    .fill(paint(neutral::SURFACE_1))
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("workspace_site_catalogue")
-                            .max_height(height - 24.0)
-                            .show(ui, |ui| {
-                                outbound = site_list(
-                                    ui,
-                                    state,
-                                    projected,
-                                    backend.connection.is_current(),
-                                );
-                            });
-                    });
-            },
-        );
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(detail_width, 0.0),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.set_width(detail_width);
+    egui::SidePanel::left("locations dock")
+        .default_width(230.)
+        .width_range(160.0..=345.)
+        .resizable(true)
+        .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("site choices")
+                .show(ui, |ui| {
+                    outbound =
+                        site_list(ui, state, projected, backend.connection.is_current(), None);
+                });
+        });
+    egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("site assessment")
+            .show(ui, |ui| {
                 outbound = selected_detail(ui, state, projected, backend, now).or(outbound.take());
-            },
-        );
+            });
     });
     outbound
 }
@@ -564,13 +564,13 @@ pub fn workspace(
 fn private_header(ui: &mut Ui, state: &State) {
     heading(ui, "Private monitored sites");
     ui.label(
-        RichText::new("LOCAL EXACT LOCATION — do not include this view in reports")
+        RichText::new("Local exact location · private")
             .size(10.0)
             .color(paint(status::WARN)),
     );
     small(
         ui,
-        "Coordinates remain on the authorized local pipe. Map inspection and drafts are not saved until an explicit action below.",
+        "Drafts are not saved automatically. Open Details for exact coordinates.",
     );
     ui.add_space(6.0);
 
@@ -597,9 +597,10 @@ fn site_list(
     state: &mut State,
     projected: &Projected,
     backend_current: bool,
+    assessment: Option<egui::Id>,
 ) -> Option<Outbound> {
     let mut outbound = None;
-    ui.horizontal(|ui| {
+    ui.vertical(|ui| {
         ui.label(
             RichText::new(format!(
                 "{} saved · {} impact statement(s)",
@@ -609,7 +610,7 @@ fn site_list(
             .size(11.0)
             .color(paint(neutral::TEXT_SECONDARY)),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.horizontal(|ui| {
             if ui
                 .add_enabled(
                     state.editor.is_none() && state.pending.is_none(),
@@ -619,6 +620,9 @@ fn site_list(
                 .clicked()
             {
                 state.editor = Some(Editor::new());
+                if let Some(id) = assessment {
+                    ui.data_mut(|data| data.insert_temp(id, 1usize));
+                }
                 state.delete_confirmation = None;
                 state.notice = None;
             }
@@ -642,6 +646,9 @@ fn site_list(
                 }
             );
             if ui.selectable_label(selected, caption).clicked() && state.pending.is_none() {
+                if let Some(id) = assessment {
+                    ui.data_mut(|data| data.insert_temp(id, 1usize));
+                }
                 let site_id = site.payload.site_id.clone();
                 state.select_site(site_id.clone());
                 if backend_current {
@@ -818,18 +825,19 @@ fn editor(
         },
     );
 
-    ui.label("Label");
+    let field_label = ui.label("Label");
     ui.add(
         egui::TextEdit::singleline(&mut editor.label)
             .char_limit(eew_protocol::MAX_SITE_LABEL_CHARACTERS)
             .hint_text("Private site label"),
-    );
+    )
+    .labelled_by(field_label.id);
 
     let latitude_before = editor.latitude_degrees;
     let longitude_before = editor.longitude_degrees;
     let mut coordinate_changed = false;
     ui.horizontal(|ui| {
-        ui.label("Latitude");
+        let field_label = ui.label("Latitude");
         coordinate_changed |= ui
             .add(
                 egui::DragValue::new(&mut editor.latitude_degrees)
@@ -838,10 +846,11 @@ fn editor(
                     .fixed_decimals(6)
                     .suffix("°"),
             )
+            .labelled_by(field_label.id)
             .changed();
     });
     ui.horizontal(|ui| {
-        ui.label("Longitude");
+        let field_label = ui.label("Longitude");
         coordinate_changed |= ui
             .add(
                 egui::DragValue::new(&mut editor.longitude_degrees)
@@ -850,6 +859,7 @@ fn editor(
                     .fixed_decimals(6)
                     .suffix("°"),
             )
+            .labelled_by(field_label.id)
             .changed();
     });
     editor.reconcile_coordinate_edit(
@@ -890,23 +900,25 @@ fn editor(
     ui.checkbox(&mut editor.elevation_enabled, "Include elevation");
     if editor.elevation_enabled {
         ui.horizontal(|ui| {
-            ui.label("Elevation");
+            let field_label = ui.label("Elevation");
             ui.add(
                 egui::DragValue::new(&mut editor.elevation_metres)
                     .range(eew_protocol::MIN_ELEVATION_METRES..=eew_protocol::MAX_ELEVATION_METRES)
                     .speed(1.0)
                     .suffix(" m"),
-            );
+            )
+            .labelled_by(field_label.id);
         });
     }
     ui.horizontal(|ui| {
-        ui.label("Horizontal uncertainty");
+        let field_label = ui.label("Horizontal uncertainty");
         ui.add(
             egui::DragValue::new(&mut editor.horizontal_uncertainty_metres)
                 .range(0.0..=eew_protocol::MAX_HORIZONTAL_UNCERTAINTY_METRES)
                 .speed(1.0)
                 .suffix(" m"),
-        );
+        )
+        .labelled_by(field_label.id);
     });
     small(
         ui,
@@ -1014,8 +1026,9 @@ fn persistence_label(policy: SitePersistencePolicy) -> &'static str {
 fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(3.0);
     ui.label(
-        RichText::new(text.to_uppercase())
-            .font(FontId::new(11.0, FontFamily::Monospace))
+        RichText::new(text)
+            .strong()
+            .size(14.)
             .color(paint(neutral::TEXT_PRIMARY)),
     );
 }
@@ -1075,7 +1088,7 @@ pub(crate) fn nominal_site_arrivals(
     use eew_products::site_arrival::SiteReferenceClock;
     heading(ui, "Backend conditional nominal P/S references");
     small(ui, eew_products::site_arrival::QUALIFICATION);
-    let references = projected.site_arrivals_for(&site.site_id, site.revision);
+    let references = projected.site_arrivals_for(&site.site_id, site.revision, backend);
     if references.is_empty() {
         exact_field(
             ui,
@@ -1893,7 +1906,7 @@ pub(crate) fn field_references(
     site: &MonitoredSite,
     backend: &BackendView,
 ) {
-    use crate::site_fields;
+    use crate::site_fields::{self, FieldLease};
     ui.add_space(8.0);
     heading(ui, "Published field cells near this coordinate");
     small(
@@ -1929,7 +1942,15 @@ pub(crate) fn field_references(
         ),
     ] {
         if !present {
-            exact_field(ui, kind, "not produced");
+            exact_field(
+                ui,
+                kind,
+                if projected.is_live_shadow() {
+                    "no current field in this backend cut"
+                } else {
+                    "not produced"
+                },
+            );
         }
     }
     for row in rows {
@@ -1984,25 +2005,43 @@ pub(crate) fn field_references(
                 ),
             );
         }
+        if matches!(row.lease, FieldLease::Replay { .. }) {
+            exact_field(
+                ui,
+                "Publication age at reported replay position",
+                &row.publication_age_s
+                    .map_or_else(|| "unknown".to_owned(), |t| format!("{t:.1} s")),
+            );
+        }
         exact_field(
             ui,
-            "Publication age at reported replay position",
-            &row.publication_age_s
-                .map_or_else(|| "unknown".to_owned(), |t| format!("{t:.1} s")),
-        );
-        exact_field(
-            ui,
-            "Oldest contributing sample age",
+            match row.lease {
+                FieldLease::Replay { .. } => "Oldest contributing sample age",
+                FieldLease::Live { .. } => "Oldest contributing sample age at original cut",
+            },
             &row.sample_age_s.map_or_else(
                 || "not available / not an observed sample".to_owned(),
                 |t| format!("{t:.1} s"),
             ),
         );
-        exact_field(
-            ui,
-            "Published / lease expiry replay seconds",
-            &format!("{:.1} / {:.1}", row.published_replay_s, row.expiry_replay_s),
-        );
+        match row.lease {
+            FieldLease::Replay {
+                published_s,
+                expiry_s,
+            } => exact_field(
+                ui,
+                "Published / lease expiry replay seconds",
+                &format!("{published_s:.1} / {expiry_s:.1}"),
+            ),
+            FieldLease::Live {
+                published_ns,
+                expiry_ns,
+            } => exact_field(
+                ui,
+                "Original publication / lease expiry (same-process monotonic ns)",
+                &format!("{published_ns} / {expiry_ns}"),
+            ),
+        }
         small(ui, &row.basis);
         egui::CollapsingHeader::new("Reference provenance and qualification")
             .id_salt(row.product_id)
@@ -2134,6 +2173,34 @@ mod tests {
         assert_eq!(editor.acquired_utc, Some(at(2)));
     }
 
+    #[test]
+    fn draft_fields_name_their_keyboard_and_accessibility_controls() {
+        let mut state = State {
+            editor: Some(Editor::new()),
+            ..State::default()
+        };
+        state.editor.as_mut().expect("draft").elevation_enabled = true;
+        let p = crate::projection::bundled_for_tests();
+        let tree = crate::a11y::tree_of(|ui| {
+            let _intent = editor(ui, &mut state, &p, Err("unqualified".to_owned()), true);
+        });
+        for label in [
+            "Label",
+            "Latitude",
+            "Longitude",
+            "Elevation",
+            "Horizontal uncertainty",
+        ] {
+            let linked = tree.nodes.iter().any(|(_, n)| {
+                n.labelled_by().iter().any(|id| {
+                    tree.nodes.iter().any(|(key, l)| {
+                        key == id && (l.label() == Some(label) || l.value() == Some(label))
+                    })
+                })
+            });
+            assert!(linked, "no input labelled by {label}");
+        }
+    }
     #[test]
     fn editor_preserves_backend_identity_revision_and_private_fields() {
         let site = MonitoredSite {

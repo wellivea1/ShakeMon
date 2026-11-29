@@ -26,6 +26,8 @@ currently keep their `eew-*` names.*
 
 | In the app | What you can do |
 | --- | --- |
+| **Map + alert** | Open the quiet monitoring window and follow its local alert card. Details opens all workspaces. |
+| **Station array** | Compare original station components at a common UTC cursor and open channels from their map locations. |
 | **Map** | Inspect published fields in their original grids, select station observations, and use offline geographic context. |
 | **Stations** | Read station motion, processing health and development detections, with explicit missing-data reasons. |
 | **Waveforms** | View historical traces alongside candidate detections and phase picks. |
@@ -118,6 +120,7 @@ and reference checks; they are not production inference.
 
 | I want to… | Start here |
 | --- | --- |
+| Inspect the native interface and vector identity | [Desktop design language](guide/design-language.md) |
 | Understand the app's views and controls | [Console tour](guide/console.md) |
 | Replay local waveform data | [Historical replay](guide/historical-replay.md) |
 | Inspect PGA, PGV, development MMI or a local motion field | [Station-motion reference](guide/reference/station-motion.md) |
