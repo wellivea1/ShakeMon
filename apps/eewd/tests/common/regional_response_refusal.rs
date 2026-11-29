@@ -5,7 +5,7 @@ use eew_backend::{
     live_station::motion::ResponseEligibility,
 };
 use eew_core::{Clock, DecisionAction, DecisionLifecycleRecord, ManualClock};
-use eew_domain::{DurationNanos, MonotonicTimestamp};
+use eew_domain::{ContentHash, DurationNanos, MonotonicTimestamp};
 use eew_ingest::{StationXmlLimits, admit_stationxml};
 use eew_products::ground_motion_v2::StationMotionObservation;
 use std::time::Duration;
@@ -110,10 +110,9 @@ fn grid_for_motion(grid: &Value, motion: &Value, measure: &str) -> bool {
         })
 }
 
-fn payload_sha256(payload: &Value) -> Result<String, serde_json::Error> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(payload)?)
+fn payload_sha256(payload: &Value) -> Result<ContentHash, serde_json::Error> {
+    Ok(ContentHash::from_bytes(
+        Sha256::digest(serde_json::to_vec(payload)?).into(),
     ))
 }
 
@@ -144,6 +143,7 @@ struct SiteCut {
     ordinal: u64,
     row: Value,
     assessment: Value,
+    parent_sha256: Option<ContentHash>,
     parent: Option<Value>,
     sha256: String,
 }
@@ -162,14 +162,20 @@ fn read_site_cut(publication: &Path, ordinal: u64) -> Result<SiteCut, Box<dyn Er
         .as_str()
         .ok_or("site evaluation hash")?;
     let assessment = read_site_content(publication, digest)?;
-    let parent = assessment["parent_payload_sha256"]
-        .as_str()
-        .map(|digest| read_site_content(publication, digest))
+    let parent_sha256: Option<ContentHash> = serde_json::from_value(
+        assessment
+            .get("parent_payload_sha256")
+            .ok_or("site evaluation parent field")?
+            .clone(),
+    )?;
+    let parent = parent_sha256
+        .map(|digest| read_site_content(publication, &digest.to_hex()))
         .transpose()?;
     Ok(SiteCut {
         ordinal,
         row,
         assessment,
+        parent_sha256,
         parent,
         sha256: format!("{:x}", Sha256::digest(&bytes)),
     })
@@ -181,7 +187,8 @@ async fn wait_site(
     description: &str,
     predicate: impl Fn(&SiteCut) -> bool,
 ) -> Result<SiteCut, Box<dyn Error>> {
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let mut last = Value::Null;
+    let result = tokio::time::timeout(Duration::from_secs(8), async {
         for index in after + 1..=MAX_SITE_CUTS {
             let path = publication.join(format!("cut-{index:08}.json"));
             while !path.is_file() {
@@ -191,18 +198,30 @@ async fn wait_site(
             if predicate(&cut) {
                 return Ok(cut);
             }
+            last = json!({
+                "ordinal":cut.ordinal,
+                "trigger":cut.row["trigger"],
+                "parent_sha256":cut.parent_sha256.map(|digest| digest.to_hex()),
+                "station_parents":cut.parent.as_ref().and_then(|grid| grid["inputs"].as_array())
+                    .map(|inputs| inputs.iter().map(|input| json!({
+                        "observation_id":input["motion"]["observation_id"],
+                        "revision":input["revision"]
+                    })).collect::<Vec<_>>()),
+                "score":cut.assessment["score"]["value"],
+                "unavailable":cut.assessment["score"]["unavailable"],
+            });
         }
-        Err(format!("site cut bound reached before {description}").into())
+        Err(format!("site cut bound reached before {description}; last cut {last}").into())
     })
-    .await
-    .map_err(|_| format!("timed out waiting for {description}"))?
+    .await;
+    result.map_err(|_| format!("timed out waiting for {description}; last cut {last}"))?
 }
 
 fn check_ordered_site_cuts(
     publication: &Path,
     summary: &Value,
     withdrawal_cut: u64,
-    retired_grid_sha256: &str,
+    retired_grid_sha256: ContentHash,
 ) -> Result<(), Box<dyn Error>> {
     assert_eq!(summary["terminal"], "upstream_closed");
     assert!(summary["failure"].is_null(), "{summary:#}");
@@ -233,7 +252,7 @@ fn check_ordered_site_cuts(
         }
         previous_head = Some(view.acknowledged_head);
         if ordinal >= withdrawal_cut {
-            assert_ne!(cut.assessment["parent_payload_sha256"], retired_grid_sha256);
+            assert_ne!(cut.parent_sha256, Some(retired_grid_sha256));
             assert!(cut.assessment["score"]["value"].is_null());
             assert!(cut.assessment["valid_until_monotonic"].is_null());
             let owner = view.recorded_owner()?.ok_or("acknowledged site owner")?;
@@ -278,7 +297,7 @@ fn check_ordered_grid_rows(
             grid["revision"].as_u64().map(|revision| revision + 1)
         );
     }
-    let refusal_hash = payload_sha256(&refused["payload"])?;
+    let refusal_hash = payload_sha256(&refused["payload"])?.to_hex();
     let mut measures = std::collections::BTreeSet::new();
     for grid in rows[withdrawn + 1..].iter().flat_map(products) {
         if grid["lifecycle"] == "active" {
@@ -302,10 +321,20 @@ fn check_ordered_grid_rows(
 #[tokio::test]
 async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_response()
 -> Result<(), Box<dyn Error>> {
-    let root = TempDir::new()?;
+    let temporary = TempDir::new()?;
+    let retained =
+        std::env::var_os("EEW_REGIONAL_RESPONSE_REFUSAL_TEST_DIRECTORY").map(PathBuf::from);
+    if let Some(directory) = &retained {
+        fs::create_dir(directory)?;
+        eprintln!(
+            "Retaining authored response-refusal evidence at {}",
+            directory.display()
+        );
+    }
+    let root = retained.as_deref().unwrap_or(temporary.path());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let (descriptor, successor_xml) = configure(root.path(), listener.local_addr()?.port())?;
-    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (descriptor, successor_xml) = configure(root, listener.local_addr()?.port())?;
+    let context = ConfigValidationContext::new(None, root.join("unused-platform"));
     let (stop, shutdown) = watch::channel(false);
     let clock = Arc::new(ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(SWITCH_UTC + 2_000_000_000)?),
@@ -313,7 +342,7 @@ async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_respons
     ));
     let packets = frames(&["REG01"], FIRST_UNSUPPORTED_SECOND + 1)?;
     let supported_count = usize::from(FIRST_UNSUPPORTED_SECOND) * CHANNELS.len();
-    let run = root.path().join("runs/a");
+    let run = root.join("runs/a");
     let journal = run.join("regional.jsonl");
     let grid_journal = run.join("regional-direct-motion.jsonl");
     let policy = run.join("regional-observed-policy");
@@ -393,7 +422,7 @@ async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_respons
             .await
             .map_err(|error| error.to_string())?;
         let withdrawal = wait_site(&policy, prior_site.ordinal, "site withdrawal", |cut| {
-            cut.assessment["parent_payload_sha256"].is_null()
+            cut.parent_sha256.is_none()
         })
         .await?;
         assert_eq!(withdrawal.ordinal, prior_site.ordinal + 1);
@@ -448,14 +477,27 @@ async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_respons
         assert!(site.assessment["valid_until_monotonic"].is_null());
         assert_eq!(site.assessment["warning_capability"], false);
         let prior_grid = prior_site.parent.ok_or("original supported PGA payload")?;
-        stop.send_replace(true);
         Ok::<_, Box<dyn Error>>((earlier, refused, prior_grid, withdrawal.ordinal))
     };
-    let (result, (earlier, refused, prior_grid, withdrawal_cut)) =
-        tokio::time::timeout(Duration::from_secs(22), async {
-            tokio::try_join!(serve, feed)
+    let (result, outcome) = tokio::time::timeout(Duration::from_secs(22), async {
+        // Preserve the sealed journals and producer outcomes when a wait
+        // fails. A short-circuit would drop the authority before finalization.
+        tokio::join!(serve, async {
+            let outcome = feed.await;
+            stop.send_replace(true);
+            outcome
         })
-        .await??;
+    })
+    .await?;
+    let result = result?;
+    let (earlier, refused, prior_grid, withdrawal_cut) = outcome.map_err(|error| {
+        format!(
+            "{error}; authority failure: {}; direct motion: {}; observed policy: {}",
+            result["authority_failure"],
+            result["verified_direct_motion"],
+            result["verified_observed_policy"]
+        )
+    })?;
     assert_eq!(result["status"], "stopped", "{result:#}");
     assert!(result["authority_failure"].is_null());
     assert_eq!(
@@ -531,7 +573,7 @@ async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_respons
         &policy,
         &result["verified_observed_policy"],
         withdrawal_cut,
-        &payload_sha256(&prior_grid)?,
+        payload_sha256(&prior_grid)?,
     )?;
     let observation = &current["frame_observations"][0];
     let window = &observation["components"];
