@@ -7,6 +7,7 @@ use crate::live_station::view::{InputMode, View};
 use eew_protocol::ProductEnvelope;
 use sha2::{Digest, Sha256};
 
+mod regional_prediction;
 mod regional_source;
 
 pub(super) const QUALIFICATION: &str = "EXPERIMENTAL DEVELOPMENT LIVE SHADOW · HOST CLOCK UNQUALIFIED · NOT AN OFFICIAL EARTHQUAKE WARNING SOURCE · DO NOT USE FOR PROTECTIVE ACTION";
@@ -14,6 +15,7 @@ pub(super) const QUALIFICATION: &str = "EXPERIMENTAL DEVELOPMENT LIVE SHADOW · 
 pub(super) struct Source {
     receiver: tokio::sync::watch::Receiver<Arc<View>>,
     pub(super) regional_source: Option<crate::source::live::RegionalSourceReceiver>,
+    pub(super) regional_prediction: Option<crate::source::prediction::RegionalPredictionReceiver>,
     pub(super) latest: Arc<View>,
     pub(super) waveforms: Option<crate::waveform::LiveWaveformHistory>,
     accepted_version: Option<u64>,
@@ -197,6 +199,7 @@ impl BackendService {
         self.live_station = Some(Source {
             receiver,
             regional_source: None,
+            regional_prediction: None,
             latest: Arc::clone(&latest),
             waveforms,
             accepted_version: Some(latest.version),

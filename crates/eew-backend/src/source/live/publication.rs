@@ -38,8 +38,7 @@ pub struct RegionalSourceSender {
 
 /// Receiver bound to a regional publisher and its original configuration.
 pub struct RegionalSourceReceiver {
-    rx: mpsc::Receiver<Vec<ProductEnvelope>>,
-    failed: Arc<AtomicBool>,
+    cuts: AdmittedCuts,
     owner: ProducerIdentity,
     magnitude_owner: Option<ProducerIdentity>,
     start: UtcTimestamp,
@@ -61,8 +60,7 @@ impl Publisher {
                 "regional desktop source requires a regional publisher",
             ));
         }
-        let (tx, rx) = mpsc::channel(PENDING_CUTS);
-        let failed = Arc::new(AtomicBool::new(false));
+        let (sender, cuts) = admitted_cut_channel();
         let owner = self.state.producer.clone();
         let magnitude_owner = self.state.regional_magnitude.as_ref().map(|_| {
             let mut magnitude = owner.clone();
@@ -70,13 +68,9 @@ impl Publisher {
             magnitude
         });
         Ok((
-            RegionalSourceSender {
-                tx,
-                failed: failed.clone(),
-            },
+            sender,
             RegionalSourceReceiver {
-                rx,
-                failed,
+                cuts,
                 owner,
                 magnitude_owner,
                 start: self.state.origin,
@@ -117,6 +111,43 @@ impl RegionalSourceSender {
     }
 }
 
+/// Bounded ordered delivery shared by the independent regional owners.
+pub(crate) struct AdmittedCuts {
+    rx: mpsc::Receiver<Vec<ProductEnvelope>>,
+    failed: Arc<AtomicBool>,
+}
+
+pub(crate) fn admitted_cut_channel() -> (RegionalSourceSender, AdmittedCuts) {
+    let (tx, rx) = mpsc::channel(PENDING_CUTS);
+    let failed = Arc::new(AtomicBool::new(false));
+    (
+        RegionalSourceSender {
+            tx,
+            failed: failed.clone(),
+        },
+        AdmittedCuts { rx, failed },
+    )
+}
+
+impl AdmittedCuts {
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.rx.is_closed()
+    }
+
+    pub(crate) fn next(&mut self) -> Option<Vec<ProductEnvelope>> {
+        self.rx.try_recv().ok()
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
+    }
+}
+
 struct CutLimit(usize);
 
 impl Write for CutLimit {
@@ -151,21 +182,28 @@ impl RegionalSourceReceiver {
     }
 
     pub(crate) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.cuts.failed()
     }
 
     pub(crate) fn closed(&self) -> bool {
-        self.rx.is_closed()
+        self.cuts.closed()
     }
 
     pub(crate) fn next(&mut self) -> Option<Vec<ProductEnvelope>> {
-        self.rx.try_recv().ok()
+        self.cuts.next()
     }
 
     pub(crate) fn stop(&mut self) {
         self.withheld = true;
-        self.rx.close();
-        while self.rx.try_recv().is_ok() {}
+        self.cuts.close();
+    }
+
+    pub(crate) fn matches_source_configuration(&self, configuration_sha256: &str) -> bool {
+        self.owner.configuration_sha256.to_hex() == configuration_sha256
+    }
+
+    pub(crate) fn owns_source(&self, source: &ProductEnvelope) -> bool {
+        source.payload_schema_version == SourceRevisionV2::LIVE_SCHEMA && self.owns(source)
     }
 
     /// Verify the original boundary and relations while the store holds the last

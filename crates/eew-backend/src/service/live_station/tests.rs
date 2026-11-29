@@ -579,3 +579,198 @@ fn regional_source_desktop_relay_rejects_incomplete_cuts_and_withholds_at_the_le
     assert!(sender.offer_admitted(&batch).is_err());
     Ok(())
 }
+
+#[test]
+fn regional_prediction_desktop_keeps_native_successor_in_the_same_epoch()
+-> Result<(), Box<dyn Error>> {
+    use crate::source::{
+        live::tests::{regional_desktop_fixture, revise_regional_desktop_fixture},
+        prediction::{RegionalPredictionRequest, regional_withdrawals},
+    };
+    use eew_products::{
+        grid::Grid,
+        source_prediction::{FIELD_SCHEMA, MODEL_ID, SourcePredictionField, UnavailableReason},
+        source_v2::SourceRevisionV2,
+    };
+    use eew_protocol::{Lifecycle, ProductEnvelope, ProductStore};
+
+    fn parent(cut: &[ProductEnvelope]) -> &ProductEnvelope {
+        cut.iter()
+            .find(|p| p.payload_schema_version == SourceRevisionV2::LIVE_SCHEMA)
+            .expect("authored source")
+    }
+
+    fn held(store: &ProductStore, products: &[ProductEnvelope]) {
+        for product in products {
+            assert_eq!(store.get(&product.product_id), Some(product));
+        }
+    }
+
+    for exact_terminal in [true, false] {
+        let (mut service, clock, view) = fixture()?;
+        let (_station, station_view) = tokio::sync::watch::channel(Arc::new(view));
+        service.attach_development_live_station(station_view)?;
+        let (mut publisher, first) = regional_desktop_fixture(&clock)?;
+        let (source_tx, source_rx) = publisher.regional_publication_channel()?;
+        service.attach_development_regional_source(source_rx)?;
+
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "model_id": MODEL_ID, "grid": Grid::new("authored", 33.9, 34.1, -118.1, -117.9, 2, 2)?,
+            "region": "western_north_america_active_shallow_crust", "fault_style": "unspecified",
+            "distance_basis": "point_surface_projection_scenario",
+            "reference_site": {"vs30_mps":760.0,"label":"authored uniform reference"},
+            "selected_sa_periods_s": [],
+        }))?;
+        let owner = RegionalPredictionRequest::from_bytes(&bytes)?.bind(&publisher.summary);
+        let (prediction_tx, prediction_rx) = owner.regional_publication_channel();
+        service.attach_development_regional_prediction(prediction_rx)?;
+        assert!(
+            service
+                .capabilities()
+                .product_schema_versions
+                .iter()
+                .any(|s| s == FIELD_SCHEMA)
+        );
+
+        let earlier = owner.products(parent(&first), &clock)?;
+        assert_eq!(earlier.len(), 2);
+        for envelope in &earlier {
+            let field: SourcePredictionField = serde_json::from_value(envelope.payload.clone())?;
+            assert!(field.cells.iter().all(|cell| cell.unavailable_reason
+                == Some(UnavailableReason::IncompatibleMagnitude)
+                && cell.prediction.is_none()));
+        }
+
+        // A forecast may arrive before its source desktop cut. It cannot fill in
+        // the authoritative parent from its embedded copy.
+        prediction_tx.offer_admitted(&earlier)?;
+        service.drive_lifecycle()?;
+        assert!(
+            earlier
+                .iter()
+                .all(|p| service.store.get(&p.product_id).is_none())
+        );
+        source_tx.offer_admitted(&first)?;
+        service.drive_lifecycle()?.ok_or("first source cut")?;
+        let mut wrong_pin = earlier[0].clone();
+        wrong_pin
+            .lineage
+            .iter_mut()
+            .find(|pin| pin.id == parent(&first).product_id)
+            .ok_or("original full-envelope pin")?
+            .sha256 = Some(eew_protocol::Sha256Hex::parse(&"f".repeat(64))?);
+        let station = service.live_station.as_ref().ok_or("station")?;
+        let prediction = station
+            .regional_prediction
+            .as_ref()
+            .ok_or("forecast receiver")?;
+        let source = station.regional_source.as_ref().ok_or("source receiver")?;
+        assert!(
+            prediction
+                .admit(&wrong_pin, source, &service.store, clock.now()?)
+                .is_err()
+        );
+
+        prediction_tx.offer_admitted(&earlier)?;
+        let station_clock = service.clock().data_time_utc;
+        let delta = service.drive_lifecycle()?.ok_or("first forecast cut")?;
+        assert!(station_clock.is_some());
+        assert_eq!(delta.clock.data_time_utc, station_clock);
+        assert_eq!(
+            delta
+                .changes
+                .into_iter()
+                .map(|c| c.product)
+                .collect::<Vec<_>>(),
+            earlier
+        );
+        held(&service.store, &earlier);
+        let epoch = service.stream_epoch.clone();
+
+        let second = revise_regional_desktop_fixture(&mut publisher, &clock)?;
+        let now = clock.now()?;
+        let late = owner.products(parent(&first), &clock)?;
+        let successor = owner.products(parent(&second), &clock)?;
+        assert!(
+            late.iter()
+                .all(|p| p.created_utc == ProtocolTimestamp::from_utc(now.utc.utc()))
+        );
+        assert_ne!(late, earlier);
+        assert_eq!(
+            parent(&first).revision.next(),
+            Some(parent(&second).revision)
+        );
+        for (a, b) in earlier.iter().zip(&successor) {
+            assert_eq!(a.product_id, b.product_id);
+            assert_eq!(a.revision.next(), Some(b.revision));
+        }
+
+        // Independently completed old work is still within its original lease.
+        // Source publication takes priority over forecast input in this tick.
+        prediction_tx.offer_admitted(&late)?;
+        prediction_tx.offer_admitted(&successor)?;
+        source_tx.offer_admitted(&second)?;
+        service.drive_lifecycle()?.ok_or("new source cut")?;
+        assert_eq!(
+            service.store.get(&parent(&second).product_id),
+            Some(parent(&second))
+        );
+        held(&service.store, &earlier);
+        let stale = service.drive_lifecycle()?;
+        assert!(stale.is_none_or(|d| {
+            d.changes
+                .iter()
+                .all(|c| c.product.payload_schema_version != FIELD_SCHEMA)
+        }));
+        held(&service.store, &earlier);
+        assert_eq!(service.stream_epoch, epoch);
+
+        let adopted = service
+            .drive_lifecycle()?
+            .ok_or("original successor field cut")?;
+        assert_eq!(
+            adopted
+                .changes
+                .into_iter()
+                .map(|c| c.product)
+                .collect::<Vec<_>>(),
+            successor
+        );
+        held(&service.store, &successor);
+        assert_eq!(service.stream_epoch, epoch);
+
+        if exact_terminal {
+            let terminal = regional_withdrawals(&successor, now, "authored forecast ended")?;
+            prediction_tx.offer_admitted(&terminal)?;
+            drop(prediction_tx);
+            let adopted = service
+                .drive_lifecycle()?
+                .ok_or("original forecast terminal cut")?;
+            assert_eq!(
+                adopted
+                    .changes
+                    .into_iter()
+                    .map(|c| c.product)
+                    .collect::<Vec<_>>(),
+                terminal
+            );
+            held(&service.store, &terminal);
+            assert!(terminal.iter().all(|p| p.lifecycle == Lifecycle::Expired));
+            assert_eq!(service.stream_epoch, epoch);
+        } else {
+            drop(prediction_tx);
+            assert!(service.drive_lifecycle()?.is_none());
+            assert_ne!(service.stream_epoch, epoch);
+            assert!(
+                successor
+                    .iter()
+                    .all(|p| service.store.get(&p.product_id).is_none())
+            );
+            assert_eq!(
+                service.store.get(&parent(&second).product_id),
+                Some(parent(&second))
+            );
+        }
+    }
+    Ok(())
+}

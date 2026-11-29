@@ -28,12 +28,22 @@ impl BackendService {
     }
 
     pub(in crate::service) fn regional_retained_products(&self) -> Option<Vec<ProductEnvelope>> {
-        let regional = self.live_station.as_ref()?.regional_source.as_ref()?;
+        let station = self.live_station.as_ref()?;
+        let regional = station.regional_source.as_ref()?;
         Some(
             self.store
                 .products()
                 .into_iter()
-                .filter(|p| regional.owns(p))
+                .filter(|p| {
+                    regional.owns(p)
+                        || station
+                            .regional_prediction
+                            .as_ref()
+                            .is_some_and(|prediction| {
+                                prediction.owns(p)
+                                    && (!prediction.stopped || !p.lifecycle.is_current())
+                            })
+                })
                 .cloned()
                 .collect(),
         )
@@ -148,7 +158,7 @@ impl BackendService {
         Ok((delta, expiry))
     }
 
-    fn commit_regional_source_cut(
+    pub(super) fn commit_regional_source_cut(
         &mut self,
         store: ProductStore,
         changes: Vec<Change>,
@@ -194,7 +204,7 @@ fn apply(
     Ok(changes)
 }
 
-fn apply_product(
+pub(super) fn apply_product(
     next: &mut ProductStore,
     product: ProductEnvelope,
     changes: &mut Vec<Change>,

@@ -654,6 +654,15 @@ impl BackendService {
                     eew_products::site_arrival::SCHEMA.to_owned(),
                 ]);
             }
+            if self
+                .live_station
+                .as_ref()
+                .is_some_and(|s| s.regional_prediction.is_some())
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(eew_products::source_prediction::FIELD_SCHEMA.to_owned());
+            }
             if let Some(regional) = self
                 .live_station
                 .as_ref()

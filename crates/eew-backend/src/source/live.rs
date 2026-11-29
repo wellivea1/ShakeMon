@@ -1,6 +1,6 @@
 //! Bounded live consumer of original unselected station candidates and picks.
 //! Reuses the historical fitter, lifecycle owner and native source/arrival publisher.
-mod publication;
+pub(super) mod publication;
 pub use publication::{RegionalSourceReceiver, RegionalSourceSender};
 
 use super::{
@@ -2021,6 +2021,26 @@ pub(crate) mod tests {
         let batch = publisher.update(&[], clock)?;
         assert_eq!(batch.len(), 5, "{batch:?}");
         Ok((publisher, batch))
+    }
+
+    pub(crate) fn revise_regional_desktop_fixture(
+        publisher: &mut Publisher,
+        clock: &ManualClock,
+    ) -> Result<Vec<ProductEnvelope>, Box<dyn Error>> {
+        clock.advance(eew_domain::DurationNanos::from_nanos(100_000_000))?;
+        let now = clock.now()?;
+        let mut fit = publisher
+            .state
+            .active
+            .values()
+            .next()
+            .ok_or("original fit")?
+            .fit
+            .clone();
+        fit.origin_utc = UtcTimestamp::from_unix_nanos(fit.origin_utc.unix_nanos() + 1_000_000)?;
+        publisher.state.actual_clock = Some(now);
+        publisher.state.revise(vec![fit], now.monotonic.nanos())?;
+        Ok(publisher.update(&[], clock)?)
     }
 
     #[test]

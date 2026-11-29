@@ -76,6 +76,13 @@ impl BackendService {
             if let Some(regional) = self.poll_development_regional_source()? {
                 return Ok(Some(regional));
             }
+            let epoch = self.stream_epoch.clone();
+            if let Some(regional_prediction) = self.poll_development_regional_prediction()? {
+                return Ok(Some(regional_prediction));
+            }
+            if self.stream_epoch != epoch {
+                return Ok(None);
+            }
             return self.poll_development_live_station();
         }
         if let Some(manager) = self.decisions.as_mut() {
