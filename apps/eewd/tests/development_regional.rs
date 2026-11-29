@@ -6655,18 +6655,18 @@ async fn verify_closed_grant_restart(
         resumed["predecessor"]["old_monotonic_clock_restored"],
         false
     );
+    let journal = fs::read(root.join("runs/cold-grant-a/regional.jsonl"))?;
+    assert_eq!(
+        resumed["journal"]["sha256"],
+        format!("{:x}", Sha256::digest(&journal))
+    );
+    let rows = std::str::from_utf8(&journal)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(resumed["journal"]["lines_written"], rows.len());
     for station in resumed["stations"].as_array().ok_or("stations")? {
-        assert_eq!(station["runtime"]["working_state"]["restored_frontiers"], 1);
-        assert_eq!(
-            station["runtime"]["working_state"]["late_or_duplicate_inputs_withheld"],
-            3
-        );
-        let rotating = station["selected_connection"] == "a";
-        assert_eq!(
-            station["counters"]["processed_records"],
-            if rotating { 9 } else { 6 }
-        );
-        assert_eq!(station["runtime"]["processing"]["frames_consumed"], 1);
+        verify_cold_grant_station_windows(station, &rows)?;
     }
     let final_raw = root
         .join("runs/cold-grant-a-successor/raw")
@@ -6685,6 +6685,188 @@ async fn verify_closed_grant_restart(
             .ok_or("witness capture root")?,
     );
     assert_eq!(recorded.canonicalize()?, final_raw);
+    Ok(())
+}
+
+fn verify_cold_grant_station_windows(
+    station: &Value,
+    rows: &[Value],
+) -> Result<(), Box<dyn Error>> {
+    use eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS;
+    use eew_protocol::ProtocolTimestamp;
+
+    let name = station["station"].as_str().ok_or("cold station identity")?;
+    let (connection, old_second, seconds): (&str, u8, &[u8]) = if name == STATIONS[0] {
+        ("a", 4, &[4, 7, 8])
+    } else {
+        assert_eq!(name, STATIONS[1]);
+        ("b", 1, &[1, 7])
+    };
+    assert_eq!(station["selected_connection"], connection);
+    let origin = ProtocolTimestamp::parse("2017-01-10T00:00:00Z")?.unix_nanos();
+    let sample_start = |second| origin + i64::from(second) * 1_000_000_000;
+    let belongs = |row: &Value| row["network"] == "XF" && row["station"] == name;
+    let restored = rows
+        .iter()
+        .find(|row| row["record_type"] == "closed_progress_restored" && belongs(row))
+        .ok_or("cold station restored frontier")?;
+    let [prior] = restored["closed_progress"]
+        .as_array()
+        .ok_or("restored progress")?
+        .as_slice()
+    else {
+        return Err("expected one restored instrument frontier".into());
+    };
+    assert_eq!(
+        prior["finalized_through_start_utc"],
+        sample_start(old_second)
+    );
+
+    let working = &station["runtime"]["working_state"];
+    assert_eq!(working["restored_frontiers"], 1);
+    let delivery_rows = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row["record_type"] == "station_delivery" && belongs(row))
+        .collect::<Vec<_>>();
+    let expected_deliveries = seconds.len() * CHANNELS.len();
+    assert_eq!(
+        station["counters"]["processed_records"],
+        expected_deliveries
+    );
+    assert_eq!(delivery_rows.len(), expected_deliveries);
+    let mut deadline_late = 0;
+    for (window, (&second, cohort)) in seconds
+        .iter()
+        .zip(delivery_rows.chunks_exact(CHANNELS.len()))
+        .enumerate()
+    {
+        let first = cohort[0].1["assembly_started_at"]["monotonic"]
+            .as_u64()
+            .ok_or("first cold-window assembly clock")?;
+        let deadline = first
+            .checked_add(DEFAULT_COMPONENT_REORDER_WINDOW_NANOS)
+            .ok_or("cold-window deadline overflow")?;
+        for (axis, (channel, (_, record))) in CHANNELS.iter().zip(cohort).enumerate() {
+            let sequence = u64::try_from(window * CHANNELS.len() + axis + 1)?;
+            assert_eq!(record["connection"], connection);
+            assert_eq!(record["generation"], u64::from(window == 2));
+            assert_eq!(record["normalization"]["transport_sequence"], sequence);
+            assert_eq!(
+                record["capture"]["payload_sha256"],
+                format!(
+                    "{:x}",
+                    Sha256::digest(frame(name, channel, second, sequence, 0)?)
+                )
+            );
+            let input = &record["input_observation"];
+            assert_eq!(input["capture_record_id"], record["capture"]["record_id"]);
+            assert_eq!(input["record_start_utc"], sample_start(second));
+            let disposition = &input["disposition"];
+            if window == 0 {
+                assert_eq!(disposition["disposition"], "late");
+                assert_eq!(
+                    disposition["finalized_through_start_utc"],
+                    sample_start(old_second)
+                );
+            } else {
+                let admitted = record["assembly_started_at"]["monotonic"]
+                    .as_u64()
+                    .ok_or("cold-window assembly clock")?;
+                if disposition["disposition"] == "late" {
+                    assert!(
+                        axis > 0 && admitted >= deadline,
+                        "{name}/{second}/{channel}"
+                    );
+                    assert_eq!(
+                        disposition["finalized_through_start_utc"],
+                        sample_start(second)
+                    );
+                    deadline_late += 1;
+                } else {
+                    assert_eq!(disposition["disposition"], "accepted_pending");
+                    assert!(admitted < deadline, "{name}/{second}/{channel}");
+                }
+            }
+        }
+    }
+    // The three restored records are independently exact. Fresh records can
+    // only be withheld at their own observed window's original deadline.
+    assert_eq!(
+        working["late_or_duplicate_inputs_withheld"],
+        3 + deadline_late
+    );
+    let resets = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row["record_type"] == "station_reset" && belongs(row))
+        .collect::<Vec<_>>();
+    let frames_before_fence = if connection == "a" {
+        let [(reset_index, reset)] = resets.as_slice() else {
+            return Err("expected exactly one rotating station generation reset".into());
+        };
+        assert_eq!(reset["generation"], 1);
+        assert!(
+            delivery_rows[..6]
+                .iter()
+                .all(|(index, _)| index < reset_index)
+        );
+        assert!(
+            delivery_rows[6..]
+                .iter()
+                .all(|(index, _)| index > reset_index)
+        );
+        let [cut] = reset["closed_progress_snapshot"]
+            .as_array()
+            .ok_or("reset snapshot")?
+            .as_slice()
+        else {
+            return Err("expected one rotating station at its reset".into());
+        };
+        let [closed] = cut["working_state"]["closed_progress"]
+            .as_array()
+            .ok_or("reset frontier")?
+            .as_slice()
+        else {
+            return Err("expected one group at the rotating station reset".into());
+        };
+        assert_eq!(closed["group"], prior["group"]);
+        let finalized = closed["finalized_through_start_utc"]
+            .as_i64()
+            .ok_or("reset sample frontier")?;
+        let finalized_fresh = finalized == sample_start(7);
+        let frames = u64::from(finalized_fresh);
+        if finalized_fresh {
+            assert_eq!(cut["working_state"]["discarded_pending_records"], 0);
+        } else {
+            assert_eq!(finalized, sample_start(old_second));
+            assert_eq!(
+                cut["working_state"]["discarded_pending_records"],
+                CHANNELS.len()
+            );
+        }
+        assert_eq!(cut["processing"]["frames_consumed"], frames);
+        frames
+    } else {
+        assert!(resets.is_empty());
+        0
+    };
+    let [finalized] = working["closed_progress"]
+        .as_array()
+        .ok_or("final instrument frontier")?
+        .as_slice()
+    else {
+        return Err("expected exactly one final instrument frontier".into());
+    };
+    assert_eq!(finalized["group"], prior["group"]);
+    assert_eq!(
+        finalized["finalized_through_start_utc"],
+        sample_start(if connection == "a" { 8 } else { 7 })
+    );
+    assert_eq!(
+        station["runtime"]["processing"]["frames_consumed"],
+        frames_before_fence + 1
+    );
     Ok(())
 }
 
