@@ -27,7 +27,7 @@ Reliable map and alert behavior depends on usable station data. The parity asses
 | Local service, private monitored sites and recovery | [Local service](reference/local-service.md) · [Retained ledgers](reference/ledgers.md) |
 | Permitted live acquisition and recorded regional input | [Bounded live development](live-development.md) · [Recorded regional ingress](reference/recorded-regional-ingress.md) |
 | Visual design, native captures and performance measurements | [Design language](design-language.md) · [UI captures](reference/ui-capture.md) |
-| Windows package and region selection | [Developer test candidate](windows-test-release.md) |
+| Windows package and region selection | [GUI installer and personal test setup](windows-gui-installer.md) · [Developer test candidate](windows-test-release.md) |
 | Packages, protocol and contribution checks | [Architecture](architecture.md) · [Contracts](reference/README.md) · [Development](development.md) |
 
 Examples with names such as `PRIVATE_CONFIG` require your own permitted configuration and local paths. Waveforms and metadata retain their original terms. [License](../LICENSE) · [Notices](../NOTICE)
