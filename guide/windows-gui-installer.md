@@ -52,7 +52,24 @@ signing and clean-user installation checks remain pending.
 ### Build the offline launcher
 
 Use CMake and the Windows x64 MSVC toolchain on the packaging host. Use
-the staged manifest digest from the independently verified stage receipt.
+the same independently verified ZIP and manifest digests used for staging.
+To add the launcher during staging, also supply the staged manifest digest
+from the verified picker-compatible pair's receipt.
+
+```powershell
+python tools/stage-windows-runtime.py VERIFIED_ZIP FRESH_STAGE `
+    --archive-sha256 ZIP_SHA256 --manifest-sha256 MANIFEST_SHA256 `
+    --build-offline-launcher PICKER_STAGE_SHA256
+```
+
+The stager matches `PICKER_STAGE_SHA256` before invoking CMake. It places
+`payload/ShakeMon.exe` beside the exact binaries and catalog.
+`launcher-receipt.json` records its SHA-256 and binds it to the unchanged
+`stage-receipt.json` and payload manifest. No compiler outputs are kept
+in the stage. A failed launcher build leaves the destination absent.
+
+For a separate launcher build, use the staged manifest digest from the
+independently verified stage receipt.
 
 ```powershell
 cmake -S tools/windows-offline-launcher -B LAUNCHER_BUILD -G "Visual Studio 17 2022" -A x64 `
