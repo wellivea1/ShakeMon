@@ -6158,30 +6158,38 @@ mod tests {
             crate::apply_theme(&ctx);
             ctx.enable_accesskit();
             ctx.style_mut(|style| style.animation_time = 0.0);
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(960.0, 1_800.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| {
-                            let disclosure = ui.make_persistent_id(egui::Id::new((
-                                "motion-selection-details",
-                                selected.as_str(),
-                            )));
-                            egui::collapsing_header::CollapsingState::load_with_default_open(
-                                ctx, disclosure, true,
-                            )
-                            .store(ctx);
+            let render = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(960.0, 1_800.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
                             crate::motion_ui::inspector(ui, &view, Some(selected));
-                        })
-                        .inner
+                        });
+                    },
+                )
+            };
+            let collapsed = render(Vec::new()).platform_output.accesskit_update.unwrap();
+            let disclosure = collapsed
+                .nodes
+                .iter()
+                .find_map(|(id, node)| {
+                    (node.label() == Some("Original window and inputs")).then_some(*id)
+                })
+                .expect("accessible original input disclosure");
+            let output = render(vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target: disclosure,
+                    data: None,
                 },
-            );
+            )]);
             let tree = output.platform_output.accesskit_update.unwrap();
             let readable = tree
                 .nodes
