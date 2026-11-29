@@ -120,6 +120,7 @@ impl Source {
             };
             if let Some(mut lane) = view.count_lane.clone() {
                 lane.last_completed = lane.last_completed.filter(|window| {
+                    let window = &window.observation;
                     active_transport_session.as_deref() == Some(window.transport_session.as_str())
                         && window.detector_input_completed_monotonic <= observed.monotonic
                         && health.channels.iter().any(|channel| {
@@ -167,13 +168,14 @@ impl Source {
         )?);
         if !lanes.is_empty() {
             lanes.sort_unstable_by(|a, b| a.canonical_source.cmp(&b.canonical_source));
-            let windows = count_window::Windows {
-                schema_version: count_window::SCHEMA.to_owned(),
+            let details = count_window::Details {
+                schema_version: count_window::DETAILS_SCHEMA.to_owned(),
                 lanes,
             };
-            if !windows.valid() {
+            if !details.valid() {
                 return Err(invalid("invalid count-detector window observation"));
             }
+            let windows = details.observations();
             let count_product = crate::scenario::envelope(
                 producer,
                 ProtocolTimestamp::from_utc(observed.utc.utc()),
@@ -186,6 +188,18 @@ impl Source {
                 serde_json::to_value(windows).map_err(|error| invalid(&error.to_string()))?,
             )?;
             products.push((Operation::Upsert, count_product));
+            let details_product = crate::scenario::envelope(
+                producer,
+                ProtocolTimestamp::from_utc(observed.utc.utc()),
+                count_window::DETAILS_PRODUCT_ID,
+                ProductKind::StationState,
+                count_window::DETAILS_SCHEMA,
+                revision,
+                Lifecycle::Active,
+                details.capture_parents(),
+                serde_json::to_value(details).map_err(|error| invalid(&error.to_string()))?,
+            )?;
+            products.push((Operation::Upsert, details_product));
         }
         Ok(products)
     }

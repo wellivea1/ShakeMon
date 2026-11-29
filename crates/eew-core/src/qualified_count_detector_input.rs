@@ -15,7 +15,7 @@ use std::{
 use eew_capture::CaptureReceipt;
 use eew_domain::{ContentHash, EndpointId, MonotonicTimestamp, ProviderId, UtcTimestamp};
 use eew_ingest::{MiniSeedSamples, TimingPrecisionBasis};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -283,8 +283,8 @@ pub enum QualifiedCountContinuity {
 
 /// A fail-closed data reason. Hard resource, clock, and summary contradictions
 /// are returned as errors instead.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(tag = "reason", rename_all = "snake_case")]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QualifiedCountUnavailableReason {
     ComponentProcessingBasisUnavailable,
     IncompleteVerticalCoverage { covered: u32, required: u32 },

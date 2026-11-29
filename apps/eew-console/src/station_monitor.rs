@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use eew_backend::{
     LinkState,
     live_station::{
+        count_window::{Disposition, Observation, QualifiedCountUnavailableReason},
         monitor::{Monitor, Station},
         view::{
             Channel, REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
@@ -111,6 +112,56 @@ fn input_state(
     }
 }
 
+pub(crate) fn count_window_explanation(
+    projected: &Projected,
+    source: &str,
+    observation: &Observation,
+) -> Option<String> {
+    let text = match projected.regional_count_disposition(source, observation) {
+        Some(Disposition::InputRefused { reason }) => match reason {
+            QualifiedCountUnavailableReason::ComponentProcessingBasisUnavailable => {
+                "Input refused · component basis unavailable".to_owned()
+            }
+            QualifiedCountUnavailableReason::IncompleteVerticalCoverage { covered, required } => {
+                format!("Input refused · {covered}/{required} vertical samples covered")
+            }
+            QualifiedCountUnavailableReason::NonIntegerSourceSamples => {
+                "Input refused · non-integer source samples".to_owned()
+            }
+            QualifiedCountUnavailableReason::UnqualifiedHeaderProfile { .. } => {
+                "Input refused · unqualified header profile".to_owned()
+            }
+            QualifiedCountUnavailableReason::UnqualifiedSecondaryDomain => {
+                "Input refused · unqualified secondary domain".to_owned()
+            }
+            QualifiedCountUnavailableReason::UnsupportedSampleRate => {
+                "Input refused · unsupported sample rate".to_owned()
+            }
+            QualifiedCountUnavailableReason::UnsupportedDeclaredUnits => {
+                "Input refused · unsupported declared units".to_owned()
+            }
+            QualifiedCountUnavailableReason::MissingOrInvalidSensitivity => {
+                "Input refused · invalid or missing sensitivity".to_owned()
+            }
+            QualifiedCountUnavailableReason::MissingResponseIdentity => {
+                "Input refused · missing response identity".to_owned()
+            }
+        },
+        Some(Disposition::HealthWithheld) => "Input withheld by waveform health".to_owned(),
+        Some(Disposition::FilterWarmup {
+            samples_after_frame,
+            required_samples,
+        }) => format!("No filter-valid samples · {samples_after_frame}/{required_samples} warmup"),
+        Some(Disposition::Offered) | None if observation.warmup_samples > 0 => format!(
+            "{} offered samples in detector warmup",
+            observation.warmup_samples
+        ),
+        None if observation.samples_offered == 0 => "Offer reason unavailable".to_owned(),
+        Some(Disposition::Offered) | None => return None,
+    };
+    Some(text)
+}
+
 pub(crate) fn show(
     ui: &mut egui::Ui,
     backend: &BackendView,
@@ -178,6 +229,11 @@ pub(crate) fn show(
                                 frame.opening_tests,
                                 window_age.as_secs_f64(),
                             ));
+                            if let Some(explanation) =
+                                count_window_explanation(projected, &lane.canonical_source, frame)
+                            {
+                                ui.small(explanation);
+                            }
                             ui.ctx().request_repaint_after(remaining);
                         } else {
                             ui.small("No current count window");
@@ -448,8 +504,8 @@ mod tests {
         let windows = count_window::Windows {
             schema_version: count_window::SCHEMA.to_owned(),
             lanes: vec![count_window::Lane {
-                canonical_source: source,
-                last_completed: Some(observation),
+                canonical_source: source.clone(),
+                last_completed: Some(observation.clone()),
             }],
         };
         let mut monitor = Monitor {
@@ -489,6 +545,68 @@ mod tests {
             "{readable}"
         );
         assert!(readable.lines().any(|line| line == "1.0 s"), "{readable}");
+        assert!(readable.contains("Offer reason unavailable"), "{readable}");
+
+        let detail_cut = |observation, disposition| {
+            let details = count_window::Details {
+                schema_version: count_window::DETAILS_SCHEMA.to_owned(),
+                lanes: vec![count_window::Lane {
+                    canonical_source: source.clone(),
+                    last_completed: Some(count_window::CompletedWindow {
+                        observation,
+                        disposition: Some(disposition),
+                    }),
+                }],
+            };
+            let mut envelope = detector_cut.clone();
+            envelope.product_id =
+                OpaqueId::new("product_id", count_window::DETAILS_PRODUCT_ID).unwrap();
+            envelope.payload_schema_version = count_window::DETAILS_SCHEMA.to_owned();
+            envelope.lineage = details.capture_parents();
+            envelope.payload = serde_json::to_value(details).unwrap();
+            envelope
+        };
+        for (disposition, expected) in [
+            (
+                Disposition::HealthWithheld,
+                "Input withheld by waveform health",
+            ),
+            (
+                Disposition::FilterWarmup {
+                    samples_after_frame: 150,
+                    required_samples: 150,
+                },
+                "No filter-valid samples · 150/150 warmup",
+            ),
+            (
+                Disposition::InputRefused {
+                    reason: QualifiedCountUnavailableReason::UnsupportedSampleRate,
+                },
+                "Input refused · unsupported sample rate",
+            ),
+        ] {
+            let detail = detail_cut(observation.clone(), disposition);
+            let projected =
+                Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone(), detail]);
+            let readable = labels(&projected, now);
+            assert!(readable.contains(expected), "{readable}");
+            assert!(!readable.contains("Offer reason unavailable"), "{readable}");
+        }
+        let mut wrong_origin = observation.clone();
+        wrong_origin.source_first_sample_index += 1;
+        let wrong = detail_cut(wrong_origin, Disposition::HealthWithheld);
+        let mut wrong_cut = detail_cut(observation, Disposition::HealthWithheld);
+        wrong_cut.revision = Revision::new(wrong_cut.revision.get() + 1).unwrap();
+        for detail in [wrong, wrong_cut] {
+            let projected =
+                Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone(), detail]);
+            let readable = labels(&projected, now);
+            assert!(readable.contains("Offer reason unavailable"), "{readable}");
+            assert!(
+                !readable.contains("Input withheld by waveform health"),
+                "{readable}"
+            );
+        }
         let stale = labels(
             &original,
             now + Duration::from_nanos(monitor.stations[0].health.receipt_stale_after_nanos),

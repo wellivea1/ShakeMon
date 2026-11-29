@@ -218,6 +218,7 @@ pub struct Projected {
     development_station_health: Option<eew_backend::live_station::view::Health>,
     regional_station_monitor: Option<StationProduct<eew_backend::live_station::monitor::Monitor>>,
     regional_count_windows: Option<StationProduct<count_window::Windows>>,
+    regional_count_details: Option<StationProduct<count_window::Details>>,
     live_waveform_support: Option<StationProduct<eew_backend::waveform::LiveWaveformSupport>>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
@@ -1006,6 +1007,38 @@ impl Projected {
                     return false;
                 }
                 self.regional_count_windows = Some(StationProduct::of(envelope, windows));
+            }
+            EnvelopeKind::StationState
+                if envelope.payload_schema_version == count_window::DETAILS_SCHEMA =>
+            {
+                let details = decode!(count_window::Details);
+                let same_cut = [
+                    eew_backend::live_station::monitor::PRODUCT_ID,
+                    count_window::PRODUCT_ID,
+                ]
+                .iter()
+                .all(|id| {
+                    envelopes.iter().any(|parent| {
+                        parent.product_id.as_str() == *id
+                            && parent.lifecycle.is_current()
+                            && parent.revision == envelope.revision
+                            && parent.created_utc == envelope.created_utc
+                            && parent.effective_utc == envelope.effective_utc
+                            && parent.producer == envelope.producer
+                    })
+                });
+                if envelope.product_id.as_str() != count_window::DETAILS_PRODUCT_ID
+                    || !details.valid()
+                    || details.capture_parents() != envelope.lineage
+                    || !same_cut
+                    || self
+                        .backend_mode
+                        .is_some_and(|mode| mode != eew_protocol::BackendMode::LiveShadow)
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.regional_count_details = Some(StationProduct::of(envelope, details));
             }
             EnvelopeKind::StationState
                 if envelope.payload_schema_version
@@ -2391,6 +2424,29 @@ impl Projected {
             .lanes
             .iter()
             .find(|lane| lane.canonical_source == source)
+    }
+
+    pub(crate) fn regional_count_disposition(
+        &self,
+        source: &str,
+        observation: &count_window::Observation,
+    ) -> Option<&count_window::Disposition> {
+        if self.regional_count_lane(source)?.last_completed.as_ref()? != observation {
+            return None;
+        }
+        let completed = self
+            .regional_count_details
+            .as_ref()?
+            .payload
+            .lanes
+            .iter()
+            .find(|lane| lane.canonical_source == source)?
+            .last_completed
+            .as_ref()?;
+        if completed.observation != *observation {
+            return None;
+        }
+        completed.disposition.as_ref()
     }
 
     pub(crate) fn live_station_healths(

@@ -33,7 +33,7 @@ On a map with stations enabled, hover over a triangle to inspect its components.
 
 For a regional live-shadow channel, **Waveforms** ends the recent window at the newest retained sample time. **Station array** uses a common endpoint from the retained channels. A late record can fill a gap in either view without moving the endpoint backward. A held trace can remain visible with a stale label. Check transport receipt freshness separately in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
 
-For a configured regional count detector, **Stations** shows how many samples from the last completed window reached the detector and how many opening tests ran. The window's input receipt age appears separately from the latest channel receipt. The row withholds the window when the channel expires or changes session. Open **Waveforms** for the original window UTC and capture record.
+For a configured regional count detector, **Stations** shows how many samples from the last completed window reached the detector and how many opening tests ran. When the same publication includes the reason, it distinguishes refused input, health withholding and filter warmup. Detector warmup refers to samples that reached the detector. The window's input receipt age appears separately from the latest channel receipt. The row withholds the window when the channel expires or changes session. Open **Waveforms** for the original window UTC and capture record.
 
 ## Network monitor
 

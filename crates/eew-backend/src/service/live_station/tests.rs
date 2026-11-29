@@ -165,7 +165,10 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
     };
     view.count_lane = Some(count_window::Lane {
         canonical_source: source.to_owned(),
-        last_completed: Some(witness.clone()),
+        last_completed: Some(count_window::CompletedWindow {
+            observation: witness.clone(),
+            disposition: Some(count_window::Disposition::Offered),
+        }),
     });
     view.active_transport_session = Some(Arc::from(session));
     view.health.observed = clock.now()?;
@@ -180,6 +183,7 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
 
     let roster = super::identity(monitor::PRODUCT_ID)?;
     let diagnostics = super::identity(count_window::PRODUCT_ID)?;
+    let details_id = super::identity(count_window::DETAILS_PRODUCT_ID)?;
     let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
     service.attach_development_regional_station_monitor(vec![monitor::Subscription {
         station: SeedLinkStationKey::new("CI", "PASC")?,
@@ -196,7 +200,22 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
     );
     assert_eq!(before.lineage, [witness.capture_parent()]);
     let initial: count_window::Windows = serde_json::from_value(before.payload.clone())?;
-    assert_eq!(initial.lanes[0].last_completed, Some(witness));
+    assert_eq!(initial.lanes[0].last_completed.as_ref(), Some(&witness));
+    let companion = service.store.get(&details_id).ok_or("first detail cut")?;
+    assert_eq!(companion.revision, before.revision);
+    assert_eq!(companion.producer, before.producer);
+    assert_eq!(companion.created_utc, before.created_utc);
+    assert_eq!(companion.effective_utc, before.effective_utc);
+    assert_eq!(companion.lineage, before.lineage);
+    let details: count_window::Details = serde_json::from_value(companion.payload.clone())?;
+    assert_eq!(details.observations(), initial);
+    assert_eq!(
+        details.lanes[0]
+            .last_completed
+            .as_ref()
+            .and_then(|window| window.disposition.as_ref()),
+        Some(&count_window::Disposition::Offered)
+    );
     let monitor: monitor::Monitor =
         serde_json::from_value(service.store.get(&roster).ok_or("roster")?.payload.clone())?;
     assert_eq!(
@@ -219,6 +238,14 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
     );
     let cleared: count_window::Windows = serde_json::from_value(held.payload.clone())?;
     assert!(cleared.lanes[0].last_completed.is_none());
+    let companion = service
+        .store
+        .get(&details_id)
+        .ok_or("withdrawn detail cut")?;
+    assert_eq!(companion.revision, held.revision);
+    assert!(companion.lineage.is_empty());
+    let details: count_window::Details = serde_json::from_value(companion.payload.clone())?;
+    assert_eq!(details.observations(), cleared);
     assert!(held.lineage.is_empty());
     assert!(
         loss.changes

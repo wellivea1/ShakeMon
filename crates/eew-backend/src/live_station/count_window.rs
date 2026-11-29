@@ -1,11 +1,17 @@
 //! One completed count-detector window per configured regional count lane.
 
+pub use eew_core::QualifiedCountUnavailableReason;
+use eew_core::{
+    HealthUseRecommendation, QualifiedCountAvailability, QualifiedCountDetectorInputFrameSummary,
+};
 use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use eew_protocol::{LineageKind, LineageReference, OpaqueId, Sha256Hex};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA: &str = "eew.product.regional-count-detector-windows/1";
 pub const PRODUCT_ID: &str = "development.regional.count-detector-windows";
+pub const DETAILS_SCHEMA: &str = "eew.product.regional-count-window-details/1";
+pub const DETAILS_PRODUCT_ID: &str = "development.regional.count-window-details";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -68,9 +74,9 @@ impl Observation {
 /// The optional witness stays empty until a selected session completes a window.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Lane {
+pub struct Lane<T = Observation> {
     pub canonical_source: String,
-    pub last_completed: Option<Observation>,
+    pub last_completed: Option<T>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -83,16 +89,7 @@ pub struct Windows {
 impl Windows {
     #[must_use]
     pub fn valid(&self) -> bool {
-        self.schema_version == SCHEMA
-            && (1..=super::vertical_counts::SOURCES.len()).contains(&self.lanes.len())
-            && self
-                .lanes
-                .windows(2)
-                .all(|pair| pair[0].canonical_source < pair[1].canonical_source)
-            && self.lanes.iter().all(|lane| {
-                super::vertical_counts::SOURCES.contains(&lane.canonical_source.as_str())
-                    && lane.last_completed.as_ref().is_none_or(Observation::valid)
-            })
+        self.schema_version == SCHEMA && valid_lanes(&self.lanes, Observation::valid)
     }
 
     #[must_use]
@@ -106,4 +103,137 @@ impl Windows {
             })
             .collect()
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Disposition {
+    InputRefused {
+        reason: QualifiedCountUnavailableReason,
+    },
+    HealthWithheld,
+    FilterWarmup {
+        samples_after_frame: usize,
+        required_samples: usize,
+    },
+    Offered,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletedWindow {
+    pub observation: Observation,
+    pub disposition: Option<Disposition>,
+}
+
+impl CompletedWindow {
+    pub(crate) fn for_frame(
+        observation: Observation,
+        frame: &QualifiedCountDetectorInputFrameSummary,
+    ) -> Self {
+        let disposition = match &frame.availability {
+            QualifiedCountAvailability::Unavailable { reason } => Some(Disposition::InputRefused {
+                reason: reason.clone(),
+            }),
+            QualifiedCountAvailability::Available
+                if frame.health.detection_recommendation == HealthUseRecommendation::Exclude =>
+            {
+                Some(Disposition::HealthWithheld)
+            }
+            QualifiedCountAvailability::Available => frame.validity.and_then(|validity| {
+                if validity.valid_from_sample_index.is_none() {
+                    Some(Disposition::FilterWarmup {
+                        samples_after_frame: validity.samples_after_frame,
+                        required_samples: validity.required_warmup_samples,
+                    })
+                } else if observation.samples_offered > 0 {
+                    Some(Disposition::Offered)
+                } else {
+                    None
+                }
+            }),
+        };
+        Self {
+            observation,
+            disposition,
+        }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.observation.valid()
+            && match &self.disposition {
+                Some(Disposition::InputRefused { reason }) => {
+                    self.observation.samples_offered == 0
+                        && match reason {
+                            QualifiedCountUnavailableReason::UnqualifiedHeaderProfile {
+                                observed_sha256,
+                            } => Sha256Hex::parse(observed_sha256).is_ok(),
+                            _ => true,
+                        }
+                }
+                Some(Disposition::HealthWithheld) => self.observation.samples_offered == 0,
+                Some(Disposition::FilterWarmup {
+                    samples_after_frame,
+                    required_samples,
+                }) => {
+                    self.observation.samples_offered == 0 && samples_after_frame <= required_samples
+                }
+                Some(Disposition::Offered) => self.observation.samples_offered > 0,
+                None => true,
+            }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Details {
+    pub schema_version: String,
+    pub lanes: Vec<Lane<CompletedWindow>>,
+}
+
+impl Details {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.schema_version == DETAILS_SCHEMA && valid_lanes(&self.lanes, CompletedWindow::valid)
+    }
+
+    pub(crate) fn observations(&self) -> Windows {
+        Windows {
+            schema_version: SCHEMA.to_owned(),
+            lanes: self
+                .lanes
+                .iter()
+                .map(|lane| Lane {
+                    canonical_source: lane.canonical_source.clone(),
+                    last_completed: lane
+                        .last_completed
+                        .as_ref()
+                        .map(|window| window.observation.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn capture_parents(&self) -> Vec<LineageReference> {
+        self.lanes
+            .iter()
+            .filter_map(|lane| {
+                lane.last_completed
+                    .as_ref()
+                    .map(|window| window.observation.capture_parent())
+            })
+            .collect()
+    }
+}
+
+fn valid_lanes<T>(lanes: &[Lane<T>], valid: fn(&T) -> bool) -> bool {
+    (1..=super::vertical_counts::SOURCES.len()).contains(&lanes.len())
+        && lanes
+            .windows(2)
+            .all(|pair| pair[0].canonical_source < pair[1].canonical_source)
+        && lanes.iter().all(|lane| {
+            super::vertical_counts::SOURCES.contains(&lane.canonical_source.as_str())
+                && lane.last_completed.as_ref().is_none_or(valid)
+        })
 }

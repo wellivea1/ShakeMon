@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::{
-    count_window::Observation,
+    count_window::CompletedWindow,
     vertical_counts::{CountAssembly, SOURCES, Station, Update},
 };
 use eew_core::{
@@ -161,7 +161,7 @@ struct Counters {
 pub(super) enum WindowChange {
     Unchanged,
     Withheld,
-    Completed(Box<Observation>),
+    Completed(Box<CompletedWindow>),
 }
 
 pub(super) struct Report {
