@@ -14,7 +14,7 @@ use eew_backend::{
     LinkState,
     decision::{DECISION_VIEW_SCHEMA, DecisionViewScope},
     live_station::view::{REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE},
-    site::policy::{EVALUATIONS_SCHEMA, PREVIEW_SCHEMA, PreviewRow, PreviewScope},
+    site::policy::{EVALUATIONS_SCHEMA, PREVIEW_SCHEMA, PreviewRow, PreviewScope, site_identity},
 };
 use eew_protocol::{BackendMode, Lifecycle, OpaqueId, ProductEnvelope, ProductKind};
 use eew_viz::{
@@ -410,13 +410,6 @@ fn recorded_site_summary(
     if preview.product.lifecycle != Lifecycle::Active || policy.scope != PreviewScope::Evaluated {
         return unavailable("The recorded policy preview could not evaluate this cut");
     }
-    if preview
-        .records
-        .iter()
-        .any(|record| !record.state.is_terminal())
-    {
-        return unavailable("Active record in the recorded policy preview");
-    }
     let Some(site) = selected_site
         .and_then(|id| projected.site(id))
         .map(|site| &site.payload)
@@ -447,6 +440,30 @@ fn recorded_site_summary(
             && evaluation.site_revision == site.revision.get()
             && evaluation.policy_id == profile.policy_id
     });
+    let Some(first) = rows.next() else {
+        return unavailable("No below-threshold result for the selected site");
+    };
+    let Ok(target) = site_identity(site.site_id.as_str()) else {
+        return unavailable("Selected site identity unavailable");
+    };
+    let selected_policy = first.1.evaluation.policy_sha256;
+    // The target identity remains stable across site revisions. The preview
+    // validates each evaluation's profile digest against its configuration.
+    if preview.records.iter().any(|record| {
+        !record.state.is_terminal()
+            && record
+                .basis
+                .targets
+                .iter()
+                .any(|reference| reference.identity_sha256 == target)
+            && (record.basis.policy_sha256 == selected_policy
+                || !policy.rows.iter().any(|row| {
+                    row.evaluation.policy_id != profile.policy_id
+                        && row.evaluation.policy_sha256 == record.basis.policy_sha256
+                }))
+    }) {
+        return unavailable("Active record for the selected site");
+    }
     let evaluated_below_threshold = |(index, row): (usize, &PreviewRow)| {
         preview.bound_rows.get(index) == Some(&true)
             && row.desired_level.is_none()
@@ -458,7 +475,7 @@ fn recorded_site_summary(
                     .is_some_and(|level| score < level.issue_score)
             })
     };
-    if rows.next().is_some_and(evaluated_below_threshold) && rows.all(evaluated_below_threshold) {
+    if evaluated_below_threshold(first) && rows.all(evaluated_below_threshold) {
         Summary::inactive(
             "Site evaluated below threshold",
             "Selected site · recorded policy preview",
@@ -2052,14 +2069,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires an exact retained archive cut with a bound numeric no-action policy row"]
-    fn watch_card_reports_only_the_selected_site_below_threshold_at_the_recorded_cut()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let products: Vec<ProductEnvelope> = serde_json::from_slice(&std::fs::read(
-            std::env::var("EEW_WATCH_QUIET_SITE_INPUT")?,
-        )?)?;
+    fn retained_watch_policy_cut(
+        input_env: &str,
+    ) -> Result<(BackendView, Projected, OpaqueId), Box<dyn std::error::Error>> {
+        let products: Vec<ProductEnvelope> =
+            serde_json::from_slice(&std::fs::read(std::env::var(input_env)?)?)?;
         let projected = Projected::from_envelopes(&products);
         let [preview] = projected.site_policy_previews() else {
             return Err("expected one recorded policy preview".into());
@@ -2069,7 +2083,7 @@ mod tests {
         let at = ProtocolTimestamp::from_utc(eew_domain::UtcTimestamp::from_unix_nanos(
             policy.evaluated_unix_nanos,
         )?);
-        let mut backend = BackendView {
+        let backend = BackendView {
             connection: Connection::Compatible,
             mode: Some(BackendMode::ArchiveReplay),
             clock: Some(ClockState {
@@ -2083,6 +2097,37 @@ mod tests {
             products: products.into(),
             ..Default::default()
         };
+        Ok((backend, projected, selected))
+    }
+
+    #[test]
+    #[ignore = "requires an exact retained archive cut with a bound numeric no-action policy row"]
+    fn watch_card_reports_only_the_selected_site_below_threshold_at_the_recorded_cut()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (mut backend, projected, selected) =
+            retained_watch_policy_cut("EEW_WATCH_QUIET_SITE_INPUT")?;
+        let preview = &projected.site_policy_previews()[0];
+        let policy = &preview.product.payload;
+        let profile = projected
+            .site(&selected)
+            .and_then(|site| site.payload.local_decision_profile_id.as_ref())
+            .ok_or("selected site profile")?;
+        let parent = policy
+            .rows
+            .iter()
+            .find(|row| {
+                row.evaluation.site_id == selected.as_str()
+                    && row.evaluation.policy_id == profile.as_str()
+            })
+            .ok_or("selected policy row")?
+            .evaluation
+            .parent_product_id
+            .as_str();
+        let at = backend
+            .clock
+            .and_then(|clock| clock.data_time_utc)
+            .ok_or("replay time")?;
         let current = watch_card_text(
             root.path(),
             backend.clone(),
@@ -2099,14 +2144,6 @@ mod tests {
         );
         let mut expired = backend.clone();
         let mut expired_products = expired.products.to_vec();
-        let parent = policy
-            .rows
-            .iter()
-            .find(|row| row.evaluation.site_id == selected.as_str())
-            .ok_or("selected policy row")?
-            .evaluation
-            .parent_product_id
-            .as_str();
         expired_products
             .iter_mut()
             .find(|p| p.product_id.as_str() == parent)
@@ -2139,6 +2176,25 @@ mod tests {
         for text in [&expired, &unselected, &stalled, &incoherent] {
             assert!(!text.contains("Site evaluated below threshold"), "{text}");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an exact retained archive cut selecting the site profile with an active record"]
+    fn watch_card_withholds_quiet_for_the_selected_active_profile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let (backend, _, selected) = retained_watch_policy_cut("EEW_WATCH_ACTIVE_SITE_INPUT")?;
+        let current = watch_card_text(root.path(), backend, Some(&selected), Duration::ZERO);
+        assert!(current.contains("Policy unavailable"), "{current}");
+        assert!(
+            current.contains("Active record for the selected site"),
+            "{current}"
+        );
+        assert!(
+            !current.contains("Site evaluated below threshold"),
+            "{current}"
+        );
         Ok(())
     }
 }
