@@ -3,12 +3,16 @@ use super::{
     BackendError, BackendMode, BackendService, ClockRunState, Operation, ProductStore,
     ProtocolTimestamp, Rate, Revision, RevisionJournal, Sequence, identity,
 };
-use crate::reconstruction::{
-    QUALIFICATION as FILE_QUALIFICATION, ReconstructionCheckpoint, ReconstructionFile,
-    RecordedReplay, SCHEMA,
+use crate::{
+    reconstruction::{
+        QUALIFICATION as FILE_QUALIFICATION, ReconstructionCheckpoint, ReconstructionFile,
+        RecordedReplay, SCHEMA,
+    },
+    site::policy::{EVALUATIONS_SCHEMA, EvaluationHistory},
 };
 use eew_products::{motion_envelope, site_arrival, site_motion};
 use eew_protocol::ProductEnvelope;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 impl BackendService {
@@ -386,6 +390,10 @@ impl BackendService {
             .clock
             .replay_position_ns
             .ok_or_else(|| failure("reconstruction cursor missing"))?;
+        // Check the recorded products' own bindings before reopening original
+        // input. Surviving products must still match the regenerated science.
+        let maxima = recorded_maxima(replay, position)?;
+        let evaluations = recorded_evaluations(replay)?;
         let mut candidate = Self::new_with_site_registry_and_publication_clock(
             self.service_instance_id.as_str(),
             &self.stream_epoch_prefix,
@@ -483,31 +491,12 @@ impl BackendService {
             candidate.validate_arrival_reference(original, sites)?;
             candidate.store.apply(Operation::Upsert, original.clone())?;
         }
-        for original in replay
-            .snapshot
-            .products
-            .iter()
-            .filter(|p| p.payload_schema_version == motion_envelope::SCHEMA)
+        for RecordedMaximum {
+            original,
+            maximum,
+            reference,
+        } in maxima
         {
-            let maximum: motion_envelope::NominalMotionEnvelope =
-                serde_json::from_value(original.payload.clone())
-                    .map_err(|_| failure("reconstruction maximum invalid"))?;
-            maximum
-                .validate()
-                .map_err(|_| failure("reconstruction maximum invalid"))?;
-            if maximum.evaluated_replay_nanos > position {
-                return Err(failure("reconstruction maximum is future-dated"));
-            }
-            let reference = candidate
-                .store
-                .products()
-                .into_iter()
-                .find(|p| {
-                    p.product_id.as_str() == maximum.reference_product_id
-                        && p.revision.get() == maximum.reference_revision
-                        && p.payload_schema_version == site_motion::SCHEMA
-                })
-                .ok_or_else(|| failure("reconstruction maximum original reference missing"))?;
             let mut store = candidate.base_at(maximum.evaluated_replay_nanos)?;
             store.apply(Operation::Upsert, reference.clone())?;
             let now = candidate.reconstruction_time(maximum.evaluated_replay_nanos)?;
@@ -546,15 +535,6 @@ impl BackendService {
             candidate.store.apply(Operation::Upsert, original.clone())?;
         }
         candidate.site_policy_epoch = replay.policy_epoch.clone();
-        let evaluation_histories: Vec<_> = replay
-            .snapshot
-            .products
-            .iter()
-            .filter(|p| p.payload_schema_version == crate::site::policy::EVALUATIONS_SCHEMA)
-            .collect();
-        if evaluation_histories.len() > 1 {
-            return Err(failure("reconstruction repeats evaluation custody"));
-        }
         if let Some(context) = &replay.policy_context {
             candidate.validate_policy_context(context)?;
             let config = candidate
@@ -566,24 +546,13 @@ impl BackendService {
                 &replay.policy_epoch,
                 &context.preview,
             )?;
-            if let Some(original) = evaluation_histories.first() {
-                let history = crate::site::policy::EvaluationHistory::from_envelope(
-                    original,
-                    &context.preview,
-                )?;
+            if let Some((original, history)) = evaluations {
                 runtime.restore_evaluations(&history, &context.preview)?;
-                candidate
-                    .store
-                    .apply(Operation::Upsert, (*original).clone())?;
+                candidate.store.apply(Operation::Upsert, original.clone())?;
             }
             runtime.retain_recorded_context(context.clone());
             candidate.site_policy = Some(runtime);
         } else if let Some(config) = candidate.site_policy_config().cloned() {
-            if !evaluation_histories.is_empty() {
-                return Err(failure(
-                    "reconstruction evaluation custody lacks original context",
-                ));
-            }
             let evidence = candidate
                 .session
                 .as_ref()
@@ -599,10 +568,6 @@ impl BackendService {
                 &replay.policy_epoch,
                 evidence,
             )?);
-        } else if !evaluation_histories.is_empty() {
-            return Err(failure(
-                "reconstruction evaluation custody lacks a policy owner",
-            ));
         }
         let recorded: Vec<_> = replay
             .snapshot
@@ -745,6 +710,76 @@ impl BackendService {
         *self = candidate;
         Ok(())
     }
+}
+
+struct RecordedMaximum<'a> {
+    original: &'a ProductEnvelope,
+    maximum: motion_envelope::NominalMotionEnvelope,
+    reference: &'a ProductEnvelope,
+}
+
+fn recorded_maxima(
+    replay: &RecordedReplay,
+    position: u64,
+) -> Result<Vec<RecordedMaximum<'_>>, BackendError> {
+    let products = &replay.snapshot.products;
+    products
+        .iter()
+        .filter(|p| p.payload_schema_version == motion_envelope::SCHEMA)
+        .map(|original| {
+            let maximum: motion_envelope::NominalMotionEnvelope =
+                serde_json::from_value(original.payload.clone())
+                    .map_err(|_| failure("reconstruction maximum invalid"))?;
+            maximum
+                .validate()
+                .map_err(|_| failure("reconstruction maximum invalid"))?;
+            if maximum.evaluated_replay_nanos > position {
+                return Err(failure("reconstruction maximum is future-dated"));
+            }
+            let reference = products
+                .iter()
+                .find(|p| {
+                    p.product_id.as_str() == maximum.reference_product_id
+                        && p.revision.get() == maximum.reference_revision
+                        && p.payload_schema_version == site_motion::SCHEMA
+                })
+                .ok_or_else(|| failure("reconstruction maximum original reference missing"))?;
+            let payload = serde_json::to_vec(&reference.payload)
+                .map_err(|_| failure("reconstruction maximum reference encoding failed"))?;
+            if maximum.reference_payload_sha256 != format!("{:x}", Sha256::digest(payload)) {
+                return Err(failure("reconstruction maximum reference payload differs"));
+            }
+            Ok(RecordedMaximum {
+                original,
+                maximum,
+                reference,
+            })
+        })
+        .collect()
+}
+
+fn recorded_evaluations(
+    replay: &RecordedReplay,
+) -> Result<Option<(&ProductEnvelope, EvaluationHistory)>, BackendError> {
+    let mut evaluations = replay
+        .snapshot
+        .products
+        .iter()
+        .filter(|p| p.payload_schema_version == EVALUATIONS_SCHEMA);
+    let Some(original) = evaluations.next() else {
+        return Ok(None);
+    };
+    if evaluations.next().is_some() {
+        return Err(failure("reconstruction repeats evaluation custody"));
+    }
+    let context = replay
+        .policy_context
+        .as_ref()
+        .ok_or_else(|| failure("reconstruction evaluation custody lacks original context"))?;
+    Ok(Some((
+        original,
+        EvaluationHistory::from_envelope(original, &context.preview)?,
+    )))
 }
 
 fn initial_store(

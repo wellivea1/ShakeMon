@@ -4587,6 +4587,9 @@ async fn check_private_replay_reconstruction(
         return Ok(());
     }
     let mut restarted = construct("epoch.restarted")?;
+    // A corrupted recorded binding is refused before rebuilding the archive.
+    let unavailable = descriptor.with_extension("pending-recovery-check");
+    fs::rename(&descriptor, &unavailable)?;
     let mut corrupted = checkpoint.clone().ok_or("checkpoint")?;
     corrupted
         .replay
@@ -4599,10 +4602,14 @@ async fn check_private_replay_reconstruction(
         .ok_or("maximum")?
         .payload["reference_payload_sha256"] = serde_json::json!("f".repeat(64));
     let before = restarted.snapshot();
+    let refusal = restarted
+        .attach_reconstruction_file(writer.clone(), Some(corrupted))
+        .err()
+        .ok_or("changed maximum reference digest must be refused")?;
     assert!(
-        restarted
-            .attach_reconstruction_file(writer.clone(), Some(corrupted))
-            .is_err()
+        refusal
+            .to_string()
+            .contains("maximum reference payload differs")
     );
     assert_eq!(
         restarted.mode(),
@@ -4629,10 +4636,14 @@ async fn check_private_replay_reconstruction(
         .find(|p| p.payload_schema_version == eew_backend::site::policy::EVALUATIONS_SCHEMA)
         .ok_or("evaluation companion")?
         .payload["warning_capability"] = serde_json::json!(true);
+    let refusal = restarted
+        .attach_reconstruction_file(writer.clone(), Some(corrupted))
+        .err()
+        .ok_or("unqualified evaluation authority must be refused")?;
     assert!(
-        restarted
-            .attach_reconstruction_file(writer.clone(), Some(corrupted))
-            .is_err()
+        refusal
+            .to_string()
+            .contains("invalid original evaluation custody header")
     );
     assert_eq!(
         restarted
@@ -4643,6 +4654,8 @@ async fn check_private_replay_reconstruction(
             .collect::<Vec<_>>(),
         before.products
     );
+    assert!(restarted.reconstruction_file().is_none());
+    fs::rename(&unavailable, &descriptor)?;
     restarted
         .attach_reconstruction_file(writer.clone(), checkpoint)
         .map_err(|e| format!("pressure={pressure}; {e}"))?;
