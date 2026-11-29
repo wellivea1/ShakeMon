@@ -110,26 +110,30 @@ directory in the Windows session namespace. Their ACL grants access to the
 owning user and LocalSystem. The launcher's readiness probe checks the daemon
 PID, then the console opens its own connection. [Launcher source](../tools/windows-offline-launcher/launcher.cpp) · [Windows kernel object namespaces](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces)
 
-The daemon rejects remote clients on the first and replacement pipe instances.
-Both use the Windows default pipe ACL, which grants read access to Everyone.
-The client hello checks protocol compatibility after Windows admits a
-connection. Cross-account isolation remains open. Apply an explicit owner ACL
-when creating each pipe instance and fail closed if it cannot be applied.
+The daemon creates the first and replacement pipe instances with an explicit
+ACL granting access to its process user and LocalSystem. It rejects remote
+clients and stops on descriptor, initial bind or replacement failure. The
+client hello checks protocol compatibility after Windows admits a connection.
+The developer-host lifecycle runs predate the daemon ACL. Cross-account
+installation acceptance remains open.
 [Daemon endpoint](../apps/eewd/src/serve.rs) · [Client admission](../crates/eew-backend/src/session/owned.rs) · [Windows named-pipe security](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)
 
 Use two authorized, non-elevated Windows accounts on a clean host with the
 exact candidate and its bundled authored replay.
 
-1. Under account A, record the daemon PID and confirm the initial listener is
-   available before the readiness probe or console connects. Establish the
-   original replay after the initial access check. Repeat the access checks on
-   an available replacement instance after normal console close and reopen.
+1. Under account A, start the exact candidate daemon with `--serve` and a
+   fresh local `--endpoint`. Record its PID and confirm the initial listener
+   is available without opening the pipe. Run the initial access checks,
+   then open the bundled authored replay in the console. Close the console
+   and repeat the access checks on the available replacement listener before
+   reopening it.
 2. Under account B, check read-only and ordinary read/write opens against
    each of those exact live test instances. Require `ERROR_ACCESS_DENIED`
    before the protocol hello. A busy or missing pipe leaves the case unverified.
-3. Verify A still receives the original replay from the same daemon PID.
-   Start and stop B's own launcher and verify that A's daemon and replay
-   remain current.
+3. Reopen A's console and verify it receives the original replay from the
+   same daemon PID. Exercise the normal launcher separately because its
+   readiness probe consumes the initial listener. Start and stop B's own
+   launcher and verify that A's daemon and replay remain current.
 
 ### Build the per-user MSI
 
