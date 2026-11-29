@@ -389,7 +389,7 @@ mod tests {
                 .any(|field| { source.matches_field(field, "event.demo.source:2") })
         );
         let tree = crate::a11y::tree_of(|ui| {
-            assert!(show(ui, &projected, true).is_none());
+            assert!(show(ui, &projected, true, true).is_none());
         });
         let text: Vec<_> = tree
             .nodes

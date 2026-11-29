@@ -781,7 +781,7 @@ mod tests {
     fn delayed_peer_cut_cannot_restore_an_unchanged_stale_station() {
         let first = Instant::now();
         let now = first + Duration::from_secs(6);
-        let seconds = |whole| MonotonicTimestamp::from_nanos(whole * 1_000_000_000);
+        let seconds = |whole: u64| MonotonicTimestamp::from_nanos(whole * 1_000_000_000);
         let mut backend = BackendView {
             mode: Some(eew_protocol::BackendMode::LiveShadow),
             connection: Connection::Compatible,
