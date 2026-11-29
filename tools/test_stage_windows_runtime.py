@@ -6,7 +6,6 @@ from runpy import run_path
 from unittest import TestCase
 from zipfile import ZipFile
 
-
 verify_region_geography = run_path(
     Path(__file__).with_name("stage-windows-runtime.py")
 )["verify_region_geography"]
