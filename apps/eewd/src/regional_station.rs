@@ -12,7 +12,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
-use eew_core::{Clock, ComponentInputDisposition, NormalizedWaveformRecord};
+use eew_core::{
+    Clock, ComponentInputDisposition, DeclaredComponentTriplet, NormalizedWaveformRecord,
+};
 use eew_ingest::{AdmittedChannelEpoch, SeedLinkStationKey};
 use eew_protocol::{ProducerIdentity, ProductEnvelope};
 use serde::Serialize;
@@ -23,6 +25,7 @@ const MAX_STATION_CHANNELS: usize = 16;
 struct Station {
     connection: String,
     processor: DevelopmentStationProcessor,
+    declared_triplet: Option<DeclaredComponentTriplet>,
     latest: BTreeMap<String, Arc<NormalizedWaveformRecord>>,
     failure: Option<String>,
     working: Option<WorkingState>,
@@ -262,6 +265,7 @@ impl RegionalStationRuntime {
                     } else {
                         DevelopmentStationProcessor::new(producer.clone())?
                     },
+                    declared_triplet: None,
                     latest: BTreeMap::new(),
                     failure: None,
                     working: working_retirement.then(WorkingState::default),
@@ -432,6 +436,46 @@ impl RegionalStationRuntime {
             });
         self.complete_clock(&clock)?;
         result
+    }
+
+    /// An unusable forward input on a declared component ends this station's
+    /// selected physical state. Previously admitted sample time stays closed.
+    pub(crate) fn refuse_recorded_station_epoch(
+        &mut self,
+        key: &SeedLinkStationKey,
+        connection: &str,
+        source: &str,
+        end: eew_domain::UtcTimestamp,
+        clock: &dyn Clock,
+        reason: &str,
+    ) -> Result<Option<Vec<ProductEnvelope>>> {
+        let Some(station) = self.stations.get(key) else {
+            return Ok(None);
+        };
+        let affects_native = station.connection == connection
+            && station
+                .declared_triplet
+                .as_ref()
+                .is_some_and(|triplet| triplet.sources().iter().any(|item| item == source))
+            && station.latest.get(source).is_none_or(|latest| {
+                latest.admitted_miniseed().expected_next_sample_time_utc() < end
+            });
+        if !affects_native {
+            return Ok(None);
+        }
+        let clock = ProcessingClock::new(clock, self.last_clock);
+        self.observe_clock(&clock)?;
+        let station = self
+            .stations
+            .get_mut(key)
+            .context("declared station disappeared")?;
+        let terminals = station.withdraw_motion(&clock, reason)?;
+        station.admit_motion_products(&terminals);
+        station.invalidate()?;
+        station.latest.clear();
+        station.failure = None;
+        self.complete_clock(&clock)?;
+        Ok(Some(terminals))
     }
 
     pub(crate) fn selected_connection(&self, key: &SeedLinkStationKey) -> Option<&str> {

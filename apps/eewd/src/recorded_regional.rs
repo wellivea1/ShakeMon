@@ -27,16 +27,18 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use eew_capture::{CaptureStorage, verify_manifest_file};
-use eew_core::{ClockReading, ManualClock, SeedLinkIngressConnection};
+use eew_core::{
+    ClockReading, ManualClock, NormalizationError, SeedLinkIngressConnection, SeedLinkIngressError,
+};
 use eew_domain::{
     EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId, ServerReceiptTimestamp,
-    TransportSessionId,
+    TransportSessionId, UtcTimestamp,
 };
 use eew_ingest::{
     AdmittedStationXmlSnapshot, FrameLimits, SeedLinkEndpoint, SeedLinkProtocol,
     SeedLinkSessionConfig, SeedLinkStationKey, SeedLinkStationSubscription,
     SeedLinkTransportSecurity, SequenceDisposition, StationXmlAdmissionProfile, StationXmlLimits,
-    StationXmlSnapshotProvenance, admit_stationxml,
+    StationXmlSnapshotProvenance, WaveformSourceIdentity, admit_stationxml,
 };
 use eew_protocol::ProducerIdentity;
 use serde::Deserialize;
@@ -49,6 +51,7 @@ use crate::regional_station::{
 
 pub const RECORDED_REGIONAL_SCHEMA: &str = "eew.recorded-regional-ingress/1";
 pub(crate) const RECORDED_MODE: &str = "recorded_replay";
+const DECLARED_STATION_EPOCH_REFUSED: &str = "declared_station_epoch_refused";
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 8;
 const MAX_METADATA: usize = 64;
@@ -623,7 +626,44 @@ impl RecordedHost {
                 if let Some(failover) = &mut self.failover {
                     failover.clear_loss(&self.runtime, &delivery.connection);
                 }
-                output.record(&json!({"record_type":"delivery_refused", "index":index, "connection":delivery.connection, "capture":receipt, "processing_clock":delivery.processing_clock, "reason":error.to_string()}))?;
+                let mut event = json!({"record_type":"delivery_refused", "index":index,
+                    "connection":delivery.connection,"capture":receipt,
+                    "processing_clock":delivery.processing_clock,"reason":error.to_string()});
+                let mut affected = None;
+                if let SeedLinkIngressError::Normalization(NormalizationError::MissingEpoch {
+                    canonical_source,
+                    end_unix_nanos,
+                    ..
+                }) = &error
+                {
+                    // MissingEpoch follows exact provider, station and subscription checks.
+                    let source = WaveformSourceIdentity::from_fdsn_source_id(canonical_source)?;
+                    let station = SeedLinkStationKey::new(source.network(), source.station())?;
+                    let sequence = verified.record().metadata().identity().sequence().get();
+                    if connection
+                        .resume()
+                        .cursor(&station)
+                        .is_none_or(|last| sequence > last)
+                    {
+                        let clock = ManualClock::new(
+                            delivery.processing_clock.utc,
+                            delivery.processing_clock.monotonic,
+                        );
+                        if let Some(terminal) = self.runtime.refuse_recorded_station_epoch(
+                            &station,
+                            &delivery.connection,
+                            canonical_source,
+                            UtcTimestamp::from_unix_nanos(*end_unix_nanos)?,
+                            &clock,
+                            DECLARED_STATION_EPOCH_REFUSED,
+                        )? {
+                            event["scope"] = json!(DECLARED_STATION_EPOCH_REFUSED);
+                            event["terminal_motion_products"] = json!(terminal);
+                            affected = Some((station, terminal));
+                        }
+                    }
+                }
+                output.record(&event)?;
                 if let Some(track) = &mut self.vertical_counts {
                     let frame = eew_ingest::parse_exact_frame(
                         connection.session().protocol(),
@@ -638,6 +678,18 @@ impl RecordedHost {
                         self.deliveries,
                         output,
                     )?;
+                }
+                if let Some((station, products)) = affected {
+                    self.observe_direct_motion(&products, delivery.processing_clock, output)?;
+                    if let Some(source) = &mut self.source {
+                        source.withdraw_stations(
+                            &[station],
+                            delivery.processing_clock,
+                            self.deliveries,
+                            DECLARED_STATION_EPOCH_REFUSED,
+                            output,
+                        )?;
+                    }
                 }
             }
         }

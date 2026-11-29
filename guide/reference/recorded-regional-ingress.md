@@ -472,7 +472,14 @@ With `native_station_diagnostics`, physical frame rows report how many channels
 reached response correction and resampling, their validity counts, the
 orientation disposition and the SHA-256 of any available canonical vectors.
 The digest uses little-endian f64 bits in sample order, with axes Z, N, E.
-Supply explicit processing clock advances to service expiry during silence.
+A forward packet on a declared component of the selected route can fail
+StationXML epoch admission. The refusal preserves its original receipt and
+withdraws that station's current motion at the supplied processing cut. It
+resets that station's working state while preserving closed sample time. The
+direct-motion and source consumers receive that same cut. An auxiliary channel
+or a refused packet fully covered by earlier admitted samples leaves the
+current station motion alone. Supply explicit processing clock advances to
+service expiry during silence.
 
 ### Qualified vertical counts
 
