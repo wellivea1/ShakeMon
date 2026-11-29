@@ -2405,11 +2405,12 @@ mod tests {
     }
 
     #[test]
-    fn pinned_raw_map_popup_opens_only_exact_archive_motion() {
+    fn pinned_raw_map_popup_opens_only_exact_archive_motion()
+    -> Result<(), Box<dyn std::error::Error>> {
         const ACTION: &str = "Inspect original motion";
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir()?;
         let mut motion = projection::authored_motion_fixture();
-        let expected_id = OpaqueId::new("fixture", "authored.motion.current").unwrap();
+        let expected_id = OpaqueId::new("fixture", "authored.motion.current")?;
         motion.product_id = expected_id.clone();
         motion.payload["observation_id"] = expected_id.as_str().into();
         let start = motion.created_utc.unix_nanos();
@@ -2417,7 +2418,7 @@ mod tests {
         let mut channels = Vec::new();
         for (input, axis) in motion.payload["inputs"]
             .as_array_mut()
-            .unwrap()
+            .ok_or("authored original motion inputs")?
             .iter_mut()
             .zip(["Z", "N", "E"])
         {
@@ -2435,12 +2436,12 @@ mod tests {
             channels.push(source);
         }
         let mut previous = motion.clone();
-        previous.product_id = OpaqueId::new("fixture", "authored.motion.other").unwrap();
+        previous.product_id = OpaqueId::new("fixture", "authored.motion.other")?;
         previous.payload["observation_id"] = previous.product_id.as_str().into();
         // Same station, location, and channels with one different original snapshot.
         previous.payload["inputs"][0]["metadata_snapshot_sha256"] = "f".repeat(64).into();
         let mut session = motion.clone();
-        session.product_id = OpaqueId::new("fixture", "authored.session").unwrap();
+        session.product_id = OpaqueId::new("fixture", "authored.session")?;
         session.product_kind = ProductKind::HistoricalSession;
         session.payload_schema_version = eew_backend::historical::HISTORICAL_SESSION_SCHEMA.into();
         session.payload = serde_json::json!({
@@ -2469,7 +2470,7 @@ mod tests {
         let station = station_array::stations(&console.projected, Some(start))
             .into_iter()
             .find(|station| station.key == "XF.TEST.00.HH")
-            .expect("admitted raw archive station");
+            .ok_or("admitted raw archive station")?;
         let render = |console: &mut Console, pinned, events| {
             ctx.run(
                 egui::RawInput {
@@ -2510,10 +2511,13 @@ mod tests {
         console.operator.station = Some(station.key.clone());
 
         let mut missing = session.clone();
-        let _ = missing.payload["channel_geography"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("epoch_sha256");
+        assert!(
+            missing.payload["channel_geography"][0]
+                .as_object_mut()
+                .ok_or("authored channel geography")?
+                .remove("epoch_sha256")
+                .is_some()
+        );
         console.projected = Projected::from_envelopes(&[missing, motion.clone()]);
         let missing = controls(&mut console, true);
         for label in ["Station array", "Waveforms", "Inspect"] {
@@ -2538,7 +2542,7 @@ mod tests {
         let (target, button) = pinned
             .iter()
             .find(|(_, node)| node.label() == Some(ACTION))
-            .expect("original motion button is available to accessibility");
+            .ok_or("original motion button is available to accessibility")?;
         assert!(button.supports_action(accesskit::Action::Focus));
         drop(render(
             &mut console,
@@ -2556,6 +2560,7 @@ mod tests {
         assert_eq!(console.tab, SideTab::Inspect);
         assert!(console.inspector_visible);
         assert!(console.operator.station.is_none());
+        Ok(())
     }
 
     #[test]
