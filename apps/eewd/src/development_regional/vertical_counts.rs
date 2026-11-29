@@ -274,7 +274,13 @@ mod tests {
             let closed = lane.advance(&clock, false);
             assert_eq!(closed.is_some(), expected);
             if let Some(closed) = closed {
-                assert!(matches!(closed.window, super::WindowChange::Completed(_)));
+                let super::WindowChange::Completed(completed) = closed.window else {
+                    panic!("first record's completed count window is unavailable");
+                };
+                assert_eq!(
+                    completed.latest.observation.capture_record_id.as_str(),
+                    records[0].input_record_id(),
+                );
                 assert!(closed.closed_prefix.is_none());
             }
             clock.advance(DurationNanos::from_nanos(5_750_000_000))?;
@@ -286,6 +292,10 @@ mod tests {
                 assert_eq!(
                     prefix.capture_record_id.as_str(),
                     records[1].input_record_id()
+                );
+                assert_eq!(
+                    prefix.capture_parent().sha256,
+                    Some(Sha256Hex::parse(&records[1].capture().unwrap().chunk_id)?),
                 );
                 assert_eq!(
                     prefix.finalized_through_start_utc,

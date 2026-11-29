@@ -229,7 +229,7 @@ pub struct View {
 }
 
 /// Process-local count witnesses with different intake and completion lifetimes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegionalCountLane {
     pub canonical_source: String,
     pub last_completed: Option<super::count_window::CompletedBatch>,
