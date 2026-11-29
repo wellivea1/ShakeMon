@@ -147,9 +147,20 @@ uv build --offline --no-python-downloads --python 3.14.7 --out-dir build/dist
 ```
 
 uv builds the wheel from the source distribution. The isolated builder and
-its Python 3.12+ dependencies have exact versions in `pyproject.toml`. Artifact
-hash verification for the cached build dependencies and distribution review
-are separate release steps.
+its Python 3.12+ dependencies have exact versions in `pyproject.toml`.
+
+For a hash-checked build, place the six original build wheels in a local
+wheelhouse. Keep the same `SOURCE_DATE_EPOCH` and run:
+
+```bash
+uv build --offline --no-python-downloads --python 3.14.7 \
+  --no-cache --no-index --find-links "/path/to/wheelhouse" \
+  --build-constraints build-constraints.txt --require-hashes --out-dir build/dist
+```
+
+uv reads and verifies the original wheel bytes against
+[build constraints](build-constraints.txt). Distribution review remains a
+separate release step.
 
 The source distribution and wheel carry the project [license](LICENSE) and
 [notice](NOTICE). Keep these copies byte-identical with the root `LICENSE` and

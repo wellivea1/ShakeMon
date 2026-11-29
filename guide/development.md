@@ -127,8 +127,9 @@ The CycloneDX 1.5 output preserves uv’s dependency graph across all extras and
 groups, records the original `uv.lock` and `pyproject.toml` digests, and lists
 the locked URLs and expected SHA-256 values for wheels and source distributions.
 The export uses the lock metadata without downloading distributions. Isolated
-build requirements have exact versions in `pyproject.toml`. Artifact hash
-verification and license review require separate release evidence.
+build requirements have exact versions in `pyproject.toml`. The optional
+hash-checked build uses the original pinned build wheels in a local wheelhouse.
+[Python package build instructions](../research/eew-reference/README.md#usage).
 [uv export documentation](https://docs.astral.sh/uv/concepts/projects/export/).
 
 Retain the exact source revision and output digests with the review. A complete

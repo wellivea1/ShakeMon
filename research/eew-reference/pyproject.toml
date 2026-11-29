@@ -42,6 +42,7 @@ eew-stationxml-xsd-reference = "eew_reference.stationxml_xsd_reference:main"
 
 [build-system]
 # Isolated PEP 517 builds resolve these requirements separately from uv.lock.
+# Keep the wheel hashes in build-constraints.txt aligned with these pins.
 requires = [
   "hatchling==1.32.0",
   "packaging==26.3",
