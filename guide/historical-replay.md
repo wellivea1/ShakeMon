@@ -74,6 +74,27 @@ macroseismic rows and identifies their PGA and PGV summaries that match values
 derived from reported intensity. Measured instrumental amplitudes require
 separate admission, even when the list contains rows of other types.
 
+### Archived GlobalQuake input inspection
+
+Use a pinned historical session to check the station routing boundary for the
+archived GlobalQuake baseline.
+
+```sh
+cargo run -p eewctl -- --json replay globalquake-input --session "ABSOLUTE_PATH_TO_SESSION_JSON"
+```
+
+The command verifies the session's original file hashes and reads the waveform
+records through the historical backend. It reports full channel identities,
+sample-time bounds, and available StationXML epoch digests. Record bounds
+include the full original packets that intersect the session.
+
+The [archived reader](https://github.com/xspanger3770/GlobalQuake/blob/c96985c86d5fb10c05d46054b0efc27d9cab7f53/GlobalQuakeCore/src/main/java/globalquake/core/seedlink/SeedlinkNetworksReader.java)
+routes by network and station, so multiple channel or location choices sharing
+that pair are reported as collisions. Select a shared single-channel roster
+explicitly before a matched run. This inspection uses historical sample UTC.
+Actual archived receiver admission, availability clocks and scientific outcomes
+require a separately recorded matched execution.
+
 ### External phase references
 
 Historical-session schema 3 additionally accepts SHA-256-pinned

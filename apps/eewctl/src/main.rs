@@ -57,6 +57,7 @@ mod capture_grant;
 mod decision_content;
 mod decision_events;
 mod development_signing;
+mod globalquake_input;
 mod provider_support;
 mod shadow_receiver;
 mod warning_opportunity;
@@ -472,6 +473,13 @@ enum WaveformCommand {
 
 #[derive(Debug, Subcommand)]
 enum ReplayCommand {
+    /// Inspect archived GlobalQuake station routing for a SHA-256-pinned historical session.
+    #[command(name = "globalquake-input")]
+    GlobalQuakeInput {
+        /// Local historical replay descriptor.
+        #[arg(long)]
+        session: PathBuf,
+    },
     /// Execute a verified capture replay and optionally persist its canonical ledger.
     Run {
         /// Override the configured capture directory.
@@ -1890,6 +1898,9 @@ async fn run(cli: &Cli) -> Result<CommandStatus> {
             })?;
             Ok(CommandStatus::Success)
         }
+        Command::Replay {
+            command: ReplayCommand::GlobalQuakeInput { session },
+        } => globalquake_input::run(cli.json, session),
         Command::Replay {
             command:
                 ReplayCommand::Run {
