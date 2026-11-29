@@ -51,9 +51,11 @@ You can always visit a different workspace. On the personal map, open **Details 
 
 The demo identifies itself as **Authored demo**. **Alert status unavailable** means ShakeMon lacks current local alert state. Experimental alerts and display tests appear inside the window. External warning delivery and protective actions are disabled. Keep official earthquake alerts enabled where available.
 
-The authored demo illustrates changing products and replay controls. To see real station traces, open a permitted recording that includes waveforms. See [historical replay](historical-replay.md).
+The authored demo illustrates changing products and replay controls. In Station explorer, **Open recording…** lets you load a permitted recording with waveforms. In Network monitor, use **Tools → Open recording…**. [Historical replay](historical-replay.md)
 
 ## Stop and reconnect
+
+To try the connection indicator with the local demo you just started, leave the console open, stop that demo service, and watch the card change to **Alert status unavailable**. Restart the demo service at the same endpoint. Once it reconnects, the card shows the state supplied by the new service. A labelled **Preview alert card** tests only the local display. [Watch-card states](console.md#watch-map)
 
 Closing the console leaves the background service running. Reopen the console
 to reconnect. Your startup layout is saved separately from the data session. Set

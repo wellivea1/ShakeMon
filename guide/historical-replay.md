@@ -98,7 +98,7 @@ routes by network and station, so multiple channel or location choices sharing
 that pair are reported as collisions. Select a shared single-channel roster
 explicitly before a matched run. This inspection uses historical sample UTC.
 Actual archived receiver admission, availability clocks and scientific outcomes
-require a separately recorded matched execution.
+require a separately recorded matched execution. Compare the receipt, decision and display boundaries separately when testing the map and its alert card. [GlobalQuake comparison and acceptance](operator-parity.md)
 
 ### External phase references
 

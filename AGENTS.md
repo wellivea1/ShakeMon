@@ -7,6 +7,11 @@ scientific core, defensible detection and timing, reliable revisioned alerts,
 and a cross-platform reference client. The long-term comparison target is the
 archived GlobalQuake 0.11.0 implementation. Improvement claims require evidence.
 
+Build the station processing needed for alerting and intensity estimation first.
+The first user-facing milestone is reliable **Map + alert**. Station explorer
+and Network monitor expose the evidence behind it. Use the [parity assessment](guide/operator-parity.md)
+for the desktop workflow reference, scientific comparison and acceptance checks.
+
 Complete the user's requested deliverable. A task ends when that deliverable is
 implemented, appropriately checked, and reported, or when a specific dependency
 blocks it. Repository-wide software completion is a release objective, not the

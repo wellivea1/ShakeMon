@@ -1,149 +1,53 @@
-# A tour of ShakeMon
+# Using the ShakeMon console
 
-[Guides](README.md) · [Reading the data →](reading-the-data.md)
+Choose a home in setup. All three layouts follow the same data source and backend clock. Visit any other workspace without changing your saved home. Use **Details → Startup layout…** on the watch map or **Tools → Startup layout…** in a detailed workspace to change what opens next time. [First run](getting-started.md#choose-your-starting-layout)
 
-Think of the console as a way to inspect what the background service knows at a
-particular point in a replay or development run. The service owns the data and
-clock; the window presents them.
+<a id="watch-map"></a>
+<a id="start-with-the-mode-and-health"></a>
 
-The personal layout opens on **Map + alert**. A single card gives the local alert state and operating mode. Open **Details** to check the connection or preview the alert card. Expand **Workspaces and map layers** for the workspace directory, station traces, published shaking layers and recordings. Every expanded workspace has a **Map + alert** command.
+## Map + alert
 
-**Station explorer** opens on synchronized station traces. **Network monitor** opens on the analysis map with linked traces. Change what opens next time in **Details → Startup layout…** on the watch map or **Tools → Startup layout…** elsewhere. See [first-run setup](getting-started.md#choose-your-starting-layout).
+The personal view is a map and one card at the lower left. Read the source line first. **Authored demo**, **Historical replay** and **Live shadow · clock unqualified** describe different kinds of input. The offline map can remain visible after the service disconnects.
 
-## Start with the mode and health
+| What the card shows | How to read it |
+| --- | --- |
+| **No active alert** | The current local view has no active decision to show. This can also occur in a demo or a run without a warning policy. It gives no assurance about shaking at your location. |
+| **Local decision preview** or a decision record with a revision | The service supplied a development presentation or an admitted decision record. Check the state and revision in Details. A cancellation or expiry ends that decision. A recorded expiry uses the producer's clock. |
+| **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
+| **Display test · local example** | You chose **Details → Preview alert card**. **End test** closes the example. The current card remains visible. |
 
-Before reading a result, check whether you are looking at an **authored demo**,
-**historical replay** or **development live shadow**. Then check connection,
-clock qualification, data age and any loss or degradation notices.
+**Details** shows the service connection, data source and alert output. Acknowledging an available local presentation records that choice on the device. To see more on the same map, expand **Workspaces and map layers** and turn on **Stations and traces** or **Published event and shaking layers**. Both start off for a personal user. For measurements used by a site decision, open **Sites** from the workspace chooser. Desktop notifications, sound, speech and automated protective actions are disabled.
 
-A connected service does not by itself mean that a measurement is fresh, a clock
-is accurate or a model is calibrated. The experimental/no-warning status remains
-visible throughout the app.
+<a id="find-your-workspace"></a>
 
-## Find your workspace
+## Station explorer
 
-| View | Use it to… | Keep in mind |
-| --- | --- | --- |
-| **Map + alert** | Monitor the map and one local alert card. | Connection loss makes alert status unavailable. |
-| **Station array** | Compare original components across one to three instruments. | Columns share a UTC window. Each channel has its own amplitude scale. |
-| **Alerts** | Inspect local presentations, decision history or a display preview. | Display previews exercise the card locally. |
-| **Map** | Inspect original fields and select admitted station observations against offline geographic context. | A station marker, a direct-motion field and a source estimate have different meanings. |
-| **Events** | Inspect published hypotheses, source revisions and retained lifecycle records. Open an original linked arrival or shaking field in the map inspector. | A reviewed catalogue source and a modelled estimate are separate records. |
-| **Products** | Inspect published products, revisions and retained lifecycle/decision records. | Bookkeeping records and development previews are not delivered warnings. |
-| **Stations** | Read station observations, candidate detections, phase picks and development conversions. | A candidate or pick is not an associated event; unavailable motion is not zero. |
-| **Waveforms** | Inspect replay traces and pick markers or the selected live station's recent counts. | Read the trace's own units and source identity; raw counts are not physical ground motion. |
-| **Sites** | Manage local monitored locations and inspect their separate references. | A nominal point or containing grid cell is not a qualified site-impact estimate. |
-| **Lineage** | Follow the original inputs and identities behind a result. | Revisions and different scientific tracks should stay distinguishable. |
+**Station array** puts up to three stations on the same time axis. Each component shows its own numerical amplitude scale and units. Use it to check whether a station really supplied samples for a decision window. A channel in raw counts still needs a supported instrument response and processing path to yield physical motion. If the session offers no channels, **Open recording…** is available when the service accepts recordings. [Station motion](reference/station-motion.md) · [Open a recording](historical-replay.md)
 
-In **Waveforms**, scroll the channel lanes while session provenance stays below
-the plot. Tab moves focus through the original channels; Space selects the focused
-channel. **Open waveform** from an observation reveals that exact channel when its
-trace is available. You can then scroll elsewhere without losing the selection.
-The waveform cursor and station markers follow the backend's replay data time.
-When that time is unavailable, the raw traces remain available for inspection.
+On a map with stations enabled, hover over a triangle to inspect its components. Click to pin the preview or follow the station into **Station array** or **Waveforms**. An open triangle can have a known position and unknown sample coverage. A clock beside it reports receipt freshness separately. A gap breaks the trace. Click a channel or use the keyboard to inspect its identity and timing. In **Stations**, the observation inspector exposes the original window, component peaks and waveform links.
 
-For a regional station served by the local daemon, select an admitted channel in
-**Waveforms**. The plot asks for the last 30 seconds on that channel's original
-sample clock. It shows retained counts, leaves missing spans blank, and keeps
-the last plotted trace with a stale label if new samples stop arriving.
-**Connection and alerts → Station processing** shows the separate host receipt time
-and current delivery state. [Regional setup](live-development.md)
+For a regional live-shadow channel, **Waveforms** requests the recent window on that channel's sample clock. A held trace can remain visible with a stale label. Check host receipt status in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
 
-## Inspect the map without changing the science
+## Network monitor
 
-The map inspector can select an original arrival, direct-motion, source
-prediction, source-MMI or historical motion field. Row/column controls and map
-clicks inspect that field's **native cell**, even when a different surface is
-painted on the map. Selecting a cell does not resample or combine its values.
+The analysis **Map** opens with linked station traces. They sit beside a wide map and below a narrower one. When only station observations are available, the dock shows the readings. Use **Events** to open a published field for a particular source revision. The inspector identifies which product and native cell you are reading. **Products** and **Lineage** expose revisions, parents and model identities. **Map + alert** returns directly to the quiet map.
 
-A missing product keeps its selection and displays an unavailable state. Live
-arrivals remain conditional references without a countdown. Offline Natural
-Earth context is a geographic display aid, not additional scientific coverage.
+<a id="inspect-the-map-without-changing-the-science"></a>
 
-Station motion uses the original admitted metadata position. A position can be
-available even when physical motion is unavailable; missing or conflicting
-positions withhold the marker. The neutral marker grammar distinguishes
-available motion, unavailable measures, clipping and selection.
+### Work with the map
 
-Select a station row in **Stations** or its admitted map marker
-to open the observation inspector. The station identity and revision stay visible
-while **Original window and inputs** scrolls separately. At ordinary heights,
-PGA/PGV and their qualifications also stay visible; short windows let that value
-block scroll so the original inputs remain reachable. Tab to the values block,
-then use Up/Down or Page Up/Page Down to scroll its qualifications. At enlarged
-text scales with very little vertical space, the whole observation scrolls.
-The disclosure includes the full observation identity, original component peaks,
-UTC windows and explicit waveform choices. The **Inspector** button opens or closes the right panel. **Inspect**, **Layers**, **Legend** and **Sites** share that space. Switching tabs preserves the selected observation.
+Drag to pan, use the wheel to zoom, or use the map controls to fit the available geography. **Inspector** opens the property pane. Select the displayed field and read its measure, units, age, support and scale. A coordinate graticule is an optional geographic reference. Scientific cell edges follow the actual data grid.
 
-## Work with the map
+A station observation, a field estimated from nearby stations and a source-based shaking forecast have different meanings. Changing map opacity or zoom leaves each underlying value alone. A regular grid paints a single value per native cell. Missing coverage leaves the cartography visible. Each eligible source revision can have its own footprint. The demo's 300 km field is an authored example. The backend's named models and available station data determine real coverage. A reported JMA station intensity is a point on its own ordinal scale. [Source-model footprint](reference/source-models.md#inspect-conditional-ground-motion-scenarios) · [Reported JMA intensities](historical-replay.md#reviewed-jma-station-intensities) · [Map sources](../assets/map-context/operator/README.md)
 
-Choose **PGA**, **PGV**, **MMI from PGA** or **MMI from PGV** in the map toolbar. The docked key describes the original track, measure and unit. MMI needs a published conversion linked to the selected source prediction and revision. An unavailable field leaves the geography visible.
+### Keep sites private
 
-Waveform envelopes retain the original time-bin width and extremes. An empty interval in the recording breaks the trace at every display width. Expanded waveform lanes and the linked station dock show numeric bounds and units.
-
-Each native cell has one data color and a consistent opacity over the terrain. **Layers → Field opacity** controls the blend. **Native cell outlines** shows the actual product resolution. Missing cells have no fill. Roads, labels and positions use the same geographic projection as the product. Extrapolation and age have separate marks and toggles. **Geographic coordinate lines** is an optional geographic reference.
-
-Hover over a station triangle to see up to three original components. Click to pin the preview, open **Station array** or **Waveforms**, or inspect the station. Filled, half-filled, barred and open triangles distinguish sample coverage at the cursor. In the map toolbar, **Station trace dock** opens linked traces below the map or beside it on wide windows. **Stations** also lists instruments without a geographic position. External catalog origins use a labelled diamond.
-
-For conditional source forecasts, the backend can generate an event-centred grid at each earthquake revision. In the map inspector, **Displayed map** lets you follow one earthquake when several source tracks or a direct station field are available. **Automatic** returns to the overview. The fit, legend and cell inspector use the chosen field. [Source-model coverage](reference/source-models.md#inspect-conditional-ground-motion-scenarios)
-
-The bundled regional demo computes PGA at the centres of a 58-row by 70-column grid at 0.1° spacing. It publishes an authored shaking footprint out to 300 km. Centres beyond 110 km are extrapolated, centres beyond 135 km carry a stale age, and a sector east-southeast of the source has missing coverage beyond 110 km. All four grid edges lie outside the footprint. The map shows the geographic context beyond it. The earlier 30-by-30 reference replay retains its original 165 km limit. A direct-motion field samples eligible station inputs at the centres of its configured grid. The radius, age, clipping and input-quality rules can leave adjacent centres without a value. A purple or cyan arrival band belongs to the separate S or P timing layer.
-
-**Connection and alerts** opens connection details, input health, processing history and local decision review. Reach it from **Details** on the watch map or **Tools** in a workspace. Desktop
-notifications, sound and speech are unavailable in this build.
-
-The offline atlas covers the world, with regional terrain for the western US and Japan and detailed coast, streets and place names in the Los Angeles South Bay. The geographic map remains available when the service disconnects. [Cartographic sources and coverage](../assets/map-context/operator/README.md)
+In **Sites**, **Arrivals** shows the available conditional P and S references. **Motion** keeps observed and forecast quantities separate. **Policy** shows recorded development decisions and **Review** shows later outcomes. Exact private coordinates require the explicit **Details** disclosure. The saved startup layout and the private site registry are separate. [Site persistence](reference/local-service.md)
 
 ## Use replay controls
 
-Play, pause, step, seek and reset act through the background service. Revisions
-appear at their declared availability times, and expiry remains part of replay.
-The controls are withheld in development live-shadow mode.
-
-If a running replay stops receiving clock updates, the console labels the held
-position **Last observed**. A confirmed pause keeps its recorded position while
-the service stays connected.
-
-Forward and backward navigation do not yet establish complete historical policy
-equivalence. See [replay behavior and limits](historical-replay.md#playback-and-seeking)
-if you are comparing policy previews across navigation paths.
-
-Press **F1** for the current shortcuts. Press **F11** to enter fullscreen and
-press it again to restore the window. Use the keyboard-accessible selectors when
-a target is difficult to pick on the map.
-
-## Keep sites private
-
-The Sites workspace separates **Overview**, **Arrivals**, **Motion**, **Policy**,
-**Review** and **Details**. Exact private coordinates are disclosed only through
-the explicit **Details** choice. Selecting a different site returns that
-disclosure to Overview.
-
-- **Arrivals** contains separate conditional P/S references. Fast/nominal/slow
-  values describe model sensitivity, not a guaranteed arrival window.
-- **Motion** keeps source scenarios, source MMI and direct observed motion
-  separate. Each retains its own units, inputs, age and expiry.
-- **Policy** shows recorded development previews; **Review** contains separate
-  later outcomes. Neither enables warning delivery or protective action.
-- **Details** exposes original identities and the private location. Be careful
-  when sharing a screenshot of this tab.
-
-At a saved nominal location, the app can inspect a containing native grid cell
-or a backend-produced point reference, depending on the product. These are
-different bases: coordinate radius, elevation, measured site response and total
-uncertainty are not generally propagated. Authoritative site impact remains
-unavailable.
-
-Use a private registry if you want persistent sites. The
-[local-service guide](reference/local-service.md) explains persistence and replay
-checkpoints. Use authored site fixtures for shareable screenshots.
+In an expanded replay workspace, use the bottom controls to play, pause, step or seek. Publications appear at their recorded or declared availability times. **Last observed** identifies a held replay position when its running clock goes stale. Live shadow uses the station and service clocks. **F1** lists current shortcuts and **F11** toggles fullscreen. [Playback and seeking](historical-replay.md#playback-and-seeking)
 
 ## When the connection changes
 
-The service survives a closed console. Reconnect restores the service's
-revisioned state; it does not manufacture a new scientific observation. A
-disconnected, expired or withheld product may retain its original record while
-its current numeric display is unavailable.
-
-For more on missing values and timing, see [reading the data](reading-the-data.md).
-For native screenshot options, see [UI captures](reference/ui-capture.md).
+The background service continues when a console closes. After reconnecting, the console requests the service's coherent state. An old trace, last position or terminal decision can still be inspected with its recorded status. For performance, warning-time or alert-delivery comparisons, keep sample time, receipt, decision, presentation and receiver clocks distinct. [Reading the data](reading-the-data.md) · [Parity and recovery checks](operator-parity.md) · [Native screenshots](reference/ui-capture.md)

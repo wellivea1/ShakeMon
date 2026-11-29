@@ -2,6 +2,8 @@
 
 ![ShakeMon vector wordmark](../assets/brand/wordmark.svg)
 
+The personal layout must work as a complete monitoring view. A person can remain on the map through a decision update, a loss of connection and recovery. Station explorer and Network monitor make the contributing station data and event history inspectable. [Parity acceptance criteria](operator-parity.md#how-to-test-the-milestone)
+
 On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. A current service with no active decision reads **No active alert**.
 
 ## First launch and startup layout

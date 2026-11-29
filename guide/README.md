@@ -1,46 +1,32 @@
 # ShakeMon guides
 
-[← Back to ShakeMon](../README.md)
+[Back to ShakeMon](../README.md)
 
-Start with the app, then go deeper when you need to. The guides distinguish the
-authored demo, historical data and optional live development modes throughout.
+<a id="new-to-shakemon"></a>
+<a id="choose-a-task"></a>
 
-## New to ShakeMon?
+Start the local service, open the native console and choose a starting layout. **Map + alert** can be your permanent home. Opening another view leaves the saved choice intact. [First run](getting-started.md)
 
-1. **[Run the local demo](getting-started.md).** Start the service and console;
-   no provider account or waveform download is needed for the demo.
-2. **[Take the console tour](console.md).** Find your way around the map,
-   observations, waveforms, products and private sites.
-3. **[Learn what the values mean](reading-the-data.md).** Understand motion,
-   intensity, clocks, missing data and the limits of a research result.
-
-## Choose a task
-
-| Your task | Guide |
+| Starting layout | Read this when you want to… |
 | --- | --- |
-| Open permitted waveform data already on your machine | [Historical replay](historical-replay.md) |
-| Make a short, explicitly configured provider capture | [Bounded live development](live-development.md) |
-| Understand the Rust service, native client and research tools | [Architecture](architecture.md) |
-| Make and check a contribution | [Development](development.md) |
+| **Map + alert** · Personal | Understand a quiet card, a decision revision or a lost connection. [Use the watch map](console.md#watch-map) |
+| **Station explorer** · Citizen scientist | Inspect the station and components behind a measurement, identify missing samples or open a permitted recording. [Explore stations](console.md#station-explorer) · [Historical replay](historical-replay.md) |
+| **Network monitor** · Professional | Link original traces, an event revision, its geographic field and available site references. [Monitor the network](console.md#network-monitor) · [Source models](reference/source-models.md) |
 
-## Go deeper
+## Implementation priorities
 
-These references are for configuring or developing a particular capability.
-You do not need to read them before trying the app.
+Reliable map and alert behavior depends on usable station data. The parity assessment identifies what works, where evidence is missing, and how to test updates, loss and recovery on the personal map. [GlobalQuake parity](operator-parity.md)
 
-| Reference | What it covers |
+<a id="go-deeper"></a>
+
+## Technical guides
+
+| Subject | Guide |
 | --- | --- |
-| [Station motion](reference/station-motion.md) | Finite-window PGA/PGV, causal conversion, development MMI, local fields and post-event review |
-| [Source models](reference/source-models.md) | External/system pick tracks, source fitting, conditional arrivals, prediction and source MMI |
-| [Local service and recovery](reference/local-service.md) | Local endpoints, development signing, private sites and replay checkpoints |
-| [Retained ledgers](reference/ledgers.md) | Event/decision bookkeeping, inspection, reference verification and continuation |
-| [UI captures](reference/ui-capture.md) | Native screenshots and explicitly scoped frame reports |
-| [Contracts](reference/README.md) | Versioned schemas, compatibility and source definitions |
+| Measurements, intensity, age and uncertainty | [Reading the data](reading-the-data.md) · [Station motion](reference/station-motion.md) |
+| Local service, private monitored sites and recovery | [Local service](reference/local-service.md) · [Retained ledgers](reference/ledgers.md) |
+| Permitted live acquisition and recorded regional input | [Bounded live development](live-development.md) · [Recorded regional ingress](reference/recorded-regional-ingress.md) |
+| Visual design, native captures and performance measurements | [Design language](design-language.md) · [UI captures](reference/ui-capture.md) |
+| Packages, protocol and contribution checks | [Architecture](architecture.md) · [Contracts](reference/README.md) · [Development](development.md) |
 
-> [!NOTE]
-> Examples containing names such as `PRIVATE_CONFIG` or `PRIVATE_ROOT` are
-> templates. Replace them with your own permitted configuration and local paths.
-> Development examples do not select a scientific model or enable warnings.
-
-The [license](../LICENSE) and [notices](../NOTICE) apply to project-authored
-material. Waveforms, metadata and other third-party inputs have separate rights.
+Examples with names such as `PRIVATE_CONFIG` require your own permitted configuration and local paths. Waveforms and metadata retain their original terms. [License](../LICENSE) · [Notices](../NOTICE)

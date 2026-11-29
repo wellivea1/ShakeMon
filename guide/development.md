@@ -8,6 +8,8 @@ about what your checks establish.
 
 ## Get oriented
 
+Prioritize a station or processing defect when it prevents a supported alert or intensity estimate. Verify its effect at the sensor and on the user’s map. The parity assessment lists the required comparisons, failure cases and delivery limits. [Map and alert milestone](operator-parity.md)
+
 - [Run the demo](getting-started.md) and [take the tour](console.md).
 - Find the responsible package in the [workspace map](architecture.md#find-the-code).
 - For a data-format change, read the relevant [contract](reference/README.md)

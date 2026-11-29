@@ -11,7 +11,7 @@ you. Start with the mode, then the value's units, inputs, time and qualification
 | --- | --- | --- |
 | **Authored demo** | Project-created examples | How the app presents controls, products and changing state. It is not a real earthquake record. |
 | **Historical replay** | Permitted local waveform files, metadata and any explicitly declared external references | How the selected development pipeline behaves on those inputs. Historical playback does not measure live transport latency. |
-| **Development live shadow** | An explicitly enabled, finite provider capture | How bounded acquisition and optional development consumers behave during that run. Clock, scientific and operational qualification remain separate. |
+| **Development live shadow** | An explicitly configured station service. Depending on the run it can receive a finite provider capture or replay retained station traffic through a local transport. | Read the run provenance to identify the actual input and receipt clock. A live-shadow window alone establishes neither a live provider connection nor warning lead time. |
 
 An external phase reference can be useful for development without being a pick
 made by ShakeMon. Retrospective availability schedules are not captured arrival
@@ -48,6 +48,8 @@ metadata, clipping, unsupported response paths and loss can have different
 consequences.
 
 ## Keep the scientific tracks separate
+
+Station processing comes first for both alerting and intensity estimation. Check channel identity, instrument response, original units, continuity and freshness before reading a physical value. A recorded trace may still be useful when motion at that station is unavailable. [Station inputs and direct motion](reference/station-motion.md) · [Desktop parity](operator-parity.md)
 
 Direct station motion does not require an associated source. A source estimate
 does not fill a missing station measurement. A point observation does not supply
