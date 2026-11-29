@@ -1,8 +1,9 @@
 """Outline the ShakeMon wordmark with the bundled Inter face (fontTools)."""
 
 from pathlib import Path
-from fontTools.ttLib import TTFont
+
 from fontTools.pens.svgPathPen import SVGPathPen
+from fontTools.ttLib import TTFont
 
 root = Path(__file__).resolve().parent
 font = TTFont(root.parents[1] / "apps/eew-console/assets/fonts/Inter-Regular.ttf")
@@ -34,4 +35,6 @@ for character in "ShakeMon":
     x += (font["hmtx"][name][0] + tracking) * scale
 parts[0] = parts[0].replace("254 64", f"{x + 4:.1f} 64")
 parts.append("</svg>")
-(root / "wordmark.svg").write_text("\n".join(parts) + "\n", encoding="utf8")
+(root / "wordmark.svg").write_text(
+    "\n".join(parts) + "\n", encoding="utf8", newline="\n"
+)

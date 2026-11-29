@@ -13,6 +13,7 @@
 *.ppm binary
 *.ttf binary
 *.json text eol=lf
+assets/brand/*.svg text eol=lf
 /.gitattributes text eol=lf
 /.gitignore text eol=lf
 /fuzz/Cargo.lock text eol=lf

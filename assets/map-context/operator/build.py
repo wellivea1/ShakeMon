@@ -20,9 +20,9 @@ HASHES = {
 }
 
 
-def verify(path):
+def verify(path, expected_sha256):
     with path.open("rb") as file:
-        if hashlib.file_digest(file, "sha256").hexdigest() != HASHES[path.name]:
+        if hashlib.file_digest(file, "sha256").hexdigest() != expected_sha256:
             raise ValueError(f"Unexpected source bytes in {path.name}")
 
 
@@ -105,8 +105,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("inputs", type=Path)
     args = parser.parse_args()
-    for name in HASHES:
-        verify(args.inputs / name)
+    for name, expected in HASHES.items():
+        verify(args.inputs / name, expected)
+    verify(
+        ROOT / "south-bay.json",
+        "354f6c7c53bb97b55149e5d60746024468c36156e386fb5e1596c20251a14941",
+    )
     Image.MAX_IMAGE_PIXELS = 250_000_000
     with ZipFile(args.inputs / "SR_HR.zip") as z, z.open("SR_HR.tif") as tif:
         relief = Image.open(tif).convert("L")
@@ -139,6 +143,7 @@ def main():
         )
         + "\n",
         encoding="utf8",
+        newline="\n",
     )
     Image.open(ROOT / "world.png").resize((1024, 512), Image.Resampling.NEAREST).save(
         ROOT / "overview.png", optimize=True
