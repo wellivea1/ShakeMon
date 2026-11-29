@@ -268,7 +268,25 @@ impl ColdFailover {
             .and_then(|latest| latest.get(source))
             .and_then(|primary| ReceiptEpoch::of(primary));
         if series.get(source).is_some_and(|old| {
-            old.alternative.sample_end > input.record_end_exclusive_utc
+            // A healthy standby can run ahead of the primary. Keep the exact
+            // comparison for that unchanged primary receipt when a disjoint
+            // later record gives no evidence about the witnessed interval.
+            let ahead_preserves_overlap = disposition
+                == RegionalDeliveryDisposition::UnprovedRedundant
+                && matches!(
+                    old.disposition,
+                    RegionalDeliveryDisposition::EquivalentRedundant
+                        | RegionalDeliveryDisposition::ConflictingRedundant
+                )
+                && selected.is_some()
+                && old.selected == selected
+                && old.alternative.sample_end <= input.record_start_utc
+                && old.alternative.provider == input.provider_id
+                && old.alternative.endpoint == input.endpoint_id
+                && old.alternative.transport_session == input.session_id
+                && old.alternative.same_metadata(input);
+            ahead_preserves_overlap
+                || old.alternative.sample_end > input.record_end_exclusive_utc
                 || (old.disposition == RegionalDeliveryDisposition::ConflictingRedundant
                     && old.selected == selected
                     && old.alternative.sample_start == input.record_start_utc
