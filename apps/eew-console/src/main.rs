@@ -1695,7 +1695,7 @@ impl eframe::App for Console {
             viewport_decision_rows
         };
         if self.view == View::Watch {
-            self.watch_card(ctx, replay_clock_stale);
+            self.watch_card(ctx, display_now);
         }
         self.system_window(ctx);
         if self.view == View::Events && !self.capture_omits_private_sites() {
@@ -2037,7 +2037,9 @@ impl Console {
                     View::Watch => self.map(ui),
                     View::Map => self.map_workspace(ui),
                     View::Array => station_array::show(self, ui, display_now),
-                    View::Alerts => self.padded_scroll(ui, "alerts", operator::alerts_workspace),
+                    View::Alerts => self.padded_scroll(ui, "alerts", |console, ui| {
+                        operator::alerts_workspace(console, ui, display_now);
+                    }),
                     View::Events => self.padded_scroll(ui, "events", |console, ui| {
                         if !console.capture_omits_private_sites()
                             && ui.button("Inspect sealed regional journal").clicked()
