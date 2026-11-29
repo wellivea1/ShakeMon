@@ -2687,6 +2687,8 @@ pub struct RegionalRunAdmission {
         Option<crate::regional_policy_publication::recovery::Predecessor>,
     pub source_signature: Option<SourceSignature>,
     pub station_view: Option<StationViewRequest>,
+    /// The served station monitor admits only finalized recovery results.
+    pub finalized_predecessor_only: bool,
 }
 
 async fn finish_regional_startup(
@@ -2715,6 +2717,7 @@ pub async fn run_with_admission(
         observed_policy_predecessor,
         source_signature,
         mut station_view,
+        finalized_predecessor_only,
     } = admission;
     let working_retirement = options.working_retirement;
     let predecessor = &options.predecessor;
@@ -2892,6 +2895,7 @@ pub async fn run_with_admission(
                     &context,
                     &producer,
                     allow_checkpoint,
+                    finalized_predecessor_only,
                     verified,
                 )
             })

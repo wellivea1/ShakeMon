@@ -88,7 +88,7 @@ struct Cli {
 
     /// Show one fixed regional station on the local console Station health panel.
     #[arg(long, num_args=2, value_names=["NETWORK","STATION"], requires_all=["serve","development_regional"],
-        conflicts_with_all=["development_live_shadow","regional_policy_predecessor","lifecycle_root","lifecycle_demo","decision_root","development_replay_checkpoint"])]
+        conflicts_with_all=["development_live_shadow","regional_checkpoint","regional_predecessor","regional_policy_predecessor","lifecycle_root","lifecycle_demo","decision_root","development_replay_checkpoint"])]
     regional_station_view: Vec<String>,
 
     /// Monitor every exact station assignment in the regional descriptor.
@@ -115,16 +115,16 @@ struct Cli {
 
     /// Write confirmed journal-prefix checkpoints and explicitly withhold unknown
     /// captured tails during cold recovery. Still finite and non-operational.
-    #[arg(long, requires_all = ["regional_working_state", "development_regional"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    #[arg(long, requires_all = ["regional_working_state", "development_regional"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
     regional_checkpoint: bool,
 
     /// Pinned finalized native regional result for cold progress recovery.
     /// Requires the original capture roots and a new run directory; no crash-tail resume.
-    #[arg(long, requires_all = ["regional_working_state", "development_regional", "regional_predecessor_sha256"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    #[arg(long, requires_all = ["regional_working_state", "development_regional", "regional_predecessor_sha256"], conflicts_with_all = ["recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
     regional_predecessor: Option<PathBuf>,
 
     /// Exact SHA-256 of the finalized predecessor result supplied above.
-    #[arg(long, requires = "regional_predecessor", conflicts_with_all = ["recorded_regional", "recorded_regional_output", "serve", "dry_run", "development_capture", "development_station_processing"])]
+    #[arg(long, requires = "regional_predecessor", conflicts_with_all = ["recorded_regional", "recorded_regional_output", "dry_run", "development_capture", "development_station_processing"])]
     regional_predecessor_sha256: Option<String>,
 
     /// Retire the last independently published observed-policy cut in a new run.
@@ -294,7 +294,22 @@ fn initialize_tracing() -> Result<()> {
         .context("initialize structured tracing")
 }
 
+fn validate_served_regional_recovery(cli: &Cli) -> Result<()> {
+    if cli.serve && (cli.regional_checkpoint || cli.regional_predecessor.is_some()) {
+        anyhow::ensure!(
+            cli.regional_station_monitor,
+            "serving regional recovery requires --regional-station-monitor"
+        );
+        anyhow::ensure!(
+            cli.regional_journal_segment_bytes.is_none(),
+            "serving regional recovery requires a plain regional journal"
+        );
+    }
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<()> {
+    validate_served_regional_recovery(&cli)?;
     anyhow::ensure!(
         cli.config_signature.is_none() || !cli.serve || cli.development_live_shadow,
         "--config-signature requires an application TOML consumer; ordinary --serve uses its own defaults"
@@ -369,7 +384,7 @@ async fn run(cli: Cli) -> Result<()> {
         let admission = eewd::development_regional::RegionalRunAdmission {
             observed_policy_predecessor,
             source_signature,
-            station_view: None,
+            ..Default::default()
         };
         if cli.serve {
             let station = match cli.regional_station_view.as_slice() {
@@ -1136,14 +1151,6 @@ mod tests {
                 "--recorded-regional-output",
                 "output.jsonl",
             ],
-            vec![
-                "eewd",
-                "--regional-checkpoint",
-                "--regional-working-state",
-                "--development-regional",
-                "input.json",
-                "--serve",
-            ],
         ] {
             assert!(Cli::try_parse_from(arguments).is_err());
         }
@@ -1157,6 +1164,72 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn regional_recovery_serving_requires_the_explicit_monitor_and_plain_journal() -> Result<()> {
+        let base = [
+            "eewd",
+            "--serve",
+            "--development-regional",
+            "regional.json",
+            "--regional-working-state",
+        ];
+        let hash = "a".repeat(64);
+        for recovery in [
+            vec!["--regional-checkpoint"],
+            vec![
+                "--regional-predecessor",
+                "old/result.json",
+                "--regional-predecessor-sha256",
+                &hash,
+            ],
+            vec![
+                "--regional-checkpoint",
+                "--regional-predecessor",
+                "old/result.json",
+                "--regional-predecessor-sha256",
+                &hash,
+            ],
+        ] {
+            let unscoped = Cli::try_parse_from(base.into_iter().chain(recovery.iter().copied()))?;
+            let refusal = validate_served_regional_recovery(&unscoped)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("unscoped regional recovery was admitted"))?;
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("requires --regional-station-monitor")
+            );
+            assert!(
+                Cli::try_parse_from(base.into_iter().chain(recovery.iter().copied()).chain([
+                    "--regional-station-view",
+                    "XF",
+                    "REG01"
+                ]))
+                .is_err()
+            );
+            let monitor = Cli::try_parse_from(
+                base.into_iter()
+                    .chain(recovery.iter().copied())
+                    .chain(["--regional-station-monitor"]),
+            )?;
+            validate_served_regional_recovery(&monitor)?;
+            let segmented = Cli::try_parse_from(base.into_iter().chain(recovery).chain([
+                "--regional-station-monitor",
+                "--regional-journal-segment-bytes",
+                "65536",
+            ]))?;
+            let refusal = validate_served_regional_recovery(&segmented)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("segmented served recovery was admitted"))?;
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("requires a plain regional journal")
+            );
+        }
+        Ok(())
     }
 
     #[test]

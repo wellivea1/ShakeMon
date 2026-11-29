@@ -295,6 +295,7 @@ pub(super) fn load(
     context: &ConfigValidationContext,
     producer: &ProducerIdentity,
     allow_checkpoint: bool,
+    finalized_only: bool,
     verified: &dyn Fn(),
 ) -> Result<RestoredProgress> {
     ensure!(
@@ -336,6 +337,10 @@ pub(super) fn load(
                 | checkpoint::COMPACT_EPOCH_SCHEMA
                 | checkpoint::SCOPED_EPOCH_SCHEMA
         )
+    );
+    ensure!(
+        !finalized_only || !interrupted,
+        "regional station monitor requires a finalized predecessor"
     );
     ensure!(
         (!interrupted && result["schema_version"] != "eew.development-regional.result/5")
