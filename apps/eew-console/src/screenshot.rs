@@ -116,6 +116,7 @@ fn is_shareable_product(product: &ProductEnvelope) -> bool {
             | ProductKind::SiteImpact
             | ProductKind::ExperimentalDecision
     ) && product.payload_schema_version != eew_backend::decision::DECISION_VIEW_SCHEMA
+        && product.payload_schema_version != eew_backend::site::policy::current::SCHEMA
 }
 
 pub(crate) struct Capture {
@@ -688,6 +689,13 @@ mod tests {
             }
             products.push(private);
         }
+        let mut current_decision = products
+            .last()
+            .expect("private bookkeeping payload")
+            .clone();
+        current_decision.payload_schema_version =
+            eew_backend::site::policy::current::SCHEMA.to_owned();
+        products.push(current_decision);
         let original = Arc::new(BackendView {
             products: products.into(),
             sequence: 7,
@@ -697,7 +705,7 @@ mod tests {
         let shareable = capture.backend_view(Arc::clone(&original));
         assert_eq!(shareable.products.as_ref(), science.as_slice());
         assert_eq!(shareable.sequence, 7);
-        assert_eq!(original.products.len(), science.len() + 4);
+        assert_eq!(original.products.len(), science.len() + 5);
         let next = Arc::new(BackendView {
             sequence: 8,
             ..original.as_ref().clone()

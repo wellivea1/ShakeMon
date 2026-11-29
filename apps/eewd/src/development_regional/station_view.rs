@@ -2,7 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -10,11 +13,12 @@ use eew_backend::{
     ClockQuality, LinkState,
     live_station::{
         Summary,
+        count_window::{Lane, Observation},
         monitor::Subscription,
         nowcast::RegionalNowcastReceiver,
         view::{Channel, Health, InputMode, SCHEMA, View},
     },
-    site::arrival::RegionalSiteArrivalsReceiver,
+    site::{arrival::RegionalSiteArrivalsReceiver, policy::current::RegionalDecisionReceiver},
     source::{live::RegionalSourceReceiver, prediction::RegionalPredictionReceiver},
     waveform::LiveWaveformHistory,
 };
@@ -27,6 +31,7 @@ type Receiver = watch::Receiver<Arc<View>>;
 pub(super) const PROCESSING_FAILURE: &str = "regional_station_processing";
 pub(super) type SourceReady = oneshot::Sender<Option<RegionalSourceViews>>;
 pub(super) type NowcastReady = oneshot::Sender<Option<RegionalNowcastReceiver>>;
+pub(super) type DecisionReady = oneshot::Sender<Option<RegionalDecisionReceiver>>;
 
 pub struct RegionalSourceViews {
     pub(super) source: RegionalSourceReceiver,
@@ -55,6 +60,7 @@ pub struct StationViewRequest {
     scope: Scope,
     source_ready: Option<SourceReady>,
     nowcast_ready: Option<NowcastReady>,
+    decision_ready: Option<DecisionReady>,
 }
 
 enum Scope {
@@ -82,6 +88,7 @@ impl StationViewRequest {
                 },
                 source_ready: None,
                 nowcast_ready: None,
+                decision_ready: None,
             },
             receiver,
         )
@@ -98,6 +105,7 @@ impl StationViewRequest {
                 },
                 source_ready: None,
                 nowcast_ready: None,
+                decision_ready: None,
             },
             receiver,
         )
@@ -138,6 +146,19 @@ impl StationViewRequest {
 
     pub(super) fn take_nowcast_ready(&mut self) -> Option<NowcastReady> {
         self.nowcast_ready.take()
+    }
+
+    #[must_use]
+    pub fn with_regional_decision(
+        mut self,
+    ) -> (Self, oneshot::Receiver<Option<RegionalDecisionReceiver>>) {
+        let (ready, receiver) = oneshot::channel();
+        self.decision_ready = Some(ready);
+        (self, receiver)
+    }
+
+    pub(super) fn take_decision_ready(&mut self) -> Option<DecisionReady> {
+        self.decision_ready.take()
     }
 
     pub(super) fn fixed(&self) -> Option<&SeedLinkStationKey> {
@@ -229,6 +250,7 @@ impl StationViewRequest {
             health,
             products: Arc::from([]),
             active_transport_session: None,
+            count_lane: None,
         }));
         let (waveforms, retain_products) = match &mut self.scope {
             Scope::Fixed {
@@ -296,20 +318,79 @@ impl Transport {
 impl Publisher {
     fn update(&self, observed: ClockReading, change: impl FnOnce(&mut View) -> bool) {
         self.views.send_if_modified(|previous| {
-            if previous.health.finished {
+            !previous.health.finished && Self::revise(previous, observed, change)
+        });
+    }
+
+    fn revise(
+        previous: &mut Arc<View>,
+        observed: ClockReading,
+        change: impl FnOnce(&mut View) -> bool,
+    ) -> bool {
+        let Some(version) = previous.version.checked_add(1) else {
+            return false;
+        };
+        let view = Arc::make_mut(previous);
+        if !change(view) {
+            return false;
+        }
+        view.version = version;
+        if observed.monotonic >= view.health.observed.monotonic {
+            view.health.observed = observed;
+        }
+        true
+    }
+
+    pub(super) fn final_journal_failure(&self, category: &'static str, observed: ClockReading) {
+        self.views.send_if_modified(|previous| {
+            previous.health.finished
+                && previous.health.failure_category.is_none()
+                && Self::revise(previous, observed, |view| {
+                    view.health.failure_category = Some(category.to_owned());
+                    true
+                })
+        });
+    }
+
+    pub(super) fn enable_count_lane(&self, source: &str, observed: ClockReading) {
+        self.update(observed, |view| {
+            view.count_lane = Some(Lane {
+                canonical_source: source.to_owned(),
+                last_completed: None,
+            });
+            true
+        });
+    }
+
+    pub(super) fn clear_count_window(&self) {
+        let observed = self.views.borrow().health.observed;
+        self.update(observed, Self::discard_count_window);
+    }
+
+    fn discard_count_window(view: &mut View) -> bool {
+        view.count_lane
+            .as_mut()
+            .is_some_and(|lane| lane.last_completed.take().is_some())
+    }
+
+    pub(super) fn count_window(
+        &self,
+        window: Observation,
+        generation: &AtomicU64,
+        expected_generation: u64,
+    ) {
+        let observed = self.views.borrow().health.observed;
+        self.update(observed, |view| {
+            if generation.load(Ordering::Acquire) != expected_generation
+                || view.active_transport_session.as_deref()
+                    != Some(window.transport_session.as_str())
+            {
                 return false;
             }
-            let Some(version) = previous.version.checked_add(1) else {
+            let Some(lane) = &mut view.count_lane else {
                 return false;
             };
-            let view = Arc::make_mut(previous);
-            if !change(view) {
-                return false;
-            }
-            view.version = version;
-            if observed.monotonic >= view.health.observed.monotonic {
-                view.health.observed = observed;
-            }
+            lane.last_completed = Some(window);
             true
         });
     }
@@ -362,6 +443,9 @@ impl Publisher {
                         .health
                         .known_loss_events
                         .saturating_add(u64::from(loss));
+                    if loss || view.active_transport_session != session {
+                        Self::discard_count_window(view);
+                    }
                     view.health.transport_link = link;
                     view.active_transport_session = session;
                     true
@@ -377,6 +461,7 @@ impl Publisher {
         if let Some((link, session)) = transport.routes.get(connection).cloned() {
             transport.selected = connection.to_owned();
             self.update(observed, |view| {
+                Self::discard_count_window(view);
                 view.health.transport_link = link;
                 view.active_transport_session = session;
                 true
@@ -391,6 +476,7 @@ impl Publisher {
             self.update(observed, |view| {
                 view.health.known_loss_events = view.health.known_loss_events.saturating_add(1);
                 view.health.discarded_batches = view.health.discarded_batches.saturating_add(1);
+                Self::discard_count_window(view);
                 true
             });
         }
@@ -487,6 +573,15 @@ impl Publisher {
                 Some(_) => {}
             }
             if let Some((_, channel)) = witness {
+                if let Some(lane) = &mut view.count_lane
+                    && lane.canonical_source == channel.canonical_source
+                    && lane
+                        .last_completed
+                        .as_ref()
+                        .is_some_and(|frame| !frame.matches_channel(&channel))
+                {
+                    lane.last_completed = None;
+                }
                 let channels = &mut view.health.channels;
                 match channels
                     .binary_search_by(|old| old.canonical_source.cmp(&channel.canonical_source))
@@ -495,6 +590,12 @@ impl Publisher {
                     Err(index) => channels.insert(index, channel),
                 }
                 changed = true;
+            }
+            if finished
+                || view.health.failure_category.is_some()
+                || view.health.processing.failure.is_some()
+            {
+                changed |= Self::discard_count_window(view);
             }
             if finished {
                 view.health.finished = true;

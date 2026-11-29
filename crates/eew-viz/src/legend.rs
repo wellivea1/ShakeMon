@@ -410,14 +410,19 @@ fn station_entries(surface: Surface) -> Vec<Entry> {
     entries
 }
 
+/// Key mark for the arrival-time contour on the map.
+pub fn phase_swatch(phase: Phase) -> Swatch {
+    Swatch::Line {
+        colour: contours::phase_colour(phase),
+        dash: contours::phase_dash(phase),
+        cased: true,
+        width: casing::STROKE_PX,
+    }
+}
+
 fn phase_entry(phase: Phase) -> Entry {
     Entry::new(
-        Swatch::Line {
-            colour: contours::phase_colour(phase),
-            dash: contours::phase_dash(phase),
-            cased: true,
-            width: casing::STROKE_PX,
-        },
+        phase_swatch(phase),
         format!("{} front at the replay clock", phase.label().to_uppercase()),
     )
     .with_note(match phase {

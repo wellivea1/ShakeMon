@@ -1,4 +1,12 @@
-//! Typed recorded decisions; the client does not evaluate policy or clocks.
+//! Typed policy products from the backend.
+
+use eew_backend::site::policy::current::{
+    CurrentSiteDecision, CurrentSiteDecisionStatus, DirectMotionParent, PRODUCT_ID, SCHEMA,
+    below_issue_threshold,
+};
+use eew_protocol::ProductKind;
+
+use super::Projected;
 
 use eew_backend::decision::{DecisionLifecycleRecord, DecisionView, is_regional_clock_recovery};
 use eew_protocol::{BackendMode, Lifecycle, ProductEnvelope};
@@ -52,6 +60,96 @@ pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, 
         records,
         regional_end,
     })
+}
+
+/// Bind the current record to the selected service's original site and grid
+/// bodies once per coherent product set, outside the Watch rendering loop.
+pub(super) fn project_current(
+    projected: &Projected,
+    envelopes: &[ProductEnvelope],
+) -> Option<CurrentSiteDecision> {
+    let mut candidates = envelopes
+        .iter()
+        .filter(|product| product.payload_schema_version == SCHEMA);
+    let product = candidates.next()?;
+    if candidates.next().is_some()
+        || product.product_id.as_str() != PRODUCT_ID
+        || product.product_kind != ProductKind::DiagnosticEvent
+        || !product.lifecycle.is_current()
+    {
+        return None;
+    }
+    let view: CurrentSiteDecision = serde_json::from_value(product.payload.clone()).ok()?;
+    if view.schema_version != SCHEMA
+        || !view.experimental
+        || view.warning_capability
+        || view.protective_action_capability
+    {
+        return None;
+    }
+
+    let current_parent = |parent: &DirectMotionParent, deadline| {
+        projected.direct_nowcasts().iter().any(|grid| {
+            grid.product_id == parent.product_id
+                && grid.revision == parent.revision
+                && grid
+                    .payload
+                    .live_timing
+                    .as_ref()
+                    .is_some_and(|timing| deadline <= timing.expiry_monotonic)
+        }) && envelopes.iter().any(|grid| {
+            grid.product_id == parent.product_id
+                && grid.revision == parent.revision
+                && grid.lifecycle.is_current()
+                && DirectMotionParent::of(grid).is_ok_and(|body| body == *parent)
+        })
+    };
+    let site = || projected.site(&view.site_id).map(|site| &site.payload);
+    match &view.status {
+        CurrentSiteDecisionStatus::Active {
+            record,
+            parent,
+            valid_until_monotonic,
+            valid_until_utc_nanos,
+            ..
+        } => {
+            if record.state.is_terminal()
+                || *valid_until_monotonic > record.expires_at_monotonic
+                || *valid_until_monotonic <= record.generated_at_monotonic
+                || *valid_until_utc_nanos <= record.generated_at_utc.utc().unix_nanos()
+                || !record.basis.evidence_refs.contains(&parent.payload_sha256)
+                || !current_parent(parent, *valid_until_monotonic)
+                || !view.record_matches_site(site()?)
+            {
+                return None;
+            }
+        }
+        CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+            parent,
+            score,
+            issue_score,
+            evaluated_at,
+            valid_until_monotonic,
+            valid_until_utc_nanos,
+            ..
+        } => {
+            if !below_issue_threshold(*score, *issue_score)
+                || *valid_until_monotonic <= evaluated_at.monotonic
+                || *valid_until_utc_nanos <= evaluated_at.utc.utc().unix_nanos()
+                || !current_parent(parent, *valid_until_monotonic)
+                || !view.matches_site(site()?)
+            {
+                return None;
+            }
+        }
+        CurrentSiteDecisionStatus::Terminal { record, .. } => {
+            if !record.state.is_terminal() || !view.record_matches_site(site()?) {
+                return None;
+            }
+        }
+        CurrentSiteDecisionStatus::Unavailable { .. } => {}
+    }
+    Some(view)
 }
 
 #[cfg(test)]

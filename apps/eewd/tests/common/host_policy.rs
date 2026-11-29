@@ -78,6 +78,36 @@ async fn fresh_authored_waveforms_issue_and_expire_through_the_daemon() -> Resul
 }
 
 #[tokio::test]
+async fn ordinary_regional_monitor_publishes_acknowledged_site_decisions()
+-> Result<(), Box<dyn Error>> {
+    run_authored(
+        AuthoredStop::Monitor(MonitorCheck::Expiry),
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn ordinary_regional_monitor_publishes_a_scored_below_threshold_cut()
+-> Result<(), Box<dyn Error>> {
+    run_authored(AuthoredStop::Monitor(MonitorCheck::Quiet), None, None, None).await
+}
+
+#[tokio::test]
+async fn ordinary_regional_monitor_preserves_cancellation_on_reconnect()
+-> Result<(), Box<dyn Error>> {
+    run_authored(
+        AuthoredStop::Monitor(MonitorCheck::Cancellation),
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
 async fn unacknowledged_policy_commit_never_publishes_a_timed_revision()
 -> Result<(), Box<dyn Error>> {
     run_authored(AuthoredStop::FailAcknowledgement, None, None, None).await
@@ -106,10 +136,20 @@ async fn scoped_policy_publication_preserves_original_revisions_across_epochs()
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AuthoredStop {
     Complete,
+    Monitor(MonitorCheck),
     FailAcknowledgement,
     KillBeforeAcknowledgement,
     KillBeforeCut,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MonitorCheck {
+    Expiry,
+    Cancellation,
+    Quiet,
+}
+
+const CANCELLATION_RETAIN_SCORE: f64 = 29.2;
 
 impl AuthoredStop {
     fn interrupted(self) -> bool {
@@ -142,7 +182,18 @@ async fn run_authored(
 ) -> Result<(), Box<dyn Error>> {
     let temporary = TempDir::new()?;
     let ack_fault = stop == AuthoredStop::FailAcknowledgement;
-    let destination = if stop == AuthoredStop::KillBeforeAcknowledgement {
+    let monitor = if let AuthoredStop::Monitor(check) = stop {
+        Some(check)
+    } else {
+        None
+    };
+    let destination = if monitor == Some(MonitorCheck::Expiry) {
+        "EEW_AUTHORED_CURRENT_SITE_MONITOR_DIRECTORY"
+    } else if monitor == Some(MonitorCheck::Quiet) {
+        "EEW_AUTHORED_QUIET_SITE_MONITOR_DIRECTORY"
+    } else if monitor == Some(MonitorCheck::Cancellation) {
+        "EEW_AUTHORED_CANCELLED_SITE_MONITOR_DIRECTORY"
+    } else if stop == AuthoredStop::KillBeforeAcknowledgement {
         "EEW_HOST_POLICY_KILL_BEFORE_ACK_DIRECTORY"
     } else if stop == AuthoredStop::KillBeforeCut {
         "EEW_HOST_POLICY_KILL_BEFORE_CUT_DIRECTORY"
@@ -162,6 +213,10 @@ async fn run_authored(
         fs::create_dir(directory)?;
     }
     let root = retained.as_deref().unwrap_or(temporary.path());
+    let can_hold_input = matches!(
+        monitor,
+        Some(MonitorCheck::Quiet | MonitorCheck::Cancellation)
+    );
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let port = server.local_addr()?.port();
     let path = pooled_descriptor(
@@ -199,14 +254,50 @@ async fn run_authored(
     if let Some(interval_millis) = interval_millis {
         config["verified_direct_motion_interval_millis"] = json!(interval_millis);
     }
-    config["verified_observed_policy"] = policy_selection(root)?;
+    let registry = root.join("sites.json");
+    config["verified_observed_policy"] = if let Some(check) = monitor {
+        policy_selection_with_lease(root, 1_500_000_000)?;
+        let mut policy: Value = serde_json::from_slice(&fs::read(root.join("policy.json"))?)?;
+        policy["site"]["site_id"] = json!("site.local.00000000000000000001");
+        policy["site"]["persistence"] = json!("local_file");
+        let thresholds = match check {
+            MonitorCheck::Quiet => Some((1_000.0, 800.0)),
+            // The authored series starts above 30, stays above retention through
+            // several updates, and then drops below retention on a fresh grid.
+            MonitorCheck::Cancellation => Some((30.0, CANCELLATION_RETAIN_SCORE)),
+            MonitorCheck::Expiry => None,
+        };
+        if let Some((issue, retain)) = thresholds {
+            policy["policy"]["profiles"][0]["levels"][0] =
+                json!({"ordinal": 1, "issue_score": issue, "retain_score": retain});
+        }
+        fs::write(
+            &registry,
+            serde_json::to_vec(&json!({
+                "schema_version": eew_backend::site::SITE_REGISTRY_SCHEMA,
+                "next_site_number": 2,
+                "sites": [policy["site"]]
+            }))?,
+        )?;
+        selection(root, "policy", &policy)?
+    } else {
+        policy_selection(root)?
+    };
     if let Some(cuts) = policy_epoch_cuts {
         config["verified_observed_policy_publication_epochs"] =
             json!({"maximum_epochs":16,"cuts_per_epoch":cuts});
     }
     fs::write(&path, serde_json::to_vec(&config)?)?;
     const SECONDS: u8 = 22;
-    replace_profile_limits(&path, "max_records = 18", "max_records = 66")?;
+    replace_profile_limits(
+        &path,
+        "max_records = 18",
+        if monitor.is_some() {
+            "max_records = 70"
+        } else {
+            "max_records = 66"
+        },
+    )?;
     replace_profile_limits(&path, "max_file_count = 64", "max_file_count = 256")?;
     replace_profile_limits(
         &path,
@@ -246,7 +337,7 @@ async fn run_authored(
     let (crash, mut crash_ready) = tokio::sync::oneshot::channel();
     let peer_publication = publication.clone();
     let blocker = match stop {
-        AuthoredStop::Complete => None,
+        AuthoredStop::Complete | AuthoredStop::Monitor(_) => None,
         AuthoredStop::FailAcknowledgement | AuthoredStop::KillBeforeAcknowledgement => {
             Some(publication.join("decisions/ack-0002.json"))
         }
@@ -255,9 +346,15 @@ async fn run_authored(
         }
     };
     let peer_blocker = blocker.clone();
+    let (monitor_connected, start_input) = tokio::sync::oneshot::channel();
+    let (hold_input, mut hold_requested) = tokio::sync::oneshot::channel();
+    let (confirm_hold, input_held) = tokio::sync::oneshot::channel();
     let peer = async move {
         let (mut stream, _) = server.accept().await?;
         negotiate(&mut stream).await?;
+        if monitor.is_some() {
+            start_input.await?;
+        }
         if let Some(path) = peer_blocker {
             // Reserve the next promotion path in this fresh test directory.
             fs::create_dir(path)?;
@@ -269,6 +366,16 @@ async fn run_authored(
             }
             if s + 1 < usize::from(SECONDS) {
                 progress.wait(&journal, (s + 1) * 3).await?;
+            }
+            if monitor.is_some() {
+                tokio::select! {
+                    result = &mut hold_requested, if can_hold_input => {
+                        result?;
+                        break;
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(240)) => {}
+                }
+                continue;
             }
             if s == 0 && stop == AuthoredStop::KillBeforeAcknowledgement {
                 // The first triplet has PGV but still needs PGA conversion
@@ -316,10 +423,42 @@ async fn run_authored(
                 }
             }
         }
+        if can_hold_input {
+            confirm_hold
+                .send(())
+                .map_err(|()| "monitor stopped before input was held")?;
+        }
         let mut eof = [0];
-        assert_eq!(stream.read(&mut eof).await?, 0);
+        match stream.read(&mut eof).await {
+            Ok(0) => {}
+            Err(error)
+                if monitor.is_some() && error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => return Err(format!("unexpected authored stream end: {other:?}").into()),
+        }
         Ok::<_, PeerError>(())
     };
+    if let Some(check) = monitor {
+        let hold = can_hold_input.then_some(InputHold {
+            request: hold_input,
+            confirmed: input_held,
+        });
+        let output = run_monitor(
+            &path,
+            &registry,
+            &publication,
+            monitor_connected,
+            check,
+            hold,
+        );
+        tokio::time::timeout(Duration::from_secs(16), async {
+            tokio::try_join!(
+                async { peer.await.map_err(|error| error.to_string()) },
+                async { output.await.map_err(|error| error.to_string()) }
+            )
+        })
+        .await??;
+        return Ok(());
+    }
     let command = async move {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_eewd"));
         command
@@ -620,6 +759,378 @@ async fn run_authored(
             .is_err_and(|error| error.to_string().contains("result SHA-256"))
     );
 
+    Ok(())
+}
+
+struct InputHold {
+    request: tokio::sync::oneshot::Sender<()>,
+    confirmed: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl InputHold {
+    async fn pause(self) -> Result<(), Box<dyn Error>> {
+        self.request
+            .send(())
+            .map_err(|()| "authored input peer stopped")?;
+        self.confirmed.await?;
+        Ok(())
+    }
+}
+
+async fn run_monitor(
+    path: &Path,
+    registry: &Path,
+    publication: &Path,
+    start_input: tokio::sync::oneshot::Sender<()>,
+    check: MonitorCheck,
+    mut input_hold: Option<InputHold>,
+) -> Result<(), Box<dyn Error>> {
+    use super::station_view::connect_local_monitor;
+    use eew_backend::{
+        DEFAULT_MAX_FRAME_BYTES, read_frame,
+        site::policy::current::{
+            CurrentSiteDecision, CurrentSiteDecisionStatus as Status, DirectMotionParent,
+            PRODUCT_ID, SCHEMA,
+        },
+    };
+    use eew_protocol::{ClientReducer, LogicalMessage};
+
+    #[cfg(windows)]
+    let endpoint = format!(
+        r"\\.\pipe\eewd-current-site-test-{}-{check:?}",
+        std::process::id()
+    );
+    #[cfg(not(windows))]
+    let endpoint = path.with_extension("sock").to_string_lossy().into_owned();
+    let mut daemon = InterruptedDaemon(
+        std::process::Command::new(env!("CARGO_BIN_EXE_eewd"))
+            .arg("--development-regional")
+            .arg(path)
+            .args([
+                "--serve",
+                "--regional-station-monitor",
+                "--regional-working-state",
+                "--regional-station-motion",
+                "--endpoint",
+                &endpoint,
+            ])
+            .arg("--site-registry")
+            .arg(registry)
+            .spawn()?,
+    );
+    let (mut stream, initial, _) = connect_local_monitor(&endpoint).await?;
+    assert!(
+        initial
+            .capabilities
+            .product_schema_versions
+            .iter()
+            .any(|s| s == SCHEMA)
+    );
+    let mut reducer = ClientReducer::new(initial.capabilities.limits);
+    reducer.apply_snapshot(&initial)?;
+    let root = registry.parent().ok_or("private test directory")?;
+    fs::write(
+        root.join("monitor-initial.json"),
+        serde_json::to_vec(&initial)?,
+    )?;
+    start_input
+        .send(())
+        .map_err(|()| "authored input peer stopped")?;
+    let mut issued = None;
+    let mut updated = None;
+    let mut last = None;
+    let mut saw_active_heartbeat = false;
+    let terminal = loop {
+        let (publication_at, sequence, clock_only) =
+            match read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await? {
+                LogicalMessage::Delta(delta) => {
+                    reducer.apply_delta(&delta)?;
+                    (
+                        delta.backend_publication,
+                        delta.sequence,
+                        delta.changes.is_empty() && delta.sequence == delta.previous_sequence,
+                    )
+                }
+                LogicalMessage::Snapshot(snapshot) => {
+                    reducer.apply_snapshot(&snapshot)?;
+                    (snapshot.backend_publication, snapshot.sequence, false)
+                }
+                message => return Err(format!("unexpected monitor message: {message:?}").into()),
+            };
+        let publication_at = publication_at.ok_or("monitor publication clock")?;
+        let products = reducer.products();
+        let Some(envelope) = products
+            .iter()
+            .find(|p| p.product_id.as_str() == PRODUCT_ID)
+        else {
+            continue;
+        };
+        if last == Some(envelope.revision) {
+            if clock_only {
+                let view: CurrentSiteDecision = serde_json::from_value(envelope.payload.clone())?;
+                if let Status::Active {
+                    record,
+                    valid_until_monotonic,
+                    ..
+                } = view.status
+                    && publication_at.at_monotonic < valid_until_monotonic
+                {
+                    assert!(valid_until_monotonic <= record.expires_at_monotonic);
+                    saw_active_heartbeat = true;
+                }
+            }
+            continue;
+        }
+        last = Some(envelope.revision);
+        let view: CurrentSiteDecision = serde_json::from_value(envelope.payload.clone())?;
+        assert_eq!(view.site_id.as_str(), "site.local.00000000000000000001");
+        assert_eq!(view.profile_id, "test.peak");
+        assert!(
+            view.experimental && !view.warning_capability && !view.protective_action_capability
+        );
+        if check == MonitorCheck::Quiet
+            && matches!(view.status, Status::Active { .. } | Status::Terminal { .. })
+        {
+            return Err("authored quiet policy produced a decision".into());
+        }
+        let retain = |stage: &str| -> Result<(), Box<dyn Error>> {
+            fs::write(
+                root.join(format!("monitor-{stage}.json")),
+                serde_json::to_vec(&json!({
+                    "mode": initial.mode, "service_instance_id": initial.service_instance_id,
+                    "stream_epoch": initial.stream_epoch, "sequence": sequence,
+                    "backend_publication": publication_at, "products": products
+                }))?,
+            )?;
+            Ok(())
+        };
+        let (record, cut_sha256) = match &view.status {
+            Status::Active {
+                record,
+                parent,
+                cut_sha256,
+                valid_until_monotonic,
+                valid_until_utc_nanos,
+            } => {
+                let original = products
+                    .iter()
+                    .find(|p| p.product_id == parent.product_id && p.lifecycle.is_current())
+                    .ok_or("current decision omitted its original live parent")?;
+                assert_eq!(*parent, DirectMotionParent::of(original)?);
+                assert!(*valid_until_monotonic <= record.expires_at_monotonic);
+                if publication_at.at_monotonic < *valid_until_monotonic
+                    && publication_at.at_utc.unix_nanos() < *valid_until_utc_nanos
+                {
+                    match record.action {
+                        DecisionAction::Issue if issued.is_none() => {
+                            retain("issue")?;
+                            issued = Some(record.identity);
+                        }
+                        DecisionAction::Update if updated.is_none() => {
+                            retain("update")?;
+                            updated = Some(record.identity);
+                        }
+                        _ => {}
+                    }
+                }
+                (record, cut_sha256)
+            }
+            Status::Terminal { record, cut_sha256 } => (record, cut_sha256),
+            Status::EvaluatedBelowThreshold { .. } if check == MonitorCheck::Quiet => {
+                let hold = input_hold
+                    .take()
+                    .ok_or("quiet monitor requires an input hold")?;
+                check_quiet_cut(publication, &view.status, &products, &publication_at)?;
+                retain("quiet")?;
+                hold.pause().await?;
+                drop(stream);
+                let (_replacement, snapshot, _) = connect_local_monitor(&endpoint).await?;
+                let selected = snapshot
+                    .products
+                    .iter()
+                    .find(|p| p.product_id.as_str() == PRODUCT_ID)
+                    .ok_or("quiet decision missing in the replacement snapshot")?;
+                let observed: CurrentSiteDecision =
+                    serde_json::from_value(selected.payload.clone())?;
+                assert_eq!(snapshot.service_instance_id, initial.service_instance_id);
+                assert_eq!(snapshot.stream_epoch, initial.stream_epoch);
+                check_quiet_cut(
+                    publication,
+                    &observed.status,
+                    &snapshot.products.iter().collect::<Vec<_>>(),
+                    snapshot
+                        .backend_publication
+                        .as_ref()
+                        .ok_or("quiet snapshot writer clock")?,
+                )?;
+                fs::write(
+                    root.join("monitor-quiet-snapshot.json"),
+                    serde_json::to_vec(&snapshot)?,
+                )?;
+                daemon.0.kill()?;
+                daemon.0.wait()?;
+                return Ok(());
+            }
+            Status::EvaluatedBelowThreshold { .. } if check == MonitorCheck::Expiry => {
+                return Err("expiry monitor scored an unexpected below-threshold cut".into());
+            }
+            Status::EvaluatedBelowThreshold { .. } | Status::Unavailable { .. } => continue,
+        };
+        let cut = read_monitor_cut(publication, *cut_sha256)?;
+        let revisions: Vec<DecisionLifecycleRecord> =
+            serde_json::from_value(cut["decision_revisions"].clone())?;
+        assert!(revisions.contains(record));
+        if let Status::Active {
+            valid_until_utc_nanos,
+            ..
+        } = &view.status
+        {
+            let original_evaluation =
+                read_monitor_evaluation(publication, record.basis.evaluation_sha256)?;
+            assert_eq!(
+                original_evaluation["valid_until_utc_nanos"],
+                *valid_until_utc_nanos
+            );
+        }
+        if record.state.is_terminal()
+            && issued.zip(updated).is_some_and(|(issue, update)| {
+                issue.decision_id == update.decision_id
+                    && update.decision_id == record.identity.decision_id
+                    && issue.revision < update.revision
+                    && update.revision < record.identity.revision
+            })
+        {
+            if check == MonitorCheck::Cancellation {
+                assert_eq!(record.action, DecisionAction::Cancel);
+                assert!(record.generated_at_monotonic < record.expires_at_monotonic);
+                assert_eq!(cut["trigger"], "grid");
+                let evaluation_hash = eew_domain::ContentHash::from_hex(
+                    cut["evaluation_sha256"]
+                        .as_str()
+                        .ok_or("cancellation cut omitted its evaluation hash")?,
+                )?;
+                let evaluation = read_monitor_evaluation(publication, evaluation_hash)?;
+                let score = evaluation["score"]["value"]
+                    .as_f64()
+                    .ok_or("cancellation requires a supported score")?;
+                assert!((0.0..CANCELLATION_RETAIN_SCORE).contains(&score));
+            } else {
+                assert_eq!(record.action, DecisionAction::Expire);
+            }
+            retain("terminal")?;
+            break envelope.payload.clone();
+        }
+    };
+    if let Some(hold) = input_hold {
+        hold.pause().await?;
+    } else {
+        assert!(
+            saw_active_heartbeat,
+            "current monitor sent no clock-only publication while a decision was active"
+        );
+    }
+    drop(stream);
+    let (_replacement, snapshot, _) = connect_local_monitor(&endpoint).await?;
+    fs::write(
+        root.join("monitor-reconnected.json"),
+        serde_json::to_vec(&snapshot)?,
+    )?;
+    assert_eq!(snapshot.service_instance_id, initial.service_instance_id);
+    assert_eq!(snapshot.stream_epoch, initial.stream_epoch);
+    assert_eq!(
+        snapshot
+            .products
+            .iter()
+            .find(|p| p.product_id.as_str() == PRODUCT_ID)
+            .ok_or("terminal decision missing after reconnect")?
+            .payload,
+        terminal
+    );
+    daemon.0.kill()?;
+    daemon.0.wait()?;
+    Ok(())
+}
+
+fn read_monitor_cut(
+    directory: &Path,
+    hash: eew_domain::ContentHash,
+) -> Result<Value, Box<dyn Error>> {
+    let matching_cut = fs::read_dir(directory)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("cut-"))
+        .map(|entry| fs::read(entry.path()))
+        .find_map(|bytes| {
+            bytes
+                .ok()
+                .filter(|bytes| format!("{:x}", Sha256::digest(bytes)) == hash.to_hex())
+        })
+        .ok_or("IPC state preceded the matching original numbered cut")?;
+    Ok(serde_json::from_slice(&matching_cut)?)
+}
+
+fn read_monitor_evaluation(
+    directory: &Path,
+    hash: eew_domain::ContentHash,
+) -> Result<Value, Box<dyn Error>> {
+    let bytes = fs::read(
+        directory
+            .join("content")
+            .join(format!("{}.bin", hash.to_hex())),
+    )?;
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), hash.to_hex());
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn check_quiet_cut(
+    directory: &Path,
+    status: &eew_backend::site::policy::current::CurrentSiteDecisionStatus,
+    products: &[&eew_protocol::ProductEnvelope],
+    publication: &eew_protocol::BackendPublication,
+) -> Result<(), Box<dyn Error>> {
+    use eew_backend::site::policy::current::{CurrentSiteDecisionStatus, DirectMotionParent};
+    let CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+        cut_sha256,
+        evaluation_sha256,
+        parent,
+        score,
+        issue_score,
+        evaluated_at,
+        valid_until_monotonic,
+        valid_until_utc_nanos,
+    } = status
+    else {
+        return Err("expected a supported below-threshold result".into());
+    };
+    let cut = read_monitor_cut(directory, *cut_sha256)?;
+    assert_eq!(cut["evaluation_sha256"], evaluation_sha256.to_hex());
+    assert_eq!(cut["decision_revisions"], json!([]));
+    assert_eq!(cut["trigger"], "grid");
+    let evaluation = read_monitor_evaluation(directory, *evaluation_sha256)?;
+    assert_eq!(
+        evaluation["evaluated_at"],
+        serde_json::to_value(evaluated_at)?
+    );
+    assert_eq!(evaluation["score"]["value"], *score);
+    assert_eq!(evaluation["score"]["unavailable"], Value::Null);
+    assert_eq!(
+        evaluation["parent_payload_sha256"],
+        serde_json::to_value(parent.payload_sha256)?
+    );
+    assert_eq!(
+        evaluation["valid_until_monotonic"],
+        valid_until_monotonic.nanos()
+    );
+    assert_eq!(evaluation["valid_until_utc_nanos"], *valid_until_utc_nanos);
+    assert!(*issue_score == 1_000.0 && *score >= 0.0 && *score < *issue_score);
+    assert!(
+        evaluated_at.monotonic <= publication.at_monotonic
+            && publication.at_monotonic < *valid_until_monotonic
+    );
+    let original = products
+        .iter()
+        .find(|p| p.product_id == parent.product_id && p.lifecycle.is_current())
+        .ok_or("quiet view omitted the original live parent")?;
+    assert_eq!(*parent, DirectMotionParent::of(original)?);
     Ok(())
 }
 

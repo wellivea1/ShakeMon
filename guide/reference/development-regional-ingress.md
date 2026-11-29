@@ -157,6 +157,21 @@ verified native predecessor prefix. These rows support private count-domain
 diagnostics. Physical phases, source and decision products use their own
 admission paths.
 
+The verified count lane measures waveform-health continuity between the
+actual retained sample boundaries. The health record carries the resulting
+gap, overlap or signed residual within the encoded timing precision. A
+closed-prefix hole clears health history and discards any pending spike run.
+The reported health recommendation applies to the whole emitted window.
+
+A source object for `FDSN:CI_PASC_00_H_H_Z` can opt into the separate
+experimental count representation with `"pasc_correction_continuity": true`.
+It carries count conditioning across the two admitted +94/+93 µs profiles
+when the original owners meet on the uncorrected sample grid and the measured
+correction delta matches the encoded-precision boundary. The frame records both
+owners and reported UTCs. Candidate crossings and confirmations retain their
+original sample UTC across that boundary. The source's `assembly` setting
+controls release timing independently.
+
 ## Independent observed station motion
 
 Select `--regional-station-motion --regional-working-state` to journal
@@ -319,6 +334,17 @@ exact declaration as `declaration_sha256`.
 The decision ledger has its own quota. Inspect `verified_observed_policy` in
 `result.json` for queue losses, closure and storage failures. An unconfirmed outcome leaves the last published
 cut and its original lease available for inspection. Host UTC is unqualified.
+
+With `--serve --regional-station-monitor --site-registry PRIVATE_REGISTRY`, the
+local endpoint can also publish the current development decision for the one
+configured observed policy. An active result requires the exact saved site and
+profile, acknowledged policy cut, and original current direct-motion parent.
+An original scored cut can also show that the site evaluated below its issue
+threshold while that assessment and parent remain current.
+The active result carries its deadline on the daemon's monotonic clock. A
+reconnect keeps the producer's deadline and revision. The separate signed
+regional policy observer continues to report recorded cuts on their original
+clocks. Both paths have warning and protective-action capability disabled.
 
 With publication epochs enabled, the worker continues its active decision
 ledger when one MiB or one commit slot remains. It seals the acknowledged

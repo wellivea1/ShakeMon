@@ -13,10 +13,19 @@ use crate::{
 use eew_backend::{
     LinkState,
     decision::{DECISION_VIEW_SCHEMA, DecisionViewScope},
-    live_station::view::{REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE},
-    site::policy::{EVALUATIONS_SCHEMA, PREVIEW_SCHEMA, PreviewRow, PreviewScope, site_identity},
+    live_station::view::{
+        REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
+        REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+    },
+    site::policy::{
+        EVALUATIONS_SCHEMA, PREVIEW_SCHEMA, PreviewRow, PreviewScope,
+        current::{self, CurrentSiteDecisionStatus, UnavailableReason},
+        site_identity,
+    },
 };
-use eew_protocol::{BackendMode, Lifecycle, OpaqueId, ProductEnvelope, ProductKind};
+use eew_protocol::{
+    BackendMode, Lifecycle, OpaqueId, ProductEnvelope, ProductKind, ProtocolTimestamp,
+};
 use eew_viz::{
     camera::{DisplayTransform, GeographicBounds},
     layers::Layer,
@@ -32,12 +41,15 @@ use std::{
 
 const ARCHIVE_PATH_BYTE_LIMIT: usize = 4_096;
 
-fn journal_pressure(projected: &Projected) -> Option<&'static str> {
+fn journal_status(projected: &Projected) -> Option<&'static str> {
     projected
         .live_station_healths()
         .find_map(|health| match health.failure_category.as_deref() {
             Some(REGIONAL_JOURNAL_BYTE_LIMIT) => Some("Journal byte limit"),
             Some(REGIONAL_JOURNAL_FREE_SPACE_RESERVE) => Some("Journal free-space reserve"),
+            Some(REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED) => {
+                Some("Journal finalization unconfirmed")
+            }
             _ => None,
         })
 }
@@ -65,7 +77,16 @@ pub(super) struct Workspace {
     recording_path: String,
     pub focus_trace: bool,
     pub capture_alert_update: bool,
+    held_site_time: Option<HeldSiteTime>,
 }
+
+struct HeldSiteTime {
+    service: String,
+    cut: eew_domain::ContentHash,
+    wall: ProtocolTimestamp,
+    time: crate::client::SitePublicationTime,
+}
+
 impl Workspace {
     pub(super) fn apply_startup_layout(&mut self, layout: crate::setup::StartupLayout) {
         use crate::setup::TraceDock;
@@ -81,6 +102,40 @@ impl Workspace {
         self.details = false;
         self.station = None;
         self.hover = None;
+    }
+
+    fn preserve_site_time(
+        &mut self,
+        scope: Option<(&str, eew_domain::ContentHash)>,
+        wall: Option<ProtocolTimestamp>,
+        time: Option<crate::client::SitePublicationTime>,
+    ) -> Option<crate::client::SitePublicationTime> {
+        let (service, cut) = scope?;
+        let wall = wall?;
+        let mut time = time?;
+        if let Some(previous) = self
+            .held_site_time
+            .as_mut()
+            .filter(|previous| previous.service == service && previous.cut == cut)
+        {
+            if wall < previous.wall {
+                return None;
+            }
+            // An ordinary reconnect supplies a fresh causal anchor, while this
+            // original cut keeps any expiry already observed by Watch.
+            time.monotonic_nanos = time.monotonic_nanos.max(previous.time.monotonic_nanos);
+            time.utc_nanos = time.utc_nanos.max(previous.time.utc_nanos);
+            previous.wall = wall;
+            previous.time = time;
+        } else {
+            self.held_site_time = Some(HeldSiteTime {
+                service: service.to_owned(),
+                cut,
+                wall,
+                time,
+            });
+        }
+        Some(time)
     }
 }
 pub(super) fn home_bounds() -> Result<GeographicBounds, eew_viz::camera::CameraError> {
@@ -179,7 +234,7 @@ fn dark_frame() -> egui::Frame {
 struct Summary {
     title: Cow<'static, str>,
     detail: Cow<'static, str>,
-    attention: bool,
+    level: Option<crate::alerts::Level>,
     repaint_after: Option<Duration>,
 }
 
@@ -188,7 +243,7 @@ impl Summary {
         Self {
             title: title.into(),
             detail: detail.into(),
-            attention: false,
+            level: None,
             repaint_after: None,
         }
     }
@@ -198,6 +253,12 @@ impl Summary {
     }
 }
 
+#[derive(Clone, Copy)]
+struct WatchTime {
+    now: Instant,
+    site: Option<crate::client::SitePublicationTime>,
+}
+
 fn summary(
     backend: &BackendView,
     projected: &Projected,
@@ -205,13 +266,19 @@ fn summary(
     selected_site: Option<&OpaqueId>,
     shareable_capture: bool,
     fallback_detail: Option<&str>,
-    now: Instant,
+    time: WatchTime,
 ) -> Summary {
+    let now = time.now;
     if shareable_capture {
         return Summary::unavailable("Decision data omitted from shareable capture");
     }
     if !backend.connection.is_current() || backend.replay_clock_stale_at(now) {
         return Summary::unavailable("Waiting for current backend state");
+    }
+    if backend.mode == Some(BackendMode::LiveShadow)
+        && let Some(current) = current_site_summary(backend, projected, selected_site, time)
+    {
+        return current;
     }
     match projected.decision_views() {
         [owner] => {
@@ -240,7 +307,7 @@ fn summary(
                     )
                     .into(),
                     // A recorded checkpoint does not establish a current site lease.
-                    attention: false,
+                    level: None,
                     repaint_after: None,
                 };
             }
@@ -280,7 +347,7 @@ fn summary(
                 ),
             }
             .into(),
-            attention: true,
+            level: Some(presentation.level),
             repaint_after: None,
         };
     }
@@ -292,7 +359,7 @@ fn summary(
                 terminal.revision, terminal.producer.component
             )
             .into(),
-            attention: false,
+            level: None,
             repaint_after: None,
         };
     }
@@ -315,6 +382,125 @@ fn summary(
         Some(BackendMode::LiveShadow) => live_summary(backend, projected, now),
         _ => Summary::inactive("Policy unavailable", "No current site policy result"),
     }
+}
+
+fn current_site_summary(
+    backend: &BackendView,
+    projected: &Projected,
+    selected_site: Option<&OpaqueId>,
+    time: WatchTime,
+) -> Option<Summary> {
+    let Some(view) = projected.current_site_decision() else {
+        return backend
+            .products
+            .iter()
+            .any(|product| product.payload_schema_version == current::SCHEMA)
+            .then(|| Summary::unavailable("Site decision evidence unavailable"));
+    };
+    if !matches!(&view.status, CurrentSiteDecisionStatus::Unavailable { .. })
+        && selected_site != Some(&view.site_id)
+    {
+        return Some(Summary::unavailable(
+            "Select the monitored site for this policy",
+        ));
+    }
+    Some(match &view.status {
+        CurrentSiteDecisionStatus::Active {
+            record,
+            valid_until_monotonic,
+            valid_until_utc_nanos,
+            ..
+        } => {
+            let remaining = match site_decision_remaining(
+                backend,
+                time,
+                record.generated_at_monotonic,
+                *valid_until_monotonic,
+                *valid_until_utc_nanos,
+            ) {
+                Ok(remaining) => remaining,
+                Err(reason) => return Some(Summary::unavailable(reason)),
+            };
+            Summary {
+                title: "Active site decision".into(),
+                detail: format!("Revision {} · observed motion", record.identity.revision).into(),
+                level: Some(crate::alerts::Level::Watch),
+                repaint_after: Some(remaining),
+            }
+        }
+        CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+            evaluated_at,
+            valid_until_monotonic,
+            valid_until_utc_nanos,
+            ..
+        } => {
+            let remaining = match site_decision_remaining(
+                backend,
+                time,
+                evaluated_at.monotonic,
+                *valid_until_monotonic,
+                *valid_until_utc_nanos,
+            ) {
+                Ok(remaining) => remaining,
+                Err(reason) => return Some(Summary::unavailable(reason)),
+            };
+            Summary {
+                title: "Site evaluated below threshold".into(),
+                detail: "Selected site · observed motion".into(),
+                level: None,
+                repaint_after: Some(remaining),
+            }
+        }
+        CurrentSiteDecisionStatus::Terminal { record, .. } => Summary {
+            title: format!("Site decision · {:?}", record.state).into(),
+            detail: format!("Revision {} · observed motion", record.identity.revision).into(),
+            level: None,
+            repaint_after: None,
+        },
+        CurrentSiteDecisionStatus::Unavailable { reason } => Summary::unavailable(match reason {
+            UnavailableReason::AwaitingDecision => {
+                return Some(live_summary(backend, projected, time.now));
+            }
+            UnavailableReason::RegistryMismatch => "Monitored site or policy changed",
+            UnavailableReason::ParentUnavailable => "Current motion evidence unavailable",
+            UnavailableReason::LeaseElapsed => "Site decision lease elapsed",
+            UnavailableReason::WorkerUnavailable => "Site policy processing unavailable",
+            UnavailableReason::ClockUnavailable => "Site decision clock unavailable",
+        }),
+    })
+}
+
+fn site_decision_remaining(
+    backend: &BackendView,
+    time: WatchTime,
+    began: eew_domain::MonotonicTimestamp,
+    deadline: eew_domain::MonotonicTimestamp,
+    utc_deadline: i64,
+) -> Result<Duration, &'static str> {
+    const NO_CLOCK: &str = "Site decision clock unavailable";
+    const EXPIRED: &str = "Site decision lease elapsed";
+    if backend
+        .latest_publication_monotonic
+        .is_none_or(|writer| writer < began)
+    {
+        return Err(NO_CLOCK);
+    }
+    let observed = time.site.ok_or(NO_CLOCK)?;
+    let monotonic_remaining = deadline
+        .nanos()
+        .checked_sub(observed.monotonic_nanos)
+        .filter(|remaining| *remaining > 0)
+        .ok_or(EXPIRED)?;
+    let utc_remaining = utc_deadline
+        .checked_sub(observed.utc_nanos)
+        .and_then(|remaining| u64::try_from(remaining).ok())
+        .filter(|remaining| *remaining > 0)
+        .ok_or(EXPIRED)?;
+    let freshness_remaining = current::PUBLICATION_TIMEOUT
+        .checked_sub(observed.writer_age)
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or("Waiting for a current site decision publication")?;
+    Ok(Duration::from_nanos(monotonic_remaining.min(utc_remaining)).min(freshness_remaining))
 }
 
 fn live_summary(backend: &BackendView, projected: &Projected, now: Instant) -> Summary {
@@ -575,7 +761,8 @@ pub(super) fn alerts_workspace(c: &mut Console, ui: &mut Ui, now: Instant) {
         &["Current", "History", "Display preview"],
     ) {
         0 => {
-            let (headline, detail, level) = c.alert_state(ui.ctx(), now);
+            let (headline, detail, level) =
+                c.alert_state(ui.ctx(), now, crate::client::now_timestamp().ok());
             if alert_face(
                 ui,
                 ui.available_width().min(350.),
@@ -803,7 +990,7 @@ impl Console {
                             .on_hover_text(
                                 "Experimental local console. Protective action disabled.",
                             );
-                        if let Some(reason) = journal_pressure(&self.projected) {
+                        if let Some(reason) = journal_status(&self.projected) {
                             theme::chip(ui, reason, theme::Tone::Warn);
                         }
                     });
@@ -811,14 +998,36 @@ impl Console {
             });
     }
     fn alert_state(
-        &self,
+        &mut self,
         ctx: &egui::Context,
         now: Instant,
+        wall: Option<ProtocolTimestamp>,
     ) -> (String, String, Option<crate::alerts::Level>) {
         let shareable = self
             .screenshot
             .as_ref()
             .is_some_and(crate::screenshot::Capture::omits_private_sites);
+        let cut = self
+            .projected
+            .current_site_decision()
+            .and_then(|view| match &view.status {
+                CurrentSiteDecisionStatus::Active { cut_sha256, .. }
+                | CurrentSiteDecisionStatus::EvaluatedBelowThreshold { cut_sha256, .. } => {
+                    Some(*cut_sha256)
+                }
+                _ => None,
+            });
+        let scope = self
+            .backend
+            .service_instance_id
+            .as_deref()
+            .zip(cut)
+            .filter(|_| self.backend.connection.is_current());
+        let site = self.operator.preserve_site_time(
+            scope,
+            wall,
+            self.backend.site_publication_time_at(now, wall),
+        );
         let summary = summary(
             &self.backend,
             &self.projected,
@@ -828,28 +1037,30 @@ impl Console {
             self.requests
                 .session_failure()
                 .or(self.requests.opening_session().then_some("Opening replay"))
-                .or(journal_pressure(&self.projected))
+                .or(journal_status(&self.projected))
                 .or(self.operator.withdrawal.as_deref()),
-            now,
+            WatchTime { now, site },
         );
         if let Some(delay) = summary.repaint_after {
             ctx.request_repaint_after(delay);
         }
-        let level = summary.attention.then(|| {
-            self.presentations
-                .iter()
-                .map(|presentation| presentation.level)
-                .max()
-                .unwrap_or(crate::alerts::Level::Watch)
-        });
         (
             summary.title.into_owned(),
             summary.detail.into_owned(),
-            level,
+            summary.level,
         )
     }
     pub(super) fn watch_card(&mut self, ctx: &egui::Context, now: Instant) {
-        let (title, detail, level) = self.alert_state(ctx, now);
+        self.watch_card_at(ctx, now, crate::client::now_timestamp().ok());
+    }
+
+    fn watch_card_at(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        wall: Option<ProtocolTimestamp>,
+    ) {
+        let (title, detail, level) = self.alert_state(ctx, now, wall);
         if level.is_some() {
             self.setup.defer_for_active_alert();
         }
@@ -992,7 +1203,7 @@ impl Console {
             self.operator.station = None;
         }
         ui.separator();
-        if let Some(reason) = journal_pressure(&self.projected) {
+        if let Some(reason) = journal_status(&self.projected) {
             theme::chip(ui, reason, theme::Tone::Warn);
         }
         ui.strong("Watch map");
@@ -1673,7 +1884,8 @@ mod tests {
         let projected = Projected::from_envelopes(&backend.products);
         let record = &projected.decision_views()[0].records[0];
         let now = backend.publication_received_at;
-        let card = summary(&backend, &projected, &[], None, false, None, now);
+        let time = WatchTime { now, site: None };
+        let card = summary(&backend, &projected, &[], None, false, None, time);
         assert_eq!(card.title, "Recorded decision · Active");
         assert_eq!(
             card.detail,
@@ -1683,9 +1895,9 @@ mod tests {
                 record.expires_at_monotonic.nanos()
             )
         );
-        assert!(!card.attention);
+        assert!(card.level.is_none());
         assert_eq!(
-            summary(&backend, &projected, &[], None, true, None, now).detail,
+            summary(&backend, &projected, &[], None, true, None, time).detail,
             "Decision data omitted from shareable capture"
         );
         let at = ProtocolTimestamp::from_utc(record.generated_at_utc.utc());
@@ -1698,13 +1910,13 @@ mod tests {
             rate: Rate::ORIGINAL,
         });
         assert_eq!(
-            summary(&backend, &projected, &[], None, false, None, now).title,
+            summary(&backend, &projected, &[], None, false, None, time).title,
             "Alert status unavailable"
         );
         backend.clock = None;
         backend.connection = Connection::Resnapshotting;
         assert_eq!(
-            summary(&backend, &projected, &[], None, false, None, now).title,
+            summary(&backend, &projected, &[], None, false, None, time).title,
             "Alert status unavailable"
         );
     }
@@ -1742,9 +1954,17 @@ mod tests {
             assert_eq!(record.action, action);
             assert_eq!(record.identity.revision, 2);
             let now = backend.publication_received_at;
-            let card = summary(backend, &projected, &[], None, false, None, now);
+            let card = summary(
+                backend,
+                &projected,
+                &[],
+                None,
+                false,
+                None,
+                WatchTime { now, site: None },
+            );
             assert_eq!(card.title, format!("Recorded decision · {state}"));
-            assert!(!card.attention);
+            assert!(card.level.is_none());
             let text = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
             assert!(text.contains(&*card.title), "{text}");
             assert!(
@@ -1787,18 +2007,19 @@ mod tests {
                 REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
                 "Journal free-space reserve",
             ),
+            (
+                REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
+                "Journal finalization unconfirmed",
+            ),
         ] {
             let mut failed = fixture.clone();
             failed.payload["failure_category"] = serde_json::json!(category);
             assert_eq!(
-                journal_pressure(&Projected::from_envelopes(&[failed])),
+                journal_status(&Projected::from_envelopes(&[failed])),
                 Some(text)
             );
         }
-        assert_eq!(
-            journal_pressure(&Projected::from_envelopes(&[fixture])),
-            None
-        );
+        assert_eq!(journal_status(&Projected::from_envelopes(&[fixture])), None);
     }
 
     fn watch_card_text(
@@ -1817,6 +2038,18 @@ mod tests {
             .into_owned();
         let mut console = Console::new(&ctx, endpoint, false);
         let now = backend.publication_received_at + elapsed_since_cut;
+        let wall = backend.latest_message_transit.as_ref().and_then(|timing| {
+            let eew_protocol::UtcBoundaryEvidence::Observed { at_utc, .. } =
+                timing.client_validated_utc
+            else {
+                return None;
+            };
+            let elapsed = i64::try_from(elapsed_since_cut.as_nanos()).ok()?;
+            let nanos = at_utc.unix_nanos().checked_add(elapsed)?;
+            eew_domain::UtcTimestamp::from_unix_nanos(nanos)
+                .ok()
+                .map(ProtocolTimestamp::from_utc)
+        });
         console.projected = Projected::from_envelopes(&backend.products);
         console.backend = std::sync::Arc::new(backend);
         if let Some(site) = selected_site {
@@ -1831,7 +2064,7 @@ mod tests {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
                     ..Default::default()
                 },
-                |ctx| console.watch_card(ctx, now),
+                |ctx| console.watch_card_at(ctx, now, wall),
             );
             if let Some(tree) = frame.platform_output.accesskit_update {
                 for text_value in tree
@@ -2195,6 +2428,438 @@ mod tests {
             !current.contains("Site evaluated below threshold"),
             "{current}"
         );
+        Ok(())
+    }
+
+    fn retained_live_site_cut(
+        path: &std::path::Path,
+    ) -> Result<BackendView, Box<dyn std::error::Error>> {
+        #[derive(serde::Deserialize)]
+        struct Cut {
+            products: Vec<ProductEnvelope>,
+            mode: BackendMode,
+            service_instance_id: OpaqueId,
+            backend_publication: eew_protocol::BackendPublication,
+        }
+        let cut: Cut = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(cut.mode, BackendMode::LiveShadow);
+        let received_at = Instant::now();
+        let publication = cut.backend_publication;
+        let transit = eew_protocol::MessageTransitTiming::current_with_publication(
+            OpaqueId::new("retained frame", "fixture.publication")?,
+            publication.at_utc,
+            &publication,
+            publication.at_utc,
+        )?;
+        Ok(BackendView {
+            connection: Connection::Compatible,
+            mode: Some(cut.mode),
+            service_instance_id: Some(cut.service_instance_id.to_string()),
+            products: cut.products.into(),
+            latest_publication_monotonic: Some(publication.at_monotonic),
+            latest_message_transit: Some(transit),
+            publication_received_at: received_at,
+            // This retained-product check supplies a deterministic zero-delay clock.
+            site_publication_clock: Some(crate::client::SitePublicationClock {
+                hello_started_at: received_at,
+                first_writer_nanos: publication.at_monotonic.nanos(),
+            }),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn current_site_lease_spends_ipc_transit_and_checks_the_original_wall_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_domain::{MonotonicTimestamp, UtcTimestamp};
+        let stamp = MonotonicTimestamp::from_nanos;
+        let reference = ProtocolTimestamp::parse("2026-08-24T12:00:00Z")?;
+        let utc = |offset: i64| {
+            UtcTimestamp::from_unix_nanos(reference.unix_nanos() + offset)
+                .map(ProtocolTimestamp::from_utc)
+        };
+        let start = Instant::now();
+        let writer =
+            eew_protocol::BackendPublication::host_unqualified(reference, stamp(1_100_000_000));
+        let transit = eew_protocol::MessageTransitTiming::current_with_publication(
+            OpaqueId::new("fixture", "site.publication")?,
+            reference,
+            &writer,
+            utc(100_000_000)?,
+        )?;
+        let mut backend = BackendView {
+            latest_message_transit: Some(transit),
+            latest_publication_monotonic: Some(writer.at_monotonic),
+            site_publication_clock: Some(crate::client::SitePublicationClock {
+                hello_started_at: start,
+                first_writer_nanos: 1_000_000_000,
+            }),
+            publication_received_at: start + Duration::from_millis(150),
+            ..Default::default()
+        };
+        let at = |backend: &BackendView, wall_utc, deadline, utc_limit| {
+            site_decision_remaining(
+                backend,
+                WatchTime {
+                    now: backend.publication_received_at,
+                    site: backend
+                        .site_publication_time_at(backend.publication_received_at, wall_utc),
+                },
+                stamp(1_050_000_000),
+                stamp(deadline),
+                reference.unix_nanos() + utc_limit,
+            )
+        };
+        let fresh_wall = Some(utc(100_000_000)?);
+        assert_eq!(
+            at(&backend, fresh_wall, 1_500_000_000, 600_000_000),
+            Ok(Duration::from_millis(350))
+        );
+        assert_eq!(
+            at(
+                &backend,
+                Some(utc(600_000_000)?),
+                1_500_000_000,
+                600_000_000
+            ),
+            Err("Site decision lease elapsed")
+        );
+        assert_eq!(
+            at(&backend, Some(reference), 1_500_000_000, 600_000_000),
+            Err("Site decision clock unavailable")
+        );
+        assert_eq!(
+            at(&backend, None, 1_500_000_000, 600_000_000),
+            Err("Site decision clock unavailable")
+        );
+
+        // UTC still looks fresh after a backwards wall step inside transit.
+        // The causal monotonic bound spends the original deadline anyway.
+        backend.publication_received_at = start + Duration::from_millis(500);
+        assert_eq!(
+            backend.publication_monotonic_at(backend.publication_received_at),
+            Some(1_100_000_000)
+        );
+        assert_eq!(
+            at(&backend, fresh_wall, 1_400_000_000, 600_000_000),
+            Err("Site decision lease elapsed")
+        );
+        backend.publication_received_at = start + Duration::from_millis(1_200);
+        assert_eq!(
+            at(&backend, fresh_wall, 3_500_000_000, 4_000_000_000),
+            Err("Waiting for a current site decision publication")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn current_site_cut_keeps_observed_expiry_when_wall_corrects_and_ipc_reconnects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut watch = Workspace::default();
+        let original_cut = Some((
+            "policy.service.1",
+            eew_domain::ContentHash::from_bytes([1; 32]),
+        ));
+        let next_cut = Some((
+            "policy.service.1",
+            eew_domain::ContentHash::from_bytes([2; 32]),
+        ));
+        let wall = ProtocolTimestamp::parse("2026-08-24T12:00:01Z")?;
+        let stepped = ProtocolTimestamp::parse("2026-08-24T12:00:05Z")?;
+        let expiry = ProtocolTimestamp::parse("2026-08-24T12:00:03Z")?.unix_nanos();
+        let time = |mono, utc: ProtocolTimestamp| crate::client::SitePublicationTime {
+            monotonic_nanos: mono,
+            utc_nanos: utc.unix_nanos(),
+            writer_age: Duration::ZERO,
+        };
+        let expired = watch
+            .preserve_site_time(original_cut, Some(stepped), Some(time(20, stepped)))
+            .ok_or("forward step")?;
+        assert!(expired.utc_nanos >= expiry);
+        assert!(watch.preserve_site_time(None, None, None).is_none());
+        assert!(
+            watch
+                .preserve_site_time(original_cut, Some(wall), Some(time(10, wall)),)
+                .is_none()
+        );
+        let after_reconnect = watch
+            .preserve_site_time(original_cut, Some(stepped), Some(time(10, stepped)))
+            .ok_or("same cut at corrected high water")?;
+        assert!(after_reconnect.utc_nanos >= expiry);
+        assert_eq!(after_reconnect.monotonic_nanos, 20);
+        let next = watch
+            .preserve_site_time(next_cut, Some(wall), Some(time(30, wall)))
+            .ok_or("a genuinely new cut")?;
+        assert!(next.utc_nanos < expiry);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires original authored regional monitor products and writer clocks"]
+    fn watch_card_follows_the_admitted_site_decision_and_its_original_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let fixture = std::path::PathBuf::from(std::env::var("EEW_WATCH_LIVE_SITE_INPUT")?);
+        let load =
+            |name: &str| retained_live_site_cut(&fixture.join(format!("monitor-{name}.json")));
+
+        let initial_view = watch_card_text(root.path(), load("initial")?, None, Duration::ZERO);
+        assert!(
+            initial_view.contains("Insufficient input"),
+            "{initial_view}"
+        );
+
+        let issue = load("issue")?;
+        let issue_projection = Projected::from_envelopes(&issue.products);
+        let issued = issue_projection
+            .current_site_decision()
+            .ok_or("bound issue")?;
+        let site = issued.site_id.clone();
+        let CurrentSiteDecisionStatus::Active {
+            record: initial, ..
+        } = &issued.status
+        else {
+            return Err("expected an admitted issue".into());
+        };
+
+        let update = load("update")?;
+        let update_projection = Projected::from_envelopes(&update.products);
+        let revised = update_projection
+            .current_site_decision()
+            .ok_or("bound update")?;
+        let CurrentSiteDecisionStatus::Active {
+            record: revised,
+            parent,
+            valid_until_monotonic,
+            ..
+        } = &revised.status
+        else {
+            return Err("expected an admitted update".into());
+        };
+        assert_eq!(initial.identity.decision_id, revised.identity.decision_id);
+        assert!(revised.identity.revision > initial.identity.revision);
+        for (backend, revision) in [
+            (issue, initial.identity.revision),
+            (update.clone(), revised.identity.revision),
+        ] {
+            let text = watch_card_text(root.path(), backend, Some(&site), Duration::ZERO);
+            assert!(text.contains("Active site decision"), "{text}");
+            assert!(text.contains(&format!("Revision {revision}")), "{text}");
+        }
+
+        let current = update
+            .latest_publication_monotonic
+            .ok_or("published clock")?
+            .nanos();
+        let expiry = Duration::from_nanos(
+            valid_until_monotonic
+                .nanos()
+                .checked_sub(current)
+                .ok_or("update had already expired")?,
+        );
+        let elapsed = watch_card_text(root.path(), update.clone(), Some(&site), expiry);
+        assert!(elapsed.contains("Site decision lease elapsed"), "{elapsed}");
+        assert!(expiry > current::PUBLICATION_TIMEOUT);
+        let stalled = watch_card_text(
+            root.path(),
+            update.clone(),
+            Some(&site),
+            current::PUBLICATION_TIMEOUT,
+        );
+        assert!(
+            stalled.contains("Waiting for a current site decision publication"),
+            "{stalled}"
+        );
+        assert!(!stalled.contains("Active site decision"), "{stalled}");
+        let unselected = watch_card_text(root.path(), update.clone(), None, Duration::ZERO);
+        assert!(
+            unselected.contains("Select the monitored site"),
+            "{unselected}"
+        );
+        let mut missing_parent = update.clone();
+        missing_parent.products = update
+            .products
+            .iter()
+            .filter(|product| product.product_id != parent.product_id)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        let unbound = watch_card_text(root.path(), missing_parent, Some(&site), Duration::ZERO);
+        assert!(
+            unbound.contains("Site decision evidence unavailable"),
+            "{unbound}"
+        );
+        let mut changed_parent = update.clone();
+        let mut products = update.products.to_vec();
+        let wrong_grid = products
+            .iter_mut()
+            .find(|product| product.product_id == parent.product_id)
+            .ok_or("direct motion product")?;
+        let first_value = wrong_grid.payload["cells"]
+            .as_array_mut()
+            .and_then(|cells| {
+                cells.iter_mut().find_map(|cell| {
+                    cell["value_si"]
+                        .as_f64()
+                        .map(|value| (&mut cell["value_si"], value))
+                })
+            })
+            .ok_or("published direct motion cell")?;
+        *first_value.0 = serde_json::json!(first_value.1 * 1.01);
+        changed_parent.products = products.into();
+        let altered = watch_card_text(root.path(), changed_parent, Some(&site), Duration::ZERO);
+        assert!(
+            altered.contains("Site decision evidence unavailable"),
+            "{altered}"
+        );
+
+        let mut changed_site = update.clone();
+        let mut products = update.products.to_vec();
+        let target = products
+            .iter_mut()
+            .find(|product| {
+                product.payload_schema_version == eew_protocol::MONITORED_SITE_STATE_SCHEMA
+            })
+            .ok_or("site snapshot product")?;
+        target.revision = target.revision.next().ok_or("site revision")?;
+        target.payload["revision"] = serde_json::json!(target.revision);
+        changed_site.products = products.into();
+        let rerouted = watch_card_text(root.path(), changed_site, Some(&site), Duration::ZERO);
+        assert!(
+            rerouted.contains("Site decision evidence unavailable"),
+            "{rerouted}"
+        );
+
+        let mut clock_unknown = update.clone();
+        clock_unknown.latest_publication_monotonic = None;
+        let missing_clock =
+            watch_card_text(root.path(), clock_unknown, Some(&site), Duration::ZERO);
+        assert!(
+            missing_clock.contains("Site decision clock unavailable"),
+            "{missing_clock}"
+        );
+
+        let mut disconnected = update;
+        disconnected.connection = Connection::Disconnected {
+            since: disconnected.publication_received_at,
+        };
+        let offline = watch_card_text(root.path(), disconnected, Some(&site), Duration::ZERO);
+        assert!(
+            offline.contains("Waiting for current backend state"),
+            "{offline}"
+        );
+        for unavailable in [
+            &elapsed,
+            &unselected,
+            &unbound,
+            &altered,
+            &rerouted,
+            &missing_clock,
+            &offline,
+        ] {
+            assert!(
+                !unavailable.contains("Active site decision"),
+                "{unavailable}"
+            );
+        }
+
+        let mut original = None;
+        for name in ["terminal", "reconnected"] {
+            let backend = load(name)?;
+            let projected = Projected::from_envelopes(&backend.products);
+            let view = projected
+                .current_site_decision()
+                .ok_or("bound terminal decision")?;
+            let CurrentSiteDecisionStatus::Terminal { record, .. } = &view.status else {
+                return Err("expected a producer-authored terminal record".into());
+            };
+            assert_eq!(record.identity.decision_id, revised.identity.decision_id);
+            assert!(record.identity.revision > revised.identity.revision);
+            if let Some(earlier) = &original {
+                assert_eq!(record, earlier);
+            }
+            original = Some(record.clone());
+            let card = watch_card_text(root.path(), backend, Some(&site), Duration::ZERO);
+            let state = format!("Site decision · {:?}", record.state);
+            assert!(card.contains(&state), "{card}");
+            assert!(!card.contains("Active site decision"), "{card}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an original authored below-threshold regional monitor snapshot and writer clock"]
+    fn watch_card_exposes_only_a_bound_current_below_threshold_cut()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let fixture = std::path::PathBuf::from(std::env::var("EEW_WATCH_LIVE_QUIET_SITE_INPUT")?);
+        let backend = retained_live_site_cut(&fixture)?;
+        let projected = Projected::from_envelopes(&backend.products);
+        let view = projected.current_site_decision().ok_or("bound quiet cut")?;
+        let CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+            parent,
+            valid_until_monotonic,
+            ..
+        } = &view.status
+        else {
+            return Err("expected a scored below-threshold cut".into());
+        };
+        let site = Some(&view.site_id);
+        let text = watch_card_text(root.path(), backend.clone(), site, Duration::ZERO);
+        assert!(text.contains("Site evaluated below threshold"), "{text}");
+        assert!(text.contains("Selected site · observed motion"), "{text}");
+        let silent = watch_card_text(
+            root.path(),
+            backend.clone(),
+            site,
+            current::PUBLICATION_TIMEOUT,
+        );
+        assert!(
+            silent.contains("Waiting for a current site decision publication"),
+            "{silent}"
+        );
+        assert!(
+            !silent.contains("Site evaluated below threshold"),
+            "{silent}"
+        );
+        assert!(!text.contains("Active site decision"), "{text}");
+        let expiry = Duration::from_nanos(
+            valid_until_monotonic
+                .nanos()
+                .checked_sub(
+                    backend
+                        .latest_publication_monotonic
+                        .ok_or("writer clock")?
+                        .nanos(),
+                )
+                .ok_or("quiet cut had expired before publication")?,
+        );
+        let expired = watch_card_text(root.path(), backend.clone(), site, expiry);
+        assert!(expired.contains("Site decision lease elapsed"), "{expired}");
+        let unselected = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
+        assert!(
+            unselected.contains("Select the monitored site"),
+            "{unselected}"
+        );
+        let mut missing_parent = backend.clone();
+        missing_parent.products = backend
+            .products
+            .iter()
+            .filter(|product| product.product_id != parent.product_id)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        let unbound = watch_card_text(root.path(), missing_parent, site, Duration::ZERO);
+        assert!(
+            unbound.contains("Site decision evidence unavailable"),
+            "{unbound}"
+        );
+        for unavailable in [&expired, &unselected, &unbound] {
+            assert!(
+                !unavailable.contains("Site evaluated below threshold"),
+                "{unavailable}"
+            );
+        }
         Ok(())
     }
 }

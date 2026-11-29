@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub const SCHEMA: &str = "eew.product.development-station-health/1";
 pub const REGIONAL_JOURNAL_BYTE_LIMIT: &str = "regional_journal_byte_capacity";
 pub const REGIONAL_JOURNAL_FREE_SPACE_RESERVE: &str = "regional_journal_free_space_reserve";
+pub const REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED: &str =
+    "regional_journal_finalization_unconfirmed";
 pub const MOTION_SCHEMA: &str = "eew.product.development-station-health/2";
 pub const NOWCAST_SCHEMA: &str = "eew.product.development-station-health/3";
 pub const SOURCE_SCHEMA: &str = "eew.product.development-station-health/4";
@@ -221,4 +223,5 @@ pub struct View {
     /// Exact negotiated session used to evaluate current delivery. Retained
     /// channels can still witness earlier sessions.
     pub active_transport_session: Option<Arc<str>>,
+    pub count_lane: Option<super::count_window::Lane>,
 }

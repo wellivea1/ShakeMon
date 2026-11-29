@@ -5,12 +5,15 @@ use std::sync::Arc;
 use eew_core::{
     AssembledComponentWindow, Clock, ComponentAssembler, ComponentGroupKey,
     ComponentInputObservation, ComponentReleasePolicy, NormalizedWaveformRecord,
-    QualifiedCountDetectorInputAnalyzer, QualifiedCountDetectorInputConfig,
-    QualifiedCountDetectorInputFrameSummary, QualifiedCountInitialization, WaveformHealthAnalyzer,
+    QUALIFIED_COUNT_PASC_SOURCE, QualifiedCountDetectorInputAnalyzer,
+    QualifiedCountDetectorInputConfig, QualifiedCountDetectorInputFrameSummary,
+    QualifiedCountInitialization, WaveformHealthAnalyzer,
 };
 use eew_detect::recursive_sta_lta::{Config, Detector};
 use eew_domain::UtcTimestamp;
-use eew_protocol::{ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex};
+use eew_protocol::{
+    OpaqueId, ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Revision, Sha256Hex,
+};
 use eew_station::{
     QualifiedCountDetectorDiagnostics, QualifiedCountStationError, QualifiedCountStationProcessor,
     QualifiedCountStationProcessorConfig,
@@ -18,7 +21,7 @@ use eew_station::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const SOURCES: [&str; 2] = ["FDSN:CI_PASC_00_H_H_Z", "FDSN:CI_GSC__H_N_Z"];
+pub const SOURCES: [&str; 2] = [QUALIFIED_COUNT_PASC_SOURCE, "FDSN:CI_GSC__H_N_Z"];
 
 type Counter = QualifiedCountStationProcessor<
     Detector,
@@ -110,6 +113,8 @@ pub struct Frame {
     pub diagnostics: QualifiedCountDetectorDiagnostics,
     pub candidates: Vec<ProductEnvelope>,
     pub detector_resets: Vec<eew_station::QualifiedCountStationResetReason>,
+    #[serde(skip)]
+    pub count_window: Option<super::count_window::Observation>,
 }
 
 #[derive(Default)]
@@ -125,6 +130,7 @@ pub struct Station {
     selection: Option<CountAssembly>,
     regional: bool,
     verified_handoffs: bool,
+    pasc_correction_continuity: bool,
     assembler: ComponentAssembler,
     health: WaveformHealthAnalyzer,
     input: QualifiedCountDetectorInputAnalyzer,
@@ -139,7 +145,7 @@ impl Station {
         vertical: &'static str,
         producer: ProducerIdentity,
     ) -> Result<Self, crate::BackendError> {
-        Self::build(vertical, producer, None, false, false)
+        Self::build(vertical, producer, None, false, false, false)
     }
 
     pub fn with_assembly(
@@ -148,7 +154,7 @@ impl Station {
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
         selection.validate_recorded()?;
-        Self::build(vertical, producer, Some(selection), false, false)
+        Self::build(vertical, producer, Some(selection), false, false, false)
     }
 
     pub fn with_verified_regional_assembly(
@@ -157,7 +163,7 @@ impl Station {
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
         selection.validate_verified_regional()?;
-        Self::build(vertical, producer, Some(selection), true, false)
+        Self::build(vertical, producer, Some(selection), true, false, false)
     }
 
     pub fn with_verified_regional_handoff_assembly(
@@ -166,7 +172,24 @@ impl Station {
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
         selection.validate_verified_regional()?;
-        Self::build(vertical, producer, Some(selection), true, true)
+        Self::build(vertical, producer, Some(selection), true, true, false)
+    }
+
+    /// Explicit proposed PASC representation for the capture-verified regional lane.
+    pub fn with_verified_regional_pasc_correction_assembly(
+        producer: ProducerIdentity,
+        selection: CountAssembly,
+        verified_handoffs: bool,
+    ) -> Result<Self, crate::BackendError> {
+        selection.validate_verified_regional()?;
+        Self::build(
+            QUALIFIED_COUNT_PASC_SOURCE,
+            producer,
+            Some(selection),
+            true,
+            verified_handoffs,
+            true,
+        )
     }
 
     fn build(
@@ -175,6 +198,7 @@ impl Station {
         selection: Option<CountAssembly>,
         regional: bool,
         verified_handoffs: bool,
+        pasc_correction_continuity: bool,
     ) -> Result<Self, crate::BackendError> {
         let configured = selection.unwrap_or_default();
         if !SOURCES.contains(&vertical) {
@@ -193,6 +217,14 @@ impl Station {
             (
                 cfg.with_verified_regional_handoffs(),
                 station.with_verified_regional_handoffs(),
+            )
+        } else {
+            (cfg, station)
+        };
+        let (cfg, station) = if pasc_correction_continuity {
+            (
+                cfg.with_pasc_correction_continuity(),
+                station.with_pasc_correction_continuity(),
             )
         } else {
             (cfg, station)
@@ -220,15 +252,25 @@ impl Station {
                 }
             }
         };
-        let (component, identity) = if verified_handoffs {
+        let (component, identity) = if pasc_correction_continuity && verified_handoffs {
             (
                 "eew-backend/verified-regional-qualified-vertical",
-                "eew-backend/verified-regional-qualified-vertical/2",
+                "eew-backend/verified-regional-qualified-vertical/6",
+            )
+        } else if pasc_correction_continuity {
+            (
+                "eew-backend/verified-regional-qualified-vertical",
+                "eew-backend/verified-regional-qualified-vertical/5",
+            )
+        } else if verified_handoffs {
+            (
+                "eew-backend/verified-regional-qualified-vertical",
+                "eew-backend/verified-regional-qualified-vertical/4",
             )
         } else if regional {
             (
                 "eew-backend/verified-regional-qualified-vertical",
-                "eew-backend/verified-regional-qualified-vertical/1",
+                "eew-backend/verified-regional-qualified-vertical/3",
             )
         } else {
             (
@@ -274,14 +316,20 @@ impl Station {
         producer.component = component.to_owned();
         producer.configuration_sha256 =
             Sha256Hex::parse(&format!("{:x}", Sha256::digest(bytes))).map_err(fail)?;
+        let health = if regional {
+            WaveformHealthAnalyzer::with_retained_sample_continuity(base.waveform_health())
+        } else {
+            WaveformHealthAnalyzer::new(base.waveform_health())
+        };
         Ok(Self {
             vertical,
             producer,
             selection,
             regional,
             verified_handoffs,
+            pasc_correction_continuity,
             assembler,
-            health: WaveformHealthAnalyzer::new(base.waveform_health()),
+            health,
             input: QualifiedCountDetectorInputAnalyzer::new(cfg),
             detector: QualifiedCountStationProcessor::new(station, detector),
             current: None,
@@ -311,6 +359,7 @@ impl Station {
             self.selection,
             self.regional,
             self.verified_handoffs,
+            self.pasc_correction_continuity,
         )?;
         if !replacement {
             std::mem::swap(&mut self.assembler, &mut fresh.assembler);
@@ -383,6 +432,48 @@ impl Station {
         self.observe(windows, clock)
     }
 
+    fn count_window(
+        &self,
+        window: &AssembledComponentWindow,
+        frame: &QualifiedCountDetectorInputFrameSummary,
+        offered: u64,
+        diagnostics: &QualifiedCountDetectorDiagnostics,
+    ) -> Option<super::count_window::Observation> {
+        let ownership = &frame.source_ownership;
+        let record = window
+            .slices()
+            .iter()
+            .map(|slice| slice.record())
+            .find(|record| {
+                record.input_record_id() == ownership.capture_record_id
+                    && record.admitted_miniseed().source().source().canonical() == self.vertical
+                    && record.admitted_miniseed().raw_sha256().to_hex()
+                        == ownership.raw_record_sha256
+            })?;
+        let capture = record.capture()?;
+        let epoch = record.metadata().epoch();
+        let raw = record.raw_transport();
+        Some(super::count_window::Observation {
+            capture_record_id: OpaqueId::new("capture_record_id", &capture.record_id).ok()?,
+            capture_chunk_sha256: Sha256Hex::parse(&capture.chunk_id).ok()?,
+            miniseed_sha256: Sha256Hex::from_content_hash(record.admitted_miniseed().raw_sha256()),
+            transport_session: raw.identity().session().as_str().to_owned(),
+            metadata_snapshot_sha256: Sha256Hex::from_content_hash(epoch.snapshot_sha256()),
+            metadata_epoch_sha256: Sha256Hex::from_content_hash(epoch.epoch_sha256()),
+            configuration_sha256: self.producer.configuration_sha256,
+            receipt_monotonic: raw.arrival_monotonic(),
+            detector_input_completed_monotonic: frame.processing_completed_at_monotonic,
+            start_utc: frame.output_start_utc,
+            end_exclusive_utc: frame.output_end_exclusive_utc,
+            source_first_sample_index: ownership.source_first_index,
+            window_first_sample_index: ownership.window_first_index,
+            source_sample_count: ownership.sample_count,
+            samples_offered: u32::try_from(offered).ok()?,
+            warmup_samples: u32::try_from(diagnostics.warmup_samples_after_step).ok()?,
+            opening_tests: u32::try_from(diagnostics.opening_threshold_tests).ok()?,
+        })
+    }
+
     fn observe(
         &mut self,
         windows: Vec<AssembledComponentWindow>,
@@ -419,6 +510,18 @@ impl Station {
                     })
                     .collect::<Result<_, _>>()
                     .map_err(fail)?;
+                let valid_samples_offered =
+                    self.detector.statistics().valid_samples_observed - before;
+                let count_window = if self.regional {
+                    self.count_window(
+                        &window,
+                        frame.summary(),
+                        valid_samples_offered,
+                        &diagnostics,
+                    )
+                } else {
+                    None
+                };
                 update.frames.push(Frame {
                     input: frame.summary().clone(),
                     window_release: self.selection.map(|_| {
@@ -431,11 +534,11 @@ impl Station {
                             emission_reason: summary.emission_reason,
                         }
                     }),
-                    valid_samples_offered: self.detector.statistics().valid_samples_observed
-                        - before,
+                    valid_samples_offered,
                     diagnostics,
                     candidates,
                     detector_resets: outcome.resets().to_vec(),
+                    count_window,
                 });
             }
         }

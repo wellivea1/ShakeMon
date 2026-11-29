@@ -256,6 +256,7 @@ impl Owner {
             version,
             products,
             active_transport_session,
+            count_lane: None,
             health: eew_backend::live_station::view::Health {
                 observed: self.clock.now()?,
                 schema_version: if self.processor.source_summary().is_some() {

@@ -23,7 +23,7 @@ The setup sheet opens over the real map, at the upper right. A personal user can
 
 The two analytical layouts let the user choose any workspace as home, including **Map + alert**. Choosing **Map** also exposes the starting trace-dock placement. A layout diagram on the review step follows those choices. The service connection and data source shown below it come from the running client. A personal display test is explicitly labelled and ends in place.
 
-On small windows the body scrolls between the fixed title and actions, above the alert card. An active local alert dismisses an untouched first-run sheet. **Close** and **Esc** discard the draft. On later launches the app opens the saved home directly. Visiting another workspace is temporary. In the map card use **Details → Startup layout…** to change the choice. Expanded workspaces provide the same command under **Tools**.
+On small windows the body scrolls between the fixed title and actions, above the alert card. **Tab** and **Shift+Tab** stay within the setup controls until the sheet closes. An active local alert dismisses an untouched first-run sheet. **Close** and **Esc** discard the draft. On later launches the app opens the saved home directly. Visiting another workspace is temporary. In the map card use **Details → Startup layout…** to change the choice. Expanded workspaces provide the same command under **Tools**.
 
 The startup preference belongs to the local OS user. It contains the selected layout, workspace and dock placement. Alert policy, delivery, provider connections and scientific configuration remain service responsibilities.
 
@@ -47,6 +47,8 @@ Every expanded workspace offers a direct return to **Map + alert**. The workspac
 Terrain and water establish orientation. Roads, labels and scientific marks use the same latitude/longitude transform as the terrain. Global context loads offline. Finer western US, South Bay and Japan context appears within its documented extent. The opening South Bay view is a navigation default in the absence of published locations.
 
 Paint terrain first, then the scientific surface, then geographic linework, source and station marks, and labels. Reserve screen space for selected marks before placing town names. The night palette changes terrain and label contrast while preserving each mark’s meaning. The analysis toolbar owns zoom, fit and layer controls. The map edge holds the distance scale and a key for the displayed field.
+
+A solid cyan P line and a dashed violet S line show where the published phase arrival time equals the replay clock. When the field and replay clock are available, the analysis map labels each enabled front separately from the shaded shaking field. A finite source can give strongly elongated near-fault shaking and almost circular first arrivals in a uniform velocity model.
 
 A published regular grid draws **one value per native cell**. Missing or unsupported cells leave the base visible. Edges are optional and follow the actual rows and columns. The opacity control changes only compositing. Numerical inspection uses the original value and grid. Reported point intensities use their own ordinal scale. Preserve the distinction between an epicentre, an estimate at a cell, and an observation at a station.
 

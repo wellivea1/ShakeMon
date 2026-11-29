@@ -8,6 +8,7 @@ use eew_protocol::ProductEnvelope;
 use sha2::{Digest, Sha256};
 
 mod monitor;
+mod regional_decision;
 mod regional_nowcast;
 mod regional_prediction;
 mod regional_site_arrivals;
@@ -19,6 +20,7 @@ pub(super) struct Source {
     receiver: tokio::sync::watch::Receiver<Arc<View>>,
     pub(super) regional_source: Option<crate::source::live::RegionalSourceReceiver>,
     pub(super) regional_nowcast: Option<crate::live_station::nowcast::RegionalNowcastReceiver>,
+    pub(super) regional_decision: Option<crate::site::policy::current::RegionalDecisionReceiver>,
     pub(super) regional_prediction: Option<crate::source::prediction::RegionalPredictionReceiver>,
     pub(super) regional_site_arrivals: Option<crate::site::arrival::RegionalSiteArrivalsReceiver>,
     pub(super) latest: Arc<View>,
@@ -67,7 +69,7 @@ impl BackendService {
             0,
         )?;
         if let Some(monitor) = &source.monitor {
-            batch.push(monitor.rebuild(&self.producer, observed)?);
+            batch.extend(monitor.rebuild(&self.producer, observed)?);
         }
         Ok(Some(batch))
     }
@@ -224,7 +226,7 @@ impl BackendService {
             0,
         )?;
         if let (Some(monitor), Some(cut)) = (&mut monitor, monitor_cut) {
-            initial.push(monitor.publish(&cut, &self.producer, observed)?);
+            initial.extend(monitor.publish(&cut, &self.producer, observed)?);
             monitor.commit(cut);
         }
         initial.extend(self.site_projection()?);
@@ -263,6 +265,7 @@ impl BackendService {
             receiver,
             regional_source: None,
             regional_nowcast: None,
+            regional_decision: None,
             regional_prediction: None,
             regional_site_arrivals: None,
             latest: Arc::clone(&latest),
@@ -294,6 +297,13 @@ impl BackendService {
 
     pub fn development_live_station_attached(&self) -> bool {
         self.live_station.is_some()
+    }
+
+    pub(super) fn regional_count_windows_configured(&self) -> bool {
+        self.live_station
+            .as_ref()
+            .and_then(|attachment| attachment.monitor.as_ref())
+            .is_some_and(monitor::Source::has_count_lanes)
     }
 
     pub fn poll_development_live_station(&mut self) -> Result<Option<Delta>, BackendError> {
@@ -345,7 +355,7 @@ impl BackendService {
         )?;
         let feed_envelope = batch[1].1.clone();
         if let (Some(source), Some(cut)) = (&source.monitor, &monitor) {
-            batch.push(source.publish(cut, &self.producer, observed)?);
+            batch.extend(source.publish(cut, &self.producer, observed)?);
         }
         // Validate the whole candidate before touching current state.
         let mut candidate = ProductStore::with_initial_products(
@@ -500,11 +510,20 @@ fn validate_progress(latest: &Arc<View>, previous: &Arc<View>) -> Result<(), Bac
             || (latest.version == previous.version
                 && (latest.health != previous.health
                     || latest.products != previous.products
-                    || latest.active_transport_session != previous.active_transport_session))
+                    || latest.active_transport_session != previous.active_transport_session
+                    || latest.count_lane != previous.count_lane))
         {
             return Err(invalid("live view rewrote retained state"));
         }
         if latest.health.input_mode != previous.health.input_mode
+            || latest
+                .count_lane
+                .as_ref()
+                .map(|lane| &lane.canonical_source)
+                != previous
+                    .count_lane
+                    .as_ref()
+                    .map(|lane| &lane.canonical_source)
             || latest.health.configured_sources != previous.health.configured_sources
             || latest.health.receipt_stale_after_nanos != previous.health.receipt_stale_after_nanos
             || latest.health.processing.configuration_sha256
@@ -564,6 +583,19 @@ fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
             .is_some_and(|session| session.is_empty() || session.len() > 1024)
     {
         return Err(invalid("invalid active live transport session"));
+    }
+    if view.count_lane.as_ref().is_some_and(|lane| {
+        !crate::live_station::vertical_counts::SOURCES.contains(&lane.canonical_source.as_str())
+            || !view
+                .health
+                .configured_sources
+                .contains(&lane.canonical_source)
+            || lane
+                .last_completed
+                .as_ref()
+                .is_some_and(|window| !window.valid())
+    }) {
+        return Err(invalid("invalid live count-detector lane"));
     }
     if view.products.len() != view.health.retained_products {
         return Err(invalid("live native product count mismatch"));

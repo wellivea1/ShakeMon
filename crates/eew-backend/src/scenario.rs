@@ -22,9 +22,8 @@ use eew_products::{
         CandidateLatency, DETECTION_CANDIDATE_SCHEMA, DetectionCandidate, DetectorIdentity,
         Eligibility, InputCondition, InputLineage, StreamIdentity, ThresholdBasis,
     },
-    geometry::GeoPoint,
+    geometry::{EARTH_RADIUS_KM, GeoPoint},
     grid::Grid,
-    ground_motion::StationObservation,
     phase_pick::{
         ComponentEvidence, OnsetQuality, OnsetUncertainty, PHASE_PICK_SCHEMA, PhaseFamily,
         PhasePick, PickConfidence, PickState, PickerIdentity, Polarity, RefinerIdentity,
@@ -64,24 +63,28 @@ const CENTRE_LON_DEG: f64 = -117.60;
 
 /// Spatial edition of the authored replay. The original remains reproducible
 /// for archived deterministic traces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DemoExtent {
     /// Original 30 × 30 grid used in frozen traces.
     ReferenceV1,
-    /// Regional grid covering all reportable cells of the 300 km demo.
+    /// Archived epicentral field and authored missing-sector example.
     RegionalV2,
+    /// Shaking and coverage use the declared finite rupture.
+    #[default]
+    FiniteFaultV3,
 }
 
+const DEMO_CELL_DEGREES: f64 = 0.1;
+
 impl DemoExtent {
-    /// Both editions sample the same 0.1-degree cell lattice.
-    fn grid(self) -> Result<Grid, BackendError> {
+    fn grid(self, fault: &RectangularFault) -> Result<Grid, BackendError> {
         let (id, rows, columns) = match self {
             Self::ReferenceV1 => ("bundled-demo-30x30", 30, 30),
             Self::RegionalV2 => ("bundled-demo-regional-v2", 58, 70),
+            Self::FiniteFaultV3 => return finite_fault_grid(fault, self.max_distance_km()),
         };
-        const CELL_DEGREES: f64 = 0.1;
-        let half_lat = f64::from(rows) * CELL_DEGREES / 2.0;
-        let half_lon = f64::from(columns) * CELL_DEGREES / 2.0;
+        let half_lat = f64::from(rows) * DEMO_CELL_DEGREES / 2.0;
+        let half_lon = f64::from(columns) * DEMO_CELL_DEGREES / 2.0;
         Grid::new(
             id,
             CENTRE_LAT_DEG - half_lat,
@@ -94,12 +97,85 @@ impl DemoExtent {
         .map_err(|_| BackendError::ScenarioUnavailable { part: "grid" })
     }
 
-    const fn coverage_radius_km(self) -> f64 {
+    const fn max_distance_km(self) -> f64 {
         match self {
             Self::ReferenceV1 => 165.0,
-            Self::RegionalV2 => 300.0,
+            Self::RegionalV2 | Self::FiniteFaultV3 => 300.0,
         }
     }
+}
+
+/// Cover the whole rupture plus the authored attenuation range. Keep a ring
+/// of empty cells beyond it so the map boundary never crops a supported cell.
+fn finite_fault_grid(fault: &RectangularFault, distance_km: f64) -> Result<Grid, BackendError> {
+    let corners = fault
+        .corners()
+        .map_err(|_| BackendError::ScenarioUnavailable {
+            part: "fault corners",
+        })?;
+    let latitude_pad = (distance_km / EARTH_RADIUS_KM).to_degrees();
+    let south = corners
+        .iter()
+        .map(GeoPoint::latitude_deg)
+        .fold(f64::INFINITY, f64::min)
+        - latitude_pad;
+    let north = corners
+        .iter()
+        .map(GeoPoint::latitude_deg)
+        .fold(f64::NEG_INFINITY, f64::max)
+        + latitude_pad;
+    let max_latitude = south.abs().max(north.abs());
+    if max_latitude + DEMO_CELL_DEGREES >= 90.0 {
+        return Err(BackendError::ScenarioUnavailable {
+            part: "regional latitude bounds",
+        });
+    }
+    let longitude_pad = latitude_pad / max_latitude.to_radians().cos();
+    let west = corners
+        .iter()
+        .map(GeoPoint::longitude_deg)
+        .fold(f64::INFINITY, f64::min)
+        - longitude_pad;
+    let east = corners
+        .iter()
+        .map(GeoPoint::longitude_deg)
+        .fold(f64::NEG_INFINITY, f64::max)
+        + longitude_pad;
+
+    let (south, north, rows) = padded_lattice(south, north);
+    let (west, east, columns) = padded_lattice(west, east);
+    if south < -90.0 || north > 90.0 || west < -180.0 || east > 180.0 {
+        return Err(BackendError::ScenarioUnavailable {
+            part: "regional grid bounds",
+        });
+    }
+    Grid::new(
+        "bundled-demo-finite-fault-v3",
+        south,
+        north,
+        west,
+        east,
+        rows,
+        columns,
+    )
+    .map_err(|_| BackendError::ScenarioUnavailable {
+        part: "finite fault grid",
+    })
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "The authored regional bounds give a positive integral number of 0.1-degree cells."
+)]
+fn padded_lattice(min: f64, max: f64) -> (f64, f64, u32) {
+    let lower_edge = (min / DEMO_CELL_DEGREES).floor() - 1.0;
+    let upper_edge = (max / DEMO_CELL_DEGREES).ceil() + 1.0;
+    (
+        lower_edge * DEMO_CELL_DEGREES,
+        upper_edge * DEMO_CELL_DEGREES,
+        (upper_edge - lower_edge) as u32,
+    )
 }
 
 /// One scripted publication: when it happens and what it says.
@@ -129,7 +205,7 @@ impl BundledScenario {
         producer: &ProducerIdentity,
         origin: ProtocolTimestamp,
     ) -> Result<Self, BackendError> {
-        Self::with_extent(producer, origin, DemoExtent::RegionalV2)
+        Self::with_extent(producer, origin, DemoExtent::default())
     }
 
     pub(crate) fn with_extent(
@@ -137,8 +213,6 @@ impl BundledScenario {
         origin: ProtocolTimestamp,
         extent: DemoExtent,
     ) -> Result<Self, BackendError> {
-        let grid = extent.grid()?;
-
         let fault = RectangularFault::new(
             GeoPoint::new(35.77, -117.60, 8.0)
                 .map_err(|_| BackendError::ScenarioUnavailable { part: "hypocenter" })?,
@@ -151,6 +225,7 @@ impl BundledScenario {
             2.8,
         )
         .map_err(|_| BackendError::ScenarioUnavailable { part: "fault" })?;
+        let grid = extent.grid(&fault)?;
         let patches = fault
             .discretize(20, 6)
             .map_err(|_| BackendError::ScenarioUnavailable { part: "patches" })?;
@@ -191,7 +266,10 @@ impl BundledScenario {
         // Station state, then the fields, then the motion grid: the order a
         // real pipeline would produce them in, so the console's arrival
         // ordering is exercised by the fixture rather than assumed.
-        let stations = stations(&grid)?;
+        let stations = match extent {
+            DemoExtent::FiniteFaultV3 => crate::demo_stations::finite_fault_stations(&fault)?,
+            DemoExtent::ReferenceV1 | DemoExtent::RegionalV2 => crate::demo_stations::build(&grid)?,
+        };
         for (index, station) in stations.iter().enumerate() {
             schedule.push(ScheduledProduct {
                 at_ns: 0,
@@ -337,7 +415,14 @@ impl BundledScenario {
             });
         }
 
-        let motion = crate::demo_stations::motion(&grid, &hypocenter, extent.coverage_radius_km())?;
+        let motion = match extent {
+            DemoExtent::FiniteFaultV3 => {
+                crate::demo_stations::finite_fault_motion(&grid, &fault, extent.max_distance_km())?
+            }
+            DemoExtent::ReferenceV1 | DemoExtent::RegionalV2 => {
+                crate::demo_stations::motion(&grid, &hypocenter, extent.max_distance_km())?
+            }
+        };
         schedule.push(ScheduledProduct {
             at_ns: 5_000_000_000,
             operation: Operation::Upsert,
@@ -627,11 +712,6 @@ pub(crate) fn envelope(
     })
 }
 
-/// The station observations the demo publishes.
-fn stations(grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
-    crate::demo_stations::build(grid)
-}
-
 /// The product that says which historical session is open.
 ///
 /// Published when a session is verified, so a console can show what it is
@@ -909,12 +989,112 @@ mod tests {
     }
 
     #[test]
-    fn default_shaking_field_covers_the_whole_authored_region_on_the_reference_lattice() {
+    fn default_shaking_covers_the_rupture_from_every_bearing_and_clears_all_four_edges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_products::{
+            geometry::{great_circle_km, offset_to_geopoint},
+            ground_motion::{CellQuality, GroundMotionGrid},
+            source::{SourceGeometry, SourceRevision},
+        };
+        let scenario = BundledScenario::build(&producer(), origin()).unwrap();
+        let products = scenario.due_through(DURATION_NS);
+        let payload = |kind| {
+            &products
+                .iter()
+                .find(|p| p.envelope.product_kind == kind)
+                .unwrap()
+                .envelope
+                .payload
+        };
+        let field: GroundMotionGrid =
+            serde_json::from_value(payload(ProductKind::GroundMotionGrid).clone()).unwrap();
+        let source: SourceRevision =
+            serde_json::from_value(payload(ProductKind::SourceRevision).clone()).unwrap();
+        let SourceGeometry::RectangularFiniteFault { hypocenter, fault } = source.geometry else {
+            return Err("expected finite demo fault".into());
+        };
+        assert_eq!(field.model_id, "synthetic_finite_fault_rrup_v1");
+        let grid = &field.grid;
+        let mut beyond_epicentral_circle = 0;
+        for row in 0..grid.rows() {
+            for column in 0..grid.columns() {
+                let i = (row * grid.columns() + column) as usize;
+                let cell = grid.cell_center(row, column).unwrap();
+                let epicentral = great_circle_km(&cell, &hypocenter);
+                let reported = field.quality[i] == CellQuality::Ok;
+                // This entire annulus, including the former southeast gap,
+                // is strictly within range of at least the hypocentre.
+                if (110.0..=250.0).contains(&epicentral) {
+                    assert!(reported, "unexpected interior hole at {row},{column}");
+                }
+                assert_eq!(reported, fault.distance_to_surface_km(&cell) <= 300.0);
+                if row == 0 || column == 0 || row + 1 == grid.rows() || column + 1 == grid.columns()
+                {
+                    assert!(!reported, "field clipped at {row},{column}");
+                }
+                if reported && epicentral > 300.0 {
+                    beyond_epicentral_circle += 1;
+                }
+            }
+        }
+        assert!(
+            beyond_epicentral_circle > 0,
+            "support still centred on the hypocentre"
+        );
+        // Equal-radius targets: one toward the long, NW end and one across strike.
+        let value_at = |bearing: f64| {
+            let (east, north) = bearing.to_radians().sin_cos();
+            let target = offset_to_geopoint(&hypocenter, 30.0 * east, 30.0 * north, 0.0).unwrap();
+            let (row, column) = grid
+                .cell_containing(target.latitude_deg(), target.longitude_deg())
+                .unwrap();
+            field.values[(row * grid.columns() + column) as usize]
+        };
+        assert!(value_at(320.0) > 2.0 * value_at(50.0));
+        assert!(field.support_count.iter().all(|count| *count == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn regional_bounds_follow_the_fault_when_it_moves_or_rotates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_products::{
+            geometry::{GeoPoint, offset_to_geopoint},
+            rupture::RectangularFault,
+        };
+        for (lat, lon) in [(35.0, -117.0), (44.0, 142.0)] {
+            let center = GeoPoint::new(lat, lon, 8.0)?;
+            let fault =
+                |strike| RectangularFault::new(center, strike, 80.0, 100.0, 8.0, 0.5, 0.5, 2.8);
+            let north = super::finite_fault_grid(&fault(0.0)?, 50.0)?;
+            let east_fault = fault(90.0)?;
+            let east = super::finite_fault_grid(&east_fault, 50.0)?;
+            assert!(north.rows() > east.rows() && east.columns() > north.columns());
+            for tip in east_fault.corners()? {
+                for (e, n) in [(50.0, 0.0), (-50.0, 0.0), (0.0, 50.0), (0.0, -50.0)] {
+                    let edge = offset_to_geopoint(&tip, e, n, 0.0)?;
+                    let (row, col) = east
+                        .cell_containing(edge.latitude_deg(), edge.longitude_deg())
+                        .ok_or("cropped fault buffer")?;
+                    assert!(
+                        row > 0 && row + 1 < east.rows() && col > 0 && col + 1 < east.columns()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn regional_v2_preserves_the_archived_epicentral_field_on_the_reference_lattice()
+    -> Result<(), Box<dyn std::error::Error>> {
         use eew_products::{
             geometry::great_circle_km,
             ground_motion::{CellQuality, GroundMotionGrid},
         };
-        let scenario = BundledScenario::build(&producer(), origin()).unwrap();
+        let scenario =
+            BundledScenario::with_extent(&producer(), origin(), super::DemoExtent::RegionalV2)
+                .unwrap();
         let scheduled = scenario.due_through(DURATION_NS);
         let payload = &scheduled
             .iter()
@@ -924,7 +1104,6 @@ mod tests {
             .payload;
         let field: GroundMotionGrid = serde_json::from_value(payload.clone()).unwrap();
         let grid = &field.grid;
-        let old = super::DemoExtent::ReferenceV1.grid().unwrap();
         let source_payload = &scheduled
             .iter()
             .find(|item| item.envelope.product_kind == ProductKind::SourceRevision)
@@ -933,6 +1112,12 @@ mod tests {
             .payload;
         let revision: eew_products::source::SourceRevision =
             serde_json::from_value(source_payload.clone()).unwrap();
+        let eew_products::source::SourceGeometry::RectangularFiniteFault { fault, .. } =
+            &revision.geometry
+        else {
+            return Err("expected the authored rupture".into());
+        };
+        let old = super::DemoExtent::ReferenceV1.grid(fault).unwrap();
         let source = revision.geometry.hypocenter().unwrap();
         let legacy = crate::demo_stations::motion(&old, source, 165.0).unwrap();
         assert_eq!((grid.rows(), grid.columns()), (58, 70));
@@ -972,6 +1157,7 @@ mod tests {
             }
         }
         assert_eq!(reported_beyond, [true; 4]);
+        Ok(())
     }
 
     #[test]

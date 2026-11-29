@@ -7,7 +7,7 @@ use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp};
 use eew_protocol::{BackendMode, ClockRunState, ProductKind, ProtocolTimestamp};
 use std::{error::Error, sync::Arc};
 
-fn fixture() -> Result<(super::BackendService, ManualClock, View), Box<dyn Error>> {
+pub(super) fn fixture() -> Result<(super::BackendService, ManualClock, View), Box<dyn Error>> {
     let utc = ProtocolTimestamp::parse("2026-10-11T00:00:00Z")?.utc();
     let clock = ManualClock::new(
         ServerReceiptTimestamp::new(utc),
@@ -46,6 +46,7 @@ fn fixture() -> Result<(super::BackendService, ManualClock, View), Box<dyn Error
         version: 0,
         products: Arc::from([]),
         active_transport_session: Some(Arc::from("authored.1")),
+        count_lane: None,
         health: Health {
             observed: clock.now()?,
             schema_version: SCHEMA.to_owned(),
@@ -121,6 +122,113 @@ fn live_station_attachment_replaces_demo_at_fresh_epoch_and_idle_does_not_churn(
     assert_eq!(delta.sequence, service.store.sequence());
     assert_eq!(service.store.products().len(), 2);
     assert!(service.poll_development_live_station()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
+-> Result<(), Box<dyn Error>> {
+    use crate::{
+        LinkState,
+        live_station::{count_window, monitor},
+        waveform::LiveWaveformHistory,
+    };
+    use eew_ingest::SeedLinkStationKey;
+    use eew_protocol::{OpaqueId, Sha256Hex};
+
+    // The authored window carries the 98-sample warmup shape and its own parent.
+    let source = "FDSN:CI_PASC_00_H_H_Z";
+    let session = "authored-count-window";
+    let metadata_snapshot = Sha256Hex::parse(&"11".repeat(32))?;
+    let metadata_epoch = Sha256Hex::parse(&"22".repeat(32))?;
+    let (mut service, clock, mut view) = fixture()?;
+    clock.advance(DurationNanos::from_nanos(3_300_000_000 - 10))?;
+    let witness = count_window::Observation {
+        capture_record_id: OpaqueId::new("capture_record_id", "33".repeat(32))?,
+        capture_chunk_sha256: Sha256Hex::parse(&"44".repeat(32))?,
+        miniseed_sha256: Sha256Hex::parse(&"55".repeat(32))?,
+        transport_session: session.to_owned(),
+        metadata_snapshot_sha256: metadata_snapshot,
+        metadata_epoch_sha256: metadata_epoch,
+        configuration_sha256: Sha256Hex::parse(&"66".repeat(32))?,
+        receipt_monotonic: MonotonicTimestamp::from_nanos(2_989_000_000),
+        detector_input_completed_monotonic: MonotonicTimestamp::from_nanos(3_300_000_000),
+        start_utc: ProtocolTimestamp::parse("2026-10-11T00:00:01.010Z")?.utc(),
+        end_exclusive_utc: ProtocolTimestamp::parse("2026-10-11T00:00:01.990Z")?.utc(),
+        source_first_sample_index: 153,
+        window_first_sample_index: 0,
+        source_sample_count: 98,
+        samples_offered: 98,
+        warmup_samples: 98,
+        opening_tests: 0,
+    };
+    view.count_lane = Some(count_window::Lane {
+        canonical_source: source.to_owned(),
+        last_completed: Some(witness.clone()),
+    });
+    view.active_transport_session = Some(Arc::from(session));
+    view.health.observed = clock.now()?;
+    view.health.configured_sources = vec![source.to_owned()];
+    let intake = &mut view.health.channels[0];
+    intake.canonical_source = source.to_owned();
+    intake.snapshot_sha256 = metadata_snapshot.to_hex();
+    intake.epoch_sha256 = metadata_epoch.to_hex();
+    intake.transport_session = session.to_owned();
+    intake.capture_record_id = "capture.newer-intake".to_owned();
+    intake.receipt_monotonic = MonotonicTimestamp::from_nanos(3_299_000_000);
+
+    let roster = super::identity(monitor::PRODUCT_ID)?;
+    let diagnostics = super::identity(count_window::PRODUCT_ID)?;
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+    service.attach_development_regional_station_monitor(vec![monitor::Subscription {
+        station: SeedLinkStationKey::new("CI", "PASC")?,
+        receiver,
+        waveforms: LiveWaveformHistory::default(),
+    }])?;
+    let before = service
+        .store
+        .get(&diagnostics)
+        .ok_or("first detector cut")?;
+    assert_eq!(
+        before.revision,
+        service.store.get(&roster).ok_or("roster")?.revision
+    );
+    assert_eq!(before.lineage, [witness.capture_parent()]);
+    let initial: count_window::Windows = serde_json::from_value(before.payload.clone())?;
+    assert_eq!(initial.lanes[0].last_completed, Some(witness));
+    let monitor: monitor::Monitor =
+        serde_json::from_value(service.store.get(&roster).ok_or("roster")?.payload.clone())?;
+    assert_eq!(
+        monitor.stations[0].health.channels[0].capture_record_id,
+        "capture.newer-intake"
+    );
+
+    // Even a still-held window cannot survive the selected route's loss.
+    view.version += 1;
+    view.health.transport_link = LinkState::Lost;
+    view.active_transport_session = None;
+    sender.send_replace(Arc::new(view));
+    let loss = service
+        .poll_development_live_station()?
+        .ok_or("loss commit")?;
+    let held = service.store.get(&diagnostics).ok_or("loss detector cut")?;
+    assert_eq!(
+        held.revision,
+        service.store.get(&roster).ok_or("loss roster")?.revision
+    );
+    let cleared: count_window::Windows = serde_json::from_value(held.payload.clone())?;
+    assert!(cleared.lanes[0].last_completed.is_none());
+    assert!(held.lineage.is_empty());
+    assert!(
+        loss.changes
+            .iter()
+            .any(|change| change.product.product_id == diagnostics)
+    );
+    assert!(
+        loss.changes
+            .iter()
+            .any(|change| change.product.product_id == roster)
+    );
     Ok(())
 }
 

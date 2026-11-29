@@ -19,8 +19,9 @@ use eew_core::{
     WaveformHealthConfig, normalize_archive_record,
 };
 use eew_detect::{
-    ThresholdBasis,
+    CandidateDetector, Onset, Phase, ResetReason, Step, ThresholdBasis,
     candidate::Eligibility,
+    detector::DetectorConfiguration,
     recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector},
 };
 use eew_domain::{DurationNanos, MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
@@ -57,6 +58,15 @@ impl Archive {
         metadata: &AdmittedStationXmlSnapshot,
         bytes: &[u8],
     ) -> Result<Arc<eew_core::NormalizedWaveformRecord>, Box<dyn Error>> {
+        self.record_bytes_at(metadata, bytes, 0)
+    }
+
+    fn record_bytes_at(
+        &self,
+        metadata: &AdmittedStationXmlSnapshot,
+        bytes: &[u8],
+        ordinal: u64,
+    ) -> Result<Arc<eew_core::NormalizedWaveformRecord>, Box<dyn Error>> {
         let origin = ArchiveOrigin {
             provider: "qualified-count-public-fixture".to_owned(),
             endpoint: "fixture-object".to_owned(),
@@ -67,7 +77,7 @@ impl Archive {
             &self.writer,
             &origin,
             bytes,
-            0,
+            ordinal,
             MiniSeedLimits::default(),
             &[metadata],
         )?))
@@ -75,11 +85,19 @@ impl Archive {
 }
 
 fn snapshot() -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
-    let document = r#"<?xml version="1.0" encoding="UTF-8"?>
+    snapshot_for_source("XF", "DIF16")
+}
+
+fn snapshot_for_source(
+    network: &str,
+    station: &str,
+) -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
+    let document = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
   <Source>qualified-count-adapter-test</Source><Created>2026-08-14T00:00:00Z</Created>
-  <Network code="XF" startDate="2020-01-01T00:00:00Z">
-    <Station code="DIF16" startDate="2020-01-01T00:00:00Z">
+  <Network code="{network}" startDate="2020-01-01T00:00:00Z">
+    <Station code="{station}" startDate="2020-01-01T00:00:00Z">
       <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
       <Site><Name>Qualified count fixture</Name></Site>
       <Channel code="HHZ" locationCode="00" startDate="2020-01-01T00:00:00Z">
@@ -91,7 +109,8 @@ fn snapshot() -> Result<AdmittedStationXmlSnapshot, Box<dyn Error>> {
       </Channel>
     </Station>
   </Network>
-</FDSNStationXML>"#;
+</FDSNStationXML>"#
+    );
     let provenance = StationXmlSnapshotProvenance::new(
         eew_domain::ProviderId::new("qualified-count-metadata")?,
         eew_domain::EndpointId::new("fixture-stationxml")?,
@@ -464,5 +483,158 @@ fn exp0018_adapter_rejects_non_unselected_threshold_provenance() -> Result<(), B
     let statistics = processor.statistics();
     assert_eq!(statistics.frames_observed, 0);
     assert_eq!(statistics.tracked_streams, 0);
+    Ok(())
+}
+
+// Author a single crossing one sample before confirmation. This makes the
+// source timestamps decisive without selecting a detector threshold.
+#[derive(Clone)]
+struct BoundaryDetector {
+    index: u64,
+    crossing: u64,
+    phase: Phase,
+    reset: ResetReason,
+}
+
+impl CandidateDetector for BoundaryDetector {
+    fn detector(&self) -> &'static str {
+        eew_detect::recursive_sta_lta::DETECTOR
+    }
+    fn detector_version(&self) -> &'static str {
+        eew_detect::recursive_sta_lta::DETECTOR_VERSION
+    }
+    fn configuration(&self) -> Result<DetectorConfiguration, serde_json::Error> {
+        Ok(DetectorConfiguration {
+            sample_rate_hz: 100.0,
+            parameters: serde_json::json!(self.crossing),
+        })
+    }
+    fn threshold_basis(&self) -> ThresholdBasis {
+        ThresholdBasis::Unselected
+    }
+    fn threshold_version(&self) -> &str {
+        "authored-boundary/1"
+    }
+    fn observe(&mut self, _value: f64, _eligibility: Eligibility) -> Step {
+        let index = self.index;
+        self.index += 1;
+        self.phase = if index == self.crossing {
+            Phase::Triggered
+        } else {
+            Phase::Quiet
+        };
+        Step {
+            characteristic_value: 4.0,
+            phase: self.phase,
+            noise_updated: false,
+            candidate: (index == self.crossing + 1).then_some(Onset {
+                first_crossing_index: self.crossing,
+                first_crossing_value: 4.0,
+                peak_value: 4.5,
+                threshold: 4.0,
+            }),
+        }
+    }
+    fn reset(&mut self, reason: ResetReason) {
+        self.reset = reason;
+        self.index = 0;
+        self.phase = Phase::Quiet;
+    }
+    fn phase(&self) -> Phase {
+        self.phase
+    }
+    fn samples_seen(&self) -> u64 {
+        self.index
+    }
+    fn characteristic_value(&self) -> Option<f64> {
+        Some(4.0)
+    }
+    fn last_reset(&self) -> ResetReason {
+        self.reset
+    }
+    fn eligibility_reasons(&self) -> Vec<eew_detect::candidate::EligibilityReason> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn pasc_candidate_keeps_exact_crossing_and_confirmation_utc_across_owners()
+-> Result<(), Box<dyn Error>> {
+    let archive = Archive::new()?;
+    let metadata = snapshot_for_source("CI", "PASC")?;
+    let make_record = |ordinal, second, fraction: u16, correction| {
+        let mut bytes = PROFILE_6B91.to_vec();
+        bytes[8..13].copy_from_slice(b"PASC ");
+        bytes[18..20].copy_from_slice(b"CI");
+        bytes[26] = second;
+        bytes[28..30].copy_from_slice(&fraction.to_be_bytes());
+        bytes[61] = correction;
+        archive.record_bytes_at(&metadata, &bytes, ordinal)
+    };
+    let first = make_record(0, 3, 0, 94)?;
+    let last = make_record(1, 9, 9_200, 93)?;
+    let mut assembler = ComponentAssembler::with_release_policy(
+        ComponentAssemblyConfig::new(250_000_000, 64, 256, 64, 32, 128, 512)?,
+        ComponentReleasePolicy::CoverageWatermark,
+    );
+    assembler.ingest(&first, MonotonicTimestamp::from_nanos(1))?;
+    assembler.ingest(&last, MonotonicTimestamp::from_nanos(2))?;
+    let mut health =
+        WaveformHealthAnalyzer::with_retained_sample_continuity(WaveformHealthConfig::default());
+    let mut input = QualifiedCountDetectorInputAnalyzer::new(
+        QualifiedCountDetectorInputConfig::new(8, 1_024)?.with_pasc_correction_continuity(),
+    );
+    let clock = clock()?;
+    let mut frames = Vec::new();
+    for window in assembler.finish()? {
+        let assessed = health.assess_window(&window)?;
+        frames.extend(input.process_window(&window, &assessed, &clock)?);
+    }
+    let boundary = frames
+        .iter()
+        .position(|frame| frame.summary().pasc_correction_continuity.is_some())
+        .ok_or("missing mixed-owner boundary")?;
+    let crossing = u64::try_from(
+        frames[..boundary]
+            .iter()
+            .map(|frame| frame.valid_values().map_or(0, <[f64]>::len))
+            .sum::<usize>(),
+    )? - 1;
+    let mut processor = QualifiedCountStationProcessor::new(
+        QualifiedCountStationProcessorConfig::new(8)?.with_pasc_correction_continuity(),
+        |_| {
+            Ok(BoundaryDetector {
+                index: 0,
+                crossing,
+                phase: Phase::Quiet,
+                reset: ResetReason::FirstObservation,
+            })
+        },
+    );
+    for frame in &frames[..boundary] {
+        assert!(processor.observe(frame, &clock)?.candidates().is_empty());
+    }
+    let confirmed = processor.observe(&frames[boundary], &clock)?;
+    assert!(confirmed.resets().is_empty());
+    let [candidate] = confirmed.candidates() else {
+        return Err("expected one boundary candidate".into());
+    };
+    assert_eq!(
+        candidate.first_crossing_utc.unix_nanos(),
+        first
+            .admitted_miniseed()
+            .expected_next_sample_time_utc()
+            .unix_nanos()
+            - 10_000_000
+    );
+    assert_eq!(
+        candidate.latest_sample_utc,
+        last.admitted_miniseed().start_time_utc()
+    );
+    assert_eq!(
+        candidate.lineage.source_reference.as_deref(),
+        Some(first.input_record_id())
+    );
+    candidate.validate()?;
     Ok(())
 }

@@ -103,6 +103,7 @@ struct Draft {
     layout: StartupLayout,
     step: Step,
     automatic: bool,
+    focus_profile: bool,
     preview: bool,
     error: Option<String>,
 }
@@ -113,6 +114,7 @@ impl Draft {
             layout,
             step: Step::Layout,
             automatic,
+            focus_profile: true,
             preview: false,
             error: None,
         }
@@ -121,7 +123,13 @@ impl Draft {
     fn choose_profile(&mut self, ui: &mut Ui) {
         ui.strong("Choose a starting layout");
         for profile in Profile::ALL {
-            if profile_row(ui, profile, self.layout.profile == profile).clicked() {
+            let selected = self.layout.profile == profile;
+            let row = profile_row(ui, profile, selected);
+            if selected && self.focus_profile && row.enabled() {
+                row.request_focus();
+                self.focus_profile = false;
+            }
+            if row.clicked() {
                 if self.layout.profile != profile {
                     self.layout = StartupLayout::for_profile(profile);
                 }
@@ -194,6 +202,7 @@ impl Draft {
                 self.automatic = false;
             } else if step == Step::Review && ui.button("Back").clicked() {
                 self.step = Step::Layout;
+                self.focus_profile = true;
                 self.preview = false;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -332,57 +341,64 @@ impl Setup {
         let mut decision = None;
         let first_run = !self.completed;
         let read_notice = self.notice.as_deref();
-        egui::Area::new("startup layout sheet".into())
+        let id = "startup layout sheet".into();
+        let area = egui::Area::new(id)
+            .kind(egui::UiKind::Modal)
+            .sense(Sense::hover())
             .order(egui::Order::Foreground)
             .movable(false)
-            .fixed_pos(bounds.min)
-            .show(ctx, |ui| {
-                let frame = egui::Frame::window(ui.style())
+            .fixed_pos(bounds.min);
+        egui::Modal::new(id)
+            .area(area)
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(
+                egui::Frame::window(&ctx.style())
                     .fill(theme::paint(neutral::CANVAS))
-                    .inner_margin(12);
-                frame.show(ui, |ui| {
-                    ui.set_width((bounds.width() - 26.).max(130.));
-                    ui.horizontal(|ui| {
-                        let (mark, _) = ui.allocate_exact_size(vec2(22., 22.), Sense::hover());
-                        brand::paint(ui.painter(), mark, theme::paint(neutral::ACCENT));
-                        ui.heading(if first_run {
-                            "Set up ShakeMon"
-                        } else {
-                            "Startup layout"
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Close").clicked() {
-                                decision = Some(Decision::Cancel);
-                            }
-                        });
+                    .inner_margin(12),
+            )
+            .show(ctx, |ui| {
+                ui.set_width((bounds.width() - 26.).max(130.));
+                ui.horizontal(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(vec2(22., 22.), Sense::hover());
+                    brand::paint(ui.painter(), mark, theme::paint(neutral::ACCENT));
+                    ui.heading(if first_run {
+                        "Set up ShakeMon"
+                    } else {
+                        "Startup layout"
                     });
-                    ui.separator();
-                    // Keep the footer and the separate Watch card reachable at smaller sizes.
-                    let body_height = (bounds.bottom() - ui.cursor().min.y - 54.).max(32.);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("setup content", draft.step == Step::Review))
-                        .max_height(body_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            match draft.step {
-                                Step::Layout => draft.choose_profile(ui),
-                                Step::Review => draft.review(ui, source, connection),
-                            }
-                            if let Some(msg) = draft.error.as_deref().or(read_notice) {
-                                ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), msg);
-                            }
-                        });
-                    ui.separator();
-                    if let Some(action) = draft.actions(ui, first_run) {
-                        decision = Some(action);
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            decision = Some(Decision::Cancel);
+                        }
+                    });
                 });
+                ui.separator();
+                // Keep the footer accessible and leave the Watch card visible at smaller sizes.
+                let body_height = (bounds.bottom() - ui.cursor().min.y - 54.).max(32.);
+                egui::ScrollArea::vertical()
+                    .id_salt(("setup content", draft.step == Step::Review))
+                    .max_height(body_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        match draft.step {
+                            Step::Layout => draft.choose_profile(ui),
+                            Step::Review => draft.review(ui, source, connection),
+                        }
+                        if let Some(msg) = draft.error.as_deref().or(read_notice) {
+                            ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), msg);
+                        }
+                    });
+                ui.separator();
+                if let Some(action) = draft.actions(ui, first_run) {
+                    decision = Some(action);
+                }
             });
         match decision {
             Some(Decision::Save(layout)) => self.apply(layout, true),
             Some(Decision::Session(layout)) => self.apply(layout, false),
             Some(Decision::Cancel) => {
                 self.close();
+                ctx.request_repaint();
                 None
             }
             None => None,
@@ -793,5 +809,61 @@ mod tests {
         for command in ["Use map + alert now", "Review layout"] {
             assert!(names.contains(&command), "{names:?}");
         }
+    }
+
+    #[test]
+    fn setup_keeps_keyboard_focus_away_from_background_details() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(760., 550.));
+        let mut setup = Setup::from_path(None, true);
+        let draw = |setup: &mut Setup, events| {
+            let mut details = None;
+            drop(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    details = Some(
+                        egui::Area::new("watch status card".into())
+                            .order(egui::Order::Foreground)
+                            .anchor(Align2::LEFT_BOTTOM, vec2(14., -14.))
+                            .show(ctx, |ui| ui.button("Details"))
+                            .inner,
+                    );
+                    setup.show(ctx, None, "Live shadow", "Connected");
+                },
+            ));
+            details.expect("background details was laid out")
+        };
+        let tap = |key, modifiers| {
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        draw(&mut setup, Vec::new());
+        draw(&mut setup, Vec::new());
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            for _ in 0..8 {
+                let details = draw(&mut setup, tap(egui::Key::Tab, modifiers));
+                assert!(
+                    !details.has_focus(),
+                    "Tab reached background Details while setup was open"
+                );
+            }
+        }
+
+        setup.close();
+        draw(&mut setup, Vec::new());
+        let details = draw(&mut setup, Vec::new());
+        ctx.memory_mut(|mem| mem.request_focus(details.id));
+        assert!(draw(&mut setup, tap(egui::Key::Enter, egui::Modifiers::NONE)).clicked());
     }
 }
