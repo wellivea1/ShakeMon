@@ -184,6 +184,13 @@ enum ClosedCaptureBoundary {
     SuccessorReceipt,
     ObservedJournal,
     ObservedSegmentedJournal,
+    OriginalReceiptPolicy,
+}
+
+#[test]
+fn observed_policy_requires_verified_original_receipt_and_finish_clocks()
+-> Result<(), Box<dyn Error>> {
+    closed_capture_epoch_case(ClosedCaptureBoundary::OriginalReceiptPolicy)
 }
 
 const GZIP_JOURNAL_SCHEMA: &str = "eew.development-regional.journal-segment/2";
@@ -271,7 +278,8 @@ fn write_gzip_loss_journal(
 fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
     let reconnect_within_root = boundary != ClosedCaptureBoundary::BetweenRuns;
-    let segmented = boundary == ClosedCaptureBoundary::ObservedSegmentedJournal;
+    let original_policy = boundary == ClosedCaptureBoundary::OriginalReceiptPolicy;
+    let segmented = original_policy || boundary == ClosedCaptureBoundary::ObservedSegmentedJournal;
     let observed_loss = segmented || boundary == ClosedCaptureBoundary::ObservedJournal;
     let config = if segmented {
         serde_json::to_vec(&json!({
@@ -288,7 +296,8 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
     let xml_path = temp.path().join("original.xml");
     fs::write(&xml_path, &xml)?;
     let mut segments = Vec::new();
-    for epoch in 0..2_u32 {
+    let epoch_count: u32 = if original_policy { 1 } else { 2 };
+    for epoch in 0..epoch_count {
         let observed_journal = observed_loss && epoch == 0;
         let mut connections = Vec::new();
         let mut stations = Vec::new();
@@ -446,6 +455,9 @@ fn closed_capture_epoch_case(boundary: ClosedCaptureBoundary) -> Result<(), Box<
                 json!({"result":path,"sha256":format!("{:x}", Sha256::digest(&regional_result))});
         }
         segments.push(segment);
+    }
+    if original_policy {
+        return check_original_receipt_policy(temp.path(), &segments[0]);
     }
     segments.push(json!({"record_type":"finish","processing_clock":clock(10_000_000_000)?}));
     let recorded = temp.path().join("epochs.jsonl");
@@ -722,6 +734,190 @@ fn signed_receiver_observes_original_issue_update_cancel_and_expiry() -> Result<
     recorded_direct_case(Some(Path::new(&bin)))
 }
 
+fn recorded_direct_configuration(root: &Path) -> Result<(PathBuf, String), Box<dyn Error>> {
+    let cfg = root.join("direct-config.json");
+    let contents = serde_json::to_vec_pretty(&json!({
+        "grid":{"grid_id":"authored-observed-grid","crs":"EPSG:4326",
+                "min_latitude_deg":33.95,"max_latitude_deg":34.05,"min_longitude_deg":-118.05,
+                "max_longitude_deg":-117.95,"rows":3,"columns":3},
+        "radius_km":25.0,"decay_exponent":1.0,"extrapolation_radius_km":12.0,
+        "maximum_data_age_nanos":30_000_000_000_u64
+    }))?;
+    fs::write(&cfg, &contents)?;
+    Ok((cfg, format!("{:x}", Sha256::digest(&contents))))
+}
+
+fn recorded_policy_selection(root: &Path, name: &str, lease: u64) -> Result<Value, Box<dyn Error>> {
+    use eew_protocol::{MONITORED_SITE_STATE_SCHEMA, ProtocolTimestamp};
+
+    let time = ProtocolTimestamp::from_utc(clock(0)?.utc.utc());
+    let config = serde_json::to_vec(&json!({
+        "site":{
+            "schema_version":MONITORED_SITE_STATE_SCHEMA, "site_id":"authored.target", "revision":1,
+            "label":"Private authored target", "latitude_degrees":34.0, "longitude_degrees":-118.0,
+            "horizontal_uncertainty_metres":0.0, "location_source":"manual", "acquired_utc":time,
+            "persistence":"session_only", "privacy":"private_local_exact", "active":true,
+            "local_decision_profile_id":"authored.peak", "created_utc":time, "updated_utc":time,
+        },
+        "policy":{"profiles":[{
+            "policy_id":"authored.peak", "policy_class":"human", "measure":"pga",
+            "rule":{"kind":"observed_finite_window"},
+            "levels":[{"ordinal":1,"issue_score":0.000001,"retain_score":0.0000008}],
+            "maximum_lease_nanos":lease,
+        }]},
+        "evidence_class":"synthetic_fault_injection",
+    }))?;
+    let path = root.join(format!("{name}-config.json"));
+    fs::write(&path, &config)?;
+    Ok(json!({
+        "path":path, "sha256":format!("{:x}", Sha256::digest(&config)),
+        "authority":"authored.regional.policy",
+    }))
+}
+
+fn check_original_receipt_policy(root: &Path, segment: &Value) -> Result<(), Box<dyn Error>> {
+    let (direct, direct_sha256) = recorded_direct_configuration(root)?;
+    let mut policy = recorded_policy_selection(root, "original-receipt-policy", 3_000_000_000)?;
+    policy["clock_basis"] = json!("original_receipt");
+    let run = &segment["observed_loss_journal"];
+    let result_path = run["result"].as_str().ok_or("pinned run result")?;
+    let stopped: Value = serde_json::from_slice(&fs::read(result_path)?)?;
+    let original_finish = stopped["completed_at"].clone();
+    let run_case = |name: &str, segment: &Value, finish: Value| -> Result<Value, Box<dyn Error>> {
+        let path = root.join(format!("{name}.jsonl"));
+        index(
+            &path,
+            &[
+                segment.clone(),
+                json!({"record_type":"finish","processing_clock":finish}),
+            ],
+            1,
+            64 * 1024 * 1024,
+        )?;
+        let original = fs::read_to_string(&path)?;
+        let (header, tail) = original.split_once('\n').ok_or("index header")?;
+        let mut header: Value = serde_json::from_str(header)?;
+        header["native_station_motion"] = json!({"authority":"authored.recorded.regional.motion"});
+        header["native_direct_motion"] = json!({
+            "path":direct, "sha256":direct_sha256, "authority":"authored.recorded.direct",
+            "maximum_cell_comparisons":100_000,
+        });
+        header["native_observed_policy"] = policy.clone();
+        fs::write(&path, format!("{header}\n{tail}"))?;
+        Ok(run_series(&path, &root.join(name), producer()?)?)
+    };
+
+    let accepted = run_case("original", segment, original_finish.clone())?;
+    assert_eq!(accepted["deliveries"], 18);
+    assert_eq!(accepted["refused"], 0);
+    let declaration = &accepted["native_observed_policy"]["declaration"];
+    assert_eq!(declaration["clock_basis"], "original_receipt");
+    assert_eq!(declaration["original_run_result_sha256"], run["sha256"]);
+    assert_eq!(
+        accepted["native_observed_policy"]["warning_capability"],
+        false
+    );
+    let journal = root.join("original/segment-00000000.jsonl");
+    let deliveries: Vec<Value> = rows(&journal, &["delivery"])?
+        .iter()
+        .map(|line| serde_json::from_str(line))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(deliveries.len(), 18);
+    for delivery in deliveries {
+        assert_eq!(
+            delivery["processing_clock"]["utc"],
+            delivery["normalization"]["transport_arrival_utc"],
+        );
+        assert_eq!(
+            delivery["processing_clock"]["monotonic"],
+            delivery["normalization"]["transport_arrival_monotonic"],
+        );
+    }
+
+    let losses = rows(&journal, &["connection_loss"])?;
+    assert_eq!(losses.len(), 2);
+    for (line, expected) in losses.iter().zip([63, 96]) {
+        let loss: Value = serde_json::from_str(line)?;
+        assert_eq!(loss["boundary_basis"], "original_host_loss_observation");
+        assert_eq!(
+            loss["processing_clock"],
+            serde_json::to_value(clock(expected)?)?
+        );
+    }
+    let finished = rows(
+        &root.join("original/finalization.jsonl"),
+        &["station_finished"],
+    )?;
+    assert_eq!(finished.len(), 2);
+    for line in finished {
+        let row: Value = serde_json::from_str(&line)?;
+        assert_eq!(row["processing_clock"], original_finish);
+    }
+
+    let mut no_loss = segment.clone();
+    no_loss
+        .as_object_mut()
+        .ok_or("segment")?
+        .remove("observed_loss_journal");
+    let mut no_epoch = segment.clone();
+    no_epoch
+        .as_object_mut()
+        .ok_or("segment")?
+        .remove("closed_capture_epochs");
+    let mut authored = segment.clone();
+    authored["clock_advances"] = json!([{"after_delivery_count":1,"processing_clock":clock(11)?}]);
+    let mut skew = original_finish.clone();
+    skew["utc"] = json!(clock(101)?.utc);
+
+    let descriptor_path = segment["path"].as_str().ok_or("pinned descriptor path")?;
+    let mut descriptor: Value = serde_json::from_slice(&fs::read(descriptor_path)?)?;
+    descriptor["deliveries"][0]["processing_clock"]["utc"] = json!(clock(11)?.utc);
+    let altered = pin(&root.join("altered-receipt.json"), &descriptor)?;
+    let mut wrong_receipt = segment.clone();
+    wrong_receipt["path"] = altered["path"].clone();
+    wrong_receipt["sha256"] = altered["sha256"].clone();
+
+    for (name, input, finish, reason) in [
+        (
+            "no-loss-pin",
+            &no_loss,
+            original_finish.clone(),
+            "requires a verified observed loss journal in every segment",
+        ),
+        (
+            "no-capture-pins",
+            &no_epoch,
+            original_finish.clone(),
+            "observed loss journal requires closed capture epoch pins",
+        ),
+        (
+            "authored-advance",
+            &authored,
+            original_finish.clone(),
+            "cannot use authored loss, replacement or clock advances",
+        ),
+        (
+            "wrong-receipt",
+            &wrong_receipt,
+            original_finish,
+            "requires the original receipt reading for every delivery",
+        ),
+        (
+            "wrong-finish",
+            segment,
+            skew,
+            "finish must match the stopped run clock",
+        ),
+    ] {
+        let error = run_case(name, input, finish)
+            .err()
+            .ok_or("invalid original receipt case was accepted")?;
+        assert!(format!("{error:#}").contains(reason), "{name}: {error:#}");
+        assert!(!root.join(name).join("finalization.jsonl").exists());
+    }
+    Ok(())
+}
+
 fn recorded_direct_case(receiver: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
     let root = temp.path();
@@ -739,16 +935,7 @@ fn recorded_direct_case(receiver: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let motion_index = root.join("motion.jsonl");
     select_motion(&plain_index, &motion_index)?;
 
-    let cfg = root.join("direct-config.json");
-    let contents = serde_json::to_vec_pretty(&json!({
-        "grid":{"grid_id":"authored-observed-grid","crs":"EPSG:4326",
-                "min_latitude_deg":33.95,"max_latitude_deg":34.05,"min_longitude_deg":-118.05,
-                "max_longitude_deg":-117.95,"rows":3,"columns":3},
-        "radius_km":25.0,"decay_exponent":1.0,"extrapolation_radius_km":12.0,
-        "maximum_data_age_nanos":30_000_000_000_u64
-    }))?;
-    fs::write(&cfg, &contents)?;
-    let sha = format!("{:x}", Sha256::digest(&contents));
+    let (cfg, sha) = recorded_direct_configuration(root)?;
     let selected = |base: &Path, path: &Path, limit: u64| -> Result<(), Box<dyn Error>> {
         let original = fs::read_to_string(base)?;
         let (header, tail) = original.split_once('\n').ok_or("index header")?;
@@ -871,9 +1058,7 @@ fn check_recorded_observed_policy(
         EVALUATIONS_SCHEMA, EvaluationHistory, PREVIEW_SCHEMA, PolicyPreview,
     };
     use eew_core::{DecisionAction, DecisionLifecycleState};
-    use eew_protocol::{
-        MONITORED_SITE_STATE_SCHEMA, ProductEnvelope, ProductKind, ProtocolTimestamp,
-    };
+    use eew_protocol::{ProductEnvelope, ProductKind};
 
     let original = fs::read_to_string(root.join("complete.jsonl"))?;
     let (header, tail) = original.split_once('\n').ok_or("index header")?;
@@ -881,30 +1066,8 @@ fn check_recorded_observed_policy(
         ("policy-loss", 3_000_000_000_u64),
         ("policy-expiry", 100_000_000),
     ] {
-        let time = ProtocolTimestamp::from_utc(clock(0)?.utc.utc());
-        let config = serde_json::to_vec(&json!({
-            "site":{
-                "schema_version":MONITORED_SITE_STATE_SCHEMA, "site_id":"authored.target", "revision":1,
-                "label":"Private authored target", "latitude_degrees":34.0, "longitude_degrees":-118.0,
-                "horizontal_uncertainty_metres":0.0, "location_source":"manual", "acquired_utc":time,
-                "persistence":"session_only", "privacy":"private_local_exact", "active":true,
-                "local_decision_profile_id":"authored.peak", "created_utc":time, "updated_utc":time,
-            },
-            "policy":{"profiles":[{
-                "policy_id":"authored.peak", "policy_class":"human", "measure":"pga",
-                "rule":{"kind":"observed_finite_window"},
-                "levels":[{"ordinal":1,"issue_score":0.000001,"retain_score":0.0000008}],
-                "maximum_lease_nanos":lease,
-            }]},
-            "evidence_class":"synthetic_fault_injection",
-        }))?;
-        let path = root.join(format!("{name}-config.json"));
-        fs::write(&path, &config)?;
         let mut header: Value = serde_json::from_str(header)?;
-        header["native_observed_policy"] = json!({
-            "path":path, "sha256":format!("{:x}", Sha256::digest(&config)),
-            "authority":"authored.regional.policy",
-        });
+        header["native_observed_policy"] = recorded_policy_selection(root, name, lease)?;
         let index = root.join(format!("{name}.jsonl"));
         let explicit_advance = name == "policy-expiry";
         let mut part_bytes = None;

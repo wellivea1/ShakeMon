@@ -378,6 +378,17 @@ their support is withdrawn. Use a consistent offset between authored UTC and
 monotonic time. The decision preview is for audit and has warning and protective
 action disabled.
 
+For a stopped run with verified receipt and loss clocks, add
+`"clock_basis": "original_receipt"` to `native_observed_policy`. Each segment
+must pin the same stopped result through `observed_loss_journal` and supply
+closed capture pins and exact original receipt readings. The finish reading
+must match the stopped result. Both clocks must advance without regression.
+Authored loss, replacement and clock advances cannot supply cuts for this
+mode. The original UTC readings retain their unqualified status. A due
+monotonic lease expires at the next visited original reading. If the committed
+UTC lease runs out first, the prior decision is cancelled at that reading.
+The signed policy relay exposes these decisions as archive replay.
+
 The daemon writes a new directory with immutable `segment-NNNNNNNN.jsonl`
 files and promotes `finalization.jsonl` after processing the terminal row. Each
 segment journal pins the source descriptor and the original index prefix.

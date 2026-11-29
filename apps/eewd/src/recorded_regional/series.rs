@@ -267,6 +267,10 @@ pub fn run_series_from_reader(
             Ok::<_, anyhow::Error>((selected, bytes))
         })
         .transpose()?;
+    let original_receipts = policy_config
+        .as_ref()
+        .is_some_and(|(selection, _)| selection.uses_original_receipts());
+    let mut original_run = None;
     fs::create_dir(output).context("reserve a fresh recorded series output directory")?;
     let mut quota = Quota {
         root: output,
@@ -318,6 +322,34 @@ pub fn run_series_from_reader(
                     .first()
                     .context("validated segment is empty")?
                     .processing_clock;
+                let sealed = !closed_capture_epochs.is_empty();
+                ensure!(
+                    *closed_epoch_mode.get_or_insert(sealed) == sealed,
+                    "closed capture epoch pins must cover the entire recorded series"
+                );
+                ensure!(
+                    observed_loss_journal.is_none() || sealed,
+                    "observed loss journal requires closed capture epoch pins"
+                );
+                let loss_journal = observed_loss_journal
+                    .map(|pin| loss_journal::OriginalLossJournal::open(pin, &cfg))
+                    .transpose()?;
+                if original_receipts {
+                    ensure!(
+                        lost_connections.is_empty()
+                            && replacements.is_empty()
+                            && clock_advances.is_empty(),
+                        "original receipt policy cannot use authored loss, replacement or clock advances"
+                    );
+                    let run = loss_journal
+                        .as_ref()
+                        .context("original receipt policy requires a verified observed loss journal in every segment")?
+                        .original_run();
+                    ensure!(
+                        *original_run.get_or_insert(run) == run,
+                        "original receipt policy must use one stopped regional run"
+                    );
+                }
                 let host = if let Some(running) = &mut host {
                     running.check_topology(&topology)?;
                     running
@@ -387,28 +419,17 @@ pub fn run_series_from_reader(
                             selection,
                             bytes,
                             start,
+                            original_run,
                         )?);
                     }
                     host.insert(new_host)
                 };
-                host.advance_clock(start.monotonic)?;
+                host.advance_clock(start)?;
                 validate_losses(host, &lost_connections)?;
                 timing::mark("stationxml_started", segments);
                 let snapshots = stationxml.load(&cfg.metadata)?;
                 timing::mark("stationxml_ready", segments);
                 let storages = cfg.capture_storages()?;
-                let sealed = !closed_capture_epochs.is_empty();
-                ensure!(
-                    *closed_epoch_mode.get_or_insert(sealed) == sealed,
-                    "closed capture epoch pins must cover the entire recorded series"
-                );
-                ensure!(
-                    observed_loss_journal.is_none() || sealed,
-                    "observed loss journal requires closed capture epoch pins"
-                );
-                let loss_journal = observed_loss_journal
-                    .map(|pin| loss_journal::OriginalLossJournal::open(pin, &cfg))
-                    .transpose()?;
                 let capture_epoch::VerifiedEpochs {
                     rows: epoch_rows,
                     changed: changed_sessions,
@@ -424,6 +445,10 @@ pub fn run_series_from_reader(
                 } else {
                     capture_epoch::VerifiedEpochs::default()
                 };
+                ensure!(
+                    !original_receipts || changed_sessions.is_empty(),
+                    "original receipt policy requires observed loss clocks between sessions"
+                );
                 for connection in &changed_sessions {
                     if !lost_connections.contains(connection) {
                         lost_connections.push(connection.clone());
@@ -617,7 +642,11 @@ pub fn run_series_from_reader(
                     "extra recorded series entries follow finish"
                 );
                 let mut host = host.context("recorded series requires at least one segment")?;
-                host.advance_clock(processing_clock.monotonic)?;
+                ensure!(
+                    original_run.is_none_or(|run| processing_clock == run.completed),
+                    "original receipt policy finish must match the stopped run clock"
+                );
+                host.advance_clock(processing_clock)?;
                 let index_sha256 = format!("{:x}", index.digest.finalize());
                 let bytes_before_finalization = quota.bytes_written;
                 let part_digests = std::mem::take(&mut quota.part_digests);
@@ -669,7 +698,7 @@ fn apply_capture_boundary(
         .map(|(reading, _)| reading)
         .or(delivery_clock)
         .context("missing recorded loss clock")?;
-    host.advance_clock(reading.monotonic)?;
+    host.advance_clock(reading)?;
     let affected = record_connection_loss(
         host,
         &boundary.connection,
@@ -772,7 +801,7 @@ fn advance_stations(
     reading: ClockReading,
     file: &mut impl RecordOutput,
 ) -> Result<()> {
-    host.advance_clock(reading.monotonic)?;
+    host.advance_clock(reading)?;
     let clock = ManualClock::new(reading.utc, reading.monotonic);
     file.record(&json!({
         "record_type":"clock_advanced", "processing_clock":reading,

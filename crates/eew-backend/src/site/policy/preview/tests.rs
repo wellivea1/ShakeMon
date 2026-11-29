@@ -615,6 +615,254 @@ fn replay_expiry_uses_the_modeled_deadline_across_coarse_cuts_and_restoration() 
     }
 }
 
+fn receipt_clock(utc_offset: i64, monotonic: u64) -> ClockReading {
+    ClockReading {
+        utc: ServerReceiptTimestamp::new(instant(utc_offset).utc()),
+        monotonic: MonotonicTimestamp::from_nanos(monotonic),
+    }
+}
+
+fn recorded_observed_policy_configuration() -> Vec<u8> {
+    let mut p = profile(DecisionPolicyClass::Human);
+    p.maximum_lease_nanos = 1_000_000_000;
+    serde_json::to_vec(&serde_json::json!({
+        "site": site(),
+        "policy": PolicyConfig { profiles: vec![p] },
+        "evidence_class": EvidenceClass::SyntheticFaultInjection,
+    }))
+    .unwrap()
+}
+
+fn receipt_policy(result_identity: u8) -> crate::site::policy::RecordedObservedPolicy {
+    crate::site::policy::RecordedObservedPolicy::new_with_original_receipts(
+        producer(),
+        &recorded_observed_policy_configuration(),
+        "recorded.receipt.policy",
+        receipt_clock(0, 0),
+        ContentHash::from_bytes([result_identity; 32]),
+    )
+    .unwrap()
+}
+
+fn original_direct_grid(revision: u64, available: ClockReading) -> ProductEnvelope {
+    let mut product = direct_parent(1.2);
+    let mut frame: DirectMotionNowcast = serde_json::from_value(product.payload).unwrap();
+    frame.revision = revision;
+    frame.schema_version = direct_motion::LIVE_SCHEMA.to_owned();
+    frame.available_at_unix_nanos = available.utc.utc().unix_nanos();
+    let remaining = u64::try_from(frame.expiry_unix_nanos - frame.available_at_unix_nanos).unwrap();
+    frame.live_timing = Some(direct_motion::LiveTiming {
+        evaluation_utc: available.utc.utc(),
+        evaluation_monotonic: available.monotonic,
+        completed_utc: available.utc.utc(),
+        completed_monotonic: available.monotonic,
+        expiry_monotonic: MonotonicTimestamp::from_nanos(available.monotonic.nanos() + remaining),
+        clock_basis: direct_motion::LIVE_CLOCK_BASIS.to_owned(),
+        data_age_qualified: false,
+    });
+    frame.cells = direct_motion::compute_cells(
+        &frame.config,
+        frame.measure,
+        frame.evaluation_unix_nanos(),
+        &frame.inputs,
+        frame.include_mmi,
+    )
+    .unwrap();
+    frame.validate().unwrap();
+    product.payload_schema_version = frame.schema_version.clone();
+    product.producer.configuration_sha256 = Sha256Hex::parse(&frame.configuration_sha256).unwrap();
+    product.revision = Revision::new(revision).unwrap();
+    product.created_utc = ProtocolTimestamp::from_utc(available.utc.utc());
+    product.effective_utc = product.created_utc;
+    product.payload = serde_json::to_value(frame).unwrap();
+    product
+}
+
+#[test]
+fn original_receipt_expiry_uses_the_visited_pair_and_a_distinct_epoch() {
+    let origin = receipt_clock(0, 0);
+    let first = receipt_clock(2_000_000_000, 2_000_000_000);
+    let parent = original_direct_grid(1, first);
+    let mut original = receipt_policy(1);
+    let mut other_result = receipt_policy(2);
+    let mut authored = crate::site::policy::RecordedObservedPolicy::new(
+        producer(),
+        &recorded_observed_policy_configuration(),
+        "recorded.receipt.policy",
+        origin,
+    )
+    .unwrap();
+    let (issued, _) = custody_pair(&original.update([parent.clone()], first).unwrap());
+    let (other, _) = custody_pair(&other_result.update([parent.clone()], first).unwrap());
+    let (modeled, _) = custody_pair(&authored.update([parent.clone()], first).unwrap());
+    let issue = &issued.history[0];
+    assert_eq!(issue.action, DecisionAction::Issue);
+    assert_ne!(
+        issue.clock_epoch_sha256,
+        other.history[0].clock_epoch_sha256
+    );
+    assert_ne!(
+        issue.clock_epoch_sha256,
+        modeled.history[0].clock_epoch_sha256
+    );
+    assert_ne!(issued.product_id, other.product_id);
+    assert_ne!(issued.product_id, modeled.product_id);
+    assert!(!issued.warning_capability && !issued.protective_action_capability);
+
+    let observed = receipt_clock(5_100_000_000, 5_000_000_000);
+    assert!(original.expiry_due(observed));
+    let (expired, _) = custody_pair(&original.update([parent.clone()], observed).unwrap());
+    assert_eq!(expired.history.len(), 2);
+    let terminal = &expired.history[1];
+    assert_eq!(terminal.action, DecisionAction::Expire);
+    assert_eq!(terminal.identity.decision_id, issue.identity.decision_id);
+    assert_eq!(terminal.generated_at_utc, observed.utc);
+    assert_eq!(terminal.generated_at_monotonic, observed.monotonic);
+    assert_eq!(terminal.expires_at_monotonic, observed.monotonic);
+
+    assert!(authored.update([parent.clone()], observed).is_err());
+    let (modeled_expiry, _) = custody_pair(
+        &authored
+            .update([parent], receipt_clock(5_000_000_000, 5_000_000_000))
+            .unwrap(),
+    );
+    let modeled_terminal = &modeled_expiry.history[1];
+    let authored_deadline = receipt_clock(3_000_000_000, 3_000_000_000);
+    assert_eq!(modeled_terminal.action, DecisionAction::Expire);
+    assert_eq!(modeled_terminal.generated_at_utc, authored_deadline.utc);
+    assert_eq!(
+        modeled_terminal.generated_at_monotonic,
+        authored_deadline.monotonic
+    );
+}
+
+#[test]
+fn original_receipt_utc_cutoff_withholds_the_same_signal_after_a_gap() {
+    let first = receipt_clock(2_000_000_000, 2_000_000_000);
+    let parent = original_direct_grid(1, first);
+    let mut policy = receipt_policy(1);
+    let (issued, _) = custody_pair(&policy.update([parent.clone()], first).unwrap());
+
+    let renewed_reference = receipt_clock(2_750_000_000, 2_500_000_000);
+    assert!(!policy.expiry_due(renewed_reference));
+    let (rebound, _) = custody_pair(&policy.update([parent.clone()], renewed_reference).unwrap());
+    let live = rebound.history.last().unwrap();
+    assert_eq!(live.action, DecisionAction::Update);
+    assert_eq!(live.expires_at_monotonic.nanos(), 2_750_000_000);
+
+    let cutoff = receipt_clock(3_000_000_000, 2_600_000_000);
+    assert!(policy.expiry_due(cutoff));
+    let (cancelled, history) = custody_pair(&policy.update([parent.clone()], cutoff).unwrap());
+    assert_eq!(cancelled.history.len(), 3);
+    let terminal = &cancelled.history[2];
+    assert_eq!(terminal.action, DecisionAction::Cancel);
+    assert_eq!(
+        terminal.identity.decision_id,
+        issued.history[0].identity.decision_id
+    );
+    assert_eq!(terminal.expires_at_monotonic, live.expires_at_monotonic);
+    assert_eq!(terminal.generated_at_utc, cutoff.utc);
+    assert_eq!(terminal.generated_at_monotonic, cutoff.monotonic);
+    let unavailable = history
+        .evaluation_for(terminal.basis.evaluation_sha256)
+        .unwrap();
+    assert_eq!(
+        unavailable.score.unavailable,
+        Some(ConditionUnavailable::InputLeaseUnavailable)
+    );
+    assert_eq!(
+        unavailable.evaluated_unix_nanos,
+        cutoff.utc.utc().unix_nanos()
+    );
+    assert_eq!(unavailable.evaluated_replay_nanos, cutoff.monotonic.nanos());
+    assert_eq!(cancelled.rows[0].decision, Some(terminal.identity));
+    assert_eq!(cancelled.rows[0].desired_level, None);
+
+    policy
+        .update([], receipt_clock(3_100_000_000, 2_650_000_000))
+        .unwrap();
+    let (returned, _) = custody_pair(
+        &policy
+            .update([parent], receipt_clock(3_200_000_000, 2_700_000_000))
+            .unwrap(),
+    );
+    assert!(
+        returned
+            .recorded_owner()
+            .unwrap()
+            .unwrap()
+            .records()
+            .next()
+            .is_none()
+    );
+    assert_eq!(returned.history.len(), cancelled.history.len());
+    assert_eq!(
+        returned.rows[0].evaluation.score.unavailable,
+        Some(ConditionUnavailable::InputLeaseUnavailable)
+    );
+    assert_eq!(returned.rows[0].desired_level, None);
+}
+
+#[test]
+fn original_receipt_utc_cutoff_cancels_before_admitting_a_new_signal() {
+    let first = receipt_clock(2_000_000_000, 2_000_000_000);
+    let mut policy = receipt_policy(1);
+    policy
+        .update([original_direct_grid(1, first)], first)
+        .unwrap();
+    let cutoff = receipt_clock(3_100_000_000, 2_500_000_000);
+    let newer = original_direct_grid(2, receipt_clock(3_000_000_000, 2_450_000_000));
+    let (current, history) = custody_pair(&policy.update([newer], cutoff).unwrap());
+
+    let [initial, ended, replacement] = <&[_; 3]>::try_from(current.history.as_slice()).unwrap();
+    assert_eq!(initial.action, DecisionAction::Issue);
+    assert_eq!(ended.action, DecisionAction::Cancel);
+    assert_eq!(replacement.action, DecisionAction::Issue);
+    assert_eq!(ended.identity.decision_id, initial.identity.decision_id);
+    assert_ne!(replacement.identity.decision_id, ended.identity.decision_id);
+    assert_eq!(ended.generated_at_utc, cutoff.utc);
+    assert_eq!(ended.generated_at_monotonic, cutoff.monotonic);
+    assert_eq!(replacement.generated_at_utc, cutoff.utc);
+    assert_eq!(replacement.generated_at_monotonic, cutoff.monotonic);
+    let original = history
+        .evaluation_for(ended.basis.evaluation_sha256)
+        .unwrap();
+    assert_eq!(original.parent_revision, 1);
+    assert_eq!(
+        original.score.unavailable,
+        Some(ConditionUnavailable::InputLeaseUnavailable)
+    );
+    assert_eq!(current.rows[0].evaluation.parent_revision, 2);
+    assert_eq!(current.rows[0].decision, Some(replacement.identity));
+}
+
+#[test]
+fn original_receipt_clock_regression_keeps_the_last_good_cut() {
+    let first = receipt_clock(2_000_000_000, 2_000_000_000);
+    let parent = original_direct_grid(1, first);
+    let mut expected = receipt_policy(1);
+    let mut actual = receipt_policy(1);
+    for reading in [first, receipt_clock(2_300_000_000, 2_200_000_000)] {
+        actual.update([parent.clone()], reading).unwrap();
+        expected.update([parent.clone()], reading).unwrap();
+    }
+    for failed in [
+        receipt_clock(2_299_999_999, 2_950_000_000),
+        receipt_clock(3_900_000_000, 2_199_999_999),
+    ] {
+        assert!(actual.update([parent.clone()], failed).is_err_and(|error| {
+            error
+                .to_string()
+                .contains("original receipt clock regressed")
+        }));
+    }
+    let good = receipt_clock(2_500_000_000, 2_340_000_000);
+    assert_eq!(
+        actual.update([parent.clone()], good).unwrap(),
+        expected.update([parent], good).unwrap(),
+    );
+}
+
 #[test]
 fn sub_lease_playback_visits_do_not_renew_unchanged_scientific_evidence() {
     let target = site();

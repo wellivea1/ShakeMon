@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use eew_core::ClockReading;
+use eew_domain::ContentHash;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -17,7 +18,7 @@ use crate::development_regional::{
     MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES, read_closed_primary_journal,
 };
 
-use super::{RecordedRegionalConfig, hash, read_bounded};
+use super::{RecordedRegionalConfig, hash, policy::OriginalRun, read_bounded};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +29,7 @@ pub(super) struct Pin {
 
 pub(super) struct OriginalLossJournal {
     pub(super) declaration: Value,
+    original_run: OriginalRun,
     result: Value,
     observations: BTreeMap<(String, String), (ClockReading, u64)>,
 }
@@ -136,6 +138,11 @@ impl OriginalLossJournal {
             }
             Ok(())
         };
+        let original_run = OriginalRun {
+            result_sha256: ContentHash::from_hex(&pin.sha256)?,
+            started,
+            completed,
+        };
         let mut declaration = json!({"run_result_sha256": pin.sha256});
         if let Some(layout) = segmented {
             ensure!(
@@ -158,9 +165,14 @@ impl OriginalLossJournal {
         );
         Ok(Self {
             declaration,
+            original_run,
             result,
             observations,
         })
+    }
+
+    pub(super) fn original_run(&self) -> OriginalRun {
+        self.original_run
     }
 
     pub(super) fn verify_connection(&self, start: &Value, result: &Value) -> Result<()> {

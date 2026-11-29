@@ -485,7 +485,7 @@ impl RecordedHost {
         snapshot: &AdmittedStationXmlSnapshot,
         output: &mut impl RecordOutput,
     ) -> Result<()> {
-        self.advance_clock(delivery.processing_clock.monotonic)?;
+        self.advance_clock(delivery.processing_clock)?;
         let index = self.deliveries;
         self.deliveries = index
             .checked_add(1)
@@ -641,15 +641,29 @@ impl RecordedHost {
                 }
             }
         }
+        if let (Some(policy), Some(direct)) = (&mut self.observed_policy, &self.direct_motion)
+            && policy.uses_original_receipts()
+            && policy.expiry_due(delivery.processing_clock)
+        {
+            policy.observe(
+                direct.current_products(),
+                delivery.processing_clock,
+                self.deliveries,
+                output,
+            )?;
+        }
         Ok(())
     }
 
-    fn advance_clock(&mut self, monotonic: MonotonicTimestamp) -> Result<()> {
+    fn advance_clock(&mut self, reading: ClockReading) -> Result<()> {
         ensure!(
-            self.last_clock.is_none_or(|last| monotonic >= last),
+            self.last_clock.is_none_or(|last| reading.monotonic >= last),
             "processing clock regressed across recorded deliveries"
         );
-        self.last_clock = Some(monotonic);
+        if let Some(policy) = &mut self.observed_policy {
+            policy.advance_clock(reading)?;
+        }
+        self.last_clock = Some(reading.monotonic);
         Ok(())
     }
 
@@ -698,7 +712,7 @@ impl RecordedHost {
         output_schema: &str,
         output: &mut impl RecordOutput,
     ) -> Result<Value> {
-        self.advance_clock(finish_clock.monotonic)?;
+        self.advance_clock(finish_clock)?;
         let clock = ManualClock::new(finish_clock.utc, finish_clock.monotonic);
         for (station, update) in self.runtime.advance(&clock, true)? {
             if update.failure.is_some() {
