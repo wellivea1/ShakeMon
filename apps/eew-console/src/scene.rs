@@ -107,6 +107,7 @@ pub(crate) fn pixels(value: f32) -> u32 {
 }
 
 /// Fits the current product extent into a client-local camera.
+#[cfg(test)]
 pub fn fitted_camera(
     projected: &Projected,
     viewport: Rect,
