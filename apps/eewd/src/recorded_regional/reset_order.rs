@@ -125,14 +125,10 @@ impl Recovery {
             return Ok(None);
         };
         let original = original.context("recorded reset recovery lacks original captured order")?;
-        if original.session != fence.session {
-            // The pinned reader applies the verified session boundary before
-            // delivery. A new session label grants no sequence reset.
-            stations.remove(&station);
-            return Ok(None);
-        }
         ensure!(
-            original.run == fence.run && original.line > fence.last_line,
+            original.run == fence.run
+                && original.session == fence.session
+                && original.line > fence.last_line,
             "original receipt precedes or differs from the recorded reset fence"
         );
         let sequence = SequenceDisposition::following(
@@ -180,6 +176,12 @@ impl Recovery {
                     },
                 );
         }
+    }
+
+    /// The verified original loss cut ends capture order for this
+    /// connection. Normalized admission retains its own cursor.
+    pub(super) fn end_transport(&mut self, connection: &str) {
+        self.stations.remove(connection);
     }
 
     pub(super) fn recovered(&mut self, connection: &str, station: &SeedLinkStationKey) {

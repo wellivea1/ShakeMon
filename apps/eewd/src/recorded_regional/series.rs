@@ -762,6 +762,7 @@ fn record_connection_loss(
         }
     };
     if !matches!(cause, LossCause::Declared) {
+        host.reset_recovery.end_transport(connection);
         loss["cause"] = json!(reason);
         loss["evidence_class"] = json!("component_only");
     }
