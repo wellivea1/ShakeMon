@@ -567,12 +567,13 @@ impl CaptureFormatV2StagingStorage for FilesystemCaptureStorage {
         &self,
         target_name: &str,
     ) -> Result<Box<dyn CaptureFormatV2StagingObject>, CaptureError> {
+        let root = self.operation_root();
         let prefix = capture_temporary_file_prefix(target_name)?;
         let temporary = Builder::new()
             .prefix(&prefix)
             .suffix(".tmp")
-            .tempfile_in(self.root())
-            .map_err(|source| CaptureError::io("create_format2_staging", self.root(), source))?;
+            .tempfile_in(root)
+            .map_err(|source| CaptureError::io("create_format2_staging", root, source))?;
         let (file, path) = temporary.keep().map_err(|error| {
             CaptureError::io("retain_format2_staging", error.file.path(), error.error)
         })?;
@@ -586,11 +587,11 @@ impl CaptureFormatV2StagingStorage for FilesystemCaptureStorage {
         if !capture_temporary_file_belongs_to(&file_name, target_name)? {
             return Err(CaptureError::UnexpectedStorageEntry { file_name });
         }
-        crate::storage::sync_directory(self.root())?;
+        crate::storage::sync_directory(root)?;
         Ok(Box::new(FilesystemFormatV2StagingObject {
             file,
             path,
-            root: self.root().to_path_buf(),
+            root: root.to_path_buf(),
             file_name,
         }))
     }
