@@ -326,10 +326,6 @@ async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_respons
         std::env::var_os("EEW_REGIONAL_RESPONSE_REFUSAL_TEST_DIRECTORY").map(PathBuf::from);
     if let Some(directory) = &retained {
         fs::create_dir(directory)?;
-        eprintln!(
-            "Retaining authored response-refusal evidence at {}",
-            directory.display()
-        );
     }
     let root = retained.as_deref().unwrap_or(temporary.path());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
