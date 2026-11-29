@@ -7546,7 +7546,22 @@ async fn run_daemon_case(
     let b = TcpListener::bind("127.0.0.1:0").await?;
     let path = descriptor(root.path(), a.local_addr()?.port(), b.local_addr()?.port())?;
     if let Some(maximum_cell_comparisons) = direct_comparisons {
+        // This case exercises projection pressure after verified transport and
+        // complete station input. Let the authored record and comparison caps,
+        // not fixture thread or storage scheduling, determine those cuts.
+        replace_profile_limits(
+            &path,
+            "max_duration_millis = 5000",
+            "max_duration_millis = 20000",
+        )?;
         let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let triplets = STATIONS
+            .map(|station| ["Z", "N", "E"].map(|axis| format!("FDSN:XF_{station}_00_H_H_{axis}")));
+        descriptor["verified_station_assembly"] = json!({
+            "maximum_wait_nanos": 2_000_000_000_u64,
+            "release": "complete_triplet_or_deadline",
+            "triplets": triplets,
+        });
         let original = root.path().join("original-nowcast.json");
         let bytes = serde_json::to_vec(&json!({
             "grid": {"grid_id":"authored-live-nowcast","crs":"EPSG:4326","rows":3,"columns":3,
@@ -7798,7 +7813,10 @@ async fn run_daemon_case(
         assert_eq!(configured_source["refused_batches"], 0);
         assert_eq!(configured_source["unprocessed_accepted_batches"], 0);
         // Only the unaffected connection still has current receiver epochs.
-        assert_eq!(configured_source["processing"]["registered_epochs"], 9);
+        assert_eq!(
+            configured_source["processing"]["registered_epochs"], 9,
+            "{configured_source:#}"
+        );
         assert_eq!(configured_source["processing"]["source"]["births"], 0);
         assert!(
             root.path()
