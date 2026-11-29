@@ -1492,6 +1492,14 @@ impl Projected {
             .collect()
     }
 
+    pub(crate) fn current_product_revision(&self, id: &str) -> Option<Revision> {
+        self.ledger
+            .iter()
+            .filter(|row| row.product_id.as_str() == id && row.lifecycle.is_current())
+            .map(|row| row.revision)
+            .max()
+    }
+
     /// Products the producer withdrew, with the reason it gave.
     ///
     /// Kept visible. A value that was on the screen and then was not is a

@@ -14,7 +14,11 @@ use eew_viz::format;
 use egui::Ui;
 
 /// Opens an original field in the map inspector when requested.
-pub(crate) fn show(ui: &mut Ui, projected: &Projected, last_observed: bool) -> Option<String> {
+pub(crate) fn show(
+    ui: &mut Ui,
+    projected: &Projected,
+    last_observed: bool,
+) -> Option<field_ui::Selection> {
     if last_observed {
         note(ui, "Last observed backend state.");
     }
@@ -89,7 +93,12 @@ pub(crate) fn show(ui: &mut Ui, projected: &Projected, last_observed: bool) -> O
             .show(ui, |ui| {
                 source.show(ui);
                 if let Some(id) = source.linked_fields(ui, &fields) {
-                    selected = Some(id);
+                    selected = Some(field_ui::Selection::from_event(
+                        projected,
+                        &id,
+                        source.id,
+                        source.revision,
+                    ));
                 }
             });
         }

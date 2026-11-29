@@ -1713,7 +1713,7 @@ impl Console {
                     ),
                     field_ui::accessibility_text(
                         &self.projected,
-                        self.selected_field.as_deref(),
+                        self.selected_field.as_ref(),
                         self.field_pinned.as_ref()
                     )
                 )

@@ -913,25 +913,15 @@ mod tests {
                 .join(" ")
         };
         let now = Instant::now();
+        {
+            let backend = std::sync::Arc::make_mut(&mut console.backend);
+            backend.connection = crate::client::Connection::Compatible;
+            backend.service_instance_id = Some("service.authored-events".into());
+            backend.stream_epoch = Some("epoch.authored-events".into());
+        }
+        console.reconcile_workspace();
 
-        for (motion, observation, old_inspector) in [
-            (
-                Some(OpaqueId::new("test", "previous.motion")?),
-                None,
-                "Selected motion observation",
-            ),
-            (
-                None,
-                Some("previous.station".to_owned()),
-                "Observation unavailable",
-            ),
-        ] {
-            console.view = View::Map;
-            console.selected_motion = motion;
-            console.selected_station_observation = observation;
-            console.selected_field = None;
-            assert!(readable(&mut console).contains(old_inspector));
-
+        let open_current_ray = |console: &mut Console| -> Result<(), Box<dyn std::error::Error>> {
             console.view = View::Events;
             let mut target = None;
             for _ in 0..2 {
@@ -959,8 +949,33 @@ mod tests {
                 ..Default::default()
             };
             let _output = ctx.run(input, |ctx| drop(console.body(ctx, false, now)));
+            Ok(())
+        };
+
+        for (motion, observation, old_inspector) in [
+            (
+                Some(OpaqueId::new("test", "previous.motion")?),
+                None,
+                "Selected motion observation",
+            ),
+            (
+                None,
+                Some("previous.station".to_owned()),
+                "Observation unavailable",
+            ),
+        ] {
+            console.view = View::Map;
+            console.selected_motion = motion;
+            console.selected_station_observation = observation;
+            console.selected_field = None;
+            assert!(readable(&mut console).contains(old_inspector));
+
+            open_current_ray(&mut console)?;
             assert!(console.view == View::Map && console.inspector_visible);
-            assert_eq!(console.selected_field.as_deref(), Some(field_id.as_str()));
+            assert_eq!(
+                console.selected_field.as_ref().map(field_ui::Selection::id),
+                Some(field_id.as_str())
+            );
             console.field_pinned = Some(point);
             let text = readable(&mut console);
             assert!(text.contains("Original native field"), "{text}");
@@ -971,14 +986,74 @@ mod tests {
             assert!(!text.contains(old_inspector), "{text}");
         }
 
-        let withdrawn = envelopes
+        // The live publisher reuses a ray field ID on magnitude-only revisions
+        // while advancing both the child envelope and its source parent.
+        let mut revised = envelopes.clone();
+        let source = revised
+            .iter_mut()
+            .find(|product| product.product_id.as_str() == "event.demo.source")
+            .ok_or("authored source parent")?;
+        source.revision = source.revision.next().ok_or("next source revision")?;
+        source.payload["revision"] = serde_json::json!(2);
+        source.payload["supersedes_revision"] = serde_json::json!(1);
+        let ray = revised
             .iter_mut()
             .find(|product| product.product_id.as_str() == field_id)
             .ok_or("authored original field envelope")?;
+        ray.revision = ray.revision.next().ok_or("next field revision")?;
+        ray.payload["source_revision_id"] = serde_json::json!("event.demo.source:2");
+
+        std::sync::Arc::make_mut(&mut console.backend).connection =
+            crate::client::Connection::Disconnected { since: now };
+        console.reconcile_workspace();
+        std::sync::Arc::make_mut(&mut console.backend).connection =
+            crate::client::Connection::Compatible;
+        console.projected = crate::projection::Projected::from_envelopes(&revised);
+        console.reconcile_workspace();
+        let text = readable(&mut console);
+        assert!(
+            text.contains("Selected source revision event.demo.source:1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Open the current revision in Events"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Original earliest / nominal / latest"),
+            "{text}"
+        );
+        let accessibility = field_ui::accessibility_text(
+            &console.projected,
+            console.selected_field.as_ref(),
+            console.field_pinned.as_ref(),
+        );
+        assert!(
+            accessibility.contains("no retained values"),
+            "{accessibility}"
+        );
+
+        // Reopening the same field ID from the new Events revision is explicit.
+        open_current_ray(&mut console)?;
+        console.field_pinned = Some(point);
+        let text = readable(&mut console);
+        assert!(
+            text.contains("Source revision event.demo.source:2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Original earliest / nominal / latest"),
+            "{text}"
+        );
+
+        let withdrawn = revised
+            .iter_mut()
+            .find(|product| product.product_id.as_str() == field_id)
+            .ok_or("authored revised field envelope")?;
         withdrawn.lifecycle = Lifecycle::Cancelled;
         withdrawn.revision = withdrawn.revision.next().ok_or("withdrawal revision")?;
         withdrawn.status_reason = Some("selected station generation changed".to_owned());
-        console.projected = crate::projection::Projected::from_envelopes(&envelopes);
+        console.projected = crate::projection::Projected::from_envelopes(&revised);
         let text = readable(&mut console);
         assert!(
             text.contains("selected station generation changed"),

@@ -689,7 +689,7 @@ struct Console {
     selected_jma_station: String,
     /// Original field identity and a held geographic point, independent of the
     /// painted surface's native row/column and camera pixels.
-    selected_field: Option<String>,
+    selected_field: Option<field_ui::Selection>,
     field_pinned: Option<eew_products::geometry::GeoPoint>,
     system_visible: bool,
     cell_edges: bool,
@@ -1571,7 +1571,8 @@ impl eframe::App for Console {
                         observe_arrivals,
                     );
                 }
-                self.selected_field = screenshot::argument("--screenshot-field");
+                self.selected_field =
+                    screenshot::argument("--screenshot-field").map(field_ui::Selection::product);
                 if map_sites {
                     self.view = View::Map;
                 }
@@ -1586,7 +1587,7 @@ impl eframe::App for Console {
                     self.field_pinned = cell.split_once(',').and_then(|(row, column)| {
                         let field = field_ui::fields(&self.projected)
                             .into_iter()
-                            .find(|f| f.id() == id)?;
+                            .find(|f| f.id() == id.id())?;
                         field
                             .grid()
                             .cell_center(row.parse().ok()?, column.parse().ok()?)

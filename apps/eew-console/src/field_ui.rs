@@ -14,6 +14,7 @@ use eew_products::{
     source_intensity::SourceIntensityField,
     source_prediction::SourcePredictionField,
 };
+use eew_protocol::Revision;
 use eew_viz::{
     camera::{DisplayTransform, MapCameraState},
     format,
@@ -102,22 +103,115 @@ impl<'a> NativeField<'a> {
     }
 }
 
-/// Selection is a stable product identity, including when the current cut no
-/// longer exposes it. No disappearance silently falls back to another track.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    id: String,
+    original: Option<EventField>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EventField {
+    source_id: String,
+    source_revision: u32,
+    field_revision: Option<Revision>,
+}
+
+impl Selection {
+    pub(crate) fn product(id: String) -> Self {
+        Self { id, original: None }
+    }
+
+    pub(crate) fn from_event(
+        projected: &Projected,
+        id: &str,
+        source_id: &str,
+        source_revision: u32,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            original: Some(EventField {
+                source_id: source_id.to_owned(),
+                source_revision,
+                field_revision: projected.current_product_revision(id),
+            }),
+        }
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn resolve<'a>(&self, projected: &'a Projected) -> Option<NativeField<'a>> {
+        self.resolve_from(projected, &fields(projected))
+    }
+
+    fn resolve_from<'a>(
+        &self,
+        projected: &'a Projected,
+        available: &[NativeField<'a>],
+    ) -> Option<NativeField<'a>> {
+        let mut matches = available.iter().copied().filter(|f| f.id() == self.id);
+        let field = matches.next()?;
+        if let Some(original) = &self.original
+            && (matches.next().is_some()
+                || original.field_revision != projected.current_product_revision(&self.id)
+                || !original.matches(projected, field))
+        {
+            return None;
+        }
+        Some(field)
+    }
+}
+
+impl EventField {
+    fn matches(&self, projected: &Projected, field: NativeField<'_>) -> bool {
+        let source_matches =
+            |id: &str, revision: u32| id == self.source_id && revision == self.source_revision;
+        let source_current = projected.source_revisions().iter().any(|source| {
+            source.lifecycle.may_drive_display()
+                && source_matches(&source.product_id, source.revision)
+        }) || projected.source_estimates().iter().any(|source| {
+            source.lifecycle.may_drive_display()
+                && source_matches(&source.product_id, source.revision)
+        });
+        let reference = format!("{}:{}", self.source_id, self.source_revision);
+        source_current
+            && match field {
+                NativeField::Arrival(field) => field.source_revision_id == reference,
+                NativeField::Motion(field) => {
+                    field.source_revision_id.as_deref() == Some(reference.as_str())
+                }
+                NativeField::Prediction(field) => {
+                    source_matches(&field.source.product_id, field.source.revision)
+                }
+                NativeField::Intensity(field) => {
+                    let source = &field.input_prediction.source;
+                    source_matches(&source.product_id, source.revision)
+                }
+                NativeField::Direct(_) => false,
+            }
+    }
+}
+
+/// Ordinary picker selections follow the product identity. Events selects
+/// the original source and field revisions for inspection.
 pub(crate) fn picker(
     ui: &mut egui::Ui,
     projected: &Projected,
-    selected: &mut Option<String>,
+    selected: &mut Option<Selection>,
 ) -> bool {
     let available = fields(projected);
-    let caption = selected.as_deref().map_or_else(
-        || "Map inspection".to_owned(),
-        |id| {
-            available
-                .iter()
-                .find(|f| f.id() == id)
-                .map_or_else(|| format!("Unavailable · {id}"), |f| f.label())
+    let resolved = selected
+        .as_ref()
+        .and_then(|selection| selection.resolve_from(projected, &available));
+    let caption = resolved.map_or_else(
+        || {
+            selected.as_ref().map_or_else(
+                || "Map inspection".to_owned(),
+                |selection| format!("Unavailable · {}", selection.id()),
+            )
         },
+        NativeField::label,
     );
     let mut changed = false;
     let selector = egui::ComboBox::from_id_salt("native-field-picker")
@@ -134,10 +228,13 @@ pub(crate) fn picker(
             }
             for original in available {
                 if ui
-                    .selectable_label(selected.as_deref() == Some(original.id()), original.label())
+                    .selectable_label(
+                        resolved.is_some_and(|selected| selected.id() == original.id()),
+                        original.label(),
+                    )
                     .clicked()
                 {
-                    *selected = Some(original.id().to_owned());
+                    *selected = Some(Selection::product(original.id().to_owned()));
                     changed = true;
                 }
             }
@@ -153,10 +250,10 @@ pub(crate) fn picker(
 pub(crate) fn cell_picker(
     ui: &mut egui::Ui,
     projected: &Projected,
-    id: &str,
+    selection: &Selection,
     held: &mut Option<GeoPoint>,
 ) {
-    let Some(original) = fields(projected).into_iter().find(|f| f.id() == id) else {
+    let Some(original) = selection.resolve(projected) else {
         return;
     };
     let grid = original.grid();
@@ -213,8 +310,16 @@ pub(super) fn prediction_current(
         })
 }
 
-fn unavailable(ui: &mut egui::Ui, projected: &Projected, id: &str) {
+fn unavailable(ui: &mut egui::Ui, projected: &Projected, selection: &Selection) {
+    let id = selection.id();
     field(ui, "Product", id);
+    if let Some(original) = &selection.original {
+        field(
+            ui,
+            "Selected source revision",
+            &format!("{}:{}", original.source_id, original.source_revision),
+        );
+    }
     let reason = projected
         .current()
         .into_iter()
@@ -227,7 +332,13 @@ fn unavailable(ui: &mut egui::Ui, projected: &Projected, id: &str) {
         });
     note(
         ui,
-        reason.unwrap_or("Field unavailable in the current coherent backend state."),
+        reason.unwrap_or_else(|| {
+            if selection.original.is_some() {
+                "Selected source field is unavailable. Open the current revision in Events."
+            } else {
+                "Field unavailable in the current coherent backend state."
+            }
+        }),
     );
 }
 
@@ -241,14 +352,14 @@ fn detail(ui: &mut egui::Ui, label: &str, value: &str) {
 pub(crate) fn inspector(
     ui: &mut egui::Ui,
     projected: &Projected,
-    id: &str,
+    selection: &Selection,
     point: Option<&GeoPoint>,
     clock: Option<f64>,
     held: bool,
 ) {
     section(ui, "Original native field");
-    let Some(original) = fields(projected).into_iter().find(|f| f.id() == id) else {
-        unavailable(ui, projected, id);
+    let Some(original) = selection.resolve(projected) else {
+        unavailable(ui, projected, selection);
         return;
     };
     field(ui, "Track", &original.label());
@@ -488,11 +599,11 @@ pub(crate) fn inspector(
 pub(crate) fn push_held_cell(
     scene: &mut Scene,
     projected: &Projected,
-    id: &str,
+    selection: &Selection,
     point: &GeoPoint,
     camera: Option<&MapCameraState>,
 ) {
-    let Some(original) = fields(projected).into_iter().find(|f| f.id() == id) else {
+    let Some(original) = selection.resolve(projected) else {
         return;
     };
     let Some((row, column, _)) = original.cell(point) else {
@@ -514,14 +625,17 @@ pub(crate) fn geographic_focus(
 
 pub(crate) fn accessibility_text(
     projected: &Projected,
-    id: Option<&str>,
+    selection: Option<&Selection>,
     point: Option<&GeoPoint>,
 ) -> String {
-    let Some(id) = id else {
+    let Some(selection) = selection else {
         return String::new();
     };
-    let Some(original) = fields(projected).into_iter().find(|f| f.id() == id) else {
-        return format!("Selected original field {id} unavailable; no retained values.");
+    let Some(original) = selection.resolve(projected) else {
+        return format!(
+            "Selected original field {} unavailable; no retained values.",
+            selection.id()
+        );
     };
     let cell = point.and_then(|p| original.cell(p)).map_or_else(
         || "no held native cell".to_owned(),
@@ -575,8 +689,10 @@ mod tests {
     }
 
     fn text(projected: &Projected, id: &str, point: &GeoPoint, clock: Option<f64>) -> String {
-        let tree =
-            crate::a11y::tree_of(|ui| inspector(ui, projected, id, Some(point), clock, true));
+        let selection = Selection::product(id.to_owned());
+        let tree = crate::a11y::tree_of(|ui| {
+            inspector(ui, projected, &selection, Some(point), clock, true)
+        });
         tree.nodes
             .iter()
             .flat_map(|(_, node)| [node.label(), node.value()])
@@ -624,7 +740,8 @@ mod tests {
         assert!(text(&p, "selected", &outside, Some(0.0)).contains("outside this original grid"));
         assert!(text(&p, "gone", &outside, Some(0.0)).contains("Field unavailable"));
         assert!(
-            accessibility_text(&p, Some("gone"), Some(&outside)).contains("no retained values")
+            accessibility_text(&p, Some(&Selection::product("gone".into())), Some(&outside))
+                .contains("no retained values")
         );
     }
 
@@ -633,7 +750,8 @@ mod tests {
         let grid = Grid::new("native", 34.0, 36.0, -119.0, -117.0, 2, 2).expect("grid");
         let p = projected(&[arrival(&grid, "selected")]);
         let mut held = None;
-        let tree = crate::a11y::tree_of(|ui| cell_picker(ui, &p, "selected", &mut held));
+        let selection = Selection::product("selected".into());
+        let tree = crate::a11y::tree_of(|ui| cell_picker(ui, &p, &selection, &mut held));
         for expected in ["Row", "Column", "Hold cell"] {
             assert!(
                 tree.nodes.iter().any(|(_, node)| {
