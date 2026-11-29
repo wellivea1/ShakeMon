@@ -9,7 +9,10 @@ use std::{
 use anyhow::Result;
 use eew_backend::source::{
     live,
-    prediction::{self, RegionalPrediction, RegionalPredictionRequest},
+    prediction::{
+        self, RegionalPrediction, RegionalPredictionReceiver, RegionalPredictionRequest,
+        RegionalPredictionSender,
+    },
 };
 use eew_capture::ImmutableObjectWriter;
 use eew_core::{Clock, ClockReading};
@@ -94,6 +97,7 @@ pub(super) fn upstream_closed(dispatch: &Dispatch) {
     dispatch.offer(Work::UpstreamClosed);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn start(
     root: &Path,
     minimum_free: u64,
@@ -102,7 +106,8 @@ pub(super) fn start(
     started: ClockReading,
     clock: Arc<AuthorityClock>,
     policy: Option<conditional_policy::Parents>,
-) -> Result<Run> {
+    show_on_desktop: bool,
+) -> Result<(Run, Option<RegionalPredictionReceiver>)> {
     let request_sha256 = hash(&config.bytes);
     let mut original = ImmutableObjectWriter::create(root, CONFIG_NAME)?;
     original.write(&config.bytes)?;
@@ -111,8 +116,16 @@ pub(super) fn start(
     selection["original_request"] = json!(CONFIG_NAME);
     selection["original_request_sha256"] = json!(request_sha256);
     selection["source_configuration_sha256"] = json!(source.configuration_sha256);
+    let prediction = config.request.bind(source);
+    let (view, receive) = if show_on_desktop {
+        let (sender, receiver) = prediction.regional_publication_channel();
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
     let engine = Forecasts {
-        prediction: config.request.bind(source),
+        prediction,
+        view,
         request_sha256,
         heads: BTreeMap::new(),
         event_parents: BTreeMap::new(),
@@ -121,7 +134,7 @@ pub(super) fn start(
         late_active_fields: 0,
         policy,
     };
-    Run::start(
+    let run = Run::start(
         root,
         derived::journal_storage(minimum_free, None),
         engine,
@@ -129,11 +142,13 @@ pub(super) fn start(
         clock,
         json!({"selection":selection}),
         None,
-    )
+    )?;
+    Ok((run, receive))
 }
 
 pub(super) struct Forecasts {
     prediction: RegionalPrediction,
+    view: Option<RegionalPredictionSender>,
     request_sha256: String,
     heads: BTreeMap<OpaqueId, ProductEnvelope>,
     event_parents: BTreeMap<OpaqueId, (Revision, Arc<source_event::Emission>)>,
@@ -264,6 +279,18 @@ impl derived::Track for Forecasts {
         _batch: &[ProductEnvelope],
     ) -> Result<Option<MonotonicTimestamp>> {
         Ok(Some(prediction::regional_expiry(product)?))
+    }
+
+    fn admitted_batch(&self, products: &[ProductEnvelope]) {
+        if let Some(view) = &self.view
+            && let Err(error) = view.offer_admitted(products)
+        {
+            tracing::debug!(%error, "regional prediction presentation unavailable");
+        }
+    }
+
+    fn terminal_admitted(&self, products: &[ProductEnvelope]) {
+        self.admitted_batch(products);
     }
 
     fn admitted(&self, heads: &BTreeMap<OpaqueId, ProductEnvelope>) {

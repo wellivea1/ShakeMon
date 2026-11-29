@@ -377,7 +377,7 @@ pub(crate) async fn run_regional_station_view(
                     .await
                     .context("regional source view did not start")?
                 {
-                    service.attach_development_regional_source(source)?;
+                    source.attach(&mut service)?;
                 }
                 let (execution, mut owner) = ExecutionHandle::spawn(service);
                 let mut owner_finished = false;

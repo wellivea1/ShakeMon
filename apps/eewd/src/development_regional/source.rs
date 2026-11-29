@@ -321,9 +321,12 @@ pub(super) fn start(
                 started,
                 clock.clone(),
                 policy.as_ref().map(|(_, parents)| parents.clone()),
+                source_ready.is_some(),
             )
         })
         .transpose()?;
+    let (prediction, prediction_view) =
+        prediction.map_or((None, None), |(run, receiver)| (Some(run), receiver));
     let sites = sites
         .map(|sites| {
             site_arrivals::start(
@@ -361,8 +364,13 @@ pub(super) fn start(
         header,
         None,
     )?;
-    if let Some((ready, receiver)) = ready {
-        ready.send(Some(receiver)).unwrap_or(());
+    if let Some((ready, source)) = ready {
+        ready
+            .send(Some(super::station_view::RegionalSourceViews {
+                source,
+                prediction: prediction_view,
+            }))
+            .unwrap_or(());
     }
     Ok(Run {
         source,

@@ -9,7 +9,7 @@ use eew_backend::{
         Summary,
         view::{Channel, Health, InputMode, SCHEMA, View},
     },
-    source::live::RegionalSourceReceiver,
+    source::{live::RegionalSourceReceiver, prediction::RegionalPredictionReceiver},
     waveform::LiveWaveformHistory,
 };
 use eew_core::{Clock, ClockReading, NormalizedWaveformRecord, SeedLinkCaptureEvent};
@@ -18,7 +18,26 @@ use eew_protocol::{ProductEnvelope, ProductKind};
 use tokio::sync::{oneshot, watch};
 
 type Receiver = watch::Receiver<Arc<View>>;
-pub(super) type SourceReady = oneshot::Sender<Option<RegionalSourceReceiver>>;
+pub(super) type SourceReady = oneshot::Sender<Option<RegionalSourceViews>>;
+
+pub struct RegionalSourceViews {
+    pub(super) source: RegionalSourceReceiver,
+    pub(super) prediction: Option<RegionalPredictionReceiver>,
+}
+
+impl RegionalSourceViews {
+    /// Attach the regional tracks to the already attached station view.
+    pub fn attach(
+        self,
+        service: &mut eew_backend::BackendService,
+    ) -> Result<(), eew_backend::BackendError> {
+        service.attach_development_regional_source(self.source)?;
+        if let Some(prediction) = self.prediction {
+            service.attach_development_regional_prediction(prediction)?;
+        }
+        Ok(())
+    }
+}
 
 pub struct StationViewRequest {
     pub(super) station: SeedLinkStationKey,
@@ -53,7 +72,7 @@ impl StationViewRequest {
     #[must_use]
     pub fn with_regional_source(
         mut self,
-    ) -> (Self, oneshot::Receiver<Option<RegionalSourceReceiver>>) {
+    ) -> (Self, oneshot::Receiver<Option<RegionalSourceViews>>) {
         let (ready, receiver) = oneshot::channel();
         self.source_ready = Some(ready);
         (self, receiver)

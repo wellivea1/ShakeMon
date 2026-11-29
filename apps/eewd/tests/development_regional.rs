@@ -4238,11 +4238,15 @@ async fn authored_regional_source_run(
     } else {
         (None, None)
     };
+    let is_prediction = |product: &ProductEnvelope| {
+        product.product_kind == ProductKind::GroundMotionGrid
+            && product.payload_schema_version == eew_products::source_prediction::FIELD_SCHEMA
+    };
     let is_source = |product: &ProductEnvelope| {
         matches!(
             product.product_kind,
             ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
-        )
+        ) || is_prediction(product)
     };
     let observe = async {
         let Some((ready, source_ready)) = ready else {
@@ -4254,11 +4258,10 @@ async fn authored_regional_source_run(
             receiver,
             eew_backend::waveform::LiveWaveformHistory::default(),
         )?;
-        service.attach_development_regional_source(
-            source_ready
-                .await?
-                .ok_or("configured regional source view")?,
-        )?;
+        source_ready
+            .await?
+            .ok_or("configured regional source view")?
+            .attach(&mut service)?;
         let presented = tokio::time::timeout(Duration::from_secs(40), async {
             loop {
                 service.drive_lifecycle()?;
@@ -4272,6 +4275,17 @@ async fn authored_regional_source_run(
                 if products.iter().any(|product| {
                     product.product_kind == ProductKind::SourceRevision
                         && product.payload["magnitude"]["value"].is_number()
+                        && products.iter().any(|field| {
+                            is_prediction(field)
+                                && field.payload["source"] == product.payload
+                                && field.payload["cells"].as_array().is_some_and(|cells| {
+                                    !cells.is_empty()
+                                        && cells.iter().all(|cell| cell["prediction"].is_null())
+                                        && cells.iter().any(|cell| {
+                                            cell["unavailable_reason"] == "incompatible_magnitude"
+                                        })
+                                })
+                        })
                 }) && [ProductKind::EventHypothesis, ProductKind::ArrivalField]
                     .iter()
                     .all(|kind| products.iter().any(|product| product.product_kind == *kind))
@@ -4369,10 +4383,21 @@ async fn authored_regional_source_run(
     );
     let station = fs::read_to_string(station_journal)?;
     if let Some((mut service, presented)) = presentation {
+        let forecast_rows = journal_rows(
+            &root.path().join("runs/a/regional-source-prediction.jsonl"),
+            &source["predictions"]["journal"],
+            Some(8 * 1024 * 1024),
+        )?;
         for product in presented {
             let original = serde_json::to_value(&product)?;
+            let owner = if is_prediction(&product) {
+                &forecast_rows
+            } else {
+                &rows
+            };
             assert!(
-                rows.iter()
+                owner
+                    .iter()
                     .filter_map(|row| row["products"].as_array())
                     .any(|batch| batch.contains(&original)),
                 "original regional product missing from admitted journal: {}",
