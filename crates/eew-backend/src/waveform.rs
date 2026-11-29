@@ -14,6 +14,10 @@
 //! says which representation it is, how many samples went into it, where the
 //! gaps are, and what it could not answer.
 
+mod live;
+
+pub use live::LiveWaveformHistory;
+
 use eew_domain::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
@@ -207,6 +211,14 @@ pub enum ViewportError {
 pub fn build_viewport(
     request: &ViewportRequest,
     runs: &[SampleRun],
+    units: Option<String>,
+) -> Result<WaveformViewport, ViewportError> {
+    build_from_runs(request, runs, units)
+}
+
+fn build_from_runs<'a>(
+    request: &ViewportRequest,
+    runs: impl IntoIterator<Item = &'a SampleRun>,
     units: Option<String>,
 ) -> Result<WaveformViewport, ViewportError> {
     let start = request.start_utc.unix_nanos();

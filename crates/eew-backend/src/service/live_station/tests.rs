@@ -303,3 +303,134 @@ fn live_station_rejects_replay_reconstruction_authority() -> Result<(), Box<dyn 
     assert_eq!(service.snapshot().products, before.products);
     Ok(())
 }
+
+#[test]
+fn live_waveform_command_reports_counts_and_gaps_only_for_configured_channels()
+-> Result<(), Box<dyn Error>> {
+    use crate::waveform::{LiveWaveformHistory, SampleRun, WaveformViewport};
+    use eew_domain::{ContentHash, UtcTimestamp};
+    use eew_protocol::{
+        COMMAND_SCHEMA, Command, CommandArguments, CommandStatus, CommandType, OpaqueId,
+        PROTOCOL_VERSION, WaveformRepresentation, WaveformViewportRequest,
+    };
+
+    let (mut service, clock, view) = fixture()?;
+    let source = view.health.configured_sources[0].clone();
+    let other_source = "FDSN:XF_OTHER_00_H_H_Z";
+    let start = view.health.channels[0].sample_start_utc;
+    let offset = |nanos| UtcTimestamp::from_unix_nanos(start.unix_nanos() + nanos);
+    let (_sender, receiver) = tokio::sync::watch::channel(Arc::new(view));
+    let (mut without_history, _, _) = fixture()?;
+    without_history.attach_development_live_station(receiver.clone())?;
+    assert!(
+        !without_history
+            .capabilities()
+            .commands
+            .contains(&CommandType::RequestWaveformViewport)
+    );
+
+    let history = LiveWaveformHistory::default();
+    for (channel, position, values, hash) in [
+        (source.as_str(), 0, vec![500.0, -80.0], 1),
+        (source.as_str(), 30_000_000, vec![5.0, -3.0], 2),
+        (other_source, 0, vec![2.0, 1.0], 3),
+    ] {
+        history.retain_authored_run(
+            channel,
+            ContentHash::from_bytes([hash; 32]),
+            SampleRun {
+                start_utc: offset(position)?,
+                sample_rate_hz: 100.0,
+                values,
+            },
+        )?;
+    }
+    service.attach_development_live_station_with_waveforms(receiver, history)?;
+    assert!(
+        service
+            .capabilities()
+            .commands
+            .contains(&CommandType::RequestWaveformViewport)
+    );
+    clock.advance(DurationNanos::from_nanos(60_000_000))?;
+    let mut command = Command {
+        schema_version: COMMAND_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        message_id: OpaqueId::new("message_id", "message.live.waveform")?,
+        command_id: OpaqueId::new("command_id", "command.live.waveform")?,
+        generated_utc: ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
+        client_instance_id: OpaqueId::new("client_instance_id", "console.test")?,
+        expected_service_instance_id: service.service_instance_id.clone(),
+        expected_stream_epoch: service.stream_epoch.clone(),
+        command_type: CommandType::RequestWaveformViewport,
+        arguments: CommandArguments {
+            viewport: Some(WaveformViewportRequest {
+                request_id: OpaqueId::new("request_id", "request.live.waveform")?,
+                canonical_source: source.clone(),
+                representation: WaveformRepresentation::RawCounts,
+                start_utc: ProtocolTimestamp::from_utc(start),
+                end_utc: ProtocolTimestamp::from_utc(offset(50_000_000)?),
+                maximum_points: 100,
+            }),
+            ..CommandArguments::default()
+        },
+    };
+
+    let outcome = service.handle(&command)?;
+    assert_eq!(outcome.result.status, CommandStatus::Completed);
+    assert!(outcome.snapshot.is_some());
+    let product = service
+        .store()
+        .products()
+        .into_iter()
+        .find(|product| product.product_kind == ProductKind::WaveformViewport)
+        .ok_or("missing live waveform product")?;
+    assert_eq!(product.created_utc, command.generated_utc);
+    assert_eq!(product.lineage.len(), 2);
+    for (capture, expected) in product.lineage.iter().zip([1, 2]) {
+        assert_eq!(capture.kind, eew_protocol::LineageKind::CaptureSegment);
+        assert_eq!(
+            capture.id.as_str(),
+            ContentHash::from_bytes([expected; 32]).to_hex()
+        );
+    }
+    let viewport: WaveformViewport = serde_json::from_value(product.payload.clone())?;
+    assert_eq!(viewport.canonical_source, source);
+    assert_eq!(viewport.units.as_deref(), Some("counts"));
+    assert_eq!(viewport.input_sample_count, 4);
+    assert_eq!(viewport.gaps.len(), 1);
+    assert_eq!(
+        viewport.gaps[0].start_unix_nanos,
+        offset(20_000_000)?.unix_nanos()
+    );
+    assert_eq!(
+        viewport.gaps[0].end_exclusive_unix_nanos,
+        offset(30_000_000)?.unix_nanos()
+    );
+
+    command.command_id = OpaqueId::new("command_id", "command.live.waveform.scaled")?;
+    command
+        .arguments
+        .viewport
+        .as_mut()
+        .ok_or("missing request")?
+        .representation = WaveformRepresentation::PhysicalScaled;
+    assert_eq!(
+        service.handle(&command)?.result.status,
+        CommandStatus::Rejected
+    );
+
+    command.command_id = OpaqueId::new("command_id", "command.live.waveform.other")?;
+    let request = command
+        .arguments
+        .viewport
+        .as_mut()
+        .ok_or("missing request")?;
+    request.representation = WaveformRepresentation::RawCounts;
+    request.canonical_source = other_source.to_owned();
+    assert_eq!(
+        service.handle(&command)?.result.status,
+        CommandStatus::Rejected
+    );
+    Ok(())
+}

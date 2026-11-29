@@ -622,7 +622,7 @@ impl BackendService {
             capabilities.modes = vec![BackendMode::LiveShadow];
             capabilities
                 .commands
-                .retain(|kind| !live_station::replay_command(*kind));
+                .retain(|kind| !self.unavailable_live_command(*kind));
             capabilities.product_schema_versions.extend([
                 crate::live_station::view::SCHEMA.to_owned(),
                 crate::live_station::view::MOTION_SCHEMA.to_owned(),
@@ -979,7 +979,7 @@ impl BackendService {
             ));
         }
         if self.mode == BackendMode::LiveShadow
-            && live_station::replay_command(command.command_type)
+            && self.unavailable_live_command(command.command_type)
         {
             return Some(self.reject(
                 command,
@@ -1725,6 +1725,9 @@ impl BackendService {
         &self,
         request: &crate::waveform::ViewportRequest,
     ) -> Result<crate::waveform::WaveformViewport, String> {
+        if self.live_station.is_some() {
+            return self.live_viewport(request).map(|(viewport, _)| viewport);
+        }
         let Some(session) = &self.session else {
             return Err("no historical session is open".to_owned());
         };
@@ -1750,6 +1753,35 @@ impl BackendService {
             ));
         }
         crate::waveform::build_viewport(request, runs, None).map_err(|error| error.to_string())
+    }
+
+    fn live_viewport(
+        &self,
+        request: &crate::waveform::ViewportRequest,
+    ) -> Result<
+        (
+            crate::waveform::WaveformViewport,
+            Vec<eew_protocol::LineageReference>,
+        ),
+        String,
+    > {
+        let source = self
+            .live_station
+            .as_ref()
+            .ok_or("no live station is attached")?;
+        if !source
+            .latest
+            .health
+            .configured_sources
+            .contains(&request.canonical_source)
+        {
+            return Err("the live attachment does not carry the requested channel".to_owned());
+        }
+        source
+            .waveforms
+            .as_ref()
+            .ok_or("the live attachment has no waveform history")?
+            .viewport(request)
     }
 
     /// Publishes one viewport as a product of its channel.
@@ -1779,19 +1811,36 @@ impl BackendService {
             end_exclusive_utc: request.end_utc.utc(),
             maximum_points: request.maximum_points,
         };
-        let viewport = self.viewport(&internal)?;
         let product_id = format!("viewport.{}", request.canonical_source);
         let revision = self
             .store
             .get(&identity(&product_id).map_err(|error| error.to_string())?)
             .map_or(1, |held| held.revision.get().saturating_add(1));
-        let envelope = crate::scenario::viewport_envelope(
-            &self.producer,
-            self.origin,
-            &product_id,
-            eew_protocol::Revision::new(revision).map_err(|error| error.to_string())?,
-            &viewport,
-        )
+        let revision = eew_protocol::Revision::new(revision).map_err(|error| error.to_string())?;
+        let envelope = if self.live_station.is_some() {
+            let (viewport, lineage) = self.live_viewport(&internal)?;
+            let reading = self
+                .publication_clock
+                .now()
+                .map_err(|error| error.to_string())?;
+            crate::scenario::viewport_envelope_with_lineage(
+                &self.producer,
+                ProtocolTimestamp::from_utc(reading.utc.utc()),
+                &product_id,
+                revision,
+                &viewport,
+                lineage,
+            )
+        } else {
+            let viewport = self.viewport(&internal)?;
+            crate::scenario::viewport_envelope(
+                &self.producer,
+                self.origin,
+                &product_id,
+                revision,
+                &viewport,
+            )
+        }
         .map_err(|error| error.to_string())?;
         self.publish_viewport_cut(vec![(Operation::Upsert, envelope)])
             .map_err(|error| error.to_string())

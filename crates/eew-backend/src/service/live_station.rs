@@ -12,6 +12,7 @@ pub(super) const QUALIFICATION: &str = "EXPERIMENTAL DEVELOPMENT LIVE SHADOW · 
 pub(super) struct Source {
     receiver: tokio::sync::watch::Receiver<Arc<View>>,
     pub(super) latest: Arc<View>,
+    pub(super) waveforms: Option<crate::waveform::LiveWaveformHistory>,
     accepted_version: Option<u64>,
     health_revision: Revision,
     last_feed: Option<crate::FeedHealth>,
@@ -95,11 +96,37 @@ impl BackendService {
                 .as_ref()
                 .is_none_or(|s| s.receiver.has_changed().is_ok())
     }
+    pub(super) fn unavailable_live_command(&self, kind: CommandType) -> bool {
+        replay_command(kind)
+            && (kind != CommandType::RequestWaveformViewport
+                || self
+                    .live_station
+                    .as_ref()
+                    .is_none_or(|source| source.waveforms.is_none()))
+    }
+
     /// Attach the concrete, bounded station consumer. The application validates
     /// provider execution separately; this method grants no network authority.
     pub fn attach_development_live_station(
         &mut self,
         receiver: tokio::sync::watch::Receiver<Arc<View>>,
+    ) -> Result<(), BackendError> {
+        self.attach_live_station(receiver, None)
+    }
+
+    /// Attach a regional station view and its separately bounded raw history.
+    pub fn attach_development_live_station_with_waveforms(
+        &mut self,
+        receiver: tokio::sync::watch::Receiver<Arc<View>>,
+        waveforms: crate::waveform::LiveWaveformHistory,
+    ) -> Result<(), BackendError> {
+        self.attach_live_station(receiver, Some(waveforms))
+    }
+
+    fn attach_live_station(
+        &mut self,
+        receiver: tokio::sync::watch::Receiver<Arc<View>>,
+        waveforms: Option<crate::waveform::LiveWaveformHistory>,
     ) -> Result<(), BackendError> {
         if self.live_station.is_some()
             || self.session.is_some()
@@ -167,6 +194,7 @@ impl BackendService {
         self.live_station = Some(Source {
             receiver,
             latest: Arc::clone(&latest),
+            waveforms,
             accepted_version: Some(latest.version),
             health_revision: Revision::FIRST,
             last_feed: Some(feed),
