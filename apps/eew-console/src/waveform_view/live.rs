@@ -32,6 +32,10 @@ struct Refresh {
 }
 
 impl LiveWaveform {
+    pub(crate) fn select(&mut self, source: String) {
+        self.selected = Some(source);
+    }
+
     /// Keep one replaceable viewport intent per selected channel. Bursts of
     /// admitted samples are coalesced to the most recent published window.
     fn request_window(
@@ -149,40 +153,62 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     ui.label("Experimental station input · raw counts · host clock unqualified");
     let backend = &console.backend;
     let unsupported = "The backend has not advertised live waveform reads.";
-    let Some(health) = console.projected.development_station_health() else {
-        ui.label(if backend.waveform_viewport_supported {
-            "Waiting for admitted live channel samples."
-        } else {
-            unsupported
-        });
-        return;
+    let monitor = console.projected.regional_station_monitor();
+    let fixed = console.projected.development_station_health();
+    let configured: Vec<_> = if let Some(monitor) = monitor {
+        monitor
+            .stations
+            .iter()
+            .flat_map(|station| &station.health.configured_sources)
+            .collect()
+    } else {
+        fixed
+            .into_iter()
+            .flat_map(|health| &health.configured_sources)
+            .collect()
     };
     let live = &mut console.live_waveform;
-    let channels = &health.channels;
-    if live.selected.as_ref().is_none_or(|selected| {
-        !channels
-            .iter()
-            .any(|channel| &channel.canonical_source == selected)
-    }) {
-        live.selected = channels
-            .first()
-            .map(|channel| channel.canonical_source.clone());
+    if live
+        .selected
+        .as_ref()
+        .is_none_or(|selected| !configured.contains(&selected))
+    {
+        let first_admitted = if let Some(monitor) = monitor {
+            monitor
+                .stations
+                .iter()
+                .find_map(|station| station.health.channels.first())
+        } else {
+            fixed.and_then(|health| health.channels.first())
+        };
+        live.selected = first_admitted
+            .map(|channel| &channel.canonical_source)
+            .or_else(|| configured.first().copied())
+            .cloned();
     }
-    egui::ComboBox::from_label("Live channel")
-        .selected_text(live.selected.as_deref().unwrap_or("No admitted channel"))
-        .show_ui(ui, |ui| {
-            for channel in channels {
-                ui.selectable_value(
-                    &mut live.selected,
-                    Some(channel.canonical_source.clone()),
-                    &channel.canonical_source,
-                );
-            }
-        });
-    let Some(channel) = channels
-        .iter()
-        .find(|channel| Some(channel.canonical_source.as_str()) == live.selected.as_deref())
-    else {
+    if !configured.is_empty() {
+        egui::ComboBox::from_label("Live channel")
+            .selected_text(live.selected.as_deref().unwrap_or("Select a channel"))
+            .show_ui(ui, |ui| {
+                for source in configured {
+                    ui.selectable_value(&mut live.selected, Some(source.clone()), source);
+                }
+            });
+    }
+
+    let regional = live.selected.as_ref().and_then(|source| {
+        monitor?
+            .stations
+            .iter()
+            .find(|station| station.health.configured_sources.contains(source))
+    });
+    let health = regional.map(|station| &station.health).or(fixed);
+    let Some(channel) = health.and_then(|health| {
+        health
+            .channels
+            .iter()
+            .find(|channel| Some(&channel.canonical_source) == live.selected.as_ref())
+    }) else {
         ui.label(if backend.waveform_viewport_supported {
             "Waiting for admitted live channel samples."
         } else {
@@ -211,7 +237,20 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
     }
-    let remaining = receipt_remaining(backend, health, console.projected.feed(), channel, now);
+    let remaining = if let Some(station) = regional {
+        backend
+            .waveform_viewport_supported
+            .then(|| crate::station_monitor::receipt_age(backend, station, channel, now))
+            .flatten()
+            .and_then(|age| {
+                Duration::from_nanos(station.health.receipt_stale_after_nanos).checked_sub(age)
+            })
+            .filter(|delay| !delay.is_zero())
+    } else {
+        health.and_then(|health| {
+            receipt_remaining(backend, health, console.projected.feed(), channel, now)
+        })
+    };
     if let Some(delay) = remaining {
         ui.ctx().request_repaint_after(delay);
     }

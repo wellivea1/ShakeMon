@@ -199,6 +199,7 @@ pub struct Projected {
     /// What the input link is doing, when the backend has said.
     feed: Option<eew_backend::FeedHealth>,
     development_station_health: Option<eew_backend::live_station::view::Health>,
+    regional_station_monitor: Option<eew_backend::live_station::monitor::Monitor>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
     /// Products whose payload could not be decoded, by kind.
@@ -808,6 +809,19 @@ impl Projected {
             // field would drift from the contract without failing.
             EnvelopeKind::FeedHealth => {
                 self.feed = Some(decode!(eew_backend::FeedHealth));
+            }
+            EnvelopeKind::StationState
+                if envelope.payload_schema_version
+                    == eew_backend::live_station::monitor::SCHEMA =>
+            {
+                let monitor = decode!(eew_backend::live_station::monitor::Monitor);
+                if envelope.product_id.as_str() != eew_backend::live_station::monitor::PRODUCT_ID
+                    || monitor.validate().is_err()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.regional_station_monitor = Some(monitor);
             }
             EnvelopeKind::StationState
                 if matches!(
@@ -1966,6 +1980,12 @@ impl Projected {
     #[must_use]
     pub const fn feed(&self) -> Option<&eew_backend::FeedHealth> {
         self.feed.as_ref()
+    }
+
+    pub(crate) fn regional_station_monitor(
+        &self,
+    ) -> Option<&eew_backend::live_station::monitor::Monitor> {
+        self.regional_station_monitor.as_ref()
     }
 
     #[must_use]

@@ -7,6 +7,7 @@ use crate::live_station::view::{InputMode, View};
 use eew_protocol::ProductEnvelope;
 use sha2::{Digest, Sha256};
 
+mod monitor;
 mod regional_nowcast;
 mod regional_prediction;
 mod regional_source;
@@ -23,6 +24,7 @@ pub(super) struct Source {
     accepted_version: Option<u64>,
     health_revision: Revision,
     last_feed: Option<crate::FeedHealth>,
+    monitor: Option<monitor::Source>,
 }
 
 pub(super) fn replay_command(kind: CommandType) -> bool {
@@ -53,7 +55,7 @@ impl BackendService {
             observed.monotonic,
             source.receiver.has_changed().is_err(),
         );
-        native_batch(
+        let mut batch = native_batch(
             &self.producer,
             &source.latest,
             observed,
@@ -61,8 +63,11 @@ impl BackendService {
             Revision::FIRST,
             &feed,
             0,
-        )
-        .map(Some)
+        )?;
+        if let Some(monitor) = &source.monitor {
+            batch.push(monitor.rebuild(&self.producer, observed)?);
+        }
+        Ok(Some(batch))
     }
 
     pub(super) fn prepare_live_rebuild(
@@ -91,6 +96,9 @@ impl BackendService {
             source.accepted_version = Some(source.latest.version);
             source.health_revision = Revision::FIRST;
             source.last_feed = Some(state);
+            if let Some(monitor) = &mut source.monitor {
+                monitor.rebuild_committed();
+            }
         }
     }
     pub(super) fn live_site_reference_available(&self, view: &View) -> bool {
@@ -118,7 +126,7 @@ impl BackendService {
         &mut self,
         receiver: tokio::sync::watch::Receiver<Arc<View>>,
     ) -> Result<(), BackendError> {
-        self.attach_live_station(receiver, None)
+        self.attach_live_station(receiver, None, None)
     }
 
     /// Attach a regional station view and its separately bounded raw history.
@@ -127,13 +135,54 @@ impl BackendService {
         receiver: tokio::sync::watch::Receiver<Arc<View>>,
         waveforms: crate::waveform::LiveWaveformHistory,
     ) -> Result<(), BackendError> {
-        self.attach_live_station(receiver, Some(waveforms))
+        self.attach_live_station(receiver, Some(waveforms), None)
+    }
+
+    /// Attach every exact regional assignment and its independently bounded history.
+    pub fn attach_development_regional_station_monitor(
+        &mut self,
+        subscriptions: Vec<crate::live_station::monitor::Subscription>,
+    ) -> Result<(), BackendError> {
+        let primary = subscriptions
+            .first()
+            .ok_or_else(|| invalid("empty regional monitor"))?;
+        let receiver = primary.receiver.clone();
+        let waveforms = primary.waveforms.clone();
+        let monitor = monitor::Source::new(subscriptions)?;
+        self.attach_live_station(receiver, Some(waveforms), Some(monitor))
+    }
+
+    pub(super) fn live_waveform_history(
+        &self,
+        canonical_source: &str,
+    ) -> Result<&crate::waveform::LiveWaveformHistory, String> {
+        let source = self
+            .live_station
+            .as_ref()
+            .ok_or("no live station is attached")?;
+        if let Some(monitor) = &source.monitor {
+            return monitor.waveform_history(canonical_source);
+        }
+        if !source
+            .latest
+            .health
+            .configured_sources
+            .iter()
+            .any(|id| id == canonical_source)
+        {
+            return Err("the live attachment does not carry the requested channel".to_owned());
+        }
+        source
+            .waveforms
+            .as_ref()
+            .ok_or_else(|| "the live attachment has no waveform history".to_owned())
     }
 
     fn attach_live_station(
         &mut self,
         receiver: tokio::sync::watch::Receiver<Arc<View>>,
         waveforms: Option<crate::waveform::LiveWaveformHistory>,
+        mut monitor: Option<monitor::Source>,
     ) -> Result<(), BackendError> {
         if self.live_station.is_some()
             || self.session.is_some()
@@ -146,13 +195,19 @@ impl BackendService {
             ));
         }
         let latest = Arc::clone(&receiver.borrow());
+        let closed = receiver.has_changed().is_err();
         validate(&latest, 0)?;
+        let monitor_cut = monitor
+            .as_ref()
+            .map(|source| source.read((&latest, closed)))
+            .transpose()?
+            .flatten();
         let observed = self.publication_clock.now()?;
         if observed.monotonic < latest.health.observed.monotonic {
             return Err(invalid("live consumer and backend clock epochs disagree"));
         }
         let now = ProtocolTimestamp::from_utc(observed.utc.utc());
-        let feed = feed(&latest, observed.monotonic, receiver.has_changed().is_err());
+        let feed = feed(&latest, observed.monotonic, closed);
         let next_feed = self
             .feed_revision
             .next()
@@ -166,6 +221,10 @@ impl BackendService {
             &feed,
             0,
         )?;
+        if let (Some(monitor), Some(cut)) = (&mut monitor, monitor_cut) {
+            initial.push(monitor.publish(&cut, &self.producer, observed)?);
+            monitor.commit(cut);
+        }
         initial.extend(self.site_projection()?);
         let generation = self
             .stream_generation
@@ -208,6 +267,7 @@ impl BackendService {
             accepted_version: Some(latest.version),
             health_revision: Revision::FIRST,
             last_feed: Some(feed),
+            monitor,
         });
         self.origin = now;
         self.store = store;
@@ -223,6 +283,12 @@ impl BackendService {
         Ok(())
     }
 
+    pub(super) fn regional_station_monitor_attached(&self) -> bool {
+        self.live_station
+            .as_ref()
+            .is_some_and(|source| source.monitor.is_some())
+    }
+
     pub fn development_live_station_attached(&self) -> bool {
         self.live_station.is_some()
     }
@@ -232,82 +298,22 @@ impl BackendService {
             return Ok(None);
         };
         let latest = Arc::clone(&source.receiver.borrow());
-        if !Arc::ptr_eq(&latest, &source.latest) {
-            if source
-                .accepted_version
-                .is_some_and(|old| latest.version < old)
-            {
-                return Err(invalid("live view version moved backwards"));
-            }
-            if !latest.products.starts_with(&source.latest.products)
-                || (latest.version == source.latest.version
-                    && (latest.health != source.latest.health
-                        || latest.products != source.latest.products
-                        || latest.active_transport_session
-                            != source.latest.active_transport_session))
-            {
-                return Err(invalid("live view rewrote retained state"));
-            }
-            if latest.health.input_mode != source.latest.health.input_mode
-                || latest.health.configured_sources != source.latest.health.configured_sources
-                || latest.health.receipt_stale_after_nanos
-                    != source.latest.health.receipt_stale_after_nanos
-                || latest.health.processing.configuration_sha256
-                    != source.latest.health.processing.configuration_sha256
-                || latest
-                    .health
-                    .motion
-                    .as_ref()
-                    .map(|m| &m.configuration_sha256)
-                    != source
-                        .latest
-                        .health
-                        .motion
-                        .as_ref()
-                        .map(|m| &m.configuration_sha256)
-                || latest.health.observed.monotonic < source.latest.health.observed.monotonic
-                || latest.health.nowcast.as_ref().map(|n| {
-                    (
-                        &n.configuration_sha256,
-                        &n.original_config_sha256,
-                        &n.config,
-                    )
-                }) != source.latest.health.nowcast.as_ref().map(|n| {
-                    (
-                        &n.configuration_sha256,
-                        &n.original_config_sha256,
-                        &n.config,
-                    )
-                })
-                || latest.health.source.as_ref().map(|s| {
-                    (
-                        &s.configuration_sha256,
-                        &s.original_config_sha256,
-                        &s.config,
-                    )
-                }) != source.latest.health.source.as_ref().map(|s| {
-                    (
-                        &s.configuration_sha256,
-                        &s.original_config_sha256,
-                        &s.config,
-                    )
-                })
-            {
-                return Err(invalid("live view changed its authority or clock epoch"));
-            }
-            validate(&latest, source.latest.products.len())?;
-        }
+        let closed = source.receiver.has_changed().is_err();
+        validate_progress(&latest, &source.latest)?;
+        let monitor = source
+            .monitor
+            .as_ref()
+            .map(|source| source.read((&latest, closed)))
+            .transpose()?
+            .flatten();
         let observed = self.publication_clock.now()?;
         if observed.monotonic < latest.health.observed.monotonic {
             return Err(invalid("live consumer and backend clock epochs disagree"));
         }
-        let feed = feed(
-            &latest,
-            observed.monotonic,
-            source.receiver.has_changed().is_err(),
-        );
+        let feed = feed(&latest, observed.monotonic, closed);
         if source.accepted_version == Some(latest.version)
             && source.last_feed.as_ref() == Some(&feed)
+            && monitor.is_none()
             && !crate::site::arrival::due(&self.store, observed.monotonic)
         {
             return Ok(None);
@@ -335,6 +341,9 @@ impl BackendService {
             source.latest.products.len(),
         )?;
         let feed_envelope = batch[1].1.clone();
+        if let (Some(source), Some(cut)) = (&source.monitor, &monitor) {
+            batch.push(source.publish(cut, &self.producer, observed)?);
+        }
         // Validate the whole candidate before touching current state.
         let mut candidate = ProductStore::with_initial_products(
             RevisionJournal::new(
@@ -392,6 +401,9 @@ impl BackendService {
             source.accepted_version = Some(latest.version);
             source.health_revision = revision;
             source.last_feed = Some(feed);
+            if let (Some(source), Some(cut)) = (&mut source.monitor, monitor) {
+                source.commit(cut);
+            }
         }
         Ok(Some(Delta {
             schema_version: DELTA_SCHEMA.to_owned(),
@@ -472,6 +484,69 @@ fn bounds(
             > message_limit
     {
         return Err(invalid("live native batch exceeds publication limits"));
+    }
+    Ok(())
+}
+
+fn validate_progress(latest: &Arc<View>, previous: &Arc<View>) -> Result<(), BackendError> {
+    if !Arc::ptr_eq(latest, previous) {
+        if latest.version < previous.version {
+            return Err(invalid("live view version moved backwards"));
+        }
+        if !latest.products.starts_with(&previous.products)
+            || (latest.version == previous.version
+                && (latest.health != previous.health
+                    || latest.products != previous.products
+                    || latest.active_transport_session != previous.active_transport_session))
+        {
+            return Err(invalid("live view rewrote retained state"));
+        }
+        if latest.health.input_mode != previous.health.input_mode
+            || latest.health.configured_sources != previous.health.configured_sources
+            || latest.health.receipt_stale_after_nanos != previous.health.receipt_stale_after_nanos
+            || latest.health.processing.configuration_sha256
+                != previous.health.processing.configuration_sha256
+            || latest
+                .health
+                .motion
+                .as_ref()
+                .map(|m| &m.configuration_sha256)
+                != previous
+                    .health
+                    .motion
+                    .as_ref()
+                    .map(|m| &m.configuration_sha256)
+            || latest.health.observed.monotonic < previous.health.observed.monotonic
+            || latest.health.nowcast.as_ref().map(|n| {
+                (
+                    &n.configuration_sha256,
+                    &n.original_config_sha256,
+                    &n.config,
+                )
+            }) != previous.health.nowcast.as_ref().map(|n| {
+                (
+                    &n.configuration_sha256,
+                    &n.original_config_sha256,
+                    &n.config,
+                )
+            })
+            || latest.health.source.as_ref().map(|s| {
+                (
+                    &s.configuration_sha256,
+                    &s.original_config_sha256,
+                    &s.config,
+                )
+            }) != previous.health.source.as_ref().map(|s| {
+                (
+                    &s.configuration_sha256,
+                    &s.original_config_sha256,
+                    &s.config,
+                )
+            })
+        {
+            return Err(invalid("live view changed its authority or clock epoch"));
+        }
+        validate(latest, previous.products.len())?;
     }
     Ok(())
 }

@@ -82,6 +82,11 @@ struct Cli {
         conflicts_with_all=["development_live_shadow","regional_policy_predecessor","lifecycle_root","lifecycle_demo","decision_root","development_replay_checkpoint"])]
     regional_station_view: Vec<String>,
 
+    /// Monitor every exact station assignment in the regional descriptor.
+    #[arg(long, requires_all=["serve","development_regional"],
+        conflicts_with_all=["regional_station_view","development_live_shadow","regional_policy_predecessor","lifecycle_root","lifecycle_demo","decision_root","development_replay_checkpoint"])]
+    regional_station_monitor: bool,
+
     /// Run bounded station DSP on provisional regional inputs and retain its private diagnostics.
     #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
     regional_shadow_dsp: bool,
@@ -341,10 +346,12 @@ async fn run(cli: Cli) -> Result<()> {
             station_view: None,
         };
         if cli.serve {
-            let [network, station] = cli.regional_station_view.as_slice() else {
-                anyhow::bail!(
-                    "serving a regional run requires --regional-station-view NETWORK STATION"
-                );
+            let station = match cli.regional_station_view.as_slice() {
+                [network, station] => Some(eew_ingest::SeedLinkStationKey::new(network, station)?),
+                [] if cli.regional_station_monitor => None,
+                _ => anyhow::bail!(
+                    "serving a regional run requires --regional-station-view NETWORK STATION or --regional-station-monitor"
+                ),
             };
             let endpoint = cli.endpoint.map_or_else(serve::default_endpoint, Ok)?;
             return serve::run_regional_station_view(
@@ -353,7 +360,7 @@ async fn run(cli: Cli) -> Result<()> {
                 producer,
                 options,
                 admission,
-                eew_ingest::SeedLinkStationKey::new(network, station)?,
+                station,
                 endpoint,
                 cli.service_instance_id,
                 cli.site_registry,
@@ -838,6 +845,25 @@ mod tests {
             "{error:#}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn regional_station_monitor_requires_explicit_regional_service_and_excludes_fixed_view() {
+        let flag = "--regional-station-monitor";
+        let regional = ["eewd", "--development-regional", "private.json"];
+        assert!(Cli::try_parse_from(["eewd", "--serve", flag]).is_err());
+        assert!(Cli::try_parse_from(regional.into_iter().chain([flag])).is_err());
+        assert!(Cli::try_parse_from(regional.into_iter().chain(["--serve", flag])).is_ok());
+        assert!(
+            Cli::try_parse_from(regional.into_iter().chain([
+                "--serve",
+                flag,
+                "--regional-station-view",
+                "XF",
+                "REG01"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

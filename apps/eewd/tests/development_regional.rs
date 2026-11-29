@@ -2642,6 +2642,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
         let journal = root.path().join("runs/a/regional.jsonl");
         let observed = journal.clone();
         let (stop, shutdown) = watch::channel(false);
+        let (request, monitor_ready) = eewd::development_regional::StationViewRequest::monitor();
         let peer = tokio::spawn(async move {
             let ((mut a, _), (mut b, _)) = tokio::try_join!(primary.accept(), standby.accept())?;
             tokio::try_join!(negotiate(&mut a), negotiate(&mut b))?;
@@ -2658,6 +2659,17 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 b.write_all(packet).await?;
             }
             progress.wait(&observed, 12).await?;
+            let mut monitored = monitor_ready
+                .await?
+                .into_iter()
+                .find(|subscription| subscription.station.station() == primary_station)
+                .ok_or("primary missing from regional monitor")?
+                .receiver;
+            let original = station_view::wait_for_view(&mut monitored, |view| {
+                view.health.channels.len() == 3 && view.active_transport_session.is_some()
+            })
+            .await
+            .map_err(|error| error.to_string())?;
             a.shutdown().await?;
             wait_for_standby_row(&observed, "connection_replacement", None).await?;
             b.write_all(&stale).await?;
@@ -2667,6 +2679,25 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             progress
                 .wait(&observed, if conflicting { 22 } else { 21 })
                 .await?;
+            let post_loss =
+                station_view::wait_for_view(&mut monitored, |view| {
+                    view.health.known_loss_events > 0
+                        && if conflicting {
+                            view.active_transport_session.is_none()
+                        } else {
+                            let selected = view.active_transport_session.as_deref();
+                            selected.is_some()
+                                && selected != original.active_transport_session.as_deref()
+                                && view.health.channels.iter().all(|channel| {
+                                    Some(channel.transport_session.as_str()) == selected
+                                })
+                        }
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            if conflicting {
+                assert_eq!(post_loss.health.channels, original.health.channels);
+            }
             if renew_session {
                 // Let the standby close its own native time before the second
                 // transport loss, then open a distinct session on that endpoint.
@@ -2697,7 +2728,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             Ok::<_, PeerError>(())
         });
         let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
-        let result = eewd::development_regional::run_with_options(
+        let result = eewd::development_regional::run_with_admission(
             &path,
             &context,
             producer()?,
@@ -2706,6 +2737,10 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             eewd::development_regional::RegionalRunOptions {
                 working_retirement: true,
                 station_motion: true,
+                ..Default::default()
+            },
+            eewd::development_regional::RegionalRunAdmission {
+                station_view: Some(request),
                 ..Default::default()
             },
         )

@@ -1,12 +1,16 @@
-//! Optional process-local health view of one fixed regional station route.
+//! Optional process-local health views of exact regional station routes.
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result};
 use eew_backend::{
     ClockQuality, LinkState,
     live_station::{
         Summary,
+        monitor::Subscription,
         nowcast::RegionalNowcastReceiver,
         view::{Channel, Health, InputMode, SCHEMA, View},
     },
@@ -42,11 +46,21 @@ impl RegionalSourceViews {
 }
 
 pub struct StationViewRequest {
-    pub(super) station: SeedLinkStationKey,
-    ready: oneshot::Sender<Receiver>,
-    waveforms: Option<LiveWaveformHistory>,
+    scope: Scope,
     source_ready: Option<SourceReady>,
     nowcast_ready: Option<NowcastReady>,
+}
+
+enum Scope {
+    Fixed {
+        station: SeedLinkStationKey,
+        ready: Option<oneshot::Sender<Receiver>>,
+        waveforms: Option<LiveWaveformHistory>,
+    },
+    Monitor {
+        ready: oneshot::Sender<Vec<Subscription>>,
+        subscriptions: Vec<Subscription>,
+    },
 }
 
 impl StationViewRequest {
@@ -55,9 +69,11 @@ impl StationViewRequest {
         let (ready, receiver) = oneshot::channel();
         (
             Self {
-                station,
-                ready,
-                waveforms: None,
+                scope: Scope::Fixed {
+                    station,
+                    ready: Some(ready),
+                    waveforms: None,
+                },
                 source_ready: None,
                 nowcast_ready: None,
             },
@@ -65,10 +81,28 @@ impl StationViewRequest {
         )
     }
 
-    /// Retain the same station's admitted original counts for local viewports.
+    /// Prepare independent subscriptions to every exact descriptor assignment.
+    pub fn monitor() -> (Self, oneshot::Receiver<Vec<Subscription>>) {
+        let (ready, receiver) = oneshot::channel();
+        (
+            Self {
+                scope: Scope::Monitor {
+                    ready,
+                    subscriptions: Vec::new(),
+                },
+                source_ready: None,
+                nowcast_ready: None,
+            },
+            receiver,
+        )
+    }
+
+    /// Retain the fixed station's admitted original counts for local viewports.
     #[must_use]
     pub fn with_waveforms(mut self, history: LiveWaveformHistory) -> Self {
-        self.waveforms = Some(history);
+        if let Scope::Fixed { waveforms, .. } = &mut self.scope {
+            *waveforms = Some(history);
+        }
         self
     }
 
@@ -100,16 +134,42 @@ impl StationViewRequest {
         self.nowcast_ready.take()
     }
 
+    pub(super) fn fixed(&self) -> Option<&SeedLinkStationKey> {
+        match &self.scope {
+            Scope::Fixed { station, .. } => Some(station),
+            Scope::Monitor { .. } => None,
+        }
+    }
+
+    pub(super) fn tracks(&self, station: &SeedLinkStationKey) -> bool {
+        self.fixed().is_none_or(|fixed| fixed == station)
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        if let Scope::Monitor {
+            ready,
+            subscriptions,
+        } = self.scope
+        {
+            ready
+                .send(subscriptions)
+                .map_err(|_| anyhow::anyhow!("regional station monitor receiver is unavailable"))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn attach(
-        self,
+        &mut self,
+        station: &SeedLinkStationKey,
         session: &SeedLinkSessionConfig,
+        routes: (&str, Option<&str>),
         processing: Summary,
         observed: ClockReading,
     ) -> Result<Publisher> {
         let subscription = session
             .subscriptions()
             .iter()
-            .find(|subscription| subscription.key() == &self.station)
+            .find(|subscription| subscription.key() == station)
             .context("station view requires the selected connection's subscription")?;
         let mut configured_sources = Vec::new();
         for selector in subscription.selectors() {
@@ -132,10 +192,7 @@ impl StationViewRequest {
                     )
                 }
             };
-            configured_sources.push(format!(
-                "FDSN:{}_{stream}",
-                super::wire_station(&self.station)
-            ));
+            configured_sources.push(format!("FDSN:{}_{stream}", super::wire_station(station)));
         }
         configured_sources.sort_unstable();
         configured_sources.dedup();
@@ -167,12 +224,35 @@ impl StationViewRequest {
             products: Arc::from([]),
             active_transport_session: None,
         }));
-        self.ready
-            .send(receiver)
-            .map_err(|_| anyhow::anyhow!("regional station view receiver is unavailable"))?;
+        let (waveforms, retain_products) = match &mut self.scope {
+            Scope::Fixed {
+                ready, waveforms, ..
+            } => {
+                ready
+                    .take()
+                    .context("fixed station view subscribed twice")?
+                    .send(receiver)
+                    .map_err(|_| {
+                        anyhow::anyhow!("regional station view receiver is unavailable")
+                    })?;
+                (waveforms.take(), true)
+            }
+            Scope::Monitor { subscriptions, .. } => {
+                let waveforms = LiveWaveformHistory::default();
+                let primary = subscriptions.is_empty();
+                subscriptions.push(Subscription {
+                    station: station.clone(),
+                    receiver,
+                    waveforms: waveforms.clone(),
+                });
+                (Some(waveforms), primary)
+            }
+        };
         Ok(Publisher {
             views: sender,
-            waveforms: self.waveforms,
+            transport: Arc::new(Mutex::new(Transport::new(routes.0, routes.1))),
+            waveforms,
+            retain_products,
             remaining_products: crate::development_station::MAX_PRODUCTS,
             remaining_product_bytes: crate::development_station::MAX_PRODUCT_BYTES - 2,
         })
@@ -182,10 +262,29 @@ impl StationViewRequest {
 #[derive(Clone)]
 pub(super) struct Publisher {
     views: watch::Sender<Arc<View>>,
+    transport: Arc<Mutex<Transport>>,
     waveforms: Option<LiveWaveformHistory>,
     // Only the station worker adds observations. Transport observers update link and loss.
+    retain_products: bool,
     remaining_products: usize,
     remaining_product_bytes: usize,
+}
+
+struct Transport {
+    selected: String,
+    routes: BTreeMap<String, (LinkState, Option<Arc<str>>)>,
+}
+
+impl Transport {
+    fn new(selected: &str, alternate: Option<&str>) -> Self {
+        Self {
+            selected: selected.to_owned(),
+            routes: std::iter::once(selected)
+                .chain(alternate)
+                .map(|connection| (connection.to_owned(), (LinkState::Reconnecting, None)))
+                .collect(),
+        }
+    }
 }
 
 impl Publisher {
@@ -209,8 +308,13 @@ impl Publisher {
         });
     }
 
-    pub(super) fn transport(&self, event: &SeedLinkCaptureEvent, clock: &dyn Clock) {
-        let (link, session, loss) = match event {
+    pub(super) fn transport(
+        &self,
+        connection: &str,
+        event: &SeedLinkCaptureEvent,
+        clock: &dyn Clock,
+    ) {
+        let next = match event {
             SeedLinkCaptureEvent::ConnectionAttempted { .. }
             | SeedLinkCaptureEvent::ReconnectScheduled { .. } => {
                 (LinkState::Reconnecting, None, false)
@@ -224,32 +328,66 @@ impl Publisher {
             | SeedLinkCaptureEvent::StorageProbeFailure { .. } => (LinkState::Lost, None, true),
             SeedLinkCaptureEvent::ExposureExcluded { .. } => {
                 if let Ok(observed) = clock.now() {
-                    self.withheld(observed);
+                    self.withheld(connection, observed);
                 }
                 return;
             }
             _ => return,
         };
-        let Ok(observed) = clock.now() else {
-            return;
-        };
-        self.update(observed, |view| {
-            view.health.known_loss_events = view
-                .health
-                .known_loss_events
-                .saturating_add(u64::from(loss));
-            view.health.transport_link = link;
-            view.active_transport_session = session;
-            true
-        });
+        if let Ok(observed) = clock.now() {
+            self.transport_state(connection, next, observed);
+        }
     }
 
-    pub(super) fn withheld(&self, observed: ClockReading) {
-        self.update(observed, |view| {
-            view.health.known_loss_events = view.health.known_loss_events.saturating_add(1);
-            view.health.discarded_batches = view.health.discarded_batches.saturating_add(1);
-            true
-        });
+    fn transport_state(
+        &self,
+        connection: &str,
+        (link, session, loss): (LinkState, Option<Arc<str>>, bool),
+        observed: ClockReading,
+    ) {
+        let Ok(mut transport) = self.transport.lock() else {
+            return;
+        };
+        if let Some(route) = transport.routes.get_mut(connection) {
+            *route = (link, session.clone());
+            if transport.selected == connection {
+                self.update(observed, |view| {
+                    view.health.known_loss_events = view
+                        .health
+                        .known_loss_events
+                        .saturating_add(u64::from(loss));
+                    view.health.transport_link = link;
+                    view.active_transport_session = session;
+                    true
+                });
+            }
+        }
+    }
+
+    pub(super) fn select(&self, connection: &str, observed: ClockReading) {
+        let Ok(mut transport) = self.transport.lock() else {
+            return;
+        };
+        if let Some((link, session)) = transport.routes.get(connection).cloned() {
+            transport.selected = connection.to_owned();
+            self.update(observed, |view| {
+                view.health.transport_link = link;
+                view.active_transport_session = session;
+                true
+            });
+        }
+    }
+
+    pub(super) fn withheld(&self, connection: &str, observed: ClockReading) {
+        if let Ok(transport) = self.transport.lock()
+            && transport.selected == connection
+        {
+            self.update(observed, |view| {
+                view.health.known_loss_events = view.health.known_loss_events.saturating_add(1);
+                view.health.discarded_batches = view.health.discarded_batches.saturating_add(1);
+                true
+            });
+        }
     }
 
     fn retain_observations(
@@ -309,7 +447,11 @@ impl Publisher {
         {
             tracing::debug!(%reason, "regional station waveform retention refused");
         }
-        let retained = self.retain_observations(products);
+        let retained = if self.retain_products {
+            self.retain_observations(products)
+        } else {
+            Some(Vec::new())
+        };
         self.update(observed, |view| {
             let category = if finished && !failure {
                 view.health.failure_category.clone()
@@ -357,11 +499,7 @@ impl Publisher {
         });
     }
 
-    pub(super) fn disconnected(&self, observed: ClockReading) {
-        self.update(observed, |view| {
-            view.active_transport_session = None;
-            view.health.transport_link = LinkState::Lost;
-            true
-        });
+    pub(super) fn disconnected(&self, connection: &str, observed: ClockReading) {
+        self.transport_state(connection, (LinkState::Lost, None, false), observed);
     }
 }

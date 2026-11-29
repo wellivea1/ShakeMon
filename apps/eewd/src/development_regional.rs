@@ -1146,12 +1146,13 @@ impl StationWorker {
             .ingress
             .get(next)
             .context("standby ingress disappeared")?;
+        let observed = self.clock.now()?;
         let mut event = standby.proof.select_live(
             &mut self.runtime,
             &self.key,
             next,
             (primary.connection.session(), alternate.connection.session()),
-            self.clock.now()?,
+            observed,
         )?;
         let selected = event["status"] == "selected";
         event["loss_generation"] = json!(lost_generation);
@@ -1176,6 +1177,9 @@ impl StationWorker {
             self.journal.try_emit(event),
             "regional standby proof journal unavailable"
         );
+        if selected && let Some(view) = &self.view {
+            view.select(&self.selected, observed);
+        }
         Ok(selected)
     }
 
@@ -1894,10 +1898,8 @@ fn dispatch(
             route
                 .continuity
                 .break_continuity(id, false, &journal.authority);
-            if route.continuity.selected_connection == id
-                && let Some(view) = &route.continuity.view
-            {
-                view.withheld(enqueued_at);
+            if let Some(view) = &route.continuity.view {
+                view.withheld(id, enqueued_at);
             }
             let reason = match error {
                 StationDispatchError::Full => "station_queue_full",
@@ -2257,13 +2259,18 @@ async fn run_connection(
         first.channel_capacity(),
         first.max_payload_bytes(),
     )?;
-    let station_view = routes
+    let station_views: Vec<_> = routes
         .values()
-        .filter(|route| route.continuity.selected_connection == group.id)
-        .find_map(|route| route.continuity.view.as_ref());
+        .filter_map(|route| route.continuity.view.as_ref())
+        .collect();
     let mut observations = DevelopmentCaptureObservations::default();
     let observe = |event: &SeedLinkCaptureEvent| {
         observations.observe(event);
+        // Mark the selected transport's loss before dispatch can wake a
+        // station worker and prove a replacement route.
+        for view in &station_views {
+            view.transport(&group.id, event, clock.as_ref());
+        }
         dispatch(
             &group.id,
             group.grant.as_ref().map(|grant| grant.ordinal),
@@ -2273,9 +2280,6 @@ async fn run_connection(
             &clock,
             &journal,
         );
-        if let Some(view) = station_view {
-            view.transport(event, clock.as_ref());
-        }
         if let Some(shadow) = &shadow {
             shadow.transport_event(&group.id, event);
         }
@@ -2317,10 +2321,12 @@ async fn run_connection(
         )
         .await
     };
-    if let Some(view) = station_view
+    if !station_views.is_empty()
         && let Ok(observed) = clock.now()
     {
-        view.disconnected(observed);
+        for view in station_views {
+            view.disconnected(&group.id, observed);
+        }
     }
     if matches!(&acquisition, Err(eew_core::AcquisitionError::Clock(_))) {
         authority.fail("regional acquisition authority clock failed");
@@ -2627,10 +2633,12 @@ pub async fn run_with_admission(
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config = Arc::new(serde_json::from_slice::<RegionalConfig>(&descriptor)?);
     validate_shape(&config)?;
-    if let Some(view) = &station_view {
-        let matches = |network: &str, station: &str| {
-            view.station.network() == network && view.station.station() == station
-        };
+    if let Some(fixed) = station_view
+        .as_ref()
+        .and_then(station_view::StationViewRequest::fixed)
+    {
+        let matches =
+            |network: &str, station: &str| fixed.network() == network && fixed.station() == station;
         ensure!(
             config
                 .stations
@@ -3276,35 +3284,38 @@ pub async fn run_with_admission(
             .selected_connection(&key)
             .context("missing selected station connection")?
             .to_owned();
-        let view = if station_view
-            .as_ref()
-            .is_some_and(|view| view.station == key)
-        {
-            Some(
-                station_view
-                    .take()
-                    .context("station view request")?
-                    .attach(
-                        ingress
-                            .get(&selected)
-                            .context("selected station ingress")?
-                            .connection
-                            .session(),
-                        runtime
-                            .processing_summary(&key)
-                            .context("selected station processing")?
-                            .clone(),
-                        clock.now()?,
-                    )?,
-            )
-        } else {
-            None
-        };
         let standby_route = config
             .verified_standbys
             .iter()
             .find(|standby| standby.network == key.network() && standby.station == key.station())
             .map(|standby| Arc::new(standby::Route::new(standby.connection.clone())));
+        let view = if let Some(request) = &mut station_view
+            && request.tracks(&key)
+        {
+            Some(
+                request.attach(
+                    &key,
+                    ingress
+                        .get(&selected)
+                        .context("selected station ingress")?
+                        .connection
+                        .session(),
+                    (
+                        &selected,
+                        standby_route
+                            .as_ref()
+                            .map(|route| route.connection.as_str()),
+                    ),
+                    runtime
+                        .processing_summary(&key)
+                        .context("selected station processing")?
+                        .clone(),
+                    clock.now()?,
+                )?,
+            )
+        } else {
+            None
+        };
         if standby_route.is_some() {
             runtime.enable_cold_failover();
         }
@@ -3455,6 +3466,9 @@ pub async fn run_with_admission(
             tokio::spawn(run_station(worker, receiver, slots.clone())),
             activity,
         ));
+    }
+    if let Some(request) = station_view {
+        request.finish()?;
     }
     if options.checkpoint {
         journal

@@ -633,6 +633,11 @@ impl BackendService {
                 eew_products::phase_pick::PHASE_PICK_SCHEMA.to_owned(),
                 eew_products::ground_motion_v2::STATION_MOTION_SCHEMA.to_owned(),
             ]);
+            if self.regional_station_monitor_attached() {
+                capabilities
+                    .product_schema_versions
+                    .push(crate::live_station::monitor::SCHEMA.to_owned());
+            }
             if self
                 .live_station
                 .as_ref()
@@ -1790,22 +1795,7 @@ impl BackendService {
         ),
         String,
     > {
-        let source = self
-            .live_station
-            .as_ref()
-            .ok_or("no live station is attached")?;
-        if !source
-            .latest
-            .health
-            .configured_sources
-            .contains(&request.canonical_source)
-        {
-            return Err("the live attachment does not carry the requested channel".to_owned());
-        }
-        source
-            .waveforms
-            .as_ref()
-            .ok_or("the live attachment has no waveform history")?
+        self.live_waveform_history(&request.canonical_source)?
             .viewport(request)
     }
 

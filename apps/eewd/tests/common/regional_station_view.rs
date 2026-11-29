@@ -1,10 +1,13 @@
-//! One live selected station presented by the existing backend product reader.
+//! Live regional station views presented by the existing backend product reader.
 
 use super::*;
 use eew_backend::{
     BackendService, ClockQuality, CommandOutcome, FeedHealth, LatencyBasis, LinkState, Reduction,
     Representation, ViewportRequest, WaveformViewport,
-    live_station::view::{Channel, Health, SCHEMA, View},
+    live_station::{
+        monitor,
+        view::{Channel, Health, SCHEMA, View},
+    },
     waveform::LiveWaveformHistory,
 };
 use eew_core::Clock;
@@ -15,7 +18,7 @@ use eew_protocol::{
 };
 use tokio::sync::oneshot;
 
-async fn wait_for_view(
+pub(super) async fn wait_for_view(
     receiver: &mut watch::Receiver<Arc<View>>,
     wanted: impl Fn(&View) -> bool,
 ) -> Result<Arc<View>, Box<dyn Error>> {
@@ -95,7 +98,13 @@ pub(super) fn backend(
     receiver: watch::Receiver<Arc<View>>,
     history: LiveWaveformHistory,
 ) -> Result<BackendService, Box<dyn Error>> {
-    let mut service = BackendService::new_with_publication_clock(
+    let mut service = empty_backend(clock)?;
+    service.attach_development_live_station_with_waveforms(receiver, history)?;
+    Ok(service)
+}
+
+fn empty_backend(clock: Arc<dyn Clock>) -> Result<BackendService, Box<dyn Error>> {
+    Ok(BackendService::new_with_publication_clock(
         "fixture.regional-view",
         "fixture.regional-view.epoch",
         producer()?,
@@ -109,9 +118,7 @@ pub(super) fn backend(
             maximum_monitored_sites: 32,
         },
         clock,
-    )?;
-    service.attach_development_live_station_with_waveforms(receiver, history)?;
-    Ok(service)
+    )?)
 }
 
 #[tokio::test]
@@ -297,9 +304,10 @@ async fn localhost_regional_station_view_relays_original_direct_motion_without_s
 
 fn check_original_receipts(
     root: &Path,
-    observations: [(&Channel, &PublishedViewport); 2],
+    run: &str,
+    observations: &[(&Channel, &PublishedViewport)],
 ) -> Result<(), Box<dyn Error>> {
-    let storage = FilesystemCaptureStorage::new(root.join("runs/a/raw"))?;
+    let storage = FilesystemCaptureStorage::new(root.join("runs").join(run).join("raw"))?;
     let captures = verify_capture_directory(&storage)?;
     assert_eq!(captures.len(), observations.len());
     for (channel, published) in observations {
@@ -547,6 +555,13 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
             .commands
             .contains(&CommandType::RequestWaveformViewport)
     );
+    assert!(
+        !service
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == monitor::SCHEMA)
+    );
     wait_for_view(&mut receiver, |view| !view.health.channels.is_empty()).await?;
     let (first_health, first_feed) = snapshot(&mut service)?;
     assert_eq!(first_health.configured_sources.len(), 3);
@@ -627,8 +642,291 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
     assert_eq!(final_feed.stations.delivering, 0);
     check_original_receipts(
         root.path(),
-        [(first, &first_trace), (&active.channels[0], &latest_trace)],
+        "a",
+        &[(first, &first_trace), (&active.channels[0], &latest_trace)],
     )?;
     check_unselected_capture(root.path(), &mut service)?;
+    Ok(())
+}
+
+fn monitor_cut(service: &mut BackendService) -> Result<monitor::Monitor, Box<dyn Error>> {
+    service.poll_development_live_station()?;
+    let cut = service.snapshot();
+    assert_eq!(cut.mode, BackendMode::LiveShadow);
+    let product = cut
+        .products
+        .iter()
+        .find(|product| {
+            product.product_kind == ProductKind::StationState
+                && product.product_id.as_str() == monitor::PRODUCT_ID
+        })
+        .ok_or("missing regional monitor")?;
+    assert_eq!(product.payload_schema_version, monitor::SCHEMA);
+    let monitor: monitor::Monitor = serde_json::from_value(product.payload.clone())?;
+    monitor.validate()?;
+    Ok(monitor)
+}
+
+async fn station_batch(
+    stream: &mut tokio::net::TcpStream,
+    stations: &[&str],
+    second: u8,
+) -> Result<(), PeerError> {
+    let commands = negotiate(stream).await?;
+    for (index, station) in stations.iter().enumerate() {
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.starts_with(&format!("STATION XF_{station}")))
+        );
+        let offset = i32::try_from(index).map_err(|error| error.to_string())? * 20;
+        stream
+            .write_all(
+                &frame(station, "HHZ", second, u64::from(second) + 1, offset)
+                    .map_err(|error| error.to_string())?,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn localhost_regional_monitor_covers_multiplexed_stations_and_scopes_loss_and_waveforms()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let a = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let b = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let stations = &STATIONS[..4];
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        stations,
+        &metadata("2000", "Authored regional monitor"),
+    )?;
+    let (start, started) = watch::channel(false);
+    let (stop, stopped) = watch::channel(false);
+    let (down_a, dropped_a) = oneshot::channel();
+    let (reopen_a, reopening_a) = oneshot::channel();
+    let (send_a, sending_a) = oneshot::channel();
+    let mut a_started = started.clone();
+    let mut a_stopped = stopped.clone();
+    let mut b_started = started;
+    let mut b_stopped = stopped.clone();
+    let peer_a = tokio::spawn(async move {
+        a_started.wait_for(|started| *started).await?;
+        let (mut first, _) = a.accept().await?;
+        station_batch(&mut first, &STATIONS[..2], 0).await?;
+        dropped_a.await?;
+        drop(first);
+        reopening_a.await?;
+        let (mut successor, _) = a.accept().await?;
+        let commands = negotiate(&mut successor).await?;
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.starts_with("DATA "))
+                .count(),
+            2
+        );
+        sending_a.await?;
+        for (index, station) in STATIONS[..2].iter().enumerate() {
+            let offset = i32::try_from(index).map_err(|error| error.to_string())? * 20 + 10;
+            successor
+                .write_all(&frame(station, "HHZ", 1, 2, offset).map_err(|error| error.to_string())?)
+                .await?;
+        }
+        a_stopped.wait_for(|stopped| *stopped).await?;
+        Ok::<(), PeerError>(())
+    });
+    let peer_b = tokio::spawn(async move {
+        b_started.wait_for(|started| *started).await?;
+        let (mut first, _) = b.accept().await?;
+        station_batch(&mut first, &STATIONS[2..4], 0).await?;
+        b_stopped.wait_for(|stopped| *stopped).await?;
+        Ok::<(), PeerError>(())
+    });
+    let clock = Arc::new(SystemClock::new());
+    let (request, ready) = eewd::development_regional::StationViewRequest::monitor();
+    let context = ConfigValidationContext::new(None, root.path().to_owned());
+    let run_clock = clock.clone();
+    let run_producer = producer()?;
+    let run = tokio::spawn(async move {
+        eewd::development_regional::run_with_admission(
+            &path,
+            &context,
+            run_producer,
+            run_clock,
+            stopped,
+            Default::default(),
+            eewd::development_regional::RegionalRunAdmission {
+                station_view: Some(request),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    let subscriptions = tokio::time::timeout(Duration::from_secs(8), ready).await??;
+    let mut receivers: Vec<_> = subscriptions
+        .iter()
+        .map(|subscription| subscription.receiver.clone())
+        .collect();
+    let mut service = empty_backend(clock)?;
+    service.attach_development_regional_station_monitor(subscriptions)?;
+    assert!(
+        service
+            .capabilities()
+            .commands
+            .contains(&CommandType::RequestWaveformViewport)
+    );
+    assert!(
+        service
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == monitor::SCHEMA)
+    );
+    let unobserved = monitor_cut(&mut service)?;
+    assert_eq!(
+        unobserved
+            .stations
+            .iter()
+            .map(|s| s.station.as_str())
+            .collect::<Vec<_>>(),
+        stations
+    );
+    for station in &unobserved.stations {
+        assert_eq!(station.network, "XF");
+        assert_eq!(station.health.configured_sources.len(), 3);
+        assert!(station.health.channels.is_empty());
+        assert!(station.active_transport_session.is_none());
+    }
+
+    start.send_replace(true);
+    for receiver in &mut receivers {
+        wait_for_view(receiver, |view| view.health.channels.len() == 1).await?;
+    }
+    let first = monitor_cut(&mut service)?;
+    let mut traces = Vec::new();
+    for station in &first.stations {
+        let channel = &station.health.channels[0];
+        assert_eq!(station.health.transport_link, LinkState::Connected);
+        assert_eq!(
+            station.active_transport_session.as_deref(),
+            Some(channel.transport_session.as_str())
+        );
+        assert_eq!(station.health.processing.records_consumed, 1);
+        assert!(channel.receipt_monotonic <= station.health.observed.monotonic);
+        assert!(!station.health.data_age_qualified);
+        assert!(!station.health.warning_capability);
+        traces.push(request_viewport(&mut service, channel, &station.station)?);
+    }
+
+    down_a
+        .send(())
+        .map_err(|()| "first multiplexed transport closed")?;
+    for receiver in &mut receivers[..2] {
+        wait_for_view(receiver, |view| {
+            view.health.known_loss_events == 1 && view.active_transport_session.is_none()
+        })
+        .await?;
+    }
+    let lost = monitor_cut(&mut service)?;
+    for (station, old) in lost.stations[..2].iter().zip(&first.stations[..2]) {
+        assert!(matches!(
+            station.health.transport_link,
+            LinkState::Lost | LinkState::Reconnecting
+        ));
+        assert_eq!(station.health.known_loss_events, 1);
+        assert_eq!(station.health.channels, old.health.channels);
+        assert!(station.active_transport_session.is_none());
+    }
+    assert_eq!(lost.stations[2..], first.stations[2..]);
+
+    reopen_a.send(()).map_err(|()| "reconnect peer closed")?;
+    for receiver in &mut receivers[..2] {
+        wait_for_view(receiver, |view| {
+            view.health.transport_link == LinkState::Connected
+        })
+        .await?;
+    }
+    let awaiting = monitor_cut(&mut service)?;
+    for (station, old) in awaiting.stations[..2].iter().zip(&first.stations[..2]) {
+        assert!(station.active_transport_session.is_some());
+        assert_ne!(
+            station.active_transport_session,
+            old.active_transport_session
+        );
+        assert_eq!(station.health.channels, old.health.channels);
+    }
+    assert_eq!(awaiting.stations[2..], first.stations[2..]);
+
+    send_a.send(()).map_err(|()| "successor peer closed")?;
+    for receiver in &mut receivers[..2] {
+        wait_for_view(receiver, |view| {
+            view.health.channels.first().is_some_and(|channel| {
+                view.active_transport_session.as_deref() == Some(channel.transport_session.as_str())
+            })
+        })
+        .await?;
+    }
+    let successor = monitor_cut(&mut service)?;
+    let mut replacements = Vec::new();
+    for (station, old) in successor.stations[..2].iter().zip(&first.stations[..2]) {
+        assert_eq!(station.health.known_loss_events, 1);
+        let channel = &station.health.channels[0];
+        assert_eq!(
+            station.active_transport_session.as_deref(),
+            Some(channel.transport_session.as_str())
+        );
+        assert_ne!(
+            channel.capture_record_id,
+            old.health.channels[0].capture_record_id
+        );
+        replacements.push(request_viewport(
+            &mut service,
+            channel,
+            &format!("successor.{}", station.station),
+        )?);
+    }
+    assert_eq!(successor.stations[2..], first.stations[2..]);
+    let mut another_route = viewport_for(&first.stations[0].health.channels[0]);
+    another_route.canonical_source = "FDSN:AF_REG01_00_H_H_Z".to_owned();
+    assert_eq!(
+        viewport_command(&mut service, another_route, "wrong-network")?
+            .result
+            .status,
+        CommandStatus::Rejected
+    );
+
+    stop.send_replace(true);
+    assert_eq!(run.await??["status"], "stopped");
+    peer_a.await?.map_err(|error| error.to_string())?;
+    peer_b.await?.map_err(|error| error.to_string())?;
+    assert!(monitor_cut(&mut service)?.stations.iter().all(|station| {
+        station.health.finished
+            && station.health.transport_link == LinkState::Lost
+            && station.active_transport_session.is_none()
+    }));
+    check_original_receipts(
+        root.path(),
+        "a",
+        &[
+            (&first.stations[0].health.channels[0], &traces[0]),
+            (&first.stations[1].health.channels[0], &traces[1]),
+            (&successor.stations[0].health.channels[0], &replacements[0]),
+            (&successor.stations[1].health.channels[0], &replacements[1]),
+        ],
+    )?;
+    check_original_receipts(
+        root.path(),
+        "b",
+        &[
+            (&first.stations[2].health.channels[0], &traces[2]),
+            (&first.stations[3].health.channels[0], &traces[3]),
+        ],
+    )?;
     Ok(())
 }

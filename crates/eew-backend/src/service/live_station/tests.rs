@@ -125,6 +125,81 @@ fn live_station_attachment_replaces_demo_at_fresh_epoch_and_idle_does_not_churn(
 }
 
 #[test]
+fn regional_monitor_publishes_full_capacity_and_commits_loss_and_rebuild_as_one_cut()
+-> Result<(), Box<dyn Error>> {
+    use crate::{
+        LinkState,
+        live_station::monitor::{MAX_STATIONS, Monitor, PRODUCT_ID, Subscription},
+        waveform::LiveWaveformHistory,
+    };
+    use eew_ingest::SeedLinkStationKey;
+
+    let (mut service, _, view) = fixture()?;
+    let mut senders = Vec::new();
+    let mut subscriptions = Vec::new();
+    for index in 0..MAX_STATIONS {
+        let code = format!("REG{index:02}");
+        let mut view = view.clone();
+        view.health.channels.clear();
+        view.health.configured_sources = vec![format!("FDSN:XF_{code}_00_H_H_Z")];
+        let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view));
+        senders.push(sender);
+        subscriptions.push(Subscription {
+            station: SeedLinkStationKey::new("XF", code)?,
+            receiver,
+            waveforms: LiveWaveformHistory::default(),
+        });
+    }
+    service.attach_development_regional_station_monitor(subscriptions)?;
+    let id = super::identity(PRODUCT_ID)?;
+    let held = service
+        .store
+        .get(&id)
+        .ok_or("initial regional monitor missing")?
+        .clone();
+    let initial: Monitor = serde_json::from_value(held.payload.clone())?;
+    assert_eq!(initial.stations.len(), MAX_STATIONS);
+    assert_eq!(initial.stations[63].station, "REG63");
+    assert!(service.poll_development_live_station()?.is_none());
+
+    drop(senders.pop());
+    let before = service.store.sequence();
+    service.limits.maximum_delta_changes = 2;
+    assert!(service.poll_development_live_station().is_err());
+    assert_eq!(service.store.sequence(), before);
+    assert_eq!(service.store.get(&id), Some(&held));
+    service.limits.maximum_delta_changes = 3;
+    let update = service
+        .poll_development_live_station()?
+        .ok_or("monitor closure update missing")?;
+    assert_eq!(update.previous_sequence, before);
+    let product = service
+        .store
+        .get(&id)
+        .ok_or("updated regional monitor missing")?;
+    assert_eq!(product.revision.get(), 2);
+    let changed: Monitor = serde_json::from_value(product.payload.clone())?;
+    assert_eq!(changed.stations[..63], initial.stations[..63]);
+    assert_eq!(changed.stations[63].health.transport_link, LinkState::Lost);
+    assert!(changed.stations[63].active_transport_session.is_none());
+
+    let old_epoch = service.stream_epoch.clone();
+    service.reset_stream(0)?;
+    assert_ne!(service.stream_epoch, old_epoch);
+    let product = service
+        .store
+        .get(&id)
+        .ok_or("rebuilt regional monitor missing")?;
+    assert_eq!(product.revision, super::Revision::FIRST);
+    assert_eq!(
+        serde_json::from_value::<Monitor>(product.payload.clone())?,
+        changed
+    );
+    assert!(service.poll_development_live_station()?.is_none());
+    Ok(())
+}
+
+#[test]
 fn live_station_stale_receipts_and_closed_owner_remain_explicit() -> Result<(), Box<dyn Error>> {
     let (mut service, clock, view) = fixture()?;
     let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view));

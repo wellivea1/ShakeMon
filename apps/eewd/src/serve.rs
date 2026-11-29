@@ -333,7 +333,7 @@ pub(crate) async fn run_regional_station_view(
     producer: ProducerIdentity,
     options: eewd::development_regional::RegionalRunOptions,
     mut admission: eewd::development_regional::RegionalRunAdmission,
-    station: eew_ingest::SeedLinkStationKey,
+    station: Option<eew_ingest::SeedLinkStationKey>,
     endpoint: String,
     service_instance_id: Option<String>,
     site_registry_path: Option<PathBuf>,
@@ -352,11 +352,20 @@ pub(crate) async fn run_regional_station_view(
         site_registry_path,
         clock.clone(),
     )?;
-    let (request, ready) = eewd::development_regional::StationViewRequest::new(station);
-    let history = eew_backend::waveform::LiveWaveformHistory::default();
-    let (request, source_ready) = request
-        .with_waveforms(history.clone())
-        .with_regional_source();
+    use eewd::development_regional::StationViewRequest;
+    let (request, fixed, monitor) = if let Some(station) = station {
+        let (request, ready) = StationViewRequest::new(station);
+        let history = eew_backend::waveform::LiveWaveformHistory::default();
+        (
+            request.with_waveforms(history.clone()),
+            Some((ready, history)),
+            None,
+        )
+    } else {
+        let (request, ready) = StationViewRequest::monitor();
+        (request, None, Some(ready))
+    };
+    let (request, source_ready) = request.with_regional_source();
     let (request, nowcast_ready) = request.with_regional_nowcast();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     admission.station_view = Some(request);
@@ -366,14 +375,25 @@ pub(crate) async fn run_regional_station_view(
         )
         .await
     });
+    let attach = async {
+        if let Some((ready, history)) = fixed {
+            let receiver = ready.await.context("regional station view did not start")?;
+            service.attach_development_live_station_with_waveforms(receiver, history)?;
+        } else if let Some(ready) = monitor {
+            let subscriptions = ready
+                .await
+                .context("regional station monitor did not start")?;
+            service.attach_development_regional_station_monitor(subscriptions)?;
+        }
+        Ok(true)
+    };
     let startup = tokio::select! {
-        ready = ready => ready.map(Some).context("regional station view did not start"),
-        stopped = tokio::signal::ctrl_c() => stopped.map(|()| None).context("wait for operator stop"),
+        ready = attach => ready,
+        stopped = tokio::signal::ctrl_c() => stopped.map(|()| false).context("wait for operator stop"),
     };
     let outcome =
         match startup {
-            Ok(Some(receiver)) => async {
-                service.attach_development_live_station_with_waveforms(receiver, history)?;
+            Ok(true) => async {
                 if let Some(source) = source_ready
                     .await
                     .context("regional source view did not start")?
@@ -405,7 +425,7 @@ pub(crate) async fn run_regional_station_view(
                 }
             }
             .await,
-            Ok(None) => Ok(()),
+            Ok(false) => Ok(()),
             Err(error) => Err(error),
         };
     stop.send_replace(true);

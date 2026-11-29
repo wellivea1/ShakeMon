@@ -33,6 +33,7 @@ mod scene;
 mod screenshot;
 mod site_fields;
 mod site_ui;
+mod station_monitor;
 mod theme;
 mod views;
 mod waveform_view;
@@ -2067,6 +2068,13 @@ impl Console {
                     );
                 }),
                 View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
+                    if let Some(monitor) = console.projected.regional_station_monitor()
+                        && let Some(source) =
+                            station_monitor::show(ui, &console.backend, monitor, display_now)
+                    {
+                        console.live_waveform.select(source);
+                        console.view = View::Waveforms;
+                    }
                     let clock_s = console.clock_s();
                     if let Some(selected) = views::stations(
                         ui,

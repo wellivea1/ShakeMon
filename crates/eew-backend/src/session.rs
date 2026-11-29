@@ -645,6 +645,7 @@ pub fn client_hello(
             crate::live_station::view::MOTION_SCHEMA.to_owned(),
             crate::live_station::view::NOWCAST_SCHEMA.to_owned(),
             crate::live_station::view::SOURCE_SCHEMA.to_owned(),
+            crate::live_station::monitor::SCHEMA.to_owned(),
             eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned(),
             eew_products::site_arrival::SCHEMA.to_owned(),
             eew_products::direct_motion::LIVE_SCHEMA.to_owned(),

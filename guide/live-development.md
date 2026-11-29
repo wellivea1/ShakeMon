@@ -25,6 +25,7 @@ unsupported. Neither path has continuous-operation, latency or warning qualifica
 | --- | --- | --- |
 | Raw capture | `eewctl provider capture` or `eewd --development-capture` | Enabled schema-4 development profile; finite raw capture |
 | Regional station processing | `eewd --development-regional PRIVATE_DESCRIPTOR` | Compatible finite v4 profiles, original pinned metadata and explicit station assignments |
+| Regional station monitor | `eewd --serve --development-regional PRIVATE_DESCRIPTOR --regional-station-monitor` | All exact station assignments, up to 64 |
 | Regional station health in the console | `eewd --serve --development-regional PRIVATE_DESCRIPTOR --regional-station-view NETWORK STATION` | One explicitly selected station with a fixed connection |
 | Capture with metadata | `eewd --development-capture` | Also enable development StationXML |
 | Station processing | Add `--development-station-processing` | Pinned metadata and supported /5 processing inputs |
@@ -39,7 +40,19 @@ unsupported. Neither path has continuous-operation, latency or warning qualifica
 > directory. These modes do not qualify clocks, scientific accuracy, public alerts
 > or automated protective action.
 
-For an approved regional run, open **System status → Station processing** in
+For an approved run with the regional monitor, open **Stations** in the console
+connected to the daemon's local endpoint. The roster lists every configured
+network and station, including routes awaiting verified input. Receipt age is
+elapsed time on the daemon's monotonic clock since its latest verified arrival
+from that station's current transport session. A loss or reconnect clears the
+current receipt until the selected session delivers again. Open the waveform
+from a station row, or choose the exact channel under **Waveforms**. Each station
+has a separate bounded raw-count preview, with retention for up to 16 channels.
+The console can show a retained trace from a lost or stale session as last
+observed. The **Station processing** details under **System status** follow the
+first descriptor assignment in monitor mode.
+
+For a fixed station view, open **System status → Station processing** in
 the console connected to the daemon's local endpoint. The selected station
 shows its configured channels, original admitted receipts, last sample time
 and host UTC receipt time. After a reconnect, the current delivery count
@@ -67,7 +80,7 @@ also receives the original observed PGA and PGV grids. These come from admitted
 station motion and can appear without source fitting. The map displays supported
 cells within their receipt-clock lease and withholds cells that lack coverage.
 
-The local service can answer raw-count viewport requests for the selected
+The local service can answer raw-count viewport requests for an attached
 station. Its bounded in-memory history retains admitted integer samples on
 their original sample clock. The Station processing panel reports current
 delivery independently of retained waveform coverage.
