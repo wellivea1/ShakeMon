@@ -750,3 +750,129 @@ fn observation_button(
         .on_hover_text(format!("{identity} · {reading} · {state}"))
         .clicked()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Console, View};
+    use eew_products::arrival::Phase;
+    use eew_protocol::{Lifecycle, OpaqueId};
+    use std::time::Instant;
+
+    #[test]
+    fn events_field_inspection_replaces_held_station_and_withholds_withdrawn_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        // Supply authored backend cuts directly. No local service is listening
+        // on this fixture endpoint.
+        let root = tempfile::tempdir()?;
+        let endpoint = root
+            .path()
+            .join("events-field.sock")
+            .to_string_lossy()
+            .into_owned();
+        let mut console = Console::new(&ctx, endpoint, false);
+        let mut envelopes = crate::projection::bundled_envelopes_for_tests(6_000_000_000);
+        console.projected = crate::projection::Projected::from_envelopes(&envelopes);
+        let arrival = console
+            .projected
+            .arrival_fields()
+            .into_iter()
+            .find(|field| {
+                field.phase == Phase::P && field.source_revision_id == "event.demo.source:1"
+            })
+            .ok_or("authored P field")?;
+        let field_id = arrival.product_id.clone();
+        let point = arrival
+            .grid
+            .cell_center(arrival.grid.rows() / 2, arrival.grid.columns() / 2)?;
+        let caption = format!("Inspect Conditional P · {field_id}");
+        let readable = |console: &mut Console| {
+            crate::a11y::tree_of(|ui| console.inspector_panel(ui))
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let now = Instant::now();
+
+        for (motion, observation, old_inspector) in [
+            (
+                Some(OpaqueId::new("test", "previous.motion")?),
+                None,
+                "Selected motion observation",
+            ),
+            (
+                None,
+                Some("previous.station".to_owned()),
+                "Observation unavailable",
+            ),
+        ] {
+            console.view = View::Map;
+            console.selected_motion = motion;
+            console.selected_station_observation = observation;
+            console.selected_field = None;
+            assert!(readable(&mut console).contains(old_inspector));
+
+            console.view = View::Events;
+            let mut target = None;
+            for _ in 0..2 {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    drop(console.body(ctx, false, now));
+                });
+                if let Some(tree) = output.platform_output.accesskit_update {
+                    target = tree
+                        .nodes
+                        .iter()
+                        .find_map(|(id, node)| {
+                            (node.label() == Some(caption.as_str())).then_some(*id)
+                        })
+                        .or(target);
+                }
+            }
+            let input = egui::RawInput {
+                events: vec![egui::Event::AccessKitActionRequest(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target: target.ok_or("Events P arrival inspection action")?,
+                        data: None,
+                    },
+                )],
+                ..Default::default()
+            };
+            let _output = ctx.run(input, |ctx| drop(console.body(ctx, false, now)));
+            assert!(console.view == View::Map && console.inspector_visible);
+            assert_eq!(console.selected_field.as_deref(), Some(field_id.as_str()));
+            console.field_pinned = Some(point);
+            let text = readable(&mut console);
+            assert!(text.contains("Original native field"), "{text}");
+            assert!(
+                text.contains("Original earliest / nominal / latest"),
+                "{text}"
+            );
+            assert!(!text.contains(old_inspector), "{text}");
+        }
+
+        let withdrawn = envelopes
+            .iter_mut()
+            .find(|product| product.product_id.as_str() == field_id)
+            .ok_or("authored original field envelope")?;
+        withdrawn.lifecycle = Lifecycle::Cancelled;
+        withdrawn.revision = withdrawn.revision.next().ok_or("withdrawal revision")?;
+        withdrawn.status_reason = Some("selected station generation changed".to_owned());
+        console.projected = crate::projection::Projected::from_envelopes(&envelopes);
+        let text = readable(&mut console);
+        assert!(
+            text.contains("selected station generation changed"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Original earliest / nominal / latest"),
+            "{text}"
+        );
+        Ok(())
+    }
+}

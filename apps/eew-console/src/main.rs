@@ -1981,6 +1981,8 @@ impl Console {
                             console.view = View::Map;
                             console.tab = SideTab::Inspect;
                             console.inspector_visible = true;
+                            console.selected_motion = None;
+                            console.selected_station_observation = None;
                             console.selected_field = Some(field);
                             console.field_pinned = None;
                             console.pinned = None;
