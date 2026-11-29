@@ -1799,8 +1799,12 @@ impl BackendService {
                 "development replay reconstruction requires an absolute descriptor path".to_owned(),
             );
         }
-        let prepared =
-            PreparedReplay::prepare(&self.producer, path, expected_descriptor_sha256.is_some())?;
+        let prepared = PreparedReplay::prepare_cancellable(
+            &self.producer,
+            path,
+            expected_descriptor_sha256,
+            &|| false,
+        )?;
         self.activate_requested_replay(prepared, expected_descriptor_sha256)?;
         Ok(None)
     }

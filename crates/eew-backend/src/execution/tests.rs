@@ -694,7 +694,7 @@ async fn wait_for(test: impl Fn() -> bool) {
 }
 
 #[tokio::test]
-async fn actor_refuses_a_prepared_replay_with_a_mismatched_descriptor_digest() {
+async fn actor_refuses_a_mismatched_descriptor_before_reading_its_references() {
     let directory = tempfile::tempdir().unwrap();
     let written = crate::demo_session::write(directory.path()).unwrap();
     let mut backend = service();
@@ -710,15 +710,22 @@ async fn actor_refuses_a_prepared_replay_with_a_mismatched_descriptor_digest() {
         .descriptor_origin()
         .unwrap()
         .1;
+    let mut substituted: crate::historical::HistoricalSession =
+        serde_json::from_slice(&std::fs::read(&written.descriptor).unwrap()).unwrap();
+    substituted.files[0].path = "absent-authored-reference.mseed".into();
+    std::fs::write(
+        &written.descriptor,
+        serde_json::to_vec(&substituted).unwrap(),
+    )
+    .unwrap();
+
     let (owner, task) = ExecutionHandle::spawn(backend);
     let mut connection = owner.connect(hello()).await.unwrap();
     drop(next(&mut connection).await);
 
     let mut request = open("replacement.digest", &written.descriptor);
     request.expected_stream_epoch = epoch.clone();
-    request.arguments.expected_descriptor_sha256 = Some(
-        eew_protocol::Sha256Hex::from_content_hash(eew_domain::ContentHash::from_bytes([0; 32])),
-    );
+    request.arguments.expected_descriptor_sha256 = Some(retained_digest);
     owner.command(connection.generation, request).await.unwrap();
     loop {
         let emission = next(&mut connection).await;
@@ -776,10 +783,15 @@ async fn reconnect_retires_an_unadopted_pinned_open_before_the_snapshot() {
     let entered = ready.clone();
     let gate = release.clone();
     let cancelled = saw_cancel.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, descriptor_pin, stop| {
         // Model a worker whose last I/O completes successfully after its
         // cancellation signal. The result must still be ineligible for adoption.
-        let prepared = crate::service::PreparedReplay::prepare(producer, path, include_digest)?;
+        let prepared = crate::service::PreparedReplay::prepare_cancellable(
+            producer,
+            path,
+            descriptor_pin,
+            &|| false,
+        )?;
         entered.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !gate.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -863,7 +875,7 @@ async fn slow_preparation_does_not_stop_replay_and_reset_cancels_without_activat
     let entering = started.clone();
     let stopped = cancelled.clone();
     let prepare: Arc<preparing::Prepare> =
-        Arc::new(move |_producer, _path, _include_digest, stop| {
+        Arc::new(move |_producer, _path, _descriptor_pin, stop| {
             entering.store(true, Ordering::SeqCst);
             while !stop() {
                 std::thread::sleep(std::time::Duration::from_millis(2));
@@ -943,7 +955,7 @@ async fn superseded_worker_must_finish_before_latest_replacement_starts() {
     let live = active.clone();
     let peak = maximum.clone();
     let gate = release.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, descriptor_pin, stop| {
         let index = counts.fetch_add(1, Ordering::SeqCst);
         let now = live.fetch_add(1, Ordering::SeqCst) + 1;
         peak.fetch_max(now, Ordering::SeqCst);
@@ -955,7 +967,7 @@ async fn superseded_worker_must_finish_before_latest_replacement_starts() {
         let result = crate::service::PreparedReplay::prepare_cancellable(
             producer,
             path,
-            include_digest,
+            descriptor_pin,
             stop,
         );
         live.fetch_sub(1, Ordering::SeqCst);
@@ -1010,12 +1022,12 @@ async fn pending_and_completed_open_retries_prepare_once_and_preserve_identity()
     let calls = Arc::new(AtomicUsize::new(0));
     let gate = release.clone();
     let count = calls.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, descriptor_pin, stop| {
         count.fetch_add(1, Ordering::SeqCst);
         while !gate.load(Ordering::SeqCst) && !stop() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        crate::service::PreparedReplay::prepare_cancellable(producer, path, include_digest, stop)
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, descriptor_pin, stop)
     });
     let mut lane = preparing::Preparations::new(prepare);
     let mut backend = service();
@@ -1052,12 +1064,12 @@ async fn old_archive_steps_cannot_supersede_a_pending_open() {
     let started = Arc::new(AtomicBool::new(false));
     let gate = release.clone();
     let entered = started.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, descriptor_pin, stop| {
         entered.store(true, Ordering::SeqCst);
         while !gate.load(Ordering::SeqCst) && !stop() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        crate::service::PreparedReplay::prepare_cancellable(producer, path, include_digest, stop)
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, descriptor_pin, stop)
     });
     let directory = tempfile::tempdir().unwrap();
     let written = crate::demo_session::write(directory.path()).unwrap();
@@ -1315,12 +1327,12 @@ async fn admitted_open_survives_connection_change_and_new_client_receives_only_n
     let release = Arc::new(AtomicBool::new(false));
     let entering = started.clone();
     let gate = release.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, descriptor_pin, stop| {
         entering.store(true, Ordering::SeqCst);
         while !gate.load(Ordering::SeqCst) && !stop() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        crate::service::PreparedReplay::prepare_cancellable(producer, path, include_digest, stop)
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, descriptor_pin, stop)
     });
     let (owner, task) = ExecutionHandle::spawn_preparer(service(), prepare);
     let mut original = owner.connect(hello()).await.unwrap();

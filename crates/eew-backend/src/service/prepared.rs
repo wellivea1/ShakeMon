@@ -98,18 +98,35 @@ impl PreparedReplay {
         path: &Path,
         include_digest: bool,
     ) -> Result<Self, String> {
-        Self::prepare_cancellable(producer, path, include_digest, &|| false)
+        Self::prepare_inner(producer, path, include_digest, None, &|| false)
     }
 
     pub(crate) fn prepare_cancellable(
         producer: &ProducerIdentity,
         path: &Path,
+        expected_digest: Option<Sha256Hex>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
+        Self::prepare_inner(
+            producer,
+            path,
+            expected_digest.is_some(),
+            expected_digest,
+            cancelled,
+        )
+    }
+
+    fn prepare_inner(
+        producer: &ProducerIdentity,
+        path: &Path,
         include_digest: bool,
+        expected_digest: Option<Sha256Hex>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         crate::preparation::checkpoint(cancelled).map_err(|error| error.to_string())?;
-        let mut verified = crate::historical::verify_file_path_cancellable(path, cancelled)
-            .map_err(|error| error.to_string())?;
+        let mut verified =
+            crate::historical::verify_file_path_cancellable(path, expected_digest, cancelled)
+                .map_err(|error| error.to_string())?;
         let archive = crate::archive::read_session_cancellable(&mut verified, cancelled)
             .map_err(|error| error.to_string())?;
         let descriptor = verified.descriptor().clone();
@@ -393,7 +410,7 @@ impl BackendService {
             .descriptor_origin()
             .map(|(_, hash)| hash);
         if expected_descriptor_sha256.is_some() && expected_descriptor_sha256 != verified_digest {
-            return Err("replay descriptor SHA-256 differs from the expected digest".to_owned());
+            return Err(crate::historical::SessionError::DescriptorDigestMismatch.to_string());
         }
         self.activate_prepared_replay(prepared)
             .map_err(|error| error.to_string())

@@ -6,10 +6,15 @@ use crate::{
     preparation::Cancellation,
     service::{PreparedReplay, ReplayWork},
 };
-use eew_protocol::ProducerIdentity;
+use eew_protocol::{ProducerIdentity, Sha256Hex};
 use std::path::{Path, PathBuf};
 
-pub(super) type Prepare = dyn Fn(&ProducerIdentity, &Path, bool, &dyn Fn() -> bool) -> Result<PreparedReplay, String>
+pub(super) type Prepare = dyn Fn(
+        &ProducerIdentity,
+        &Path,
+        Option<Sha256Hex>,
+        &dyn Fn() -> bool,
+    ) -> Result<PreparedReplay, String>
     + Send
     + Sync;
 
@@ -217,13 +222,9 @@ impl Preparations {
             Intent::Open { producer, path } => {
                 let producer = producer.clone();
                 let path = path.clone();
-                let include_digest = request
-                    .command
-                    .arguments
-                    .expected_descriptor_sha256
-                    .is_some();
+                let expected_digest = request.command.arguments.expected_descriptor_sha256;
                 tokio::task::spawn_blocking(move || {
-                    prepare(&producer, &path, include_digest, &|| stopping.cancelled())
+                    prepare(&producer, &path, expected_digest, &|| stopping.cancelled())
                         .map(|p| Finished::Open(Box::new(p)))
                 })
             }
