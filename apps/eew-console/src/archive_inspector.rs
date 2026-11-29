@@ -423,11 +423,16 @@ struct ArchivedArrivalInspection {
 }
 
 impl ArchivedArrivalInspection {
-    fn show(&mut self, ui: &mut Ui, field: &ArrivalField) {
+    fn show(&mut self, ui: &mut Ui, field: &ArrivalField, epoch: UtcTimestamp) {
         ui.strong(match field.phase {
             Phase::P => "Archived P geographic inspection",
             Phase::S => "Archived S geographic inspection",
         });
+        stacked_field(
+            ui,
+            "Original field epoch (unqualified UTC)",
+            &ProtocolTimestamp::from_utc(epoch).to_string(),
+        );
         let original = NativeField::Arrival(field);
         native_cell_picker(ui, original, &mut self.held);
         self.draw_grid(ui, field);
@@ -629,8 +634,10 @@ impl Record {
                     );
                     field(ui, "Grid", &arrival.field.grid.grid_id);
                     field(ui, "Velocity model", &arrival.field.velocity_model_id);
-                    if let Some(inspection) = &mut arrival.inspection {
-                        inspection.show(ui, &arrival.field);
+                    if let (Some(inspection), Some(timing)) =
+                        (&mut arrival.inspection, &arrival.timing)
+                    {
+                        inspection.show(ui, &arrival.field, timing.session_start_utc);
                     } else if envelope.lifecycle.is_current() {
                         note(
                             ui,
@@ -825,7 +832,17 @@ mod tests {
             .as_mut()
             .ok_or("phase geography admission")?;
         inspection.held = Some(arrival.field.grid.cell_center(0, 0)?);
-        let rendered = crate::a11y::tree_of(|ui| inspection.show(ui, &arrival.field));
+        let original_epoch = UtcTimestamp::from_unix_nanos(
+            raw_body["live_timing"]["session_start_utc"]
+                .as_i64()
+                .ok_or("original field epoch UTC")?,
+        )?;
+        let timing = arrival.timing.as_ref().ok_or("admitted arrival timing")?;
+        assert_eq!(timing.session_start_utc, original_epoch);
+        assert_ne!(original_epoch, record.envelope.effective_utc.utc());
+        let rendered = crate::a11y::tree_of(|ui| {
+            inspection.show(ui, &arrival.field, timing.session_start_utc);
+        });
         let text = rendered
             .nodes
             .iter()
@@ -841,8 +858,11 @@ mod tests {
         );
         let grid_label = format!("Archived {} geographic grid", phase.label());
         let reference_only = format!("{} conditional reference; no countdown", phase.label());
+        let epoch = ProtocolTimestamp::from_utc(original_epoch).to_string();
         for value in [
             grid_label.as_str(),
+            "Original field epoch (unqualified UTC)",
+            epoch.as_str(),
             "r000c000 · index 0 · held",
             raw_body["source_revision_id"]
                 .as_str()
