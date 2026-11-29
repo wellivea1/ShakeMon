@@ -699,6 +699,8 @@ struct Console {
     alert_details_visible: bool,
     replay_controls_visible: bool,
     station_strip_visible: bool,
+    archive_open_visible: bool,
+    archive_descriptor_path: String,
     cell_edges: bool,
     atlas: Option<Result<atlas::Atlas, String>>,
     /// Which destination the rail has selected.
@@ -774,6 +776,8 @@ impl Console {
             alert_details_visible: false,
             replay_controls_visible: false,
             station_strip_visible: false,
+            archive_open_visible: false,
+            archive_descriptor_path: String::new(),
             cell_edges: false,
             atlas: None,
             view: if screenshot::argument("--screenshot-view").as_deref() == Some("waveforms") {
@@ -1487,6 +1491,18 @@ impl eframe::App for Console {
                 });
             });
         }
+        if let Some(failure) = self.requests.session_failure() {
+            let shareable_capture = self
+                .screenshot
+                .as_ref()
+                .is_some_and(screenshot::Capture::omits_private_sites);
+            egui::TopBottomPanel::top("archive_open_failure").show(ctx, |ui| {
+                ui.label(RichText::new("Archive open failed").color(paint(status::WARN)));
+                if !shareable_capture {
+                    ui.label(failure);
+                }
+            });
+        }
         if let Some(failure) = self.requests.failure {
             egui::TopBottomPanel::top("request_delivery_failure").show(ctx, |ui| {
                 ui.label(egui::RichText::new(failure).color(paint(status::WARN)));
@@ -1534,6 +1550,9 @@ impl eframe::App for Console {
         self.system_window(ctx);
         if self.alert_details_visible {
             self.alert_details(ctx, replay_clock_stale);
+        }
+        if self.archive_open_visible {
+            self.archive_open_dialog(ctx);
         }
         self.shortcut_overlay(ctx);
         // Text fields and controls resolve focus and consume input before the

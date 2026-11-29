@@ -63,6 +63,72 @@ fn full_control_queue_preserves_session_intent_until_actual_admission() {
 }
 
 #[test]
+fn operator_archive_open_requires_a_current_offer_and_keeps_its_reply() {
+    let (client, incoming) = client();
+    let mut intents = UiRequests::default();
+    let path = "C:/authored archives/event session.json";
+    assert!(!intents.begin_archive_open(&client.view(), path.to_owned()));
+    {
+        let mut guard = client.view.lock().unwrap();
+        let view = Arc::make_mut(&mut guard);
+        view.replay_open_supported = true;
+        view.connection = Connection::Resnapshotting;
+    }
+    assert!(!intents.begin_archive_open(&client.view(), path.to_owned()));
+    Arc::make_mut(&mut client.view.lock().unwrap()).connection = Connection::Compatible;
+    assert!(intents.begin_archive_open(&client.view(), path.to_owned()));
+    assert!(!intents.begin_archive_open(&client.view(), "second.json".to_owned()));
+    assert!(!intents.service(&client, &client.view()));
+    let request = incoming.try_recv().unwrap().unwrap();
+    assert_eq!(request.request, Request::OpenSession(path.to_owned()));
+    let command_id = command_identity(&client.client_instance_id, request.id).unwrap();
+    {
+        let mut guard = client.view.lock().unwrap();
+        let view = Arc::make_mut(&mut guard);
+        let id = |value| OpaqueId::new("test", value).unwrap();
+        view.command_results.push_back(CommandResult {
+            schema_version: eew_protocol::COMMAND_RESULT_SCHEMA.to_owned(),
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            message_id: id("message.archive.rejected"),
+            generated_utc: ProtocolTimestamp::parse("2026-08-24T12:00:00Z").unwrap(),
+            service_instance_id: id("service.test"),
+            stream_epoch: id("epoch.test"),
+            command_id,
+            status: CommandStatus::Rejected,
+            resulting_sequence: None,
+            error: Some(eew_protocol::TypedError {
+                category: eew_protocol::ErrorCategory::CommandRejected,
+                message: "archive decoder refused the descriptor".to_owned(),
+                recoverability: eew_protocol::Recoverability::RetrySameConnection,
+                details: None,
+            }),
+            artifact: None,
+        });
+        view.last_command_error = Some("unrelated later reply".to_owned());
+        delivery::record(
+            view,
+            request.id,
+            delivery::Phase::Acknowledged(CommandStatus::Rejected),
+        );
+    }
+    assert!(!intents.service(&client, &client.view()));
+    assert!(!intents.opening_session());
+    assert_eq!(
+        intents.session_failure(),
+        Some("archive decoder refused the descriptor")
+    );
+    assert!(incoming.try_recv().unwrap().is_none());
+
+    assert!(intents.begin_archive_open(&client.view(), path.to_owned()));
+    assert!(intents.session_failure().is_none());
+    Arc::make_mut(&mut client.view.lock().unwrap()).replay_open_supported = false;
+    assert!(!intents.service(&client, &client.view()));
+    assert!(!intents.opening_session());
+    assert!(intents.session_failure().is_some());
+    assert!(incoming.try_recv().unwrap().is_none());
+}
+
+#[test]
 fn full_queue_preserves_recovery_until_drain_and_does_not_duplicate_it() {
     let (client, incoming) = client();
     fill_controls(&client);
@@ -423,7 +489,7 @@ fn failed_session_is_explicit_and_not_reexecuted_after_transport_loss() {
     );
     record_session_loss(&client.view, "outcome uncertain".to_owned());
     assert!(!intents.service(&client, &client.view()));
-    assert!(intents.failure.is_some());
+    assert!(intents.session_failure().is_some());
     assert!(!intents.opening_session());
     mark_snapshot_compatible(Arc::make_mut(&mut client.view.lock().unwrap()));
     assert!(!intents.service(&client, &client.view()));

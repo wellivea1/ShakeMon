@@ -12,6 +12,9 @@ use crate::{
     projection::Projected, theme, views,
 };
 
+const ARCHIVE_PATH_WIDGET: &str = "archive_descriptor_path";
+const ARCHIVE_PATH_BYTE_LIMIT: usize = 4_096;
+
 pub(super) const fn mode_label(mode: Option<BackendMode>) -> &'static str {
     match mode {
         Some(BackendMode::LiveShadow) => "Development live shadow",
@@ -66,6 +69,22 @@ impl Console {
                     ui.separator();
                     let focus_tools = ui.memory(|mem| mem.has_focus(View::Map.focus_id()));
                     let tools = ui.menu_button("Tools", |ui| {
+                        if ui
+                            .add_enabled(
+                                self.backend.can_open_replay() && !self.requests.opening_session(),
+                                egui::Button::new("Open archive…"),
+                            )
+                            .on_disabled_hover_text(
+                                "Archive opening requires an available backend replay command.",
+                            )
+                            .clicked()
+                        {
+                            self.archive_open_visible = true;
+                            ui.memory_mut(|memory| {
+                                memory.request_focus(egui::Id::new(ARCHIVE_PATH_WIDGET))
+                            });
+                            ui.close();
+                        }
                         if let Some(view) = tool_destinations(ui) {
                             self.view = view;
                             ui.close();
@@ -105,6 +124,44 @@ impl Console {
                     }
                 });
             });
+    }
+
+    pub(super) fn archive_open_dialog(&mut self, ctx: &egui::Context) {
+        let mut visible = self.archive_open_visible;
+        let mut submit = false;
+        egui::Window::new("Open archive")
+            .open(&mut visible)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                theme::note(
+                    ui,
+                    "The backend verifies the local descriptor and its files before switching sessions.",
+                );
+                let label = ui.label("Session descriptor path");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.archive_descriptor_path)
+                        .id(egui::Id::new(ARCHIVE_PATH_WIDGET))
+                        .char_limit(ARCHIVE_PATH_BYTE_LIMIT)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(label.id);
+                let can_submit = self.backend.can_open_replay()
+                    && !self.requests.opening_session()
+                    && !self.archive_descriptor_path.trim().is_empty()
+                    && self.archive_descriptor_path.len() <= ARCHIVE_PATH_BYTE_LIMIT;
+                submit = ui
+                    .add_enabled(can_submit, egui::Button::new("Verify and open"))
+                    .clicked();
+            });
+        if submit
+            && self
+                .requests
+                .begin_archive_open(&self.backend, self.archive_descriptor_path.clone())
+        {
+            self.replay_controls_visible = true;
+            visible = false;
+        }
+        self.archive_open_visible = visible;
     }
 
     pub(super) fn alert_details(&mut self, ctx: &egui::Context, replay_clock_stale: bool) {

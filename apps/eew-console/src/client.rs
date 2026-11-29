@@ -179,6 +179,8 @@ pub struct BackendView {
     pub mode: Option<eew_protocol::BackendMode>,
     /// The latest coherent snapshot explicitly offers waveform reads.
     pub(crate) waveform_viewport_supported: bool,
+    /// The latest applied snapshot explicitly offers opening a verified replay.
+    pub(crate) replay_open_supported: bool,
     pub connection: Connection,
     /// Local identity of the connection and stream behind replay requests.
     pub(crate) replay_generation: u64,
@@ -222,6 +224,7 @@ impl Default for BackendView {
         Self {
             mode: None,
             waveform_viewport_supported: false,
+            replay_open_supported: false,
             connection: Connection::Connecting,
             replay_generation: 0,
             authentication_sha256: None,
@@ -244,6 +247,10 @@ impl Default for BackendView {
 }
 
 impl BackendView {
+    pub(crate) const fn can_open_replay(&self) -> bool {
+        self.connection.is_current() && self.replay_open_supported
+    }
+
     pub(crate) fn coherent_replay_generation(&self) -> Option<u64> {
         self.connection
             .is_current()
@@ -1020,6 +1027,10 @@ fn apply_message(
                 .capabilities
                 .commands
                 .contains(&CommandType::RequestWaveformViewport);
+            let replay_open_supported = snapshot
+                .capabilities
+                .commands
+                .contains(&CommandType::OpenVerifiedReplay);
             let epoch = snapshot.stream_epoch.as_str().to_owned();
             let message_id = snapshot.message_id.clone();
             let generated_utc = snapshot.generated_utc;
@@ -1045,6 +1056,7 @@ fn apply_message(
                     view.qualification = qualification;
                     view.mode = Some(mode);
                     view.waveform_viewport_supported = waveform_viewport_supported;
+                    view.replay_open_supported = replay_open_supported;
                     view.stream_epoch = Some(epoch);
                     view.latest_publication_monotonic = Some(backend_publication.at_monotonic);
                     view.publication_received_at = Instant::now();

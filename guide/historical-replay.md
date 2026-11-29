@@ -12,8 +12,12 @@ by the system.
 
 ## Open a local session
 
-Start the service as described in [your first run](getting-started.md), then
-launch the console with a descriptor:
+Start the service as described in [your first run](getting-started.md). In the
+console's Map workspace, choose **Tools** → **Open archive**, enter the local
+descriptor path, and choose **Verify and open**. The current session stays
+visible during verification and remains open if the backend rejects the archive.
+
+You can also open a descriptor when launching the console:
 
 ```sh
 cargo run -p eew-console -- --session "ABSOLUTE_PATH_TO_SESSION_JSON"
