@@ -23,6 +23,7 @@ mod projection;
 mod requests;
 mod scene;
 mod screenshot;
+mod setup;
 mod site_fields;
 mod site_ui;
 mod station_array;
@@ -694,6 +695,7 @@ struct Console {
     cell_edges: bool,
     atlas: atlas::Atlas,
     operator: operator::Workspace,
+    setup: setup::Setup,
     array: station_array::Array,
     /// Which destination the rail has selected.
     view: View,
@@ -743,6 +745,17 @@ impl Console {
     /// for a frame when the backend says something, which is what lets a paused
     /// console draw nothing at all until there is something to draw.
     fn new(context: &egui::Context, endpoint: String, include_private_sites: bool) -> Self {
+        let capture = screenshot::Capture::from_arguments(include_private_sites);
+        let report = frame_report_argument().map(FrameReport::new);
+        let requested_view = screenshot::argument("--screenshot-view")
+            .as_deref()
+            .and_then(View::for_capture);
+        let session = session_argument();
+        let setup = setup::Setup::load(
+            !cfg!(test) && capture.is_none() && report.is_none(),
+            session.is_none() && requested_view.is_none(),
+        );
+        let home = setup.current();
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -752,11 +765,11 @@ impl Console {
             backend: std::sync::Arc::new(client::BackendView::default()),
             projected: projection::Projected::default(),
             projection_cache: projection::cache::ProjectionCache::default(),
-            frame_report: frame_report_argument().map(FrameReport::new),
-            screenshot: screenshot::Capture::from_arguments(include_private_sites),
+            frame_report: report,
+            screenshot: capture,
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
-            requests: requests::UiRequests::new(session_argument()),
+            requests: requests::UiRequests::new(session),
             selected_channel: None,
             reveal_waveform_channel: false,
             live_waveform: waveform_view::live::LiveWaveform::default(),
@@ -770,14 +783,13 @@ impl Console {
             atlas: atlas::Atlas::start(context),
             operator: {
                 let mut w = operator::Workspace::default();
+                w.apply_startup_layout(home);
                 w.current_capture = std::env::args().any(|s| s == "--screenshot-at-current");
                 w
             },
             array: station_array::Array::default(),
-            view: screenshot::argument("--screenshot-view")
-                .as_deref()
-                .and_then(View::for_capture)
-                .unwrap_or(View::Watch),
+            view: requested_view.unwrap_or(home.home),
+            setup,
             tab: SideTab::Inspect,
             inspector_visible: false,
             shortcuts_visible: false,
@@ -1233,6 +1245,13 @@ impl Console {
 
     /// Translates key presses into actions using the table the overlay renders.
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.setup.is_open() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.setup.close();
+                ctx.request_repaint();
+            }
+            return;
+        }
         if !self.operator.open_recording
             && !self.system_visible
             && !self.shortcuts_visible
@@ -1452,6 +1471,16 @@ impl eframe::App for Console {
                     self.view = view;
                 }
                 match screenshot::argument("--screenshot-focus").as_deref() {
+                    Some("setup") => self.setup.configure_capture(None),
+                    Some("setup-personal") => {
+                        self.setup.configure_capture(Some(setup::Profile::Personal))
+                    }
+                    Some("setup-explorer") => self
+                        .setup
+                        .configure_capture(Some(setup::Profile::CitizenScientist)),
+                    Some("setup-professional") => self
+                        .setup
+                        .configure_capture(Some(setup::Profile::Professional)),
                     Some("details") if self.view == View::Watch => self.operator.details = true,
                     Some("alert-update") if self.view == View::Alerts => {
                         self.operator.capture_alert_update = true
@@ -1654,6 +1683,22 @@ impl eframe::App for Console {
         }
         self.open_recording_window(ctx);
         self.shortcut_overlay(ctx);
+        let card = (self.view == View::Watch)
+            .then_some(self.operator.card_rect)
+            .flatten();
+        if let Some(layout) = self.setup.show(
+            ctx,
+            card,
+            operator::mode(self.backend.mode),
+            self.backend.connection.description(),
+        ) {
+            self.view = layout.home;
+            self.operator.apply_startup_layout(layout);
+            self.inspector_visible = false;
+            self.system_visible = false;
+            self.shortcuts_visible = false;
+            ctx.request_repaint();
+        }
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.

@@ -24,9 +24,11 @@ currently keep their `eew-*` names.*
 
 ## What you can explore
 
+Choose **Use map + alert now** on first launch for a persistent map and a single alert card. **Station explorer** opens on synchronized waveforms. **Network monitor** opens on the analysis map with linked traces. [First-run setup](guide/getting-started.md#choose-your-starting-layout)
+
 | In the app | What you can do |
 | --- | --- |
-| **Map + alert** | Open the quiet monitoring window and follow its local alert card. Details opens all workspaces. |
+| **Map + alert** | Open the quiet monitoring window and follow its local alert card. Additional workspaces and map layers are available from Details. |
 | **Station array** | Compare original station components at a common UTC cursor and open channels from their map locations. |
 | **Map** | Inspect published fields in their original grids, select station observations, and use offline geographic context. |
 | **Stations** | Read station motion, processing health and development detections, with explicit missing-data reasons. |

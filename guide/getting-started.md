@@ -17,8 +17,7 @@ inspect changing products and replay controls before preparing a dataset.
   Rust components and dependencies and take longer than later launches.
 
 ShakeMon is the working app name. The executables are still `eewd` (the service),
-`eew-console` (the window) and `eewctl` (command-line tools). The current window
-title may still say **EEW Console**.
+`eew-console` (the window) and `eewctl` (command-line tools).
 
 ## Start the service and open the app
 
@@ -38,28 +37,28 @@ The default service supplies a bundled, project-authored replay scenario. The
 app connects over a local named pipe on Windows or a Unix-domain socket on
 Unix. This demo does not contact a waveform provider.
 
-## Take a first look
+## Choose your starting layout
 
-1. Check the **mode** and **connection state** at the top of the app. The demo is
-   authored data, not an earthquake happening now.
-2. Use **Play**, **Pause**, stepping and the replay slider to explore the scenario.
-3. Visit **Map** and **Products** to inspect values and their revisions. Open
-   **Lineage** when you want to trace where a result came from.
-4. Press **F1** for the current keyboard shortcuts.
+For a map and local alerts, choose **Use map + alert now**. ShakeMon opens on that same map every time. The card’s **Details** button lets you check the connection, see which data source is running, or try **Preview alert card** without leaving the map. **End test** closes the example.
 
-Some views need a verified historical session. In particular, the authored demo
-is not a general waveform corpus: an empty Waveforms view does not mean a live
-feed has failed. Follow [historical replay](historical-replay.md) to open your own
-permitted data.
+For a more detailed workspace, choose a layout, then **Continue** and **Save and open**.
 
-> [!IMPORTANT]
-> ShakeMon does not issue earthquake warnings. Apparent arrival times, motion
-> values and policy previews in development modes are not safety advice.
+- **Station explorer** starts with the **Station array**. Compare components from several stations on the same time axis.
+- **Network monitor** starts with the analysis **Map** and linked station traces. Traces sit beside a wide map and below a narrower one.
+- Either layout lets you choose a different starting workspace. For example, someone who spends most of their time reviewing waveforms can open directly to **Waveforms**.
+
+You can always visit a different workspace. On the personal map, open **Details → Workspaces and map layers**. In a detailed view, use **Map + alert** to return. To change what opens next time, use **Details → Startup layout…** on the watch map or **Tools → Startup layout…** elsewhere.
+
+The demo identifies itself as **Authored demo**. **Alert status unavailable** means ShakeMon lacks current local alert state. Experimental alerts and display tests appear inside the window. External warning delivery and protective actions are disabled. Keep official earthquake alerts enabled where available.
+
+The authored demo illustrates changing products and replay controls. To see real station traces, open a permitted recording that includes waveforms. See [historical replay](historical-replay.md).
 
 ## Stop and reconnect
 
 Closing the console leaves the background service running. Reopen the console
-to reconnect. When you are done, press **Ctrl+C** in the service terminal.
+to reconnect. Your startup layout is saved separately from the data session. Set
+`SHAKEMON_CONFIG_DIR` to choose a different local directory for layout preferences.
+When you are done, press **Ctrl+C** in the service terminal.
 
 The default site registry is session-only. Use the explicit private registry
 and checkpoint options in [local service and recovery](reference/local-service.md)

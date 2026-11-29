@@ -896,9 +896,28 @@ pub(super) fn show(console: &mut Console, ui: &mut Ui, now: Instant) {
         }
     });
     ui.separator();
-    if stations.is_empty() {
-        ui.label("No station inventory received.");
-        return;
+    if stations.iter().all(|station| station.channels.is_empty()) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(if stations.is_empty() {
+                "No station inventory received."
+            } else {
+                "This session has no waveform channels."
+            });
+            if console.backend.can_open_replay()
+                && ui
+                    .add_enabled(
+                        !console.requests.opening_session(),
+                        egui::Button::new("Open recording…"),
+                    )
+                    .clicked()
+            {
+                console.operator.open_recording = true;
+            }
+        });
+        if stations.is_empty() {
+            console.array.ready = console.backend.connection.is_current();
+            return;
+        }
     }
     let visible = &stations[console.array.page..(console.array.page + n).min(stations.len())];
     let window = window(console, now);
@@ -1502,9 +1521,8 @@ pub(super) fn station_sample_time(
     if !p.is_live_shadow() {
         return replay;
     }
-    p.development_station_health()?
-        .channels
-        .iter()
+    p.live_station_healths()
+        .flat_map(|health| &health.channels)
         .filter(|ch| station.channels.contains(&ch.canonical_source))
         .filter_map(|ch| {
             newest_recorded_sample(
@@ -1664,6 +1682,42 @@ mod tests {
             Some((12_000_000_000, 42_000_000_000))
         );
         assert_eq!(array.live_window_repaint_after(&secondary, wake), None);
+
+        // A professional dock and station marks must also work with a regional
+        // roster alone. Original samples belong to the selected instrument.
+        let mut waveform = exact();
+        waveform.canonical_source = "FDSN:XF_DIF02_00_H_H_Z".to_owned();
+        let sample_end = waveform.returned_end_exclusive_unix_nanos;
+        roster.payload = serde_json::to_value(Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![primary, station("DIF02", sample_end)?],
+        })?;
+        let mut viewport = legacy;
+        viewport.product_id = OpaqueId::new("waveform", "viewport.secondary")?;
+        viewport.product_kind = eew_protocol::ProductKind::WaveformViewport;
+        viewport.payload_schema_version = waveform.schema_version.clone();
+        viewport.payload = serde_json::to_value(waveform)?;
+        let backend = crate::client::BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            products: vec![roster, viewport].into(),
+            ..Default::default()
+        };
+        let projected = Projected::from_backend(&backend, now);
+        assert!(projected.development_station_health().is_none());
+        let instruments = stations(&projected, None);
+        let first = instruments
+            .iter()
+            .find(|s| s.key.contains("DIF01"))
+            .ok_or("first station")?;
+        let second = instruments
+            .iter()
+            .find(|s| s.key.contains("DIF02"))
+            .ok_or("second station")?;
+        assert_eq!(station_sample_time(first, &projected, None), None);
+        assert_eq!(
+            station_sample_time(second, &projected, None),
+            Some(sample_end - 1)
+        );
         Ok(())
     }
 

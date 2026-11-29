@@ -9,6 +9,8 @@ use eew_viz::{
 use egui::{RichText, Ui};
 use theme::{paint, section};
 
+pub(super) const SIDE_DOCK_MIN_WIDTH: f32 = 900.;
+
 fn map_mark_row(ui: &mut Ui, label: &str, draw: impl FnOnce(&egui::Painter, egui::Pos2)) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(28., 23.), egui::Sense::hover());
@@ -380,15 +382,15 @@ impl Console {
                 .show_inside(ui, |ui| review.legend(ui));
         }
         if self.operator.linked_dock && ui.available_height() >= 280.0 {
-            let beside = self.operator.dock_beside && ui.available_width() >= 600.;
+            let beside = self.operator.dock_beside && ui.available_width() >= SIDE_DOCK_MIN_WIDTH;
             let frame = egui::Frame::NONE
                 .fill(paint(neutral::SURFACE_1))
                 .inner_margin(egui::Margin::symmetric(10, 4));
             let contents = |ui: &mut Ui| {
                 if self.projected.session_channels().is_empty()
-                    && self.projected.development_station_health().is_none()
+                    && self.projected.live_station_healths().next().is_none()
                 {
-                    self.station_strip(ui);
+                    self.station_strip(ui, beside);
                 } else {
                     crate::station_array::dock(self, ui, beside);
                 }
@@ -414,25 +416,36 @@ impl Console {
             .show_inside(ui, |ui| self.map(ui));
     }
 
-    fn station_strip(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.strong("Station observations");
-            ui.label(self.projected.observation_count().to_string());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Open Stations").clicked() {
-                    self.view = View::Stations;
-                }
-            });
+    fn station_strip(&mut self, ui: &mut Ui, beside: bool) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "Observations · {}",
+                self.projected.observation_count()
+            ));
+            if ui.small_button("Open Stations").clicked() {
+                self.view = View::Stations;
+            }
         });
         if self.projected.observation_count() == 0 {
             theme::note(ui, "No station observations in this view.");
             return;
         }
-        egui::ScrollArea::horizontal()
-            .id_salt("map_station_strip")
+        let (scroll, layout) = if beside {
+            (
+                egui::ScrollArea::vertical(),
+                egui::Layout::top_down_justified(egui::Align::Min),
+            )
+        } else {
+            (
+                egui::ScrollArea::horizontal(),
+                egui::Layout::left_to_right(egui::Align::Min),
+            )
+        };
+        scroll
+            .id_salt(("map station observations", beside))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.with_layout(layout, |ui| {
                     for station in self.projected.stations() {
                         let selected = self.selected_station_observation.as_deref()
                             == Some(station.observation_id.as_str());
@@ -701,7 +714,12 @@ fn observation_button(
     selected: bool,
     identity: &str,
 ) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(164.0, 56.0), egui::Sense::click());
+    let width = if ui.layout().is_vertical() {
+        ui.available_width()
+    } else {
+        164.0
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
@@ -757,6 +775,57 @@ mod tests {
     use eew_products::arrival::Phase;
     use eew_protocol::{Lifecycle, OpaqueId};
     use std::time::Instant;
+
+    #[test]
+    fn authored_starting_workspaces_reveal_recordings_and_stack_observations_in_a_side_dock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let mut console = Console::new(
+            &egui::Context::default(),
+            root.path()
+                .join("onboarding.sock")
+                .to_string_lossy()
+                .into_owned(),
+            false,
+        );
+        console.backend = std::sync::Arc::new(crate::client::BackendView {
+            connection: crate::client::Connection::Compatible,
+            replay_open_supported: true,
+            mode: Some(eew_protocol::BackendMode::OfflineDemo),
+            ..Default::default()
+        });
+        console.projected = crate::projection::Projected::from_envelopes(
+            &crate::projection::bundled_envelopes_for_tests(6_000_000_000),
+        );
+        let tree = crate::a11y::tree_of(|ui| {
+            crate::station_array::show(&mut console, ui, Instant::now());
+        });
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Open recording…"))
+        );
+        let tree = crate::a11y::tree_of(|ui| {
+            ui.set_width(220.);
+            console.station_strip(ui, true);
+        });
+        let mut rects: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| {
+                n.role() == accesskit::Role::Button
+                    && n.label().is_some_and(|label| label.starts_with("SYN"))
+            })
+            .filter_map(|(_, n)| n.bounds())
+            .collect();
+        assert!(rects.len() >= 2);
+        rects.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+        for pair in rects.windows(2) {
+            assert!(pair[0].y1 <= pair[1].y0);
+            assert!((pair[0].x0 - pair[1].x0).abs() < 0.1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn events_field_inspection_replaces_held_station_and_withholds_withdrawn_values()

@@ -6,7 +6,9 @@ Think of the console as a way to inspect what the background service knows at a
 particular point in a replay or development run. The service owns the data and
 clock; the window presents them.
 
-The window opens on **Map + alert**. A single card gives the local alert state, the operating mode and, when available, its data time. Open **Details** to enter a workspace, show station traces, add published shaking and event layers, or open a recording. The **Map + alert** command in every workspace takes you back.
+The personal layout opens on **Map + alert**. A single card gives the local alert state and operating mode. Open **Details** to check the connection or preview the alert card. Expand **Workspaces and map layers** for the workspace directory, station traces, published shaking layers and recordings. Every expanded workspace has a **Map + alert** command.
+
+**Station explorer** opens on synchronized station traces. **Network monitor** opens on the analysis map with linked traces. Change what opens next time in **Details → Startup layout…** on the watch map or **Tools → Startup layout…** elsewhere. See [first-run setup](getting-started.md#choose-your-starting-layout).
 
 ## Start with the mode and health
 

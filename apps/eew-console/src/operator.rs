@@ -53,7 +53,8 @@ pub(super) struct Workspace {
     hover: Option<(String, Instant)>,
     scope: (Option<String>, Option<String>, Option<String>),
     pub withdrawal: Option<String>,
-    card_rect: Option<Rect>,
+    pub(super) card_rect: Option<Rect>,
+    monitor_test: bool,
     pub linked_dock: bool,
     pub dock_beside: bool,
     pub diagnostics: bool,
@@ -64,7 +65,17 @@ pub(super) struct Workspace {
     pub capture_alert_update: bool,
 }
 impl Workspace {
+    pub(super) fn apply_startup_layout(&mut self, layout: crate::setup::StartupLayout) {
+        use crate::setup::TraceDock;
+        self.dismiss();
+        self.watch_stations = false;
+        self.watch_science = false;
+        self.private_sites = false;
+        self.linked_dock = layout.home == View::Map && layout.dock != TraceDock::Closed;
+        self.dock_beside = layout.dock == TraceDock::Beside;
+    }
     pub(super) fn dismiss(&mut self) {
+        self.monitor_test = false;
         self.details = false;
         self.station = None;
         self.hover = None;
@@ -73,7 +84,7 @@ impl Workspace {
 pub(super) fn home_bounds() -> Result<GeographicBounds, eew_viz::camera::CameraError> {
     GeographicBounds::new(33.62, 34.13, -118.73, -118.03)
 }
-fn mode(mode: Option<BackendMode>) -> &'static str {
+pub(super) fn mode(mode: Option<BackendMode>) -> &'static str {
     match mode {
         Some(BackendMode::ArchiveReplay) => "Historical replay",
         Some(BackendMode::OfflineDemo) => "Authored demo",
@@ -304,7 +315,7 @@ fn legacy_terminal(backend: &BackendView) -> Option<&ProductEnvelope> {
         })
 }
 
-fn alert_face(
+pub(super) fn alert_face(
     ui: &mut Ui,
     width: f32,
     scope: &str,
@@ -574,6 +585,10 @@ impl Console {
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.menu_button("Tools", |ui| {
+                            if ui.button("Startup layout…").clicked() {
+                                self.setup.open();
+                                ui.close();
+                            }
                             if ui.button("Connection and alerts").clicked() {
                                 self.system_visible = true;
                                 ui.close();
@@ -645,6 +660,9 @@ impl Console {
     }
     pub(super) fn watch_card(&mut self, ctx: &egui::Context, stale: bool) {
         let (title, detail, level) = self.alert_state(stale);
+        if level.is_some() {
+            self.setup.defer_for_active_alert();
+        }
         let shareable = self
             .screenshot
             .as_ref()
@@ -670,7 +688,9 @@ impl Console {
                     level,
                     (!shareable).then_some(action),
                 ) {
+                    self.setup.close();
                     self.operator.details = !self.operator.details;
+                    self.operator.monitor_test = false;
                 }
             });
         self.operator.card_rect = Some(area.response.rect);
@@ -707,45 +727,22 @@ impl Console {
                         egui::ScrollArea::vertical()
                             .max_height((pos.y - viewport.top() - 14.).max(80.))
                             .show(ui, |ui| {
-                                ui.strong("Workspaces");
-                                let before = self.view;
-                                views::destinations(ui, &mut self.view);
-                                if before != self.view {
-                                    self.operator.details = false;
-                                    self.operator.station = None;
+                                if self.setup.current().profile == crate::setup::Profile::Personal {
+                                    self.personal_monitor_details(ui);
+                                    ui.separator();
+                                    egui::CollapsingHeader::new("Workspaces and map layers")
+                                        .id_salt("optional watch tools")
+                                        .show(ui, |ui| self.watch_tools(ui));
+                                } else {
+                                    self.watch_tools(ui);
                                 }
                                 ui.separator();
-                                if let Some(reason) = journal_pressure(&self.projected) {
-                                    theme::chip(ui, reason, theme::Tone::Warn);
+                                if ui.button("Startup layout…").clicked() {
+                                    self.operator.dismiss();
+                                    self.setup.open();
                                 }
-                                ui.strong("Watch map");
-                                ui.checkbox(
-                                    &mut self.operator.watch_stations,
-                                    "Stations and traces",
-                                );
-                                ui.checkbox(
-                                    &mut self.operator.watch_science,
-                                    "Published event and shaking layers",
-                                );
-                                ui.checkbox(&mut self.operator.dark, "Night palette");
-                                if self.operator.watch_science && self.has_scalar_data() {
-                                    self.choose_measure(ui);
-                                    self.field_key(ui);
-                                }
-                                if ui
-                                    .add_enabled(
-                                        self.backend.can_open_replay()
-                                            && !self.requests.opening_session(),
-                                        egui::Button::new("Open recording…"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.operator.open_recording = true;
-                                    self.operator.details = false;
-                                }
-                                if ui.button("Connection and alerts").clicked() {
-                                    self.system_visible = true;
-                                    self.operator.details = false;
+                                if let Some(message) = self.setup.notice() {
+                                    ui.small(message);
                                 }
                             });
                     });
@@ -758,6 +755,80 @@ impl Console {
             }) {
                 self.operator.details = false;
             }
+        }
+    }
+
+    fn personal_monitor_details(&mut self, ui: &mut Ui) {
+        ui.strong("Alert monitor");
+        crate::setup::service_facts(
+            ui,
+            mode(self.backend.mode),
+            self.backend.connection.description(),
+        );
+        if !self.projected.decision_views().is_empty() {
+            egui::CollapsingHeader::new("Recorded decision details").show(ui, |ui| {
+                views::decision_details(ui, &self.projected, None);
+            });
+        }
+        for alert in &self.presentations {
+            ui.push_id(&alert.id, |ui| {
+                ui.separator();
+                ui.strong(&alert.headline);
+                ui.small(format!(
+                    "{} · revision {} · {}",
+                    alert.level.label(),
+                    alert.revision.get(),
+                    alert.producer.component
+                ));
+                if alert.feed_stale {
+                    ui.weak("Last observed");
+                }
+                if self.alerts.is_acknowledged(&alert.id) {
+                    ui.weak("Acknowledged on this device");
+                } else if ui.small_button("Acknowledge on this device").clicked() {
+                    self.alerts.acknowledge(&alert.id);
+                }
+            });
+        }
+        crate::setup::display_test(ui, &mut self.operator.monitor_test);
+    }
+
+    fn watch_tools(&mut self, ui: &mut Ui) {
+        ui.strong("Workspaces");
+        let before = self.view;
+        views::destinations(ui, &mut self.view);
+        if before != self.view {
+            self.operator.details = false;
+            self.operator.station = None;
+        }
+        ui.separator();
+        if let Some(reason) = journal_pressure(&self.projected) {
+            theme::chip(ui, reason, theme::Tone::Warn);
+        }
+        ui.strong("Watch map");
+        ui.checkbox(&mut self.operator.watch_stations, "Stations and traces");
+        ui.checkbox(
+            &mut self.operator.watch_science,
+            "Published event and shaking layers",
+        );
+        ui.checkbox(&mut self.operator.dark, "Night palette");
+        if self.operator.watch_science && self.has_scalar_data() {
+            self.choose_measure(ui);
+            self.field_key(ui);
+        }
+        if ui
+            .add_enabled(
+                self.backend.can_open_replay() && !self.requests.opening_session(),
+                egui::Button::new("Open recording…"),
+            )
+            .clicked()
+        {
+            self.operator.open_recording = true;
+            self.operator.details = false;
+        }
+        if ui.button("Connection and alerts").clicked() {
+            self.system_visible = true;
+            self.operator.details = false;
         }
     }
 

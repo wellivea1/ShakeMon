@@ -2,13 +2,31 @@
 
 ![ShakeMon vector wordmark](../assets/brand/wordmark.svg)
 
-The reference client opens on **Map + alert**. Geography occupies the client area. A single card at the lower left identifies the operating mode, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. A current service with no active decision reads **No active alert**. The card preserves the experimental scope in fullscreen.
+On first launch, geography fills the client area. One card at the lower left identifies the source, the connection or alert state, and the **Details** command. A disconnected service reads **Alert status unavailable**. A current service with no active decision reads **No active alert**.
+
+## First launch and startup layout
+
+The setup sheet opens over the real map, at the upper right. A personal user can choose **Use map + alert now** and finish in one click. For a different layout, select a row, choose **Continue**, review the arrangement and choose **Save and open**.
+
+![Native first launch at 640 × 420. The three starting layouts sit above the separate alert card.](images/first-launch.png)
+
+| Starting layout | What opens | How to find more |
+| --- | --- | --- |
+| **Map + alert** · Personal | A full-window map with one alert card at the lower left. The command strip, station marks, trace dock and inspectors start closed. | **Details** shows the local service, data source, in-app output and any local presentations. The user can preview the card here. **Workspaces and map layers** reveals station traces, science layers, recordings and the full directory. |
+| **Station explorer** · Citizen scientist | **Station array** gives synchronized traces most of the width. The station list sits to the left on wide windows. Narrow windows give the available space to traces. | Change the time window or component in the array, choose a station, or follow a channel into **Waveforms**. A session without waveform channels offers **Open recording…** when the service accepts recordings. |
+| **Network monitor** · Professional | The analysis **Map** opens with linked station traces. With at least 900 logical points of map-pane width the trace dock sits beside the map. It moves below on narrower maps and yields to the map when the pane is too short. | Inspect a station, open an original field from **Events**, or use the workspace chooser. When a source publishes observations alone, the dock lists those readings. Open the property inspector when its detail is needed. |
+
+The two analytical layouts let the user choose any workspace as home, including **Map + alert**. Choosing **Map** also exposes the starting trace-dock placement. A layout diagram on the review step follows those choices. The service connection and data source shown below it come from the running client. A personal display test is explicitly labelled and ends in place.
+
+On small windows the body scrolls between the fixed title and actions, above the alert card. An active local alert dismisses an untouched first-run sheet. **Close** and **Esc** discard the draft. On later launches the app opens the saved home directly. Visiting another workspace is temporary. In the map card use **Details → Startup layout…** to change the choice. Expanded workspaces provide the same command under **Tools**.
+
+The startup preference belongs to the local OS user. It contains the selected layout, workspace and dock placement. Alert policy, delivery, provider connections and scientific configuration remain service responsibilities.
 
 ## Workspace model
 
 | Workspace | Primary task | Interaction |
 | --- | --- | --- |
-| Map + alert | Watch geography and local alert state | Details opens the workspace directory and optional map layers. Closing Details restores the map. |
+| Map + alert | Watch geography and local alert state | Details reveals local status, optional workspaces and map layers. Closing Details restores the map. |
 | Map | Inspect geographic evidence | Pan the canvas, zoom at the pointer, or fit published geography. Inspect a native cell, a reported station, or an explicitly selected site. |
 | Station array | Compare station components | Select an instrument in the resizable station list. Read up to three station columns against one time window. The component selector and time window apply to the visible columns together. |
 | Waveforms | Inspect individual raw traces and phase evidence | Select a channel, inspect its returned range and units, and follow the shared replay cursor. Live input uses its retained sample window and separate receipt status. |

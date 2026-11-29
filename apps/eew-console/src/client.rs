@@ -96,6 +96,18 @@ impl Connection {
         matches!(self, Self::Compatible)
     }
 
+    pub(crate) const fn description(&self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting",
+            Self::Compatible => "Connected",
+            Self::CatchingUp => "Catching up",
+            Self::Resnapshotting => "Refreshing data",
+            Self::Disconnected { .. } => "Disconnected",
+            Self::Incompatible { .. } => "Incompatible service",
+            Self::BackendFailed { .. } => "Service unavailable",
+        }
+    }
+
     /// A short label for the status strip.
     #[must_use]
     pub const fn label(&self) -> &'static str {
