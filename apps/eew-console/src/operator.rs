@@ -222,8 +222,8 @@ fn summary(
             {
                 return Summary::unavailable("See recorded decision details");
             }
-            // Within one admitted owner, show its newest active identity. If
-            // none are active, the latest terminal record names its own state.
+            // Within one admitted owner, show its newest recorded active identity.
+            // If none are active, the latest terminal record names its own state.
             if let Some(record) = owner.records.iter().max_by_key(|record| {
                 (
                     !record.state.is_terminal(),
@@ -232,14 +232,15 @@ fn summary(
                 )
             }) {
                 return Summary {
-                    title: format!("{:?} decision record", record.state).into(),
+                    title: format!("Recorded decision · {:?}", record.state).into(),
                     detail: format!(
-                        "Revision {} · recorded expiry {} ns",
+                        "Revision {} · current alert status unknown · recorded expiry {} ns",
                         record.identity.revision,
                         record.expires_at_monotonic.nanos(),
                     )
                     .into(),
-                    attention: !record.state.is_terminal(),
+                    // A recorded checkpoint does not establish a current site lease.
+                    attention: false,
                     repaint_after: None,
                 };
             }
@@ -1656,16 +1657,16 @@ mod tests {
         let record = &projected.decision_views()[0].records[0];
         let now = backend.publication_received_at;
         let card = summary(&backend, &projected, &[], None, false, None, now);
-        assert_eq!(card.title, "Active decision record");
+        assert_eq!(card.title, "Recorded decision · Active");
         assert_eq!(
             card.detail,
             format!(
-                "Revision {} · recorded expiry {} ns",
+                "Revision {} · current alert status unknown · recorded expiry {} ns",
                 record.identity.revision,
                 record.expires_at_monotonic.nanos()
             )
         );
-        assert!(card.attention);
+        assert!(!card.attention);
         assert_eq!(
             summary(&backend, &projected, &[], None, true, None, now).detail,
             "Decision data omitted from shareable capture"
@@ -1689,6 +1690,75 @@ mod tests {
             summary(&backend, &projected, &[], None, false, None, now).title,
             "Alert status unavailable"
         );
+    }
+
+    #[test]
+    fn recorded_regional_updates_and_terminal_states_never_request_alert_attention()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_core::DecisionAction;
+        use eew_domain::MonotonicTimestamp;
+
+        let root = tempfile::tempdir()?;
+        let updated = projection::amended_regional_envelopes_for_tests(DecisionAction::Update);
+        let cancelled = projection::amended_regional_envelopes_for_tests(DecisionAction::Cancel);
+        let expired = projection::expired_decision_envelopes_for_tests(Some("upstream_closed"));
+        let observed_at = updated[0].effective_utc;
+        let mut backend = BackendView {
+            connection: Connection::Compatible,
+            mode: Some(BackendMode::LiveShadow),
+            clock: Some(ClockState {
+                state: ClockRunState::Paused,
+                observed_at_utc: observed_at,
+                data_time_utc: None,
+                replay_position_ns: None,
+                clock_uncertainty_ns: 0,
+                rate: Rate::ORIGINAL,
+            }),
+            // A fresh IPC heartbeat comes from the relay's own clock.
+            latest_publication_monotonic: Some(MonotonicTimestamp::from_nanos(9_000_000_000)),
+            products: updated.into(),
+            ..Default::default()
+        };
+        let check_recorded = |backend: &BackendView, state: &str, action: DecisionAction| {
+            let projected = Projected::from_envelopes(&backend.products);
+            let record = &projected.decision_views()[0].records[0];
+            assert_eq!(record.action, action);
+            assert_eq!(record.identity.revision, 2);
+            let now = backend.publication_received_at;
+            let card = summary(backend, &projected, &[], None, false, None, now);
+            assert_eq!(card.title, format!("Recorded decision · {state}"));
+            assert!(!card.attention);
+            let text = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
+            assert!(text.contains(&*card.title), "{text}");
+            assert!(
+                text.contains("Revision 2 · current alert status unknown"),
+                "{text}"
+            );
+            assert!(text.contains("Details"), "{text}");
+        };
+        check_recorded(&backend, "Active", DecisionAction::Update);
+
+        backend.connection = Connection::Disconnected {
+            since: backend.publication_received_at,
+        };
+        let disconnected = watch_card_text(root.path(), backend.clone(), None, Duration::ZERO);
+        assert!(
+            disconnected.contains("Alert status unavailable"),
+            "{disconnected}"
+        );
+        assert!(
+            !disconnected.contains("Recorded decision"),
+            "{disconnected}"
+        );
+
+        backend.connection = Connection::Compatible;
+        backend.publication_received_at += Duration::from_secs(10);
+        check_recorded(&backend, "Active", DecisionAction::Update);
+        backend.products = cancelled.into();
+        check_recorded(&backend, "Cancelled", DecisionAction::Cancel);
+        backend.products = expired.into();
+        check_recorded(&backend, "Expired", DecisionAction::Expire);
+        Ok(())
     }
 
     #[test]

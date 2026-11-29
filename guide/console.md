@@ -14,7 +14,8 @@ The personal view is a map and one card at the lower left. Read the source line 
 | **Insufficient input** | The monitored live routes have no current verified waveform receipts. |
 | **Policy unavailable** | The current view has no applicable site assessment. Check the reason below the headline. |
 | **Site evaluated below threshold** | A recorded development policy evaluated the selected site and stayed below its issue threshold at the displayed replay time. |
-| **Local decision preview** or a decision record with a revision | The service supplied a development presentation or an admitted decision record. Check the state and revision in Details. A cancellation or expiry ends that decision. A recorded expiry uses the producer's clock. |
+| **Local decision preview** | The service supplied a development presentation. Check its revision in Details. |
+| **Recorded decision** | The card shows the last recorded state and revision. Current alert status is unknown. The recorded expiry uses the producer's clock. Open Details to inspect the decision. |
 | **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
 | **Display test · local example** | You chose **Details → Preview alert card**. **End test** closes the example. The current card remains visible. |
 
