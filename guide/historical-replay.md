@@ -98,7 +98,7 @@ routes by network and station, so multiple channel or location choices sharing
 that pair are reported as collisions. Select a shared single-channel roster
 explicitly before a matched run. This inspection uses historical sample UTC.
 Actual archived receiver admission, availability clocks and scientific outcomes
-require a separately recorded matched execution.
+require a separately recorded matched execution. Compare the receipt, decision and display boundaries separately when testing the map and its alert card. [GlobalQuake comparison and acceptance](operator-parity.md)
 
 ### External phase references
 
@@ -166,6 +166,23 @@ The detection summary reports the selected profile and pipeline hash. The
 historical descriptor continues to pin the original waveform and metadata
 bytes. This replay provides modeled sample-clock availability and unselected
 scientific products.
+
+### Explicit RPV phase-slope experiment
+
+For the registered CI.RPV..HH{E,N,Z} velocity triplet, set
+`"station_processing": "rpv_phase_slope_development"` on a schema-6
+historical-scientific descriptor. Include the original waveform files,
+EarthScope StationXML and complete expected-stream registry with their existing
+hashes, channel epochs and timing basis. Set `"station_motion_development": {}`
+for finite-window PGV and converted PGA. The service checks the exact registered
+response and epoch on each component before correction. A descriptor selecting
+another triplet is refused. Missing or incompatible physical support withholds
+the derived values.
+
+The selection is experimental and available only in historical replay. It uses
+the historical sample clock, an unselected detector and the existing response
+acceptance limits and motion lease. Warning capability is disabled. Omit
+`station_processing` to use legacy processing.
 
 ### Long original records
 

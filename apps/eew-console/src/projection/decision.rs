@@ -3,6 +3,9 @@
 use eew_backend::decision::{DecisionLifecycleRecord, DecisionView, is_regional_clock_recovery};
 use eew_protocol::{BackendMode, Lifecycle, ProductEnvelope};
 
+#[cfg(test)]
+use eew_core::DecisionAction;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegionalDecisionEnd {
     UpstreamClosed,
@@ -53,12 +56,17 @@ pub(super) fn project(envelope: &ProductEnvelope) -> Result<DecisionProjection, 
 
 #[cfg(test)]
 pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
-    decision_envelopes_for_tests(final_reason, false)
+    decision_envelopes_for_tests(final_reason, false, None)
 }
 
 #[cfg(test)]
 pub(crate) fn expired_envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
-    decision_envelopes_for_tests(final_reason, true)
+    decision_envelopes_for_tests(final_reason, true, None)
+}
+
+#[cfg(test)]
+pub(crate) fn amended_regional_envelopes_for_tests(action: DecisionAction) -> Vec<ProductEnvelope> {
+    decision_envelopes_for_tests(None, false, Some(action))
 }
 
 #[cfg(test)]
@@ -76,7 +84,11 @@ async fn wait_for_commit(manager: &mut eew_backend::decision::BackendDecision) {
 }
 
 #[cfg(test)]
-fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec<ProductEnvelope> {
+fn decision_envelopes_for_tests(
+    final_reason: Option<&str>,
+    expire: bool,
+    amendment: Option<DecisionAction>,
+) -> Vec<ProductEnvelope> {
     use eew_backend::decision::{
         BackendDecision, BackendDecisionSettings, REGIONAL_CLOCK_RECOVERY_LINEAGE,
         REGIONAL_CLOCK_RECOVERY_REASON,
@@ -104,8 +116,9 @@ fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec
             ServerReceiptTimestamp::new(now.utc()),
             MonotonicTimestamp::from_nanos(10),
         ));
+        let regional = final_reason.is_some() || amendment.is_some();
         let settings = BackendDecisionSettings {
-            evidence_class: if final_reason.is_some() {
+            evidence_class: if regional {
                 EvidenceClass::ComponentOnly
             } else {
                 EvidenceClass::SyntheticFaultInjection
@@ -130,24 +143,43 @@ fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec
         )
         .expect("owner");
         if final_reason.is_none() || expire {
+            let mut draft = DecisionDraft {
+                basis: DecisionBasis {
+                    policy_sha256: digest(5),
+                    evaluation_sha256: digest(6),
+                    policy_class: DecisionPolicyClass::Human,
+                    targets: vec![DecisionTargetRef {
+                        identity_sha256: digest(7),
+                        snapshot_sha256: digest(8),
+                    }],
+                    evidence_refs: vec![digest(9)],
+                    event_refs: vec![],
+                },
+                level: 2,
+                lease: DurationNanos::from_nanos(1000),
+            };
             manager
-                .submit(DecisionLifecycleCommand::Issue(DecisionDraft {
-                    basis: DecisionBasis {
-                        policy_sha256: digest(5),
-                        evaluation_sha256: digest(6),
-                        policy_class: DecisionPolicyClass::Human,
-                        targets: vec![DecisionTargetRef {
-                            identity_sha256: digest(7),
-                            snapshot_sha256: digest(8),
-                        }],
-                        evidence_refs: vec![digest(9)],
-                        event_refs: vec![],
-                    },
-                    level: 2,
-                    lease: DurationNanos::from_nanos(1000),
-                }))
+                .submit(DecisionLifecycleCommand::Issue(draft.clone()))
                 .expect("issue");
             wait_for_commit(&mut manager).await;
+            if let Some(action) = amendment {
+                let expected = manager.records().next().expect("issued decision").identity;
+                draft.basis.evaluation_sha256 = digest(11);
+                let command = if action == DecisionAction::Cancel {
+                    DecisionLifecycleCommand::Cancel {
+                        expected,
+                        basis: draft.basis,
+                    }
+                } else {
+                    DecisionLifecycleCommand::Revise {
+                        expected,
+                        action,
+                        draft,
+                    }
+                };
+                manager.submit(command).expect("amend");
+                wait_for_commit(&mut manager).await;
+            }
         }
         let producer = ProducerIdentity {
             component: "eew-backend".to_owned(),
@@ -160,7 +192,7 @@ fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec
             },
             configuration_sha256: Sha256Hex::from_content_hash(digest(4)),
         };
-        if let Some(reason) = final_reason {
+        if regional {
             if expire {
                 clock
                     .advance(DurationNanos::from_nanos(1000))
@@ -178,12 +210,16 @@ fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec
                 product_kind: ProductKind::DiagnosticEvent,
                 payload_schema_version: eew_backend::decision::DECISION_VIEW_SCHEMA.to_owned(),
                 revision: Revision::new(2).expect("revision"),
-                lifecycle: Lifecycle::Final,
+                lifecycle: if final_reason.is_some() {
+                    Lifecycle::Final
+                } else {
+                    Lifecycle::Active
+                },
                 created_utc: now,
                 effective_utc: now,
                 expiry_utc: None,
                 producer,
-                lineage: (reason == REGIONAL_CLOCK_RECOVERY_REASON)
+                lineage: (final_reason == Some(REGIONAL_CLOCK_RECOVERY_REASON))
                     .then(|| eew_protocol::LineageReference {
                         kind: eew_protocol::LineageKind::Diagnostic,
                         id: OpaqueId::new("recovery", REGIONAL_CLOCK_RECOVERY_LINEAGE)
@@ -192,7 +228,7 @@ fn decision_envelopes_for_tests(final_reason: Option<&str>, expire: bool) -> Vec
                     })
                     .into_iter()
                     .collect(),
-                status_reason: Some(reason.to_owned()),
+                status_reason: final_reason.map(str::to_owned),
                 canonical_content: None,
                 payload: serde_json::to_value(view).expect("decision view"),
             }];

@@ -43,13 +43,30 @@ products. Add `--screenshot-include-private-sites` to capture a selected site
 or a site tab. The receipt's `monitored_site_data` field identifies the chosen
 scope. Captures with this option may contain exact coordinates and private
 labels. Capture selection leaves the site registry intact.
-Use a watch, map, array, waveforms, stations, events, products, alerts, sites or lineage capture destination. The default is the watch map. To inspect a station preview, use `--screenshot-focus station` and optionally `--screenshot-station` with its network, station, location and instrument family, such as `CI.PDR.--.HH`. On the watch map, `--screenshot-focus details` opens the workspace directory. Use `legend` or `layers` to open the corresponding map inspector, `trace-dock` or `side-dock` on Map for linked traces and night for the dark palette. Use `cursor` in Station array for the local inspection cursor, `station-record` in Stations for the selected instrument, or `alert-update` in Alerts for the isolated display preview. With an already loaded recording, `--screenshot-at-current` captures the current data time. Add `--screenshot-focus navigation` to review that destination's
+Use a watch, map, array, waveforms, stations, events, products, alerts, sites or lineage capture destination. The default is the watch map. To inspect a station preview, use `--screenshot-focus station` and optionally `--screenshot-station` with its network, station, location and instrument family, such as `CI.PDR.--.HH`. On the watch map, `--screenshot-focus details` opens the personal monitoring details when private-site presentation is enabled. Use `legend` or `layers` to open the corresponding map inspector, `trace-dock` or `side-dock` on Map for linked traces and night for the dark palette. Use `cursor` in Station array for the local inspection cursor, `station-record` in Stations for the selected instrument, or `alert-update` in Alerts for the isolated display preview. With an already loaded recording, `--screenshot-at-current` captures the current data time. Add `--screenshot-focus navigation` to review that destination's
 keyboard focus ring in the actual viewport. This requests UI focus, not a
 physical keyboard or assistive-technology qualification.
+Screenshot and frame-report runs use an isolated layout. On the watch map use `--screenshot-focus setup` for the first-launch sheet. The focus values `setup-personal`, `setup-explorer` and `setup-professional` capture its review step.
+
 To inspect actual IPC loss or recovery, use `--screenshot-connection lost` or
 `reconnected` without `--frame-report`, then stop/restart the local backend.
 These wait for an observed disconnect; receipts retain the service/epoch at
 the screenshot request. The same 30-second capture deadline applies.
+
+### Capture one signed live Site arrival reference
+
+Use an explicit local sender pin and private Sites capture to wait for the
+selected site's current numeric P/S reference. This uses the Arrivals tab.
+
+~~~sh
+eew-console --trusted-backend-key PUBLIC_KEY_HEX --screenshot private-site.png --screenshot-view sites --screenshot-site SITE_ID --screenshot-focus site-arrivals --screenshot-include-private-sites
+~~~
+
+The receipt names the original site, reference, and source revisions. It
+requires their visible identity and the authenticated service and stream to stay
+current through renderer readback. A changed, expired, clipped or unavailable
+reference withholds active PNG evidence. The 30-second screenshot deadline
+still applies. This measures renderer readback on an unqualified host clock.
 
 ### Inspect recorded decisions in a renderer readback
 

@@ -9,11 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eew_protocol::{ProductEnvelope, ProductKind};
+use eew_protocol::{BackendMode, ProductEnvelope, ProductKind};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::client::{BackendView, Connection, now_timestamp};
+use crate::{
+    client::{BackendView, Connection, now_timestamp},
+    site_ui::VisibleArrival,
+};
 
 pub(crate) fn argument(name: &str) -> Option<String> {
     let mut args = std::env::args().skip(1);
@@ -26,19 +29,35 @@ pub(crate) fn argument(name: &str) -> Option<String> {
 }
 
 const INCLUDE_PRIVATE_SITES: &str = "--screenshot-include-private-sites";
+const SITE_ARRIVAL_FOCUS: &str = "site-arrivals";
 
 pub(crate) fn include_private_sites(arguments: &[String]) -> Result<bool, &'static str> {
-    let captures = arguments
-        .iter()
-        .position(|argument| argument == "--screenshot")
-        .and_then(|position| arguments.get(position + 1))
-        .is_some_and(|path| !path.starts_with("--"));
+    let option = |name| {
+        arguments
+            .windows(2)
+            .find(|pair| pair[0] == name)
+            .map(|pair| pair[1].as_str())
+    };
+    let captures = option("--screenshot").is_some_and(|path| !path.starts_with("--"));
     let count = arguments
         .iter()
         .filter(|arg| arg.as_str() == INCLUDE_PRIVATE_SITES)
         .count();
     if count > 1 || (count == 1 && !captures) {
         return Err("--screenshot-include-private-sites requires one screenshot output path");
+    }
+    let site_arrival_focus = option("--screenshot-focus") == Some(SITE_ARRIVAL_FOCUS);
+    if site_arrival_focus
+        && (!captures
+            || count == 0
+            || option("--screenshot-view") != Some("sites")
+            || !option("--screenshot-site")
+                .is_some_and(|id| !id.is_empty() && !id.starts_with("--"))
+            || arguments.iter().any(|arg| arg == "--screenshot-connection"))
+    {
+        return Err(
+            "site-arrivals focus requires a private Sites capture and one selected site, without a connection trigger",
+        );
     }
     let expects_private_data = arguments
         .iter()
@@ -107,6 +126,7 @@ pub(crate) struct Capture {
     connection: Option<String>,
     saw_disconnect: bool,
     decision_focus: bool,
+    site_arrival_target: Option<String>,
     shareable_products: Option<ShareableProducts>,
     pending: Option<Request>,
 }
@@ -116,8 +136,9 @@ struct Request {
     viewport: egui::ViewportId,
     token: egui::UserData,
     decision_rows: Option<Vec<Value>>,
+    site_arrival: Option<VisibleArrival>,
     scope_stable: bool,
-    decision_request_clock: Option<Value>,
+    request_clock: Option<Value>,
 }
 
 impl Request {
@@ -138,20 +159,43 @@ impl Request {
     fn observe_frame(&mut self, backend: &BackendView, rows: Option<&[Value]>) {
         // Native wgpu can consume the screenshot command on a later frame.
         // Require the same coherent cut and fully clipped-in rows throughout.
-        self.scope_stable &= self.backend.connection.is_current()
+        self.scope_stable &= self.same_current_peer(backend)
+            && self.backend.sequence == backend.sequence
+            && self.decision_rows.as_deref() == rows;
+    }
+
+    fn observe_site_arrival(&mut self, backend: &BackendView, row: Option<&VisibleArrival>) {
+        self.scope_stable &= self.same_current_peer(backend)
+            && signed_live_site(backend)
+            && self.site_arrival.is_some()
+            && self.site_arrival.as_ref() == row;
+    }
+
+    fn same_current_peer(&self, backend: &BackendView) -> bool {
+        self.backend.connection.is_current()
             && backend.connection.is_current()
             && self.backend.service_instance_id.is_some()
             && self.backend.service_instance_id == backend.service_instance_id
             && self.backend.stream_epoch.is_some()
             && self.backend.stream_epoch == backend.stream_epoch
-            && self.backend.sequence == backend.sequence
             && self.backend.authentication_sha256 == backend.authentication_sha256
-            && self.decision_rows.as_deref() == rows;
     }
+}
+
+fn signed_live_site(backend: &BackendView) -> bool {
+    backend.connection.is_current()
+        && backend.mode == Some(BackendMode::LiveShadow)
+        && backend.authentication_sha256.is_some()
+        && backend.service_instance_id.is_some()
+        && backend.stream_epoch.is_some()
 }
 
 impl Capture {
     pub(crate) fn from_arguments(include_private_sites: bool) -> Option<Self> {
+        let site_arrival_target = (include_private_sites
+            && argument("--screenshot-focus").as_deref() == Some(SITE_ARRIVAL_FOCUS))
+        .then(|| argument("--screenshot-site"))
+        .flatten();
         argument("--screenshot").map(|path| Self {
             path: path.into(),
             started: Instant::now(),
@@ -160,6 +204,7 @@ impl Capture {
             connection: argument("--screenshot-connection"),
             saw_disconnect: false,
             decision_focus: argument("--screenshot-view").as_deref() == Some("decisions"),
+            site_arrival_target,
             shareable_products: (!include_private_sites).then(ShareableProducts::default),
             pending: None,
         })
@@ -180,11 +225,18 @@ impl Capture {
         self.decision_focus
     }
 
+    pub(crate) fn site_arrival_target(&self) -> Option<&str> {
+        self.site_arrival_target.as_deref()
+    }
+
     /// Loss is observed from the real client, never a substituted product view.
     /// A missing field during loss is a valid picture, so only context loading
     /// and the requested connection condition gate these captures.
     pub(crate) fn ready(&mut self, ordinary: bool, context: bool, backend: &BackendView) -> bool {
         self.saw_disconnect |= matches!(backend.connection, Connection::Disconnected { .. });
+        if self.site_arrival_target.is_some() {
+            return signed_live_site(backend);
+        }
         let context = context || self.decision_focus;
         match self.connection.as_deref() {
             None if self.decision_focus => backend.connection.is_current(),
@@ -213,6 +265,7 @@ impl Capture {
         ready: bool,
         backend: &Arc<BackendView>,
         decision_rows: Option<Vec<Value>>,
+        site_arrival: Option<VisibleArrival>,
     ) {
         if ctx.will_discard() {
             return;
@@ -220,12 +273,23 @@ impl Capture {
         let screenshot = self.pending.as_mut().and_then(|request| {
             if self.decision_focus {
                 request.observe_frame(backend, decision_rows.as_deref());
+            } else if self.site_arrival_target.is_some() {
+                request.observe_site_arrival(backend, site_arrival.as_ref());
             }
             ctx.input(|input| input.events.iter().find_map(|event| request.matches(event)))
         });
         if let Some(image) = screenshot {
-            let readback_clock = self.decision_focus.then(|| self.clock_reading());
-            let result = self.write(&image);
+            let readback_clock = (self.decision_focus || self.site_arrival_target.is_some())
+                .then(|| self.clock_reading());
+            let result = if self
+                .pending
+                .as_ref()
+                .is_some_and(|request| request.site_arrival.is_some() && !request.scope_stable)
+            {
+                Err(std::io::Error::other("site arrival changed during renderer readback").into())
+            } else {
+                self.write(&image)
+            };
             let requested = self.pending.as_ref().map(|request| &request.backend);
             let mut receipt = json!({"screenshot": self.path, "size": image.size,
                 "result": result.as_ref().err().map(ToString::to_string),
@@ -249,6 +313,10 @@ impl Capture {
                 let png_digest = result.is_ok().then(|| self.png_digest()).flatten();
                 receipt["decision_observation"] =
                     self.decision_observation(backend, readback_clock.as_ref(), png_digest);
+            } else if self.site_arrival_target.is_some() {
+                let png_digest = result.is_ok().then(|| self.png_digest()).flatten();
+                receipt["site_arrival_observation"] =
+                    self.site_arrival_observation(backend, readback_clock.as_ref(), png_digest);
             }
             let _written = writeln!(std::io::stdout(), "{receipt}");
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -265,6 +333,13 @@ impl Capture {
                     "decision_observation": self.decision_observation(backend, None, None),
                 });
                 let _written = writeln!(std::io::stdout(), "{receipt}");
+            } else if self.site_arrival_target.is_some() {
+                let receipt = json!({
+                    "screenshot": self.path,
+                    "result": "site arrival visibility or renderer readback timed out",
+                    "site_arrival_observation": self.site_arrival_observation(backend, None, None),
+                });
+                let _written = writeln!(std::io::stdout(), "{receipt}");
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
@@ -273,15 +348,22 @@ impl Capture {
             } else {
                 0
             };
-            if self.settled >= 30 && self.pending.is_none() {
+            let matches_site = self.site_arrival_target.as_deref().is_none_or(|target| {
+                site_arrival
+                    .as_ref()
+                    .is_some_and(|row| row.site_id.as_str() == target)
+            });
+            if self.settled >= 30 && self.pending.is_none() && matches_site {
                 let token = egui::UserData::new(());
                 self.pending = Some(Request {
                     backend: Arc::clone(backend),
                     viewport: ctx.viewport_id(),
                     token: token.clone(),
                     decision_rows,
+                    site_arrival,
                     scope_stable: true,
-                    decision_request_clock: self.decision_focus.then(|| self.clock_reading()),
+                    request_clock: (self.decision_focus || self.site_arrival_target.is_some())
+                        .then(|| self.clock_reading()),
                 });
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(token));
             }
@@ -330,9 +412,39 @@ impl Capture {
             "unavailable_reason": unavailable,
             "rows": if unavailable.is_none() { rows } else { &[] },
             "png_sha256": png_digest,
-            "request_clock": request.and_then(|r| r.decision_request_clock.as_ref()),
+            "request_clock": request.and_then(|r| r.request_clock.as_ref()),
             "readback_clock": readback_clock,
             "latest_local_validation": transport_view.latest_message_transit,
+            "development_sender_sha256": transport_view.authentication_sha256,
+            "display_observation": "unavailable",
+            "display_unavailable_reason": "physical_display_not_instrumented",
+            "warning_capability": false,
+        })
+    }
+
+    fn site_arrival_observation(
+        &self,
+        backend: &BackendView,
+        readback_clock: Option<&Value>,
+        png_digest: Option<String>,
+    ) -> Value {
+        let request = self.pending.as_ref();
+        let unavailable = match request {
+            None => Some("no_current_signed_site_arrival_in_viewport"),
+            Some(_) if readback_clock.is_none() => Some("renderer_readback_unavailable"),
+            Some(request) if !request.scope_stable => Some("site_arrival_changed_during_readback"),
+            Some(_) if png_digest.is_none() => Some("retained_image_unavailable"),
+            Some(_) => None,
+        };
+        let transport_view = request.map_or(backend, |request| request.backend.as_ref());
+        json!({
+            "state": if unavailable.is_none() { "site_arrival_in_renderer_readback" } else { "unavailable" },
+            "unavailable_reason": unavailable,
+            "row": if unavailable.is_none() { request.and_then(|request| request.site_arrival.as_ref()) } else { None },
+            "png_sha256": png_digest,
+            "request_clock": request.and_then(|request| request.request_clock.as_ref()),
+            "readback_clock": readback_clock,
+            "backend_sequence_at_readback": readback_clock.map(|_| backend.sequence),
             "development_sender_sha256": transport_view.authentication_sha256,
             "display_observation": "unavailable",
             "display_unavailable_reason": "physical_display_not_instrumented",
@@ -377,6 +489,7 @@ mod tests {
             connection: Some(condition.to_owned()),
             saw_disconnect: false,
             decision_focus: false,
+            site_arrival_target: None,
             shareable_products: Some(ShareableProducts::default()),
             pending: None,
         }
@@ -404,18 +517,155 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(check(&["--screenshot", "map.png", "--screenshot-site", "site.one"]).is_err());
+        assert!(
+            check(&[
+                "--screenshot",
+                "watch.png",
+                "--screenshot-view",
+                "watch",
+                "--screenshot-site",
+                "site.one"
+            ])
+            .is_err()
+        );
         assert!(check(&["--screenshot", "view.png", "--screenshot-view", "decisions"]).is_err());
         assert_eq!(
             check(&[
                 "--screenshot",
                 "private.png",
+                "--screenshot-view",
+                "watch",
                 "--screenshot-site",
                 "site.one",
                 INCLUDE_PRIVATE_SITES
             ]),
             Ok(true),
         );
+    }
+
+    #[test]
+    fn signed_site_arrival_capture_requires_explicit_private_selection() {
+        let args = [
+            "--screenshot",
+            "review.png",
+            "--screenshot-view",
+            "sites",
+            "--screenshot-site",
+            "site.authored",
+            "--screenshot-focus",
+            SITE_ARRIVAL_FOCUS,
+        ];
+        let mut args = args.map(ToString::to_string).to_vec();
+        assert!(include_private_sites(&args).is_err());
+        args.push(INCLUDE_PRIVATE_SITES.to_owned());
+        assert_eq!(include_private_sites(&args), Ok(true));
+        args[3] = "map".to_owned();
+        assert!(include_private_sites(&args).is_err());
+        args[3] = "sites".to_owned();
+        args[5] = "--other".to_owned();
+        assert!(include_private_sites(&args).is_err());
+    }
+
+    #[test]
+    fn signed_site_arrival_capture_withholds_changed_or_lost_rows() {
+        let mut capture = capture("unused");
+        capture.connection = None;
+        capture.shareable_products = None;
+        capture.site_arrival_target = Some("site.authored".to_owned());
+        let mut backend = BackendView {
+            mode: Some(BackendMode::LiveShadow),
+            connection: Connection::Compatible,
+            service_instance_id: Some("service.authored".to_owned()),
+            stream_epoch: Some("epoch.authored".to_owned()),
+            sequence: 20,
+            ..Default::default()
+        };
+        assert!(!capture.ready(true, true, &backend));
+        backend.authentication_sha256 =
+            Some(eew_protocol::Sha256Hex::parse(&"a".repeat(64)).expect("key pin"));
+        assert!(capture.ready(false, false, &backend));
+
+        let row = VisibleArrival {
+            site_id: eew_protocol::OpaqueId::new("site", "site.authored").expect("site ID"),
+            site_revision: eew_protocol::Revision::FIRST,
+            product_id: eew_protocol::OpaqueId::new("product", "site.arrivals")
+                .expect("product ID"),
+            product_revision: eew_protocol::Revision::FIRST,
+            original_source: eew_products::site_arrival::OriginalParent {
+                product_id: "authored.source".to_owned(),
+                revision: 2,
+                schema: "eew.product.source-revision/3".to_owned(),
+                envelope_sha256: "b".repeat(64),
+                expiry_monotonic: Some(eew_domain::MonotonicTimestamp::from_nanos(500)),
+            },
+            p_sensitivity_s: [2.75, 3.0, 3.25],
+            s_sensitivity_s: [4.0, 4.5, 5.0],
+        };
+        let request = || Request {
+            backend: Arc::new(backend.clone()),
+            viewport: egui::ViewportId::ROOT,
+            token: egui::UserData::new(()),
+            decision_rows: None,
+            site_arrival: Some(row.clone()),
+            scope_stable: true,
+            request_clock: None,
+        };
+        let clock = capture.clock_reading();
+        let observation = |capture: &Capture, backend: &BackendView| {
+            capture.site_arrival_observation(backend, Some(&clock), Some("c".repeat(64)))
+        };
+        let mut next = backend.clone();
+        next.sequence += 1;
+        let mut stable = request();
+        stable.observe_site_arrival(&next, Some(&row));
+        capture.pending = Some(stable);
+        let evident = observation(&capture, &next);
+        assert_eq!(evident["state"], "site_arrival_in_renderer_readback");
+        assert_eq!(evident["row"], json!(row));
+        assert_eq!(evident["backend_sequence_at_readback"], next.sequence);
+        assert_eq!(evident["warning_capability"], false);
+
+        let updated_site = VisibleArrival {
+            site_revision: row.site_revision.next().expect("site revision"),
+            ..row.clone()
+        };
+        let updated_product = VisibleArrival {
+            product_revision: row.product_revision.next().expect("product revision"),
+            ..row.clone()
+        };
+        let changed_values = VisibleArrival {
+            s_sensitivity_s: [4.1, 4.6, 5.1],
+            ..row.clone()
+        };
+        let lost = BackendView {
+            connection: Connection::Disconnected {
+                since: Instant::now(),
+            },
+            ..next.clone()
+        };
+        let replacement = BackendView {
+            stream_epoch: Some("epoch.reconnected".to_owned()),
+            ..next.clone()
+        };
+        for (cut, rendered) in [
+            (&next, Some(&updated_site)),
+            (&next, Some(&updated_product)),
+            (&next, Some(&changed_values)),
+            (&next, None),
+            (&lost, Some(&row)),
+            (&replacement, Some(&row)),
+        ] {
+            let mut interrupted = request();
+            interrupted.observe_site_arrival(cut, rendered);
+            interrupted.observe_site_arrival(&next, Some(&row));
+            capture.pending = Some(interrupted);
+            let withheld = observation(&capture, &next);
+            assert_eq!(
+                withheld["unavailable_reason"],
+                "site_arrival_changed_during_readback"
+            );
+            assert!(withheld["row"].is_null());
+        }
     }
 
     #[test]
@@ -527,8 +777,9 @@ mod tests {
             viewport: egui::ViewportId::ROOT,
             token: token.clone(),
             decision_rows: Some(rows.clone()),
+            site_arrival: None,
             scope_stable: true,
-            decision_request_clock: Some(request_clock.clone()),
+            request_clock: Some(request_clock.clone()),
         });
         let image = Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::BLACK));
         let event = |viewport_id, user_data| egui::Event::Screenshot {

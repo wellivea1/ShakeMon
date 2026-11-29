@@ -1,5 +1,8 @@
 //! Actual local daemon playback with no rendering client or frame-sized steps.
 
+#[path = "common/rpv_archived_motion.rs"]
+mod rpv_archived_motion;
+
 use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};
 use eew_protocol::{
     BuildIdentity, COMMAND_SCHEMA, Command, CommandArguments, CommandStatus, CommandType,

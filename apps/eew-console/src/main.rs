@@ -23,6 +23,7 @@ mod projection;
 mod requests;
 mod scene;
 mod screenshot;
+mod setup;
 mod site_fields;
 mod site_ui;
 mod station_array;
@@ -694,6 +695,7 @@ struct Console {
     cell_edges: bool,
     atlas: atlas::Atlas,
     operator: operator::Workspace,
+    setup: setup::Setup,
     array: station_array::Array,
     /// Which destination the rail has selected.
     view: View,
@@ -743,6 +745,17 @@ impl Console {
     /// for a frame when the backend says something, which is what lets a paused
     /// console draw nothing at all until there is something to draw.
     fn new(context: &egui::Context, endpoint: String, include_private_sites: bool) -> Self {
+        let capture = screenshot::Capture::from_arguments(include_private_sites);
+        let report = frame_report_argument().map(FrameReport::new);
+        let requested_view = screenshot::argument("--screenshot-view")
+            .as_deref()
+            .and_then(View::for_capture);
+        let session = session_argument();
+        let setup = setup::Setup::load(
+            !cfg!(test) && capture.is_none() && report.is_none(),
+            session.is_none() && requested_view.is_none(),
+        );
+        let home = setup.current();
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -752,11 +765,11 @@ impl Console {
             backend: std::sync::Arc::new(client::BackendView::default()),
             projected: projection::Projected::default(),
             projection_cache: projection::cache::ProjectionCache::default(),
-            frame_report: frame_report_argument().map(FrameReport::new),
-            screenshot: screenshot::Capture::from_arguments(include_private_sites),
+            frame_report: report,
+            screenshot: capture,
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
-            requests: requests::UiRequests::new(session_argument()),
+            requests: requests::UiRequests::new(session),
             selected_channel: None,
             reveal_waveform_channel: false,
             live_waveform: waveform_view::live::LiveWaveform::default(),
@@ -770,14 +783,13 @@ impl Console {
             atlas: atlas::Atlas::start(context),
             operator: {
                 let mut w = operator::Workspace::default();
+                w.apply_startup_layout(home);
                 w.current_capture = std::env::args().any(|s| s == "--screenshot-at-current");
                 w
             },
             array: station_array::Array::default(),
-            view: screenshot::argument("--screenshot-view")
-                .as_deref()
-                .and_then(View::for_capture)
-                .unwrap_or(View::Watch),
+            view: requested_view.unwrap_or(home.home),
+            setup,
             tab: SideTab::Inspect,
             inspector_visible: false,
             shortcuts_visible: false,
@@ -1233,6 +1245,13 @@ impl Console {
 
     /// Translates key presses into actions using the table the overlay renders.
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.setup.is_open() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.setup.close();
+                ctx.request_repaint();
+            }
+            return;
+        }
         if !self.operator.open_recording
             && !self.system_visible
             && !self.shortcuts_visible
@@ -1440,18 +1459,42 @@ impl eframe::App for Console {
                 || workspace_capture_ready);
         let mut ready_for_capture = false;
         if let Some(capture) = self.screenshot.as_mut() {
+            let capture_view = screenshot::argument("--screenshot-view");
+            let watch = capture_view.as_deref() == Some("watch");
+            let capture_site = (!capture.omits_private_sites())
+                .then(|| screenshot::argument("--screenshot-site"))
+                .flatten();
+            let site_target = capture
+                .site_arrival_target()
+                .or(capture_site.as_deref().filter(|_| watch));
+            let capture_site_present = site_target.is_none_or(|id| {
+                self.projected
+                    .sites()
+                    .iter()
+                    .any(|site| site.payload.site_id.as_str() == id)
+            });
             ready_for_capture = capture.ready(
                 capture_ready,
                 self.map_context.ready().is_some() && atlas_ready,
                 &self.backend,
-            );
+            ) && capture_site_present;
             if capture.take_setup(ready_for_capture) {
-                let capture_view = screenshot::argument("--screenshot-view");
+                let observe_arrivals = capture.site_arrival_target().is_some();
                 let map_sites = capture_view.as_deref() == Some("map-sites");
                 if let Some(view) = capture_view.as_deref().and_then(View::for_capture) {
                     self.view = view;
                 }
                 match screenshot::argument("--screenshot-focus").as_deref() {
+                    Some("setup") => self.setup.configure_capture(None),
+                    Some("setup-personal") => {
+                        self.setup.configure_capture(Some(setup::Profile::Personal))
+                    }
+                    Some("setup-explorer") => self
+                        .setup
+                        .configure_capture(Some(setup::Profile::CitizenScientist)),
+                    Some("setup-professional") => self
+                        .setup
+                        .configure_capture(Some(setup::Profile::Professional)),
                     Some("details") if self.view == View::Watch => self.operator.details = true,
                     Some("alert-update") if self.view == View::Alerts => {
                         self.operator.capture_alert_update = true
@@ -1507,20 +1550,26 @@ impl eframe::App for Console {
                 if screenshot::argument("--screenshot-focus").as_deref() == Some("navigation") {
                     ctx.memory_mut(|memory| memory.request_focus(self.view.focus_id()));
                 }
-                if capture_view.as_deref() == Some("sites") || map_sites {
-                    if map_sites {
-                        self.tab = SideTab::Sites;
-                    } else {
-                        self.view = View::Sites;
-                    }
-                    if let Some(id) = screenshot::argument("--screenshot-site") {
-                        self.site_ui.select_for_capture(
-                            &self.projected,
-                            &id,
-                            &screenshot::argument("--screenshot-site-tab")
-                                .unwrap_or_else(|| "overview".to_owned()),
-                        );
-                    }
+                let sites = capture_view.as_deref() == Some("sites");
+                if map_sites {
+                    self.tab = SideTab::Sites;
+                } else if sites {
+                    self.view = View::Sites;
+                }
+                if (sites || map_sites || watch)
+                    && let Some(id) = capture_site.as_deref()
+                {
+                    let site_tab = screenshot::argument("--screenshot-site-tab");
+                    self.site_ui.select_for_capture(
+                        &self.projected,
+                        id,
+                        if observe_arrivals {
+                            "arrivals"
+                        } else {
+                            site_tab.as_deref().unwrap_or("overview")
+                        },
+                        observe_arrivals,
+                    );
                 }
                 self.selected_field = screenshot::argument("--screenshot-field");
                 if map_sites {
@@ -1646,7 +1695,7 @@ impl eframe::App for Console {
             viewport_decision_rows
         };
         if self.view == View::Watch {
-            self.watch_card(ctx, replay_clock_stale);
+            self.watch_card(ctx, display_now);
         }
         self.system_window(ctx);
         if self.view == View::Events && !self.capture_omits_private_sites() {
@@ -1654,16 +1703,39 @@ impl eframe::App for Console {
         }
         self.open_recording_window(ctx);
         self.shortcut_overlay(ctx);
+        let card = (self.view == View::Watch)
+            .then_some(self.operator.card_rect)
+            .flatten();
+        if let Some(layout) = self.setup.show(
+            ctx,
+            card,
+            operator::mode(self.backend.mode),
+            self.backend.connection.description(),
+        ) {
+            self.view = layout.home;
+            self.operator.apply_startup_layout(layout);
+            self.inspector_visible = false;
+            self.system_visible = false;
+            self.shortcuts_visible = false;
+            ctx.request_repaint();
+        }
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.
         self.handle_keys(ctx);
+        let viewport_site_arrival = self.site_ui.take_rendered_arrival().filter(|_| {
+            self.view == View::Sites
+                && !self.system_visible
+                && !self.shortcuts_visible
+                && !self.operator.open_recording
+        });
         if let Some(capture) = self.screenshot.as_mut() {
             capture.update(
                 ctx,
                 ready_for_capture,
                 &self.backend,
                 viewport_decision_rows,
+                viewport_site_arrival,
             );
         }
     }
@@ -1965,7 +2037,9 @@ impl Console {
                     View::Watch => self.map(ui),
                     View::Map => self.map_workspace(ui),
                     View::Array => station_array::show(self, ui, display_now),
-                    View::Alerts => self.padded_scroll(ui, "alerts", operator::alerts_workspace),
+                    View::Alerts => self.padded_scroll(ui, "alerts", |console, ui| {
+                        operator::alerts_workspace(console, ui, display_now);
+                    }),
                     View::Events => self.padded_scroll(ui, "events", |console, ui| {
                         if !console.capture_omits_private_sites()
                             && ui.button("Inspect sealed regional journal").clicked()

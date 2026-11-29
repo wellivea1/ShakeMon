@@ -31,6 +31,7 @@ const DISPLAY_COORDINATE_ROUND_TRIP_TOLERANCE_DEGREES: f64 =
 /// Client-local state for the bounded GIS-2 site workflow.
 #[derive(Default)]
 pub struct State {
+    service_instance_id: Option<String>,
     selected_site_id: Option<OpaqueId>,
     detail_tab: detail::Tab,
     editor: Option<Editor>,
@@ -38,6 +39,20 @@ pub struct State {
     delete_confirmation: Option<(OpaqueId, Revision)>,
     pending: Option<Pending>,
     notice: Option<Notice>,
+    observe_arrivals: bool,
+    rendered_arrival: Option<VisibleArrival>,
+}
+
+/// Identity of one numeric reference actually visible in the Sites viewport.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct VisibleArrival {
+    pub site_id: OpaqueId,
+    pub site_revision: Revision,
+    pub product_id: OpaqueId,
+    pub product_revision: Revision,
+    pub original_source: eew_products::site_arrival::OriginalParent,
+    pub p_sensitivity_s: [f64; 3],
+    pub s_sensitivity_s: [f64; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -238,7 +253,14 @@ impl State {
     /// Presentation-only selection for bounded native screenshot review. The
     /// site must already be in the original backend cut; this never saves a
     /// draft, changes a site revision, or creates a scientific reference.
-    pub(crate) fn select_for_capture(&mut self, projected: &Projected, id: &str, tab: &str) {
+    pub(crate) fn select_for_capture(
+        &mut self,
+        projected: &Projected,
+        id: &str,
+        tab: &str,
+        observe_arrivals: bool,
+    ) {
+        self.observe_arrivals = observe_arrivals;
         self.selected_site_id = projected
             .sites()
             .iter()
@@ -250,6 +272,10 @@ impl State {
         {
             self.detail_tab = tab;
         }
+    }
+
+    pub(crate) fn take_rendered_arrival(&mut self) -> Option<VisibleArrival> {
+        self.rendered_arrival.take()
     }
 
     /// Whether the next eligible map click should fill the local draft.
@@ -317,6 +343,27 @@ impl State {
 
     /// Reconciles local workflow state with typed products and bounded answers.
     pub fn reconcile(&mut self, projected: &Projected, backend: &BackendView) {
+        if backend.connection.is_current()
+            && let Some(id) = &backend.service_instance_id
+            && self.service_instance_id.as_ref() != Some(id)
+            && self.service_instance_id.replace(id.clone()).is_some()
+        {
+            // Site IDs are allocated within a daemon's registry. An independent
+            // registry can use the same ID and revision for a different site.
+            self.selected_site_id = None;
+            self.pending = None;
+            self.delete_confirmation = None;
+            self.notice = None;
+            if self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| matches!(editor.mode, EditorMode::Replace { .. }))
+            {
+                self.editor = None;
+                self.map_pick_armed = false;
+            }
+        }
+
         if let Some(pending) = self.pending.clone()
             && let Some(result) = backend.command_result(&pending.command_id).cloned()
         {
@@ -516,6 +563,7 @@ pub fn workspace(
     backend: &BackendView,
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
+    state.rendered_arrival = None;
     private_header(ui, state);
     if ui.available_width() < 720. {
         let selected = crate::theme::tabs(ui, "site narrow view", &["Locations", "Assessment"]);
@@ -752,7 +800,14 @@ fn selected_detail(
             }
         });
         if state.editor.is_none() {
-            detail::panel(ui, &mut state.detail_tab, projected, &site.payload, backend);
+            state.rendered_arrival = detail::panel(
+                ui,
+                &mut state.detail_tab,
+                projected,
+                &site.payload,
+                backend,
+                state.observe_arrivals,
+            );
         }
     }
 
@@ -1079,15 +1134,17 @@ fn site_impact_statement(ui: &mut Ui, projected: &Projected, site: &MonitoredSit
     }
 }
 
-pub(crate) fn nominal_site_arrivals(
+fn nominal_site_arrivals(
     ui: &mut Ui,
     projected: &Projected,
     site: &MonitoredSite,
-    backend: &crate::client::BackendView,
-) {
+    backend: &BackendView,
+    observe: bool,
+) -> Option<VisibleArrival> {
     use eew_products::site_arrival::SiteReferenceClock;
     heading(ui, "Backend conditional nominal P/S references");
     small(ui, eew_products::site_arrival::QUALIFICATION);
+    let mut visible = None;
     let references = projected.site_arrivals_for(&site.site_id, site.revision, backend);
     if references.is_empty() {
         exact_field(
@@ -1105,7 +1162,7 @@ pub(crate) fn nominal_site_arrivals(
                 product.payload.state, product.payload.parent_count
             ),
         );
-        exact_field(
+        let reference_row = exact_field(
             ui,
             "Product / revision",
             &format!("{} / {}", product.product_id, product.revision),
@@ -1114,11 +1171,13 @@ pub(crate) fn nominal_site_arrivals(
             SiteReferenceClock::Replay {
                 evaluated_replay_nanos,
                 ..
-            } => exact_field(
-                ui,
-                "Clock",
-                &format!("recorded replay position {evaluated_replay_nanos} ns"),
-            ),
+            } => {
+                exact_field(
+                    ui,
+                    "Clock",
+                    &format!("recorded replay position {evaluated_replay_nanos} ns"),
+                );
+            }
             SiteReferenceClock::Live {
                 clock_basis,
                 published_utc,
@@ -1135,7 +1194,7 @@ pub(crate) fn nominal_site_arrivals(
         let available =
             backend.connection.is_current() && site.active && product.lifecycle.is_current();
         for source in &product.payload.sources {
-            exact_field(
+            let parent_row = exact_field(
                 ui,
                 "Original source / revision / hash",
                 &format!(
@@ -1166,9 +1225,10 @@ pub(crate) fn nominal_site_arrivals(
                     "Nominal surface slant distance",
                     &format!("{:.3} km", values.slant_distance_km),
                 );
+                let mut observed_rect = reference_row.union(parent_row);
                 for (phase, times) in [("P", values.p_sensitivity_s), ("S", values.s_sensitivity_s)]
                 {
-                    exact_field(
+                    let value_row = exact_field(
                         ui,
                         &format!("{phase} fast / nominal / slow sensitivity"),
                         &format!(
@@ -1176,6 +1236,22 @@ pub(crate) fn nominal_site_arrivals(
                             times[0], times[1], times[2]
                         ),
                     );
+                    observed_rect = observed_rect.union(value_row);
+                }
+                if observe
+                    && visible.is_none()
+                    && ui.is_visible()
+                    && ui.clip_rect().contains_rect(observed_rect)
+                {
+                    visible = Some(VisibleArrival {
+                        site_id: site.site_id.clone(),
+                        site_revision: site.revision,
+                        product_id: product.product_id.clone(),
+                        product_revision: product.revision,
+                        original_source: source.source.clone(),
+                        p_sensitivity_s: values.p_sensitivity_s,
+                        s_sensitivity_s: values.s_sensitivity_s,
+                    });
                 }
             } else {
                 exact_field(
@@ -1186,6 +1262,7 @@ pub(crate) fn nominal_site_arrivals(
             }
         }
     }
+    visible
 }
 
 pub(crate) fn nominal_site_motion(
@@ -2028,19 +2105,23 @@ pub(crate) fn field_references(
             FieldLease::Replay {
                 published_s,
                 expiry_s,
-            } => exact_field(
-                ui,
-                "Published / lease expiry replay seconds",
-                &format!("{published_s:.1} / {expiry_s:.1}"),
-            ),
+            } => {
+                exact_field(
+                    ui,
+                    "Published / lease expiry replay seconds",
+                    &format!("{published_s:.1} / {expiry_s:.1}"),
+                );
+            }
             FieldLease::Live {
                 published_ns,
                 expiry_ns,
-            } => exact_field(
-                ui,
-                "Original publication / lease expiry (same-process monotonic ns)",
-                &format!("{published_ns} / {expiry_ns}"),
-            ),
+            } => {
+                exact_field(
+                    ui,
+                    "Original publication / lease expiry (same-process monotonic ns)",
+                    &format!("{published_ns} / {expiry_ns}"),
+                );
+            }
         }
         small(ui, &row.basis);
         egui::CollapsingHeader::new("Reference provenance and qualification")
@@ -2062,7 +2143,7 @@ fn small(ui: &mut Ui, text: &str) {
     );
 }
 
-fn exact_field(ui: &mut Ui, label: &str, value: &str) {
+fn exact_field(ui: &mut Ui, label: &str, value: &str) -> egui::Rect {
     ui.horizontal_top(|ui| {
         let label_width = (ui.available_width() * 0.4).min(180.0);
         ui.allocate_ui_with_layout(
@@ -2088,7 +2169,9 @@ fn exact_field(ui: &mut Ui, label: &str, value: &str) {
             )
             .wrap(),
         );
-    });
+    })
+    .response
+    .rect
 }
 
 #[cfg(test)]
@@ -2322,6 +2405,64 @@ mod tests {
         assert!(state.editor.is_none());
         assert!(!state.map_pick_armed());
         assert!(state.delete_confirmation.is_none());
+    }
+
+    #[test]
+    fn site_selection_survives_a_same_service_reconnect_and_withholds_a_reused_registry_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::Connection;
+        use eew_backend::site::{SiteRegistry, site_product_envelopes};
+
+        let template = crate::projection::bundled_with_site_for_tests();
+        let producer = crate::projection::development_station_health_for_tests().producer;
+        let site = |latitude_degrees| -> Result<_, Box<dyn std::error::Error>> {
+            let mut draft = template.sites()[0].payload.as_draft();
+            draft.latitude_degrees = latitude_degrees;
+            let site = SiteRegistry::ephemeral(2)?.create(draft, at(1))?;
+            let envelopes = site_product_envelopes(&site, &producer)?.map(|(_, envelope)| envelope);
+            Ok((site, Projected::from_envelopes(&envelopes)))
+        };
+        let (original, first) = site(35.25)?;
+        let (replacement, second) = site(34.25)?;
+        assert_eq!(original.site_id, replacement.site_id);
+        assert_eq!(original.revision, replacement.revision);
+        assert_ne!(original, replacement);
+        assert_eq!(
+            second.site(&original.site_id).map(|site| &site.payload),
+            Some(&replacement)
+        );
+
+        let mut state = State::default();
+        let mut backend = BackendView {
+            connection: Connection::Compatible,
+            service_instance_id: Some("service.first.registry".to_owned()),
+            stream_epoch: Some("archive.1".to_owned()),
+            ..Default::default()
+        };
+        state.reconcile(&first, &backend);
+        state.select_site(original.site_id.clone());
+        state.editor = Some(Editor::from_site(&original));
+        state.delete_confirmation = Some((original.site_id.clone(), original.revision));
+        backend.connection = Connection::Disconnected {
+            since: std::time::Instant::now(),
+        };
+        state.reconcile(&first, &backend);
+        backend.connection = Connection::Compatible;
+        backend.stream_epoch = Some("archive.2".to_owned());
+        state.reconcile(&first, &backend);
+        assert_eq!(state.selected_site_id(), Some(&original.site_id));
+        assert!(state.editor.is_some());
+        assert!(state.delete_confirmation.is_some());
+
+        backend.service_instance_id = Some("service.second.registry".to_owned());
+        state.reconcile(&second, &backend);
+        assert!(state.selected_site_id().is_none());
+        assert!(state.editor.is_none());
+        assert!(state.delete_confirmation.is_none());
+        state.select_for_capture(&second, replacement.site_id.as_str(), "overview", false);
+        state.reconcile(&second, &backend);
+        assert_eq!(state.selected_site_id(), Some(&replacement.site_id));
+        Ok(())
     }
 
     #[test]

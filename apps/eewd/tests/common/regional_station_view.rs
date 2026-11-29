@@ -705,6 +705,91 @@ async fn station_batch(
 }
 
 #[tokio::test]
+async fn localhost_regional_monitor_and_peers_wait_for_the_full_initial_checkpoint()
+-> Result<(), Box<dyn Error>> {
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let a = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let b = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let stations = &STATIONS[..2];
+    let path = pooled_descriptor(
+        root.path(),
+        a.local_addr()?.port(),
+        b.local_addr()?.port(),
+        stations,
+        &metadata("2000", "Authored regional checkpoint readiness"),
+    )?;
+    let (request, ready) = eewd::development_regional::StationViewRequest::monitor();
+    let (stop, stopped) = watch::channel(false);
+    let context = ConfigValidationContext::new(None, root.path().to_owned());
+    let run_producer = producer()?;
+    let run = tokio::spawn(async move {
+        eewd::development_regional::run_with_admission(
+            &path,
+            &context,
+            run_producer,
+            Arc::new(SystemClock::new()),
+            stopped,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                checkpoint: true,
+                ..Default::default()
+            },
+            eewd::development_regional::RegionalRunAdmission {
+                station_view: Some(request),
+                ..Default::default()
+            },
+        )
+        .await
+    });
+    let checkpoint = root.path().join("runs/a/checkpoint.json");
+    let observe_peer = |listener: TcpListener| {
+        let checkpoint = &checkpoint;
+        async move {
+            let (mut stream, _) = listener.accept().await?;
+            let bytes = fs::read(checkpoint)?;
+            negotiate(&mut stream)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            Ok::<_, anyhow::Error>((stream, bytes))
+        }
+    };
+    let observe_monitor = async {
+        let subscriptions = ready.await?;
+        Ok::<_, anyhow::Error>((subscriptions, fs::read(&checkpoint)?))
+    };
+    let observations = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::try_join!(observe_monitor, observe_peer(a), observe_peer(b))
+    })
+    .await;
+    stop.send_replace(true);
+    let result = run.await??;
+    let ((subscriptions, monitor_pin), (_a, a_pin), (_b, b_pin)) = observations??;
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(
+        subscriptions
+            .iter()
+            .map(|subscription| subscription.station.station())
+            .collect::<Vec<_>>(),
+        stations
+    );
+    for bytes in [monitor_pin, a_pin, b_pin] {
+        let checkpoint: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(checkpoint["state"], "confirmed_native_progress");
+        let rows = checkpoint["stations"]
+            .as_array()
+            .ok_or("checkpoint roster")?;
+        assert_eq!(rows.len(), stations.len());
+        for (row, station) in rows.iter().zip(stations) {
+            assert_eq!(row["network"], "XF");
+            assert_eq!(row["station"], *station);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn localhost_regional_monitor_covers_multiplexed_stations_and_scopes_loss_and_waveforms()
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
@@ -942,5 +1027,491 @@ async fn localhost_regional_monitor_covers_multiplexed_stations_and_scopes_loss_
             (&first.stations[3].health.channels[0], &traces[3]),
         ],
     )?;
+    Ok(())
+}
+
+#[cfg(windows)]
+type LocalMonitorStream = tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(not(windows))]
+type LocalMonitorStream = tokio::net::UnixStream;
+
+async fn connect_local_monitor(
+    endpoint: &str,
+) -> Result<(LocalMonitorStream, eew_protocol::Snapshot, OpaqueId), Box<dyn Error>> {
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};
+    use eew_protocol::LogicalMessage;
+    use std::time::Duration;
+
+    let mut stream = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            #[cfg(windows)]
+            let next = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint);
+            #[cfg(not(windows))]
+            let next = tokio::net::UnixStream::connect(endpoint).await;
+            if let Ok(stream) = next {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let hello = client_hello(
+        "console.cold-regional-monitor",
+        producer()?.build,
+        ProtocolTimestamp::from_utc(SystemClock::new().now()?.utc.utc()),
+        u64::from(DEFAULT_MAX_FRAME_BYTES),
+    )?;
+    let client = hello.client_instance_id.clone();
+    let first = tokio::time::timeout(Duration::from_secs(8), async {
+        write_frame(
+            &mut stream,
+            &LogicalMessage::ClientHello(Box::new(hello)),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await?;
+        let LogicalMessage::ServerHello(server) =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+        else {
+            return Err("regional daemon did not send a server hello".into());
+        };
+        assert_eq!(server.mode, BackendMode::LiveShadow);
+        let LogicalMessage::Snapshot(snapshot) =
+            read_frame(&mut stream, DEFAULT_MAX_FRAME_BYTES).await?
+        else {
+            return Err("regional daemon did not send a coherent snapshot".into());
+        };
+        assert_eq!(snapshot.service_instance_id, server.service_instance_id);
+        assert_eq!(snapshot.stream_epoch, server.stream_epoch);
+        Ok::<_, Box<dyn Error>>(*snapshot)
+    })
+    .await??;
+    Ok((stream, first, client))
+}
+
+fn read_monitor_product(product: &eew_protocol::ProductEnvelope) -> bool {
+    product.product_id.as_str() == monitor::PRODUCT_ID
+        && product.payload_schema_version == monitor::SCHEMA
+}
+
+async fn monitor_over_local_pipe(
+    stream: &mut LocalMonitorStream,
+    wanted: impl Fn(&monitor::Monitor) -> bool,
+) -> Result<monitor::Monitor, Box<dyn Error>> {
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame};
+    use eew_protocol::LogicalMessage;
+    use std::time::Duration;
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let product = match read_frame(stream, DEFAULT_MAX_FRAME_BYTES).await? {
+                LogicalMessage::Delta(delta) => delta
+                    .changes
+                    .into_iter()
+                    .map(|change| change.product)
+                    .find(read_monitor_product),
+                LogicalMessage::Snapshot(snapshot) => {
+                    snapshot.products.into_iter().find(read_monitor_product)
+                }
+                LogicalMessage::ProtocolError(error) => {
+                    return Err(format!("regional monitor protocol failure: {error:?}").into());
+                }
+                _ => None,
+            };
+            if let Some(product) = product {
+                let monitor: monitor::Monitor = serde_json::from_value(product.payload)?;
+                monitor.validate()?;
+                if wanted(&monitor) {
+                    return Ok(monitor);
+                }
+            }
+        }
+    })
+    .await?
+}
+
+async fn request_local_monitor_viewport(
+    stream: &mut LocalMonitorStream,
+    initial: eew_protocol::Snapshot,
+    client_instance_id: OpaqueId,
+    channel: &Channel,
+) -> Result<PublishedViewport, Box<dyn Error>> {
+    use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame};
+    use eew_protocol::LogicalMessage;
+    use std::time::Duration;
+
+    let command = Command {
+        schema_version: COMMAND_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        message_id: OpaqueId::new("message_id", "message.cold-regional-monitor")?,
+        command_id: OpaqueId::new("command_id", "command.cold-regional-monitor")?,
+        generated_utc: ProtocolTimestamp::from_utc(SystemClock::new().now()?.utc.utc()),
+        client_instance_id,
+        expected_service_instance_id: initial.service_instance_id,
+        expected_stream_epoch: initial.stream_epoch,
+        command_type: CommandType::RequestWaveformViewport,
+        arguments: CommandArguments {
+            viewport: Some(WaveformViewportRequest {
+                request_id: OpaqueId::new("request_id", "request.cold-regional-monitor")?,
+                canonical_source: channel.canonical_source.clone(),
+                representation: WaveformRepresentation::RawCounts,
+                start_utc: ProtocolTimestamp::from_utc(channel.sample_start_utc),
+                end_utc: ProtocolTimestamp::from_utc(channel.sample_end_utc),
+                maximum_points: 100,
+            }),
+            ..Default::default()
+        },
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        write_frame(
+            stream,
+            &LogicalMessage::Command(Box::new(command.clone())),
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .await?;
+        let mut completed = false;
+        let mut viewport = None;
+        let wanted = |product: &eew_protocol::ProductEnvelope| {
+            product.product_kind == ProductKind::WaveformViewport
+                && product.payload["canonical_source"] == channel.canonical_source
+        };
+        loop {
+            let answer = match read_frame(stream, DEFAULT_MAX_FRAME_BYTES).await? {
+                LogicalMessage::CommandResult(result)
+                    if result.command_id == command.command_id =>
+                {
+                    if result.status != CommandStatus::Accepted {
+                        assert_eq!(result.status, CommandStatus::Completed, "{result:?}");
+                        completed = true;
+                    }
+                    None
+                }
+                LogicalMessage::Delta(delta) => delta
+                    .changes
+                    .into_iter()
+                    .map(|change| change.product)
+                    .find(wanted),
+                LogicalMessage::Snapshot(snapshot) => snapshot.products.into_iter().find(wanted),
+                LogicalMessage::ProtocolError(error) => {
+                    return Err(format!("viewport protocol failure: {error:?}").into());
+                }
+                _ => None,
+            };
+            if let Some(answer) = answer {
+                viewport = Some(PublishedViewport {
+                    viewport: serde_json::from_value(answer.payload)?,
+                    lineage: answer.lineage,
+                });
+            }
+            if completed && let Some(viewport) = viewport.take() {
+                return Ok(viewport);
+            }
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn localhost_regional_monitor_resumes_a_finalized_predecessor_in_a_new_daemon()
+-> Result<(), Box<dyn Error>> {
+    use std::{
+        process::{Command as ProcessCommand, Stdio},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let station = STATIONS[0];
+    let original = pooled_descriptor(
+        root.path(),
+        port,
+        port,
+        &STATIONS[..2],
+        &metadata("2000", "Authored regional monitor cold restart"),
+    )?;
+    let mut descriptor: Value = serde_json::from_slice(&fs::read(&original)?)?;
+    for key in ["connections", "stations"] {
+        descriptor[key]
+            .as_array_mut()
+            .ok_or("authored descriptor roster")?
+            .truncate(1);
+    }
+    let triplet = CHANNELS.map(|channel| format!("FDSN:XF_{station}_00_H_H_{}", &channel[2..]));
+    descriptor["verified_station_assembly"] = json!({
+        "maximum_wait_nanos": 2_000_000_000_u64,
+        "release": "complete_triplet_or_deadline",
+        "triplets": [triplet],
+    });
+    fs::write(&original, serde_json::to_vec(&descriptor)?)?;
+    replace_profile_limits(&original, "max_records = 18", "max_records = 3")?;
+    replace_profile_limits(
+        &original,
+        "max_duration_millis = 5000",
+        "max_duration_millis = 20000",
+    )?;
+    replace_profile_limits(
+        &original,
+        "frame_timeout_ms = 5000",
+        "frame_timeout_ms = 15000",
+    )?;
+
+    let provide = async {
+        let (mut stream, _) = listener.accept().await?;
+        negotiate(&mut stream)
+            .await
+            .map_err(|error| error.to_string())?;
+        for frame in frames(&[station], 1)? {
+            stream.write_all(&frame).await?;
+        }
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let log = root.path().join("predecessor");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::try_join!(
+            daemon_process_profile(&original, None, &log, true, None, false),
+            provide,
+        )
+    })
+    .await??;
+    let predecessor_root = root.path().join("runs/a");
+    let predecessor = predecessor_root.join("result.json");
+    let previous_bytes = fs::read(&predecessor)?;
+    let previous_pin = format!("{:x}", Sha256::digest(&previous_bytes));
+    let previous: Value = serde_json::from_slice(&previous_bytes)?;
+    assert_eq!(
+        previous["schema_version"],
+        "eew.development-regional.result/5"
+    );
+    assert_eq!(previous["status"], "stopped");
+    let previous_rows = verified_cold_journal(&predecessor_root, &previous)?;
+    let previous_record = previous_rows
+        .iter()
+        .find(|row| row["record_type"] == "station_delivery" && row["station"] == station)
+        .ok_or("previous station delivery")?;
+    let previous_session = previous_record["normalization"]["session_id"]
+        .as_str()
+        .ok_or("previous transport session")?;
+    let successor = continued_descriptor(root.path(), &original, None, "monitor")?;
+    replace_profile_limits(&successor, "max_records = 3", "max_records = 5")?;
+    let successor_root = root.path().join("runs/monitor-a");
+    let interrupted = predecessor_root.join("checkpoint.json");
+    let interrupted_pin = format!("{:x}", Sha256::digest(fs::read(&interrupted)?));
+    let context = ConfigValidationContext::new(None, root.path().to_owned());
+    for (result, sha256, reason) in [
+        (
+            predecessor.clone(),
+            "0".repeat(64),
+            "predecessor result SHA-256 mismatch",
+        ),
+        (
+            interrupted,
+            interrupted_pin,
+            "requires a finalized predecessor",
+        ),
+    ] {
+        let (monitor_request, mut refused) =
+            eewd::development_regional::StationViewRequest::monitor();
+        let (_, unused_stop) = watch::channel(false);
+        let invalid = eewd::development_regional::run_with_admission(
+            &successor,
+            &context,
+            producer()?,
+            Arc::new(SystemClock::new()),
+            unused_stop,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                checkpoint: true,
+                predecessor: Some(eewd::development_regional::PredecessorInput { result, sha256 }),
+                ..Default::default()
+            },
+            eewd::development_regional::RegionalRunAdmission {
+                station_view: Some(monitor_request),
+                finalized_predecessor_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .ok_or("the monitor scope admitted an invalid predecessor")?;
+        assert!(invalid.to_string().contains(reason), "{invalid:#}");
+        assert!(!successor_root.exists());
+        assert!(matches!(
+            refused.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\eew-cold-monitor-{}-{nonce}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = root
+        .path()
+        .join("ipc")
+        .join(format!("cold-{nonce}.sock"))
+        .to_string_lossy()
+        .into_owned();
+    let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_eewd"));
+    command
+        .args([
+            "--serve",
+            "--endpoint",
+            &endpoint,
+            "--regional-station-monitor",
+            "--regional-working-state",
+            "--regional-checkpoint",
+            "--development-regional",
+        ])
+        .arg(&successor)
+        .arg("--regional-predecessor")
+        .arg(&predecessor)
+        .args(["--regional-predecessor-sha256", &previous_pin])
+        .stdin(Stdio::null())
+        .stdout(fs::File::create_new(root.path().join("monitor.stdout"))?)
+        .stderr(fs::File::create_new(root.path().join("monitor.stderr"))?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let _monitor = InterruptedDaemon(command.spawn()?);
+    let (mut stream, initial, client) = connect_local_monitor(&endpoint).await?;
+    let first = initial
+        .products
+        .iter()
+        .find(|row| read_monitor_product(row))
+        .ok_or("initial station monitor")?;
+    let cold: monitor::Monitor = serde_json::from_value(first.payload.clone())?;
+    cold.validate()?;
+    let [cold_station] = cold.stations.as_slice() else {
+        return Err("expected one configured monitor station".into());
+    };
+    assert_eq!(cold_station.station, station);
+    assert!(cold_station.health.channels.is_empty());
+    assert!(cold_station.active_transport_session.is_none());
+    assert_eq!(cold_station.health.processing.frames_consumed, 0);
+    assert!(
+        initial
+            .products
+            .iter()
+            .all(|row| row.product_kind != ProductKind::WaveformViewport)
+    );
+    let ready: Value = serde_json::from_slice(&fs::read(successor_root.join("checkpoint.json"))?)?;
+    assert_eq!(ready["state"], "confirmed_native_progress");
+    assert_eq!(ready["stations"][0]["station"], station);
+
+    let (mut peer, _) = tokio::time::timeout(Duration::from_secs(8), listener.accept()).await??;
+    tokio::time::timeout(Duration::from_secs(8), negotiate(&mut peer))
+        .await?
+        .map_err(|error| error.to_string())?;
+    peer.write_all(&frame(station, "HHZ", 0, 1, 0)?).await?;
+    let old = monitor_over_local_pipe(&mut stream, |cut| {
+        cut.stations[0].health.channels.len() == 1
+    })
+    .await?;
+    let channel = &old.stations[0].health.channels[0];
+    assert_eq!(
+        old.stations[0].active_transport_session.as_deref(),
+        Some(channel.transport_session.as_str())
+    );
+    assert_ne!(channel.transport_session, previous_session);
+    assert_eq!(
+        channel.sample_start_utc.unix_nanos(),
+        cold_fixture_sample_start(0)?
+    );
+    assert_eq!(old.stations[0].health.processing.frames_consumed, 0);
+    for (index, component) in CHANNELS.iter().enumerate() {
+        peer.write_all(&frame(station, component, 2, u64::try_from(index)? + 2, 0)?)
+            .await?;
+    }
+    let fresh = monitor_over_local_pipe(&mut stream, |cut| {
+        let health = &cut.stations[0].health;
+        health.channels.len() == 3 && health.processing.frames_consumed == 1
+    })
+    .await?;
+    let source = fresh.stations[0]
+        .health
+        .channels
+        .iter()
+        .find(|channel| channel.canonical_source == "FDSN:XF_REG01_00_H_H_Z")
+        .ok_or("fresh vertical channel")?;
+    assert_eq!(
+        source.sample_start_utc.unix_nanos(),
+        cold_fixture_sample_start(2)?
+    );
+    assert_eq!(
+        fresh.stations[0].active_transport_session.as_deref(),
+        Some(source.transport_session.as_str())
+    );
+    assert_eq!(source.transport_session, channel.transport_session);
+    let viewport = request_local_monitor_viewport(&mut stream, initial, client, source).await?;
+    let expected = decode_original(&frame(station, "HHZ", 2, 2, 0)?)?;
+    let eew_ingest::MiniSeedSamples::Integer(counts) = expected.samples() else {
+        return Err("authored original needs integer counts".into());
+    };
+    assert_eq!(
+        viewport.viewport.samples,
+        counts.iter().copied().map(f64::from).collect::<Vec<_>>()
+    );
+    assert!(viewport.viewport.gaps.is_empty());
+    assert_eq!(viewport.viewport.units.as_deref(), Some("counts"));
+
+    // Supply the last bounded capture record after the native client has its cut.
+    peer.write_all(&frame(station, "HHZ", 0, 5, 0)?).await?;
+    let result_path = successor_root.join("result.json");
+    let stopped = wait_checkpoint_for(&result_path, |result| result["status"] == "stopped").await?;
+    let result: Value = serde_json::from_slice(&stopped)?;
+    let rows = verified_cold_journal(&successor_root, &result)?;
+    assert_eq!(result["predecessor"]["mode"], "cold_finalized_predecessor");
+    assert_eq!(result["predecessor"]["result_sha256"], previous_pin);
+    assert_eq!(result["predecessor"]["old_monotonic_clock_restored"], false);
+    assert_eq!(result["predecessor"]["provider_resume_restored"], false);
+    assert_eq!(result["warning_capability"], false);
+    let old_sample_start = cold_fixture_sample_start(0)?;
+    let old = rows
+        .iter()
+        .filter(|row| {
+            row["record_type"] == "station_delivery"
+                && row["station"] == station
+                && row["normalization"]["record_start_utc"] == old_sample_start
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(old.len(), 2);
+    assert!(
+        old.iter()
+            .all(|row| row["input_observation"]["disposition"]["disposition"] == "late")
+    );
+    assert_eq!(
+        result["stations"][0]["runtime"]["processing"]["frames_consumed"],
+        1
+    );
+    let capture = verify_capture_directory(&FilesystemCaptureStorage::open_existing(
+        successor_root.join("raw"),
+    )?)?;
+    assert_eq!(capture.len(), 5);
+    let proof = capture
+        .iter()
+        .find(|item| item.receipt().record_id == source.capture_record_id)
+        .ok_or("missing fresh viewport capture")?;
+    assert_eq!(proof.receipt().payload_sha256, source.payload_sha256);
+    assert_eq!(
+        proof.record().metadata().arrival_monotonic(),
+        source.receipt_monotonic
+    );
+    assert_eq!(
+        proof.record().metadata().identity().session().as_str(),
+        source.transport_session
+    );
+    assert_eq!(proof.record().payload(), frame(station, "HHZ", 2, 2, 0)?);
+    let [lineage] = viewport.lineage.as_slice() else {
+        return Err("exact fresh window needs one verified capture parent".into());
+    };
+    assert_eq!(lineage.id.as_str(), proof.receipt().record_id);
+    assert_eq!(
+        lineage.sha256,
+        Some(Sha256Hex::parse(&proof.receipt().chunk_id)?)
+    );
+    assert_eq!(fs::read(predecessor)?, previous_bytes);
     Ok(())
 }

@@ -369,6 +369,7 @@ pub(crate) async fn run_regional_station_view(
     let (request, nowcast_ready) = request.with_regional_nowcast();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     admission.station_view = Some(request);
+    admission.finalized_predecessor_only = true;
     let mut capture = tokio::spawn(async move {
         eewd::development_regional::run_with_admission(
             &path, &context, producer, clock, stopped, options, admission,

@@ -30,7 +30,8 @@ use eew_viz::{
 use egui::{Align, FontFamily, FontId, Layout, RichText, Ui};
 
 /// Which destination the navigation rail has selected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum View {
     /// Geographic watch and local alert card.
     Watch,

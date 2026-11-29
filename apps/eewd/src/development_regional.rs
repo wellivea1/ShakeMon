@@ -2687,6 +2687,21 @@ pub struct RegionalRunAdmission {
         Option<crate::regional_policy_publication::recovery::Predecessor>,
     pub source_signature: Option<SourceSignature>,
     pub station_view: Option<StationViewRequest>,
+    /// The served station monitor admits only finalized recovery results.
+    pub finalized_predecessor_only: bool,
+}
+
+async fn finish_regional_startup(
+    station_view: Option<StationViewRequest>,
+    checkpoint: Option<(&Journal, Duration)>,
+) -> Result<()> {
+    if let Some((journal, deadline)) = checkpoint {
+        journal.confirm_checkpoint(deadline).await?;
+    }
+    if let Some(request) = station_view {
+        request.finish()?;
+    }
+    Ok(())
 }
 
 pub async fn run_with_admission(
@@ -2702,6 +2717,7 @@ pub async fn run_with_admission(
         observed_policy_predecessor,
         source_signature,
         mut station_view,
+        finalized_predecessor_only,
     } = admission;
     let working_retirement = options.working_retirement;
     let predecessor = &options.predecessor;
@@ -2879,6 +2895,7 @@ pub async fn run_with_admission(
                     &context,
                     &producer,
                     allow_checkpoint,
+                    finalized_predecessor_only,
                     verified,
                 )
             })
@@ -3542,14 +3559,15 @@ pub async fn run_with_admission(
             activity,
         ));
     }
-    if let Some(request) = station_view {
-        request.finish()?;
-    }
-    if options.checkpoint {
-        journal
-            .confirm_checkpoint(DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT)
-            .await?;
-    }
+    // The buffered monitor subscriptions and capture work must both wait
+    // for the initial checkpoint to confirm the entire configured roster.
+    finish_regional_startup(
+        station_view,
+        options
+            .checkpoint
+            .then_some((&journal, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT)),
+    )
+    .await?;
     let shutdown_authority = authority.clone();
     let external_stop = tokio::spawn(async move {
         loop {
@@ -3940,6 +3958,43 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn monitor_readiness_waits_for_initial_checkpoint_acknowledgement() -> Result<()> {
+        use std::{future, task::Poll};
+
+        let (sender, receiver) = synchronous::sync_channel(1);
+        let journal = Journal {
+            sender,
+            sealed: Arc::new(AtomicBool::new(false)),
+            authority: authority(),
+            terminal: None,
+        };
+        let (request, mut ready) = StationViewRequest::monitor();
+        let startup = finish_regional_startup(
+            Some(request),
+            Some((&journal, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT)),
+        );
+        let mut startup = std::pin::pin!(startup);
+        let pending = future::poll_fn(|context| {
+            Poll::Ready(future::Future::poll(startup.as_mut(), context).is_pending())
+        })
+        .await;
+        assert!(pending);
+        let JournalWork::Confirm(acknowledge) = receiver.try_recv()? else {
+            anyhow::bail!("checkpoint confirmation was not queued");
+        };
+        assert!(matches!(
+            ready.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        acknowledge
+            .send(())
+            .map_err(|()| anyhow::anyhow!("startup dropped the confirmation"))?;
+        startup.await?;
+        drop(ready.try_recv()?);
+        Ok(())
+    }
+
     #[test]
     fn a_checkpoint_confirmation_deadline_remains_failed_after_late_acknowledgement() -> Result<()>
     {
@@ -3954,11 +4009,19 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()?;
+        let (request, mut ready) = StationViewRequest::monitor();
         assert!(
             runtime
-                .block_on(journal.confirm_checkpoint(Duration::from_millis(20)))
+                .block_on(finish_regional_startup(
+                    Some(request),
+                    Some((&journal, Duration::from_millis(20))),
+                ))
                 .is_err()
         );
+        assert!(matches!(
+            ready.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
         let failure = authority.failure();
         assert!(
             failure
@@ -3966,10 +4029,14 @@ mod tests {
                 .is_some_and(|reason| reason.contains("outcome unknown"))
         );
         if let JournalWork::Confirm(acknowledge) = receiver.recv()? {
-            acknowledge.send(()).unwrap_or(());
+            assert!(acknowledge.send(()).is_err());
         } else {
             anyhow::bail!("checkpoint confirmation was not queued");
         }
+        assert!(matches!(
+            ready.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
         assert_eq!(authority.failure(), failure);
         assert!(*authority.stop.borrow());
         Ok(())

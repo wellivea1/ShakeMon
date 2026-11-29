@@ -20,7 +20,7 @@ mod site_policy;
 pub use decision::{DecisionProjection, RegionalDecisionEnd};
 #[cfg(test)]
 pub(crate) use decision::{
-    envelopes_for_tests as decision_envelopes_for_tests,
+    amended_regional_envelopes_for_tests, envelopes_for_tests as decision_envelopes_for_tests,
     expired_envelopes_for_tests as expired_decision_envelopes_for_tests,
 };
 use eew_products::{
@@ -37,8 +37,8 @@ use eew_products::{
     station_intensity::{STATION_MMI_SCHEMA, StationMmiObservation},
 };
 use eew_protocol::{
-    Lifecycle, MONITORED_SITE_STATE_SCHEMA, MonitoredSite, OpaqueId, ProductEnvelope,
-    ProductKind as EnvelopeKind, ProtocolTimestamp, Revision,
+    Lifecycle, LineageKind, LineageReference, MONITORED_SITE_STATE_SCHEMA, MonitoredSite, OpaqueId,
+    ProductEnvelope, ProductKind as EnvelopeKind, ProtocolTimestamp, Revision,
 };
 
 /// One product the backend holds, as this console can describe it.
@@ -151,6 +151,12 @@ impl<T> SiteProduct<T> {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ProjectedViewport {
+    payload: WaveformViewport,
+    capture_parents: Vec<LineageReference>,
+}
+
 /// The typed products of one coherent backend state.
 ///
 /// Deliberately the same shape the renderer already consumed when the console
@@ -193,7 +199,7 @@ pub struct Projected {
         Vec<StationProduct<eew_products::local_magnitude::SourceMagnitudeObservation>>,
     hypotheses: Vec<eew_products::source::EventHypothesis>,
     /// Waveform viewports, by the channel they carry.
-    viewports: std::collections::BTreeMap<String, WaveformViewport>,
+    viewports: std::collections::BTreeMap<String, ProjectedViewport>,
     /// The open historical session, when one has been published.
     session: Option<serde_json::Value>,
     pub(super) channel_geography: Vec<crate::station_array::Epoch>,
@@ -734,8 +740,18 @@ impl Projected {
             }
             EnvelopeKind::WaveformViewport => {
                 let viewport = decode!(WaveformViewport);
-                self.viewports
-                    .insert(viewport.canonical_source.clone(), viewport);
+                self.viewports.insert(
+                    viewport.canonical_source.clone(),
+                    ProjectedViewport {
+                        payload: viewport,
+                        capture_parents: envelope
+                            .lineage
+                            .iter()
+                            .filter(|parent| parent.kind == LineageKind::CaptureSegment)
+                            .cloned()
+                            .collect(),
+                    },
+                );
             }
             // The session travels as its own schema rather than a typed
             // product: what a console shows about it is provenance, and
@@ -1979,7 +1995,16 @@ impl Projected {
     /// The viewport for one channel, when one has been published.
     #[must_use]
     pub fn viewport(&self, canonical_source: &str) -> Option<&WaveformViewport> {
-        self.viewports.get(canonical_source)
+        self.viewport_with_capture_parents(canonical_source)
+            .map(|(viewport, _)| viewport)
+    }
+
+    pub(crate) fn viewport_with_capture_parents(
+        &self,
+        canonical_source: &str,
+    ) -> Option<(&WaveformViewport, &[LineageReference])> {
+        let viewport = self.viewports.get(canonical_source)?;
+        Some((&viewport.payload, &viewport.capture_parents))
     }
 
     /// What the input link is doing, when the backend has said.

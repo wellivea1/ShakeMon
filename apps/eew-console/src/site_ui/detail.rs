@@ -46,7 +46,8 @@ pub(super) fn panel(
     projected: &Projected,
     site: &MonitoredSite,
     backend: &BackendView,
-) {
+    observe_arrivals: bool,
+) -> Option<super::VisibleArrival> {
     ui.horizontal_wrapped(|ui| {
         for candidate in Tab::all() {
             ui.selectable_value(tab, candidate, candidate.label());
@@ -55,7 +56,9 @@ pub(super) fn panel(
     theme::rule(ui);
     match tab {
         Tab::Overview => overview(ui, projected, site, backend),
-        Tab::Arrivals => super::nominal_site_arrivals(ui, projected, site, backend),
+        Tab::Arrivals => {
+            return super::nominal_site_arrivals(ui, projected, site, backend, observe_arrivals);
+        }
         Tab::Motion => {
             super::nominal_site_motion(ui, projected, site, backend);
             super::motion_envelopes(ui, projected, site, backend);
@@ -67,6 +70,7 @@ pub(super) fn panel(
             super::field_references(ui, projected, site, backend);
         }
     }
+    None
 }
 
 fn overview(ui: &mut Ui, projected: &Projected, site: &MonitoredSite, backend: &BackendView) {

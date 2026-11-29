@@ -384,12 +384,14 @@ impl Publisher {
         let mut summary = MotionRunSummary::unavailable(config, pipeline, "not run".to_owned())?;
         summary.upstream_available = true;
         summary.unavailable_reason = None;
-        let observer = if descriptor.station_processing
-            == Some(HistoricalStationProcessing::NyquistRegularizedV6Development)
-        {
-            StationMotionObserver::for_nyquist_regularized_response(config.maximum_groups)
-        } else {
-            StationMotionObserver::new(config.maximum_groups)
+        let observer = match descriptor.station_processing {
+            Some(HistoricalStationProcessing::NyquistRegularizedV6Development) => {
+                StationMotionObserver::for_nyquist_regularized_response(config.maximum_groups)
+            }
+            Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment) => {
+                StationMotionObserver::for_rpv_phase_slope_response(config.maximum_groups)
+            }
+            _ => StationMotionObserver::new(config.maximum_groups),
         }
         .map_err(failed)?;
         Ok(Some(Self {
