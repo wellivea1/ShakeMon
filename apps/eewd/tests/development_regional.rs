@@ -2697,7 +2697,13 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
 
-    for (conflicting, renew_session) in [(false, false), (true, false), (false, true)] {
+    for (conflicting, renew_session, ahead_first) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let root = TempDir::new()?;
         let primary = TcpListener::bind("127.0.0.1:0").await?;
         let standby = TcpListener::bind("127.0.0.1:0").await?;
@@ -2742,6 +2748,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
 
         let primary_frames = frames(&[primary_station], 2)?;
         let healthy_frames = frames(&[healthy_station], 2)?;
+        let (ahead_sequence, overlap_sequence) = if ahead_first { (1, 2) } else { (4, 1) };
         let overlap = CHANNELS
             .iter()
             .enumerate()
@@ -2751,14 +2758,13 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                     primary_station,
                     channel,
                     1,
-                    u64::try_from(ordinal)? + 1,
+                    u64::try_from(ordinal)? + overlap_sequence,
                     change,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        // The standby stays healthy and runs one record ahead on the channel
-        // whose exact match (or conflict) already belongs to the current primary.
-        let ahead = frame(primary_station, CHANNELS[0], 2, 4, 29)?;
+        // Sample-time order can differ from the strictly increasing wire sequence.
+        let ahead = frame(primary_station, CHANNELS[0], 2, ahead_sequence, 29)?;
         let stale = frame(primary_station, "HHZ", 0, 5, 0)?;
         let mut future = Vec::new();
         for second in 2..4 {
@@ -2798,11 +2804,20 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             }
             let mut progress = StationDeliveryProgress::default();
             progress.wait(&observed, 6).await?;
-            for packet in healthy_frames[..3].iter().chain(&overlap) {
+            for packet in &healthy_frames[..3] {
                 b.write_all(packet).await?;
             }
-            progress.wait(&observed, 12).await?;
-            b.write_all(&ahead).await?;
+            if ahead_first {
+                b.write_all(&ahead).await?;
+                progress.wait(&observed, 10).await?;
+            }
+            for packet in &overlap {
+                b.write_all(packet).await?;
+            }
+            if !ahead_first {
+                progress.wait(&observed, 12).await?;
+                b.write_all(&ahead).await?;
+            }
             progress.wait(&observed, 13).await?;
             a.shutdown().await?;
             let handover = wait_for_standby_row(&observed, "connection_replacement", None).await?;
@@ -2920,42 +2935,48 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             })
             .ok_or("selected transport loss observation")?;
         let loss = &rows[loss_index];
-        let ahead = rows[..loss_index]
-            .iter()
-            .find(|row| {
+        let standby_delivery = |sequence| {
+            rows[..loss_index].iter().enumerate().find(|(_, row)| {
                 row["record_type"] == "station_delivery"
                     && row["station"] == primary_station
                     && row["connection"] == "b"
-                    && row["normalization"]["transport_sequence"] == 4
+                    && row["normalization"]["transport_sequence"] == sequence
             })
+        };
+        let (ahead_index, ahead) = standby_delivery(ahead_sequence)
             .ok_or("standby ahead input before selected transport loss")?;
         assert_eq!(ahead["disposition"], "unproved_redundant");
         assert_eq!(ahead["generation"], 0);
-        let earlier_standby = rows[..loss_index]
-            .iter()
-            .find(|row| {
-                row["record_type"] == "station_delivery"
-                    && row["station"] == primary_station
-                    && row["connection"] == "b"
-                    && row["normalization"]["transport_sequence"] == 1
-            })
-            .ok_or("standby comparison before running ahead")?;
+        let (overlap_index, overlap_standby) = standby_delivery(overlap_sequence)
+            .ok_or("standby comparison before selected transport loss")?;
+        assert_eq!(ahead_index < overlap_index, ahead_first);
+        if ahead_first {
+            assert_eq!(overlap_standby["sequence"]["kind"], "contiguous");
+            assert_eq!(overlap_standby["sequence"]["previous"], ahead_sequence);
+        }
         assert_eq!(
-            earlier_standby["disposition"],
+            overlap_standby["disposition"],
             if conflicting {
                 "conflicting_redundant"
             } else {
                 "equivalent_redundant"
             }
         );
-        for key in ["canonical_source", "session_id", "metadata_epoch_sha256"] {
+        for key in [
+            "canonical_source",
+            "provider_id",
+            "endpoint_id",
+            "session_id",
+            "metadata_snapshot_sha256",
+            "metadata_epoch_sha256",
+        ] {
             assert_eq!(
-                earlier_standby["normalization"][key],
+                overlap_standby["normalization"][key],
                 ahead["normalization"][key]
             );
         }
         assert_eq!(
-            earlier_standby["normalization"]["record_end_exclusive_utc"],
+            overlap_standby["normalization"]["record_end_exclusive_utc"],
             ahead["normalization"]["record_start_utc"]
         );
         assert!(
@@ -3025,9 +3046,9 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 verify_standby_witness_receipt(&proof["replacement"], &b_capture)?;
             }
             assert!(proofs.iter().any(|proof| {
-                proof["replacement"]["record_id"] == earlier_standby["capture"]["record_id"]
+                proof["replacement"]["record_id"] == overlap_standby["capture"]["record_id"]
                     && proof["replacement"]["manifest_sha256"]
-                        == earlier_standby["capture"]["manifest_sha256"]
+                        == overlap_standby["capture"]["manifest_sha256"]
             }));
             assert!(after.iter().any(|row| {
                 row["record_type"] == "standby_input_withheld"

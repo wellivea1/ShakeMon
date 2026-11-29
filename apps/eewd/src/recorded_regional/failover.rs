@@ -268,25 +268,32 @@ impl ColdFailover {
             .and_then(|latest| latest.get(source))
             .and_then(|primary| ReceiptEpoch::of(primary));
         if series.get(source).is_some_and(|old| {
-            // A healthy standby can run ahead of the primary. Keep the exact
-            // comparison for that unchanged primary receipt when a disjoint
-            // later record gives no evidence about the witnessed interval.
-            let ahead_preserves_overlap = disposition
-                == RegionalDeliveryDisposition::UnprovedRedundant
-                && matches!(
-                    old.disposition,
+            let exact_comparison = |disposition| {
+                matches!(
+                    disposition,
                     RegionalDeliveryDisposition::EquivalentRedundant
                         | RegionalDeliveryDisposition::ConflictingRedundant
                 )
-                && selected.is_some()
+            };
+            let same_scope = selected.is_some()
                 && old.selected == selected
-                && old.alternative.sample_end <= input.record_start_utc
                 && old.alternative.provider == input.provider_id
                 && old.alternative.endpoint == input.endpoint_id
                 && old.alternative.transport_session == input.session_id
                 && old.alternative.same_metadata(input);
+            // Exact comparisons for the current primary receipt take priority
+            // over disjoint, newer sample time on the same standby route.
+            let ahead_preserves_overlap = same_scope
+                && exact_comparison(old.disposition)
+                && disposition == RegionalDeliveryDisposition::UnprovedRedundant
+                && old.alternative.sample_end <= input.record_start_utc;
+            let late_overlap_replaces_ahead = same_scope
+                && old.disposition == RegionalDeliveryDisposition::UnprovedRedundant
+                && exact_comparison(disposition)
+                && input.record_end_exclusive_utc <= old.alternative.sample_start;
             ahead_preserves_overlap
-                || old.alternative.sample_end > input.record_end_exclusive_utc
+                || (old.alternative.sample_end > input.record_end_exclusive_utc
+                    && !late_overlap_replaces_ahead)
                 || (old.disposition == RegionalDeliveryDisposition::ConflictingRedundant
                     && old.selected == selected
                     && old.alternative.sample_start == input.record_start_utc
