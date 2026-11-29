@@ -518,7 +518,7 @@ mod tests {
                             viewport,
                         }],
                         markers,
-                        Some(cursor_unix_nanos),
+                        waveform_view::TimeScope::Replay(Some(cursor_unix_nanos)),
                         &mut selected,
                     );
                 });

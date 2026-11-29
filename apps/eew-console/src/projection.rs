@@ -242,14 +242,7 @@ impl Projected {
         if backend.mode != Some(eew_protocol::BackendMode::LiveShadow) {
             return projected;
         }
-        let source_now = backend.latest_publication_monotonic.and_then(|start| {
-            let elapsed = u64::try_from(
-                now.checked_duration_since(backend.publication_received_at)?
-                    .as_nanos(),
-            )
-            .ok()?;
-            start.nanos().checked_add(elapsed)
-        });
+        let source_now = backend.publication_monotonic_at(now);
         let mut withheld = std::collections::BTreeSet::new();
         for product in backend.products.iter() {
             if product.lifecycle.is_current()

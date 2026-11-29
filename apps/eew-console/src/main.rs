@@ -686,6 +686,7 @@ struct Console {
     /// is a selection a user cannot rely on.
     selected_channel: Option<String>,
     reveal_waveform_channel: bool,
+    live_waveform: waveform_view::live::LiveWaveform,
     /// Exact original window identity; expiry does not leave its values visible.
     selected_motion: Option<eew_protocol::OpaqueId>,
     selected_station_observation: Option<String>,
@@ -765,6 +766,7 @@ impl Console {
             requests: requests::UiRequests::new(session_argument()),
             selected_channel: None,
             reveal_waveform_channel: false,
+            live_waveform: waveform_view::live::LiveWaveform::default(),
             selected_motion: None,
             selected_station_observation: None,
             selected_jma_station: String::new(),
@@ -1510,7 +1512,7 @@ impl eframe::App for Console {
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
         }
-        let viewport_decision_rows = self.body(ctx, replay_clock_stale);
+        let viewport_decision_rows = self.body(ctx, replay_clock_stale, display_now);
         let viewport_decision_rows = if self.system_visible || self.shortcuts_visible {
             None
         } else {
@@ -1983,6 +1985,7 @@ impl Console {
         &mut self,
         ctx: &egui::Context,
         replay_clock_stale: bool,
+        display_now: std::time::Instant,
     ) -> Option<Vec<serde_json::Value>> {
         let mut decision_rows = None;
         egui::CentralPanel::default()
@@ -2041,7 +2044,13 @@ impl Console {
                         console.pinned = None;
                     }
                 }),
-                View::Waveforms => self.waveforms(ui, replay_clock_stale),
+                View::Waveforms => {
+                    if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
+                        waveform_view::live::show(self, ui, display_now);
+                    } else {
+                        self.waveforms(ui, replay_clock_stale);
+                    }
+                }
                 View::Sites => self.padded_scroll(ui, "sites", |console, ui| {
                     if console.capture_omits_private_sites() {
                         theme::note(ui, "Monitored sites are hidden in this capture.");
@@ -2173,7 +2182,7 @@ impl Console {
             ui,
             &traces,
             &markers,
-            cursor,
+            waveform_view::TimeScope::Replay(cursor),
             &mut self.selected_channel,
             &mut self.reveal_waveform_channel,
             footer.as_deref(),

@@ -56,15 +56,7 @@ pub(crate) fn next_repaint_after(backend: &BackendView, now: Instant) -> Option<
     if now < backend.publication_received_at {
         return backend.publication_received_at.checked_duration_since(now);
     }
-    let elapsed = u64::try_from(
-        now.checked_duration_since(backend.publication_received_at)?
-            .as_nanos(),
-    )
-    .ok()?;
-    let current = backend
-        .latest_publication_monotonic?
-        .nanos()
-        .checked_add(elapsed)?;
+    let current = backend.publication_monotonic_at(now)?;
     backend
         .products
         .iter()
