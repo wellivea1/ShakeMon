@@ -1230,8 +1230,11 @@ impl Console {
     }
     pub(super) fn field_key(&self, ui: &mut Ui) {
         if self.operator.intensity {
-            if let Some(f) = self.map_intensity() {
-                let basis = format!("Source MMI from {:?}", f.input_prediction.measure);
+            if self.map_intensity().is_some() {
+                let basis = match self.measure {
+                    eew_viz::ramp::Measure::Pga => "Source MMI from PGA at cell centres",
+                    eew_viz::ramp::Measure::Pgv => "Source MMI from PGV at cell centres",
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(basis).size(11.5).strong());
                     let (blend, alpha) = self.map_blend();
@@ -1257,7 +1260,12 @@ impl Console {
             self.projected.map_field_info(self.measure)
         {
             let key = eew_viz::legend::legend(self.surface(), kind, &self.layers);
-            panels::map_field_key(ui, kind.label(), qualification, &key, self.map_blend());
+            let label = if kind == eew_products::ground_motion::ProductKind::SourcePrediction {
+                "Source prediction at native cell centres"
+            } else {
+                kind.label()
+            };
+            panels::map_field_key(ui, label, qualification, &key, self.map_blend());
         }
     }
     pub(super) fn open_recording_window(&mut self, ctx: &egui::Context) {

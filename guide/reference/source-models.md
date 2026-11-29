@@ -186,6 +186,12 @@ finite-window observed motion; the model and site response are unselected and
 uncalibrated. The released grid/1 reader remains available. See the exact fields and serialized
 parameter names in [FieldConfig](../../crates/eew-products/src/source_prediction.rs).
 
+Each painted cell represents its centre. Near the model boundary, a painted
+cell can cover coordinates outside the model's distance limit. For a saved
+site, **Sites → Motion → Backend nominal-site motion references** evaluates the
+saved coordinates and applies the model's pointwise support limits. Both
+references use the declared site scenario.
+
 ## Inspect separate source MMI
 
 For conditional source MMI inspection, add an optional `intensity` alongside
