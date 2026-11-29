@@ -3457,7 +3457,7 @@ mod tests {
 
         let (local, incompatible) = pair(2, "ML_hutton_boore1987_development")?;
         backend.products = vec![local, incompatible].into();
-        let projected = Projected::from_backend(&backend, received);
+        projected = Projected::from_backend(&backend, received);
         assert!(
             projected.source_predictions()[0]
                 .payload
