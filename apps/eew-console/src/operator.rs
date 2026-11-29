@@ -2133,10 +2133,7 @@ impl Console {
                                 if let Some(source) = channels.first()
                                     && ui.small_button("Waveforms").clicked()
                                 {
-                                    self.selected_channel = Some(source.clone());
-                                    self.live_waveform.select(source);
-                                    self.reveal_waveform_channel = true;
-                                    self.view = View::Waveforms;
+                                    self.open_waveform_channel(source.clone());
                                 }
                                 if ui.small_button("Inspect").clicked() {
                                     station_array::inspect_instrument(self, s);
