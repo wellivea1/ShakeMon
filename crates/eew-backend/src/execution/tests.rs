@@ -352,7 +352,10 @@ async fn backlog_count_disconnects_client_but_owner_keeps_running() {
 #[tokio::test]
 async fn encoded_byte_budget_includes_inflight_output_and_releases_on_drop() {
     let mut backend = service();
-    let (mut connection, outbox) = connect(&mut backend, hello(), 1).unwrap();
+    let mut preparations = Preparations::new(Arc::new(
+        crate::service::PreparedReplay::prepare_cancellable,
+    ));
+    let (mut connection, outbox) = connect(&mut backend, &mut preparations, hello(), 1).unwrap();
     let outbox = outbox.unwrap();
     drop(next(&mut connection).await);
     let mut error = session::protocol_error(
@@ -691,20 +694,183 @@ async fn wait_for(test: impl Fn() -> bool) {
 }
 
 #[tokio::test]
+async fn actor_refuses_a_prepared_replay_with_a_mismatched_descriptor_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(directory.path()).unwrap();
+    let mut backend = service();
+    let opened = backend
+        .handle(&open("setup.digest", &written.descriptor))
+        .unwrap();
+    assert_eq!(opened.result.status, CommandStatus::Completed);
+    let epoch = backend.stream_epoch().clone();
+    let retained_digest = backend
+        .session()
+        .unwrap()
+        .verified
+        .descriptor_origin()
+        .unwrap()
+        .1;
+    let (owner, task) = ExecutionHandle::spawn(backend);
+    let mut connection = owner.connect(hello()).await.unwrap();
+    drop(next(&mut connection).await);
+
+    let mut request = open("replacement.digest", &written.descriptor);
+    request.expected_stream_epoch = epoch.clone();
+    request.arguments.expected_descriptor_sha256 = Some(
+        eew_protocol::Sha256Hex::from_content_hash(eew_domain::ContentHash::from_bytes([0; 32])),
+    );
+    owner.command(connection.generation, request).await.unwrap();
+    loop {
+        let emission = next(&mut connection).await;
+        assert!(
+            !emission
+                .messages
+                .iter()
+                .any(|message| matches!(message, LogicalMessage::Snapshot(_)))
+        );
+        if let Some(result) = emission.messages.iter().find_map(|message| match message {
+            LogicalMessage::CommandResult(result)
+                if result.command_id.as_str() == "replacement.digest" =>
+            {
+                Some(result)
+            }
+            _ => None,
+        }) {
+            assert_eq!(result.status, CommandStatus::Rejected);
+            assert_eq!(result.stream_epoch, epoch);
+            assert!(
+                result
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.message.contains("descriptor SHA-256"))
+            );
+            break;
+        }
+    }
+
+    drop(connection);
+    drop(owner);
+    let backend = task.await.unwrap();
+    assert_eq!(backend.stream_epoch(), &epoch);
+    assert_eq!(
+        backend
+            .session()
+            .unwrap()
+            .verified
+            .descriptor_origin()
+            .unwrap()
+            .1,
+        retained_digest,
+    );
+}
+
+#[tokio::test]
+async fn reconnect_retires_an_unadopted_pinned_open_before_the_snapshot() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::{Duration, Instant},
+    };
+    let ready = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let entered = ready.clone();
+    let gate = release.clone();
+    let cancelled = saw_cancel.clone();
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
+        // Model a worker whose last I/O completes successfully after its
+        // cancellation signal. The result must still be ineligible for adoption.
+        let prepared = crate::service::PreparedReplay::prepare(producer, path, include_digest)?;
+        entered.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gate.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !gate.load(Ordering::SeqCst) {
+            return Err("authored blocked preparation exceeded its test deadline".to_owned());
+        }
+        cancelled.store(stop(), Ordering::SeqCst);
+        Ok(prepared)
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(directory.path()).unwrap();
+    let mut backend = service();
+    let prior = backend
+        .handle(&open("setup.reconnect.digest", &written.descriptor))
+        .unwrap()
+        .snapshot
+        .unwrap();
+    let epoch = prior.stream_epoch.clone();
+    let digest = backend
+        .session()
+        .unwrap()
+        .verified
+        .descriptor_origin()
+        .unwrap()
+        .1;
+
+    let (owner, task) = ExecutionHandle::spawn_preparer(backend, prepare);
+    let mut original = owner.connect(hello()).await.unwrap();
+    drop(next(&mut original).await);
+    let mut request = open("reconnect.pinned", &written.descriptor);
+    request.expected_stream_epoch = epoch.clone();
+    request.arguments.expected_descriptor_sha256 = Some(digest);
+    owner
+        .command(original.generation, request.clone())
+        .await
+        .unwrap();
+    wait_for(|| ready.load(Ordering::SeqCst)).await;
+    drop(original);
+
+    let mut reconnected = owner.connect(hello()).await.unwrap();
+    let greeting = next(&mut reconnected).await;
+    let greeting_snapshot = greeting
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            LogicalMessage::Snapshot(snapshot) => Some(snapshot),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(greeting_snapshot.stream_epoch, epoch);
+    assert_eq!(greeting_snapshot.products, prior.products);
+
+    owner
+        .command(reconnected.generation, request)
+        .await
+        .unwrap();
+    let retry = next(&mut reconnected).await;
+    assert!(retry.messages.iter().any(|message| matches!(
+        message,
+        LogicalMessage::CommandResult(result)
+            if result.command_id.as_str() == "reconnect.pinned"
+                && result.status == CommandStatus::Superseded
+                && result.stream_epoch == epoch
+    )));
+    release.store(true, Ordering::SeqCst);
+    wait_for(|| saw_cancel.load(Ordering::SeqCst)).await;
+    drop(reconnected);
+    drop(owner);
+    let mut backend = task.await.unwrap();
+    assert_eq!(backend.stream_epoch(), &epoch);
+    assert_eq!(backend.snapshot().products, prior.products);
+}
+
+#[tokio::test]
 async fn slow_preparation_does_not_stop_replay_and_reset_cancels_without_activation() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let started = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let entering = started.clone();
     let stopped = cancelled.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |_producer, _path, stop| {
-        entering.store(true, Ordering::SeqCst);
-        while !stop() {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        stopped.store(true, Ordering::SeqCst);
-        Err("cancelled authored slow-preparation fault".to_owned())
-    });
+    let prepare: Arc<preparing::Prepare> =
+        Arc::new(move |_producer, _path, _include_digest, stop| {
+            entering.store(true, Ordering::SeqCst);
+            while !stop() {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            stopped.store(true, Ordering::SeqCst);
+            Err("cancelled authored slow-preparation fault".to_owned())
+        });
     let clock = manual();
     let mut backend = service();
     backend
@@ -777,7 +943,7 @@ async fn superseded_worker_must_finish_before_latest_replacement_starts() {
     let live = active.clone();
     let peak = maximum.clone();
     let gate = release.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
         let index = counts.fetch_add(1, Ordering::SeqCst);
         let now = live.fetch_add(1, Ordering::SeqCst) + 1;
         peak.fetch_max(now, Ordering::SeqCst);
@@ -786,7 +952,12 @@ async fn superseded_worker_must_finish_before_latest_replacement_starts() {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
-        let result = crate::service::PreparedReplay::prepare_cancellable(producer, path, stop);
+        let result = crate::service::PreparedReplay::prepare_cancellable(
+            producer,
+            path,
+            include_digest,
+            stop,
+        );
         live.fetch_sub(1, Ordering::SeqCst);
         result
     });
@@ -839,12 +1010,12 @@ async fn pending_and_completed_open_retries_prepare_once_and_preserve_identity()
     let calls = Arc::new(AtomicUsize::new(0));
     let gate = release.clone();
     let count = calls.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
         count.fetch_add(1, Ordering::SeqCst);
         while !gate.load(Ordering::SeqCst) && !stop() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        crate::service::PreparedReplay::prepare_cancellable(producer, path, stop)
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, include_digest, stop)
     });
     let mut lane = preparing::Preparations::new(prepare);
     let mut backend = service();
@@ -881,12 +1052,12 @@ async fn old_archive_steps_cannot_supersede_a_pending_open() {
     let started = Arc::new(AtomicBool::new(false));
     let gate = release.clone();
     let entered = started.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
         entered.store(true, Ordering::SeqCst);
         while !gate.load(Ordering::SeqCst) && !stop() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        crate::service::PreparedReplay::prepare_cancellable(producer, path, stop)
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, include_digest, stop)
     });
     let directory = tempfile::tempdir().unwrap();
     let written = crate::demo_session::write(directory.path()).unwrap();
@@ -1144,12 +1315,12 @@ async fn admitted_open_survives_connection_change_and_new_client_receives_only_n
     let release = Arc::new(AtomicBool::new(false));
     let entering = started.clone();
     let gate = release.clone();
-    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, stop| {
+    let prepare: Arc<preparing::Prepare> = Arc::new(move |producer, path, include_digest, stop| {
         entering.store(true, Ordering::SeqCst);
         while !gate.load(Ordering::SeqCst) && !stop() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        crate::service::PreparedReplay::prepare_cancellable(producer, path, stop)
+        crate::service::PreparedReplay::prepare_cancellable(producer, path, include_digest, stop)
     });
     let (owner, task) = ExecutionHandle::spawn_preparer(service(), prepare);
     let mut original = owner.connect(hello()).await.unwrap();

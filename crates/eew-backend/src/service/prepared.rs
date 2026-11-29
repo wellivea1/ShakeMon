@@ -5,7 +5,7 @@ use crate::replay_schedule::PreparationSchedule;
 use super::{
     BackendError, BackendMode, BackendService, Command, CommandOutcome, CommandStatus,
     ErrorCategory, OpenSession, Operation, Path, ProducerIdentity, ProtocolTimestamp, Rate,
-    Recoverability,
+    Recoverability, Sha256Hex,
 };
 
 pub(crate) struct PreparedReplay {
@@ -93,13 +93,18 @@ fn prepare_jma_review(
 }
 
 impl PreparedReplay {
-    pub(crate) fn prepare(producer: &ProducerIdentity, path: &Path) -> Result<Self, String> {
-        Self::prepare_cancellable(producer, path, &|| false)
+    pub(crate) fn prepare(
+        producer: &ProducerIdentity,
+        path: &Path,
+        include_digest: bool,
+    ) -> Result<Self, String> {
+        Self::prepare_cancellable(producer, path, include_digest, &|| false)
     }
 
     pub(crate) fn prepare_cancellable(
         producer: &ProducerIdentity,
         path: &Path,
+        include_digest: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
         crate::preparation::checkpoint(cancelled).map_err(|error| error.to_string())?;
@@ -107,7 +112,6 @@ impl PreparedReplay {
             .map_err(|error| error.to_string())?;
         let archive = crate::archive::read_session_cancellable(&mut verified, cancelled)
             .map_err(|error| error.to_string())?;
-
         let descriptor = verified.descriptor().clone();
         let (session_start, _) = verified.span().map_err(|error| error.to_string())?;
         let session_origin = ProtocolTimestamp::from_utc(session_start);
@@ -159,6 +163,9 @@ impl PreparedReplay {
             detection.summary(),
         )
         .map_err(|error| error.to_string())?;
+        if include_digest && let Some((_, digest)) = verified.descriptor_origin() {
+            envelope.payload["descriptor_sha256"] = serde_json::json!(digest);
+        }
         let epochs = archive.channel_geography(&descriptor);
         if !epochs.is_empty() {
             envelope.payload["channel_geography"] = serde_json::Value::Array(epochs);
@@ -248,6 +255,19 @@ impl PreparedReplay {
             health,
         })
     }
+
+    pub(super) fn prepare_for_reconstruction(
+        producer: &ProducerIdentity,
+        path: &Path,
+        products: &[eew_protocol::ProductEnvelope],
+    ) -> Result<Self, String> {
+        // Preserve session bodies and the derived lineage hashes of their original format.
+        let include_digest = products.iter().any(|product| {
+            product.product_kind == eew_protocol::ProductKind::HistoricalSession
+                && product.payload.get("descriptor_sha256").is_some()
+        });
+        Self::prepare(producer, path, include_digest)
+    }
 }
 
 impl BackendService {
@@ -294,8 +314,7 @@ impl BackendService {
             return outcome;
         }
         let result = prepared.and_then(|prepared| {
-            self.activate_prepared_replay(prepared)
-                .map_err(|error| error.to_string())
+            self.activate_requested_replay(prepared, command.arguments.expected_descriptor_sha256)
         });
         if let Err(reason) = result {
             return self.reject(
@@ -361,6 +380,23 @@ impl BackendService {
             site_policy,
             site_policy_epoch
         );
+    }
+
+    pub(super) fn activate_requested_replay(
+        &mut self,
+        prepared: PreparedReplay,
+        expected_descriptor_sha256: Option<Sha256Hex>,
+    ) -> Result<(), String> {
+        let verified_digest = prepared
+            .session
+            .verified
+            .descriptor_origin()
+            .map(|(_, hash)| hash);
+        if expected_descriptor_sha256.is_some() && expected_descriptor_sha256 != verified_digest {
+            return Err("replay descriptor SHA-256 differs from the expected digest".to_owned());
+        }
+        self.activate_prepared_replay(prepared)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn activate_prepared_replay(

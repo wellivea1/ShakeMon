@@ -9,7 +9,7 @@ use crate::{
 use eew_protocol::ProducerIdentity;
 use std::path::{Path, PathBuf};
 
-pub(super) type Prepare = dyn Fn(&ProducerIdentity, &Path, &dyn Fn() -> bool) -> Result<PreparedReplay, String>
+pub(super) type Prepare = dyn Fn(&ProducerIdentity, &Path, bool, &dyn Fn() -> bool) -> Result<PreparedReplay, String>
     + Send
     + Sync;
 
@@ -157,6 +157,25 @@ impl Preparations {
         None
     }
 
+    pub(super) fn cancel_pinned_open(&mut self, service: &mut BackendService) {
+        // Enqueuing a replacement already retires any running intent.
+        let pending = self
+            .queued
+            .as_ref()
+            .or_else(|| self.running.as_ref()?.request.as_ref());
+        if pending.is_some_and(|request| {
+            request
+                .command
+                .arguments
+                .expected_descriptor_sha256
+                .is_some()
+        }) {
+            // The predecessor connection is gone. Keep the superseded receipt
+            // for an exact retry and remove the worker's adoption slot.
+            drop(self.cancel(service));
+        }
+    }
+
     pub(super) fn cancel(&mut self, service: &mut BackendService) -> Vec<Reply> {
         let mut replies = Vec::with_capacity(2);
         if let Some(running) = self.running.as_mut() {
@@ -198,8 +217,13 @@ impl Preparations {
             Intent::Open { producer, path } => {
                 let producer = producer.clone();
                 let path = path.clone();
+                let include_digest = request
+                    .command
+                    .arguments
+                    .expected_descriptor_sha256
+                    .is_some();
                 tokio::task::spawn_blocking(move || {
-                    prepare(&producer, &path, &|| stopping.cancelled())
+                    prepare(&producer, &path, include_digest, &|| stopping.cancelled())
                         .map(|p| Finished::Open(Box::new(p)))
                 })
             }

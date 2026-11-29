@@ -20,6 +20,8 @@ mod operator;
 mod paint;
 mod panels;
 mod projection;
+mod region_ui;
+mod regions;
 mod requests;
 mod scene;
 mod screenshot;
@@ -675,6 +677,7 @@ struct Console {
     /// Retain unadmitted intents and track replies without repeating a session
     /// open whose outcome became uncertain after transmission.
     requests: requests::UiRequests,
+    regions: region_ui::RegionUi,
     /// The channel selected in the waveform view.
     ///
     /// Shared with the map and the table rather than local to one surface: a
@@ -757,6 +760,11 @@ impl Console {
         );
         let home = setup.current();
         let site_ui = site_ui::State::with_watch_preference(setup.watch_site_path());
+        let regions = region_ui::RegionUi::load(
+            &std::env::args().skip(1).collect::<Vec<_>>(),
+            setup.region_preference_path(),
+            session.is_none() && requested_view.is_none() && report.is_none(),
+        );
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -771,6 +779,7 @@ impl Console {
             alerts: alerts::Router::new(alerts::Preferences::default()),
             presentations: Vec::new(),
             requests: requests::UiRequests::new(session),
+            regions,
             selected_channel: None,
             reveal_waveform_channel: false,
             live_waveform: waveform_view::live::LiveWaveform::default(),
@@ -1257,6 +1266,9 @@ impl Console {
 
     /// Translates key presses into actions using the table the overlay renders.
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.regions.is_open() {
+            return;
+        }
         if self.setup.is_open() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.setup.close();
@@ -1390,10 +1402,25 @@ impl eframe::App for Console {
         // draws the same state. Reading it twice could show a status strip and
         // a map that disagree by one delta.
         let backend = self.client.view();
-        self.backend = match self.screenshot.as_mut() {
+        let backend = match self.screenshot.as_mut() {
             Some(capture) => capture.backend_view(backend),
             None => backend,
         };
+        self.regions.reopen_saved(&backend, &mut self.requests);
+        if self.requests.service(&self.client, &backend) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        // A region snapshot and its command receipt travel separately. Keep the
+        // previous map until both agree, or a recovery snapshot resolves the cut.
+        if !self.requests.withholding_region_watch() {
+            self.backend = backend;
+        } else if self.backend.connection != backend.connection {
+            // Keep the previous scientific products, but show transport loss now.
+            std::sync::Arc::make_mut(&mut self.backend).connection = backend.connection.clone();
+        }
+        if let Some(region) = self.requests.take_confirmed_region() {
+            self.regions.confirmed(ctx, &region);
+        }
         let display_now = std::time::Instant::now();
         let replay_clock_stale = self.backend.replay_clock_stale_at(display_now);
         self.projection_cache
@@ -1618,7 +1645,8 @@ impl eframe::App for Console {
         // is stale when the console is not following the backend, or when the
         // backend says its own input is not current: an alert drawn over either
         // must not read as a live one.
-        let feed_stale = replay_clock_stale
+        let feed_stale = self.requests.withholding_region_watch()
+            || replay_clock_stale
             || !self.backend.connection.is_current()
             || self
                 .projected
@@ -1652,9 +1680,6 @@ impl eframe::App for Console {
             }
         }
 
-        if self.requests.service(&self.client, &self.backend) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        }
         if self.view != View::Watch && self.requests.opening_session() {
             egui::TopBottomPanel::top("opening_replay").show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1721,7 +1746,15 @@ impl eframe::App for Console {
         }
         self.open_recording_window(ctx);
         self.shortcut_overlay(ctx);
-        self.show_startup_setup(ctx, display_now, client::now_timestamp().ok());
+        if self.regions.is_open() {
+            let card = (self.view == View::Watch)
+                .then_some(self.operator.card_rect)
+                .flatten();
+            self.regions
+                .show(ctx, card, &self.backend, &mut self.requests);
+        } else {
+            self.show_startup_setup(ctx, display_now, client::now_timestamp().ok());
+        }
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.

@@ -351,6 +351,11 @@ impl Setup {
             .as_ref()
             .map(|path| path.with_file_name("watch-site.json"))
     }
+    pub(super) fn region_preference_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name("startup-region.json"))
+    }
     pub(super) fn is_open(&self) -> bool {
         self.draft.is_some()
     }
@@ -577,7 +582,7 @@ pub(crate) fn save_preference(path: &Path, value: &impl Serialize) -> io::Result
     Ok(())
 }
 
-fn sheet_bounds(screen: Rect, card: Option<Rect>) -> Rect {
+pub(super) fn sheet_bounds(screen: Rect, card: Option<Rect>) -> Rect {
     let inset = if screen.width() < 800. { 8. } else { 16. };
     let available = screen.shrink(inset);
     let left = (available.right() - 448.).max(available.left());

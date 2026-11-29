@@ -1041,7 +1041,12 @@ impl Console {
                         self.inspector_visible = !self.inspector_visible;
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        ui.menu_button("Tools", |ui| {
+                        let mut open_regions = false;
+                        let tools = ui.menu_button("Tools", |ui| {
+                            if self.regions.available() && ui.button("Change region…").clicked() {
+                                open_regions = true;
+                                ui.close();
+                            }
                             if !self.capture_omits_private_sites()
                                 && ui.button("Personal testing setup…").clicked()
                             {
@@ -1059,7 +1064,8 @@ impl Console {
                             if ui
                                 .add_enabled(
                                     self.backend.can_open_replay()
-                                        && !self.requests.opening_session(),
+                                        && !self.requests.opening_session()
+                                        && !self.requests.withholding_region_watch(),
                                     egui::Button::new("Open recording…"),
                                 )
                                 .clicked()
@@ -1073,11 +1079,14 @@ impl Console {
                             }
                             ui.checkbox(&mut self.operator.dark, "Night palette");
                         });
-                        let text = if stale || !self.backend.connection.is_current() {
-                            format!("{} · {}", mode(self.backend.mode), self.link_summary().0)
-                        } else {
-                            mode(self.backend.mode).to_owned()
-                        };
+                        if open_regions {
+                            self.regions.open(&self.backend, tools.response.id);
+                        }
+                        let mut text = self.watch_source();
+                        if stale || !self.backend.connection.is_current() {
+                            text.push_str(" · ");
+                            text.push_str(&self.link_summary().0);
+                        }
                         ui.label(RichText::new(format!("Experimental · {text}")).size(11.5))
                             .on_hover_text(
                                 "Experimental local console. Protective action disabled.",
@@ -1194,6 +1203,7 @@ impl Console {
         let remaining = if bound
             && self.backend.connection.is_current()
             && self.backend.mode == Some(BackendMode::LiveShadow)
+            && !self.requests.withholding_region_watch()
             && !self.capture_omits_private_sites()
         {
             let site = self.watch_publication_time(now, wall);
@@ -1221,6 +1231,13 @@ impl Console {
         now: Instant,
         wall: Option<ProtocolTimestamp>,
     ) -> Summary {
+        if self.requests.withholding_region_watch() {
+            return Summary::unavailable(if self.requests.region_open_taking_longer() {
+                "Still verifying the recording"
+            } else {
+                "Checking the local replay session"
+            });
+        }
         let shareable = self.capture_omits_private_sites();
         let site = self.watch_publication_time(now, wall);
         let summary = summary(
@@ -1241,6 +1258,13 @@ impl Console {
         }
         summary
     }
+    fn watch_source(&self) -> String {
+        self.regions.current_label(&self.backend).map_or_else(
+            || mode(self.backend.mode).to_owned(),
+            |region| format!("Offline replay · {region}"),
+        )
+    }
+
     pub(super) fn watch_card(&mut self, ctx: &egui::Context, now: Instant) {
         self.watch_card_at(ctx, now, crate::client::now_timestamp().ok());
     }
@@ -1277,7 +1301,7 @@ impl Console {
                 if alert_face(
                     ui,
                     maxw,
-                    &format!("Experimental · {}", mode(self.backend.mode)),
+                    &format!("Experimental · {}", self.watch_source()),
                     &alert.title,
                     &alert.detail,
                     alert.level,
@@ -1332,6 +1356,12 @@ impl Console {
                                     self.watch_tools(ui);
                                 }
                                 ui.separator();
+                                if self.regions.available() {
+                                    let button = ui.button("Change region…");
+                                    if button.clicked() {
+                                        self.regions.open(&self.backend, button.id);
+                                    }
+                                }
                                 if ui.button("Startup layout…").clicked() {
                                     self.operator.dismiss();
                                     self.setup.open();
@@ -1342,12 +1372,14 @@ impl Console {
                             });
                     });
                 });
-            if ctx.input(|i| {
-                i.pointer.primary_clicked()
-                    && i.pointer.interact_pos().is_some_and(|p| {
-                        !area.response.rect.contains(p) && !chooser.response.rect.contains(p)
-                    })
-            }) {
+            if !self.regions.is_open()
+                && ctx.input(|i| {
+                    i.pointer.primary_clicked()
+                        && i.pointer.interact_pos().is_some_and(|p| {
+                            !area.response.rect.contains(p) && !chooser.response.rect.contains(p)
+                        })
+                })
+            {
                 self.operator.details = false;
             }
         }

@@ -299,7 +299,7 @@ async fn run(
                             Some(next) => next,
                             None => { drop(reply.send(Err(SessionError::ExecutionUnavailable))); continue; }
                         };
-                        let result = connect(&mut service, *hello, generation);
+                        let result = connect(&mut service, &mut preparations, *hello, generation);
                         match result {
                             Ok((connection, outbox)) => {
                                 if reply.send(Ok(connection)).is_ok() { active = outbox; }
@@ -452,6 +452,7 @@ fn failure(error: SessionError) -> Failure {
 
 fn connect(
     service: &mut BackendService,
+    preparations: &mut preparing::Preparations,
     hello: ClientHello,
     generation: u64,
 ) -> Result<(Connection, Option<Outbox>), SessionError> {
@@ -473,6 +474,7 @@ fn connect(
         .iter()
         .any(|v| v == PROTOCOL_VERSION)
     {
+        preparations.cancel_pinned_open(service);
         let greeting = ServerHello {
             schema_version: SERVER_HELLO_SCHEMA.to_owned(),
             protocol_version: PROTOCOL_VERSION.to_owned(),

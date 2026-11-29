@@ -239,6 +239,27 @@ fn receipt_metadata_byte_limit_preserves_running_replay_and_original_products() 
         count < MAX_COMPLETED_COMMANDS / 2,
         "bytes, rather than count, filled the metadata window"
     );
+    let pinned = command(
+        "retention.pinned-open",
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some("authored-retention-fixture.json".to_owned()),
+            expected_descriptor_sha256: Some(Sha256Hex::from_content_hash(
+                eew_domain::ContentHash::from_bytes([0; 32]),
+            )),
+            ..Default::default()
+        },
+    );
+    let refused = backend.handle(&pinned).unwrap();
+    assert_eq!(refused.result.status, CommandStatus::Rejected);
+    assert_eq!(
+        refused.result.error.unwrap().category,
+        ErrorCategory::ResourceExhausted
+    );
+    assert!(refused.snapshot.is_none() && refused.delta.is_none());
+    assert_eq!(backend.stream_epoch, before.stream_epoch);
+    assert_eq!(backend.snapshot().products, before.products);
+
     let request = command(
         "retention.retire-running",
         CommandType::Pause,

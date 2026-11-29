@@ -150,6 +150,10 @@ pub enum Request {
     /// backend owns verification, and a console that read the descriptor would
     /// be a second opinion about whether a session is valid.
     OpenSession(String),
+    OpenPinnedSession {
+        path: String,
+        expected_descriptor_sha256: eew_protocol::Sha256Hex,
+    },
     /// Ask for one channel's waveform over an explicit range.
     ///
     /// The range is explicit rather than implied by the current view, so a
@@ -180,6 +184,7 @@ impl Request {
                 | Self::StepForward(_)
                 | Self::SeekTo(_)
                 | Self::Reset
+                | Self::OpenPinnedSession { .. }
                 | Self::Viewport { .. }
         )
     }
@@ -198,6 +203,7 @@ pub struct BackendView {
     pub connection: Connection,
     /// Local identity of the connection and stream behind replay requests.
     pub(crate) replay_generation: u64,
+    pub(crate) snapshot_generation: u64,
     /// Verified development sender fingerprint; no operator/science qualification.
     pub authentication_sha256: Option<eew_protocol::Sha256Hex>,
     /// Every product the backend currently holds, as envelopes.
@@ -245,6 +251,7 @@ impl Default for BackendView {
             replay_open_supported: false,
             connection: Connection::Connecting,
             replay_generation: 0,
+            snapshot_generation: 0,
             authentication_sha256: None,
             products: Arc::from([]),
             clock: None,
@@ -1378,6 +1385,7 @@ fn apply_message_with_site_hello(
                         view.site_publication_clock = None;
                     }
                     mark_snapshot_compatible(view);
+                    view.snapshot_generation = view.snapshot_generation.wrapping_add(1);
                     view.qualification = qualification;
                     view.mode = Some(mode);
                     view.waveform_viewport_supported = waveform_viewport_supported;
@@ -1692,6 +1700,17 @@ fn build_command(
             CommandType::OpenVerifiedReplay,
             CommandArguments {
                 descriptor_path: Some(path),
+                ..CommandArguments::default()
+            },
+        ),
+        Request::OpenPinnedSession {
+            path,
+            expected_descriptor_sha256,
+        } => (
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some(path),
+                expected_descriptor_sha256: Some(expected_descriptor_sha256),
                 ..CommandArguments::default()
             },
         ),
