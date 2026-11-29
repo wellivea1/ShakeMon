@@ -534,6 +534,8 @@ enum StationXmlAdmissionCli {
     ProviderV3,
     ProviderV4,
     ProviderV5,
+    #[value(name = "provider-ascii-latin1-v6")]
+    ProviderAsciiLatin1V6,
 }
 
 impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
@@ -543,6 +545,7 @@ impl From<StationXmlAdmissionCli> for eew_ingest::StationXmlAdmissionProfile {
             StationXmlAdmissionCli::ProviderV3 => Self::ProviderV3,
             StationXmlAdmissionCli::ProviderV4 => Self::ProviderV4,
             StationXmlAdmissionCli::ProviderV5 => Self::ProviderV5,
+            StationXmlAdmissionCli::ProviderAsciiLatin1V6 => Self::ProviderAsciiLatin1V6,
         }
     }
 }

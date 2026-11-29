@@ -150,6 +150,14 @@ timestamp and count-unit conventions. The annotation stays in the original
 hashed document and does not provide waveform identity, units, orientation or
 response data. Omit the selection to use the legacy admission profile.
 
+For an original document declaring `ISO-8859-1` whose bytes are entirely
+7-bit ASCII, select `stationxml-rs/0.2.4+eew-preflight/6`. The waveform
+normalization and assembly commands select the same profile with
+`--stationxml-admission provider-ascii-latin1-v6`. The reader checks the
+declaration and parses the original bytes in place. High-bit bytes under
+this declaration are refused. Snapshot, epoch and retained response
+identities keep the original metadata provenance.
+
 ### Explicit Nyquist-regularized processing
 
 A schema-6 descriptor may set

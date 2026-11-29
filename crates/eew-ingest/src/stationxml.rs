@@ -40,6 +40,8 @@ const PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/2";
 const PROVIDER_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/3";
 const COUNT_UNIT_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/4";
 const EARTHSCOPE_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/5";
+const ASCII_LATIN1_PARSER_IDENTITY: &str = "stationxml-rs/0.2.4+eew-preflight/6";
+const ASCII_LATIN1_REQUIRED: &str = "non-ASCII bytes in ISO-8859-1 XML";
 const IRIS_NAMESPACE: &str = "http://www.fdsn.org/xml/station/1/iris";
 
 /// Versioned admission semantics; released v2 parsing remains available.
@@ -53,6 +55,8 @@ pub enum StationXmlAdmissionProfile {
     ProviderV4,
     /// Provider v4 conventions plus the EarthScope station network annotation.
     ProviderV5,
+    /// Provider v5 conventions plus ISO-8859-1 declarations on 7-bit originals.
+    ProviderAsciiLatin1V6,
 }
 
 impl StationXmlAdmissionProfile {
@@ -63,6 +67,7 @@ impl StationXmlAdmissionProfile {
             Self::ProviderV3 => PROVIDER_PARSER_IDENTITY,
             Self::ProviderV4 => COUNT_UNIT_PARSER_IDENTITY,
             Self::ProviderV5 => EARTHSCOPE_PARSER_IDENTITY,
+            Self::ProviderAsciiLatin1V6 => ASCII_LATIN1_PARSER_IDENTITY,
         }
     }
     pub fn from_parser_identity(value: &str) -> Result<Self, StationXmlError> {
@@ -71,11 +76,16 @@ impl StationXmlAdmissionProfile {
             PROVIDER_PARSER_IDENTITY => Ok(Self::ProviderV3),
             COUNT_UNIT_PARSER_IDENTITY => Ok(Self::ProviderV4),
             EARTHSCOPE_PARSER_IDENTITY => Ok(Self::ProviderV5),
+            ASCII_LATIN1_PARSER_IDENTITY => Ok(Self::ProviderAsciiLatin1V6),
             _ => Err(StationXmlError::InvalidMetadata {
                 field: "parser_identity",
                 reason: "unsupported StationXML admission identity",
             }),
         }
+    }
+
+    const fn supports_iris_annotation(self) -> bool {
+        matches!(self, Self::ProviderV5 | Self::ProviderAsciiLatin1V6)
     }
 }
 
@@ -84,6 +94,9 @@ impl StationXmlAdmissionProfile {
 pub struct StationXmlAdmissionConventions {
     pub ascii_declaration: bool,
     pub timezone_free_utc_values: usize,
+    /// The original ISO-8859-1 declaration was accepted on entirely ASCII bytes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ascii_latin1_declaration: bool,
 }
 /// Stable schema for the project-owned response model retained after parsing.
 pub const ADMITTED_INSTRUMENT_RESPONSE_SCHEMA: &str = "eew.stationxml.instrument-response/1";
@@ -981,7 +994,19 @@ fn preflight_document(
             maximum: config.max_document_bytes,
         });
     }
-    let text = std::str::from_utf8(document).map_err(|_| StationXmlError::InvalidUtf8)?;
+    let text = std::str::from_utf8(document).map_err(|_| {
+        if profile == StationXmlAdmissionProfile::ProviderAsciiLatin1V6
+            && matches!(Reader::from_reader(document).read_event(), Ok(Event::Decl(declaration))
+                if declaration.encoding().is_some_and(|encoding|
+                    encoding.is_ok_and(|name| name.eq_ignore_ascii_case(b"ISO-8859-1"))))
+        {
+            StationXmlError::ProhibitedConstruct {
+                construct: ASCII_LATIN1_REQUIRED,
+            }
+        } else {
+            StationXmlError::InvalidUtf8
+        }
+    })?;
     if text.starts_with('\u{feff}') {
         return Err(StationXmlError::ProhibitedConstruct {
             construct: "UTF-8 byte-order mark",
@@ -1169,6 +1194,21 @@ fn preflight_document(
                         construct: "non-XML-1.0 declaration",
                     });
                 }
+                if profile == StationXmlAdmissionProfile::ProviderAsciiLatin1V6 {
+                    let declaration_text = std::str::from_utf8(&declaration)
+                        .map_err(|_| StationXmlError::InvalidUtf8)?;
+                    let attributes = BytesStart::from_content(declaration_text, "xml".len());
+                    for attribute in attributes.attributes() {
+                        let attribute =
+                            attribute.map_err(|error| invalid_xml(error.to_string()))?;
+                        if !matches!(
+                            attribute.key.as_ref(),
+                            b"version" | b"encoding" | b"standalone"
+                        ) {
+                            return Err(invalid_xml("unsupported XML declaration attribute"));
+                        }
+                    }
+                }
                 if let Some(encoding) = declaration.encoding() {
                     let encoding = encoding.map_err(|error| invalid_xml(error.to_string()))?;
                     let ascii = encoding.as_ref().eq_ignore_ascii_case(b"ascii")
@@ -1178,6 +1218,15 @@ fn preflight_document(
                         && document.is_ascii()
                     {
                         conventions.ascii_declaration = true;
+                    } else if profile == StationXmlAdmissionProfile::ProviderAsciiLatin1V6
+                        && encoding.as_ref().eq_ignore_ascii_case(b"ISO-8859-1")
+                    {
+                        if !document.is_ascii() {
+                            return Err(StationXmlError::ProhibitedConstruct {
+                                construct: ASCII_LATIN1_REQUIRED,
+                            });
+                        }
+                        conventions.ascii_latin1_declaration = true;
                     } else if !encoding.as_ref().eq_ignore_ascii_case(b"utf-8") {
                         return Err(StationXmlError::ProhibitedConstruct {
                             construct: "non-UTF-8 XML encoding",
@@ -1272,9 +1321,7 @@ fn validate_root(
             b"schemaVersion" => schema_version = Some(value),
             b"xmlns:xsi" => xsi_namespace = Some(value),
             b"xsi:schemaLocation" => schema_location = Some(value),
-            b"xmlns:iris"
-                if profile == StationXmlAdmissionProfile::ProviderV5 && value == IRIS_NAMESPACE =>
-            {
+            b"xmlns:iris" if profile.supports_iris_annotation() && value == IRIS_NAMESPACE => {
                 iris_namespace_declared = true;
             }
             _ => {
@@ -1337,7 +1384,7 @@ fn validate_nested_namespace_use(
                 construct: "nested namespace redeclaration",
             });
         }
-        if profile == StationXmlAdmissionProfile::ProviderV5
+        if profile.supports_iris_annotation()
             && key.contains(&b':')
             // The decoder does not use this catalogue annotation as a source ID.
             && !(iris_namespace_declared
@@ -2615,7 +2662,9 @@ fn normalized_unit(
     let mut unit = units.name.to_ascii_uppercase();
     if matches!(
         profile,
-        StationXmlAdmissionProfile::ProviderV4 | StationXmlAdmissionProfile::ProviderV5
+        StationXmlAdmissionProfile::ProviderV4
+            | StationXmlAdmissionProfile::ProviderV5
+            | StationXmlAdmissionProfile::ProviderAsciiLatin1V6
     ) && unit == "COUNT"
     {
         unit = "COUNTS".to_owned();
@@ -2641,6 +2690,7 @@ fn epoch_hash(
         StationXmlAdmissionProfile::ProviderV3 => b"stationxml-channel-epoch-v2\0",
         StationXmlAdmissionProfile::ProviderV4 => b"stationxml-channel-epoch-v3\0",
         StationXmlAdmissionProfile::ProviderV5 => b"stationxml-channel-epoch-v4\0",
+        StationXmlAdmissionProfile::ProviderAsciiLatin1V6 => b"stationxml-channel-epoch-v5\0",
     });
     hasher.update(snapshot.as_bytes());
     hasher.update(source.canonical().as_bytes());
@@ -3131,6 +3181,128 @@ mod tests {
                 .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_latin1_profile_preserves_original_bytes_and_response_lineage()
+    -> Result<(), Box<dyn Error>> {
+        let utf8 = String::from_utf8(document(&channel(
+            "2024-01-01T00:00:00Z",
+            Some("2026-01-01T00:00:00Z"),
+            SENSITIVITY,
+        )))?;
+        let original = utf8.replace("encoding=\"UTF-8\"", "encoding='iso-8859-1'");
+        let read = |bytes: &[u8], profile| {
+            admit_stationxml(
+                bytes,
+                provenance()?.with_admission_profile(profile),
+                StationXmlLimits::default(),
+            )
+            .map_err(Into::<Box<dyn Error>>::into)
+        };
+        for profile in [
+            StationXmlAdmissionProfile::LegacyV2,
+            StationXmlAdmissionProfile::ProviderV3,
+            StationXmlAdmissionProfile::ProviderV4,
+            StationXmlAdmissionProfile::ProviderV5,
+        ] {
+            assert!(read(original.as_bytes(), profile).is_err());
+        }
+        let profile = StationXmlAdmissionProfile::ProviderAsciiLatin1V6;
+        let snapshot = read(original.as_bytes(), profile)?;
+        let reference = read(utf8.as_bytes(), StationXmlAdmissionProfile::ProviderV5)?;
+        assert_eq!(
+            StationXmlAdmissionProfile::from_parser_identity(
+                snapshot.provenance().parser_identity()
+            )?,
+            profile
+        );
+        assert_eq!(snapshot.raw_document(), original.as_bytes());
+        assert_eq!(snapshot.raw_sha256(), content_hash(original.as_bytes()));
+        let conventions = snapshot
+            .admission_conventions()
+            .ok_or("missing conventions")?;
+        assert!(conventions.ascii_latin1_declaration);
+        assert!(!conventions.ascii_declaration);
+        let epoch = &snapshot.catalog().epochs()[0];
+        let reference = &reference.catalog().epochs()[0];
+        assert_eq!(epoch.source(), reference.source());
+        assert_eq!(epoch.start_utc(), reference.start_utc());
+        assert_eq!(epoch.end_utc(), reference.end_utc());
+        assert_eq!(epoch.input_units(), reference.input_units());
+        assert_eq!(epoch.output_units(), reference.output_units());
+        assert_eq!(epoch.response_sha256(), reference.response_sha256());
+        assert_ne!(epoch.epoch_sha256(), reference.epoch_sha256());
+        let response = epoch
+            .instrument_response()
+            .ok_or("missing admitted response")?;
+        assert_eq!(response.parser_identity(), ASCII_LATIN1_PARSER_IDENTITY);
+        assert_eq!(response.snapshot_sha256(), snapshot.raw_sha256());
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_latin1_profile_refuses_high_bits_conflicting_declarations_and_xml_faults()
+    -> Result<(), Box<dyn Error>> {
+        let original = String::from_utf8(document(&channel(
+            "2024-01-01T00:00:00Z",
+            None,
+            SENSITIVITY,
+        )))?
+        .replace("encoding=\"UTF-8\"", "encoding=\"ISO-8859-1\"");
+        let read = |bytes: &[u8], limits| -> Result<_, Box<dyn Error>> {
+            Ok(admit_stationxml(
+                bytes,
+                provenance()?
+                    .with_admission_profile(StationXmlAdmissionProfile::ProviderAsciiLatin1V6),
+                limits,
+            )?)
+        };
+        let limits = StationXmlLimits::default();
+        let utf8_high_bit = original.replace("fixture-authority", "caf\u{e9}");
+        let latin1_high_bit = utf8_high_bit.replace("\u{e9}", "@");
+        let latin1_high_bit = latin1_high_bit
+            .bytes()
+            .map(|byte| if byte == b'@' { 0xe9 } else { byte })
+            .collect::<Vec<_>>();
+        for bytes in [utf8_high_bit.as_bytes(), &latin1_high_bit] {
+            let Err(error) = read(bytes, limits) else {
+                return Err("high bits under ISO declaration were accepted".into());
+            };
+            assert!(matches!(
+                error.downcast_ref::<StationXmlError>(),
+                Some(StationXmlError::ProhibitedConstruct {
+                    construct: ASCII_LATIN1_REQUIRED
+                })
+            ));
+        }
+        for invalid in [
+            original.replace(
+                "encoding=\"ISO-8859-1\"",
+                "encoding=\"UTF-8\" encoding=\"ISO-8859-1\"",
+            ),
+            original.replace("ISO-8859-1", "windows-1252"),
+            original.replace("?>", "?>\n<!DOCTYPE FDSNStationXML []>"),
+            original.replace("fixture-authority", "&unknown;"),
+            format!("\u{feff}{original}"),
+        ] {
+            assert!(
+                read(invalid.as_bytes(), limits).is_err(),
+                "incompatible document admitted"
+            );
+        }
+        let smaller = StationXmlLimits::new(StationXmlLimitConfig {
+            max_document_bytes: original.len() - 1,
+            ..StationXmlLimitConfig::default()
+        })?;
+        let Err(error) = read(original.as_bytes(), smaller) else {
+            return Err("ignored original size limit".into());
+        };
+        assert!(matches!(
+            error.downcast_ref::<StationXmlError>(),
+            Some(StationXmlError::DocumentTooLarge { .. })
+        ));
         Ok(())
     }
 
@@ -4071,7 +4243,7 @@ mod tests {
         ) {
             let outcome = std::panic::catch_unwind(|| {
                 if let Ok(provenance) = provenance() {
-                    for profile in [StationXmlAdmissionProfile::LegacyV2, StationXmlAdmissionProfile::ProviderV3, StationXmlAdmissionProfile::ProviderV4, StationXmlAdmissionProfile::ProviderV5] {
+                    for profile in [StationXmlAdmissionProfile::LegacyV2, StationXmlAdmissionProfile::ProviderV3, StationXmlAdmissionProfile::ProviderV4, StationXmlAdmissionProfile::ProviderV5, StationXmlAdmissionProfile::ProviderAsciiLatin1V6] {
                         let _admission = admit_stationxml(&bytes, provenance.clone().with_admission_profile(profile), StationXmlLimits::default());
                     }
                 }
