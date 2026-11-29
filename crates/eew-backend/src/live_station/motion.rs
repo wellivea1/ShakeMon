@@ -1,10 +1,12 @@
 //! Live projection of the existing independent motion kernel and native /2 products.
 
 use eew_core::{
-    Clock, ClockReading, DetectorInputFrame, NormalizedWaveformRecord, StationMotionObserver,
+    Clock, ClockReading, DetectorInputFrame, MAX_COMPONENT_RECORDS_PER_WINDOW,
+    NormalizedWaveformRecord, ResponseCorrectionValidity, StationMotionObserver,
 };
 use eew_domain::{ContentHash, MonotonicTimestamp, UtcTimestamp};
 use eew_products::geometry::GeoPoint;
+use eew_products::ground_motion_v2::StationMotionObservation;
 use eew_protocol::{Lifecycle, ProducerIdentity, ProductEnvelope, ProtocolTimestamp, Sha256Hex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,6 +20,92 @@ pub const MAX_PRODUCT_BYTES: usize = 15_728_640;
 const MAX_GROUPS: usize = 64;
 pub(super) const LEASE_NANOS: u64 = 30_000_000_000;
 const QUALIFICATION: &str = "experimental live development causal finite-window 0.5–20 Hz station PGA/PGV; native and fixed-FIR converted values distinguished; actual frame completion and monotonic lease boundaries, host UTC and source-clock accuracy unqualified; calibrated uncertainty and broadband/strong-motion qualification unknown; no intensity, interpolation, warning or qualified latency claim";
+
+/// Response-stage evidence in an unavailable regional motion revision.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ResponseEligibility {
+    pub window_start_utc: UtcTimestamp,
+    pub window_end_exclusive_utc: UtcTimestamp,
+    pub incomplete_component_coverage: bool,
+    pub channels: Vec<ResponseEligibilityChannel>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ResponseEligibilityChannel {
+    pub canonical_source: String,
+    pub capture_record_id: String,
+    pub metadata_snapshot_sha256: String,
+    pub metadata_epoch_sha256: String,
+    pub response_sha256: Option<String>,
+    pub correction: serde_json::Value,
+    pub validity: Option<ResponseCorrectionValidity>,
+}
+
+impl ResponseEligibility {
+    fn from_frame(frame: &DetectorInputFrame) -> Result<Self, serde_json::Error> {
+        let window = frame.component_window().summary();
+        let channels = window
+            .components
+            .iter()
+            // The correction stage validates and preserves this component order.
+            .zip(&frame.response_correction().summary().channels)
+            .map(|(component, response)| {
+                let record = &component.normalization;
+                Ok(ResponseEligibilityChannel {
+                    canonical_source: record.canonical_source.clone(),
+                    capture_record_id: response.capture_record_id.clone(),
+                    metadata_snapshot_sha256: record.metadata_snapshot_sha256.clone(),
+                    metadata_epoch_sha256: record.metadata_epoch_sha256.clone(),
+                    response_sha256: record.response_sha256.clone(),
+                    correction: serde_json::to_value(&response.availability)?,
+                    validity: response.validity.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            window_start_utc: window.record_start_utc,
+            window_end_exclusive_utc: window.record_end_exclusive_utc,
+            incomplete_component_coverage: window.coverage_is_incomplete(),
+            channels,
+        })
+    }
+
+    /// Reads the optional evidence while retaining compatibility with previous revisions.
+    #[must_use]
+    pub fn from_payload(
+        payload: &serde_json::Value,
+        motion: &StationMotionObservation,
+    ) -> Option<Self> {
+        if !motion.inputs.is_empty() || motion.pga.peaks.is_some() || motion.pgv.peaks.is_some() {
+            return None;
+        }
+        let evidence = payload.get("response_eligibility")?;
+        let window = payload.get("waveform_health")?.get("component_window")?;
+        let channels = evidence.get("channels")?.as_array()?;
+        let components = window.get("components")?.as_array()?;
+        if channels.len() > MAX_COMPONENT_RECORDS_PER_WINDOW
+            || channels.len() != components.len()
+            || evidence.get("window_start_utc") != window.get("record_start_utc")
+            || evidence.get("window_end_exclusive_utc") != window.get("record_end_exclusive_utc")
+            || channels.iter().zip(components).any(|(channel, component)| {
+                let normalization = &component["normalization"];
+                [
+                    "canonical_source",
+                    "capture_record_id",
+                    "metadata_snapshot_sha256",
+                    "metadata_epoch_sha256",
+                    "response_sha256",
+                ]
+                .iter()
+                .any(|field| channel.get(*field) != normalization.get(*field))
+            })
+        {
+            return None;
+        }
+        let decoded = Self::deserialize(evidence).ok()?;
+        (decoded.window_start_utc < decoded.window_end_exclusive_utc).then_some(decoded)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -289,6 +377,13 @@ impl Publisher {
             serde_json::to_value(started).map_err(bad)?;
         envelope.payload["motion_processing_completed"] =
             serde_json::to_value(completed).map_err(bad)?;
+        if value.inputs.is_empty() {
+            // A rejected component is evidence for the refusal, but is not a
+            // canonical or resampled input to a physical measurement.
+            let eligibility = ResponseEligibility::from_frame(frame).map_err(bad)?;
+            envelope.payload["response_eligibility"] =
+                serde_json::to_value(eligibility).map_err(bad)?;
+        }
         self.summary.windows += 1;
         self.summary.pga_available += u64::from(value.pga.peaks.is_some());
         self.summary.pgv_available += u64::from(value.pgv.peaks.is_some());

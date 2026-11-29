@@ -291,9 +291,60 @@ fn original_inputs(
                     channel = Some(input.canonical_source.clone());
                 }
             }
+            if let Some(evidence) = provenance.and_then(|item| item.response_eligibility.as_ref()) {
+                stacked_field(
+                    ui,
+                    "Assembled window UTC",
+                    &format!(
+                        "{} — {}",
+                        views::motion_utc(evidence.window_start_utc),
+                        views::motion_utc(evidence.window_end_exclusive_utc),
+                    ),
+                );
+                if evidence.incomplete_component_coverage {
+                    note(ui, "Incomplete component coverage in this window.");
+                }
+                for input in &evidence.channels {
+                    ui.add_space(4.0);
+                    field(ui, "Original channel", &input.canonical_source);
+                    stacked_field(ui, "Response eligibility", &response_eligibility(input));
+                    stacked_field(ui, "Original capture record", &input.capture_record_id);
+                    field(ui, "Metadata epoch SHA-256", &input.metadata_epoch_sha256);
+                    field(
+                        ui,
+                        "Metadata snapshot SHA-256",
+                        &input.metadata_snapshot_sha256,
+                    );
+                    if let Some(digest) = &input.response_sha256 {
+                        field(ui, "Response SHA-256", digest);
+                    }
+                    if ui
+                        .button(format!("Open waveform {}", input.canonical_source))
+                        .clicked()
+                    {
+                        channel = Some(input.canonical_source.clone());
+                    }
+                }
+            }
             theme::note(ui, &motion.qualification);
         });
     channel
+}
+
+fn response_eligibility(
+    input: &eew_backend::live_station::motion::ResponseEligibilityChannel,
+) -> String {
+    if let Some(validity) = &input.validity {
+        if let Some(index) = validity.valid_from_sample_index {
+            return format!("Response correction valid from input sample {index} (zero-based)");
+        }
+        return format!(
+            "Response warm-up: {} of {} samples",
+            validity.samples_after_record, validity.required_warmup_samples,
+        );
+    }
+    crate::panels::response_correction_reason(&input.correction["reason"])
+        .unwrap_or_else(|| "Response eligibility unavailable".to_owned())
 }
 
 /// Keyboard/screen-reader equivalent of clicking a marker, including windows

@@ -11,7 +11,10 @@
 //! a map with something invented, which is not.
 
 use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
-use eew_backend::{WaveformViewport, live_station::count_window};
+use eew_backend::{
+    WaveformViewport,
+    live_station::{count_window, motion::ResponseEligibility},
+};
 
 mod decision;
 #[cfg(test)]
@@ -139,6 +142,7 @@ pub(crate) struct StationMotionProvenance {
     revision: Revision,
     pub producer_configuration_sha256: Sha256Hex,
     pub models: Vec<LineageReference>,
+    pub response_eligibility: Option<ResponseEligibility>,
 }
 
 /// One validated private-site product with its envelope identity and provenance.
@@ -905,6 +909,10 @@ impl Projected {
                             .filter(|parent| parent.kind == LineageKind::Model)
                             .cloned()
                             .collect(),
+                        response_eligibility: ResponseEligibility::from_payload(
+                            &envelope.payload,
+                            &motion,
+                        ),
                     },
                 );
                 self.station_motion
@@ -6333,6 +6341,87 @@ mod tests {
             }
             assert!(!readable.contains("authored.capture"), "{readable}");
         }
+    }
+
+    #[test]
+    fn unavailable_motion_keeps_original_response_evidence_in_its_own_revision() {
+        use eew_backend::live_station::motion::ResponseEligibility;
+
+        let mut healthy = motion_fixture();
+        let mut refused = healthy.clone();
+        refused.revision = Revision::new(2).unwrap();
+        let now = refused.created_utc.unix_nanos();
+        refused.payload["pga"]["peaks"] = serde_json::Value::Null;
+        refused.payload["pga"]["valid_grid_start_utc"] = serde_json::Value::Null;
+        refused.payload["pga"]["valid_grid_end_exclusive_utc"] = serde_json::Value::Null;
+        refused.payload["pga"]["valid_sample_count"] = 0.into();
+        refused.payload["pga"]["unavailable_reason"] = "canonical_input_unavailable".into();
+        refused.payload["inputs"] = serde_json::json!([]);
+        refused.payload["response_eligibility"] = serde_json::json!({
+            "window_start_utc": now - 1_000_000_000,
+            "window_end_exclusive_utc": now,
+            "incomplete_component_coverage": true,
+            "channels": [{
+                "canonical_source": "test.Z",
+                "capture_record_id": "capture.test.Z",
+                "metadata_snapshot_sha256": "a".repeat(64),
+                "metadata_epoch_sha256": "b".repeat(64),
+                "response_sha256": "c".repeat(64),
+                "correction": {"state":"unavailable","reason":{
+                    "reason":"bounded_full_response_rejected",
+                    "detail":{"rejection":"no_registered_candidate"}
+                }},
+                "validity": null
+            }]
+        });
+        let channel = &refused.payload["response_eligibility"]["channels"][0];
+        refused.payload["waveform_health"] = serde_json::json!({"component_window": {
+            "record_start_utc": now - 1_000_000_000,
+            "record_end_exclusive_utc": now,
+            "components": [{"normalization": {
+                "canonical_source": channel["canonical_source"],
+                "capture_record_id": channel["capture_record_id"],
+                "metadata_snapshot_sha256": channel["metadata_snapshot_sha256"],
+                "metadata_epoch_sha256": channel["metadata_epoch_sha256"],
+                "response_sha256": channel["response_sha256"],
+            }}],
+        }});
+        let view = Projected::from_envelopes(std::slice::from_ref(&refused));
+        let selected = &view.station_motion()[0];
+        assert!(selected.payload.pga.peaks.is_none());
+        assert!(selected.payload.pgv.peaks.is_none());
+        assert!(selected.payload.inputs.is_empty());
+        let evidence = view
+            .station_motion_provenance(selected)
+            .unwrap()
+            .response_eligibility
+            .as_ref()
+            .unwrap();
+        assert!(evidence.incomplete_component_coverage);
+        assert_eq!(evidence.channels[0].canonical_source, "test.Z");
+        assert_eq!(
+            crate::panels::response_correction_reason(&evidence.channels[0].correction["reason"])
+                .as_deref(),
+            Some("No registered correction candidate passed")
+        );
+        healthy.revision = Revision::new(3).unwrap();
+        let newer = Projected::from_envelopes(&[healthy]);
+        assert!(newer.station_motion_provenance(selected).is_none());
+        assert!(
+            newer
+                .station_motion_provenance(&newer.station_motion()[0])
+                .unwrap()
+                .response_eligibility
+                .is_none()
+        );
+        let healthy = &newer.station_motion()[0].payload;
+        assert!(ResponseEligibility::from_payload(&refused.payload, healthy).is_none());
+        let mut wrong_record = refused.payload.clone();
+        wrong_record["response_eligibility"]["channels"][0]["capture_record_id"] =
+            "capture.test.other".into();
+        assert!(ResponseEligibility::from_payload(&wrong_record, &selected.payload).is_none());
+        refused.payload["response_eligibility"]["window_start_utc"] = (now - 1).into();
+        assert!(ResponseEligibility::from_payload(&refused.payload, &selected.payload).is_none());
     }
 
     #[test]
