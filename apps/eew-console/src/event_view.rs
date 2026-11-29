@@ -7,6 +7,7 @@ use crate::{
 };
 use eew_products::{
     source::{LifecycleState, MagnitudeEstimate, SourceGeometry, SourceRevision},
+    source_prediction::UnavailableReason,
     source_v2::SourceRevisionV2,
 };
 use eew_protocol::ProductKind;
@@ -279,10 +280,16 @@ impl SourceDetails<'_> {
         let linked = fields.iter().copied().filter(|field| {
             self.state.may_drive_display() && self.matches_field(*field, &revision_id)
         });
+        let live_source = self.state.may_drive_display()
+            && self
+                .estimate
+                .is_some_and(|source| source.live_timing.is_some());
         let mut found = false;
+        let mut found_prediction = false;
         let mut selected = None;
         for field in linked {
             found = true;
+            found_prediction |= matches!(field, NativeField::Prediction(_));
             let caption = field.label();
             if fields
                 .iter()
@@ -305,8 +312,40 @@ impl SourceDetails<'_> {
             if ui.button(format!("Inspect {caption}")).clicked() {
                 selected = Some(binding);
             }
+            if live_source && let NativeField::Prediction(prediction) = field {
+                let incompatible = prediction
+                    .cells
+                    .iter()
+                    .filter(|cell| {
+                        cell.unavailable_reason == Some(UnavailableReason::IncompatibleMagnitude)
+                    })
+                    .count();
+                if incompatible > 0 {
+                    note(
+                        ui,
+                        &format!(
+                            "Original field has {incompatible} of {} cells unavailable because the source magnitude is incompatible with the forecast model.",
+                            prediction.cells.len()
+                        ),
+                    );
+                } else if prediction
+                    .cells
+                    .iter()
+                    .all(|cell| cell.prediction.is_none())
+                {
+                    note(
+                        ui,
+                        "The original source prediction field has no available cells.",
+                    );
+                }
+            }
         }
-        if !found {
+        if live_source && !found_prediction {
+            note(
+                ui,
+                "No current source prediction field is attached to this revision.",
+            );
+        } else if !found {
             note(
                 ui,
                 "No arrival or shaking field identifies this source revision.",

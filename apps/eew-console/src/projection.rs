@@ -4049,7 +4049,7 @@ mod tests {
         );
 
         let (local, incompatible) = pair(2, "ML_hutton_boore1987_development")?;
-        backend.products = vec![local, incompatible].into();
+        backend.products = vec![local.clone(), incompatible.clone()].into();
         projected = Projected::from_backend(&backend, received);
         assert!(
             projected.source_predictions()[0]
@@ -4062,6 +4062,64 @@ mod tests {
                 })
         );
         assert_eq!(painted_cells(&projected, f64::NAN)?, 0);
+
+        let demo = bundled_at_for_tests(6_000_000_000);
+        let arrivals = demo
+            .arrival_fields()
+            .into_iter()
+            .map(|arrival| {
+                let mut arrival = arrival.clone();
+                arrival.source_revision_id = format!("{}:{}", local.product_id, local.revision);
+                let mut body = serde_json::to_value(&arrival)?;
+                body["live_timing"] = local.payload["live_timing"].clone();
+                let mut original = envelope(
+                    &arrival.product_id,
+                    ProductKind::ArrivalField,
+                    Lifecycle::Active,
+                    body,
+                );
+                original.payload_schema_version = ArrivalField::SCHEMA.to_owned();
+                original.created_utc = local.created_utc;
+                original.effective_utc = local.effective_utc;
+                original.expiry_utc = local.expiry_utc;
+                Ok(original)
+            })
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        assert_eq!(arrivals.len(), 2);
+        let event_panel = |view: &Projected| {
+            crate::a11y::tree_of(|ui| {
+                assert!(crate::event_view::show(ui, view, false, true).is_none());
+            })
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        let no_forecast = "No current source prediction field is attached to this revision.";
+        let refusal = "Original field has 4 of 4 cells unavailable because the source magnitude is incompatible with the forecast model.";
+        backend.products = [local.clone(), incompatible]
+            .into_iter()
+            .chain(arrivals.iter().cloned())
+            .collect::<Vec<_>>()
+            .into();
+        let attached = event_panel(&Projected::from_backend(&backend, received));
+        assert!(attached.contains(refusal), "{attached}");
+        assert!(attached.contains("Inspect Source Pga"), "{attached}");
+        assert!(!attached.contains(no_forecast), "{attached}");
+
+        backend.products = std::iter::once(local)
+            .chain(arrivals)
+            .collect::<Vec<_>>()
+            .into();
+        let absent = event_panel(&Projected::from_backend(&backend, received));
+        assert!(absent.contains(no_forecast), "{absent}");
+        assert!(!absent.contains(refusal), "{absent}");
+        assert!(!absent.contains("Inspect Source Pga"), "{absent}");
+        for text in [attached, absent] {
+            assert!(text.contains("Inspect Conditional P"), "{text}");
+            assert!(text.contains("Inspect Conditional S"), "{text}");
+        }
 
         backend.products = vec![parent, child].into();
         backend.latest_publication_monotonic = Some(MonotonicTimestamp::from_nanos(9));
