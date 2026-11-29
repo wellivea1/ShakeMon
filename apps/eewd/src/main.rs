@@ -742,13 +742,15 @@ mod tests {
         let base = ["eewd", "--development-regional", "private.json"];
         assert!(Cli::try_parse_from(base).is_ok());
         for flag in [
-            "--serve",
             "--dry-run",
             "--development-capture",
             "--development-station-processing",
             "--recorded-regional-series",
         ] {
-            assert!(Cli::try_parse_from(base.into_iter().chain([flag])).is_err());
+            assert!(
+                Cli::try_parse_from(base.into_iter().chain([flag])).is_err(),
+                "regional provider mode accepted {flag}"
+            );
         }
         assert!(
             Cli::try_parse_from(base.into_iter().chain([
@@ -820,6 +822,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn regional_local_service_requires_an_explicit_station_view() -> Result<()> {
+        let cli =
+            Cli::try_parse_from(["eewd", "--development-regional", "private.json", "--serve"])?;
+        let error = run(cli)
+            .await
+            .expect_err("the local regional service requires a station selector");
+        assert!(
+            error
+                .to_string()
+                .contains("requires --regional-station-view NETWORK STATION"),
+            "{error:#}"
+        );
+        Ok(())
     }
 
     #[test]
