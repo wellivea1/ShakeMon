@@ -3620,7 +3620,11 @@ async fn regional_source_retires_receiver_groups_and_repins_after_reconnect()
 #[tokio::test]
 async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socket()
 -> Result<(), Box<dyn Error>> {
+    use eew_core::ManualClock;
+    use eew_domain::{DurationNanos, MonotonicTimestamp};
+
     const SECONDS: u8 = 87;
+    const TRIPLET_ADVANCE: DurationNanos = DurationNanos::from_nanos(250_000_000);
     let root = TempDir::new()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -3671,12 +3675,21 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
     let old = frame(STATIONS[0], CHANNELS[0], 0, u64::try_from(count)? + 1, 0)?;
     let journal = root.path().join("runs/a/regional.jsonl");
     let observed = journal.clone();
+    // Keep the receipt UTC beyond the original metadata window. Advance the
+    // publication clock together for each triplet, independent of disk and TCP
+    // scheduling. The three components share one availability cut.
+    let clock = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_800_000_000_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    ));
+    let peer_clock = clock.clone();
     let (stop, shutdown) = watch::channel(false);
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
         negotiate(&mut stream).await?;
         let mut progress = StationDeliveryProgress::default();
         for (second, triplet) in packets.chunks_exact(CHANNELS.len()).enumerate() {
+            peer_clock.advance(TRIPLET_ADVANCE)?;
             for packet in triplet {
                 stream.write_all(packet).await?;
             }
@@ -3684,6 +3697,7 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
                 .wait(&observed, (second + 1) * CHANNELS.len())
                 .await?;
         }
+        peer_clock.advance(TRIPLET_ADVANCE)?;
         stream.write_all(&old).await?;
         progress.wait(&observed, count + 1).await?;
         stop.send_replace(true);
@@ -3701,7 +3715,7 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
         &path,
         &context,
         producer()?,
-        Arc::new(SystemClock::new()),
+        clock,
         shutdown,
         eewd::development_regional::RegionalRunOptions {
             working_retirement: true,
@@ -3731,7 +3745,8 @@ async fn regional_source_reclaims_receiver_epochs_within_one_document_over_socke
     assert_eq!(source["unprocessed_accepted_batches"], 0);
     assert_eq!(
         source["processing"]["registered_epochs"],
-        32 * CHANNELS.len()
+        32 * CHANNELS.len(),
+        "{source:#}"
     );
     let rows = fs::read_to_string(journal)?;
     let late = rows
