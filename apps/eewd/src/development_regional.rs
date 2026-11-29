@@ -55,10 +55,10 @@ use eew_capture::{
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
-    GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizationError, NormalizedWaveformRecord,
-    ResponsePreparationCache, SeedLinkCaptureEvent, SeedLinkIngressConnection,
-    SeedLinkIngressError, ValidatedConfig, ValidatedSeedLinkProvider,
-    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizationError, ResponsePreparationCache,
+    SeedLinkCaptureEvent, SeedLinkIngressConnection, SeedLinkIngressError, ValidatedConfig,
+    ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_domain::UtcTimestamp;
