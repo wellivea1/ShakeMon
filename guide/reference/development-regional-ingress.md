@@ -368,6 +368,11 @@ source processing, and regional run clocks. Host UTC remains unqualified.
 This is a read-only inspection of the recorded source history. Historical
 waveform reconstruction uses its own replay path and authority.
 
+In the desktop console, choose **Events** → **Inspect sealed regional
+journal** and enter the same inputs. The inspector uses `eewd` beside the
+running `eew-console` executable. The recorded source, magnitude, P/S fields,
+and cancellation details appear in a separate read-only window.
+
 ## Native source and arrivals
 
 With `--regional-working-state`, the descriptor can include

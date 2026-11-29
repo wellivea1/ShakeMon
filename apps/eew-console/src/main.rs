@@ -4,6 +4,7 @@
 
 mod a11y;
 mod alerts;
+mod archive_inspector;
 mod atlas;
 mod brand;
 mod client;
@@ -732,6 +733,7 @@ struct Console {
     map_interactions: map_interaction::Controller,
     /// Private-site selection and drafts; saved state remains backend-owned.
     site_ui: site_ui::State,
+    archive_inspector: archive_inspector::Inspector,
 }
 
 impl Console {
@@ -796,6 +798,7 @@ impl Console {
             context_render_error: None,
             map_interactions: map_interaction::Controller::default(),
             site_ui: site_ui::State::default(),
+            archive_inspector: archive_inspector::Inspector::default(),
         }
     }
 }
@@ -1609,6 +1612,9 @@ impl eframe::App for Console {
             self.watch_card(ctx, replay_clock_stale);
         }
         self.system_window(ctx);
+        if self.view == View::Events && !self.capture_omits_private_sites() {
+            self.archive_inspector.window(ctx);
+        }
         self.open_recording_window(ctx);
         self.shortcut_overlay(ctx);
         // Text fields and controls resolve focus and consume input before the
@@ -1922,6 +1928,11 @@ impl Console {
                 View::Array => station_array::show(self, ui, display_now),
                 View::Alerts => self.padded_scroll(ui, "alerts", operator::alerts_workspace),
                 View::Events => self.padded_scroll(ui, "events", |console, ui| {
+                    if !console.capture_omits_private_sites()
+                        && ui.button("Inspect sealed regional journal").clicked()
+                    {
+                        console.archive_inspector.open();
+                    }
                     if let Some(field) = event_view::show(
                         ui,
                         &console.projected,

@@ -144,7 +144,7 @@ pub(crate) fn show(ui: &mut Ui, projected: &Projected, last_observed: bool) -> O
     selected
 }
 
-struct SourceDetails<'a> {
+pub(super) struct SourceDetails<'a> {
     id: &'a str,
     revision: u32,
     state: LifecycleState,
@@ -204,7 +204,7 @@ impl<'a> From<&'a SourceRevisionV2> for SourceDetails<'a> {
 }
 
 impl SourceDetails<'_> {
-    fn show(&self, ui: &mut Ui) {
+    pub(super) fn show(&self, ui: &mut Ui) {
         field(ui, "Geometry", &self.geometry.label().replace('_', " "));
         if let SourceGeometry::ExternalReviewedSource { provider, .. } = self.geometry {
             field(ui, "Reviewed authority", provider);
@@ -302,7 +302,7 @@ impl SourceDetails<'_> {
     }
 }
 
-fn magnitude_label(magnitude: &MagnitudeEstimate) -> String {
+pub(super) fn magnitude_label(magnitude: &MagnitudeEstimate) -> String {
     let (value, scale, uncertainty, state) = match magnitude {
         MagnitudeEstimate::Unavailable => return "Unavailable".to_owned(),
         MagnitudeEstimate::LowerBound {
