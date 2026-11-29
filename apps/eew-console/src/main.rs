@@ -2116,6 +2116,7 @@ impl Console {
                             &console.projected,
                             clock_s,
                             console.selected_motion.as_ref(),
+                            console.selected_field.as_ref(),
                         ) {
                             console.tab = SideTab::Inspect;
                             console.selected_station_observation = None;

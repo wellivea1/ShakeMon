@@ -144,6 +144,11 @@ impl Selection {
         &self.id
     }
 
+    pub(crate) fn original_source_revision(&self) -> Option<(&str, u32)> {
+        let original = self.original.as_ref()?;
+        Some((&original.source_id, original.source_revision))
+    }
+
     fn resolve<'a>(&self, projected: &'a Projected) -> Option<NativeField<'a>> {
         self.resolve_from(projected, &fields(projected))
     }

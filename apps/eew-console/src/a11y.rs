@@ -1270,7 +1270,7 @@ mod tests {
         );
 
         let stations_update = tree_of(|ui| {
-            let _selection = views::stations(ui, &bundled, 7.5, None);
+            let _selection = views::stations(ui, &bundled, 7.5, None, None);
         });
         let stations_text = readable(&stations_update);
         for expected in [
