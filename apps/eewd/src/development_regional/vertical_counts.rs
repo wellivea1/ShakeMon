@@ -275,7 +275,7 @@ mod tests {
             assert_eq!(closed.is_some(), expected);
             if let Some(closed) = closed {
                 let super::WindowChange::Completed(completed) = closed.window else {
-                    panic!("first record's completed count window is unavailable");
+                    return Err("first record's completed count window is unavailable".into());
                 };
                 assert_eq!(
                     completed.latest.observation.capture_record_id.as_str(),
