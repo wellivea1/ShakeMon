@@ -955,16 +955,11 @@ impl Console {
                 });
             });
     }
-    fn alert_state(
+    fn watch_publication_time(
         &mut self,
-        ctx: &egui::Context,
         now: Instant,
         wall: Option<ProtocolTimestamp>,
-    ) -> Summary {
-        let shareable = self
-            .screenshot
-            .as_ref()
-            .is_some_and(crate::screenshot::Capture::omits_private_sites);
+    ) -> Option<crate::client::SitePublicationTime> {
         let cut = self
             .projected
             .current_site_decision()
@@ -981,11 +976,58 @@ impl Console {
             .as_deref()
             .zip(cut)
             .filter(|_| self.backend.connection.is_current());
-        let site = self.operator.site_time.preserve(
+        self.operator.site_time.preserve(
             scope,
             wall,
             self.backend.site_publication_time_at(now, wall),
-        );
+        )
+    }
+
+    pub(super) fn refresh_watch_field(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        wall: Option<ProtocolTimestamp>,
+    ) {
+        let Some(field) = self.selected_field.as_ref() else {
+            return;
+        };
+        if !field.needs_watch_refresh() {
+            return;
+        }
+        let bound = field.has_current_watch_binding(&self.projected);
+        let remaining = if bound
+            && self.backend.connection.is_current()
+            && self.backend.mode == Some(BackendMode::LiveShadow)
+            && !self.capture_omits_private_sites()
+        {
+            let site = self.watch_publication_time(now, wall);
+            current_site_summary(
+                &self.backend,
+                &self.projected,
+                self.site_ui.selected_site_id(),
+                WatchTime { now, site },
+            )
+            .and_then(|summary| summary.repaint_after)
+        } else {
+            None
+        };
+        if let Some(delay) = remaining {
+            ctx.request_repaint_after(delay);
+        } else if let Some(field) = self.selected_field.as_mut() {
+            field.withhold_watch();
+            self.field_pinned = None;
+        }
+    }
+
+    fn alert_state(
+        &mut self,
+        ctx: &egui::Context,
+        now: Instant,
+        wall: Option<ProtocolTimestamp>,
+    ) -> Summary {
+        let shareable = self.capture_omits_private_sites();
+        let site = self.watch_publication_time(now, wall);
         let summary = summary(
             &self.backend,
             &self.projected,
@@ -2770,6 +2812,7 @@ mod tests {
             return Err("expected the admitted original motion field".into());
         };
         assert_eq!(grid.revision, parent.revision.get());
+        let manual_field = field_ui::Selection::product(grid.product_id.clone());
         let only_science = update
             .products
             .iter()
@@ -2781,6 +2824,43 @@ mod tests {
                 .resolve(&Projected::from_envelopes(&only_science))
                 .is_none()
         );
+        let mut next_cut = update.products.to_vec();
+        let decision = next_cut
+            .iter_mut()
+            .find(|e| e.product_id.as_str() == current::PRODUCT_ID)
+            .ok_or("watch decision product")?;
+        decision.payload["status"]["cut_sha256"] =
+            serde_json::to_value(eew_domain::ContentHash::from_bytes([0xa5; 32]))?;
+        let next_cut = Projected::from_envelopes(&next_cut);
+        assert!(next_cut.current_site_decision().is_some());
+        assert!(selection.resolve(&next_cut).is_none());
+        let wall = wall.ok_or("observed test wall clock")?;
+        let silent_ns = i64::try_from(current::PUBLICATION_TIMEOUT.as_nanos())?;
+        let silent_wall = ProtocolTimestamp::from_utc(eew_domain::UtcTimestamp::from_unix_nanos(
+            wall.unix_nanos()
+                .checked_add(silent_ns)
+                .ok_or("wall clock overflow")?,
+        )?);
+        let _frame = ctx.run(egui::RawInput::default(), |ctx| {
+            console.refresh_watch_field(ctx, now + current::PUBLICATION_TIMEOUT, Some(silent_wall));
+        });
+        let after_silence = crate::a11y::tree_of(|ui| console.inspector_panel(ui))
+            .nodes
+            .into_iter()
+            .flat_map(|(_, node)| {
+                [
+                    node.label().map(str::to_owned),
+                    node.value().map(str::to_owned),
+                ]
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            after_silence.contains("original Watch decision evidence is no longer current"),
+            "{after_silence}"
+        );
+        assert!(manual_field.resolve(&console.projected).is_some());
         for (backend, revision) in [
             (issue, initial.identity.revision),
             (update.clone(), revised.identity.revision),
