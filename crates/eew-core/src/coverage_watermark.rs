@@ -52,7 +52,8 @@ use crate::{
     DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError,
     DetectorInputPipelineStatistics, ExpectedGroupIdentity, ExpectedStreamIdentity,
     ExpectedStreamRegistry, FrontierAdvance, FrontierError, GridSampleRate, ManualClock,
-    NormalizedWaveformRecord, SampleGrid, SampleGridError, StreamObservation, WindowIndex,
+    NormalizedWaveformRecord, PdrResponseCoefficients, SampleGrid, SampleGridError,
+    StreamObservation, WindowIndex,
 };
 
 /// Historical version-1 identity of the coverage-watermark runner, ADR-0041.
@@ -622,12 +623,49 @@ pub fn run_coverage_watermark_replay_cancellable(
     limits: CausalArchiveReplayLimits,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<CoverageWatermarkReplayResult, CoverageWatermarkError> {
+    run_coverage_watermark_replay_inner(plan, registry, pipeline_config, limits, None, cancelled)
+}
+
+/// Runs the same bounded historical replay with the pinned coefficients for an
+/// explicitly configured archived PDR response profile.
+///
+/// # Errors
+/// Returns the existing execution errors or [`CoverageWatermarkError::Cancelled`].
+pub fn run_coverage_watermark_replay_cancellable_with_pdr_response(
+    plan: CausalArchiveReplayPlan,
+    registry: ExpectedStreamRegistry,
+    pipeline_config: DetectorInputPipelineConfig,
+    limits: CausalArchiveReplayLimits,
+    pdr_response: PdrResponseCoefficients,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CoverageWatermarkReplayResult, CoverageWatermarkError> {
+    run_coverage_watermark_replay_inner(
+        plan,
+        registry,
+        pipeline_config,
+        limits,
+        Some(pdr_response),
+        cancelled,
+    )
+}
+
+fn run_coverage_watermark_replay_inner(
+    plan: CausalArchiveReplayPlan,
+    registry: ExpectedStreamRegistry,
+    pipeline_config: DetectorInputPipelineConfig,
+    limits: CausalArchiveReplayLimits,
+    pdr_response: Option<PdrResponseCoefficients>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CoverageWatermarkReplayResult, CoverageWatermarkError> {
     if cancelled() {
         return Err(CoverageWatermarkError::Cancelled);
     }
     let (records, plan_summary) = plan.into_parts();
     let mut stager =
         CoverageWatermarkStager::new(registry, pipeline_config, limits.max_output_frames())?;
+    if let Some(coefficients) = pdr_response {
+        stager.pipeline = stager.pipeline.with_pdr_response_coefficients(coefficients);
+    }
 
     let clock = ManualClock::new(
         ServerReceiptTimestamp::new(plan_summary.availability_origin_utc),

@@ -6,10 +6,10 @@ use super::{
     Stream, SystemTime, UNIX_EPOCH, connect, read_frame, snapshot, write_frame,
 };
 use eew_products::ground_motion_v2::{MotionPeaks, StationMotionObservation};
-use eew_protocol::{Delta, ProductEnvelope, ProductKind, Revision, Sha256Hex};
+use eew_protocol::{Delta, LineageKind, ProductEnvelope, ProductKind, Revision, Sha256Hex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 const REFERENCE: &str = "ede0790d583b367ce60875b8dc2e6bf09e936897eaa2db8e57c2423329b6bb43";
 const ORIGINAL_SEEK_NS: u64 = 180_000_000_000;
@@ -431,13 +431,22 @@ async fn archived_rpv_phase_slope_uses_verified_descriptor_and_original_motion()
     let evidence = Path::new(&evidence);
     let reference = pinned_json(&evidence.join("motion-reference.json"), REFERENCE)?;
     let temp = tempfile::tempdir()?;
+    let (_daemon, endpoint) = archive_daemon(temp.path(), "rpv")?;
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let selected = open_modes(&endpoint, evidence, &reference).await?;
+        verify_motion(&endpoint, &reference, &selected).await?;
+        verify_event_motion(&endpoint, &reference, &selected).await
+    })
+    .await?
+}
+
+fn archive_daemon(temp: &Path, label: &str) -> Result<(Daemon, String), Box<dyn Error>> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     #[cfg(windows)]
-    let endpoint = format!(r"\\.\pipe\eew-rpv-{}-{nonce}", std::process::id());
+    let endpoint = format!(r"\\.\pipe\eew-{label}-{}-{nonce}", std::process::id());
     #[cfg(not(windows))]
     let endpoint = temp
-        .path()
-        .join(format!("rpv-{nonce}.sock"))
+        .join(format!("{label}-{nonce}.sock"))
         .to_string_lossy()
         .into_owned();
     let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_eewd"));
@@ -445,17 +454,250 @@ async fn archived_rpv_phase_slope_uses_verified_descriptor_and_original_motion()
         .args(["--serve", "--endpoint", &endpoint])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(std::fs::File::create(temp.path().join("daemon.stderr"))?);
+        .stderr(fs::File::create(temp.join("daemon.stderr"))?);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         process.creation_flags(0x0800_0000);
     }
-    let _daemon = Daemon(process.spawn()?);
+    Ok((Daemon(process.spawn()?), endpoint))
+}
+
+fn private_fixture_json(path_var: &str, sha_var: &str) -> Result<Value, Box<dyn Error>> {
+    let path = std::env::var_os(path_var).ok_or_else(|| format!("{path_var} is required"))?;
+    let sha256 = Sha256Hex::parse(&std::env::var(sha_var)?)?;
+    pinned_json(Path::new(&path), &sha256.to_hex())
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned private PDR records, registered coefficients and independent point reference"]
+#[allow(
+    clippy::print_stdout,
+    reason = "the ignored archive control records the matched release and peaks"
+)]
+async fn archived_pdr_fixed_response_matches_original_triplet_motion() -> Result<(), Box<dyn Error>>
+{
+    let descriptor = private_fixture_json(
+        "EEW_PDR_ARCHIVE_DESCRIPTOR",
+        "EEW_PDR_ARCHIVE_DESCRIPTOR_SHA256",
+    )?;
+    let oracle = private_fixture_json("EEW_PDR_ARCHIVE_ORACLE", "EEW_PDR_ARCHIVE_ORACLE_SHA256")?;
+    let reference = private_fixture_json(
+        "EEW_PDR_ARCHIVE_REFERENCE",
+        "EEW_PDR_ARCHIVE_REFERENCE_SHA256",
+    )?;
+    let window_start = reference["window"]["motion_start_utc_ns"]
+        .as_i64()
+        .ok_or("reference motion window start")?;
+    let window_end = reference["window"]["motion_end_exclusive_utc_ns"]
+        .as_i64()
+        .ok_or("reference motion window end")?;
+    let release_ns: u64 = std::env::var("EEW_PDR_ARCHIVE_RELEASE_NS")?.parse()?;
+    let before_release = release_ns
+        .checked_sub(1)
+        .ok_or("positive modeled release")?;
+    let temp = tempfile::tempdir()?;
+    let (_daemon, endpoint) = archive_daemon(temp.path(), "pdr")?;
     tokio::time::timeout(Duration::from_secs(180), async {
-        let selected = open_modes(&endpoint, evidence, &reference).await?;
-        verify_motion(&endpoint, &reference, &selected).await?;
-        verify_event_motion(&endpoint, &reference, &selected).await
+        let mut schedule = None;
+        let mut fixed_config = None;
+        for mode in [
+            "compensated_anchor_v5_development",
+            "nyquist_regularized_v6_development",
+            "pdr_fixed_development",
+        ] {
+            let mut input = descriptor.clone();
+            input["station_processing"] = mode.into();
+            input["station_motion_development"] = serde_json::json!({});
+            let fixed = mode == "pdr_fixed_development";
+            let files = input["files"].as_array_mut().ok_or("descriptor files")?;
+            if fixed {
+                for (role, kind) in [("sos", "pdr_response_sos"), ("taps", "pdr_response_fir")] {
+                    files.push(serde_json::json!({
+                        "kind": kind,
+                        "path": oracle[role]["path"],
+                        "sha256": oracle[role]["sha256"],
+                    }));
+                }
+            }
+            let path = temp.path().join(format!("{mode}.json"));
+            fs::write(&path, serde_json::to_vec(&input)?)?;
+            let opened = command_and_snapshot(
+                &endpoint,
+                mode,
+                CommandType::OpenVerifiedReplay,
+                CommandArguments {
+                    descriptor_path: Some(path.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let session = opened
+                .products
+                .iter()
+                .find(|entry| entry.product_kind == ProductKind::HistoricalSession)
+                .ok_or("verified archived PDR session")?;
+            assert_eq!(session.payload["session_id"], descriptor["session_id"]);
+            let run = &session.payload["scientific_run"];
+            assert_eq!(run["station_processing"], mode);
+            assert_eq!(run["records_normalized"], 46);
+            assert_eq!(run["frames_consumed"], 240);
+            assert_eq!(run["warning_capability"], false);
+            let schedule_id = run["schedule_sha256"]
+                .as_str()
+                .ok_or("archive release schedule")?;
+            assert_eq!(
+                schedule
+                    .get_or_insert_with(|| schedule_id.to_owned())
+                    .as_str(),
+                schedule_id
+            );
+            let motion = &run["station_motion"];
+            if fixed {
+                assert_eq!(run["candidates"], 0);
+                assert_eq!(run["picks"], 0);
+                assert!(
+                    motion["native_measurements"].as_u64().unwrap_or_default() > 0,
+                    "{motion}"
+                );
+                assert!(
+                    motion["converted_measurements"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        > 0
+                );
+                fixed_config = run["configuration_sha256"].as_str().map(str::to_owned);
+            } else {
+                assert_eq!(run["frames_available"], 0, "{mode}");
+                assert_eq!(motion["native_measurements"], 0, "{mode}");
+                assert_eq!(motion["converted_measurements"], 0, "{mode}");
+            }
+        }
+
+        let seek = |id, position| {
+            command_and_snapshot(
+                &endpoint,
+                id,
+                CommandType::Seek,
+                CommandArguments {
+                    seek_position_ns: Some(position),
+                    ..Default::default()
+                },
+            )
+        };
+        let before = seek("pdr-before-record", before_release).await?;
+        let event = |envelope: &ProductEnvelope| {
+            envelope.product_kind == ProductKind::StationGroundMotion
+                && original_window_start(envelope) == Some(window_start)
+        };
+        assert!(!before.products.iter().any(event));
+        let after = seek("pdr-at-record", release_ns).await?;
+        assert_eq!(before.clock.replay_position_ns, Some(before_release));
+        assert_eq!(after.clock.replay_position_ns, Some(release_ns));
+        assert_eq!(before.stream_epoch, after.stream_epoch);
+        let mut stream = connect(&endpoint).await?;
+        let (current, client) = snapshot(&mut stream).await?;
+        let delta = send(
+            &mut stream,
+            &current,
+            client,
+            "pdr-release-catch-up",
+            CommandType::RequestCatchUp,
+            CommandArguments {
+                after_sequence: Some(before.sequence),
+                ..Default::default()
+            },
+        )
+        .await?
+        .ok_or("PDR release delta")?;
+        assert_eq!(delta.service_instance_id, after.service_instance_id);
+        assert_eq!(delta.stream_epoch, after.stream_epoch);
+        assert_eq!(delta.previous_sequence, before.sequence);
+        assert_eq!(delta.sequence, after.sequence);
+        assert_eq!(delta.clock.replay_position_ns, Some(release_ns));
+        let envelope = delta
+            .changes
+            .iter()
+            .map(|entry| &entry.product)
+            .find(|entry| event(entry))
+            .ok_or("missing original PDR event window at complete-record release")?;
+        assert_eq!(Some(envelope.created_utc), after.clock.data_time_utc);
+        let value: StationMotionObservation = serde_json::from_value(envelope.payload.clone())?;
+        value.validate()?;
+        assert_eq!(value.station_id, "CI.PDR.");
+        assert_eq!(
+            value.pipeline_configuration_sha256,
+            fixed_config.ok_or("fixed processing identity")?
+        );
+        assert_eq!(value.evidence_class, "historical_scientific_replay");
+        assert_eq!(value.source_clock_accuracy, "unknown");
+        assert_eq!(value.input_unit.as_deref(), Some("M/S"));
+        assert!(value.experimental && !value.warning_capability);
+        assert_eq!(value.available_at_utc, envelope.created_utc.utc());
+        assert_eq!(
+            envelope.expiry_utc.ok_or("PDR motion lease")?.unix_nanos() - envelope.created_utc.unix_nanos(),
+            30_000_000_000
+        );
+        assert_eq!(value.instrument_residual_delay_nanos, Some(23_130_000));
+        assert_eq!(value.core_signal_group_delay_nanos, Some(320_000_000));
+        assert_eq!(
+            Some(value.pgv.conversion_delay_nanos),
+            reference["separate_delays_ns"]["pgv_conversion"].as_u64()
+        );
+        assert_eq!(
+            Some(value.pga.conversion_delay_nanos),
+            reference["separate_delays_ns"]["pga_conversion"].as_u64()
+        );
+        for (role, leaf) in [("sos", "sos"), ("taps", "fir")] {
+            let digest = Sha256Hex::parse(oracle[role]["sha256"].as_str().ok_or("coefficient digest")?)?;
+            let artifact = format!("eew-core/pdr-fixed-development/1.{leaf}");
+            assert!(envelope.lineage.iter().any(|reference| {
+                reference.kind == LineageKind::Model
+                    && reference.id.as_str() == artifact
+                    && reference.sha256 == Some(digest)
+            }));
+        }
+        assert_eq!(value.inputs.len(), 3);
+        for input in &value.inputs {
+            let lineage = &reference["channel_lineage"][&input.canonical_source];
+            assert_eq!(
+                reference["stationxml_sha256"],
+                input.metadata_snapshot_sha256
+            );
+            assert_eq!(lineage["epoch_sha256"], input.metadata_epoch_sha256);
+            assert_eq!(lineage["response_sha256"], input.response_sha256);
+            let id = format!("{}:{}", input.canonical_source, input.metadata_epoch_sha256);
+            let snapshot = Sha256Hex::parse(&input.metadata_snapshot_sha256)?;
+            assert!(envelope.lineage.iter().any(|parent| {
+                parent.kind == LineageKind::ProviderObject
+                    && parent.id.as_str() == id
+                    && parent.sha256 == Some(snapshot)
+            }));
+        }
+        for (measure, key) in [(&value.pgv, "pgv_m_s"), (&value.pga, "pga_m_s2")] {
+            assert_eq!(measure.valid_sample_count, 50);
+            assert_eq!(
+                measure.valid_grid_start_utc.map(|utc| utc.unix_nanos()),
+                Some(window_start)
+            );
+            assert_eq!(
+                measure
+                    .valid_grid_end_exclusive_utc
+                    .map(|utc| utc.unix_nanos()),
+                Some(window_end)
+            );
+            compare_peaks(
+                &reference["motion"]["continuous"][key],
+                measure
+                    .peaks
+                    .as_ref()
+                    .ok_or("eligible PDR station motion")?,
+            )?;
+        }
+        println!(
+            "PDR pipe: 46 matched records, window {window_start}, release {release_ns}, 50 samples, ten matched peaks, warning=false"
+        );
+        Ok(())
     })
     .await?
 }

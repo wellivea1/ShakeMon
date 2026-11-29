@@ -927,10 +927,13 @@ pub(crate) fn track_summary(ui: &mut Ui, projected: &Projected) {
 }
 
 fn historical_station_processing(ui: &mut Ui, summary: &serde_json::Value) {
-    let profile = match summary["station_processing"].as_str() {
+    let selector = summary["station_processing"].as_str();
+    let pdr_fixed = selector == Some("pdr_fixed_development");
+    let profile = match selector {
         Some("compensated_anchor_v5_development") => "Compensated development (/5)",
         Some("nyquist_regularized_v6_development") => "Nyquist-regularized development (/6)",
         Some("rpv_phase_slope_development") => "RPV phase-slope (experimental)",
+        Some("pdr_fixed_development") => "PDR fixed response (experimental)",
         _ => return,
     };
     section(ui, "Historical station processing");
@@ -944,6 +947,9 @@ fn historical_station_processing(ui: &mut Ui, summary: &serde_json::Value) {
                 ("Candidates", "candidates"),
                 ("Picks", "picks"),
             ] {
+                if pdr_fixed && matches!(key, "candidates" | "picks") {
+                    continue;
+                }
                 if let Some(value) = summary[key].as_u64() {
                     field(ui, label, &value.to_string());
                 }
@@ -955,10 +961,15 @@ fn historical_station_processing(ui: &mut Ui, summary: &serde_json::Value) {
                 note(ui, reason);
             }
         }
-        note(
-            ui,
-            "Unselected detector and picker thresholds. Historical sample clock. Clock accuracy unknown.",
-        );
+        if pdr_fixed {
+            field(ui, "Detection", "Disabled for this response profile");
+            note(ui, "Historical sample clock. Clock accuracy unknown.");
+        } else {
+            note(
+                ui,
+                "Unselected detector and picker thresholds. Historical sample clock. Clock accuracy unknown.",
+            );
+        }
     });
 }
 

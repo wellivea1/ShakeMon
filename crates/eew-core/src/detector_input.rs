@@ -26,8 +26,8 @@ use crate::{
     ComponentCoherenceAnalyzer, ComponentCoherenceConfig, ComponentCoherenceError,
     ComponentCoherenceStatistics, ComponentCoherenceWindow, ComponentCoherenceWindowSummary,
     ComponentGroupKey, ComponentInputObservation, ComponentReleasePolicy, NormalizedWaveformRecord,
-    PhysicalUnit, ResponseCorrectionProfile, WaveformHealthAnalyzer, WaveformHealthConfig,
-    WaveformHealthError, WaveformHealthStatistics, WindowIndex,
+    PdrResponseCoefficients, PhysicalUnit, ResponseCorrectionProfile, WaveformHealthAnalyzer,
+    WaveformHealthConfig, WaveformHealthError, WaveformHealthStatistics, WindowIndex,
 };
 
 /// Stable identity for the first product-owned detector-input composition.
@@ -607,6 +607,14 @@ impl DetectorInputPipeline {
     #[must_use]
     pub const fn config(&self) -> DetectorInputPipelineConfig {
         self.config
+    }
+
+    /// Supplies the verified archive artifacts when the configured response
+    /// profile is `PdrFixedDevelopment`.
+    #[must_use]
+    pub fn with_pdr_response_coefficients(mut self, coefficients: PdrResponseCoefficients) -> Self {
+        self.correction.set_pdr_response_coefficients(coefficients);
+        self
     }
 
     #[must_use]

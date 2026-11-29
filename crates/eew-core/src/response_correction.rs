@@ -25,13 +25,14 @@ use crate::{
     BoundedResponseCorrectionRejection, CausalPassbandConfig, CausalPassbandDesign,
     ComponentRecordSummary, HealthAssessedComponentWindowSummary, HealthUseRecommendation,
     InstrumentSensitivityBasis, MetadataContinuity, NonPhysicalReason, NormalizedWaveformRecord,
-    PhysicalSampleState, PhysicalUnit, RateContinuity, ResponseContinuity, SampleContinuity,
-    SecondOrderSectionCoefficients, SessionContinuity, WaveformHealthLevel,
+    PdrFixedResponseCorrectionDesign, PdrResponseCoefficients, PhysicalSampleState, PhysicalUnit,
+    RateContinuity, ResponseContinuity, SampleContinuity, SecondOrderSectionCoefficients,
+    SessionContinuity, WaveformHealthLevel,
     bounded_response_equalizer::{
         BoundedResponseDesignRequest, design_bounded_full_response,
         design_bounded_full_response_rpv_phase_slope, design_bounded_full_response_v2,
         design_bounded_full_response_v3, design_bounded_full_response_v4, section_hash,
-        validate_transient_in_steps,
+        validate_pdr_fixed_response, validate_transient_in_steps,
     },
 };
 
@@ -39,6 +40,10 @@ const RPV_PHASE_SLOPE_SNAPSHOT_SHA256: &str =
     "db777c6c1f2edafb9b595a289b69a74db9a6f762bf16b97eb193c5ea07f211af";
 const RPV_PHASE_SLOPE_RESPONSE_SHA256: &str =
     "0db973660658ef355d0d1693784507d7816e6f7bbf1427060d8c8f2a08160ac8";
+const PDR_FIXED_SNAPSHOT_SHA256: &str =
+    "83881ac0ae046760fafcbc0fa6ce8ad0765bb3d3f1e9e338e8d89788d4225ca6";
+const PDR_FIXED_RESPONSE_SHA256: &str =
+    "1f21585a5ded63d2e61109534955c0ee66dd24884bcd9a44857ddc7f0c5f5f7d";
 
 fn registered_rpv_phase_slope_epoch(canonical_source: &str) -> Option<&'static str> {
     match canonical_source {
@@ -50,6 +55,21 @@ fn registered_rpv_phase_slope_epoch(canonical_source: &str) -> Option<&'static s
         }
         "FDSN:CI_RPV__H_H_Z" => {
             Some("2a5a75fc820a4254da623aa8dde472f7e953d65513c8ebd77a9daa22b84dff18")
+        }
+        _ => None,
+    }
+}
+
+fn registered_pdr_fixed_epoch(canonical_source: &str) -> Option<&'static str> {
+    match canonical_source {
+        "FDSN:CI_PDR__H_H_E" => {
+            Some("75e21e9574434e274bab04d87376ce35b8227ffa245ef0750780c68957a8877d")
+        }
+        "FDSN:CI_PDR__H_H_N" => {
+            Some("d6015e6bfda131fac899b202e0ece565c012ec0debba0b16b360ad23262fcc52")
+        }
+        "FDSN:CI_PDR__H_H_Z" => {
+            Some("55ab1b0d55200b02483a7e572a50eff493f0e35087aa108fa80a3b893978fe24")
         }
         _ => None,
     }
@@ -79,12 +99,19 @@ pub enum ResponseCorrectionProfile {
     NyquistRegularizedV6,
     /// Experimental phase-slope correction for three exact archived RPV epochs.
     RpvPhaseSlopeDevelopment,
+    /// Experimental fixed-response correction for three exact archived PDR epochs.
+    PdrFixedDevelopment,
 }
 
 impl ResponseCorrectionProfile {
     #[must_use]
     pub fn is_registered_rpv_phase_slope_source(canonical_source: &str) -> bool {
         registered_rpv_phase_slope_epoch(canonical_source).is_some()
+    }
+
+    #[must_use]
+    pub fn is_registered_pdr_fixed_source(canonical_source: &str) -> bool {
+        registered_pdr_fixed_epoch(canonical_source).is_some()
     }
 
     #[must_use]
@@ -100,6 +127,7 @@ impl ResponseCorrectionProfile {
             Self::CompensatedAnchorV5 => CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
             Self::NyquistRegularizedV6 => CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
             Self::RpvPhaseSlopeDevelopment => "eew-core/rpv-phase-slope-development/1",
+            Self::PdrFixedDevelopment => "eew-core/pdr-fixed-development/1",
         }
     }
 
@@ -111,6 +139,7 @@ impl ResponseCorrectionProfile {
                 "eew.causal-response-correction-channel.summary/5"
             }
             Self::NyquistRegularizedV6 => "eew.causal-response-correction-channel.summary/6",
+            Self::PdrFixedDevelopment => "eew.causal-response-correction-channel.summary/7",
         }
     }
 
@@ -123,6 +152,9 @@ impl ResponseCorrectionProfile {
             }
             Self::NyquistRegularizedV6 => {
                 "eew.causal-response-correction-component-window.summary/6"
+            }
+            Self::PdrFixedDevelopment => {
+                "eew.causal-response-correction-component-window.summary/7"
             }
         }
     }
@@ -186,6 +218,9 @@ pub enum ResponseCorrectionImplementation {
     BoundedFull {
         design: Box<BoundedFullResponseCorrectionDesign>,
     },
+    PdrFixed {
+        design: Box<PdrFixedResponseCorrectionDesign>,
+    },
     BoundedDisplacement {
         input_correction: Box<BoundedFullResponseCorrectionDesign>,
         sos_sections: Vec<SecondOrderSectionCoefficients>,
@@ -205,6 +240,7 @@ impl ResponseCorrectionImplementation {
                 ..
             } => vec![*correction_high_pass, *low_pass],
             Self::BoundedFull { design } => design.sos_sections.clone(),
+            Self::PdrFixed { design } => design.sections().to_vec(),
             Self::BoundedDisplacement { sos_sections, .. } => sos_sections.clone(),
         }
     }
@@ -213,6 +249,7 @@ impl ResponseCorrectionImplementation {
         match self {
             Self::LegacyNarrow { .. } => &[1.0],
             Self::BoundedFull { design } => &design.residual_fir_taps,
+            Self::PdrFixed { design } => design.residual_fir_taps(),
             Self::BoundedDisplacement {
                 input_correction, ..
             } => &input_correction.residual_fir_taps,
@@ -275,6 +312,8 @@ pub enum InstrumentResponseGridError {
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ResponseCorrectionUnavailableReason {
     OutsideRegisteredRpvPhaseSlopeResponse,
+    OutsideRegisteredPdrFixedResponse,
+    MissingPdrFixedResponseCoefficients,
     DisplacementAmplitudeExcluded,
     DisplacementResponseNotPrepared,
     UnsupportedDisplacementBasis {
@@ -485,6 +524,24 @@ impl CausalResponseCorrectionDesign {
         response: &AdmittedInstrumentResponse,
         profile: ResponseCorrectionProfile,
     ) -> Result<Self, ResponseCorrectionUnavailableReason> {
+        Self::for_response_with_coefficients(
+            config,
+            sample_rate_hz,
+            sensitivity_frequency_hz,
+            response,
+            profile,
+            None,
+        )
+    }
+
+    fn for_response_with_coefficients(
+        config: CausalPassbandConfig,
+        sample_rate_hz: f64,
+        sensitivity_frequency_hz: f64,
+        response: &AdmittedInstrumentResponse,
+        profile: ResponseCorrectionProfile,
+        pdr_coefficients: Option<&PdrResponseCoefficients>,
+    ) -> Result<Self, ResponseCorrectionUnavailableReason> {
         if profile == ResponseCorrectionProfile::RpvPhaseSlopeDevelopment
             && (response.decoded_response_sha256().to_hex() != RPV_PHASE_SLOPE_RESPONSE_SHA256
                 || sample_rate_hz.to_bits() != 100.0_f64.to_bits()
@@ -495,6 +552,17 @@ impl CausalResponseCorrectionDesign {
             return Err(
                 ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse,
             );
+        }
+        let pdr_fixed = profile == ResponseCorrectionProfile::PdrFixedDevelopment;
+        if pdr_fixed
+            && (response.decoded_response_sha256().to_hex() != PDR_FIXED_RESPONSE_SHA256
+                || response.stages().len() != 4
+                || sample_rate_hz.to_bits() != 100.0_f64.to_bits()
+                || sensitivity_frequency_hz.to_bits() != 1.0_f64.to_bits()
+                || config.high_pass_hz().to_bits() != 0.5_f64.to_bits()
+                || config.low_pass_hz().to_bits() != 20.0_f64.to_bits())
+        {
+            return Err(ResponseCorrectionUnavailableReason::OutsideRegisteredPdrFixedResponse);
         }
         let passband = CausalPassbandDesign::for_sample_rate(config, sample_rate_hz)
             .map_err(ResponseCorrectionUnavailableReason::PassbandUnavailable)?;
@@ -628,12 +696,15 @@ impl CausalResponseCorrectionDesign {
         }
         let regularized = profile == ResponseCorrectionProfile::NyquistRegularizedV6;
         let legacy_narrow = !regularized
+            && !pdr_fixed
             && zeros.len() == 2
             && poles.len() == 2
             && zeros
                 .iter()
                 .all(|root| root.real() == 0.0 && root.imaginary() == 0.0);
-        let bounded_full = if regularized {
+        let bounded_full = if pdr_fixed {
+            stage.number() == 1 && zeros.len() == 2 && poles.len() == 5
+        } else if regularized {
             zeros.len() == 6 && poles.len() == 11
         } else {
             matches!((zeros.len(), poles.len()), (0, 4) | (2, 4) | (4, 6))
@@ -723,24 +794,73 @@ impl CausalResponseCorrectionDesign {
                 normalization_factor,
                 declared_correction_seconds: digital_chain.declared_correction_seconds,
             };
-            let full = match profile {
-                ResponseCorrectionProfile::LegacyV3 => design_bounded_full_response(request),
-                ResponseCorrectionProfile::CompleteAnchorV4 => {
-                    design_bounded_full_response_v2(request)
-                }
-                ResponseCorrectionProfile::CompensatedAnchorV5 => {
-                    design_bounded_full_response_v3(request)
-                }
-                ResponseCorrectionProfile::NyquistRegularizedV6 => {
-                    design_bounded_full_response_v4(request)
-                }
-                ResponseCorrectionProfile::RpvPhaseSlopeDevelopment => {
-                    design_bounded_full_response_rpv_phase_slope(request)
-                }
-            }
-            .map_err(|detail| {
+            let reject = |detail| {
                 ResponseCorrectionUnavailableReason::BoundedFullResponseRejected { detail }
-            })?;
+            };
+            let (
+                implementation,
+                known_residual_delay_seconds,
+                minimum_startup_samples,
+                section_count,
+                residual_fir_tap_count,
+                discretization,
+            ) = if let Some(coefficients) = pdr_coefficients.filter(|_| pdr_fixed) {
+                let design =
+                    Box::new(validate_pdr_fixed_response(request, coefficients).map_err(reject)?);
+                let (delay, startup, sections, taps) = (
+                    design.known_residual_delay_seconds,
+                    design.minimum_startup_samples,
+                    design.sections().len(),
+                    design.residual_fir_taps().len(),
+                );
+                (
+                    ResponseCorrectionImplementation::PdrFixed { design },
+                    delay,
+                    startup,
+                    sections,
+                    taps,
+                    "direct_stationxml_response+archived_fixed_sos+archived_fixed_fir_residual",
+                )
+            } else {
+                let design = match profile {
+                    ResponseCorrectionProfile::LegacyV3 => design_bounded_full_response(request),
+                    ResponseCorrectionProfile::CompleteAnchorV4 => {
+                        design_bounded_full_response_v2(request)
+                    }
+                    ResponseCorrectionProfile::CompensatedAnchorV5 => {
+                        design_bounded_full_response_v3(request)
+                    }
+                    ResponseCorrectionProfile::NyquistRegularizedV6 => {
+                        design_bounded_full_response_v4(request)
+                    }
+                    ResponseCorrectionProfile::RpvPhaseSlopeDevelopment => {
+                        design_bounded_full_response_rpv_phase_slope(request)
+                    }
+                    ResponseCorrectionProfile::PdrFixedDevelopment => {
+                        return Err(ResponseCorrectionUnavailableReason::MissingPdrFixedResponseCoefficients);
+                    }
+                }.map_err(reject)?;
+                let (delay, startup, sections, taps) = (
+                    design.known_residual_delay_seconds,
+                    design.minimum_startup_samples,
+                    design.sos_sections.len(),
+                    design.residual_fir_taps.len(),
+                );
+                (
+                    ResponseCorrectionImplementation::BoundedFull {
+                        design: Box::new(design),
+                    },
+                    delay,
+                    startup,
+                    sections,
+                    taps,
+                    if regularized {
+                        "direct_stationxml_response+nyquist_averaged_tustin_initializer+registered_real_fir_residual"
+                    } else {
+                        "direct_stationxml_response+bounded_tustin_rational_initializer+registered_real_fir_residual"
+                    },
+                )
+            };
             return Ok(Self {
                 sample_rate_hz,
                 high_pass_hz: config.high_pass_hz(),
@@ -752,19 +872,13 @@ impl CausalResponseCorrectionDesign {
                 response_normalization_frequency_hz: normalization_frequency_hz,
                 response_normalization_magnitude: normalization_magnitude,
                 response_normalization_relative_error: (normalization_magnitude - 1.0).abs(),
-                known_residual_delay_seconds: full.known_residual_delay_seconds,
-                minimum_startup_samples: full.minimum_startup_samples,
-                section_count: full.sos_sections.len(),
-                residual_fir_tap_count: full.residual_fir_taps.len(),
-                implementation: ResponseCorrectionImplementation::BoundedFull {
-                    design: Box::new(full),
-                },
+                known_residual_delay_seconds,
+                minimum_startup_samples,
+                section_count,
+                residual_fir_tap_count,
+                implementation,
                 digital_chain,
-                discretization: if regularized {
-                    "direct_stationxml_response+nyquist_averaged_tustin_initializer+registered_real_fir_residual"
-                } else {
-                    "direct_stationxml_response+bounded_tustin_rational_initializer+registered_real_fir_residual"
-                },
+                discretization,
                 sensitivity_anchor: "complete_response_magnitude_at_instrument_sensitivity_frequency",
                 direct_form: "sos_direct_form_ii_transposed+causal_fir",
                 stable: true,
@@ -971,6 +1085,12 @@ impl CausalResponseCorrectionDesign {
                 input_correction: design,
                 ..
             } => (design.analog_zeros.clone(), design.analog_poles.clone()),
+            ResponseCorrectionImplementation::PdrFixed { design } => {
+                if response.decoded_response_sha256().to_hex() != PDR_FIXED_RESPONSE_SHA256 {
+                    return Err(InstrumentResponseGridError::ResponseStageMismatch);
+                }
+                (design.analog_zeros.clone(), design.analog_poles.clone())
+            }
         };
         crate::bounded_response_equalizer::normalized_instrument_response_grid(
             crate::bounded_response_equalizer::InstrumentResponseGridRequest {
@@ -1402,6 +1522,7 @@ pub enum CausalResponseCorrectionError {
 pub struct CausalResponseCorrectionAnalyzer {
     config: CausalPassbandConfig,
     profile: ResponseCorrectionProfile,
+    pdr_response_coefficients: Option<PdrResponseCoefficients>,
     displacement: Option<DisplacementStartup>,
     displacement_prepared_only: bool,
     streams: BTreeMap<StreamKey, StreamCorrectionState>,
@@ -1420,6 +1541,7 @@ impl CausalResponseCorrectionAnalyzer {
         Self {
             config,
             profile,
+            pdr_response_coefficients: None,
             displacement: None,
             displacement_prepared_only: false,
             streams: BTreeMap::new(),
@@ -1431,6 +1553,12 @@ impl CausalResponseCorrectionAnalyzer {
     #[must_use]
     pub const fn config(&self) -> CausalPassbandConfig {
         self.config
+    }
+
+    pub(crate) fn set_pdr_response_coefficients(&mut self, coefficients: PdrResponseCoefficients) {
+        if self.profile == ResponseCorrectionProfile::PdrFixedDevelopment {
+            self.pdr_response_coefficients = Some(coefficients);
+        }
     }
 
     /// Separate native-rate physical measurement on the fixed development band.
@@ -1515,10 +1643,8 @@ impl CausalResponseCorrectionAnalyzer {
             Ok(basis) => basis,
             Err(reason) => return Ok(ResponseDesignPreparation::NonPhysical(reason)),
         };
-        if !self.accepts_response_epoch(epoch, unit) {
-            return Ok(ResponseDesignPreparation::Unavailable(
-                ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse,
-            ));
+        if let Some(reason) = self.registered_response_refusal(epoch, unit) {
+            return Ok(ResponseDesignPreparation::Unavailable(reason));
         }
         let source = epoch.source().canonical();
         let rate = epoch.sample_rate_hz();
@@ -1545,18 +1671,45 @@ impl CausalResponseCorrectionAnalyzer {
             || self.design_results.len() < self.config.max_tracked_streams()
     }
 
-    fn accepts_response_epoch(&self, epoch: &AdmittedChannelEpoch, unit: PhysicalUnit) -> bool {
-        if self.profile != ResponseCorrectionProfile::RpvPhaseSlopeDevelopment {
-            return true;
-        }
-        self.displacement.is_none()
-            && unit == PhysicalUnit::MetresPerSecond
-            && registered_rpv_phase_slope_epoch(epoch.source().canonical())
-                .is_some_and(|expected| epoch.epoch_sha256().to_hex() == expected)
-            && epoch.snapshot_sha256().to_hex() == RPV_PHASE_SLOPE_SNAPSHOT_SHA256
-            && epoch
+    fn registered_response_refusal(
+        &self,
+        epoch: &AdmittedChannelEpoch,
+        unit: PhysicalUnit,
+    ) -> Option<ResponseCorrectionUnavailableReason> {
+        let source = epoch.source().canonical();
+        let (snapshot, response, expected_epoch, refusal) = match self.profile {
+            ResponseCorrectionProfile::RpvPhaseSlopeDevelopment => (
+                RPV_PHASE_SLOPE_SNAPSHOT_SHA256,
+                RPV_PHASE_SLOPE_RESPONSE_SHA256,
+                registered_rpv_phase_slope_epoch(source),
+                ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse,
+            ),
+            ResponseCorrectionProfile::PdrFixedDevelopment => (
+                PDR_FIXED_SNAPSHOT_SHA256,
+                PDR_FIXED_RESPONSE_SHA256,
+                registered_pdr_fixed_epoch(source),
+                ResponseCorrectionUnavailableReason::OutsideRegisteredPdrFixedResponse,
+            ),
+            _ => return None,
+        };
+        if self.displacement.is_some()
+            || unit != PhysicalUnit::MetresPerSecond
+            || !expected_epoch.is_some_and(|expected| epoch.epoch_sha256().to_hex() == expected)
+            || epoch.snapshot_sha256().to_hex() != snapshot
+            || !epoch
                 .response_sha256()
-                .is_some_and(|hash| hash.to_hex() == RPV_PHASE_SLOPE_RESPONSE_SHA256)
+                .is_some_and(|hash| hash.to_hex() == response)
+        {
+            return Some(refusal);
+        }
+        // The shared cache only stores a PDR design after verifying the fixed
+        // immutable artifacts. Repeat the possession check before cache lookup.
+        if self.profile == ResponseCorrectionProfile::PdrFixedDevelopment
+            && self.pdr_response_coefficients.is_none()
+        {
+            return Some(ResponseCorrectionUnavailableReason::MissingPdrFixedResponseCoefficients);
+        }
+        None
     }
 
     fn derive_design(
@@ -1641,12 +1794,13 @@ impl CausalResponseCorrectionAnalyzer {
             if response.sensitivity().is_none() {
                 Err(ResponseCorrectionUnavailableReason::MissingInstrumentSensitivity)
             } else {
-                CausalResponseCorrectionDesign::for_response_with_profile(
+                CausalResponseCorrectionDesign::for_response_with_coefficients(
                     self.config,
                     sample_rate_hz,
                     frequency,
                     response,
                     self.profile,
+                    self.pdr_response_coefficients.as_ref(),
                 )
             }
         } else {
@@ -1994,30 +2148,31 @@ impl CausalResponseCorrectionAnalyzer {
             .filter(|retained| retained.matches(epoch, sample_rate_hz, frequency, physical.unit()));
         // The shared preparation cache is keyed by decoded response. The
         // registered profile also requires the exact original channel epoch.
-        let design_result = if !self.accepts_response_epoch(epoch, physical.unit()) {
-            Err(ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse)
-        } else if let Some(retained) = retained {
-            if retained.result.is_ok() {
+        let design_result =
+            if let Some(reason) = self.registered_response_refusal(epoch, physical.unit()) {
+                Err(reason)
+            } else if let Some(retained) = retained {
+                if retained.result.is_ok() {
+                    bump(&mut self.counters.design_reuses)?;
+                }
+                retained.result.clone()
+            } else if let Some(design) = reusable_design {
+                // Preserve state-local reuse when the independent result cache is
+                // full. Cache pressure never changes scientific admission.
                 bump(&mut self.counters.design_reuses)?;
-            }
-            retained.result.clone()
-        } else if let Some(design) = reusable_design {
-            // Preserve state-local reuse when the independent result cache is
-            // full. Cache pressure never changes scientific admission.
-            bump(&mut self.counters.design_reuses)?;
-            Ok(design)
-        } else if self.displacement_prepared_only {
-            Err(ResponseCorrectionUnavailableReason::DisplacementResponseNotPrepared)
-        } else {
-            self.derive_design(
-                source,
-                epoch,
-                sample_rate_hz,
-                frequency,
-                physical.unit(),
-                None,
-            )?
-        };
+                Ok(design)
+            } else if self.displacement_prepared_only {
+                Err(ResponseCorrectionUnavailableReason::DisplacementResponseNotPrepared)
+            } else {
+                self.derive_design(
+                    source,
+                    epoch,
+                    sample_rate_hz,
+                    frequency,
+                    physical.unit(),
+                    None,
+                )?
+            };
         let design = match design_result {
             Ok(design) => design,
             Err(reason) => {
@@ -2147,7 +2302,8 @@ impl CausalResponseCorrectionAnalyzer {
                     ResponseCorrectionImplementation::LegacyNarrow { .. } => {
                         "frequency_dependent_causal_iir_no_constant_group_delay_claim"
                     }
-                    ResponseCorrectionImplementation::BoundedFull { .. } => {
+                    ResponseCorrectionImplementation::BoundedFull { .. }
+                    | ResponseCorrectionImplementation::PdrFixed { .. } => {
                         "fourth_order_highpass+fourth_order_lowpass_frequency_dependent_phase_plus_seven_sample_equalization_delay_with_bounded_residual"
                     }
                     ResponseCorrectionImplementation::BoundedDisplacement { .. } => {
@@ -2647,6 +2803,7 @@ pub(crate) fn nyquist_response_test_fixture() -> String {
 #[cfg(test)]
 mod tests {
     pub(super) mod nyquist;
+    mod pdr_fixed;
     use std::sync::Arc;
 
     use std::error::Error;
@@ -3456,6 +3613,41 @@ mod tests {
                 "<Pole number=\"2\"><Real>-0.02</Real>",
                 "<Pole number=\"2\"><Real>-20</Real>",
             )
+    }
+
+    #[test]
+    fn pdr_fixed_refuses_authored_metadata_even_for_registered_source() -> Result<(), Box<dyn Error>>
+    {
+        let document = odd_full_response_stationxml()
+            .replace(r#"code="XF""#, r#"code="CI""#)
+            .replace(r#"code="DIF01""#, r#"code="PDR""#)
+            .replace(r#"locationCode="00""#, r#"locationCode="""#);
+        let snapshot = admitted_response(&document)?;
+        let epoch = &snapshot.catalog().epochs()[0];
+        assert_eq!(epoch.source().canonical(), "FDSN:CI_PDR__H_H_Z");
+        assert!(ResponseCorrectionProfile::is_registered_pdr_fixed_source(
+            epoch.source().canonical()
+        ));
+        assert!(!ResponseCorrectionProfile::is_registered_pdr_fixed_source(
+            "FDSN:CI_PDR_00_H_H_Z",
+        ));
+        assert!(!ResponseCorrectionProfile::is_registered_pdr_fixed_source(
+            "FDSN:CI_RPV__H_H_Z",
+        ));
+        let mut analyzer = CausalResponseCorrectionAnalyzer::with_profile(
+            test_config()?,
+            ResponseCorrectionProfile::PdrFixedDevelopment,
+        );
+        let mut cache = ResponsePreparationCache::new(1);
+        assert_eq!(
+            analyzer.prepare_epoch_with_cache(epoch, &mut cache)?,
+            ResponseDesignPreparation::Unavailable(
+                ResponseCorrectionUnavailableReason::OutsideRegisteredPdrFixedResponse
+            )
+        );
+        assert_eq!(analyzer.statistics().design_derivations, 0);
+        assert_eq!(cache.reused_designs(), 0);
+        Ok(())
     }
 
     #[test]

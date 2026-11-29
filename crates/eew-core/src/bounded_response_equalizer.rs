@@ -9,7 +9,13 @@ use eew_ingest::{AdmittedInstrumentResponse, AdmittedPoleZero};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+mod pdr_fixed;
 mod rpv_phase_slope_system;
+
+pub(crate) use pdr_fixed::validate_pdr_fixed_response;
+pub use pdr_fixed::{
+    PdrFixedResponseCorrectionDesign, PdrResponseCoefficientError, PdrResponseCoefficients,
+};
 
 use crate::{
     CausalPassbandConfig, DigitalChainRejection, ResponseRoot, SecondOrderSectionCoefficients,
@@ -106,6 +112,7 @@ pub enum BoundedResponseCorrectionRejection {
         detail: DigitalChainRejection,
     },
     NonFiniteDerivedResponse,
+    FixedPdrBoundsExceeded,
     ResolutionDidNotConverge {
         quantity: &'static str,
         check_value: f64,
@@ -580,20 +587,12 @@ fn design_bounded_full_response_scoped(
             };
             let l1 = taps.iter().map(|value| value.abs()).sum::<f64>();
             let target_delay_seconds = FULL_RESPONSE_TARGET_DELAY_SAMPLES_F64 / sample_rate_hz;
-            let conservative_maximum =
-                fine.maximum_magnitude_error + resolution.maximum_magnitude_error_delta;
-            let conservative_rms = fine.rms_magnitude_error + resolution.rms_magnitude_error_delta;
-            let conservative_delay_error = (fine.mean_delay_seconds - target_delay_seconds).abs()
-                + resolution.mean_delay_seconds_delta;
-            let conservative_spread =
-                fine.delay_spread_seconds + resolution.delay_spread_seconds_delta;
-            if conservative_maximum <= FULL_RESPONSE_MAX_MAGNITUDE_ERROR
-                && conservative_rms <= FULL_RESPONSE_RMS_MAGNITUDE_ERROR
-                && conservative_delay_error <= FULL_RESPONSE_MAX_DELAY_ERROR_SECONDS
-                && conservative_spread <= FULL_RESPONSE_MAX_DELAY_SPREAD_SECONDS
-                && fine.residual_fir_maximum_gain <= FULL_RESPONSE_MAX_FIR_GAIN
-                && l1 <= FULL_RESPONSE_MAX_FIR_L1
-            {
+            if passes_sweep_limits(
+                fine,
+                resolution,
+                (fine.mean_delay_seconds - target_delay_seconds).abs(),
+                l1,
+            ) {
                 selected = Some((taps, ridge_exponent, ridge, fine, resolution, l1));
                 break;
             }
@@ -1570,6 +1569,24 @@ fn unwrap_phases(phases: &mut [f64]) {
         }
         phases[index] = raw + offset;
     }
+}
+
+fn passes_sweep_limits(
+    fine: SweepMetrics,
+    resolution: BoundedResponseResolutionCheck,
+    mean_delay_error_seconds: f64,
+    residual_fir_l1_norm: f64,
+) -> bool {
+    fine.maximum_magnitude_error + resolution.maximum_magnitude_error_delta
+        <= FULL_RESPONSE_MAX_MAGNITUDE_ERROR
+        && fine.rms_magnitude_error + resolution.rms_magnitude_error_delta
+            <= FULL_RESPONSE_RMS_MAGNITUDE_ERROR
+        && mean_delay_error_seconds + resolution.mean_delay_seconds_delta
+            <= FULL_RESPONSE_MAX_DELAY_ERROR_SECONDS
+        && fine.delay_spread_seconds + resolution.delay_spread_seconds_delta
+            <= FULL_RESPONSE_MAX_DELAY_SPREAD_SECONDS
+        && fine.residual_fir_maximum_gain <= FULL_RESPONSE_MAX_FIR_GAIN
+        && residual_fir_l1_norm <= FULL_RESPONSE_MAX_FIR_L1
 }
 
 fn resolution_check(

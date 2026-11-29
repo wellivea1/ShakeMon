@@ -68,6 +68,10 @@ pub enum ReferenceKind {
     ExternalStpPhases,
     /// Post-event JMA station observations, bound to the reviewed catalogue event.
     ReviewedJmaIntensities,
+    /// Original little-endian second-order section coefficients for the fixed PDR response.
+    PdrResponseSos,
+    /// Original little-endian residual FIR coefficients for the fixed PDR response.
+    PdrResponseFir,
 }
 
 /// One file the session depends on.
@@ -257,6 +261,7 @@ pub enum HistoricalStationProcessing {
     CompensatedAnchorV5Development,
     NyquistRegularizedV6Development,
     RpvPhaseSlopeDevelopment,
+    PdrFixedDevelopment,
 }
 
 /// A validated descriptor registry and the exact core registry it authorizes.
@@ -605,6 +610,14 @@ pub enum SessionError {
     #[error("RPV phase-slope development does not support source fitting")]
     InvalidRpvPhaseSlopeSourceMode,
     #[error(
+        "PDR fixed development requires a schema-6 historical-scientific replay of the registered CI.PDR. triplet with the original StationXML admission profile and without source fitting"
+    )]
+    InvalidPdrFixedSession,
+    #[error(
+        "PDR fixed development requires the original registered SOS and FIR files exactly once"
+    )]
+    InvalidPdrFixedCoefficients,
+    #[error(
         "system source configuration requires historical-session schema 6 and explicit compensated development processing"
     )]
     InvalidSystemSourceMode,
@@ -694,6 +707,7 @@ pub struct VerifiedSession {
     descriptor_origin: Option<(PathBuf, eew_protocol::Sha256Hex)>,
     /// The verified files, with the bytes their digests were taken over.
     verified: Vec<VerifiedFile>,
+    pdr_response: Option<eew_core::PdrResponseCoefficients>,
 }
 
 /// One file that was read and matched its digest.
@@ -721,6 +735,10 @@ impl VerifiedSession {
     #[must_use]
     pub fn files(&self) -> &[VerifiedFile] {
         &self.verified
+    }
+
+    pub(crate) fn pdr_response(&self) -> Option<&eew_core::PdrResponseCoefficients> {
+        self.pdr_response.as_ref()
     }
 
     pub(crate) fn files_mut(&mut self) -> &mut [VerifiedFile] {
@@ -840,6 +858,35 @@ fn verify_cancellable(
             return Err(SessionError::InvalidRpvPhaseSlopeSourceMode);
         }
     }
+    let pdr_fixed =
+        descriptor.station_processing == Some(HistoricalStationProcessing::PdrFixedDevelopment);
+    if pdr_fixed
+        && (descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+            || descriptor.evidence_class != "historical_scientific_replay"
+            || descriptor.channels.len() != 3
+            || !descriptor.channels.iter().all(|source| {
+                eew_core::ResponseCorrectionProfile::is_registered_pdr_fixed_source(source)
+            })
+            || descriptor.metadata_parser_identity.as_deref()
+                != Some(
+                    eew_ingest::StationXmlAdmissionProfile::ProviderAsciiLatin1V6.parser_identity(),
+                )
+            || descriptor.source_development.is_some()
+            || descriptor.system_source_development.is_some())
+    {
+        return Err(SessionError::InvalidPdrFixedSession);
+    }
+    let pdr_parts = [ReferenceKind::PdrResponseSos, ReferenceKind::PdrResponseFir];
+    if pdr_parts.map(|kind| {
+        descriptor
+            .files
+            .iter()
+            .filter(|file| file.kind == kind)
+            .count()
+    }) != [usize::from(pdr_fixed); 2]
+    {
+        return Err(SessionError::InvalidPdrFixedCoefficients);
+    }
     if let Some(config) = &descriptor.station_motion_development {
         if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
             || descriptor.station_processing.is_none()
@@ -862,6 +909,12 @@ fn verify_cancellable(
         if rpv_phase_slope && (derived_motion || config.post_event_review_development) {
             return Err(SessionError::InvalidMotionConfig {
                 reason: "RPV phase-slope development enables finite-window station motion only"
+                    .to_owned(),
+            });
+        }
+        if pdr_fixed && (derived_motion || config.post_event_review_development) {
+            return Err(SessionError::InvalidMotionConfig {
+                reason: "PDR fixed development enables finite-window station motion only"
                     .to_owned(),
             });
         }
@@ -990,7 +1043,9 @@ fn verify_cancellable(
                 ReferenceKind::StationMetadata
                 | ReferenceKind::CaptureReceipt
                 | ReferenceKind::ExternalStpPhases
-                | ReferenceKind::ReviewedJmaIntensities,
+                | ReferenceKind::ReviewedJmaIntensities
+                | ReferenceKind::PdrResponseSos
+                | ReferenceKind::PdrResponseFir,
                 Some(_),
             ) => {
                 return Err(SessionError::UnexpectedFileSource {
@@ -1050,10 +1105,29 @@ fn verify_cancellable(
         }
         verified.push(file);
     }
+    let pdr_response = if pdr_fixed {
+        let original_bytes = |kind| {
+            verified
+                .iter()
+                .find(|file| file.reference.kind == kind)
+                .and_then(|file| file.verified_bytes.as_deref())
+                .ok_or(SessionError::InvalidPdrFixedCoefficients)
+        };
+        Some(
+            eew_core::PdrResponseCoefficients::from_original_bytes(
+                original_bytes(ReferenceKind::PdrResponseSos)?,
+                original_bytes(ReferenceKind::PdrResponseFir)?,
+            )
+            .map_err(|_| SessionError::InvalidPdrFixedCoefficients)?,
+        )
+    } else {
+        None
+    };
     Ok(VerifiedSession {
         descriptor,
         verified,
         descriptor_origin: None,
+        pdr_response,
     })
 }
 
@@ -1121,12 +1195,14 @@ fn verify_file(
         path: reference.path.clone(),
     })?;
     let size_bytes = metadata.len();
-    let maximum = if reference.kind == ReferenceKind::ReviewedJmaIntensities {
-        4 * 1024 * 1024
-    } else if reference.kind == ReferenceKind::ExternalStpPhases {
-        u64::try_from(eew_ingest::stp_phase::MAX_STP_PHASE_BYTES).unwrap_or(u64::MAX)
-    } else {
-        MAX_REFERENCED_FILE_BYTES
+    let maximum = match reference.kind {
+        ReferenceKind::ReviewedJmaIntensities => 4 * 1024 * 1024,
+        ReferenceKind::ExternalStpPhases => {
+            u64::try_from(eew_ingest::stp_phase::MAX_STP_PHASE_BYTES).unwrap_or(u64::MAX)
+        }
+        ReferenceKind::PdrResponseSos => 192,
+        ReferenceKind::PdrResponseFir => 520,
+        _ => MAX_REFERENCED_FILE_BYTES,
     };
     if size_bytes > maximum {
         return Err(SessionError::FileTooLarge {
@@ -1325,6 +1401,113 @@ mod tests {
         assert!(matches!(
             verify(descriptor),
             Err(SessionError::InvalidMotionConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn pdr_fixed_descriptor_refuses_unregistered_assets_and_other_modes() {
+        let scratch = Scratch::new("pdr-fixed-assets");
+        let channels = [
+            "FDSN:CI_PDR__H_H_E",
+            "FDSN:CI_PDR__H_H_N",
+            "FDSN:CI_PDR__H_H_Z",
+        ]
+        .map(str::to_owned);
+        let write = |name, kind, source, bytes: &[u8]| {
+            let (path, sha256) = scratch.write(name, bytes);
+            FileReference {
+                metadata_source_url: None,
+                kind,
+                path,
+                sha256,
+                canonical_source: source,
+            }
+        };
+        let mut files = vec![write(
+            "station.xml",
+            ReferenceKind::StationMetadata,
+            None,
+            b"fixture",
+        )];
+        files.extend(channels.iter().enumerate().map(|(index, source)| {
+            write(
+                ["east.ms", "north.ms", "vertical.ms"][index],
+                ReferenceKind::WaveformObject,
+                Some(source.clone()),
+                b"fixture",
+            )
+        }));
+        let mut descriptor = session(files, channels.to_vec());
+        descriptor.schema_version = HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+        descriptor.metadata_parser_identity = Some(
+            eew_ingest::StationXmlAdmissionProfile::ProviderAsciiLatin1V6
+                .parser_identity()
+                .to_owned(),
+        );
+        let selector = serde_json::json!("pdr_fixed_development");
+        assert!(
+            serde_json::from_value::<crate::live_station::RecordedTripletResponse>(
+                selector.clone()
+            )
+            .is_err()
+        );
+        descriptor.station_processing = Some(serde_json::from_value(selector).unwrap());
+        assert_eq!(
+            descriptor.station_processing,
+            Some(HistoricalStationProcessing::PdrFixedDevelopment)
+        );
+        assert_eq!(
+            verify(descriptor.clone()).unwrap_err(),
+            SessionError::InvalidPdrFixedCoefficients
+        );
+        let mut other = descriptor.clone();
+        other.channels[2] = "FDSN:CI_RPV__H_H_Z".to_owned();
+        assert_eq!(
+            verify(other).unwrap_err(),
+            SessionError::InvalidPdrFixedSession
+        );
+        let mut other = descriptor.clone();
+        other.metadata_parser_identity = None;
+        assert_eq!(
+            verify(other).unwrap_err(),
+            SessionError::InvalidPdrFixedSession
+        );
+
+        descriptor.files.extend([
+            write("sos.f64le", ReferenceKind::PdrResponseSos, None, &[0; 192]),
+            write("fir.f64le", ReferenceKind::PdrResponseFir, None, &[0; 520]),
+        ]);
+        // Both files match the user's descriptor hashes, but the registered
+        // inputs are different. The verifier refuses the pair before adoption.
+        assert_eq!(
+            verify(descriptor.clone()).unwrap_err(),
+            SessionError::InvalidPdrFixedCoefficients
+        );
+        let mut other = descriptor.clone();
+        other.station_processing =
+            Some(HistoricalStationProcessing::CompensatedAnchorV5Development);
+        assert_eq!(
+            verify(other).unwrap_err(),
+            SessionError::InvalidPdrFixedCoefficients
+        );
+        let mut other = descriptor.clone();
+        other.station_motion_development = Some(crate::station_motion::HistoricalMotionConfig {
+            mmi_development: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            verify(other),
+            Err(SessionError::InvalidMotionConfig { .. })
+        ));
+        let path = &descriptor.files.last().expect("FIR fixture").path;
+        fs::write(path, [0; 521]).expect("oversize FIR fixture");
+        assert!(matches!(
+            verify(descriptor),
+            Err(SessionError::FileTooLarge {
+                observed: 521,
+                maximum: 520,
+                ..
+            })
         ));
     }
 
