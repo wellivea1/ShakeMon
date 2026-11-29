@@ -150,9 +150,7 @@ mod tests {
     fn exact_contiguous_prefix_is_disclosed_only_after_window_closure()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::{
-            development_regional::count_intake_fixture::{
-                metadata, qualified_count_packet_on_grid,
-            },
+            development_regional::regional_fixture::{metadata, qualified_count_packet_on_grid},
             recorded_regional::{Connection, Metadata, load_snapshots},
         };
         use eew_capture::{CaptureWriter, FilesystemCaptureStorage, verify_manifest_file};

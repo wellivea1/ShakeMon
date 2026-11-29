@@ -16,12 +16,11 @@ mod observed_policy;
 mod site_arrivals;
 mod source_prediction;
 pub use observed_policy::replay_observed_policy;
-#[cfg(test)]
-#[path = "../tests/common/regional.rs"]
-#[allow(dead_code, reason = "this test uses only the registered count fixture")]
-mod count_intake_fixture;
 mod predecessor;
 pub(crate) mod raw_epochs;
+#[cfg(test)]
+#[path = "../tests/common/regional.rs"]
+mod regional_fixture;
 mod shadow;
 mod source;
 mod source_archive;
