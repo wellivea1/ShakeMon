@@ -1906,7 +1906,7 @@ pub(crate) fn field_references(
     site: &MonitoredSite,
     backend: &BackendView,
 ) {
-    use crate::site_fields;
+    use crate::site_fields::{self, FieldLease};
     ui.add_space(8.0);
     heading(ui, "Published field cells near this coordinate");
     small(
@@ -1942,7 +1942,15 @@ pub(crate) fn field_references(
         ),
     ] {
         if !present {
-            exact_field(ui, kind, "not produced");
+            exact_field(
+                ui,
+                kind,
+                if projected.is_live_shadow() {
+                    "no current field in this backend cut"
+                } else {
+                    "not produced"
+                },
+            );
         }
     }
     for row in rows {
@@ -1997,25 +2005,43 @@ pub(crate) fn field_references(
                 ),
             );
         }
+        if matches!(row.lease, FieldLease::Replay { .. }) {
+            exact_field(
+                ui,
+                "Publication age at reported replay position",
+                &row.publication_age_s
+                    .map_or_else(|| "unknown".to_owned(), |t| format!("{t:.1} s")),
+            );
+        }
         exact_field(
             ui,
-            "Publication age at reported replay position",
-            &row.publication_age_s
-                .map_or_else(|| "unknown".to_owned(), |t| format!("{t:.1} s")),
-        );
-        exact_field(
-            ui,
-            "Oldest contributing sample age",
+            match row.lease {
+                FieldLease::Replay { .. } => "Oldest contributing sample age",
+                FieldLease::Live { .. } => "Oldest contributing sample age at original cut",
+            },
             &row.sample_age_s.map_or_else(
                 || "not available / not an observed sample".to_owned(),
                 |t| format!("{t:.1} s"),
             ),
         );
-        exact_field(
-            ui,
-            "Published / lease expiry replay seconds",
-            &format!("{:.1} / {:.1}", row.published_replay_s, row.expiry_replay_s),
-        );
+        match row.lease {
+            FieldLease::Replay {
+                published_s,
+                expiry_s,
+            } => exact_field(
+                ui,
+                "Published / lease expiry replay seconds",
+                &format!("{published_s:.1} / {expiry_s:.1}"),
+            ),
+            FieldLease::Live {
+                published_ns,
+                expiry_ns,
+            } => exact_field(
+                ui,
+                "Original publication / lease expiry (same-process monotonic ns)",
+                &format!("{published_ns} / {expiry_ns}"),
+            ),
+        }
         small(ui, &row.basis);
         egui::CollapsingHeader::new("Reference provenance and qualification")
             .id_salt(row.product_id)

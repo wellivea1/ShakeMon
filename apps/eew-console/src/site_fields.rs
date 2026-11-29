@@ -4,6 +4,7 @@ use crate::projection::Projected;
 use eew_products::{
     geometry::{GeoPoint, great_circle_km},
     grid::Grid,
+    source_v2::SourceRevisionV2,
 };
 use eew_protocol::{Lifecycle, MonitoredSite};
 
@@ -46,6 +47,12 @@ pub struct NativeCell {
     pub distance_from_coordinate_km: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FieldLease {
+    Replay { published_s: f64, expiry_s: f64 },
+    Live { published_ns: u64, expiry_ns: u64 },
+}
+
 /// Presentation data, not a serialized product or a new scientific estimate.
 #[derive(Clone, Debug)]
 pub struct FieldReference<'a> {
@@ -60,8 +67,7 @@ pub struct FieldReference<'a> {
     pub value: Option<f64>,
     pub publication_age_s: Option<f64>,
     pub sample_age_s: Option<f64>,
-    pub published_replay_s: f64,
-    pub expiry_replay_s: f64,
+    pub(crate) lease: FieldLease,
     pub model_id: &'a str,
     pub configuration_sha256: &'a str,
     pub basis: String,
@@ -91,12 +97,22 @@ fn availability(
     site: &MonitoredSite,
     clock: Option<f64>,
     lifecycle: Lifecycle,
-    generated: f64,
-    expiry: f64,
+    lease: FieldLease,
     cell: &Option<NativeCell>,
 ) -> Availability {
-    let Some(clock) = clock.filter(|t| t.is_finite()) else {
-        return Availability::ClockUnavailable;
+    let replay = match lease {
+        FieldLease::Replay {
+            published_s,
+            expiry_s,
+        } => {
+            let Some(clock) = clock.filter(|t| t.is_finite()) else {
+                return Availability::ClockUnavailable;
+            };
+            Some((clock, published_s, expiry_s))
+        }
+        // Projected::from_backend admits live fields only for their current
+        // publication cut. The runtime refreshes that projection at expiry.
+        FieldLease::Live { .. } => None,
     };
     if !current {
         Availability::BackendNotCurrent
@@ -104,9 +120,9 @@ fn availability(
         Availability::SiteInactive
     } else if !lifecycle.is_current() {
         Availability::Withdrawn
-    } else if clock < generated {
+    } else if replay.is_some_and(|(clock, published, _)| clock < published) {
         Availability::NotYetAvailable
-    } else if clock >= expiry {
+    } else if replay.is_some_and(|(clock, _, expiry)| clock >= expiry) {
         Availability::Expired
     } else if cell.is_none() {
         Availability::OutsideGrid
@@ -115,10 +131,20 @@ fn availability(
     }
 }
 
-fn age(clock: Option<f64>, generated: f64) -> Option<f64> {
+fn age(clock: Option<f64>, lease: FieldLease) -> Option<f64> {
+    let FieldLease::Replay { published_s, .. } = lease else {
+        return None;
+    };
     clock
-        .filter(|t| t.is_finite() && *t >= generated)
-        .map(|t| t - generated)
+        .filter(|t| t.is_finite() && *t >= published_s)
+        .map(|t| t - published_s)
+}
+
+fn replay_source_lease(source: &SourceRevisionV2) -> FieldLease {
+    FieldLease::Replay {
+        published_s: source.generated_time_s,
+        expiry_s: source.expiry_time_s.unwrap_or(source.generated_time_s),
+    }
 }
 
 /// Each track is looked up on its own published grid, without resampling,
@@ -134,21 +160,22 @@ pub fn inspect<'a>(
     current: bool,
 ) -> Vec<FieldReference<'a>> {
     let mut rows = Vec::new();
+    let live = projected.is_live_shadow();
     for product in projected.source_predictions() {
         let field = &product.payload;
+        let lease = if live {
+            let Some(timing) = &field.source.live_timing else {
+                continue;
+            };
+            FieldLease::Live {
+                published_ns: timing.published_monotonic.nanos(),
+                expiry_ns: timing.expiry_monotonic.nanos(),
+            }
+        } else {
+            replay_source_lease(&field.source)
+        };
         let cell = native_cell(&field.config.grid, site);
-        let mut state = availability(
-            current,
-            site,
-            clock,
-            product.lifecycle,
-            field.source.generated_time_s,
-            field
-                .source
-                .expiry_time_s
-                .unwrap_or(field.source.generated_time_s),
-            &cell,
-        );
+        let mut state = availability(current, site, clock, product.lifecycle, lease, &cell);
         let input = cell.as_ref().and_then(|c| field.cells.get(c.index));
         let prediction = input.and_then(|c| c.prediction.as_ref());
         if state == Availability::Current && prediction.is_none() {
@@ -158,8 +185,7 @@ pub fn inspect<'a>(
             kind: "Conditional source motion",product_id: &field.product_id,revision: u64::from(field.revision),
             grid: &field.config.grid,cell,measure: format!("{:?}",field.measure),units: &field.units,
             availability: state,value: prediction.filter(|_|state == Availability::Current).map(|p|p.median_si),
-            publication_age_s: age(clock,field.source.generated_time_s),sample_age_s: None,
-            published_replay_s: field.source.generated_time_s,expiry_replay_s: field.source.expiry_time_s.unwrap_or(field.source.generated_time_s),
+            publication_age_s: age(clock,lease),sample_age_s: None,lease,
             model_id: &field.config.model_id,configuration_sha256: &field.configuration_sha256,
             basis: format!("{}; reference Vs30 {} m/s ({})",field.component,field.config.reference_site.vs30_mps,field.config.reference_site.label),
             detail: format!("source {}:{}; original payload SHA-256 {}; unavailable {:?}; conditional model ln scatter {:?}; total uncertainty unknown",
@@ -167,22 +193,12 @@ pub fn inspect<'a>(
             qualification: &field.qualification,
         });
     }
-    for product in projected.source_intensities() {
+    for product in projected.source_intensities().iter().filter(|_| !live) {
         let field = &product.payload;
         let parent = &field.input_prediction;
+        let lease = replay_source_lease(&parent.source);
         let cell = native_cell(&parent.config.grid, site);
-        let mut state = availability(
-            current,
-            site,
-            clock,
-            product.lifecycle,
-            parent.source.generated_time_s,
-            parent
-                .source
-                .expiry_time_s
-                .unwrap_or(parent.source.generated_time_s),
-            &cell,
-        );
+        let mut state = availability(current, site, clock, product.lifecycle, lease, &cell);
         let input = cell.as_ref().and_then(|c| field.cells.get(c.index));
         let estimate = input.and_then(|c| c.estimate.as_ref());
         if state == Availability::Current && estimate.is_none() {
@@ -192,8 +208,7 @@ pub fn inspect<'a>(
             kind: "Conditional source MMI",product_id: &field.product_id,revision: u64::from(field.revision),
             grid: &parent.config.grid,cell,measure: format!("MMI from {:?}",parent.measure),units: "MMI",
             availability: state,value: estimate.filter(|_|state == Availability::Current).map(|e|e.value),
-            publication_age_s: age(clock,parent.source.generated_time_s),sample_age_s: None,
-            published_replay_s: parent.source.generated_time_s,expiry_replay_s: parent.source.expiry_time_s.unwrap_or(parent.source.generated_time_s),
+            publication_age_s: age(clock,lease),sample_age_s: None,lease,
             model_id: &field.config.gmice_model_id,configuration_sha256: &field.configuration_sha256,
             basis: format!("whole-event converted larger horizontal; {}",field.config.component_model_id),
             detail: format!("prediction {}:{}; original payload SHA-256 {}; unavailable {:?}; component ln scatter {:?}; GMICE MMI scatter {:?}; MMI clipping {:?}; total uncertainty unknown",
@@ -204,33 +219,41 @@ pub fn inspect<'a>(
     }
     for product in projected.direct_nowcasts() {
         let frame = &product.payload;
-        let generated = (i128::from(frame.available_at_unix_nanos)
-            - i128::from(frame.session_start_unix_nanos)) as f64
-            / 1e9;
-        let expiry = (i128::from(frame.expiry_unix_nanos)
-            - i128::from(frame.session_start_unix_nanos)) as f64
-            / 1e9;
+        let lease = if live {
+            let Some(timing) = &frame.live_timing else {
+                continue;
+            };
+            FieldLease::Live {
+                published_ns: timing.completed_monotonic.nanos(),
+                expiry_ns: timing.expiry_monotonic.nanos(),
+            }
+        } else {
+            let start = i128::from(frame.session_start_unix_nanos);
+            FieldLease::Replay {
+                published_s: (i128::from(frame.available_at_unix_nanos) - start) as f64 / 1e9,
+                expiry_s: (i128::from(frame.expiry_unix_nanos) - start) as f64 / 1e9,
+            }
+        };
         let cell = native_cell(&frame.config.grid, site);
-        let mut state = availability(
-            current,
-            site,
-            clock,
-            product.lifecycle,
-            generated,
-            expiry,
-            &cell,
-        );
+        let mut state = availability(current, site, clock, product.lifecycle, lease, &cell);
         let input = cell.as_ref().and_then(|c| frame.cells.get(c.index));
-        let elapsed = age(clock, generated);
-        let sample_age_s = input
+        let elapsed = age(clock, lease);
+        let original_age_s = input
             .and_then(|c| c.oldest_data_age_nanos)
-            .zip(elapsed)
-            .map(|(age, elapsed)| age as f64 / 1e9 + elapsed);
+            .map(|age| age as f64 / 1e9);
+        let sample_age_s = if live {
+            original_age_s
+        } else {
+            original_age_s
+                .zip(elapsed)
+                .map(|(age, elapsed)| age + elapsed)
+        };
         if state == Availability::Current {
             if input.is_none_or(|c| c.value_si.is_none()) {
                 state = Availability::UnavailableInput;
-            } else if sample_age_s
-                .is_some_and(|t| t > frame.config.maximum_data_age_nanos as f64 / 1e9)
+            } else if !live
+                && sample_age_s
+                    .is_some_and(|t| t > frame.config.maximum_data_age_nanos as f64 / 1e9)
             {
                 state = Availability::StaleSamples;
             }
@@ -240,7 +263,7 @@ pub fn inspect<'a>(
             grid: &frame.config.grid,cell,measure: frame.measure.label().to_owned(),units: frame.measure.units(),
             availability: state,value: input.filter(|_|state == Availability::Current).and_then(|c|c.value_si),
             publication_age_s: elapsed,sample_age_s,model_id: &frame.model_id,configuration_sha256: &frame.configuration_sha256,
-            published_replay_s: generated,expiry_replay_s: expiry,
+            lease,
             basis: "causal finite-window 0.5-20 Hz canonical horizontal peaks; independent of source association".to_owned(),
             detail: format!("contributing inputs {:?}; original observation/revision/hash references {:?}; winning {:?}; clipped {:?}; extrapolated {:?}; relation-only MMI {:?}; total uncertainty unknown",
                 input.map(|c|&c.contributing_inputs),input.map(|c|c.contributing_inputs.iter().filter_map(|&i|frame.inputs.get(i)).map(|i|(&i.motion.observation_id,i.revision,&i.payload_sha256)).collect::<Vec<_>>()),input.and_then(|c|c.winning_input),input.and_then(|c|c.clipped),input.map(|c|c.extrapolated),

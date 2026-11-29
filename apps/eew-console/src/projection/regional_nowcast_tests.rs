@@ -1,7 +1,7 @@
 use super::{Projected, cache::ProjectionCache, tests::live_motion_fixture};
 use crate::{
     client::{BackendView, Connection},
-    scene,
+    scene, site_fields, site_ui,
 };
 use eew_backend::live_station::{
     motion::withdrawals,
@@ -124,6 +124,20 @@ fn regional_nowcast_map_and_inspector_hold_exact_support_until_native_station_lo
     assert!(projection.source_predictions().is_empty());
     assert!(projection.station_motion().is_empty());
     assert!(projection.hypocenter().is_none());
+    let mut site = super::bundled_with_site_for_tests().sites()[0]
+        .payload
+        .clone();
+    let centre = projection
+        .direct_nowcast(Measure::Pga)
+        .ok_or("site field grid")?
+        .config
+        .grid
+        .cell_center(0, 0)?;
+    site.latitude_degrees = centre.latitude_deg();
+    site.longitude_degrees = centre.longitude_deg();
+    assert!(backend.position_s().is_none());
+    let site_rows = site_fields::inspect(&projection, &site, None, true);
+    assert_eq!(site_rows.len(), 2);
     let viewport = Rect::new(0.0, 0.0, 640.0, 480.0);
     let camera = scene::fitted_camera(&projection, viewport, 1.0)?.ok_or("regional camera")?;
     let transform =
@@ -142,6 +156,25 @@ fn regional_nowcast_map_and_inspector_hold_exact_support_until_native_station_lo
         assert_eq!(field.cells[0].value_si, Some(expected));
         assert_eq!(field.cells[1].value_si, None);
         assert_eq!(projection.numeric_cells(measure), 1);
+        let row = site_rows
+            .iter()
+            .find(|row| row.product_id == field.product_id.as_str())
+            .ok_or("site value on the native field")?;
+        assert_eq!(row.availability, site_fields::Availability::Current);
+        assert_eq!(
+            (row.revision, row.value, row.units),
+            (1, Some(expected), units)
+        );
+        assert_eq!(row.cell.as_ref().map(|cell| cell.centre), Some(centre));
+        assert_eq!(row.publication_age_s, None);
+        let timing = field.live_timing.as_ref().ok_or("original lease")?;
+        assert_eq!(
+            row.lease,
+            site_fields::FieldLease::Live {
+                published_ns: timing.completed_monotonic.nanos(),
+                expiry_ns: timing.expiry_monotonic.nanos(),
+            }
+        );
         assert_eq!(field.inputs.len(), 2);
         for (input, station) in field.inputs.iter().zip(&stations) {
             assert_eq!(input.motion.observation_id, station.product_id.as_str());
@@ -212,13 +245,26 @@ fn regional_nowcast_map_and_inspector_hold_exact_support_until_native_station_lo
         }
     }
     assert_eq!(backend.products.as_ref(), grids.as_slice());
+    let details = crate::a11y::tree_of(|ui| {
+        site_ui::field_references(ui, &projection, &site, &backend);
+    });
+    let labels: Vec<_> = details
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| node.label())
+        .collect();
+    assert!(labels.contains(&"Original publication / lease expiry (same-process monotonic ns)"));
+    assert!(!labels.contains(&"Published / lease expiry replay seconds"));
 
     clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
     let lost_one = withdrawals(&stations[..1], clock.now()?, "authored station loss")?;
     let revised = owner.update(&lost_one, &clock)?;
     let later = received + Duration::from_secs(1);
-    let revised_projection =
-        Projected::from_backend(&view(revised.clone(), later, clock.now()?.monotonic), later);
+    let mut successor = view(revised.clone(), later, clock.now()?.monotonic);
+    let revised_projection = Projected::from_backend(&successor, later);
+    site.revision = site.revision.next().ok_or("successor site revision")?;
+    let updated_site_rows = site_fields::inspect(&revised_projection, &site, None, true);
+    assert_eq!(updated_site_rows.len(), 2);
     for (measure, expected) in [(Measure::Pga, 0.2), (Measure::Pgv, 0.02)] {
         let field = revised_projection
             .direct_nowcast(measure)
@@ -231,7 +277,58 @@ fn regional_nowcast_map_and_inspector_hold_exact_support_until_native_station_lo
         );
         assert_eq!(field.cells[0].value_si, Some(expected));
         assert_eq!(field.cells[1].value_si, None);
+        let row = updated_site_rows
+            .iter()
+            .find(|row| row.product_id == field.product_id.as_str())
+            .ok_or("successor site field")?;
+        assert_eq!((row.revision, row.value), (2, Some(expected)));
     }
+    let next_field = revised_projection
+        .direct_nowcast(Measure::Pga)
+        .ok_or("successor field")?;
+    let uncovered = next_field.config.grid.cell_center(0, 1)?;
+    let mut moved_site = site.clone();
+    moved_site.latitude_degrees = uncovered.latitude_deg();
+    moved_site.longitude_degrees = uncovered.longitude_deg();
+    let moved_rows = site_fields::inspect(&revised_projection, &moved_site, None, true);
+    assert_eq!(moved_rows.len(), 2);
+    for row in moved_rows {
+        assert_eq!(row.cell.map(|cell| cell.centre), Some(uncovered));
+        assert_eq!(row.value, None);
+        assert_eq!(
+            row.availability,
+            site_fields::Availability::UnavailableInput
+        );
+    }
+
+    let timing = next_field.live_timing.as_ref().ok_or("successor lease")?;
+    let expiry_delay = timing
+        .expiry_monotonic
+        .nanos()
+        .checked_sub(clock.now()?.monotonic.nanos())
+        .ok_or("successor expiry")?;
+    let expired = Projected::from_backend(&successor, later + Duration::from_nanos(expiry_delay));
+    assert!(site_fields::inspect(&expired, &site, None, true).is_empty());
+
+    successor.connection = Connection::Disconnected { since: later };
+    let gap = Projected::from_backend(&successor, later);
+    assert!(site_fields::inspect(&gap, &site, None, false).is_empty());
+    assert!(
+        site_fields::inspect(&revised_projection, &site, None, false)
+            .iter()
+            .all(|row| row.value.is_none())
+    );
+
+    successor.connection = Connection::Compatible;
+    let reconnected = Projected::from_backend(&successor, later);
+    let reopened = site_fields::inspect(&reconnected, &site, None, true);
+    assert_eq!(reopened.len(), 2);
+    assert!(
+        reopened
+            .iter()
+            .all(|row| row.revision == 2 && row.value.is_some())
+    );
+
     let lost_last = withdrawals(&stations[1..], clock.now()?, "last authored station lost")?;
     let terminal = owner.update(&lost_last, &clock)?;
     assert_eq!(terminal.len(), 2);
@@ -244,6 +341,7 @@ fn regional_nowcast_map_and_inspector_hold_exact_support_until_native_station_lo
     let withdrawn_projection = Projected::from_backend(&terminal, later);
     assert!(withdrawn_projection.direct_nowcasts().is_empty());
     assert!(withdrawn_projection.ledger.iter().all(|row| !row.drawn));
+    assert!(site_fields::inspect(&withdrawn_projection, &site, None, true).is_empty());
     Ok(())
 }
 
