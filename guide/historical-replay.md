@@ -145,6 +145,23 @@ timestamp and count-unit conventions. The annotation stays in the original
 hashed document and does not provide waveform identity, units, orientation or
 response data. Omit the selection to use the legacy admission profile.
 
+### Explicit Nyquist-regularized processing
+
+A schema-6 descriptor may set
+`"station_processing": "nyquist_regularized_v6_development"` for the
+six-zero/eleven-pole velocity response family with exactly two origin zeros.
+It uses the existing causal /6 response limits, expected-stream registry,
+complete triplet coverage, and sample-derived replay clock. Publishable
+station motion uses the same explicit profile. The setting supports
+experimental detection, station motion, and optional post-event review.
+The historical system source, local magnitude, MMI, direct nowcast, motion
+envelope, and site-policy modes retain their compensated /5 prerequisites.
+
+The detection summary reports the selected profile and pipeline hash. The
+historical descriptor continues to pin the original waveform and metadata
+bytes. This replay provides modeled sample-clock availability and unselected
+scientific products.
+
 ### Long original records
 
 A schema-6 `expected_stream_registry` may declare
