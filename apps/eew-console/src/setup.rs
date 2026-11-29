@@ -818,7 +818,7 @@ mod tests {
         let mut setup = Setup::from_path(None, true);
         let draw = |setup: &mut Setup, events| {
             let mut details = None;
-            let _ = ctx.run(
+            drop(ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events,
@@ -834,7 +834,7 @@ mod tests {
                     );
                     setup.show(ctx, None, "Live shadow", "Connected");
                 },
-            );
+            ));
             details.expect("background details was laid out")
         };
         let tap = |key, modifiers| {
