@@ -43,8 +43,7 @@ products. Add `--screenshot-include-private-sites` to capture a selected site
 or a site tab. The receipt's `monitored_site_data` field identifies the chosen
 scope. Captures with this option may contain exact coordinates and private
 labels. Capture selection leaves the site registry intact.
-The capture destination also accepts `map`, `products`, `stations`, `waveforms`
-and `lineage`. Add `--screenshot-focus navigation` to review that destination's
+Use a watch, map, array, waveforms, stations, events, products, alerts, sites or lineage capture destination. The default is the watch map. To inspect a station preview, use `--screenshot-focus station` and optionally `--screenshot-station` with its network, station, location and instrument family, such as `CI.PDR.--.HH`. On the watch map, `--screenshot-focus details` opens the workspace directory. Use `trace-dock` or `side-dock` on Map for linked traces and night for the dark palette. With an already loaded recording, `--screenshot-at-current` captures the current data time. Add `--screenshot-focus navigation` to review that destination's
 keyboard focus ring in the actual viewport. This requests UI focus, not a
 physical keyboard or assistive-technology qualification.
 To inspect actual IPC loss or recovery, use `--screenshot-connection lost` or

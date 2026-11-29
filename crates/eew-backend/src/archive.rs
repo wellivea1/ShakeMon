@@ -60,6 +60,46 @@ impl ArchiveRead {
         &self.external_phases
     }
 
+    /// Positions of metadata epochs actually joined to archived records. Both bounds
+    /// are clipped to the recording, so older epochs cannot locate later channels.
+    pub(crate) fn channel_geography(
+        &self,
+        descriptor: &crate::historical::HistoricalSession,
+    ) -> Vec<serde_json::Value> {
+        let mut epochs = BTreeMap::new();
+        for record in &self.normalized {
+            let epoch = record.metadata().epoch();
+            let source = epoch.source().canonical();
+            let key = (source, epoch.snapshot_sha256(), epoch.epoch_sha256());
+            let start = epoch
+                .start_utc()
+                .unix_nanos()
+                .max(i128::from(descriptor.start_unix_nanos));
+            let session_end = i128::from(descriptor.end_exclusive_unix_nanos);
+            let end = epoch
+                .end_utc()
+                .map_or(session_end, |t| t.unix_nanos().min(session_end));
+            if start >= end {
+                continue;
+            }
+            // A nonempty intersection lies inside the descriptor's i64 time interval.
+            if let (Ok(start), Ok(end)) = (i64::try_from(start), i64::try_from(end)) {
+                epochs.entry(key).or_insert_with(|| {
+                    serde_json::json!({
+                        "source": source,
+                        "latitude": epoch.latitude_degrees(),
+                        "longitude": epoch.longitude_degrees(),
+                        "start_unix_nanos": start,
+                        "end_exclusive_unix_nanos": end,
+                        "snapshot_sha256": epoch.snapshot_sha256().to_hex(),
+                        "epoch_sha256": epoch.epoch_sha256().to_hex()
+                    })
+                });
+            }
+        }
+        epochs.into_values().collect()
+    }
+
     /// The normalized records, for the detector path.
     #[must_use]
     pub fn normalized(&self) -> &[std::sync::Arc<eew_core::NormalizedWaveformRecord>] {

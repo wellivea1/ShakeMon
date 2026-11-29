@@ -163,6 +163,7 @@ fn regional_nowcast_map_and_inspector_hold_exact_support_until_native_station_lo
                 measure,
                 layers: &layers,
                 pinned: None,
+                show_sites: true,
                 selected_site_id: None,
                 selected_motion_id: None,
             },

@@ -16,78 +16,86 @@ use egui::Ui;
 /// Opens an original field in the map inspector when requested.
 pub(crate) fn show(ui: &mut Ui, projected: &Projected, last_observed: bool) -> Option<String> {
     if last_observed {
-        note(
-            ui,
-            "Showing event products from the last observed backend state.",
-        );
+        note(ui, "Last observed backend state.");
     }
-    section(ui, "Event hypotheses");
-    if projected.hypotheses().is_empty() {
-        note(ui, "No event hypothesis is available in this cut.");
-    }
-    for hypothesis in projected.hypotheses() {
-        egui::CollapsingHeader::new(format!(
-            "{} · {:?}",
-            hypothesis.hypothesis_id, hypothesis.lifecycle
-        ))
-        .id_salt(("hypothesis", &hypothesis.hypothesis_id))
-        .show(ui, |ui| {
-            field(
-                ui,
-                "Created relative to session",
-                &format::replay_clock(hypothesis.created_time_s),
-            );
-            let revisions = hypothesis
-                .revisions
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            field(
-                ui,
-                "Reported source revisions",
-                if revisions.is_empty() {
-                    format::UNAVAILABLE
-                } else {
-                    &revisions
-                },
-            );
-            field(
-                ui,
-                "Assigned onsets",
-                &hypothesis.assigned_pick_ids.len().to_string(),
-            );
-            if let Some(reason) = &hypothesis.cancelled_reason {
-                field(ui, "Reason", reason);
-            }
-        });
-    }
+    let tab = crate::theme::tabs(ui, "event records", &["Sources", "Hypotheses", "History"]);
+    if tab == 1 {
+        section(ui, "Event hypotheses");
+        if projected.hypotheses().is_empty() {
+            note(ui, "No event hypotheses published.");
+        }
+        for hypothesis in projected.hypotheses() {
+            egui::CollapsingHeader::new(format!(
+                "{} · {:?}",
+                hypothesis.hypothesis_id, hypothesis.lifecycle
+            ))
+            .id_salt(("hypothesis", &hypothesis.hypothesis_id))
+            .default_open(projected.hypotheses().len() == 1)
+            .show(ui, |ui| {
+                field(
+                    ui,
+                    "Created in replay",
+                    &format::replay_clock(hypothesis.created_time_s),
+                );
+                let revisions = hypothesis
+                    .revisions
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                field(
+                    ui,
+                    "Reported source revisions",
+                    if revisions.is_empty() {
+                        format::UNAVAILABLE
+                    } else {
+                        &revisions
+                    },
+                );
+                field(
+                    ui,
+                    "Assigned onsets",
+                    &hypothesis.assigned_pick_ids.len().to_string(),
+                );
+                if let Some(reason) = &hypothesis.cancelled_reason {
+                    field(ui, "Reason", reason);
+                }
+            });
+        }
 
-    section(ui, "Source revisions");
-    if projected.source_revisions().is_empty() && projected.source_estimates().is_empty() {
-        note(ui, "No source revision is available in this cut.");
+        return None;
     }
-    let fields = field_ui::fields(projected);
     let mut selected = None;
-    for source in projected
-        .source_revisions()
-        .iter()
-        .map(SourceDetails::from)
-        .chain(projected.source_estimates().iter().map(SourceDetails::from))
-    {
-        egui::CollapsingHeader::new(format!(
-            "{} · revision {} · {:?}",
-            source.id, source.revision, source.state
-        ))
-        .id_salt(("source", source.id))
-        .show(ui, |ui| {
-            source.show(ui);
-            if let Some(id) = source.linked_fields(ui, &fields) {
-                selected = Some(id);
-            }
-        });
-    }
+    if tab == 0 {
+        section(ui, "Source revisions");
+        if projected.source_revisions().is_empty() && projected.source_estimates().is_empty() {
+            note(ui, "No source revisions published.");
+        }
+        let fields = field_ui::fields(projected);
+        for source in projected
+            .source_revisions()
+            .iter()
+            .map(SourceDetails::from)
+            .chain(projected.source_estimates().iter().map(SourceDetails::from))
+        {
+            egui::CollapsingHeader::new(format!(
+                "{} · revision {} · {:?}",
+                source.id, source.revision, source.state
+            ))
+            .id_salt(("source", source.id))
+            .default_open(
+                projected.source_revisions().len() + projected.source_estimates().len() == 1,
+            )
+            .show(ui, |ui| {
+                source.show(ui);
+                if let Some(id) = source.linked_fields(ui, &fields) {
+                    selected = Some(id);
+                }
+            });
+        }
 
+        return selected;
+    }
     section(ui, "Retained event records");
     let retained: Vec<_> = projected
         .withdrawn()
@@ -365,9 +373,9 @@ mod tests {
             .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
             .collect();
         assert!(text.iter().any(|text| text.contains("event.demo.source")));
-        assert!(
-            text.iter()
-                .any(|text| text.contains("last observed backend state"))
-        );
+        assert!(text.iter().any(|text| {
+            text.to_ascii_lowercase()
+                .contains("last observed backend state")
+        }));
     }
 }

@@ -116,3 +116,8 @@ provenance. Conditional conversion conformance does not select regional models,
 calibrate total uncertainty or authorize warnings. See
 https://pubs.usgs.gov/publication/70191692 and
 https://github.com/mhearne-usgs/shakemap/blob/24eb3ff3274a475f4189160a3eb37b90114770ed/LICENSE.md.
+
+The offline operator atlas uses Natural Earth, U.S. Census Bureau TIGER/Line,
+USGS GNIS and USGS 3DEP geography. See assets/map-context/operator/README.md.
+ShakeMon brand and control artwork is vector-authored. The outlined wordmark
+uses the bundled Inter font under apps/eew-console/assets/fonts/Inter-OFL.txt.

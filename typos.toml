@@ -2,6 +2,8 @@
 extend-exclude = [
   "Cargo.lock",
   "internal/",
+  # Original Natural Earth place names from the digest-verified atlas builder.
+  "assets/map-context/operator/places.json",
   "target/",
   # Binary P6 image fixtures are integrity-checked against their SHA-256
   # manifest; treating arbitrary RGB bytes as prose creates false positives.

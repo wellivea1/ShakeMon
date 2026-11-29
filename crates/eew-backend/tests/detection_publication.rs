@@ -891,6 +891,46 @@ fn prepared_detection_schedule_handoff_preserves_bodies_without_allocating()
 }
 
 #[test]
+fn session_geography_contains_only_recorded_channels_in_their_metadata_epoch()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("eew-recorded-station-geography")?;
+    let path = write_session(&scratch, true)?;
+    let descriptor: HistoricalSession = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut backend = service()?;
+    open(&mut backend, &path)?;
+    let products = backend.store().products();
+    let epochs = products
+        .iter()
+        .find_map(|e| e.payload["channel_geography"].as_array())
+        .ok_or("missing channel positions")?;
+    let mut sources = Vec::new();
+    for e in epochs {
+        sources.push(e["source"].as_str().ok_or("missing station identity")?);
+        assert_eq!(
+            e["start_unix_nanos"].as_i64(),
+            Some(descriptor.start_unix_nanos)
+        );
+        assert_eq!(
+            e["end_exclusive_unix_nanos"].as_i64(),
+            Some(descriptor.end_exclusive_unix_nanos)
+        );
+        assert!(e["latitude"].as_f64().is_some() && e["longitude"].as_f64().is_some());
+        for k in ["epoch_sha256", "snapshot_sha256"] {
+            assert_eq!(e[k].as_str().map(str::len), Some(64));
+        }
+    }
+    assert_eq!(
+        sources,
+        [
+            "FDSN:XF_DET01_00_H_H_E",
+            "FDSN:XF_DET01_00_H_H_N",
+            "FDSN:XF_DET01_00_H_H_Z"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_verified_session_runs_the_detector_and_says_what_it_found() -> Result<(), Box<dyn Error>> {
     let scratch = Scratch::new("eew-detection-publication-runs")?;
     let descriptor = write_session(&scratch, true)?;

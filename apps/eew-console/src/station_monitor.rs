@@ -34,6 +34,21 @@ pub(crate) fn receipt_age(
         .map(Duration::from_nanos)
 }
 
+pub(crate) fn receipt_remaining(
+    backend: &BackendView,
+    station: &Station,
+    channel: &Channel,
+    now: Instant,
+) -> Option<Duration> {
+    if !backend.waveform_viewport_supported {
+        return None;
+    }
+    let age = receipt_age(backend, station, channel, now)?;
+    Duration::from_nanos(station.health.receipt_stale_after_nanos)
+        .checked_sub(age)
+        .filter(|delay| !delay.is_zero())
+}
+
 fn latest_channel(station: &Station) -> Option<&Channel> {
     let active = station.active_transport_session.as_deref();
     station
@@ -208,6 +223,14 @@ mod tests {
         let projected = Projected::from_envelopes(&[legacy, item.clone()]);
         assert!(projected.development_station_health().is_some());
         assert_eq!(projected.regional_station_monitor(), Some(&monitor));
+        let array = crate::station_array::stations(&projected, None);
+        assert_eq!(array.len(), 2);
+        for registered in &monitor.stations {
+            assert!(array.iter().any(|station| {
+                station.channels == registered.health.configured_sources
+                    && station.location.is_some()
+            }));
+        }
         let held = projected.regional_station_monitor().unwrap();
         let ctx = egui::Context::default();
         crate::install_fonts(&ctx);

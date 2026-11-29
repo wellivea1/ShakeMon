@@ -613,20 +613,74 @@ pub(super) fn show(
             });
     }
     let cursor = scope.replay_cursor();
-    let marker_status = scope.status(markers, traces);
-    ui.label(
-        RichText::new(match scope {
-            TimeScope::Replay(_) => format!("WAVEFORM MARKERS \u{2014} {marker_status}"),
-            TimeScope::Live => marker_status,
-        })
-        .size(theme::SMALL_PT)
-        .color(paint(if markers.notices().is_empty() {
-            neutral::TEXT_SECONDARY
-        } else {
-            status::WARN
-        })),
-    );
+    let caption = match scope {
+        TimeScope::Replay(Some(time)) => {
+            let visible = markers
+                .markers
+                .iter()
+                .filter(|m| {
+                    m.available_unix_nanos <= time
+                        && traces.iter().any(|t| marker_is_on_trace(m, t))
+                })
+                .count();
+            format!("Phase evidence · {visible} visible markers")
+        }
+        TimeScope::Replay(None) => "Phase evidence · data time unavailable".to_owned(),
+        TimeScope::Live => "Phase evidence · live station".to_owned(),
+    };
+    ui.horizontal_wrapped(|ui| {
+        egui::CollapsingHeader::new(caption)
+            .id_salt("waveform phase evidence")
+            .show(ui, |ui| {
+                theme::note(ui, &scope.status(markers, traces));
+            });
+        if !markers.notices().is_empty() {
+            ui.colored_label(
+                paint(status::WARN),
+                format!("{} marker notices", markers.notices().len()),
+            );
+        }
+    });
     ui.add_space(rhythm::LABEL_GAP);
+    let span = traces
+        .iter()
+        .map(|t| t.viewport.requested_start_unix_nanos)
+        .min()
+        .zip(
+            traces
+                .iter()
+                .map(|t| t.viewport.requested_end_exclusive_unix_nanos)
+                .max(),
+        );
+    if let Some((start, end)) = span.filter(|(a, b)| b > a) {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.), egui::Sense::hover());
+        let left = rect.left() + LABEL_W;
+        let width = (rect.right() - left).max(1.);
+        ui.painter().text(
+            rect.left_center() + egui::vec2(6., 0.),
+            egui::Align2::LEFT_CENTER,
+            "Sample time · UTC",
+            FontId::monospace(10.5),
+            paint(neutral::TEXT_SECONDARY),
+        );
+        let mut right = left - 1.;
+        for tick in crate::station_array::ticks(start, end) {
+            let x = left + crate::station_array::fraction(tick, start, end) * width;
+            let origin = x.clamp(left, (rect.right() - 58.).max(left));
+            if origin < right {
+                continue;
+            }
+            ui.painter().text(
+                egui::pos2(origin, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                crate::station_array::time_label(tick),
+                FontId::monospace(10.),
+                paint(neutral::TEXT_SECONDARY),
+            );
+            right = origin + 58.;
+        }
+    }
     let selection_key = ui.id().with("waveform-visible-selection");
     let previous = ui.data_mut(|data| data.get_temp::<String>(selection_key));
     egui::ScrollArea::vertical()
@@ -666,7 +720,7 @@ pub(super) fn show(
                 *reveal_selection = false;
             }
             let scene = build(traces, markers, plot, cursor, selected_channel.as_deref());
-            crate::paint::paint_scene(ui.painter(), &scene);
+            paint_native_stack(ui, &scene, available, traces);
             if let Some(rect) = focused_lane {
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
@@ -753,6 +807,100 @@ pub(super) fn show(
             data.remove::<String>(selection_key);
         }
     });
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "A nonnegative screen ordinate selects its painted channel lane."
+)]
+fn paint_native_stack(ui: &egui::Ui, scene: &Scene, bounds: egui::Rect, traces: &[Trace<'_>]) {
+    let painter = ui.painter_at(bounds);
+    let dark = ui.visuals().dark_mode;
+    let clip = painter.clip_rect();
+    let ink_for = |y: f32| {
+        let index = ((y - bounds.top()) / (LANE_H + LANE_GAP)).floor().max(0.) as usize;
+        traces.get(index).map_or(paint(neutral::TEXT_PRIMARY), |t| {
+            crate::station_array::component_color(t.canonical_source, dark)
+        })
+    };
+    for cmd in scene.commands() {
+        match cmd {
+            Command::FilledRect {
+                x,
+                y,
+                width,
+                height,
+                colour,
+                ..
+            } if *colour == neutral::SURFACE_2 || *colour == neutral::SURFACE_3 => {
+                let r = egui::Rect::from_min_size(egui::pos2(*x, *y), egui::vec2(*width, *height));
+                if !clip.intersects(r) {
+                    continue;
+                }
+                let fill = if *colour == neutral::SURFACE_3 {
+                    paint(neutral::SELECTION_BG)
+                } else {
+                    paint(neutral::CANVAS)
+                };
+                painter.rect_filled(r, 0., fill);
+                painter.hline(
+                    r.x_range(),
+                    r.bottom(),
+                    egui::Stroke::new(0.7_f32, paint(neutral::HAIRLINE)),
+                );
+            }
+            Command::Hatch {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
+                crate::station_array::hatch(
+                    &painter,
+                    egui::Rect::from_min_size(egui::pos2(*x, *y), egui::vec2(*width, *height)),
+                    dark,
+                );
+            }
+            Command::Polyline { colour, .. } if *colour == neutral::CANVAS => {}
+            Command::Polyline { points, colour, .. } if *colour == neutral::TEXT_PRIMARY => {
+                if let Some(first) = points.first()
+                    && first.y >= clip.top() - LANE_H
+                    && first.y <= clip.bottom() + LANE_H
+                {
+                    painter.add(egui::Shape::line(
+                        points.iter().map(|p| egui::pos2(p.x, p.y)).collect(),
+                        egui::Stroke::new(1_f32, ink_for(first.y)),
+                    ));
+                }
+            }
+            Command::Polyline { points, colour, .. }
+                if *colour == status::INFO && points.len() == 2 && points[0].x == points[1].x =>
+            {
+                painter.vline(
+                    points[0].x,
+                    points[0].y..=points[1].y,
+                    egui::Stroke::new(
+                        1_f32,
+                        if dark {
+                            egui::Color32::from_rgb(243, 186, 118)
+                        } else {
+                            egui::Color32::from_rgb(160, 78, 43)
+                        },
+                    ),
+                );
+            }
+            Command::Disc {
+                centre,
+                radius,
+                colour,
+            } if *colour == neutral::TEXT_PRIMARY => {
+                painter.circle_filled(egui::pos2(centre.x, centre.y), *radius, ink_for(centre.y));
+            }
+            _ => crate::paint::paint_command(&painter, cmd),
+        }
+    }
 }
 
 fn marker_is_on_trace(marker: &WaveformMarker, trace: &Trace<'_>) -> bool {
@@ -980,11 +1128,24 @@ fn push_exact_samples(
     viewport: &WaveformViewport,
     point_at: impl Fn(i64, f64) -> Point,
 ) {
+    let mut points = Vec::new();
+    exact_samples(viewport, |instant, value, break_before| {
+        if break_before {
+            push_exact_run(scene, std::mem::take(&mut points));
+        }
+        points.push(point_at(instant, value));
+    });
+    push_exact_run(scene, points);
+}
+
+/// Visit packed exact samples in sample time. The first sample after a reported
+/// gap starts a new run in every native waveform surface.
+pub(super) fn exact_samples(viewport: &WaveformViewport, mut visit: impl FnMut(i64, f64, bool)) {
     let period = period_nanos(viewport);
     let mut instant = viewport.returned_start_unix_nanos;
     let mut gaps = viewport.gaps.iter().peekable();
-    let mut points = Vec::new();
     for &value in &viewport.samples {
+        let mut new_run = false;
         while gaps
             .peek()
             .is_some_and(|gap| gap.start_unix_nanos <= instant)
@@ -992,17 +1153,16 @@ fn push_exact_samples(
             if let Some(gap) = gaps.next()
                 && gap.end_exclusive_unix_nanos > instant
             {
-                push_exact_run(scene, std::mem::take(&mut points));
                 instant = gap.end_exclusive_unix_nanos;
+                new_run = true;
             }
         }
         if instant >= viewport.returned_end_exclusive_unix_nanos {
             break;
         }
-        points.push(point_at(instant, value));
+        visit(instant, value, new_run);
         instant = instant.saturating_add(period);
     }
-    push_exact_run(scene, points);
 }
 
 fn push_exact_run(scene: &mut Scene, points: Vec<Point>) {

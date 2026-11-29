@@ -1,234 +1,167 @@
-//! Map commands and a single read-only summary of the published decision state.
-
-use std::borrow::Cow;
-
+//! Native watch window, workspace controls and geographic station inspection.
+use crate::{
+    Console, SideTab, View,
+    alerts::Presentation,
+    brand,
+    client::BackendView,
+    field_ui, map_interaction, paint, panels,
+    projection::Projected,
+    scene,
+    station_array::{self, Coverage, Station},
+    theme, views, waveform_view,
+};
 use eew_backend::{
     decision::{DECISION_VIEW_SCHEMA, DecisionViewScope},
-    live_station::view::{
-        Health, REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
-    },
+    live_station::view::{REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE},
 };
 use eew_protocol::{BackendMode, Lifecycle, ProductEnvelope, ProductKind};
-use eew_viz::{layout::rhythm, tokens::neutral};
-use egui::{Color32, RichText, Ui};
-
-use crate::{
-    APP_NAME, Console, View, alerts::Presentation, client::BackendView, panels,
-    projection::Projected, theme, views,
+use eew_viz::{
+    camera::{DisplayTransform, GeographicBounds},
+    layers::Layer,
+    layout::Rect as VizRect,
+    raster::Point,
+    tokens::neutral,
+};
+use egui::{Align, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
 };
 
-const ARCHIVE_PATH_WIDGET: &str = "archive_descriptor_path";
 const ARCHIVE_PATH_BYTE_LIMIT: usize = 4_096;
 
-pub(super) const fn mode_label(mode: Option<BackendMode>) -> &'static str {
+fn journal_pressure(projected: &Projected) -> Option<&'static str> {
+    projected
+        .live_station_healths()
+        .find_map(|health| match health.failure_category.as_deref() {
+            Some(REGIONAL_JOURNAL_BYTE_LIMIT) => Some("Journal byte limit"),
+            Some(REGIONAL_JOURNAL_FREE_SPACE_RESERVE) => Some("Journal free-space reserve"),
+            _ => None,
+        })
+}
+
+#[derive(Default)]
+pub(super) struct Workspace {
+    pub details: bool,
+    pub watch_stations: bool,
+    pub private_sites: bool,
+    watch_science: bool,
+    pub dark: bool,
+    pub opacity: Option<f32>,
+    pub intensity: bool,
+    pub station: Option<String>,
+    hover: Option<(String, Instant)>,
+    scope: (Option<String>, Option<String>, Option<String>),
+    pub withdrawal: Option<String>,
+    card_rect: Option<Rect>,
+    pub linked_dock: bool,
+    pub dock_beside: bool,
+    pub diagnostics: bool,
+    pub open_recording: bool,
+    pub current_capture: bool,
+    recording_path: String,
+    pub focus_trace: bool,
+}
+impl Workspace {
+    pub(super) fn dismiss(&mut self) {
+        self.details = false;
+        self.station = None;
+        self.hover = None;
+    }
+}
+pub(super) fn home_bounds() -> Result<GeographicBounds, eew_viz::camera::CameraError> {
+    GeographicBounds::new(33.62, 34.13, -118.73, -118.03)
+}
+fn mode(mode: Option<BackendMode>) -> &'static str {
     match mode {
-        Some(BackendMode::LiveShadow) => "Development live shadow",
         Some(BackendMode::ArchiveReplay) => "Historical replay",
         Some(BackendMode::OfflineDemo) => "Authored demo",
-        None => "Waiting for backend mode",
+        Some(BackendMode::LiveShadow) => "Live shadow · clock unqualified",
+        None => "Service offline",
     }
 }
-
-pub(super) fn station_loss_status(ui: &mut Ui, health: Option<&Health>) {
-    if let Some(health) = health
-        && (health.known_loss_events > 0
-            || health.discarded_batches > 0
-            || health.failure_category.is_some())
-    {
-        let reason = match health.failure_category.as_deref() {
-            Some(REGIONAL_JOURNAL_BYTE_LIMIT) => " · journal byte limit",
-            Some(REGIONAL_JOURNAL_FREE_SPACE_RESERVE) => " · journal free-space reserve",
-            Some(_) => " · failure",
-            None => "",
-        };
-        theme::chip(
-            ui,
-            &format!(
-                "Loss {} / discarded {}{reason}",
-                health.known_loss_events, health.discarded_batches
-            ),
-            theme::Tone::Warn,
+pub(super) fn symbol(
+    p: &egui::Painter,
+    at: Pos2,
+    coverage: Coverage,
+    selected: bool,
+    stale: bool,
+    dark: bool,
+) {
+    let ink = if dark {
+        Color32::from_rgb(162, 221, 199)
+    } else {
+        Color32::from_rgb(26, 83, 76)
+    };
+    let halo = if dark {
+        Color32::from_rgb(26, 43, 43)
+    } else {
+        Color32::from_rgb(247, 247, 231)
+    };
+    let tri = [
+        at + vec2(0., -5.6),
+        at + vec2(5.4, 4.3),
+        at + vec2(-5.4, 4.3),
+    ];
+    p.add(egui::Shape::convex_polygon(
+        tri.to_vec(),
+        halo,
+        Stroke::new(4_f32, halo),
+    ));
+    let fill = if coverage == Coverage::Available {
+        ink
+    } else {
+        halo
+    };
+    p.add(egui::Shape::convex_polygon(
+        tri.to_vec(),
+        fill,
+        Stroke::new(1.45_f32, ink),
+    ));
+    if coverage == Coverage::Partial {
+        p.add(egui::Shape::convex_polygon(
+            vec![tri[0], at + vec2(0., 4.3), tri[2]],
+            ink,
+            Stroke::NONE,
+        ));
+    }
+    if coverage == Coverage::Gap {
+        p.line_segment(
+            [at + vec2(-2.4, 1.7), at + vec2(2.4, 1.7)],
+            Stroke::new(1.5_f32, ink),
         );
     }
-}
-
-fn tool_destinations(ui: &mut Ui) -> Option<View> {
-    View::all()
-        .into_iter()
-        .filter(|view| *view != View::Map)
-        .find(|view| ui.button(view.label()).clicked())
-}
-
-impl Console {
-    pub(super) fn operator_bar(&mut self, ctx: &egui::Context, replay_clock_stale: bool) {
-        egui::TopBottomPanel::top("operator_commands")
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme::paint(neutral::SURFACE_1))
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(APP_NAME);
-                    ui.label(mode_label(self.backend.mode));
-                    let (connection, tone) = self.link_summary();
-                    theme::chip(ui, &connection, tone);
-                    if let Some(feed) = self.projected.feed() {
-                        use eew_backend::LinkState;
-                        match feed.link_state {
-                            LinkState::Lost => theme::chip(ui, "Input lost", theme::Tone::Fail),
-                            LinkState::Reconnecting => {
-                                theme::chip(ui, "Input reconnecting", theme::Tone::Warn);
-                            }
-                            LinkState::NotConfigured | LinkState::Connected => {}
-                        }
-                    }
-                    station_loss_status(ui, self.projected.development_station_health());
-                    if self.backend.mode == Some(BackendMode::LiveShadow) {
-                        ui.label("Clock unqualified");
-                    } else if let Some(position) = self.backend.position_s() {
-                        let time = eew_viz::format::replay_clock(position);
-                        ui.monospace(if replay_clock_stale {
-                            format!("Last observed {time}")
-                        } else {
-                            time
-                        });
-                    }
-                    ui.separator();
-                    let focus_tools = ui.memory(|mem| mem.has_focus(View::Map.focus_id()));
-                    let tools = ui.menu_button("Tools", |ui| {
-                        if ui
-                            .add_enabled(
-                                self.backend.can_open_replay() && !self.requests.opening_session(),
-                                egui::Button::new("Open archive…"),
-                            )
-                            .on_disabled_hover_text(
-                                "Archive opening requires an available backend replay command.",
-                            )
-                            .clicked()
-                        {
-                            self.archive_open_visible = true;
-                            ui.memory_mut(|memory| {
-                                memory.request_focus(egui::Id::new(ARCHIVE_PATH_WIDGET))
-                            });
-                            ui.close();
-                        }
-                        if let Some(view) = tool_destinations(ui) {
-                            self.view = view;
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui
-                            .selectable_label(self.station_strip_visible, "Station dock")
-                            .clicked()
-                        {
-                            self.station_strip_visible = !self.station_strip_visible;
-                            ui.close();
-                        }
-                        if ui
-                            .selectable_label(self.system_visible, "System status")
-                            .clicked()
-                        {
-                            self.system_visible = !self.system_visible;
-                            self.alert_details_visible = false;
-                            ui.close();
-                        }
-                        if ui.button("Keyboard shortcuts").clicked() {
-                            self.shortcuts_visible = !self.shortcuts_visible;
-                            ui.close();
-                        }
-                    });
-                    if focus_tools {
-                        tools.response.request_focus();
-                    }
-                    if panels::side_column_toggle(ui, self.inspector_visible) {
-                        self.inspector_visible = !self.inspector_visible;
-                    }
-                    if matches!(
-                        self.backend.mode,
-                        Some(BackendMode::ArchiveReplay | BackendMode::OfflineDemo)
-                    ) {
-                        ui.toggle_value(&mut self.replay_controls_visible, "Replay controls");
-                    }
-                });
-            });
+    if stale {
+        let c = at + vec2(6., -5.5);
+        p.circle(c, 3.5, halo, Stroke::new(1_f32, ink));
+        p.add(egui::Shape::line(
+            vec![c - vec2(0., 2.), c, c + vec2(1.7, 0.7)],
+            Stroke::new(1_f32, ink),
+        ));
     }
-
-    pub(super) fn archive_open_dialog(&mut self, ctx: &egui::Context) {
-        let mut visible = self.archive_open_visible;
-        let mut submit = false;
-        egui::Window::new("Open archive")
-            .open(&mut visible)
-            .default_width(440.0)
-            .show(ctx, |ui| {
-                theme::note(
-                    ui,
-                    "The backend verifies the local descriptor and its files before switching sessions.",
-                );
-                let label = ui.label("Session descriptor path");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.archive_descriptor_path)
-                        .id(egui::Id::new(ARCHIVE_PATH_WIDGET))
-                        .char_limit(ARCHIVE_PATH_BYTE_LIMIT)
-                        .desired_width(f32::INFINITY),
-                )
-                .labelled_by(label.id);
-                let can_submit = self.backend.can_open_replay()
-                    && !self.requests.opening_session()
-                    && !self.archive_descriptor_path.trim().is_empty()
-                    && self.archive_descriptor_path.len() <= ARCHIVE_PATH_BYTE_LIMIT;
-                submit = ui
-                    .add_enabled(can_submit, egui::Button::new("Verify and open"))
-                    .clicked();
-            });
-        if submit
-            && self
-                .requests
-                .begin_archive_open(&self.backend, self.archive_descriptor_path.clone())
-        {
-            self.replay_controls_visible = true;
-            visible = false;
+    if selected {
+        let r = if stale { 11.8 } else { 9.7 };
+        for x in [-1., 1.] {
+            for y in [-1., 1.] {
+                let corner = at + vec2(x * r, y * r);
+                let path = vec![corner - vec2(x * 3., 0.), corner, corner - vec2(0., y * 3.)];
+                p.add(egui::Shape::line(path.clone(), Stroke::new(3.1_f32, halo)));
+                p.add(egui::Shape::line(path, Stroke::new(1.6_f32, ink)));
+            }
         }
-        self.archive_open_visible = visible;
-    }
-
-    pub(super) fn alert_details(&mut self, ctx: &egui::Context, replay_clock_stale: bool) {
-        egui::Window::new("Alert details")
-            .open(&mut self.alert_details_visible)
-            .default_width(410.0)
-            .max_height((ctx.content_rect().height() - 130.0).max(180.0))
-            .vscroll(true)
-            .show(ctx, |ui| {
-                if !self.backend.connection.is_current() || replay_clock_stale {
-                    theme::note(
-                        ui,
-                        "Showing last observed records. Current decision state is unavailable.",
-                    );
-                }
-                let has_owner = !self.projected.decision_views().is_empty();
-                if self.presentations.is_empty()
-                    && let Some(terminal) = legacy_terminal(&self.backend)
-                {
-                    theme::section(ui, "Local decision preview");
-                    ui.label(format!(
-                        "{:?} · revision {}",
-                        terminal.lifecycle, terminal.revision
-                    ));
-                    if let Some(reason) = &terminal.status_reason {
-                        ui.label(reason);
-                    }
-                } else if (!has_owner || !self.presentations.is_empty())
-                    && let Some(id) = panels::alerts(ui, &self.alerts, &self.presentations)
-                {
-                    self.alerts.acknowledge(&id);
-                }
-                if has_owner {
-                    views::decision_details(ui, &self.projected, None);
-                }
-            });
     }
 }
-
+fn screen(tx: DisplayTransform, location: &eew_products::geometry::GeoPoint) -> Pos2 {
+    let p = tx.project_point(location);
+    pos2(p.x, p.y)
+}
+fn dark_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(24, 49, 48))
+        .stroke(Stroke::new(1_f32, Color32::from_rgb(76, 102, 93)))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(12, 9))
+}
 struct Summary {
     title: Cow<'static, str>,
     detail: Cow<'static, str>,
@@ -246,7 +179,7 @@ impl Summary {
 
     fn unavailable(reason: &'static str) -> Self {
         Self {
-            title: "Decision state unavailable".into(),
+            title: "Alert status unavailable".into(),
             detail: reason.into(),
             attention: false,
         }
@@ -362,136 +295,1049 @@ fn legacy_terminal(backend: &BackendView) -> Option<&ProductEnvelope> {
         })
 }
 
-/// One real button and one measured footprint for map label and pointer exclusion.
-pub(super) fn map_card(
+fn alert_face(
     ui: &mut Ui,
-    map: egui::Rect,
-    backend: &BackendView,
-    projected: &Projected,
-    presentations: &[Presentation],
-    replay_clock_stale: bool,
-    shareable_capture: bool,
-) -> (egui::Rect, bool) {
-    let summary = summary(
-        backend,
-        projected,
-        presentations,
-        replay_clock_stale,
-        shareable_capture,
-    );
-    let width = map.width().clamp(1.0, 356.0);
-    let card = egui::Area::new(ui.id().with("map-alert-card"))
-        .fixed_pos(map.left_bottom())
-        .pivot(egui::Align2::LEFT_BOTTOM)
-        .constrain_to(map)
-        .default_size(egui::vec2(width, 88.0))
-        .fade_in(false)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::NONE
-                .fill(if summary.attention {
-                    Color32::from_rgb(97, 56, 33)
-                } else {
-                    Color32::from_rgb(24, 54, 56)
-                })
-                .corner_radius(4)
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(rhythm::CONTROL_GAP, 4.0);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width((width - 24.0 - 78.0).max(100.0));
-                            ui.label(
-                                RichText::new(mode_label(backend.mode))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(208, 226, 213)),
-                            );
-                            ui.label(
-                                RichText::new(summary.title.as_ref())
-                                    .strong()
-                                    .size(18.0)
-                                    .color(Color32::from_rgb(248, 246, 232)),
-                            );
-                            ui.label(
-                                RichText::new(summary.detail.as_ref())
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(208, 219, 209)),
-                            );
-                        });
-                        ui.add_enabled(!shareable_capture, egui::Button::new("Details"))
-                            .on_hover_text("Open local alert and decision details")
-                            .clicked()
-                    })
-                    .inner
-                })
-                .inner
+    width: f32,
+    scope: &str,
+    headline: &str,
+    detail: &str,
+    level: Option<crate::alerts::Level>,
+    action: Option<&str>,
+) -> bool {
+    let background = match level {
+        Some(crate::alerts::Level::Warning) => Color32::from_rgb(86, 44, 41),
+        Some(_) => Color32::from_rgb(79, 58, 37),
+        None => Color32::from_rgb(24, 49, 48),
+    };
+    let mut clicked = false;
+    dark_frame().fill(background).show(ui, |ui| {
+        ui.set_width((width - 24.).max(135.));
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(17., 17.), Sense::hover());
+            brand::paint(ui.painter(), r, Color32::from_rgb(180, 225, 202));
+            ui.label(
+                RichText::new(scope)
+                    .size(11.)
+                    .color(Color32::from_rgb(193, 211, 199)),
+            );
         });
-    (card.response.rect, card.inner)
+        ui.horizontal_top(|ui| {
+            let w = (ui.available_width() - 67.).max(70.);
+            ui.allocate_ui_with_layout(vec2(w, 22.), egui::Layout::top_down(Align::LEFT), |ui| {
+                ui.set_min_width(w);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(headline)
+                            .size(19.)
+                            .strong()
+                            .color(Color32::from_rgb(248, 245, 231)),
+                    )
+                    .wrap(),
+                );
+            });
+            if let Some(action) = action {
+                clicked = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(action).color(Color32::from_rgb(232, 241, 228)),
+                        )
+                        .fill(background)
+                        .stroke(Stroke::new(1_f32, Color32::from_rgb(135, 153, 140))),
+                    )
+                    .clicked();
+            }
+        });
+        ui.label(
+            RichText::new(detail)
+                .size(11.5)
+                .color(Color32::from_rgb(210, 222, 211)),
+        );
+    });
+    clicked
+}
+pub(super) fn alerts_workspace(c: &mut Console, ui: &mut Ui) {
+    match theme::tabs(
+        ui,
+        "alert pages",
+        &["Current", "History", "Display preview"],
+    ) {
+        0 => {
+            let (headline, detail, level) =
+                c.alert_state(c.backend.replay_clock_stale_at(Instant::now()));
+            if alert_face(
+                ui,
+                ui.available_width().min(350.),
+                &format!("Experimental · {}", mode(c.backend.mode)),
+                &headline,
+                &detail,
+                level,
+                Some("Map"),
+            ) {
+                c.operator.dismiss();
+                c.view = View::Watch;
+            }
+            ui.add_space(8.);
+            if let Some(id) = panels::alerts(ui, &c.alerts, &c.presentations) {
+                c.alerts.acknowledge(&id);
+            }
+        }
+        1 => views::decision_details(ui, &c.projected, None),
+        _ => {
+            let states = ["Quiet", "Issue", "Update", "Cancel", "Expiry", "Offline"];
+            let choice = theme::tabs(ui, "alert example", &states);
+            let (head, body, level) = match choice {
+                1 => (
+                    "Test alert issued",
+                    "Revision 1 · expires 17:31:15 UTC",
+                    Some(crate::alerts::Level::Watch),
+                ),
+                2 => (
+                    "Test alert updated",
+                    "Revision 2 · expires 17:31:25 UTC",
+                    Some(crate::alerts::Level::Warning),
+                ),
+                3 => (
+                    "Test alert cancelled",
+                    "Revision 3 · cancelled 17:31:02 UTC",
+                    None,
+                ),
+                4 => (
+                    "Test alert expired",
+                    "Revision 2 · expired 17:31:25 UTC",
+                    None,
+                ),
+                5 => ("Alert status unavailable", "Service disconnected", None),
+                _ => ("No active alert", "Example recording", None),
+            };
+            if alert_face(
+                ui,
+                ui.available_width().min(330.),
+                "Local display preview · no delivery",
+                head,
+                body,
+                level,
+                Some("Reset"),
+            ) {
+                let key = ui.make_persistent_id("alert example");
+                ui.data_mut(|d| d.remove::<usize>(key));
+            }
+        }
+    }
+}
+fn station_label(
+    p: &egui::Painter,
+    at: Pos2,
+    s: &Station,
+    occupied: &mut Vec<Rect>,
+    selected: bool,
+    dark: bool,
+) {
+    let ink = if dark {
+        Color32::from_rgb(210, 231, 215)
+    } else {
+        Color32::from_rgb(28, 68, 60)
+    };
+    let text = p.layout_no_wrap(s.name.clone(), FontId::monospace(11.), ink);
+    for delta in [
+        vec2(12., -text.size().y / 2.),
+        vec2(-14. - text.size().x, -text.size().y / 2.),
+        vec2(-text.size().x / 2., 11.),
+    ] {
+        let r = Rect::from_min_size(at + delta, text.size()).expand2(vec2(3., 1.));
+        if !p.clip_rect().contains_rect(r) || occupied.iter().any(|prev| prev.intersects(r)) {
+            continue;
+        }
+        p.rect_filled(
+            r,
+            2.,
+            if dark {
+                Color32::from_rgb(33, 52, 51)
+            } else {
+                Color32::from_rgb(237, 240, 222)
+            },
+        );
+        if selected {
+            p.rect_stroke(r, 2., Stroke::new(1_f32, ink), egui::StrokeKind::Inside);
+        }
+        p.galley(at + delta, text, ink);
+        occupied.push(r.expand(2.));
+        return;
+    }
+}
+
+impl Console {
+    pub(super) fn map_shows_private_sites(&self) -> bool {
+        self.view == View::Map
+            && !self.capture_omits_private_sites()
+            && (self.operator.private_sites
+                || (self.inspector_visible && self.tab == SideTab::Sites))
+    }
+    pub(super) fn map_intensity(
+        &self,
+    ) -> Option<&eew_products::source_intensity::SourceIntensityField> {
+        let parent = self.projected.map_prediction(self.measure)?;
+        self.projected
+            .source_intensities()
+            .iter()
+            .map(|p| &p.payload)
+            .find(|f| {
+                f.input_prediction.product_id == parent.product_id
+                    && f.input_prediction.revision == parent.revision
+            })
+    }
+    pub(super) fn map_blend(&self) -> (Color32, f32) {
+        (
+            if self.operator.dark {
+                Color32::from_rgb(51, 68, 69)
+            } else {
+                Color32::from_rgb(235, 234, 222)
+            },
+            self.operator.opacity.unwrap_or(0.48),
+        )
+    }
+    pub(super) fn reconcile_workspace(&mut self) {
+        let scope = (
+            self.backend.service_instance_id.clone(),
+            self.backend.stream_epoch.clone(),
+            self.projected
+                .session()
+                .and_then(|s| s["session_id"].as_str())
+                .map(str::to_owned),
+        );
+        if self.operator.scope != scope {
+            self.operator.scope = scope;
+            self.operator.station = None;
+            self.operator.hover = None;
+            self.operator.withdrawal = None;
+            self.array.reset_session();
+        }
+    }
+    pub(super) fn command_strip(&mut self, ctx: &egui::Context, stale: bool) {
+        egui::TopBottomPanel::top("workspace commands")
+            .exact_height(36.)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::paint(neutral::SURFACE_1))
+                    .inner_margin(egui::Margin::symmetric(9, 1)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(25., 25.), Sense::hover());
+                    brand::paint(ui.painter(), r, theme::paint(neutral::ACCENT));
+                    ui.strong(crate::APP_NAME);
+                    ui.separator();
+                    ui.menu_button(self.view.label(), |ui| {
+                        ui.set_min_width(145.);
+                        views::destinations(ui, &mut self.view);
+                    });
+                    if ui.button("Map + alert").clicked() {
+                        self.operator.dismiss();
+                        self.view = View::Watch;
+                    }
+                    if matches!(self.view, View::Map | View::Stations)
+                        && panels::side_column_toggle(ui, self.inspector_visible)
+                    {
+                        self.inspector_visible = !self.inspector_visible;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.menu_button("Tools", |ui| {
+                            if ui.button("Connection and alerts").clicked() {
+                                self.system_visible = true;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.backend.can_open_replay()
+                                        && !self.requests.opening_session(),
+                                    egui::Button::new("Open recording…"),
+                                )
+                                .clicked()
+                            {
+                                self.operator.open_recording = true;
+                                ui.close();
+                            }
+                            if ui.button(crate::glyphs::KEYS).clicked() {
+                                self.shortcuts_visible = true;
+                                ui.close();
+                            }
+                            ui.checkbox(&mut self.operator.dark, "Night palette");
+                        });
+                        let text = if stale || !self.backend.connection.is_current() {
+                            format!("{} · {}", mode(self.backend.mode), self.link_summary().0)
+                        } else {
+                            mode(self.backend.mode).to_owned()
+                        };
+                        ui.label(RichText::new(format!("Experimental · {text}")).size(11.5))
+                            .on_hover_text(
+                                "Experimental local console. Protective action disabled.",
+                            );
+                        if let Some(reason) = journal_pressure(&self.projected) {
+                            theme::chip(ui, reason, theme::Tone::Warn);
+                        }
+                    });
+                });
+            });
+    }
+    fn alert_state(&self, stale: bool) -> (String, String, Option<crate::alerts::Level>) {
+        let shareable = self
+            .screenshot
+            .as_ref()
+            .is_some_and(crate::screenshot::Capture::omits_private_sites);
+        let summary = summary(
+            &self.backend,
+            &self.projected,
+            &self.presentations,
+            stale,
+            shareable,
+        );
+        let detail = if !shareable && summary.title == "No active alert" {
+            self.requests
+                .session_failure()
+                .or(self.requests.opening_session().then_some("Opening replay"))
+                .or(journal_pressure(&self.projected))
+                .or(self.operator.withdrawal.as_deref())
+                .unwrap_or(summary.detail.as_ref())
+                .to_owned()
+        } else {
+            summary.detail.into_owned()
+        };
+        let level = summary.attention.then(|| {
+            self.presentations
+                .iter()
+                .map(|presentation| presentation.level)
+                .max()
+                .unwrap_or(crate::alerts::Level::Watch)
+        });
+        (summary.title.into_owned(), detail, level)
+    }
+    pub(super) fn watch_card(&mut self, ctx: &egui::Context, stale: bool) {
+        let (title, detail, level) = self.alert_state(stale);
+        let shareable = self
+            .screenshot
+            .as_ref()
+            .is_some_and(crate::screenshot::Capture::omits_private_sites);
+        let viewport = ctx.content_rect();
+        let maxw = (viewport.width() - 28.).clamp(190., 330.);
+        let area = egui::Area::new("watch status card".into())
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .anchor(Align2::LEFT_BOTTOM, vec2(14., -14.))
+            .show(ctx, |ui| {
+                let action = if self.operator.details {
+                    "Close"
+                } else {
+                    "Details"
+                };
+                if alert_face(
+                    ui,
+                    maxw,
+                    &format!("Experimental · {}", mode(self.backend.mode)),
+                    &title,
+                    &detail,
+                    level,
+                    (!shareable).then_some(action),
+                ) {
+                    self.operator.details = !self.operator.details;
+                }
+            });
+        self.operator.card_rect = Some(area.response.rect);
+        if self.operator.watch_science
+            && !self.operator.details
+            && (self.operator.intensity || self.projected.map_field_info(self.measure).is_some())
+        {
+            let (corner, offset) = if viewport.width() > 850. {
+                (Align2::RIGHT_BOTTOM, vec2(-12., -12.))
+            } else {
+                (Align2::RIGHT_TOP, vec2(-8., 8.))
+            };
+            egui::Area::new("watch field scale".into())
+                .movable(false)
+                .anchor(corner, offset)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(365.);
+                        self.field_key(ui);
+                    });
+                });
+        }
+        if self.operator.details && !shareable {
+            let pos = area.response.rect.left_top() - vec2(0., 6.);
+            let chooser = egui::Area::new("watch details".into())
+                .order(egui::Order::Foreground)
+                .movable(false)
+                .pivot(Align2::LEFT_BOTTOM)
+                .fixed_pos(pos)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_width(maxw - 14.);
+                        egui::ScrollArea::vertical()
+                            .max_height((pos.y - viewport.top() - 14.).max(80.))
+                            .show(ui, |ui| {
+                                ui.strong("Workspaces");
+                                let before = self.view;
+                                views::destinations(ui, &mut self.view);
+                                if before != self.view {
+                                    self.operator.details = false;
+                                    self.operator.station = None;
+                                }
+                                ui.separator();
+                                if let Some(reason) = journal_pressure(&self.projected) {
+                                    theme::chip(ui, reason, theme::Tone::Warn);
+                                }
+                                ui.strong("Watch map");
+                                ui.checkbox(
+                                    &mut self.operator.watch_stations,
+                                    "Stations and traces",
+                                );
+                                ui.checkbox(
+                                    &mut self.operator.watch_science,
+                                    "Published event and shaking layers",
+                                );
+                                ui.checkbox(&mut self.operator.dark, "Night palette");
+                                if self.operator.watch_science {
+                                    self.choose_measure(ui);
+                                    self.field_key(ui);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.backend.can_open_replay()
+                                            && !self.requests.opening_session(),
+                                        egui::Button::new("Open recording…"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.operator.open_recording = true;
+                                    self.operator.details = false;
+                                }
+                                if ui.button("Connection and alerts").clicked() {
+                                    self.system_visible = true;
+                                    self.operator.details = false;
+                                }
+                            });
+                    });
+                });
+            if ctx.input(|i| {
+                i.pointer.primary_clicked()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        !area.response.rect.contains(p) && !chooser.response.rect.contains(p)
+                    })
+            }) {
+                self.operator.details = false;
+            }
+        }
+    }
+
+    pub(super) fn choose_measure(&mut self, ui: &mut Ui) {
+        use eew_viz::ramp::Measure::{Pga, Pgv};
+        let label = match (self.operator.intensity, self.measure) {
+            (false, Pga) => "PGA",
+            (false, Pgv) => "PGV",
+            (true, Pga) => "MMI · PGA",
+            (true, Pgv) => "MMI · PGV",
+        };
+        egui::ComboBox::from_id_salt("map display measure")
+            .selected_text(label)
+            .width(96.)
+            .show_ui(ui, |ui| {
+                for (q, i, text) in [
+                    (Pga, false, "PGA"),
+                    (Pgv, false, "PGV"),
+                    (Pga, true, "MMI from PGA"),
+                    (Pgv, true, "MMI from PGV"),
+                ] {
+                    if ui
+                        .selectable_label(self.measure == q && self.operator.intensity == i, text)
+                        .clicked()
+                    {
+                        self.measure = q;
+                        self.operator.intensity = i;
+                    }
+                }
+            });
+    }
+    pub(super) fn field_key(&self, ui: &mut Ui) {
+        if self.operator.intensity {
+            if let Some(f) = self.map_intensity() {
+                let basis = format!("Source MMI from {:?}", f.input_prediction.measure);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(basis).size(11.5).strong());
+                    if field_ui::prediction_current(
+                        &f.input_prediction,
+                        self.backend.position_s(),
+                        self.projected.is_live_shadow(),
+                    ) {
+                        let (blend, alpha) = self.map_blend();
+                        for (label, colour) in eew_viz::ramp::mmi_legend() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(23., 19.), Sense::hover());
+                            let p = ui.painter_at(r);
+                            p.rect_filled(r, 0., blend);
+                            p.rect_filled(r, 0., theme::translucent(colour, alpha));
+                            p.text(
+                                r.center(),
+                                Align2::CENTER_CENTER,
+                                label,
+                                FontId::monospace(9.5),
+                                Color32::BLACK,
+                            );
+                            resp.on_hover_text(format!("Modified Mercalli class {label}"));
+                        }
+                    } else {
+                        ui.weak("Outside publication time");
+                    }
+                });
+            } else {
+                ui.label("No source MMI field for this basis.");
+            }
+        } else if let Some((kind, _, _, qualification)) =
+            self.projected.map_field_info(self.measure)
+        {
+            let key = eew_viz::legend::legend(self.surface(), kind, &self.layers);
+            panels::map_field_key(ui, kind.label(), qualification, &key, self.map_blend());
+        }
+    }
+    pub(super) fn open_recording_window(&mut self, ctx: &egui::Context) {
+        if self.backend.can_open_replay()
+            && let Some(path) =
+                ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+        {
+            self.operator.recording_path = path.display().to_string();
+            self.operator.open_recording = true;
+        }
+        if !self.operator.open_recording {
+            return;
+        }
+        let mut open = true;
+        let mut submitted = false;
+        egui::Window::new("Open historical recording")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(395.)
+            .show(ctx, |ui| {
+                ui.label("Session descriptor");
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.operator.recording_path)
+                        .id_salt("recording descriptor")
+                        .hint_text("Paste or drop a session JSON file")
+                        .desired_width(f32::INFINITY),
+                );
+                let supported = self.backend.can_open_replay();
+                if !supported {
+                    ui.label("Archive opening is unavailable for this connection.");
+                }
+                let valid = supported
+                    && !self.operator.recording_path.trim().is_empty()
+                    && self.operator.recording_path.len() <= ARCHIVE_PATH_BYTE_LIMIT
+                    && !self.requests.opening_session();
+                submitted = ui
+                    .add_enabled(valid, egui::Button::new("Open recording"))
+                    .clicked()
+                    || (valid
+                        && input.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            });
+        if submitted
+            && self
+                .requests
+                .begin_archive_open(&self.backend, self.operator.recording_path.clone())
+        {
+            self.operator.details = false;
+            self.view = View::Map;
+            ctx.request_repaint();
+            open = false;
+        }
+        self.operator.open_recording = open;
+    }
+
+    pub(super) fn map(&mut self, ui: &mut Ui) {
+        let frame = ui.available_rect_before_wrap();
+        if frame.width() < 2. || frame.height() < 2. {
+            return;
+        }
+        let watch = self.view == View::Watch;
+        let dark = self.operator.dark;
+        self.map_viewport = VizRect::new(frame.left(), frame.top(), frame.width(), frame.height());
+        self.ensure_map_camera(self.map_viewport, ui.ctx().pixels_per_point());
+        let response = ui
+            .allocate_rect(frame, Sense::click_and_drag())
+            .on_hover_cursor(if self.site_ui.map_pick_armed() {
+                egui::CursorIcon::Crosshair
+            } else {
+                egui::CursorIcon::Grab
+            });
+        self.map_keyboard_focus = Some(response.id);
+        let p = ui.painter_at(frame);
+        let Some(tx) = scene::geographic_projection(&self.projected, self.map_camera.as_ref())
+        else {
+            p.text(
+                frame.center(),
+                Align2::CENTER_CENTER,
+                self.map_camera_error
+                    .map_or_else(|| "Geography unavailable".into(), |e| e.to_string()),
+                FontId::proportional(14.),
+                theme::paint(neutral::TEXT_PRIMARY),
+            );
+            return;
+        };
+        let show_context = watch || self.layers.is_on(Layer::Context);
+        let mut reserved = Vec::new();
+        if watch && let Some(r) = self.operator.card_rect {
+            reserved.push(r);
+        }
+        if show_context {
+            if self.atlas.ready() {
+                self.atlas.base(&p, tx, dark);
+            } else if let Some(context) = self.rendered_context(
+                scene::pixels(frame.right().ceil()),
+                scene::pixels(frame.bottom().ceil()),
+            ) {
+                paint::paint_context_base(&p, context.scene());
+                paint::paint_context_detail(&p, context.scene());
+                paint::paint_context_labels(&p, context.labels());
+            }
+        }
+        let show_science = !watch || self.operator.watch_science;
+        let show_stations = if watch {
+            self.operator.watch_stations
+        } else {
+            self.layers.is_on(Layer::Stations)
+        };
+        let mut layers = self.layers;
+        layers.set(Layer::Stations, false);
+        layers.set(Layer::Source, false);
+        if self.operator.intensity {
+            layers.set(Layer::Field, false);
+        }
+        let scientific = show_science.then(|| {
+            scene::build_layers(
+                &self.projected,
+                self.map_camera.as_ref(),
+                self.map_viewport,
+                self.backend.position_s(),
+                scene::SceneOptions {
+                    cell_edges: self.cell_edges,
+                    measure: self.measure,
+                    layers: &layers,
+                    pinned: self.pinned.as_ref().map(|c| (c.row, c.column)),
+                    show_sites: self.map_shows_private_sites(),
+                    selected_site_id: self
+                        .site_ui
+                        .selected_site_id()
+                        .map(eew_protocol::OpaqueId::as_str),
+                    selected_motion_id: self
+                        .selected_motion
+                        .as_ref()
+                        .map(eew_protocol::OpaqueId::as_str),
+                },
+            )
+        });
+        if let Some(sc) = &scientific {
+            paint::paint_surface_map(&p, sc.surface(), self.operator.opacity.unwrap_or(0.48));
+        }
+        if show_science
+            && self.operator.intensity
+            && self.layers.is_on(Layer::Field)
+            && let Some(f) = self.map_intensity()
+            && field_ui::prediction_current(
+                &f.input_prediction,
+                self.backend.position_s(),
+                self.projected.is_live_shadow(),
+            )
+        {
+            paint::intensity(&p, tx, f, self.map_blend().1, self.cell_edges);
+        }
+        if show_context {
+            self.atlas.roads(&p, tx, dark);
+        }
+        if let Some(sc) = &scientific {
+            paint::paint_scene(&p, sc.marks());
+            if self.layers.is_on(Layer::Source) {
+                for source in self.projected.source_estimates() {
+                    if let Some(loc) = source.geometry.hypocenter() {
+                        paint::source_target(&p, screen(tx, loc));
+                    }
+                }
+            }
+            if show_stations {
+                let observed = self.projected.stations().iter().map(|s| s.location).chain(
+                    self.projected.station_motion().iter().filter_map(|s| {
+                        let measurement = match self.measure {
+                            eew_viz::ramp::Measure::Pga => &s.payload.pga,
+                            eew_viz::ramp::Measure::Pgv => &s.payload.pgv,
+                        };
+                        measurement.peaks.as_ref().and(s.payload.location)
+                    }),
+                );
+                for loc in observed {
+                    let mark = screen(tx, &loc) + vec2(-8., 5.);
+                    if frame.contains(mark) {
+                        let r = Rect::from_center_size(mark, vec2(6., 6.));
+                        p.rect_filled(r, 0., Color32::from_rgb(48, 87, 72));
+                        p.rect_stroke(
+                            r.expand(0.7),
+                            0.,
+                            Stroke::new(1.2_f32, Color32::from_rgb(238, 239, 219)),
+                            egui::StrokeKind::Middle,
+                        );
+                    }
+                }
+            }
+            if let Some((authority, point)) = self.projected.catalogue_map_origin() {
+                reserved.extend(paint::catalogue_origin(
+                    &p,
+                    tx.project_point(point),
+                    authority,
+                ));
+            }
+            if show_stations && let Some(review) = self.projected.jma_bulletin() {
+                review.paint(&p, tx, Some(&self.selected_jma_station));
+            }
+            if let (Some(id), Some(point)) = (&self.selected_field, &self.field_pinned) {
+                let mut held = eew_viz::raster::Scene::new(
+                    sc.marks().width(),
+                    sc.marks().height(),
+                    neutral::CANVAS,
+                );
+                field_ui::push_held_cell(
+                    &mut held,
+                    &self.projected,
+                    id,
+                    point,
+                    self.map_camera.as_ref(),
+                );
+                paint::paint_scene(&p, &held);
+            }
+        }
+        let now = Instant::now();
+        let cursor =
+            waveform_view::replay_cursor(&self.backend, self.backend.replay_clock_stale_at(now));
+        let stations = if show_stations {
+            station_array::stations(&self.projected, cursor)
+        } else {
+            Vec::new()
+        };
+        let points: Vec<_> = stations
+            .iter()
+            .filter_map(|s| Some((s, screen(tx, &s.location?))))
+            .filter(|(_, pt)| frame.contains(*pt))
+            .collect();
+        let hit = response.hover_pos().and_then(|at| {
+            points
+                .iter()
+                .map(|(s, pt)| (*s, pt.distance(at)))
+                .filter(|(_, d)| {
+                    *d <= if ui.ctx().input(|i| i.any_touches()) {
+                        22.
+                    } else {
+                        13.
+                    }
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|x| x.0)
+        });
+        for (s, at) in &points {
+            let chosen = self.operator.station.as_ref() == Some(&s.key);
+            let live = self.projected.is_live_shadow();
+            let sample_time = if live {
+                self.projected.development_station_health().and_then(|h| {
+                    h.channels
+                        .iter()
+                        .filter(|c| s.channels.contains(&c.canonical_source))
+                        .map(|c| c.sample_end_utc.unix_nanos() - 1)
+                        .max()
+                })
+            } else {
+                cursor
+            };
+            let stale = live
+                && s.channels.iter().any(|source| {
+                    station_array::live_label(self, source, now, ui.ctx()) != "Latest receipt"
+                });
+            symbol(
+                &p,
+                *at,
+                station_array::coverage(s, &self.projected, sample_time),
+                chosen,
+                stale,
+                dark,
+            );
+            reserved.push(Rect::from_center_size(*at, vec2(15., 15.)));
+        }
+        for (s, at) in &points {
+            station_label(
+                &p,
+                *at,
+                s,
+                &mut reserved,
+                self.operator.station.as_ref() == Some(&s.key),
+                dark,
+            );
+        }
+        if !watch && let Some(bar) = scene::scale_bar(&self.projected, self.map_camera.as_ref()) {
+            reserved.push(panels::scale_label(&p, &bar));
+        }
+        if show_context {
+            self.atlas.labels(&p, tx, dark, &mut reserved);
+        }
+        if !watch && self.layers.is_on(Layer::Graticule) {
+            panels::graticule_labels(&p, &tx, frame, &reserved);
+        }
+        let over_controls = false;
+        self.hovered = response
+            .hover_pos()
+            .filter(|_| !over_controls)
+            .map(|pt| Point::new(pt.x, pt.y));
+        if !over_controls {
+            if response.dragged_by(egui::PointerButton::Primary) {
+                let d = response.drag_delta();
+                self.apply_map_command(map_interaction::MapCommand::Pan {
+                    delta_x: d.x,
+                    delta_y: d.y,
+                });
+            }
+            if let Some(at) = self.hovered {
+                let wheel = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+                if let Some(cmd) = map_interaction::command_for_wheel(wheel, at) {
+                    self.apply_map_command(cmd);
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.);
+                }
+            }
+            if response.double_clicked() {
+                response.request_focus();
+                self.apply_map_command(map_interaction::MapCommand::FitAll);
+            } else if response.clicked()
+                && let Some(at) = self.hovered
+            {
+                response.request_focus();
+                if let Some(s) = hit.filter(|_| !self.site_ui.map_pick_armed()) {
+                    self.operator.station = Some(s.key.clone());
+                    self.array.station = Some(s.key.clone());
+                } else {
+                    self.operator.station = None;
+                    if !watch {
+                        self.choose_map_point(at);
+                    }
+                }
+            }
+        }
+        let id = hit.map(|s| s.key.as_str());
+        if self.operator.hover.as_ref().map(|h| h.0.as_str()) != id {
+            self.operator.hover = id.map(|s| (s.to_owned(), now));
+        }
+        let hovered = self.operator.hover.as_ref().and_then(|(s, start)| {
+            let dwell = Duration::from_millis(170);
+            let elapsed = now.saturating_duration_since(*start);
+            if elapsed >= dwell {
+                Some(s.clone())
+            } else {
+                ui.ctx().request_repaint_after(dwell - elapsed);
+                None
+            }
+        });
+        let chosen = self.operator.station.as_ref().or(hovered.as_ref());
+        if !self.operator.details
+            && let Some((s, at)) = points.iter().find(|(s, _)| Some(&s.key) == chosen)
+        {
+            self.station_popup(ui, frame, s, *at, self.operator.station.is_some(), now);
+        }
+        response.widget_info(|| {
+            let description = if show_science {
+                format!(
+                    "{} {} {} {}",
+                    scene::camera_status_text_with_context(
+                        &self.projected,
+                        self.map_camera.as_ref(),
+                        self.map_camera_error,
+                        show_context && self.atlas.ready()
+                    ),
+                    if self.map_shows_private_sites() {
+                        crate::site_ui::map_accessibility_text(
+                            &self.projected,
+                            self.site_ui.selected_site_id(),
+                        )
+                    } else {
+                        String::new()
+                    },
+                    crate::motion_ui::accessibility_text(
+                        &self.projected,
+                        self.selected_motion.as_ref()
+                    ),
+                    field_ui::accessibility_text(
+                        &self.projected,
+                        self.selected_field.as_deref(),
+                        self.field_pinned.as_ref()
+                    )
+                )
+            } else {
+                "Geography only".to_owned()
+            };
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Label,
+                true,
+                format!(
+                    "Geographic map. {} visible station groups. {description}",
+                    points.len()
+                ),
+            )
+        });
+    }
+
+    fn station_popup(
+        &mut self,
+        ui: &Ui,
+        bounds: Rect,
+        s: &Station,
+        at: Pos2,
+        pinned: bool,
+        now: Instant,
+    ) {
+        let w = 245_f32.min(bounds.width() - 12.);
+        let h = if pinned { 178. } else { 143. };
+        let x = if at.x + w + 16. < bounds.right() {
+            at.x + 14.
+        } else {
+            at.x - w - 14.
+        };
+        let pos = pos2(
+            x.clamp(
+                bounds.left() + 3.,
+                (bounds.right() - w - 3.).max(bounds.left() + 3.),
+            ),
+            (at.y - h / 2.).clamp(
+                bounds.top() + 3.,
+                (bounds.bottom() - h - 4.).max(bounds.top() + 3.),
+            ),
+        );
+        let win = station_array::window(self, now);
+        let channels: Vec<_> = s.channels.iter().take(3).cloned().collect();
+        if let Some(window) = win {
+            station_array::admit_traces(self, &channels, w, window, ui.ctx());
+        }
+        let cursor =
+            waveform_view::replay_cursor(&self.backend, self.backend.replay_clock_stale_at(now));
+        let popup = egui::Area::new("station trace inspector".into())
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .interactable(pinned)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(8)
+                    .show(ui, |ui| {
+                        ui.set_width(w - 16.);
+                        ui.horizontal(|ui| {
+                            ui.strong(&s.key);
+                            if pinned {
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Close").clicked() {
+                                        self.operator.station = None;
+                                        self.operator.hover = None;
+                                    }
+                                });
+                            }
+                        });
+                        if channels.is_empty() {
+                            if let Some(obs) = self
+                                .projected
+                                .stations()
+                                .iter()
+                                .find(|o| o.station_id == s.name)
+                            {
+                                ui.label(format!(
+                                    "{}  {:.3} {} · {}",
+                                    obs.measure, obs.value, obs.units, obs.quality
+                                ));
+                            }
+                            ui.weak("No waveform channels published");
+                        } else {
+                            for source in &channels {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [34., 23.],
+                                        egui::Label::new(
+                                            RichText::new(station_array::short_channel(source))
+                                                .monospace(),
+                                        ),
+                                    );
+                                    station_array::trace(
+                                        ui,
+                                        source,
+                                        station_array::raw_view(&self.projected, source),
+                                        win,
+                                        cursor,
+                                        23.,
+                                        None,
+                                    );
+                                });
+                            }
+                            if let Some((a, b)) = win {
+                                ui.weak(format!(
+                                    "{}–{} UTC · raw counts",
+                                    station_array::time_label(a),
+                                    station_array::time_label(b)
+                                ));
+                            }
+                            if self.projected.is_live_shadow() {
+                                ui.weak(station_array::live_label(
+                                    self,
+                                    &channels[0],
+                                    now,
+                                    ui.ctx(),
+                                ));
+                            }
+                        }
+                        if pinned {
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Station array").clicked() {
+                                    self.array.station = Some(s.key.clone());
+                                    self.view = View::Array;
+                                }
+                                if let Some(source) = channels.first()
+                                    && ui.small_button("Waveforms").clicked()
+                                {
+                                    self.selected_channel = Some(source.clone());
+                                    self.live_waveform.select(source);
+                                    self.reveal_waveform_channel = true;
+                                    self.view = View::Waveforms;
+                                }
+                                if ui.small_button("Inspect").clicked() {
+                                    self.view = View::Map;
+                                    self.choose_map_point(Point::new(at.x, at.y));
+                                    self.inspector_visible = true;
+                                    self.tab = SideTab::Inspect;
+                                    self.operator.station = None;
+                                }
+                            });
+                        }
+                    });
+            });
+        let edge = popup.response.rect.clamp(at);
+        let direction = edge - at;
+        if direction.length() > 7. {
+            ui.painter_at(bounds).line_segment(
+                [at + direction.normalized() * 6., edge],
+                Stroke::new(1_f32, theme::paint(neutral::TEXT_SECONDARY)),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{a11y::tree_of, client::Connection, projection};
+    use crate::{client::Connection, projection};
 
     #[test]
-    fn operator_status_names_the_regional_journal_bound_and_clears_on_replacement() {
-        for (category, expected) in [
-            (
-                Some(REGIONAL_JOURNAL_BYTE_LIMIT),
-                Some("journal byte limit"),
-            ),
-            (
-                Some(REGIONAL_JOURNAL_FREE_SPACE_RESERVE),
-                Some("journal free-space reserve"),
-            ),
-            (Some("regional_station_processing"), Some(" · failure")),
-            (None, None),
-        ] {
-            let mut health = projection::development_station_health_for_tests();
-            health.payload["failure_category"] = serde_json::json!(category);
-            health.payload["known_loss_events"] = serde_json::json!(0);
-            health.payload["discarded_batches"] = serde_json::json!(0);
-            let projected = Projected::from_envelopes(&[health]);
-            assert!(projected.development_station_health().is_some());
-            let tree =
-                tree_of(|ui| station_loss_status(ui, projected.development_station_health()));
-            let labels = tree
-                .nodes
-                .iter()
-                .flat_map(|(_, node)| [node.label(), node.value()])
-                .flatten()
-                .collect::<Vec<_>>();
-            let status = labels
-                .iter()
-                .find(|label| label.contains("Loss 0 / discarded 0"));
-            assert_eq!(
-                status.is_some(),
-                expected.is_some(),
-                "{category:?}: {labels:?}"
-            );
-            if let Some(expected) = expected {
-                assert!(status.is_some_and(|status| status.ends_with(expected)));
-            }
-        }
-    }
-
-    #[test]
-    fn card_uses_the_acknowledged_revision_and_withholds_it_on_an_incoherent_cut() {
+    fn watch_status_preserves_the_admitted_decision_and_withholds_an_incoherent_cut() {
         let mut backend = BackendView {
             connection: Connection::Compatible,
             mode: Some(BackendMode::OfflineDemo),
+            products: projection::decision_envelopes_for_tests(None).into(),
             ..Default::default()
         };
-        assert_eq!(
-            summary(&backend, &Projected::default(), &[], false, false).title,
-            "No active alert"
-        );
-
-        backend.products = projection::decision_envelopes_for_tests(None).into();
-        let active = Projected::from_envelopes(&backend.products);
-        let record = &active.decision_views()[0].records[0];
-        let card = summary(&backend, &active, &[], false, false);
+        let projected = Projected::from_envelopes(&backend.products);
+        let record = &projected.decision_views()[0].records[0];
+        let card = summary(&backend, &projected, &[], false, false);
         assert_eq!(card.title, "Active decision record");
         assert_eq!(
             card.detail,
@@ -503,77 +1349,40 @@ mod tests {
         );
         assert!(card.attention);
         assert_eq!(
-            summary(&backend, &active, &[], true, false).title,
-            "Decision state unavailable"
-        );
-        assert_eq!(
-            summary(&backend, &active, &[], false, true).detail,
+            summary(&backend, &projected, &[], false, true).detail,
             "Decision data omitted from shareable capture"
         );
-
+        assert_eq!(
+            summary(&backend, &projected, &[], true, false).title,
+            "Alert status unavailable"
+        );
         backend.connection = Connection::Resnapshotting;
         assert_eq!(
-            summary(&backend, &active, &[], false, false).title,
-            "Decision state unavailable"
-        );
-
-        backend.connection = Connection::Compatible;
-        backend.mode = Some(BackendMode::LiveShadow);
-        backend.products =
-            projection::expired_decision_envelopes_for_tests(Some("upstream_closed")).into();
-        let expired = Projected::from_envelopes(&backend.products);
-        let card = summary(&backend, &expired, &[], false, false);
-        assert_eq!(card.title, "Expired decision record");
-        assert!(!card.attention);
-    }
-
-    #[test]
-    fn card_stays_at_map_bottom_and_exposes_one_details_button() {
-        let backend = BackendView {
-            connection: Connection::Compatible,
-            mode: Some(BackendMode::OfflineDemo),
-            ..Default::default()
-        };
-        let mut placement = None;
-        let tree = tree_of(|ui| {
-            let map = egui::Rect::from_min_size(ui.min_rect().min, egui::vec2(520.0, 460.0));
-            let (card, clicked) =
-                map_card(ui, map, &backend, &Projected::default(), &[], false, false);
-            assert!(!clicked);
-            placement = Some((card, map));
-        });
-        let (card, map) = placement.expect("card layout");
-        assert_eq!(card.left(), map.left());
-        assert_eq!(card.bottom(), map.bottom());
-        assert!(card.height() < 120.0 && card.width() <= 356.0, "{card:?}");
-        let details: Vec<_> = tree
-            .nodes
-            .iter()
-            .filter(|(_, node)| node.label() == Some("Details"))
-            .collect();
-        assert_eq!(details.len(), 1);
-        assert_eq!(details[0].1.role(), accesskit::Role::Button);
-        assert!(
-            tree.nodes
-                .iter()
-                .any(|(_, node)| node.value() == Some("No active alert"))
+            summary(&backend, &projected, &[], false, false).title,
+            "Alert status unavailable"
         );
     }
 
     #[test]
-    fn tools_exposes_existing_workspaces_as_accessible_buttons() {
-        let tree = tree_of(|ui| {
-            let _ = tool_destinations(ui);
-        });
-        for view in View::all().into_iter().filter(|view| *view != View::Map) {
-            assert!(
-                tree.nodes
-                    .iter()
-                    .any(|(_, node)| node.role() == accesskit::Role::Button
-                        && node.label() == Some(view.label())),
-                "{}",
-                view.label()
+    fn watch_status_names_the_journal_bound_and_clears_on_replacement() {
+        let fixture = projection::development_station_health_for_tests();
+        for (category, text) in [
+            (REGIONAL_JOURNAL_BYTE_LIMIT, "Journal byte limit"),
+            (
+                REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+                "Journal free-space reserve",
+            ),
+        ] {
+            let mut failed = fixture.clone();
+            failed.payload["failure_category"] = serde_json::json!(category);
+            assert_eq!(
+                journal_pressure(&Projected::from_envelopes(&[failed])),
+                Some(text)
             );
         }
+        assert_eq!(
+            journal_pressure(&Projected::from_envelopes(&[fixture])),
+            None
+        );
     }
 }

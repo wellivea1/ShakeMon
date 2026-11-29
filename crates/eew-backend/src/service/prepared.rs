@@ -159,6 +159,10 @@ impl PreparedReplay {
             detection.summary(),
         )
         .map_err(|error| error.to_string())?;
+        let epochs = archive.channel_geography(&descriptor);
+        if !epochs.is_empty() {
+            envelope.payload["channel_geography"] = serde_json::Value::Array(epochs);
+        }
         if source.summary.enabled {
             envelope.payload["source_development"] =
                 serde_json::to_value(&source.summary).map_err(|error| error.to_string())?;

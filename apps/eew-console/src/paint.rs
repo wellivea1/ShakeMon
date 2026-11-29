@@ -47,6 +47,9 @@ pub fn paint_scene(painter: &Painter, scene: &Scene) {
 /// at all four vertices. Separate antialias fringes around touching cells
 /// would expose the background as a spurious grid at fractional zoom or DPI.
 pub fn paint_surface(painter: &Painter, scene: &Scene) {
+    paint_surface_map(painter, scene, 1.0);
+}
+pub(super) fn paint_surface_map(painter: &Painter, scene: &Scene, opacity: f32) {
     let mut mesh = egui::Mesh::default();
     // A field has one native grid. Its overlays are confined to their cell;
     // drawing them above the batched fills preserves the quality encodings.
@@ -65,7 +68,7 @@ pub fn paint_surface(painter: &Painter, scene: &Scene) {
             after_first_cell = true;
             let rect = Rect::from_min_size(Pos2::new(*x, *y), egui::vec2(*width, *height));
             if painter.clip_rect().intersects(rect) {
-                mesh.add_colored_rect(rect, translucent(*colour, *alpha));
+                mesh.add_colored_rect(rect, translucent(*colour, *alpha * opacity));
             }
         } else if !after_first_cell {
             paint_command(painter, command);
@@ -93,6 +96,74 @@ pub fn paint_surface(painter: &Painter, scene: &Scene) {
                 }
                 other => paint_command(painter, other),
             }
+        }
+    }
+}
+
+/// A square cell receives exactly the class already published on its native grid.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Published grid indices are converted to logical display pixels for the native mesh."
+)]
+pub(super) fn intensity(
+    p: &Painter,
+    projection: eew_viz::camera::DisplayTransform,
+    f: &eew_products::source_intensity::SourceIntensityField,
+    opacity: f32,
+    edges: bool,
+) {
+    let grid = &f.input_prediction.config.grid;
+    let bounds = projection.grid_content(grid);
+    let (w, h) = projection.cell_size(grid);
+    let mut mesh = egui::Mesh::default();
+    let mut outlines = Vec::new();
+    for (index, c) in f.cells.iter().enumerate() {
+        let Some(mmi) = c.estimate.as_ref().filter(|v| v.value.is_finite()) else {
+            continue;
+        };
+        let row = index / grid.columns() as usize;
+        let col = index % grid.columns() as usize;
+        let r = Rect::from_min_max(
+            egui::pos2(bounds.x + col as f32 * w, bounds.y + row as f32 * h),
+            egui::pos2(
+                bounds.x + (col + 1) as f32 * w,
+                bounds.y + (row + 1) as f32 * h,
+            ),
+        );
+        if !p.clip_rect().intersects(r) {
+            continue;
+        }
+        mesh.add_colored_rect(
+            r,
+            translucent(eew_viz::ramp::mmi_colour(mmi.value), opacity),
+        );
+        if edges && w.min(h) >= eew_viz::fields::CELL_BOUNDARY_MIN_PX {
+            outlines.push(r);
+        }
+    }
+    p.add(egui::Shape::mesh(mesh));
+    for r in outlines {
+        p.rect_stroke(
+            r,
+            0.,
+            Stroke::new(0.7_f32, Color32::from_black_alpha(94)),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+pub(super) fn source_target(p: &Painter, at: Pos2) {
+    for (color, width) in [
+        (Color32::from_rgb(244, 244, 229), 3.8_f32),
+        (Color32::from_rgb(37, 75, 102), 1.45_f32),
+    ] {
+        p.circle_stroke(at, 4.3, Stroke::new(width, color));
+        for dir in [
+            egui::vec2(0., 1.),
+            egui::vec2(0., -1.),
+            egui::vec2(1., 0.),
+            egui::vec2(-1., 0.),
+        ] {
+            p.line_segment([at + dir * 3., at + dir * 7.5], Stroke::new(width, color));
         }
     }
 }
@@ -142,9 +213,24 @@ pub(super) fn catalogue_origin(painter: &Painter, point: Point, authority: &str)
         anchor + egui::vec2(12.0, -galley.size().y / 2.0),
         galley.size(),
     );
-    painter.circle_filled(anchor, 6.0, solid(eew_viz::tokens::neutral::CANVAS));
-    painter.circle_stroke(anchor, 6.0, Stroke::new(1.5_f32, ink));
-    painter.circle_filled(anchor, 1.7, ink);
+    let back = solid(eew_viz::tokens::neutral::CANVAS);
+    let diamond = vec![
+        anchor + egui::vec2(0., -6.),
+        anchor + egui::vec2(6., 0.),
+        anchor + egui::vec2(0., 6.),
+        anchor + egui::vec2(-6., 0.),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        diamond.clone(),
+        back,
+        Stroke::new(4_f32, back),
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        diamond,
+        back,
+        Stroke::new(1.6_f32, ink),
+    ));
+    painter.circle_filled(anchor, 1.4, ink);
     painter.rect_filled(
         rect.expand(3.0),
         2.0,

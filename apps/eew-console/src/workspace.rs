@@ -18,10 +18,46 @@ impl Console {
             .max_height((ctx.content_rect().height() - 130.0).max(180.0))
             .vscroll(true)
             .show(ctx, |ui| {
-                panels::external_reference(ui, &self.projected);
-                panels::status_rail(ui, &self.backend, &self.projected);
-                if let Some(id) = panels::alerts(ui, &self.alerts, &self.presentations) {
-                    self.alerts.acknowledge(&id);
+                match theme::tabs(
+                    ui,
+                    "system status tabs",
+                    &["Connection", "Sources", "Display"],
+                ) {
+                    0 => {
+                        ui.horizontal(|ui| {
+                            let _metric = panels::app_bar_metric(
+                                ui,
+                                "Products",
+                                &self.backend.products.len().to_string(),
+                                None,
+                            );
+                            let _metric = panels::app_bar_metric(
+                                ui,
+                                "Observations",
+                                &self.projected.observation_count().to_string(),
+                                None,
+                            );
+                        });
+                        panels::status_rail(ui, &self.backend, &self.projected);
+                    }
+                    1 => {
+                        panels::external_reference(ui, &self.projected);
+                        if ui.button("Open lineage").clicked() {
+                            self.view = View::Provenance;
+                        }
+                    }
+                    _ => {
+                        ui.checkbox(&mut self.operator.dark, "Night palette");
+                        ui.label(
+                            "Natural Earth terrain and places · Census and USGS South Bay detail",
+                        );
+                        if ui.button("Keyboard shortcuts").clicked() {
+                            self.shortcuts_visible = true;
+                        }
+                        if ui.button("Alert presentations").clicked() {
+                            self.view = View::Alerts;
+                        }
+                    }
                 }
             });
         self.system_visible = open;
@@ -98,13 +134,35 @@ impl Console {
             SideTab::Inspect => self.inspect_workspace(ui),
             SideTab::Layers => {
                 section(ui, "Field appearance");
-                ui.checkbox(&mut self.cell_edges, "Show native cell edges");
+                ui.add(
+                    egui::Slider::new(self.operator.opacity.get_or_insert(0.48), 0.12..=1.0)
+                        .text("Field opacity")
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.)),
+                );
+                ui.checkbox(&mut self.cell_edges, "Native cell outlines");
+                if !self.capture_omits_private_sites() && !self.projected.sites().is_empty() {
+                    ui.checkbox(&mut self.operator.private_sites, "Private monitored sites");
+                }
+                ui.checkbox(&mut self.operator.diagnostics, "Show technical details");
                 panels::layers(ui, &mut self.layers, self.projected.dominant());
                 let unavailable = matches!(
                     self.map_context.state(),
                     crate::context::ContextLoadState::Unavailable(_)
                 ) || self.context_render_error.is_some();
-                panels::context_status(ui, &self.context_accessibility_text(None), unavailable);
+                if self.operator.diagnostics {
+                    panels::context_status(ui, &self.context_accessibility_text(None), unavailable);
+                    ui.weak("Terrain and places: Natural Earth. South Bay detail: U.S. Census Bureau and USGS.");
+                    if let Some(error) = &self.atlas.error {
+                        ui.label(error);
+                    }
+                    let (note, limited) = self.camera_map_note();
+                    panels::camera_map_status(ui, &note, limited);
+                    let (note, unavailable) = self.context_map_note(None);
+                    panels::context_map_status(ui, &note, unavailable);
+                    let (d, p) = self.projected.unplaced_station_products();
+                    panels::unplaced_products_status(ui, d, p);
+                    panels::map_footnote(ui, &self.layers);
+                }
             }
             SideTab::Legend => {
                 let field = self
@@ -115,11 +173,35 @@ impl Console {
                     theme::note(ui, "No scalar field is available for this measure.");
                 }
                 panels::legend(ui, &legend::map_legend(self.surface(), field, &self.layers));
-                if !self.projected.station_motion().is_empty() {
-                    theme::note(
-                        ui,
-                        "Hollow station markers have no available PGA or PGV. A notch records clipping. An outer ring marks the selected observation.",
-                    );
+                ui.separator();
+                section(ui, "Seismic stations");
+                use crate::station_array::Coverage;
+                for (coverage, selected, stale, text) in [
+                    (Coverage::Unknown, false, false, "Inventory only"),
+                    (
+                        Coverage::Available,
+                        false,
+                        false,
+                        "All components available",
+                    ),
+                    (Coverage::Partial, false, false, "Some components available"),
+                    (Coverage::Gap, false, false, "Known sample gap"),
+                    (Coverage::Unknown, false, true, "Last observed"),
+                    (Coverage::Available, true, false, "Selected instrument"),
+                ] {
+                    ui.horizontal(|ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(28., 23.), egui::Sense::hover());
+                        crate::operator::symbol(
+                            ui.painter(),
+                            r.center(),
+                            coverage,
+                            selected,
+                            stale,
+                            self.operator.dark,
+                        );
+                        ui.label(text);
+                    });
                 }
             }
             SideTab::Sites => {
@@ -143,82 +225,137 @@ impl Console {
         }
     }
 
-    pub(super) fn map_workspace(&mut self, ui: &mut Ui, replay_clock_stale: bool) {
-        egui::TopBottomPanel::top("map_toolbar")
+    pub(super) fn map_workspace(&mut self, ui: &mut Ui) {
+        egui::TopBottomPanel::top("analysis tools")
             .frame(
-                egui::Frame::NONE
-                    .fill(paint(neutral::SURFACE_1))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
+                egui::Frame::new()
+                    .fill(paint(neutral::SURFACE_2))
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
             )
             .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("Regional map");
-                    if let Some(review) = self.projected.jma_bulletin() {
-                        ui.label(format!("{} JMA stations", review.data.stations.len()));
-                    }
-                    if self.layers.is_on(eew_viz::layers::Layer::Field)
-                        && let Some((_, grid, _, _)) = self.projected.map_field_info(self.measure)
+                ui.horizontal_wrapped(|ui| {
+                    if crate::glyphs::tool(
+                        ui,
+                        "layers",
+                        "Map layers",
+                        self.inspector_visible && self.tab == SideTab::Layers,
+                        true,
+                    )
+                    .clicked()
                     {
-                        ui.label(
-                            RichText::new(format!("{} × {} cells", grid.rows(), grid.columns()))
-                                .color(paint(neutral::TEXT_SECONDARY)),
-                        )
-                        .on_hover_text("Published grid rows × columns");
+                        self.inspector_visible = true;
+                        self.tab = SideTab::Layers;
+                    }
+                    if crate::glyphs::tool(
+                        ui,
+                        "dock",
+                        "Station trace dock",
+                        self.operator.linked_dock,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.operator.linked_dock = !self.operator.linked_dock;
+                    }
+                    if self.operator.linked_dock && ui.available_width() > 540. {
+                        egui::ComboBox::from_id_salt("station dock placement")
+                            .selected_text(if self.operator.dock_beside {
+                                "Beside map"
+                            } else {
+                                "Below map"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.operator.dock_beside,
+                                    false,
+                                    "Below map",
+                                );
+                                ui.selectable_value(
+                                    &mut self.operator.dock_beside,
+                                    true,
+                                    "Beside map",
+                                );
+                            });
+                    }
+                    ui.checkbox(&mut self.operator.dark, "Night palette");
+                    ui.separator();
+                    self.choose_measure(ui);
+                    if self.projected.jma_bulletin().is_none()
+                        && self
+                            .projected
+                            .session()
+                            .is_some_and(|s| s["jma_bulletin"].is_object())
+                        && ui
+                            .add_enabled(
+                                self.backend.connection.is_current(),
+                                egui::Button::new("Final JMA bulletin"),
+                            )
+                            .clicked()
+                    {
+                        self.client.request_from(
+                            &self.backend,
+                            client::Request::SeekTo(crate::nanos(self.replay_duration_s())),
+                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.projected.jma_bulletin().is_none()
-                            && self
-                                .projected
-                                .session()
-                                .is_some_and(|s| s["jma_bulletin"].is_object())
+                        if let Some(action) =
+                            panels::map_controls(ui, self.map_camera.map(|c| c.zoom_from_fit()))
                         {
-                            if ui
-                                .add_enabled(
-                                    self.backend.connection.is_current(),
-                                    egui::Button::new("View final JMA bulletin"),
-                                )
-                                .clicked()
-                            {
-                                self.client.request_from(
-                                    &self.backend,
-                                    client::Request::SeekTo(crate::nanos(self.replay_duration_s())),
-                                );
-                            }
-                            if self.projected.dominant().is_none() {
-                                return;
-                            }
+                            self.apply(ui.ctx(), action);
                         }
-
-                        if self.projected.jma_bulletin().is_some()
-                            && self.projected.dominant().is_none()
-                        {
-                            return;
-                        }
-                        ui.selectable_value(&mut self.measure, eew_viz::ramp::Measure::Pgv, "PGV")
-                            .on_hover_text("Display peak ground velocity");
-                        ui.selectable_value(&mut self.measure, eew_viz::ramp::Measure::Pga, "PGA")
-                            .on_hover_text("Display peak ground acceleration");
                     });
                 });
-                if self.layers.is_on(eew_viz::layers::Layer::Stations)
-                    && let Some(review) = self.projected.jma_bulletin()
-                {
-                    review.legend(ui);
-                }
             });
-        if self.station_strip_visible && ui.available_height() >= 420.0 {
-            egui::TopBottomPanel::bottom("map_stations")
-                .exact_height(96.0)
+        if self.layers.is_on(eew_viz::layers::Layer::Field)
+            && (self.operator.intensity || self.projected.map_field_info(self.measure).is_some())
+        {
+            egui::TopBottomPanel::bottom("geographic field key")
                 .frame(
-                    egui::Frame::NONE
+                    egui::Frame::new()
                         .fill(paint(neutral::SURFACE_1))
-                        .inner_margin(egui::Margin::symmetric(10, 4)),
+                        .inner_margin(egui::Margin::symmetric(8, 2)),
                 )
-                .show_inside(ui, |ui| self.station_strip(ui));
+                .show_inside(ui, |ui| self.field_key(ui));
+        }
+        if self.layers.is_on(eew_viz::layers::Layer::Stations)
+            && let Some(review) = self.projected.jma_bulletin()
+        {
+            egui::TopBottomPanel::bottom("JMA reported key")
+                .show_inside(ui, |ui| review.legend(ui));
+        }
+        if self.operator.linked_dock && ui.available_height() >= 280.0 {
+            let beside = self.operator.dock_beside && ui.available_width() >= 600.;
+            let frame = egui::Frame::NONE
+                .fill(paint(neutral::SURFACE_1))
+                .inner_margin(egui::Margin::symmetric(10, 4));
+            let contents = |ui: &mut Ui| {
+                if self.projected.session_channels().is_empty()
+                    && self.projected.development_station_health().is_none()
+                {
+                    self.station_strip(ui);
+                } else {
+                    crate::station_array::dock(self, ui, beside);
+                }
+            };
+            if beside {
+                egui::SidePanel::right("map stations beside")
+                    .resizable(true)
+                    .default_width(255.)
+                    .width_range(180.0..=440.0)
+                    .frame(frame)
+                    .show_inside(ui, contents);
+            } else {
+                egui::TopBottomPanel::bottom("map_stations")
+                    .resizable(true)
+                    .default_height(125.)
+                    .height_range(84.0..=240.0)
+                    .frame(frame)
+                    .show_inside(ui, contents);
+            }
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show_inside(ui, |ui| self.map(ui, replay_clock_stale));
+            .show_inside(ui, |ui| self.map(ui));
     }
 
     fn station_strip(&mut self, ui: &mut Ui) {

@@ -194,7 +194,11 @@ fn direct_current(value: &DirectMotionNowcast, clock: Option<f64>, live: bool) -
     })
 }
 
-fn prediction_current(value: &SourcePredictionField, clock: Option<f64>, live: bool) -> bool {
+pub(super) fn prediction_current(
+    value: &SourcePredictionField,
+    clock: Option<f64>,
+    live: bool,
+) -> bool {
     !live
         && clock.is_some_and(|now| {
             now >= value.source.generated_time_s

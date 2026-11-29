@@ -517,46 +517,32 @@ pub fn workspace(
     now: Result<ProtocolTimestamp, String>,
 ) -> Option<Outbound> {
     private_header(ui, state);
-    if ui.available_width() < 760.0 {
-        let outbound = site_list(ui, state, projected, backend.connection.is_current());
-        return selected_detail(ui, state, projected, backend, now).or(outbound);
+    if ui.available_width() < 620. {
+        let selected = crate::theme::tabs(ui, "site narrow view", &["Locations", "Assessment"]);
+        return if selected == 0 {
+            site_list(ui, state, projected, backend.connection.is_current())
+        } else {
+            selected_detail(ui, state, projected, backend, now)
+        };
     }
-    let height = (ui.clip_rect().bottom() - ui.cursor().top()).max(120.0);
-    let detail_width = (ui.available_width() - 300.0).min(680.0);
     let mut outbound = None;
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(280.0, height),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.set_width(280.0);
-                egui::Frame::new()
-                    .fill(paint(neutral::SURFACE_1))
-                    .inner_margin(12)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("workspace_site_catalogue")
-                            .max_height(height - 24.0)
-                            .show(ui, |ui| {
-                                outbound = site_list(
-                                    ui,
-                                    state,
-                                    projected,
-                                    backend.connection.is_current(),
-                                );
-                            });
-                    });
-            },
-        );
-        ui.add_space(8.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(detail_width, 0.0),
-            egui::Layout::top_down(egui::Align::LEFT),
-            |ui| {
-                ui.set_width(detail_width);
+    egui::SidePanel::left("locations dock")
+        .default_width(230.)
+        .width_range(160.0..=345.)
+        .resizable(true)
+        .show_inside(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("site choices")
+                .show(ui, |ui| {
+                    outbound = site_list(ui, state, projected, backend.connection.is_current());
+                });
+        });
+    egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("site assessment")
+            .show(ui, |ui| {
                 outbound = selected_detail(ui, state, projected, backend, now).or(outbound.take());
-            },
-        );
+            });
     });
     outbound
 }
@@ -564,13 +550,13 @@ pub fn workspace(
 fn private_header(ui: &mut Ui, state: &State) {
     heading(ui, "Private monitored sites");
     ui.label(
-        RichText::new("LOCAL EXACT LOCATION — do not include this view in reports")
+        RichText::new("Local exact location · private")
             .size(10.0)
             .color(paint(status::WARN)),
     );
     small(
         ui,
-        "Coordinates remain on the authorized local pipe. Map inspection and drafts are not saved until an explicit action below.",
+        "Drafts are not saved automatically. Open Details for exact coordinates.",
     );
     ui.add_space(6.0);
 

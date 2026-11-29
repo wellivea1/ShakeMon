@@ -32,6 +32,81 @@ pub const FORWARD_LARGE: &str = "+1 s";
 /// Opens the shortcut overlay.
 pub const KEYS: &str = "Keys \u{b7} F1";
 
+/// Each command is painted from the same vector master shipped with the brand.
+pub(super) fn tool(
+    ui: &mut egui::Ui,
+    icon: &str,
+    name: &str,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    use egui::{Color32, Stroke, StrokeKind, WidgetInfo, WidgetType, vec2};
+    type Paths = std::collections::BTreeMap<&'static str, Vec<Vec<egui::Vec2>>>;
+    static PATHS: std::sync::LazyLock<Paths> = std::sync::LazyLock::new(|| {
+        let svg = include_str!("../../../assets/brand/controls.svg");
+        svg.split("<symbol id=\"")
+            .skip(1)
+            .filter_map(|entry| {
+                let (id, path) = entry.split_once('"')?;
+                let geometry = path
+                    .split("</symbol>")
+                    .next()?
+                    .split("points=\"")
+                    .skip(1)
+                    .map(|line| {
+                        line.split('"')
+                            .next()
+                            .unwrap_or_default()
+                            .split_whitespace()
+                            .filter_map(|pair| {
+                                let (x, y) = pair.split_once(',')?;
+                                Some(vec2(x.parse().ok()?, y.parse().ok()?))
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Some((id, geometry))
+            })
+            .collect()
+    });
+    ui.add_enabled_ui(enabled, |ui| {
+        let (rect, response) = ui.allocate_exact_size(vec2(26., 24.), egui::Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, name));
+        let p = ui.painter_at(rect);
+        let v = ui.visuals();
+        if active || response.hovered() {
+            p.rect_filled(
+                rect,
+                2.,
+                if active {
+                    v.selection.bg_fill
+                } else {
+                    v.widgets.hovered.bg_fill
+                },
+            );
+        }
+        if response.has_focus() {
+            p.rect_stroke(rect.shrink(1.), 2., v.selection.stroke, StrokeKind::Inside);
+        }
+        let ink = if enabled {
+            v.text_color()
+        } else {
+            Color32::from_gray(116)
+        };
+        if let Some(paths) = PATHS.get(icon) {
+            let start = rect.center() - vec2(8., 8.);
+            for path in paths {
+                p.add(egui::Shape::line(
+                    path.iter().map(|pt| start + *pt * (16. / 24.)).collect(),
+                    Stroke::new(1.45_f32, ink),
+                ));
+            }
+        }
+        response.on_hover_text(name)
+    })
+    .inner
+}
+
 #[cfg(test)]
 mod tests {
     use eew_products::ground_motion::ProductKind;

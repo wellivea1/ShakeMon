@@ -546,7 +546,7 @@ mod tests {
         let mut clock = 7.5_f64;
 
         let update = tree_of(|ui| {
-            views::nav_rail(ui, &mut view);
+            views::destinations(ui, &mut view);
             panels::layers(ui, &mut layers, bundled.dominant());
             panels::transport(
                 ui,
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn every_navigation_destination_is_reachable() {
         let mut view = View::Map;
-        let update = tree_of(|ui| views::nav_rail(ui, &mut view));
+        let update = tree_of(|ui| views::destinations(ui, &mut view));
         let found = labels(&update);
         for destination in View::all() {
             assert!(
@@ -860,6 +860,7 @@ mod tests {
                 motion.product_kind.label(),
                 &motion.qualification,
                 &legend,
+                (egui::Color32::WHITE, 0.48),
             );
         });
         let text = readable(&update);
@@ -1288,7 +1289,7 @@ mod tests {
             let output = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.set_min_size(egui::vec2(1200.0, 800.0));
-                    views::nav_rail(ui, view);
+                    views::destinations(ui, view);
                     panels::layers(ui, layers, dominant);
                     panels::transport(
                         ui,

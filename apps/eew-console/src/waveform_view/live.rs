@@ -32,8 +32,8 @@ struct Refresh {
 }
 
 impl LiveWaveform {
-    pub(crate) fn select(&mut self, source: String) {
-        self.selected = Some(source);
+    pub(crate) fn select(&mut self, source: &str) {
+        self.selected = Some(source.to_owned());
     }
 
     /// Keep one replaceable viewport intent per selected channel. Bursts of
@@ -121,7 +121,7 @@ fn delivering_session<'a>(health: &'a Health, feed: Option<&FeedHealth>) -> Opti
 
 /// Expire retained data from the backend's original receipt boundary. Local
 /// elapsed time only schedules and clears presentation freshness.
-fn receipt_remaining(
+pub(crate) fn receipt_remaining(
     backend: &BackendView,
     health: &Health,
     feed: Option<&FeedHealth>,
@@ -238,14 +238,7 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
         }
     }
     let remaining = if let Some(station) = regional {
-        backend
-            .waveform_viewport_supported
-            .then(|| crate::station_monitor::receipt_age(backend, station, channel, now))
-            .flatten()
-            .and_then(|age| {
-                Duration::from_nanos(station.health.receipt_stale_after_nanos).checked_sub(age)
-            })
-            .filter(|delay| !delay.is_zero())
+        crate::station_monitor::receipt_remaining(backend, station, channel, now)
     } else {
         health.and_then(|health| {
             receipt_remaining(backend, health, console.projected.feed(), channel, now)

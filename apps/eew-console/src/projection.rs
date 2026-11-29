@@ -196,6 +196,7 @@ pub struct Projected {
     viewports: std::collections::BTreeMap<String, WaveformViewport>,
     /// The open historical session, when one has been published.
     session: Option<serde_json::Value>,
+    pub(super) channel_geography: Vec<crate::station_array::Epoch>,
     /// What the input link is doing, when the backend has said.
     feed: Option<eew_backend::FeedHealth>,
     development_station_health: Option<eew_backend::live_station::view::Health>,
@@ -741,6 +742,11 @@ impl Projected {
             // giving it a Rust type here would mean this crate had an
             // opinion about a contract the backend owns.
             EnvelopeKind::HistoricalSession => {
+                self.channel_geography = envelope
+                    .payload
+                    .get("channel_geography")
+                    .and_then(|entries| serde_json::from_value(entries.clone()).ok())
+                    .unwrap_or_default();
                 self.session = Some(envelope.payload.clone());
             }
             EnvelopeKind::EventHypothesis
@@ -1986,6 +1992,19 @@ impl Projected {
         &self,
     ) -> Option<&eew_backend::live_station::monitor::Monitor> {
         self.regional_station_monitor.as_ref()
+    }
+
+    pub(crate) fn live_station_healths(
+        &self,
+    ) -> impl Iterator<Item = &eew_backend::live_station::view::Health> {
+        let monitor = self.regional_station_monitor();
+        monitor
+            .into_iter()
+            .flat_map(|monitor| monitor.stations.iter().map(|station| &station.health))
+            .chain(
+                self.development_station_health()
+                    .filter(|_| monitor.is_none()),
+            )
     }
 
     #[must_use]
@@ -4485,6 +4504,7 @@ mod tests {
             measure: Measure::Pga,
             layers: &layers,
             pinned: None,
+            show_sites: true,
             selected_site_id: None,
             selected_motion_id: None,
         };
@@ -5266,6 +5286,7 @@ mod tests {
                 measure: Measure::Pga,
                 layers: &layers,
                 pinned: None,
+                show_sites: true,
                 selected_site_id: None,
                 selected_motion_id: Some(item.product_id.as_str()),
             },
