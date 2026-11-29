@@ -205,12 +205,15 @@ first verified record in each successor session, at that delivery's authored
 processing time. It reports the original receipt clocks on either side and
 leaves the time and amount of sample loss unknown.
 
-For an internally reconnected capture with a synced flat journal, a segment
+For a stopped capture with a synced flat or confirmed segmented journal, a segment
 can also provide `"observed_loss_journal": {"result": "ABSOLUTE_RESULT_PATH",
 "sha256": "ORIGINAL_RESULT_SHA256"}` alongside its capture pins. Set every
 delivery's clock to the original receipt reading. The reader verifies the
 stopped result, its journal digest and counts, and the pinned connections'
-membership in that run. It applies each verified reconnect's reset at the
+membership in that run. For segmented journals it also verifies the pinned
+original descriptor, journal layout, each stored segment and its decoded
+events, and the terminal accounting. `original_journal_line` counts logical
+events across segments, including the header. It applies each verified reconnect's reset at the
 journaled host observation, including when another connection delivers
 between the loss observation and the first successor receipt. It also applies
 an observed loss after the last verified receipt for a transport session that

@@ -2643,6 +2643,22 @@ pub fn inspect_closed_checkpoint_journal(
     Ok(())
 }
 
+/// Verify the original descriptor and visit the closed primary journal in event order.
+/// Callers bind `result` to its pinned bytes and use rows only after success.
+pub(crate) fn read_closed_primary_journal(
+    root: &Path,
+    result: &Value,
+    observe: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let descriptor = read_bounded(&root.join("regional-config.json"), MAX_DESCRIPTOR_BYTES)?;
+    ensure!(
+        result["descriptor_sha256"] == hash(&descriptor),
+        "closed regional journal descriptor SHA-256 mismatch"
+    );
+    let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
+    checkpoint::read_closed_journal(root, result, &config, observe)
+}
+
 /// Run only when explicitly requested. Parsing, pin checks and readiness precede
 /// contact. The first connection's new run directory owns the regional journal
 /// and result; every connection independently retains its original raw receipts.

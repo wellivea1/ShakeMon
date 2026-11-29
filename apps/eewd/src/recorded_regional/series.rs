@@ -455,10 +455,7 @@ pub fn run_series_from_reader(
                     header["clock_boundary"] = json!(
                         "original host receipt and observed transport-loss clocks, with unqualified UTC"
                     );
-                    header["observed_loss_journal"] = json!({
-                        "run_result_sha256":journal.run_sha256,
-                        "journal_sha256":journal.journal_sha256,
-                    });
+                    header["observed_loss_journal"] = journal.declaration;
                 }
                 if allow_cold_failover {
                     header["cold_failover_policy"] = json!("explicit_cold_replacement_v1");
