@@ -4,7 +4,11 @@
 //! advance a backend clock, or grant scientific freshness/clock qualification.
 
 use crate::client::{BackendView, Connection};
-use eew_products::{source_prediction::SourcePredictionField, source_v2::SourceRevisionV2};
+use eew_products::{
+    local_magnitude::SourceMagnitudeObservation,
+    source_prediction::SourcePredictionField,
+    source_v2::{LiveSourceTiming, SourceRevisionV2},
+};
 use eew_protocol::{BackendMode, LineageKind, ProductEnvelope, ProductKind};
 use std::time::{Duration, Instant};
 
@@ -49,6 +53,76 @@ pub(crate) fn motion_lease(product: &ProductEnvelope) -> Option<(u64, u64)> {
     Some((published, published.checked_add(duration)?))
 }
 
+pub(super) fn in_source_lease(timing: &LiveSourceTiming, now: Option<u64>) -> bool {
+    timing.validate().is_ok()
+        && now.is_some_and(|now| {
+            now >= timing.published_monotonic.nanos() && now < timing.expiry_monotonic.nanos()
+        })
+}
+
+fn original_source<'a>(
+    backend: &'a BackendView,
+    id: &str,
+    revision: u32,
+) -> Option<&'a ProductEnvelope> {
+    backend.products.iter().find(|p| {
+        p.product_kind == ProductKind::SourceRevision
+            && p.product_id.as_str() == id
+            && p.revision.get() == u64::from(revision)
+            && p.payload_schema_version == SourceRevisionV2::LIVE_SCHEMA
+            && p.lifecycle.is_current()
+    })
+}
+
+/// The live magnitude companion borrows the same-cut source's monotonic lease.
+pub(super) fn magnitude_has_current_source(
+    backend: &BackendView,
+    magnitude: &SourceMagnitudeObservation,
+    now: Option<u64>,
+) -> bool {
+    use sha2::{Digest, Sha256};
+
+    if !backend.connection.is_current() || now.is_none() {
+        return false;
+    }
+    let Some((product, parent)) = backend
+        .products
+        .iter()
+        .find(|p| p.product_id.as_str() == magnitude.product_id)
+        .zip(original_source(
+            backend,
+            &magnitude.source_product_id,
+            magnitude.source_revision,
+        ))
+    else {
+        return false;
+    };
+    if parent.lifecycle != product.lifecycle
+        || parent.created_utc != product.created_utc
+        || parent.expiry_utc.is_none()
+        || parent.expiry_utc != product.expiry_utc
+    {
+        return false;
+    }
+    let Ok(source) = serde_json::from_value::<SourceRevisionV2>(parent.payload.clone()) else {
+        return false;
+    };
+    source.validate().is_ok()
+        && source.product_id == magnitude.source_product_id
+        && source.revision == magnitude.source_revision
+        && source.live_timing.as_ref().is_some_and(|timing| {
+            timing.published_utc == parent.created_utc.utc() && in_source_lease(timing, now)
+        })
+        && product.lineage.first().is_some_and(|pin| {
+            pin.kind == LineageKind::Product
+                && pin.id.as_str() == format!("{}:{}", parent.product_id, parent.revision)
+                && pin.sha256.is_some_and(|hash| {
+                    serde_json::to_vec(&parent.payload)
+                        .is_ok_and(|bytes| hash.to_hex() == format!("{:x}", Sha256::digest(bytes)))
+                })
+        })
+}
+
 /// A native live forecast is current only alongside its exact original parent.
 pub(super) fn prediction_has_current_source(
     backend: &BackendView,
@@ -58,11 +132,11 @@ pub(super) fn prediction_has_current_source(
     use sha2::{Digest, Sha256};
 
     if !backend.connection.is_current()
-        || !field.source.live_timing.as_ref().is_some_and(|timing| {
-            now.is_some_and(|now| {
-                now >= timing.published_monotonic.nanos() && now < timing.expiry_monotonic.nanos()
-            })
-        })
+        || !field
+            .source
+            .live_timing
+            .as_ref()
+            .is_some_and(|timing| in_source_lease(timing, now))
     {
         return false;
     }
@@ -70,13 +144,11 @@ pub(super) fn prediction_has_current_source(
         .products
         .iter()
         .find(|p| p.product_id.as_str() == field.product_id)
-        .zip(backend.products.iter().find(|p| {
-            p.product_kind == ProductKind::SourceRevision
-                && p.product_id.as_str() == field.source.product_id
-                && p.revision.get() == u64::from(field.source.revision)
-                && p.payload_schema_version == SourceRevisionV2::LIVE_SCHEMA
-                && p.lifecycle.is_current()
-        }))
+        .zip(original_source(
+            backend,
+            &field.source.product_id,
+            field.source.revision,
+        ))
     else {
         return false;
     };
@@ -123,19 +195,20 @@ pub(crate) fn next_repaint_after(backend: &BackendView, now: Instant) -> Option<
                         Some(timing.get("expiry_monotonic")?.as_u64()?),
                     )
                 }
+                // Live predictions and magnitude companions inherit these
+                // boundaries from the exact source required for display.
                 ProductKind::SourceRevision
                 | ProductKind::EventHypothesis
                 | ProductKind::ArrivalField
-                | ProductKind::GroundMotionGrid => (
-                    None,
-                    Some(
-                        product
-                            .payload
-                            .get("live_timing")?
-                            .get("expiry_monotonic")?
-                            .as_u64()?,
-                    ),
-                ),
+                | ProductKind::GroundMotionGrid => {
+                    let timing = product.payload.get("live_timing")?;
+                    (
+                        timing
+                            .get("published_monotonic")
+                            .and_then(serde_json::Value::as_u64),
+                        Some(timing.get("expiry_monotonic")?.as_u64()?),
+                    )
+                }
                 ProductKind::SiteImpact
                     if product.payload_schema_version == eew_products::site_arrival::SCHEMA =>
                 {

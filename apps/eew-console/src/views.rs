@@ -2408,7 +2408,12 @@ fn source_magnitude_observations(ui: &mut Ui, projected: &Projected, clock_s: f6
                     }
                     if let Some(last) = station.inputs.last() {
                         field(ui, "Latest input available UTC", &magnitude_utc(Some(last.available_at_unix_nanos)));
-                        field(ui, "Input availability age", &format::age(magnitude_input_age(last.motion.session_start_utc, last.motion.available_at_utc, clock_s)));
+                        let age = if projected.is_live_shadow() {
+                            "Unqualified host/source clocks".to_owned()
+                        } else {
+                            format::age(magnitude_input_age(last.motion.session_start_utc, last.motion.available_at_utc, clock_s))
+                        };
+                        field(ui, "Input availability age", &age);
                         field(ui, "Source clock accuracy", &last.motion.source_clock_accuracy);
                         field(ui, "Original motion revision", &format!("{} / {}", last.motion_product_id, last.motion_revision));
                     }

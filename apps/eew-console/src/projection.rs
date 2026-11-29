@@ -343,11 +343,8 @@ impl Projected {
                 let timing = serde_json::from_value::<eew_products::source_v2::LiveSourceTiming>(
                     product.payload["live_timing"].clone(),
                 );
-                let current = backend.connection == crate::client::Connection::Compatible
-                    && timing.ok().is_some_and(|timing| {
-                        timing.validate().is_ok()
-                            && source_now.is_some_and(|mono| mono < timing.expiry_monotonic.nanos())
-                    });
+                let current = backend.connection.is_current()
+                    && timing.is_ok_and(|timing| live::in_source_lease(&timing, source_now));
                 if !current {
                     withheld.insert(product.product_id.clone());
                 }
@@ -368,6 +365,13 @@ impl Projected {
         projected.source_predictions.retain(|product| {
             let current =
                 live::prediction_has_current_source(backend, &product.payload, source_now);
+            if !current {
+                withheld.insert(product.product_id.clone());
+            }
+            current
+        });
+        projected.source_magnitudes.retain(|product| {
+            let current = live::magnitude_has_current_source(backend, &product.payload, source_now);
             if !current {
                 withheld.insert(product.product_id.clone());
             }
@@ -461,12 +465,12 @@ impl Projected {
         for product in &mut projected.ledger {
             if withheld.contains(&product.product_id) {
                 product.drawn = false;
-                product.display_withheld_reason = Some(if product.payload_schema_version
-                    == eew_products::source_prediction::FIELD_SCHEMA
-                {
-                    "Shaking field unavailable without its exact current source revision and display lease."
-                } else {
-                    "Live field withheld: connection/publication boundary unavailable or display lease elapsed; delivery accuracy unqualified"
+                product.display_withheld_reason = Some(match product.payload_schema_version.as_str() {
+                    eew_products::source_prediction::FIELD_SCHEMA =>
+                        "Shaking field unavailable without its exact current source revision and display lease.",
+                    eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA =>
+                        "Local magnitude unavailable without its exact current source revision and display lease.",
+                    _ => "Live field withheld: connection/publication boundary unavailable or display lease elapsed; delivery accuracy unqualified",
                 }.to_owned());
             }
         }
@@ -2688,9 +2692,8 @@ mod tests {
         assert!(!projected.ledger[0].drawn);
     }
 
-    #[test]
-    fn live_source_display_lease_withholds_without_mutating_original_products() {
-        let mut original = development_source("live.source");
+    fn live_development_source(product_id: &str) -> ProductEnvelope {
+        let mut original = development_source(product_id);
         let published = original.created_utc.utc();
         let start = UtcTimestamp::from_unix_nanos(published.unix_nanos() - 4_000_000_000).unwrap();
         let timing = eew_products::source_v2::LiveSourceTiming {
@@ -2710,6 +2713,16 @@ mod tests {
             eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned();
         original.payload["schema_version"] = serde_json::json!(original.payload_schema_version);
         original.payload["live_timing"] = serde_json::to_value(timing).unwrap();
+        original.expiry_utc = Some(ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(published.unix_nanos() + 11_000_000_000).unwrap(),
+        ));
+        original
+    }
+
+    #[test]
+    fn live_source_display_lease_withholds_without_mutating_original_products() {
+        let original = live_development_source("live.source");
+        let published = original.created_utc.utc();
         use eew_products::site_arrival::{
             self, ArrivalReferenceState, ArrivalUnavailable, NominalSiteArrivals, OriginalParent,
             SiteReferenceClock, SourceArrivalReference,
@@ -3369,7 +3382,7 @@ mod tests {
         let mut backend = crate::client::BackendView {
             connection: crate::client::Connection::Compatible,
             mode: Some(eew_protocol::BackendMode::LiveShadow),
-            products: vec![parent, child.clone()].into(),
+            products: vec![parent.clone(), child.clone()].into(),
             latest_publication_monotonic: Some(MonotonicTimestamp::from_nanos(2_000_000_010)),
             publication_received_at: received,
             ..Default::default()
@@ -3449,6 +3462,25 @@ mod tests {
                         == Some(source_prediction::UnavailableReason::IncompatibleMagnitude)
                 })
         );
+        assert_eq!(painted_cells(&projected)?, 0);
+
+        backend.products = vec![parent, child].into();
+        backend.latest_publication_monotonic = Some(MonotonicTimestamp::from_nanos(9));
+        let early = Arc::new(backend);
+        let published = received + Duration::from_nanos(1);
+        let expiry = published + Duration::from_secs(11);
+        assert!(cache.refresh(&early, received, &mut projected));
+        assert!(projected.source_estimates().is_empty());
+        assert_eq!(painted_cells(&projected)?, 0);
+        assert_eq!(cache.repaint_after(received), Some(Duration::from_nanos(1)));
+        assert!(cache.refresh(&early, published, &mut projected));
+        assert_eq!(painted_cells(&projected)?, 4);
+        assert_eq!(
+            cache.repaint_after(published),
+            Some(Duration::from_secs(11))
+        );
+        assert!(cache.refresh(&early, expiry, &mut projected));
+        assert!(projected.source_estimates().is_empty());
         assert_eq!(painted_cells(&projected)?, 0);
         Ok(())
     }
@@ -5843,6 +5875,184 @@ mod tests {
         let expired = Projected::from_envelopes(&[item]);
         assert!(expired.station_mmi().is_empty());
         assert_eq!(expired.ledger[0].lifecycle, Lifecycle::Expired);
+    }
+
+    #[test]
+    fn live_source_magnitude_inherits_exact_current_source_and_reports_unqualified_age()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::client::{BackendView, Connection};
+        use eew_products::{
+            geometry::{GeoPoint, slant_distance_km},
+            local_magnitude::{
+                LOCAL_MAGNITUDE_COEFFICIENT_SHA256, LOCAL_MAGNITUDE_ID, LocalMagnitudeStation,
+                MINIMUM_MAGNITUDE_STATIONS, MagnitudeWaveformReference, QUALIFICATION,
+                SOURCE_MAGNITUDE_SCHEMA, SourceMagnitudeObservation, WAVEFORM_MODEL_ID,
+                WAVEFORM_MODEL_SHA256,
+            },
+            source::MagnitudeEstimate,
+            source_v2::SourceRevisionV2,
+        };
+        use eew_protocol::{BackendMode, LineageKind, LineageReference};
+        use sha2::{Digest, Sha256};
+        use std::time::{Duration, Instant};
+
+        let parent = live_development_source("event.test.source");
+        let source: SourceRevisionV2 = serde_json::from_value(parent.payload.clone())?;
+        let mut motion = motion_fixture();
+        // Use a positive availability offset to reproduce the old live clamp.
+        motion.payload["session_start_utc"] =
+            serde_json::json!(motion.created_utc.unix_nanos() - 1_000_000_000);
+        let motion_payload_sha256 =
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&motion.payload)?));
+        let receiver = GeoPoint::new(34.5, -118.0, 0.0)?;
+        let hypocenter = *source.geometry.hypocenter().ok_or("source location")?;
+        let local = SourceMagnitudeObservation {
+            schema_version: SOURCE_MAGNITUDE_SCHEMA.to_owned(),
+            product_id: format!("{}.magnitude", parent.product_id),
+            source_product_id: parent.product_id.to_string(),
+            source_revision: source.revision,
+            available_at_unix_nanos: parent.created_utc.unix_nanos(),
+            model_id: LOCAL_MAGNITUDE_ID.to_owned(),
+            model_coefficient_bits_sha256: LOCAL_MAGNITUDE_COEFFICIENT_SHA256.to_owned(),
+            waveform_model_id: WAVEFORM_MODEL_ID.to_owned(),
+            waveform_model_sha256: WAVEFORM_MODEL_SHA256.to_owned(),
+            source_hypocenter: Some(hypocenter),
+            stations: vec![LocalMagnitudeStation {
+                station_id: "test.station".to_owned(),
+                instrument_group_sha256: None,
+                receiver,
+                hypocentral_distance_km: slant_distance_km(&hypocenter, &receiver),
+                conditional_p_unix_nanos: motion.created_utc.unix_nanos(),
+                signal_start_unix_nanos: None,
+                signal_end_exclusive_unix_nanos: None,
+                north_peak_mm: None,
+                east_peak_mm: None,
+                north_ml: None,
+                east_ml: None,
+                station_ml: None,
+                valid_samples: 0,
+                clipped: None,
+                unavailable_reason: Some("authored unsupported waveform window".to_owned()),
+                inputs: vec![MagnitudeWaveformReference {
+                    motion: serde_json::from_value(motion.payload)?,
+                    motion_product_id: motion.product_id.to_string(),
+                    motion_revision: motion.revision.get(),
+                    motion_payload_sha256,
+                    waveform_values_sha256: "a".repeat(64),
+                    coefficient_bits_sha256: None,
+                    available_at_unix_nanos: motion.created_utc.unix_nanos(),
+                }],
+            }],
+            minimum_stations: MINIMUM_MAGNITUDE_STATIONS,
+            estimate: MagnitudeEstimate::Unavailable,
+            total_sigma: None,
+            first_assigned_p_onset_unix_nanos: None,
+            unavailable_reason: Some("insufficient stations".to_owned()),
+            qualification: QUALIFICATION.to_owned(),
+            experimental: true,
+            warning_capability: false,
+        };
+        local.validate()?;
+        let mut child = envelope(
+            &local.product_id,
+            ProductKind::SourceRevision,
+            Lifecycle::Active,
+            serde_json::to_value(&local)?,
+        );
+        child.payload_schema_version = SOURCE_MAGNITUDE_SCHEMA.to_owned();
+        child.expiry_utc = parent.expiry_utc;
+        child.lineage = vec![LineageReference {
+            kind: LineageKind::Product,
+            id: id(&format!("{}:{}", parent.product_id, parent.revision)),
+            sha256: Some(Sha256Hex::parse(&format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&parent.payload)?)
+            ))?),
+        }];
+        let received = Instant::now();
+        let mut backend = BackendView {
+            mode: Some(BackendMode::LiveShadow),
+            connection: Connection::Compatible,
+            products: vec![parent.clone(), child.clone()].into(),
+            latest_publication_monotonic: Some(MonotonicTimestamp::from_nanos(10)),
+            publication_received_at: received,
+            ..Default::default()
+        };
+        let text = |projected: &Projected, clock| {
+            crate::a11y::tree_of(|ui| {
+                ui.set_min_size(egui::vec2(1800.0, 4000.0));
+                ui.set_clip_rect(egui::Rect::from_min_size(
+                    ui.min_rect().min,
+                    egui::vec2(1800.0, 4000.0),
+                ));
+                crate::views::products(
+                    ui,
+                    projected,
+                    clock,
+                    eew_viz::ramp::Measure::Pga,
+                    &eew_viz::layers::LayerSet::default(),
+                );
+            })
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| [node.label(), node.value()])
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+        };
+        let current = Projected::from_backend(&backend, received);
+        assert_eq!(current.source_magnitudes()[0].payload, local);
+        let live = text(&current, 0.0);
+        assert!(
+            live.contains("Input availability age")
+                && live.contains("Unqualified host/source clocks"),
+            "{live}"
+        );
+
+        let withheld = |backend: &BackendView, at| {
+            let projected = Projected::from_backend(backend, at);
+            assert!(projected.source_magnitudes().is_empty());
+            let held = projected
+                .ledger
+                .iter()
+                .find(|row| row.product_id == child.product_id)
+                .unwrap();
+            assert!(!held.drawn && !held.decode_failed);
+            assert!(
+                held.display_withheld_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("exact current source")
+            );
+        };
+        withheld(&backend, received + Duration::from_secs(11));
+        assert_eq!(backend.products.as_ref(), &[parent.clone(), child.clone()]);
+        backend.connection = Connection::Disconnected { since: received };
+        withheld(&backend, received);
+        backend.connection = Connection::Compatible;
+        let mut replaced = parent.clone();
+        replaced.revision = Revision::new(2)?;
+        replaced.payload["revision"] = serde_json::json!(2);
+        replaced.payload["supersedes_revision"] = serde_json::json!(1);
+        backend.products = vec![replaced, child.clone()].into();
+        withheld(&backend, received);
+        let mut altered = parent;
+        altered.payload["qualification"] =
+            serde_json::json!("A different body at the same revision");
+        backend.products = vec![altered, child.clone()].into();
+        withheld(&backend, received);
+        backend.products = vec![child.clone()].into();
+        withheld(&backend, received);
+
+        backend.mode = Some(BackendMode::ArchiveReplay);
+        let archived = Projected::from_backend(&backend, received);
+        assert_eq!(archived.source_magnitudes()[0].payload, local);
+        let history = text(&archived, 2.0);
+        assert!(
+            history.contains("Input availability age 1.0 s"),
+            "{history}"
+        );
+        Ok(())
     }
 
     #[test]
