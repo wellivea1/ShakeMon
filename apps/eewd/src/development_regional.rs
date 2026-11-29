@@ -16,6 +16,10 @@ mod observed_policy;
 mod site_arrivals;
 mod source_prediction;
 pub use observed_policy::replay_observed_policy;
+#[cfg(test)]
+#[path = "../tests/common/regional.rs"]
+#[allow(dead_code, reason = "this test uses only the registered count fixture")]
+mod count_intake_fixture;
 mod predecessor;
 pub(crate) mod raw_epochs;
 mod shadow;
@@ -1595,6 +1599,7 @@ impl StationWorker {
             }
         }
         self.activity.enter(StationStage::ProcessingInput);
+        let mut closed_prefix = None;
         if delivery.connection == self.selected
             && self.generation.load(Ordering::Acquire) == generation
             && let Some(lane) = &mut self.vertical_counts
@@ -1618,6 +1623,7 @@ impl StationWorker {
             if !admitted || self.authority.failure().is_some() {
                 return Ok(());
             }
+            closed_prefix = update.closed_prefix;
             self.publish_count_window(update.window, generation);
         }
         let update =
@@ -1674,7 +1680,15 @@ impl StationWorker {
         if self.publish(event, &update.products)? {
             if delivery.connection == self.selected {
                 self.publish_station_view(
-                    update.failure.is_none().then_some(record.as_ref()),
+                    update
+                        .failure
+                        .is_none()
+                        .then(|| station_view::DeliveredRecord {
+                            record: record.as_ref(),
+                            closed_prefix,
+                            generation: Arc::clone(&self.generation),
+                            expected_generation: generation,
+                        }),
                     &update.products,
                     update
                         .failure
@@ -1873,7 +1887,7 @@ impl StationWorker {
 
     fn publish_station_view(
         &mut self,
-        record: Option<&NormalizedWaveformRecord>,
+        record: Option<station_view::DeliveredRecord<'_>>,
         products: &[ProductEnvelope],
         failure_category: Option<&'static str>,
         finished: bool,

@@ -652,6 +652,7 @@ impl BackendService {
                 capabilities.product_schema_versions.extend([
                     crate::live_station::count_window::SCHEMA.to_owned(),
                     crate::live_station::count_window::DETAILS_SCHEMA.to_owned(),
+                    crate::live_station::count_window::INTAKE_SCHEMA.to_owned(),
                 ]);
             }
             if self

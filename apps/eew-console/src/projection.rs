@@ -229,6 +229,7 @@ pub struct Projected {
     regional_station_monitor: Option<StationProduct<eew_backend::live_station::monitor::Monitor>>,
     regional_count_windows: Option<StationProduct<count_window::Windows>>,
     regional_count_details: Option<StationProduct<count_window::Details>>,
+    regional_count_intake: Option<StationProduct<count_window::Intake>>,
     live_waveform_support: Option<StationProduct<eew_backend::waveform::LiveWaveformSupport>>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
@@ -1068,6 +1069,34 @@ impl Projected {
                     return false;
                 }
                 self.regional_count_details = Some(StationProduct::of(envelope, details));
+            }
+            EnvelopeKind::StationState
+                if envelope.payload_schema_version == count_window::INTAKE_SCHEMA =>
+            {
+                let intake = decode!(count_window::Intake);
+                let same_cut = envelopes.iter().any(|parent| {
+                    parent.product_id.as_str() == eew_backend::live_station::monitor::PRODUCT_ID
+                        && parent.product_kind == EnvelopeKind::StationState
+                        && parent.payload_schema_version
+                            == eew_backend::live_station::monitor::SCHEMA
+                        && parent.lifecycle.is_current()
+                        && parent.revision == envelope.revision
+                        && parent.created_utc == envelope.created_utc
+                        && parent.effective_utc == envelope.effective_utc
+                        && parent.producer == envelope.producer
+                });
+                if envelope.product_id.as_str() != count_window::INTAKE_PRODUCT_ID
+                    || !intake.valid()
+                    || intake.capture_parents() != envelope.lineage
+                    || !same_cut
+                    || self
+                        .backend_mode
+                        .is_some_and(|mode| mode != eew_protocol::BackendMode::LiveShadow)
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.regional_count_intake = Some(StationProduct::of(envelope, intake));
             }
             EnvelopeKind::StationState
                 if envelope.payload_schema_version
@@ -2462,6 +2491,32 @@ impl Projected {
             .lanes
             .iter()
             .find(|lane| lane.canonical_source == source)
+    }
+
+    pub(crate) fn regional_count_closed_prefix(
+        &self,
+        station: &eew_backend::live_station::monitor::Station,
+        channel: &eew_backend::live_station::view::Channel,
+    ) -> Option<&count_window::ClosedPrefix> {
+        let monitor = self.regional_station_monitor.as_ref()?;
+        let intake = self.regional_count_intake.as_ref()?;
+        if monitor.revision != intake.revision
+            || monitor.created_utc != intake.created_utc
+            || monitor.effective_utc != intake.effective_utc
+            || station.active_transport_session.as_deref()
+                != Some(channel.transport_session.as_str())
+            || station.health.transport_link != eew_backend::LinkState::Connected
+            || self
+                .regional_count_lane(&channel.canonical_source)
+                .is_none()
+        {
+            return None;
+        }
+        intake
+            .payload
+            .prefixes
+            .iter()
+            .find(|prefix| prefix.matches_channel(channel))
     }
 
     fn bind_count_window_details(&mut self) {

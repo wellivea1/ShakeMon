@@ -205,12 +205,13 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
         observation: witness.clone(),
         disposition: Some(count_window::Disposition::Offered),
     };
-    view.count_lane = Some(count_window::Lane {
+    view.count_lane = Some(crate::live_station::view::RegionalCountLane {
         canonical_source: source.to_owned(),
         last_completed: Some(count_window::CompletedBatch::from_windows(
             latest.clone(),
             earlier.iter(),
         )),
+        latest_closed_prefix: None,
     });
     view.active_transport_session = Some(Arc::from(session));
     view.health.observed = clock.now()?;
@@ -306,6 +307,93 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
             .iter()
             .any(|change| change.product.product_id == roster)
     );
+    Ok(())
+}
+
+#[test]
+fn regional_monitor_keeps_closed_prefix_only_for_the_exact_current_receipt()
+-> Result<(), Box<dyn Error>> {
+    use crate::{
+        LinkState,
+        live_station::{count_window, monitor, view::RegionalCountLane},
+        waveform::LiveWaveformHistory,
+    };
+    use eew_ingest::SeedLinkStationKey;
+    use eew_protocol::{OpaqueId, Sha256Hex};
+
+    let (mut service, _, mut view) = fixture()?;
+    let source = "FDSN:CI_GSC__H_N_Z";
+    view.health.configured_sources = vec![source.to_owned()];
+    let channel = &mut view.health.channels[0];
+    channel.canonical_source = source.to_owned();
+    channel.capture_record_id = "a".repeat(64);
+    let witness = count_window::ClosedPrefix {
+        canonical_source: source.to_owned(),
+        capture_record_id: OpaqueId::new("capture_record_id", &channel.capture_record_id)?,
+        capture_chunk_sha256: Sha256Hex::parse(&"b".repeat(64))?,
+        capture_payload_sha256: Sha256Hex::parse(&channel.payload_sha256)?,
+        miniseed_sha256: Sha256Hex::parse(&"c".repeat(64))?,
+        transport_session: channel.transport_session.clone(),
+        metadata_snapshot_sha256: Sha256Hex::parse(&channel.snapshot_sha256)?,
+        metadata_epoch_sha256: Sha256Hex::parse(&channel.epoch_sha256)?,
+        receipt_monotonic: channel.receipt_monotonic,
+        record_start_utc: channel.sample_start_utc,
+        source_sample_count: 100,
+        closed_prefix_samples: 28,
+        finalized_through_start_utc: channel.sample_start_utc,
+    };
+    view.count_lane = Some(RegionalCountLane {
+        canonical_source: source.to_owned(),
+        last_completed: None,
+        latest_closed_prefix: Some(witness.clone()),
+    });
+    let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+    service.attach_development_regional_station_monitor(vec![monitor::Subscription {
+        station: SeedLinkStationKey::new("CI", "GSC")?,
+        receiver,
+        waveforms: LiveWaveformHistory::default(),
+    }])?;
+    let intake_id = super::identity(count_window::INTAKE_PRODUCT_ID)?;
+    let roster_id = super::identity(monitor::PRODUCT_ID)?;
+    let windows_id = super::identity(count_window::PRODUCT_ID)?;
+    let check = |service: &super::BackendService, expected: &[count_window::ClosedPrefix]| {
+        let intake = service.store.get(&intake_id).unwrap();
+        let roster = service.store.get(&roster_id).unwrap();
+        let windows = service.store.get(&windows_id).unwrap();
+        assert_eq!(intake.revision, roster.revision);
+        assert_eq!(intake.created_utc, roster.created_utc);
+        assert_eq!(intake.effective_utc, roster.effective_utc);
+        assert_eq!(intake.producer, roster.producer);
+        assert!(windows.lineage.is_empty());
+        let product: count_window::Intake = serde_json::from_value(intake.payload.clone()).unwrap();
+        assert_eq!(product.prefixes, expected);
+        assert_eq!(product.capture_parents(), intake.lineage);
+    };
+    check(&service, std::slice::from_ref(&witness));
+    let original_view = view.clone();
+    for case in [
+        "new_receipt",
+        "different_epoch",
+        "loss",
+        "fresh_without_prefix",
+    ] {
+        let mut next = original_view.clone();
+        next.version = view.version + 1;
+        match case {
+            "new_receipt" => next.health.channels[0].capture_record_id = "d".repeat(64),
+            "different_epoch" => next.health.channels[0].epoch_sha256 = "e".repeat(64),
+            "loss" => {
+                next.health.transport_link = LinkState::Lost;
+                next.active_transport_session = None;
+            }
+            "fresh_without_prefix" => next.count_lane.as_mut().unwrap().latest_closed_prefix = None,
+            _ => unreachable!(),
+        }
+        view = next;
+        sender.send_replace(Arc::new(view.clone()));
+        assert!(service.poll_development_live_station()?.is_some());
+        check(&service, &[]);
+    }
     Ok(())
 }
 

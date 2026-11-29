@@ -224,6 +224,14 @@ pub struct View {
     /// Exact negotiated session used to evaluate current delivery. Retained
     /// channels can still witness earlier sessions.
     pub active_transport_session: Option<Arc<str>>,
-    pub count_lane: Option<super::count_window::Lane<super::count_window::CompletedBatch>>,
+    pub count_lane: Option<RegionalCountLane>,
     pub waveform_support: Vec<crate::waveform::LiveWaveformSupportChannel>,
+}
+
+/// Process-local count witnesses with different intake and completion lifetimes.
+#[derive(Clone, Debug)]
+pub struct RegionalCountLane {
+    pub canonical_source: String,
+    pub last_completed: Option<super::count_window::CompletedBatch>,
+    pub latest_closed_prefix: Option<super::count_window::ClosedPrefix>,
 }
