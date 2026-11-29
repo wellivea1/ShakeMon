@@ -8,7 +8,7 @@
 //! Every function here takes a [`Projected`] and a replay position, both of
 //! which came from the backend. None of them computes a scientific value.
 
-use eew_products::{arrival::Phase, geometry::GeoPoint};
+use eew_products::{arrival::Phase, geometry::GeoPoint, grid::Grid};
 use eew_viz::{
     camera::{
         CameraError, DisplayProjectionProfile, DisplayTransform, FollowMode, GeographicBounds,
@@ -51,7 +51,7 @@ pub struct SceneOptions<'a> {
     pub cell_edges: bool,
     pub measure: Measure,
     pub layers: &'a LayerSet,
-    pub pinned: Option<(u32, u32)>,
+    pub pinned: Option<(&'a Grid, u32, u32)>,
     pub show_sites: bool,
     pub selected_site_id: Option<&'a str>,
     pub selected_motion_id: Option<&'a str>,
@@ -107,6 +107,7 @@ pub(crate) fn pixels(value: f32) -> u32 {
 }
 
 /// Fits the current product extent into a client-local camera.
+#[cfg(test)]
 pub fn fitted_camera(
     projected: &Projected,
     viewport: Rect,
@@ -365,7 +366,7 @@ pub fn inspect(
 ) -> Option<Inspection> {
     let grid = projected.inspection_grid(measure)?;
     let projection = map_projection(projected, camera)?;
-    let arrivals = projected.arrival_fields();
+    let arrivals: Vec<_> = projected.map_arrival_fields().collect();
     let motions = projected.motions();
     let subject = Subject {
         grid,
@@ -620,7 +621,7 @@ pub fn build_layers(
         }
     }
     if let Some(clock_s) = clock_s {
-        let arrivals = projected.arrival_fields();
+        let arrivals: Vec<_> = projected.map_arrival_fields().collect();
         if options.layers.is_on(Layer::Bands) {
             // S before P, so the nearer front draws over the farther band.
             for phase in [Phase::S, Phase::P] {
@@ -695,9 +696,7 @@ pub fn build_layers(
     // The pin is drawn last and unconditionally: it marks what the reader
     // chose, and hiding it behind a layer toggle would let the inspector report
     // a cell with nothing on the map pointing at it.
-    if let Some((row, column)) = options.pinned
-        && let Some(grid) = projected.inspection_grid(options.measure)
-    {
+    if let Some((grid, row, column)) = options.pinned {
         push_pin(&mut marks, &projection, grid, row, column);
     }
     {
@@ -1229,20 +1228,33 @@ mod tests {
     }
 
     #[test]
-    fn every_concurrent_arrival_field_contributes_geometry() {
+    fn concurrent_arrival_geometry_follows_the_displayed_source() {
         use eew_products::{
             arrival::{ArrivalFieldRequest, Phase, VelocityModel, point_source_arrival_field},
             geometry::GeoPoint,
             grid::Grid,
+            source::{SourceGeometry, SourceRevision},
         };
-        let producer_template = crate::projection::bundled_envelopes_for_tests(40_000_000_000)
-            .into_iter()
-            .next()
-            .expect("template");
+        let bundled = crate::projection::bundled_envelopes_for_tests(40_000_000_000);
+        let producer_template = bundled.first().expect("template");
+        let source_template = bundled
+            .iter()
+            .find(|envelope| envelope.payload_schema_version == SourceRevision::SCHEMA)
+            .expect("source template");
         let grid = Grid::new("authored", 34.0, 36.0, -119.0, -117.0, 24, 24).expect("grid");
         let model = VelocityModel::new("authored", 6.0, 3.5, 0.1).expect("model");
         let mut envelopes = Vec::new();
         for (i, lat) in [34.6, 35.4].into_iter().enumerate() {
+            let point = GeoPoint::new(lat, -118.0, 10.0).expect("source position");
+            let mut source: SourceRevision =
+                serde_json::from_value(source_template.payload.clone()).expect("source");
+            source.product_id = format!("source.{i}");
+            source.geometry = SourceGeometry::PointSource { hypocenter: point };
+            let mut envelope = source_template.clone();
+            envelope.product_id =
+                eew_protocol::OpaqueId::new("test", &source.product_id).expect("source ID");
+            envelope.payload = serde_json::to_value(source).expect("source payload");
+            envelopes.push(envelope);
             for phase in [Phase::P, Phase::S] {
                 let field = point_source_arrival_field(
                     ArrivalFieldRequest {
@@ -1254,7 +1266,7 @@ mod tests {
                         grid: &grid,
                         evidence_class: "synthetic_fault_injection".to_owned(),
                     },
-                    &GeoPoint::new(lat, -118.0, 10.0).expect("source"),
+                    &point,
                 )
                 .expect("arrival");
                 let mut envelope = producer_template.clone();
@@ -1267,7 +1279,7 @@ mod tests {
                 envelopes.push(envelope);
             }
         }
-        let projected = Projected::from_envelopes(&envelopes);
+        let mut projected = Projected::from_envelopes(&envelopes);
         let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
         let camera = fitted_camera(&projected, viewport, 1.0)
             .expect("camera")
@@ -1305,24 +1317,43 @@ mod tests {
         }
         assert!(!expected.commands().is_empty());
         eew_viz::chrome::push_scale_bar(&mut expected, &projection.context_extent());
-        let scene = build(
-            &projected,
-            Some(&camera),
-            viewport,
-            10.0,
-            SceneOptions {
-                cell_edges: true,
-                measure: Measure::Pga,
-                layers: &layers,
-                pinned: None,
-                show_sites: true,
-                selected_site_id: None,
-                selected_motion_id: None,
-            },
-        );
+        let render = |projected: &Projected| {
+            build(
+                projected,
+                Some(&camera),
+                viewport,
+                10.0,
+                SceneOptions {
+                    cell_edges: true,
+                    measure: Measure::Pga,
+                    layers: &layers,
+                    pinned: None,
+                    show_sites: true,
+                    selected_site_id: None,
+                    selected_motion_id: None,
+                },
+            )
+        };
+        let scene = render(&projected);
         assert!(
             scene.commands() == expected.commands(),
             "a concurrent phase surface was omitted"
         );
+
+        projected.map_source = Some("source.1".to_owned());
+        let selected_envelopes = envelopes
+            .into_iter()
+            .filter(|envelope| {
+                envelope.product_id.as_str() == "source.1"
+                    || envelope.payload["source_revision_id"] == "source.1:1"
+            })
+            .collect::<Vec<_>>();
+        let selected = Projected::from_envelopes(&selected_envelopes);
+        assert!(
+            render(&projected).commands() == render(&selected).commands(),
+            "a different source's arrival band or front was drawn over the selected source"
+        );
+        projected.map_source = Some("source.unavailable".to_owned());
+        assert_eq!(projected.map_arrival_fields().count(), 0);
     }
 }

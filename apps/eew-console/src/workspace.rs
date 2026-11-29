@@ -97,7 +97,7 @@ impl Console {
             .show(ctx, |ui| self.inspector_panel(ui));
     }
 
-    fn inspector_panel(&mut self, ui: &mut Ui) {
+    pub(super) fn inspector_panel(&mut self, ui: &mut Ui) {
         let stations = self.view == View::Stations;
         ui.add_space(3.0);
         ui.heading(if stations {
@@ -375,7 +375,12 @@ impl Console {
         ]
         .map(|(layer, phase, label)| {
             (
-                replay_time && self.layers.is_on(layer) && self.projected.has_arrival_phase(phase),
+                replay_time
+                    && self.layers.is_on(layer)
+                    && self
+                        .projected
+                        .map_arrival_fields()
+                        .any(|field| field.phase == phase),
                 phase,
                 label,
             )
@@ -651,6 +656,35 @@ impl Console {
             );
             return;
         }
+        if self.operator.intensity {
+            section(ui, "Displayed source intensity");
+            if self.pinned.is_some() && ui.button("Release cell").clicked() {
+                self.pinned = None;
+            }
+            if let Some(field) = self.map_intensity() {
+                let point = self
+                    .pinned
+                    .as_ref()
+                    .map(|cell| cell.point)
+                    .or(self.hovered)
+                    .zip(scene::map_projection(
+                        &self.projected,
+                        self.map_camera.as_ref(),
+                    ))
+                    .and_then(|(point, projection)| field_ui::geographic_focus(&projection, point));
+                field_ui::inspect_native_field(
+                    ui,
+                    field_ui::NativeField::Intensity(field),
+                    point.as_ref(),
+                    self.backend.position_s(),
+                    self.projected.is_live_shadow(),
+                    self.pinned.is_some(),
+                );
+            } else {
+                theme::note(ui, "No current source MMI field is displayed.");
+            }
+            return;
+        }
         if let Some(inspection) = self.inspection() {
             if self.pinned.is_some() && ui.button("Release cell").clicked() {
                 self.pinned = None;
@@ -693,7 +727,10 @@ impl Console {
                             / f64::from(grid.columns())
                     ),
                 );
-                if let Some(frame) = self.projected.direct_nowcast(self.measure) {
+                if kind == eew_products::ground_motion::ProductKind::DirectObservedNowcast
+                    && let Some(frame) = self.projected.direct_nowcast(self.measure)
+                    && frame.product_id == id
+                {
                     theme::field(
                         ui,
                         "Support radius",
@@ -802,6 +839,7 @@ fn observation_button(
 #[cfg(test)]
 mod tests {
     use super::{Console, View};
+    use crate::field_ui;
     use eew_products::arrival::Phase;
     use eew_protocol::{Lifecycle, OpaqueId};
     use std::time::Instant;
@@ -873,23 +911,17 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let mut console = Console::new(&ctx, endpoint, false);
-        let mut envelopes = crate::projection::bundled_envelopes_for_tests(6_000_000_000);
-        // The current regional publisher requires the same product identity
-        // in the envelope and its body. Give this authored copy that identity.
+        let envelopes = crate::projection::bundled_envelopes_for_tests(6_000_000_000);
+        // The bundled legacy ray has different envelope and display identities.
         let original = envelopes
-            .iter_mut()
+            .iter()
             .find(|product| {
                 product.product_kind == eew_protocol::ProductKind::ArrivalField
                     && product.payload["source_revision_id"] == "event.demo.source:1"
                     && product.payload["phase"] == Phase::P.label()
             })
             .ok_or("authored P arrival envelope")?;
-        original.product_id = OpaqueId::new(
-            "arrival",
-            original.payload["product_id"]
-                .as_str()
-                .ok_or("authored field identity")?,
-        )?;
+        let origin = original.product_id.clone();
         console.projected = crate::projection::Projected::from_envelopes(&envelopes);
         let arrival = console
             .projected
@@ -900,6 +932,7 @@ mod tests {
             })
             .ok_or("authored P field")?;
         let field_id = arrival.product_id.clone();
+        assert_ne!(origin.as_str(), field_id);
         let point = arrival
             .grid
             .cell_center(arrival.grid.rows() / 2, arrival.grid.columns() / 2)?;
@@ -913,25 +946,15 @@ mod tests {
                 .join(" ")
         };
         let now = Instant::now();
+        {
+            let backend = std::sync::Arc::make_mut(&mut console.backend);
+            backend.connection = crate::client::Connection::Compatible;
+            backend.service_instance_id = Some("service.authored-events".into());
+            backend.stream_epoch = Some("epoch.authored-events".into());
+        }
+        console.reconcile_workspace();
 
-        for (motion, observation, old_inspector) in [
-            (
-                Some(OpaqueId::new("test", "previous.motion")?),
-                None,
-                "Selected motion observation",
-            ),
-            (
-                None,
-                Some("previous.station".to_owned()),
-                "Observation unavailable",
-            ),
-        ] {
-            console.view = View::Map;
-            console.selected_motion = motion;
-            console.selected_station_observation = observation;
-            console.selected_field = None;
-            assert!(readable(&mut console).contains(old_inspector));
-
+        let open_current_ray = |console: &mut Console| -> Result<(), Box<dyn std::error::Error>> {
             console.view = View::Events;
             let mut target = None;
             for _ in 0..2 {
@@ -959,8 +982,33 @@ mod tests {
                 ..Default::default()
             };
             let _output = ctx.run(input, |ctx| drop(console.body(ctx, false, now)));
+            Ok(())
+        };
+
+        for (motion, observation, old_inspector) in [
+            (
+                Some(OpaqueId::new("test", "previous.motion")?),
+                None,
+                "Selected motion observation",
+            ),
+            (
+                None,
+                Some("previous.station".to_owned()),
+                "Observation unavailable",
+            ),
+        ] {
+            console.view = View::Map;
+            console.selected_motion = motion;
+            console.selected_station_observation = observation;
+            console.selected_field = None;
+            assert!(readable(&mut console).contains(old_inspector));
+
+            open_current_ray(&mut console)?;
             assert!(console.view == View::Map && console.inspector_visible);
-            assert_eq!(console.selected_field.as_deref(), Some(field_id.as_str()));
+            assert_eq!(
+                console.selected_field.as_ref().map(field_ui::Selection::id),
+                Some(field_id.as_str())
+            );
             console.field_pinned = Some(point);
             let text = readable(&mut console);
             assert!(text.contains("Original native field"), "{text}");
@@ -971,14 +1019,111 @@ mod tests {
             assert!(!text.contains(old_inspector), "{text}");
         }
 
-        let withdrawn = envelopes
+        let reconnect = |console: &mut Console, products: &[eew_protocol::ProductEnvelope]| {
+            std::sync::Arc::make_mut(&mut console.backend).connection =
+                crate::client::Connection::Disconnected { since: now };
+            console.reconcile_workspace();
+            std::sync::Arc::make_mut(&mut console.backend).connection =
+                crate::client::Connection::Compatible;
+            console.projected = crate::projection::Projected::from_envelopes(products);
+            console.reconcile_workspace();
+        };
+        reconnect(&mut console, &envelopes);
+        assert!(readable(&mut console).contains("Original earliest / nominal / latest"));
+
+        let mut field_only = envelopes.clone();
+        let updated_ray = field_only
             .iter_mut()
-            .find(|product| product.product_id.as_str() == field_id)
+            .find(|product| product.product_id == origin)
+            .ok_or("legacy ray envelope")?;
+        updated_ray.revision = updated_ray.revision.next().ok_or("field-only revision")?;
+        reconnect(&mut console, &field_only);
+        let text = readable(&mut console);
+        assert!(
+            text.contains("Open the current revision in Events"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Original earliest / nominal / latest"),
+            "{text}"
+        );
+        open_current_ray(&mut console)?;
+        console.field_pinned = Some(point);
+        assert!(readable(&mut console).contains("Original earliest / nominal / latest"));
+
+        // The live publisher reuses a ray field ID on magnitude-only revisions
+        // while advancing both the child envelope and its source parent.
+        let mut revised = field_only;
+        let source = revised
+            .iter_mut()
+            .find(|product| product.product_id.as_str() == "event.demo.source")
+            .ok_or("authored source parent")?;
+        source.revision = source.revision.next().ok_or("next source revision")?;
+        source.payload["revision"] = serde_json::json!(2);
+        source.payload["supersedes_revision"] = serde_json::json!(1);
+        let ray = revised
+            .iter_mut()
+            .find(|product| product.product_id == origin)
             .ok_or("authored original field envelope")?;
+        ray.revision = ray.revision.next().ok_or("next field revision")?;
+        ray.payload["source_revision_id"] = serde_json::json!("event.demo.source:2");
+
+        reconnect(&mut console, &revised);
+        let text = readable(&mut console);
+        assert!(
+            text.contains("Selected source revision") && text.contains("event.demo.source:1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Open the current revision in Events"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Original earliest / nominal / latest"),
+            "{text}"
+        );
+        let accessibility = field_ui::accessibility_text(
+            &console.projected,
+            console.selected_field.as_ref(),
+            console.field_pinned.as_ref(),
+        );
+        assert!(
+            accessibility.contains("no retained values"),
+            "{accessibility}"
+        );
+
+        // Reopening the same field ID from the new Events revision is explicit.
+        open_current_ray(&mut console)?;
+        console.field_pinned = Some(point);
+        let text = readable(&mut console);
+        assert!(
+            text.contains("Source revision") && text.contains("event.demo.source:2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Original earliest / nominal / latest"),
+            "{text}"
+        );
+
+        // The same producer can start an unrelated stream which reuses both
+        // IDs and revision numbers. The old event selection cannot reopen it.
+        std::sync::Arc::make_mut(&mut console.backend).stream_epoch =
+            Some("epoch.authored-replacement".into());
+        reconnect(&mut console, &revised);
+        assert!(console.selected_field.is_none());
+        assert!(console.field_pinned.is_none());
+        open_current_ray(&mut console)?;
+        console.field_pinned = Some(point);
+        assert!(readable(&mut console).contains("Original earliest / nominal / latest"));
+
+        let withdrawn = revised
+            .iter_mut()
+            .find(|product| product.product_id == origin)
+            .ok_or("authored revised field envelope")?;
         withdrawn.lifecycle = Lifecycle::Cancelled;
         withdrawn.revision = withdrawn.revision.next().ok_or("withdrawal revision")?;
         withdrawn.status_reason = Some("selected station generation changed".to_owned());
-        console.projected = crate::projection::Projected::from_envelopes(&envelopes);
+        console.projected = crate::projection::Projected::from_envelopes(&revised);
         let text = readable(&mut console);
         assert!(
             text.contains("selected station generation changed"),

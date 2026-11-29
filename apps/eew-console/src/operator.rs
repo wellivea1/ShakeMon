@@ -874,6 +874,9 @@ impl Console {
     pub(super) fn map_intensity(
         &self,
     ) -> Option<&eew_products::source_intensity::SourceIntensityField> {
+        if !self.layers.is_on(Layer::Field) {
+            return None;
+        }
         let parent = self.projected.map_prediction(self.measure)?;
         self.projected
             .source_intensities()
@@ -882,6 +885,11 @@ impl Console {
             .find(|f| {
                 f.input_prediction.product_id == parent.product_id
                     && f.input_prediction.revision == parent.revision
+                    && field_ui::prediction_current(
+                        &f.input_prediction,
+                        self.backend.position_s(),
+                        self.projected.is_live_shadow(),
+                    )
             })
     }
     pub(super) fn map_blend(&self) -> (Color32, f32) {
@@ -1264,9 +1272,11 @@ impl Console {
                     if ui
                         .selectable_label(self.measure == q && self.operator.intensity == i, text)
                         .clicked()
+                        && (self.measure, self.operator.intensity) != (q, i)
                     {
                         self.measure = q;
                         self.operator.intensity = i;
+                        self.pinned = None;
                     }
                 }
             });
@@ -1281,32 +1291,24 @@ impl Console {
                 let basis = format!("Source MMI from {:?}", f.input_prediction.measure);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(basis).size(11.5).strong());
-                    if field_ui::prediction_current(
-                        &f.input_prediction,
-                        self.backend.position_s(),
-                        self.projected.is_live_shadow(),
-                    ) {
-                        let (blend, alpha) = self.map_blend();
-                        for (label, colour) in eew_viz::ramp::mmi_legend() {
-                            let (r, resp) = ui.allocate_exact_size(vec2(23., 19.), Sense::hover());
-                            let p = ui.painter_at(r);
-                            p.rect_filled(r, 0., blend);
-                            p.rect_filled(r, 0., theme::translucent(colour, alpha));
-                            p.text(
-                                r.center(),
-                                Align2::CENTER_CENTER,
-                                label,
-                                FontId::monospace(9.5),
-                                theme::composited_ink(blend, colour, alpha),
-                            );
-                            resp.on_hover_text(format!("Modified Mercalli class {label}"));
-                        }
-                    } else {
-                        ui.weak("Outside publication time");
+                    let (blend, alpha) = self.map_blend();
+                    for (label, colour) in eew_viz::ramp::mmi_legend() {
+                        let (r, resp) = ui.allocate_exact_size(vec2(23., 19.), Sense::hover());
+                        let p = ui.painter_at(r);
+                        p.rect_filled(r, 0., blend);
+                        p.rect_filled(r, 0., theme::translucent(colour, alpha));
+                        p.text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::monospace(9.5),
+                            theme::composited_ink(blend, colour, alpha),
+                        );
+                        resp.on_hover_text(format!("Modified Mercalli class {label}"));
                     }
                 });
             } else {
-                ui.label("No source MMI field for this basis.");
+                ui.label("No current source MMI field for this basis.");
             }
         } else if let Some((kind, _, _, qualification)) =
             self.projected.map_field_info(self.measure)
@@ -1444,7 +1446,7 @@ impl Console {
                     cell_edges: self.cell_edges,
                     measure: self.measure,
                     layers: &layers,
-                    pinned: self.pinned.as_ref().map(|c| (c.row, c.column)),
+                    pinned: self.pinned.as_ref().map(|c| (&c.grid, c.row, c.column)),
                     show_sites: self.map_shows_private_sites(),
                     selected_site_id: self
                         .site_ui
@@ -1462,13 +1464,7 @@ impl Console {
         }
         if show_science
             && self.operator.intensity
-            && self.layers.is_on(Layer::Field)
             && let Some(f) = self.map_intensity()
-            && field_ui::prediction_current(
-                &f.input_prediction,
-                self.backend.position_s(),
-                self.projected.is_live_shadow(),
-            )
         {
             paint::intensity(&p, tx, f, self.map_blend().1, self.cell_edges);
         }
@@ -1713,7 +1709,7 @@ impl Console {
                     ),
                     field_ui::accessibility_text(
                         &self.projected,
-                        self.selected_field.as_deref(),
+                        self.selected_field.as_ref(),
                         self.field_pinned.as_ref()
                     )
                 )

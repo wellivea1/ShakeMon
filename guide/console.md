@@ -41,6 +41,11 @@ The analysis **Map** opens with linked station traces. They sit beside a wide ma
 
 ### Work with the map
 
+When several source forecasts are published, **Displayed source** pairs the
+chosen source's shaking with its current conditional P and S fields. Automatic
+shows the available phase fields. When the displayed measure is source MMI, the
+map inspector reads that intensity field on its native grid.
+
 Drag to pan, use the wheel to zoom, or use the map controls to fit the available geography. **Inspector** opens the property pane. Select the displayed field and read its measure, units, age, support and scale. A coordinate graticule is an optional geographic reference. Scientific cell edges follow the actual data grid.
 
 A station observation, a field estimated from nearby stations and a source-based shaking forecast have different meanings. Changing map opacity or zoom leaves each underlying value alone. A regular grid paints a single value per native cell. Missing coverage leaves the cartography visible. Each eligible source revision can have its own footprint. In the bundled finite-fault demo, peak acceleration decays with the shortest three-dimensional distance to the 40 km rupture. The example reports cells within 300 km of that surface. Its solid cyan P line and dashed violet S line mark equal arrival times. These can look nearly round even where the shaking values follow the fault. The backend's named models and available station data determine real coverage. A reported JMA station intensity is a point on its own ordinal scale. [Source-model footprint](reference/source-models.md#inspect-conditional-ground-motion-scenarios) · [Reported JMA intensities](historical-replay.md#reviewed-jma-station-intensities) · [Map sources](../assets/map-context/operator/README.md)

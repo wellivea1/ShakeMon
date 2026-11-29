@@ -96,7 +96,13 @@ pub fn push_arrival_band(
             else {
                 continue;
             };
-            if *earliest <= now_s && now_s <= *latest {
+            if earliest.is_finite()
+                && latest.is_finite()
+                && *earliest < f64::MAX
+                && *latest < f64::MAX
+                && *earliest <= now_s
+                && now_s <= *latest
+            {
                 scene.push(Command::FilledRect {
                     x: content.x + narrow_u32(column) * cell_width,
                     y: content.y + narrow_u32(row) * cell_height,
@@ -159,6 +165,9 @@ fn isochrone_segments(grid: &Grid, values: &[f64], level: f64) -> Vec<[(f64, f64
         let index = (row as usize) * columns + (column as usize);
         let centre = grid.cell_center(row, column).ok()?;
         let value = *values.get(index)?;
+        if !value.is_finite() || value >= f64::MAX {
+            return None;
+        }
         Some(((centre.latitude_deg(), centre.longitude_deg()), value))
     };
 
@@ -583,6 +592,30 @@ mod tests {
                 other => unreachable!("bands are filled rects, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn unavailable_legacy_arrival_cells_form_neither_a_front_nor_a_band() {
+        let mut field = arrival(Phase::P);
+        field.grid = Grid::new("partial", 35.25, 35.75, -117.75, -117.25, 2, 2).expect("grid");
+        field.earliest_s = vec![10.0; 4];
+        field.nominal_s = vec![15.0, 15.0, f64::MAX, f64::MAX];
+        field.latest_s = vec![20.0, 20.0, f64::MAX, f64::MAX];
+        field.extrapolated = vec![false, false, true, true];
+        field.controlling_patch_id = vec![None; 4];
+        field.validate().expect("readable legacy field");
+
+        let mut front = blank();
+        let mut band = blank();
+        push_arrival_front(&mut front, &projection(), &field, 16.0);
+        push_arrival_band(&mut band, &projection(), &field, 16.0);
+        assert!(front.commands().is_empty());
+        assert_eq!(band.commands().len(), 2);
+
+        field.nominal_s[2..].fill(25.0);
+        field.latest_s[2..].fill(30.0);
+        push_arrival_front(&mut front, &projection(), &field, 16.0);
+        assert!(!front.commands().is_empty());
     }
 
     #[test]

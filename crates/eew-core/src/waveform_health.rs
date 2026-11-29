@@ -24,6 +24,7 @@ use crate::{
 
 pub const WAVEFORM_HEALTH_ANALYZER_IDENTITY: &str = "eew-core/causal-waveform-health/2";
 const RETAINED_SAMPLE_HEALTH_ANALYZER_IDENTITY: &str = "eew-core/causal-waveform-health/3";
+const RETAINED_SPIKE_OWNER_HEALTH_ANALYZER_IDENTITY: &str = "eew-core/causal-waveform-health/4";
 pub const DEFAULT_STUCK_MIN_DURATION_NANOS: u64 = 2_000_000_000;
 pub const DEFAULT_CLIPPING_MIN_DURATION_NANOS: u64 = 20_000_000;
 pub const DEFAULT_SPIKE_WINDOW_DURATION_NANOS: u64 = 400_000_000;
@@ -310,6 +311,8 @@ pub struct CausalSpikeAssessment {
     pub baseline_ready: bool,
     pub retained_baseline_samples: usize,
     pub confirmed_spikes: usize,
+    /// Confirmed runs whose first outlier and recovery sample have different
+    /// original owners in /4, or different window representatives in /2 and /3.
     pub boundary_confirmations: usize,
     pub extended_outlier_bursts: usize,
     pub pending_outlier_samples: usize,
@@ -596,6 +599,7 @@ pub enum WaveformHealthError {
 pub struct WaveformHealthAnalyzer {
     config: WaveformHealthConfig,
     retained_sample_continuity: bool,
+    retained_spike_owners: bool,
     streams: BTreeMap<StreamKey, StreamHealthState>,
     counters: Counters,
 }
@@ -606,6 +610,7 @@ impl WaveformHealthAnalyzer {
         Self {
             config,
             retained_sample_continuity: false,
+            retained_spike_owners: false,
             streams: BTreeMap::new(),
             counters: Counters::default(),
         }
@@ -621,8 +626,20 @@ impl WaveformHealthAnalyzer {
         }
     }
 
+    /// Retained-sample continuity with original ownership for spike boundary
+    /// confirmations. The channel-window health recommendation is unchanged.
+    #[must_use]
+    pub fn with_retained_sample_spike_ownership(config: WaveformHealthConfig) -> Self {
+        Self {
+            retained_spike_owners: true,
+            ..Self::with_retained_sample_continuity(config)
+        }
+    }
+
     const fn analyzer_identity(&self) -> &'static str {
-        if self.retained_sample_continuity {
+        if self.retained_spike_owners {
+            RETAINED_SPIKE_OWNER_HEALTH_ANALYZER_IDENTITY
+        } else if self.retained_sample_continuity {
             RETAINED_SAMPLE_HEALTH_ANALYZER_IDENTITY
         } else {
             WAVEFORM_HEALTH_ANALYZER_IDENTITY
@@ -846,9 +863,23 @@ impl WaveformHealthAnalyzer {
             clipping_threshold,
             stuck_threshold,
         )?;
+        let sample_ids = if self.retained_spike_owners {
+            Some(
+                channel
+                    .original_sample_record_ids()
+                    .filter(|ids| ids.len() == window_samples.len())
+                    .ok_or(WaveformHealthError::ComponentCountMismatch)?,
+            )
+        } else {
+            None
+        };
+        let owners = sample_ids
+            .iter()
+            .flatten()
+            .copied()
+            .chain(std::iter::repeat(record.input_record_id()));
         let spikes = spike_assessment(
-            record,
-            &window_samples,
+            digital_samples(&window_samples).zip(owners),
             state,
             spike_window,
             maximum_spike_samples,
@@ -1454,9 +1485,8 @@ fn digital_samples(samples: &MiniSeedSamples) -> DigitalSamples<'_> {
     }
 }
 
-fn spike_assessment(
-    record: &NormalizedWaveformRecord,
-    samples: &MiniSeedSamples,
+fn spike_assessment<'a>(
+    samples: impl Iterator<Item = (f64, &'a str)>,
     state: &mut StreamHealthState,
     window_samples: usize,
     maximum_spike_samples: usize,
@@ -1472,7 +1502,7 @@ fn spike_assessment(
     let mut zero_mad_comparisons = 0_usize;
     let mut scratch = Vec::with_capacity(window_samples);
     let mut deviations = Vec::with_capacity(window_samples);
-    for sample in digital_samples(samples) {
+    for (sample, owner_id) in samples {
         let is_outlier = if state.spike_history.len() < window_samples {
             false
         } else {
@@ -1492,7 +1522,7 @@ fn spike_assessment(
                 .checked_add(1)
                 .ok_or(WaveformHealthError::SampleArithmeticOverflow)?;
             if state.spike_outlier_started_record_id.is_none() {
-                state.spike_outlier_started_record_id = Some(record.input_record_id().to_owned());
+                state.spike_outlier_started_record_id = Some(owner_id.to_owned());
             }
             continue;
         }
@@ -1501,9 +1531,7 @@ fn spike_assessment(
                 confirmed_spikes = confirmed_spikes
                     .checked_add(1)
                     .ok_or(WaveformHealthError::SampleArithmeticOverflow)?;
-                if state.spike_outlier_started_record_id.as_deref()
-                    != Some(record.input_record_id())
-                {
+                if state.spike_outlier_started_record_id.as_deref() != Some(owner_id) {
                     boundary_confirmations = boundary_confirmations
                         .checked_add(1)
                         .ok_or(WaveformHealthError::SampleArithmeticOverflow)?;
@@ -2673,6 +2701,83 @@ mod tests {
             recovery_summary.channels[0].detection_recommendation,
             HealthUseRecommendation::Exclude
         );
+        Ok(())
+    }
+
+    #[test]
+    fn spike_boundaries_follow_sample_owners_instead_of_window_representatives()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("OWNQC", &[("HHZ", 100.0)])?;
+        for (spike_index, confirming_window, old_boundaries, original_boundaries) in
+            [(99, 1, 1, 0), (69, 0, 0, 1)]
+        {
+            let mut values = baseline_pattern(200);
+            values[spike_index] = 10_000;
+            let record = |nanos, values, sequence| {
+                normalized_record(
+                    &metadata,
+                    "OWNQC",
+                    "HHZ",
+                    3,
+                    nanos,
+                    100.0,
+                    integer_samples(values),
+                    sequence,
+                    "session-a",
+                    MiniSeedVersion::V3,
+                    0,
+                )
+            };
+            let first = record(0, values[..70].to_vec(), 1)?;
+            let second = record(700_000_000, values[70..].to_vec(), 2)?;
+            let mut assembler = assembler(10)?;
+            assert!(
+                assembler
+                    .ingest(&first, MonotonicTimestamp::from_nanos(0))?
+                    .emitted()
+                    .is_empty()
+            );
+            assert!(
+                assembler
+                    .ingest(&second, MonotonicTimestamp::from_nanos(1))?
+                    .emitted()
+                    .is_empty()
+            );
+            let windows = assembler.finish()?;
+            let [first_window, second_window] = windows.as_slice() else {
+                return Err("expected two complete assembly windows".into());
+            };
+            assert_eq!(first_window.channels()[0].slices().len(), 2);
+            assert_eq!(second_window.channels()[0].slices().len(), 1);
+            assert!(first_window.channels()[0].is_complete());
+            assert!(second_window.channels()[0].is_complete());
+            let config = test_config(8)?;
+            let mut historical = WaveformHealthAnalyzer::with_retained_sample_continuity(config);
+            let mut verified = WaveformHealthAnalyzer::with_retained_sample_spike_ownership(config);
+            for (index, window) in windows.iter().enumerate() {
+                let mut expected = historical.assess_window(window)?;
+                let corrected = verified.assess_window(window)?;
+                let confirms = index == confirming_window;
+                let channel = &mut expected.channels[0];
+                assert_eq!(channel.spikes.confirmed_spikes, usize::from(confirms));
+                assert_eq!(
+                    channel.spikes.boundary_confirmations,
+                    if confirms { old_boundaries } else { 0 }
+                );
+                if confirms {
+                    assert_eq!(
+                        channel.detection_recommendation,
+                        HealthUseRecommendation::Exclude
+                    );
+                }
+                channel.spikes.boundary_confirmations =
+                    if confirms { original_boundaries } else { 0 };
+                channel.analyzer_identity = RETAINED_SPIKE_OWNER_HEALTH_ANALYZER_IDENTITY;
+                expected.analyzer_identity = RETAINED_SPIKE_OWNER_HEALTH_ANALYZER_IDENTITY;
+                assert_eq!(corrected, expected);
+            }
+            assert_eq!(verified.statistics(), historical.statistics());
+        }
         Ok(())
     }
 
