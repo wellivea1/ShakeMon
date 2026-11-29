@@ -405,7 +405,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
     )?;
     let sites: site_arrivals::Selection =
         file_selection(path, "target-input.json", &json!([site]))?;
-    let sites = site_arrivals::start(
+    let (sites, _) = site_arrivals::start(
         path,
         0,
         producer()?,
@@ -414,6 +414,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         started,
         clock.clone(),
         Some(parents.clone()),
+        false,
     )?;
     let request: source_prediction::Selection = file_selection(
         path,

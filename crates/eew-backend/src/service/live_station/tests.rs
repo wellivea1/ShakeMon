@@ -656,6 +656,157 @@ fn regional_source_desktop_relay_rejects_incomplete_cuts_and_withholds_at_the_le
 }
 
 #[test]
+fn regional_site_desktop_requires_exact_sites_and_current_parents_and_keeps_original_terminal()
+-> Result<(), Box<dyn Error>> {
+    use crate::{
+        site::{SiteRegistry, arrival},
+        source::live::tests::{regional_desktop_fixture, revise_regional_desktop_fixture},
+    };
+    use eew_products::site_arrival::{NominalSiteArrivals, SCHEMA};
+    use eew_protocol::{
+        Lifecycle, LocationSource, MonitoredSiteDraft, SitePersistencePolicy, SitePrivacyPolicy,
+    };
+    use std::collections::BTreeMap;
+
+    for exact_terminal in [true, false] {
+        let (mut service, clock, view) = fixture()?;
+        let directory = tempfile::tempdir()?;
+        service.sites = SiteRegistry::load_local_file(directory.path().join("sites.json"), 32)?;
+        let now = ProtocolTimestamp::from_utc(clock.now()?.utc.utc());
+        let draft = MonitoredSiteDraft {
+            label: "Authored site".to_owned(),
+            latitude_degrees: 34.0,
+            longitude_degrees: -118.0,
+            elevation_metres: None,
+            horizontal_uncertainty_metres: 100.0,
+            location_source: LocationSource::Manual,
+            location_provider: None,
+            acquired_utc: now,
+            persistence: SitePersistencePolicy::LocalFile,
+            privacy: SitePrivacyPolicy::PrivateLocalExact,
+            active: true,
+            local_decision_profile_id: None,
+        };
+        let target = service.sites.create(draft.clone(), now)?;
+        let mut mismatched = service.sites.create(draft, now)?;
+        mismatched.latitude_degrees = 34.01;
+        let sites = [&target, &mismatched];
+        let (_station, station_view) = tokio::sync::watch::channel(Arc::new(view));
+        service.attach_development_live_station(station_view)?;
+        let (mut source, first) = regional_desktop_fixture(&clock)?;
+        let (source_tx, source_rx) = source.regional_publication_channel()?;
+        service.attach_development_regional_source(source_rx)?;
+        let mut site_owner = crate::test_support::producer();
+        site_owner.component = "eewd/regional-site-arrivals".to_owned();
+        let (site_tx, site_rx) = arrival::regional_publication_channel(
+            &site_owner,
+            &source.summary,
+            &[target.clone(), mismatched.clone()],
+        )?;
+        service.attach_development_regional_site_arrivals(site_rx)?;
+        assert!(
+            service
+                .capabilities()
+                .product_schema_versions
+                .iter()
+                .any(|schema| schema == SCHEMA)
+        );
+
+        let initial_sites = arrival::regional_products(
+            &first,
+            &BTreeMap::new(),
+            &sites,
+            &site_owner,
+            &source.summary,
+            &clock,
+            1_048_576,
+        )?;
+        assert_eq!(initial_sites.len(), 2);
+        site_tx.offer_admitted(&initial_sites)?;
+        service.drive_lifecycle()?;
+        assert!(
+            initial_sites
+                .iter()
+                .all(|product| service.store.get(&product.product_id).is_none())
+        );
+
+        let successor = revise_regional_desktop_fixture(&mut source, &clock)?;
+        source_tx.offer_admitted(&first)?;
+        source_tx.offer_admitted(&successor)?;
+        service.drive_lifecycle()?;
+        service.drive_lifecycle()?;
+        site_tx.offer_admitted(&initial_sites)?;
+        service.drive_lifecycle()?;
+        assert!(
+            initial_sites
+                .iter()
+                .all(|product| service.store.get(&product.product_id).is_none())
+        );
+
+        let previous = initial_sites
+            .iter()
+            .map(|p| (p.product_id.clone(), p.clone()))
+            .collect();
+        let current_sites = arrival::regional_products(
+            &successor,
+            &previous,
+            &sites,
+            &site_owner,
+            &source.summary,
+            &clock,
+            1_048_576,
+        )?;
+        let [matched, omitted] = current_sites.as_slice() else {
+            return Err("expected two original site references".into());
+        };
+        let reference: NominalSiteArrivals = serde_json::from_value(matched.payload.clone())?;
+        assert_eq!(reference.site_id, target.site_id.as_str());
+        assert_eq!(reference.site_revision, target.revision.get());
+        let [parent] = reference.sources.as_slice() else {
+            return Err("expected one exact source reference".into());
+        };
+        assert!(parent.values.is_some(), "{parent:?}");
+        assert!(parent.original_arrivals.iter().all(Option::is_some));
+        site_tx.offer_admitted(&current_sites)?;
+        let displayed = service.drive_lifecycle()?.ok_or("original site missing")?;
+        assert_eq!(displayed.changes.len(), 1);
+        assert_eq!(&displayed.changes[0].product, matched);
+        assert!(service.store.get(&omitted.product_id).is_none());
+        service.reset_stream(0)?;
+        assert_eq!(service.store.get(&matched.product_id), Some(matched));
+
+        let original_terminal = arrival::regional_withdrawals(
+            &current_sites,
+            clock.now()?,
+            "authored site owner stopped",
+        )?;
+        let before = service.stream_epoch.clone();
+        if exact_terminal {
+            site_tx.offer_admitted(&original_terminal)?;
+        }
+        drop(site_tx);
+        let update = service.drive_lifecycle()?;
+        if exact_terminal {
+            let update = update.ok_or("original terminal missing")?;
+            assert_eq!(update.changes.len(), 1);
+            assert_eq!(update.changes[0].product, original_terminal[0]);
+            assert_eq!(update.changes[0].product.lifecycle, Lifecycle::Expired);
+            assert_eq!(service.stream_epoch, before);
+        } else {
+            assert!(update.is_none());
+            assert_ne!(service.stream_epoch, before);
+            assert!(service.store.get(&matched.product_id).is_none());
+        }
+        assert!(
+            successor
+                .iter()
+                .all(|product| service.store.get(&product.product_id) == Some(product))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn regional_prediction_desktop_keeps_native_successor_in_the_same_epoch()
 -> Result<(), Box<dyn Error>> {
     use crate::source::{

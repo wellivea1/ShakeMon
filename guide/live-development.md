@@ -75,6 +75,12 @@ its original PGA/PGV field for the matching source revision. BA08 requires a
 supported moment magnitude. With only local magnitude, the field's original
 unavailable cells remain visible for inspection.
 
+When `verified_source_sites` pins a site snapshot, start the local service with
+the matching `--site-registry` file. **Sites** shows the regional journal's
+original conditional P/S references for matching saved site revisions. Changing
+a saved site clears references for the earlier revision. Each reference stays
+tied to its original source and arrival revisions and their live lease.
+
 If the regional descriptor enables verified direct motion, the local console
 also receives the original observed PGA and PGV grids. These come from admitted
 station motion and can appear without source fitting. The map displays supported

@@ -1,4 +1,7 @@
 //! Bounded nominal-coordinate references to original source/arrival revisions.
+mod publication;
+pub use publication::{RegionalSiteArrivalsReceiver, regional_publication_channel};
+
 use crate::{BackendError, source::HistoricalSourceConfig};
 use eew_core::{Clock, ClockReading};
 use eew_domain::{MonotonicTimestamp, UtcTimestamp};

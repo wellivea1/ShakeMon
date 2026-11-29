@@ -338,9 +338,11 @@ pub(super) fn start(
                 started,
                 clock.clone(),
                 policy.as_ref().map(|(_, parents)| parents.clone()),
+                source_ready.is_some(),
             )
         })
         .transpose()?;
+    let (sites, site_view) = sites.map_or((None, None), |(run, receiver)| (Some(run), receiver));
     let (view, ready) = if let Some(ready) = source_ready {
         let (sender, receiver) = publisher.regional_publication_channel()?;
         (Some(sender), Some((ready, receiver)))
@@ -369,6 +371,7 @@ pub(super) fn start(
             .send(Some(super::station_view::RegionalSourceViews {
                 source,
                 prediction: prediction_view,
+                sites: site_view,
             }))
             .unwrap_or(());
     }

@@ -14,6 +14,7 @@ use eew_backend::{
         nowcast::RegionalNowcastReceiver,
         view::{Channel, Health, InputMode, SCHEMA, View},
     },
+    site::arrival::RegionalSiteArrivalsReceiver,
     source::{live::RegionalSourceReceiver, prediction::RegionalPredictionReceiver},
     waveform::LiveWaveformHistory,
 };
@@ -30,6 +31,7 @@ pub(super) type NowcastReady = oneshot::Sender<Option<RegionalNowcastReceiver>>;
 pub struct RegionalSourceViews {
     pub(super) source: RegionalSourceReceiver,
     pub(super) prediction: Option<RegionalPredictionReceiver>,
+    pub(super) sites: Option<RegionalSiteArrivalsReceiver>,
 }
 
 impl RegionalSourceViews {
@@ -41,6 +43,9 @@ impl RegionalSourceViews {
         service.attach_development_regional_source(self.source)?;
         if let Some(prediction) = self.prediction {
             service.attach_development_regional_prediction(prediction)?;
+        }
+        if let Some(sites) = self.sites {
+            service.attach_development_regional_site_arrivals(sites)?;
         }
         Ok(())
     }

@@ -97,28 +97,43 @@ pub(super) fn backend(
     clock: Arc<dyn Clock>,
     receiver: watch::Receiver<Arc<View>>,
     history: LiveWaveformHistory,
+    sites: Option<eew_backend::site::SiteRegistry>,
 ) -> Result<BackendService, Box<dyn Error>> {
-    let mut service = empty_backend(clock)?;
+    let mut service = if let Some(sites) = sites {
+        backend_with_sites(clock, sites)?
+    } else {
+        empty_backend(clock)?
+    };
     service.attach_development_live_station_with_waveforms(receiver, history)?;
     Ok(service)
 }
 
 fn empty_backend(clock: Arc<dyn Clock>) -> Result<BackendService, Box<dyn Error>> {
-    Ok(BackendService::new_with_publication_clock(
-        "fixture.regional-view",
-        "fixture.regional-view.epoch",
-        producer()?,
-        ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
-        Limits {
-            maximum_message_bytes: 16_777_216,
-            maximum_snapshot_products: 256,
-            maximum_delta_changes: 256,
-            maximum_waveform_viewport_samples: 8192,
-            journal_capacity: 256,
-            maximum_monitored_sites: 32,
-        },
-        clock,
-    )?)
+    backend_with_sites(clock, eew_backend::site::SiteRegistry::ephemeral(32)?)
+}
+
+fn backend_with_sites(
+    clock: Arc<dyn Clock>,
+    sites: eew_backend::site::SiteRegistry,
+) -> Result<BackendService, Box<dyn Error>> {
+    Ok(
+        BackendService::new_with_site_registry_and_publication_clock(
+            "fixture.regional-view",
+            "fixture.regional-view.epoch",
+            producer()?,
+            ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
+            Limits {
+                maximum_message_bytes: 16_777_216,
+                maximum_snapshot_products: 256,
+                maximum_delta_changes: 256,
+                maximum_waveform_viewport_samples: 8192,
+                journal_capacity: 256,
+                maximum_monitored_sites: 32,
+            },
+            sites,
+            clock,
+        )?,
+    )
 }
 
 #[tokio::test]
@@ -547,7 +562,7 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
             .await??
             .is_none()
     );
-    let mut service = backend(clock, receiver.clone(), history)?;
+    let mut service = backend(clock, receiver.clone(), history, None)?;
     assert!(
         service
             .capabilities()

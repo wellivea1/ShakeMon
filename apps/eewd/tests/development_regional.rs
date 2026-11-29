@@ -3994,6 +3994,9 @@ async fn authored_regional_source_run(
     let disjoint_clusters = case == AuthoredSourceCase::DisjointLoss;
     let work_recovery = case == AuthoredSourceCase::WorkRecovery;
     let local_magnitude = case == AuthoredSourceCase::LocalMagnitude;
+    // The opt-in desktop witness verifies 450 transport records and waits for independent
+    // source, prediction, and site owners on the authored monotonic schedule.
+    let capture_wall_millis = if local_magnitude { 120_000 } else { 60_000 };
     let root = TempDir::new()?;
     let a = TcpListener::bind("127.0.0.1:0").await?;
     let b = TcpListener::bind("127.0.0.1:0").await?;
@@ -4034,7 +4037,7 @@ async fn authored_regional_source_run(
     replace_profile_limits(
         &path,
         "max_duration_millis = 5000",
-        "max_duration_millis = 60000",
+        &format!("max_duration_millis = {capture_wall_millis}"),
     )?;
     replace_profile_limits(&path, "frame_timeout_ms = 5000", "frame_timeout_ms = 15000")?;
     let mut descriptor: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -4095,55 +4098,99 @@ async fn authored_regional_source_run(
     } else {
         None
     };
-    let site_config =
-        if !work_recovery {
-            let site_time =
-                eew_protocol::ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(ORIGIN)?);
-            let mut targets = vec![("authored.target", 34.01)];
-            if disjoint_clusters {
-                targets.push(("authored.healthy", 38.01));
+    let mut desktop_registry = None;
+    let site_config = if !work_recovery {
+        let site_time =
+            eew_protocol::ProtocolTimestamp::from_utc(UtcTimestamp::from_unix_nanos(ORIGIN)?);
+        let mut targets = vec![("authored.target", 34.01)];
+        if disjoint_clusters {
+            targets.push(("authored.healthy", 38.01));
+        }
+        targets.push(("authored.outside", 40.0));
+        let sites = if local_magnitude {
+            let mut pinned = eew_backend::site::SiteRegistry::load_local_file(
+                root.path().join("pinned-sites.json"),
+                32,
+            )?;
+            let mut desktop = eew_backend::site::SiteRegistry::load_local_file(
+                root.path().join("desktop-sites.json"),
+                32,
+            )?;
+            let mut sites = Vec::new();
+            for (label, latitude) in targets {
+                let draft = eew_protocol::MonitoredSiteDraft {
+                    label: label.to_owned(),
+                    latitude_degrees: latitude,
+                    longitude_degrees: -118.0,
+                    elevation_metres: None,
+                    horizontal_uncertainty_metres: 100.0,
+                    location_source: eew_protocol::LocationSource::Manual,
+                    location_provider: None,
+                    acquired_utc: site_time,
+                    persistence: eew_protocol::SitePersistencePolicy::LocalFile,
+                    privacy: eew_protocol::SitePrivacyPolicy::PrivateLocalExact,
+                    active: true,
+                    local_decision_profile_id: None,
+                };
+                let configured = pinned.create(draft.clone(), site_time)?;
+                let registered = desktop.create(
+                    eew_protocol::MonitoredSiteDraft {
+                        latitude_degrees: if label == "authored.outside" {
+                            40.01
+                        } else {
+                            latitude
+                        },
+                        ..draft
+                    },
+                    site_time,
+                )?;
+                assert_eq!(configured.site_id, registered.site_id);
+                assert_eq!(configured.revision, registered.revision);
+                assert_eq!(configured == registered, label == "authored.target");
+                sites.push(serde_json::to_value(configured)?);
             }
-            targets.push(("authored.outside", 40.0));
-            let sites: Vec<_> = targets
-            .into_iter()
-            .map(|(id, latitude)| json!({
-                "schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
-                "site_id": id, "revision": 1, "label": id,
-                "latitude_degrees": latitude, "longitude_degrees": -118.0,
-                "horizontal_uncertainty_metres": 100.0, "location_source": "manual",
-                "acquired_utc": site_time, "created_utc": site_time, "updated_utc": site_time,
-                "persistence": "local_file", "privacy": "private_local_exact", "active": true,
-            })).collect();
-            let bytes = serde_json::to_vec(&sites)?;
-            let file = root.path().join("source-sites.json");
-            fs::write(&file, &bytes)?;
-            descriptor["verified_source_sites"] = json!({
-                "path": file, "sha256": format!("{:x}", Sha256::digest(&bytes)),
-            });
-            let policy = serde_json::to_vec(&json!({
-                "site": sites[if disjoint_clusters { 1 } else { 0 }],
-                "evidence_class": "component_only",
-                "policy": {"profiles": [{
-                    "policy_id": "authored conditional policy",
-                    "policy_class": "human",
-                    "measure": "pga",
-                    "rule": {"kind": "conditional_source", "exceedance_threshold_si": 0.1,
-                        "minimum_nominal_lead_s": 0.25,
-                        "velocity_model": source_config["source"]["fitting"]["model"]},
-                    "levels": [{"ordinal": 1, "issue_score": 0.4, "retain_score": 0.2}],
-                    "maximum_lease_nanos": 4_000_000_000_u64,
-                }]}
-            }))?;
-            let policy_path = root.path().join("conditional-source-policy.json");
-            fs::write(&policy_path, &policy)?;
-            descriptor["verified_conditional_source_policy"] = json!({
-                "path": policy_path, "sha256": format!("{:x}", Sha256::digest(&policy)),
-                "authority": "authored.regional.conditional.policy",
-            });
-            Some(bytes)
+            desktop_registry = Some(desktop);
+            sites
         } else {
-            None
+            targets.into_iter().map(|(id, latitude)| json!({
+                    "schema_version": eew_protocol::MONITORED_SITE_STATE_SCHEMA,
+                    "site_id": id, "revision": 1, "label": id,
+                    "latitude_degrees": latitude, "longitude_degrees": -118.0,
+                    "horizontal_uncertainty_metres": 100.0, "location_source": "manual",
+                    "acquired_utc": site_time, "created_utc": site_time, "updated_utc": site_time,
+                    "persistence": "local_file", "privacy": "private_local_exact", "active": true,
+                })).collect()
         };
+        let bytes = serde_json::to_vec(&sites)?;
+        let file = root.path().join("source-sites.json");
+        fs::write(&file, &bytes)?;
+        descriptor["verified_source_sites"] = json!({
+            "path": file, "sha256": format!("{:x}", Sha256::digest(&bytes)),
+        });
+        let policy = serde_json::to_vec(&json!({
+            "site": sites[if disjoint_clusters { 1 } else { 0 }],
+            "evidence_class": "component_only",
+            "policy": {"profiles": [{
+                "policy_id": "authored conditional policy",
+                "policy_class": "human",
+                "measure": "pga",
+                "rule": {"kind": "conditional_source", "exceedance_threshold_si": 0.1,
+                    "minimum_nominal_lead_s": 0.25,
+                    "velocity_model": source_config["source"]["fitting"]["model"]},
+                "levels": [{"ordinal": 1, "issue_score": 0.4, "retain_score": 0.2}],
+                "maximum_lease_nanos": 4_000_000_000_u64,
+            }]}
+        }))?;
+        let policy_path = root.path().join("conditional-source-policy.json");
+        fs::write(&policy_path, &policy)?;
+        descriptor["verified_conditional_source_policy"] = json!({
+            "path": policy_path, "sha256": format!("{:x}", Sha256::digest(&policy)),
+            "authority": "authored.regional.conditional.policy",
+        });
+        Some(bytes)
+    } else {
+        None
+    };
     fs::write(&path, serde_json::to_vec(&descriptor)?)?;
     let clock = Arc::new(ManualClock::new(
         ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(
@@ -4242,53 +4289,85 @@ async fn authored_regional_source_run(
         product.product_kind == ProductKind::GroundMotionGrid
             && product.payload_schema_version == eew_products::source_prediction::FIELD_SCHEMA
     };
+    let is_site_arrival = |product: &ProductEnvelope| {
+        product.product_kind == ProductKind::SiteImpact
+            && product.payload_schema_version == eew_products::site_arrival::SCHEMA
+    };
     let is_source = |product: &ProductEnvelope| {
         matches!(
             product.product_kind,
             ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
         ) || is_prediction(product)
     };
+    let (run_finished, finished) = watch::channel(false);
     let observe = async {
         let Some((ready, source_ready)) = ready else {
             return Ok::<_, Box<dyn Error>>(None);
         };
         let receiver = ready.await?;
+        let registry = desktop_registry
+            .take()
+            .ok_or("missing authored site registry")?;
         let mut service = station_view::backend(
             clock.clone(),
             receiver,
             eew_backend::waveform::LiveWaveformHistory::default(),
+            Some(registry),
         )?;
+        assert_eq!(service.site_registry().sites().len(), 2);
+        let target = service
+            .site_registry()
+            .sites()
+            .into_iter()
+            .find(|site| site.label == "authored.target")
+            .ok_or("matching desktop site")?
+            .clone();
         source_ready
             .await?
             .ok_or("configured regional source view")?
             .attach(&mut service)?;
-        let presented = tokio::time::timeout(Duration::from_secs(40), async {
+        let presented = tokio::time::timeout(Duration::from_millis(capture_wall_millis), async {
             loop {
                 service.drive_lifecycle()?;
                 let snapshot = service.snapshot();
                 let products = snapshot
                     .products
                     .into_iter()
-                    .filter(is_source)
+                    .filter(|product| is_source(product) || is_site_arrival(product))
                     .filter(|product| product.lifecycle.is_current())
                     .collect::<Vec<_>>();
-                if products.iter().any(|product| {
-                    product.product_kind == ProductKind::SourceRevision
-                        && product.payload["magnitude"]["value"].is_number()
-                        && products.iter().any(|field| {
-                            is_prediction(field)
-                                && field.payload["source"] == product.payload
-                                && field.payload["cells"].as_array().is_some_and(|cells| {
-                                    !cells.is_empty()
-                                        && cells.iter().all(|cell| cell["prediction"].is_null())
-                                        && cells.iter().any(|cell| {
-                                            cell["unavailable_reason"] == "incompatible_magnitude"
-                                        })
-                                })
+                let site_refs = products.iter().filter(|product| is_site_arrival(product));
+                assert!(site_refs.clone().all(|product| {
+                    product.payload["site_id"] == target.site_id.as_str()
+                        && product.payload["site_revision"] == target.revision.get()
+                }));
+                let matched_site = site_refs.clone().any(|product| {
+                    product.payload["sources"]
+                        .as_array()
+                        .is_some_and(|sources| {
+                            sources.iter().any(|source| !source["values"].is_null())
                         })
-                }) && [ProductKind::EventHypothesis, ProductKind::ArrivalField]
-                    .iter()
-                    .all(|kind| products.iter().any(|product| product.product_kind == *kind))
+                });
+                if matched_site
+                    && products.iter().any(|product| {
+                        product.product_kind == ProductKind::SourceRevision
+                            && product.payload["magnitude"]["value"].is_number()
+                            && products.iter().any(|field| {
+                                is_prediction(field)
+                                    && field.payload["source"] == product.payload
+                                    && field.payload["cells"].as_array().is_some_and(|cells| {
+                                        !cells.is_empty()
+                                            && cells.iter().all(|cell| cell["prediction"].is_null())
+                                            && cells.iter().any(|cell| {
+                                                cell["unavailable_reason"]
+                                                    == "incompatible_magnitude"
+                                            })
+                                    })
+                            })
+                    })
+                    && [ProductKind::EventHypothesis, ProductKind::ArrivalField]
+                        .iter()
+                        .all(|kind| products.iter().any(|product| product.product_kind == *kind))
                 {
                     return Ok::<_, eew_backend::BackendError>(products);
                 }
@@ -4299,24 +4378,36 @@ async fn authored_regional_source_run(
         view_checked
             .send(())
             .map_err(|()| "regional source test peer already ended")?;
+        // The service owner continues polling while the peer loss and sealed
+        // terminal cuts are in flight, even after the active display proof.
+        while !*finished.borrow() {
+            service.drive_lifecycle()?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         Ok(Some((service, presented)))
     };
-    let run = eewd::development_regional::run_with_admission(
-        &path,
-        &context,
-        producer()?,
-        clock.clone(),
-        shutdown,
-        eewd::development_regional::RegionalRunOptions {
-            working_retirement: true,
-            station_motion: local_magnitude,
-            ..Default::default()
-        },
-        eewd::development_regional::RegionalRunAdmission {
-            station_view: request,
-            ..Default::default()
-        },
-    );
+    let run_producer = producer()?;
+    let run = async {
+        let result = eewd::development_regional::run_with_admission(
+            &path,
+            &context,
+            run_producer,
+            clock.clone(),
+            shutdown,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                station_motion: local_magnitude,
+                ..Default::default()
+            },
+            eewd::development_regional::RegionalRunAdmission {
+                station_view: request,
+                ..Default::default()
+            },
+        )
+        .await;
+        run_finished.send_replace(true);
+        result
+    };
     let (result, presentation) = tokio::join!(run, observe);
     let presentation = presentation?;
     let result = result?;
@@ -4388,10 +4479,17 @@ async fn authored_regional_source_run(
             &source["predictions"]["journal"],
             Some(8 * 1024 * 1024),
         )?;
+        let site_rows = journal_rows(
+            &root.path().join("runs/a/regional-site-arrivals.jsonl"),
+            &source["site_references"]["journal"],
+            Some(8 * 1024 * 1024),
+        )?;
         for product in presented {
             let original = serde_json::to_value(&product)?;
             let owner = if is_prediction(&product) {
                 &forecast_rows
+            } else if is_site_arrival(&product) {
+                &site_rows
             } else {
                 &rows
             };
@@ -4404,8 +4502,36 @@ async fn authored_regional_source_run(
                 product.product_id.as_str()
             );
         }
-        while service.drive_lifecycle()?.is_some() {}
-        let snapshot = service.snapshot();
+        let mut epoch = service.snapshot().stream_epoch;
+        let snapshot = loop {
+            let delta = service.drive_lifecycle()?;
+            let snapshot = service.snapshot();
+            // A coherent epoch replacement also returns no delta. The
+            // independent site owner may still have its sealed terminal queued.
+            if delta.is_none() && snapshot.stream_epoch == epoch {
+                break snapshot;
+            }
+            epoch = snapshot.stream_epoch;
+        };
+        let terminal_site: Vec<_> = snapshot
+            .products
+            .iter()
+            .filter(|product| is_site_arrival(product))
+            .collect();
+        let [terminal] = terminal_site.as_slice() else {
+            return Err(
+                "one pinned desktop site reference should remain as terminal evidence".into(),
+            );
+        };
+        assert_eq!(terminal.lifecycle, eew_protocol::Lifecycle::Expired);
+        assert_eq!(terminal.payload["sources"], json!([]));
+        let terminal = serde_json::to_value(terminal)?;
+        assert!(
+            site_rows
+                .iter()
+                .filter_map(|row| row["products"].as_array())
+                .any(|batch| batch.contains(&terminal))
+        );
         assert!(
             snapshot
                 .products
@@ -5174,6 +5300,7 @@ fn verify_site_arrival_trajectory(
     use eew_protocol::{Lifecycle, ProductEnvelope, ProductKind};
     use std::collections::BTreeMap;
 
+    let sites: Vec<eew_protocol::MonitoredSite> = serde_json::from_slice(config)?;
     let reference = &source["site_references"];
     assert_eq!(reference["journal_terminal_state"], "closed");
     assert!(reference["failure"].is_null(), "{reference:#}");
@@ -5253,7 +5380,13 @@ fn verify_site_arrival_trajectory(
                 terminal += 1;
                 continue;
             }
-            let site = payload["site_id"].as_str().ok_or("site identity")?;
+            let site_id = payload["site_id"].as_str().ok_or("site identity")?;
+            let pinned = sites
+                .iter()
+                .find(|site| site.site_id.as_str() == site_id)
+                .ok_or("site references must name a pinned target")?;
+            assert_eq!(payload["site_revision"], pinned.revision.get());
+            let site = pinned.label.as_str();
             let tracks = payload["sources"]
                 .as_array()
                 .ok_or("regional arrival references")?;

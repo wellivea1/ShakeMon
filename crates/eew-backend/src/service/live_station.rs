@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 mod monitor;
 mod regional_nowcast;
 mod regional_prediction;
+mod regional_site_arrivals;
 mod regional_source;
 
 pub(super) const QUALIFICATION: &str = "EXPERIMENTAL DEVELOPMENT LIVE SHADOW · HOST CLOCK UNQUALIFIED · NOT AN OFFICIAL EARTHQUAKE WARNING SOURCE · DO NOT USE FOR PROTECTIVE ACTION";
@@ -19,6 +20,7 @@ pub(super) struct Source {
     pub(super) regional_source: Option<crate::source::live::RegionalSourceReceiver>,
     pub(super) regional_nowcast: Option<crate::live_station::nowcast::RegionalNowcastReceiver>,
     pub(super) regional_prediction: Option<crate::source::prediction::RegionalPredictionReceiver>,
+    pub(super) regional_site_arrivals: Option<crate::site::arrival::RegionalSiteArrivalsReceiver>,
     pub(super) latest: Arc<View>,
     pub(super) waveforms: Option<crate::waveform::LiveWaveformHistory>,
     accepted_version: Option<u64>,
@@ -262,6 +264,7 @@ impl BackendService {
             regional_source: None,
             regional_nowcast: None,
             regional_prediction: None,
+            regional_site_arrivals: None,
             latest: Arc::clone(&latest),
             waveforms,
             accepted_version: Some(latest.version),

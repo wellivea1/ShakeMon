@@ -52,6 +52,10 @@ impl BackendService {
                                 prediction.owns(p)
                                     && (!prediction.stopped || !p.lifecycle.is_current())
                             })
+                        || station
+                            .regional_site_arrivals
+                            .as_ref()
+                            .is_some_and(|arrivals| arrivals.retains(p, &self.sites))
                 })
                 .cloned()
                 .collect(),
