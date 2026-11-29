@@ -21,7 +21,7 @@ use eew_backend::{
     },
     site::policy::{
         ConditionUnavailable, HostSourceAssessment, HostSourcePolicy, PolicyProfile,
-        source_inspection::{CutPin, Readback},
+        source_inspection::{CutPin, Readback, scoreless_reason},
     },
 };
 use eew_core::{
@@ -520,11 +520,18 @@ impl Worker {
             {
                 if let Some(inspection) = &self.inspection {
                     let scored = bounds.is_some() && evaluation.score.value.is_some();
-                    let unsupported = published.revisions.is_empty()
-                        && evaluation.score.unavailable
-                            == Some(ConditionUnavailable::SourcePredictionUnavailable);
+                    let scoreless = match scoreless_reason(&evaluation) {
+                        Some(ConditionUnavailable::SourcePredictionUnavailable) => {
+                            published.revisions.is_empty()
+                        }
+                        Some(ConditionUnavailable::NominalLeadRequirementNotMet) => published
+                            .revisions
+                            .iter()
+                            .all(|record| record.state.is_terminal()),
+                        _ => false,
+                    };
                     drop(
-                        inspection.send_replace((scored || unsupported).then(|| Readback {
+                        inspection.send_replace((scored || scoreless).then(|| Readback {
                             original: change.assessment.clone(),
                             cut: CutPin {
                                 ordinal: published.ordinal,
