@@ -256,6 +256,7 @@ pub struct HistoricalSession {
 pub enum HistoricalStationProcessing {
     CompensatedAnchorV5Development,
     NyquistRegularizedV6Development,
+    RpvPhaseSlopeDevelopment,
 }
 
 /// A validated descriptor registry and the exact core registry it authorizes.
@@ -598,6 +599,12 @@ pub enum SessionError {
     #[error("Nyquist-regularized station processing requires historical-session schema 6")]
     NyquistStationProcessingRequiresSchema6,
     #[error(
+        "RPV phase-slope development requires a schema-6 historical-scientific replay of the three registered CI.RPV. channels"
+    )]
+    InvalidRpvPhaseSlopeSession,
+    #[error("RPV phase-slope development does not support source fitting")]
+    InvalidRpvPhaseSlopeSourceMode,
+    #[error(
         "system source configuration requires historical-session schema 6 and explicit compensated development processing"
     )]
     InvalidSystemSourceMode,
@@ -817,6 +824,22 @@ fn verify_cancellable(
     if nyquist && descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6 {
         return Err(SessionError::NyquistStationProcessingRequiresSchema6);
     }
+    let rpv_phase_slope = descriptor.station_processing
+        == Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment);
+    if rpv_phase_slope {
+        if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
+            || descriptor.evidence_class != "historical_scientific_replay"
+            || descriptor.channels.len() != 3
+            || !descriptor.channels.iter().all(|source| {
+                eew_core::ResponseCorrectionProfile::is_registered_rpv_phase_slope_source(source)
+            })
+        {
+            return Err(SessionError::InvalidRpvPhaseSlopeSession);
+        }
+        if descriptor.source_development.is_some() {
+            return Err(SessionError::InvalidRpvPhaseSlopeSourceMode);
+        }
+    }
     if let Some(config) = &descriptor.station_motion_development {
         if descriptor.schema_version != HISTORICAL_SESSION_SCHEMA_V6
             || descriptor.station_processing.is_none()
@@ -826,15 +849,20 @@ fn verify_cancellable(
         config
             .validate()
             .map_err(|reason| SessionError::InvalidMotionConfig { reason })?;
-        if nyquist
-            && (config.local_magnitude_development
-                || config.mmi_development
-                || config.direct_nowcast.is_some()
-                || config.motion_envelope_development.is_some()
-                || config.site_policy_development.is_some())
-        {
+        let derived_motion = config.local_magnitude_development
+            || config.mmi_development
+            || config.direct_nowcast.is_some()
+            || config.motion_envelope_development.is_some()
+            || config.site_policy_development.is_some();
+        if nyquist && derived_motion {
             return Err(SessionError::InvalidMotionConfig {
                 reason: "Nyquist-regularized historical processing enables station motion and post-event review only".to_owned(),
+            });
+        }
+        if rpv_phase_slope && (derived_motion || config.post_event_review_development) {
+            return Err(SessionError::InvalidMotionConfig {
+                reason: "RPV phase-slope development enables finite-window station motion only"
+                    .to_owned(),
             });
         }
         if config.site_policy_development.is_some()
@@ -1193,8 +1221,9 @@ fn stop_if_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), SessionError> {
 mod tests {
     use super::{
         FileReference, HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA, HISTORICAL_SESSION_SCHEMA,
-        HISTORICAL_SESSION_SCHEMA_V1, HistoricalComponentRole, HistoricalExpectedStream,
-        HistoricalExpectedStreamRegistry, HistoricalSession, HistoricalStreamRequirement,
+        HISTORICAL_SESSION_SCHEMA_V1, HISTORICAL_SESSION_SCHEMA_V5, HISTORICAL_SESSION_SCHEMA_V6,
+        HistoricalComponentRole, HistoricalExpectedStream, HistoricalExpectedStreamRegistry,
+        HistoricalSession, HistoricalStationProcessing, HistoricalStreamRequirement,
         HistoricalTimingBasis, ReferenceKind, ScientificRegistryError, SessionError, hex, verify,
     };
     use sha2::{Digest, Sha256};
@@ -1249,6 +1278,54 @@ mod tests {
             external_reference: None,
             metadata_source_url: None,
         }
+    }
+
+    #[test]
+    fn rpv_phase_slope_descriptor_rejects_other_channels_and_derived_modes() {
+        let channels = [
+            "FDSN:CI_RPV__H_H_E",
+            "FDSN:CI_RPV__H_H_N",
+            "FDSN:CI_RPV__H_H_Z",
+        ]
+        .map(str::to_owned);
+        let mut descriptor = session(Vec::new(), channels.to_vec());
+        descriptor.schema_version = HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+        let selector = serde_json::json!("rpv_phase_slope_development");
+        descriptor.station_processing = Some(serde_json::from_value(selector.clone()).unwrap());
+        assert_eq!(
+            descriptor.station_processing,
+            Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment)
+        );
+        assert!(
+            serde_json::from_value::<crate::live_station::RecordedTripletResponse>(selector)
+                .is_err()
+        );
+        // No authored files are needed to verify the early profile gate.
+        assert_eq!(
+            verify(descriptor.clone()).unwrap_err(),
+            SessionError::NoFiles
+        );
+        descriptor.schema_version = HISTORICAL_SESSION_SCHEMA_V5.to_owned();
+        assert_eq!(
+            verify(descriptor.clone()).unwrap_err(),
+            SessionError::InvalidRpvPhaseSlopeSession
+        );
+        descriptor.schema_version = HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+        descriptor.channels[2] = "FDSN:CI_PDR__H_H_Z".to_owned();
+        assert_eq!(
+            verify(descriptor.clone()).unwrap_err(),
+            SessionError::InvalidRpvPhaseSlopeSession
+        );
+        descriptor.channels = channels.to_vec();
+        descriptor.station_motion_development =
+            Some(crate::station_motion::HistoricalMotionConfig {
+                post_event_review_development: true,
+                ..Default::default()
+            });
+        assert!(matches!(
+            verify(descriptor),
+            Err(SessionError::InvalidMotionConfig { .. })
+        ));
     }
 
     #[test]

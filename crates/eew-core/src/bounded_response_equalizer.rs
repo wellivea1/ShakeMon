@@ -9,6 +9,8 @@ use eew_ingest::{AdmittedInstrumentResponse, AdmittedPoleZero};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+mod rpv_phase_slope_system;
+
 use crate::{
     CausalPassbandConfig, DigitalChainRejection, ResponseRoot, SecondOrderSectionCoefficients,
     digital_chain_profile::digital_chain_response_model,
@@ -362,12 +364,19 @@ pub(crate) fn design_bounded_full_response_v4(
     design_bounded_full_response_scoped(request, DesignGeneration::NyquistRegularized)
 }
 
+pub(crate) fn design_bounded_full_response_rpv_phase_slope(
+    request: BoundedResponseDesignRequest<'_>,
+) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
+    design_bounded_full_response_scoped(request, DesignGeneration::RpvPhaseSlope)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum DesignGeneration {
     Original,
     CompleteAnchor,
     Compensated,
     NyquistRegularized,
+    RpvPhaseSlope,
 }
 
 fn design_bounded_full_response_scoped(
@@ -376,10 +385,12 @@ fn design_bounded_full_response_scoped(
 ) -> Result<BoundedFullResponseCorrectionDesign, BoundedResponseCorrectionRejection> {
     let regularized = generation == DesignGeneration::NyquistRegularized;
     let complete_anchor = generation != DesignGeneration::Original;
-    let compensated = matches!(
-        generation,
-        DesignGeneration::Compensated | DesignGeneration::NyquistRegularized
-    );
+    let rpv_phase_slope = generation == DesignGeneration::RpvPhaseSlope;
+    let compensated = rpv_phase_slope
+        || matches!(
+            generation,
+            DesignGeneration::Compensated | DesignGeneration::NyquistRegularized
+        );
     let BoundedResponseDesignRequest {
         config,
         sample_rate_hz,
@@ -536,10 +547,19 @@ fn design_bounded_full_response_scoped(
         base_sections: &base_sections,
         target_sections: &target_sections,
     };
-    let (gram, vector) = build_normal_system(&context, compensated)?;
+    let (gram, vector) = if rpv_phase_slope {
+        rpv_phase_slope_system::build_phase_slope_system(&context)?
+    } else {
+        build_normal_system(&context, compensated)?
+    };
+    let (tap_counts, ridge_exponents): (&[usize], &[u32]) = if rpv_phase_slope {
+        (&[33], &[24])
+    } else {
+        (&TAP_COUNTS, &RIDGE_EXPONENTS)
+    };
     let mut selected = None;
-    for tap_count in TAP_COUNTS {
-        for ridge_exponent in RIDGE_EXPONENTS {
+    for &tap_count in tap_counts {
+        for &ridge_exponent in ridge_exponents {
             let ridge = 2.0_f64.powi(-i32::try_from(ridge_exponent).unwrap_or(i32::MAX));
             let taps = match solve_candidate(&gram, &vector, tap_count, ridge) {
                 Ok(value) => value,
@@ -614,7 +634,9 @@ fn design_bounded_full_response_scoped(
         return Err(BoundedResponseCorrectionRejection::ArithmeticOverflow);
     }
     Ok(BoundedFullResponseCorrectionDesign {
-        identity: if generation == DesignGeneration::NyquistRegularized {
+        identity: if rpv_phase_slope {
+            "eew-core/rpv-phase-slope-development-fit/1"
+        } else if regularized {
             BOUNDED_FULL_RESPONSE_NYQUIST_REGULARIZED_IDENTITY
         } else if compensated {
             BOUNDED_FULL_RESPONSE_COMPENSATED_IDENTITY

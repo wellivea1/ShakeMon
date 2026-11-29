@@ -278,6 +278,18 @@ mod tests {
                     "zero_count":2, "pole_count":5,
                 }),
             ),
+            (
+                "rpv_phase_slope_development",
+                "FDSN:CI_RPV__H_H_E",
+                240,
+                0,
+                0,
+                [
+                    "rpv phase-slope (experimental)",
+                    "outside registered rpv phase slope response",
+                ],
+                serde_json::json!({"reason":"outside_registered_rpv_phase_slope_response"}),
+            ),
         ] {
             let withheld = observed - corrected;
             let reasons = if native_reason.is_null() {

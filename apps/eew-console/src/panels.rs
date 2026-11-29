@@ -930,6 +930,7 @@ fn historical_station_processing(ui: &mut Ui, summary: &serde_json::Value) {
     let profile = match summary["station_processing"].as_str() {
         Some("compensated_anchor_v5_development") => "Compensated development (/5)",
         Some("nyquist_regularized_v6_development") => "Nyquist-regularized development (/6)",
+        Some("rpv_phase_slope_development") => "RPV phase-slope (experimental)",
         _ => return,
     };
     section(ui, "Historical station processing");

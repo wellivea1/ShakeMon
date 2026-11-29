@@ -946,6 +946,9 @@ pub(crate) fn detector_input_config(
         Some(HistoricalStationProcessing::NyquistRegularizedV6Development) => {
             eew_core::ResponseCorrectionProfile::NyquistRegularizedV6
         }
+        Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment) => {
+            eew_core::ResponseCorrectionProfile::RpvPhaseSlopeDevelopment
+        }
     };
     Ok(config.with_response_correction_profile(profile))
 }

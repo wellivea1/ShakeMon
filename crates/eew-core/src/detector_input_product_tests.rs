@@ -1711,6 +1711,8 @@ fn assert_complete_anchor_has_valid_output(
                         crate::CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
                     ResponseCorrectionProfile::LegacyV3 =>
                         crate::CAUSAL_RESPONSE_CORRECTION_IDENTITY,
+                    ResponseCorrectionProfile::RpvPhaseSlopeDevelopment =>
+                        unreachable!("the authored fixture is outside the registered RPV response"),
                 }
             );
             let design = match &samples.basis().design.implementation {
@@ -1729,6 +1731,8 @@ fn assert_complete_anchor_has_valid_output(
                         "eew-core/bounded-rational-fir-full-response-correction/4",
                     ResponseCorrectionProfile::LegacyV3 =>
                         "eew-core/bounded-rational-fir-full-response-correction/1",
+                    ResponseCorrectionProfile::RpvPhaseSlopeDevelopment =>
+                        unreachable!("the authored fixture is outside the registered RPV response"),
                 }
             );
             assert_eq!(

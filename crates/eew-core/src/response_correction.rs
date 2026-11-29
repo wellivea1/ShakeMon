@@ -29,10 +29,31 @@ use crate::{
     SecondOrderSectionCoefficients, SessionContinuity, WaveformHealthLevel,
     bounded_response_equalizer::{
         BoundedResponseDesignRequest, design_bounded_full_response,
-        design_bounded_full_response_v2, design_bounded_full_response_v3,
-        design_bounded_full_response_v4, section_hash, validate_transient_in_steps,
+        design_bounded_full_response_rpv_phase_slope, design_bounded_full_response_v2,
+        design_bounded_full_response_v3, design_bounded_full_response_v4, section_hash,
+        validate_transient_in_steps,
     },
 };
+
+const RPV_PHASE_SLOPE_SNAPSHOT_SHA256: &str =
+    "db777c6c1f2edafb9b595a289b69a74db9a6f762bf16b97eb193c5ea07f211af";
+const RPV_PHASE_SLOPE_RESPONSE_SHA256: &str =
+    "0db973660658ef355d0d1693784507d7816e6f7bbf1427060d8c8f2a08160ac8";
+
+fn registered_rpv_phase_slope_epoch(canonical_source: &str) -> Option<&'static str> {
+    match canonical_source {
+        "FDSN:CI_RPV__H_H_E" => {
+            Some("9effbb562d935da188b6daf7feffac3a3975c15a238da9f2a492dce66de63c80")
+        }
+        "FDSN:CI_RPV__H_H_N" => {
+            Some("36f5c780388361d34a9d05a6f6b027b3b687064a3f0de6e39dcfb118728395ca")
+        }
+        "FDSN:CI_RPV__H_H_Z" => {
+            Some("2a5a75fc820a4254da623aa8dde472f7e953d65513c8ebd77a9daa22b84dff18")
+        }
+        _ => None,
+    }
+}
 
 pub const CAUSAL_RESPONSE_CORRECTION_IDENTITY: &str =
     "eew-core/causal-sensitivity-anchored-pz-correction/3";
@@ -56,9 +77,16 @@ pub enum ResponseCorrectionProfile {
     /// Compensated fitting restricted to the bounded six-zero/eleven-pole subset.
     /// Requires two origin zeros; previous root families are refused.
     NyquistRegularizedV6,
+    /// Experimental phase-slope correction for three exact archived RPV epochs.
+    RpvPhaseSlopeDevelopment,
 }
 
 impl ResponseCorrectionProfile {
+    #[must_use]
+    pub fn is_registered_rpv_phase_slope_source(canonical_source: &str) -> bool {
+        registered_rpv_phase_slope_epoch(canonical_source).is_some()
+    }
+
     #[must_use]
     pub const fn is_legacy(&self) -> bool {
         matches!(self, Self::LegacyV3)
@@ -71,6 +99,7 @@ impl ResponseCorrectionProfile {
             Self::CompleteAnchorV4 => CAUSAL_RESPONSE_CORRECTION_COMPLETE_ANCHOR_IDENTITY,
             Self::CompensatedAnchorV5 => CAUSAL_RESPONSE_CORRECTION_COMPENSATED_IDENTITY,
             Self::NyquistRegularizedV6 => CAUSAL_RESPONSE_CORRECTION_NYQUIST_REGULARIZED_IDENTITY,
+            Self::RpvPhaseSlopeDevelopment => "eew-core/rpv-phase-slope-development/1",
         }
     }
 
@@ -78,7 +107,9 @@ impl ResponseCorrectionProfile {
         match self {
             Self::LegacyV3 => "eew.causal-response-correction-channel.summary/3",
             Self::CompleteAnchorV4 => "eew.causal-response-correction-channel.summary/4",
-            Self::CompensatedAnchorV5 => "eew.causal-response-correction-channel.summary/5",
+            Self::CompensatedAnchorV5 | Self::RpvPhaseSlopeDevelopment => {
+                "eew.causal-response-correction-channel.summary/5"
+            }
             Self::NyquistRegularizedV6 => "eew.causal-response-correction-channel.summary/6",
         }
     }
@@ -87,7 +118,7 @@ impl ResponseCorrectionProfile {
         match self {
             Self::LegacyV3 => "eew.causal-response-correction-component-window.summary/3",
             Self::CompleteAnchorV4 => "eew.causal-response-correction-component-window.summary/4",
-            Self::CompensatedAnchorV5 => {
+            Self::CompensatedAnchorV5 | Self::RpvPhaseSlopeDevelopment => {
                 "eew.causal-response-correction-component-window.summary/5"
             }
             Self::NyquistRegularizedV6 => {
@@ -243,6 +274,7 @@ pub enum InstrumentResponseGridError {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ResponseCorrectionUnavailableReason {
+    OutsideRegisteredRpvPhaseSlopeResponse,
     DisplacementAmplitudeExcluded,
     DisplacementResponseNotPrepared,
     UnsupportedDisplacementBasis {
@@ -453,6 +485,17 @@ impl CausalResponseCorrectionDesign {
         response: &AdmittedInstrumentResponse,
         profile: ResponseCorrectionProfile,
     ) -> Result<Self, ResponseCorrectionUnavailableReason> {
+        if profile == ResponseCorrectionProfile::RpvPhaseSlopeDevelopment
+            && (response.decoded_response_sha256().to_hex() != RPV_PHASE_SLOPE_RESPONSE_SHA256
+                || sample_rate_hz.to_bits() != 100.0_f64.to_bits()
+                || sensitivity_frequency_hz.to_bits() != 1.0_f64.to_bits()
+                || config.high_pass_hz().to_bits() != 0.5_f64.to_bits()
+                || config.low_pass_hz().to_bits() != 20.0_f64.to_bits())
+        {
+            return Err(
+                ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse,
+            );
+        }
         let passband = CausalPassbandDesign::for_sample_rate(config, sample_rate_hz)
             .map_err(ResponseCorrectionUnavailableReason::PassbandUnavailable)?;
         if !sensitivity_frequency_hz.is_finite() || sensitivity_frequency_hz <= 0.0 {
@@ -690,6 +733,9 @@ impl CausalResponseCorrectionDesign {
                 }
                 ResponseCorrectionProfile::NyquistRegularizedV6 => {
                     design_bounded_full_response_v4(request)
+                }
+                ResponseCorrectionProfile::RpvPhaseSlopeDevelopment => {
+                    design_bounded_full_response_rpv_phase_slope(request)
                 }
             }
             .map_err(|detail| {
@@ -1469,6 +1515,11 @@ impl CausalResponseCorrectionAnalyzer {
             Ok(basis) => basis,
             Err(reason) => return Ok(ResponseDesignPreparation::NonPhysical(reason)),
         };
+        if !self.accepts_response_epoch(epoch, unit) {
+            return Ok(ResponseDesignPreparation::Unavailable(
+                ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse,
+            ));
+        }
         let source = epoch.source().canonical();
         let rate = epoch.sample_rate_hz();
         let frequency = basis.sensitivity_frequency_hz();
@@ -1492,6 +1543,20 @@ impl CausalResponseCorrectionAnalyzer {
     fn can_retain_design(&self, source: &str) -> bool {
         self.design_results.contains_key(source)
             || self.design_results.len() < self.config.max_tracked_streams()
+    }
+
+    fn accepts_response_epoch(&self, epoch: &AdmittedChannelEpoch, unit: PhysicalUnit) -> bool {
+        if self.profile != ResponseCorrectionProfile::RpvPhaseSlopeDevelopment {
+            return true;
+        }
+        self.displacement.is_none()
+            && unit == PhysicalUnit::MetresPerSecond
+            && registered_rpv_phase_slope_epoch(epoch.source().canonical())
+                .is_some_and(|expected| epoch.epoch_sha256().to_hex() == expected)
+            && epoch.snapshot_sha256().to_hex() == RPV_PHASE_SLOPE_SNAPSHOT_SHA256
+            && epoch
+                .response_sha256()
+                .is_some_and(|hash| hash.to_hex() == RPV_PHASE_SLOPE_RESPONSE_SHA256)
     }
 
     fn derive_design(
@@ -1927,7 +1992,11 @@ impl CausalResponseCorrectionAnalyzer {
             .design_results
             .get(source)
             .filter(|retained| retained.matches(epoch, sample_rate_hz, frequency, physical.unit()));
-        let design_result = if let Some(retained) = retained {
+        // The shared preparation cache is keyed by decoded response. The
+        // registered profile also requires the exact original channel epoch.
+        let design_result = if !self.accepts_response_epoch(epoch, physical.unit()) {
+            Err(ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse)
+        } else if let Some(retained) = retained {
             if retained.result.is_ok() {
                 bump(&mut self.counters.design_reuses)?;
             }
@@ -3387,6 +3456,46 @@ mod tests {
                 "<Pole number=\"2\"><Real>-0.02</Real>",
                 "<Pole number=\"2\"><Real>-20</Real>",
             )
+    }
+
+    #[test]
+    fn rpv_phase_slope_refuses_an_unregistered_response_for_the_same_channel()
+    -> Result<(), Box<dyn Error>> {
+        let document = odd_full_response_stationxml()
+            .replace(r#"code="XF""#, r#"code="CI""#)
+            .replace(r#"code="DIF01""#, r#"code="RPV""#)
+            .replace(r#"locationCode="00""#, r#"locationCode="""#);
+        let snapshot = admitted_response(&document)?;
+        let epoch = &snapshot.catalog().epochs()[0];
+        assert_eq!(epoch.source().canonical(), "FDSN:CI_RPV__H_H_Z");
+        let config = test_config()?;
+        let mut analyzer = CausalResponseCorrectionAnalyzer::with_profile(
+            config,
+            ResponseCorrectionProfile::RpvPhaseSlopeDevelopment,
+        );
+        let mut cache = ResponsePreparationCache::new(1);
+        assert_eq!(
+            analyzer.prepare_epoch_with_cache(epoch, &mut cache)?,
+            ResponseDesignPreparation::Unavailable(
+                ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse
+            )
+        );
+        assert_eq!(analyzer.statistics().design_derivations, 0);
+        assert_eq!(cache.reused_designs(), 0);
+        let response = epoch
+            .instrument_response()
+            .ok_or("authored two-zero response")?;
+        assert!(matches!(
+            CausalResponseCorrectionDesign::for_response_with_profile(
+                config,
+                100.0,
+                1.0,
+                response,
+                ResponseCorrectionProfile::RpvPhaseSlopeDevelopment,
+            ),
+            Err(ResponseCorrectionUnavailableReason::OutsideRegisteredRpvPhaseSlopeResponse)
+        ));
+        Ok(())
     }
 
     #[test]
