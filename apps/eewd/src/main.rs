@@ -832,16 +832,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn regional_local_service_requires_an_explicit_station_view() -> Result<()> {
+    async fn regional_local_service_requires_an_explicit_station_scope() -> Result<()> {
         let cli =
             Cli::try_parse_from(["eewd", "--development-regional", "private.json", "--serve"])?;
         let error = run(cli)
             .await
             .expect_err("the local regional service requires a station selector");
         assert!(
-            error
-                .to_string()
-                .contains("requires --regional-station-view NETWORK STATION"),
+            error.to_string().contains(
+                "requires --regional-station-view NETWORK STATION or --regional-station-monitor"
+            ),
             "{error:#}"
         );
         Ok(())

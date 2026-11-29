@@ -122,7 +122,7 @@ fn empty_backend(clock: Arc<dyn Clock>) -> Result<BackendService, Box<dyn Error>
 }
 
 #[tokio::test]
-async fn localhost_regional_station_view_relays_original_direct_motion_without_source()
+async fn localhost_regional_monitor_relays_original_direct_motion_without_source()
 -> Result<(), Box<dyn Error>> {
     use eew_core::ManualClock;
     use eew_domain::{DurationNanos, MonotonicTimestamp};
@@ -201,9 +201,7 @@ async fn localhost_regional_station_view_relays_original_direct_motion_without_s
         stream.shutdown().await?;
         Ok::<_, PeerError>(())
     });
-    let (request, ready) = eewd::development_regional::StationViewRequest::new(
-        eew_ingest::SeedLinkStationKey::new("XF", station)?,
-    );
+    let (request, ready) = eewd::development_regional::StationViewRequest::monitor();
     let (request, source_ready) = request.with_regional_source();
     let (request, nowcast_ready) = request.with_regional_nowcast();
     let (stop, shutdown) = watch::channel(false);
@@ -235,7 +233,8 @@ async fn localhost_regional_station_view_relays_original_direct_motion_without_s
         p.payload_schema_version == LIVE_SCHEMA && p.lifecycle.is_current()
     };
     let active = tokio::time::timeout(Duration::from_secs(16), async {
-        let mut service = backend(clock, ready.await?, LiveWaveformHistory::default())?;
+        let mut service = empty_backend(clock)?;
+        service.attach_development_regional_station_monitor(ready.await?)?;
         assert!(source_ready.await?.is_none());
         service.attach_development_regional_nowcast(
             nowcast_ready
