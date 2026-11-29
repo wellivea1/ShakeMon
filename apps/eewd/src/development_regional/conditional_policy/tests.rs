@@ -424,7 +424,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
             "reference_site":{"vs30_mps":760.0,"label":"authored uniform reference rock"},"selected_sa_periods_s":[]
         }),
     )?;
-    let forecasts = source_prediction::start(
+    let (forecasts, _) = source_prediction::start(
         path,
         0,
         request.read()?,
@@ -432,6 +432,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         started,
         clock,
         Some(parents.clone()),
+        false,
     )?;
     let declaration = &run.decisions.declaration;
     let directory = path.join(
