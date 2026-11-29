@@ -29,6 +29,24 @@ Use a signed WiX Burn bundle with a fixed per-user Windows Installer payload and
 
 Closing the map leaves the managed daemon able to finish and persist local processing. The installer and app use an orderly stop for upgrade, repair and remove, with a bounded wait and a retry or exit when ownership cannot be verified. Only an explicit in-app preference can enable launch at sign-in. The install transaction works offline and carries no provider credentials, private locations or retained provider recordings.
 
+### Prepare the native installer payload
+
+Use Python 3.11 or later on the packaging host to stage a verified developer
+rehearsal. Supply both SHA-256 pins from its existing artifact receipt.
+
+```powershell
+python tools/stage-windows-runtime.py VERIFIED_ZIP FRESH_STAGE `
+    --archive-sha256 ZIP_SHA256 --manifest-sha256 MANIFEST_SHA256
+```
+
+The stage's `payload` directory supplies the paired x64 binaries, licenses,
+notices, original build provenance and both authored offline packs to the MSI
+authoring step. Resolve names relative to that directory using
+`payload/package-manifest.json`. The separate `stage-receipt.json` binds this
+inventory to the original rehearsal ZIP and manifest. The developer setup and
+launcher scripts are excluded from the payload. The native launcher, WiX
+bundle, publisher signing and clean-user installation checks remain pending.
+
 ## First run inside ShakeMon
 
 Keep the setup sheet above the map, at the upper right on wide windows. Keep one Watch card at the lower left. The map is useful immediately with either bundled replay. **Use offline replay** closes setup into a saved Map + alert start, or the user can choose a different start from **Startup layout…**. Station explorer and Network monitor use the same admitted region and source. [First-run and workspace rules](design-language.md#first-launch-and-startup-layout)
