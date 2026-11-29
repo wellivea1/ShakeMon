@@ -210,9 +210,14 @@ pub(super) fn coverage(station: &Station, projected: &Projected, time: Option<i6
     }
 }
 
-const LIVE_WINDOW_CADENCE: Duration = Duration::from_millis(500);
-
-fn latest_live_sample_end(projected: &Projected) -> Option<i64> {
+fn latest_live_sample_end(projected: &Projected, retained_support: bool) -> Option<i64> {
+    if retained_support {
+        return projected
+            .live_waveform_channels()
+            .iter()
+            .map(|channel| channel.end_exclusive_utc.unix_nanos())
+            .max();
+    }
     projected
         .live_station_healths()
         .flat_map(|health| &health.channels)
@@ -252,13 +257,18 @@ impl Array {
         self.page = 0;
     }
 
-    fn live_waveform_window(&mut self, projected: &Projected, now: Instant) -> Option<(i64, i64)> {
-        let end = latest_live_sample_end(projected)?;
+    fn live_waveform_window(
+        &mut self,
+        projected: &Projected,
+        retained_support: bool,
+        now: Instant,
+    ) -> Option<(i64, i64)> {
+        let end = latest_live_sample_end(projected, retained_support)?;
         let span = self.span_seconds.unwrap_or(30) * 1_000_000_000;
         let latest = (end.saturating_sub(span), end);
         if let Some((since, prior)) = self.live_window
             && prior != latest
-            && now.saturating_duration_since(since) < LIVE_WINDOW_CADENCE
+            && now.saturating_duration_since(since) < crate::requests::LIVE_REFRESH_INTERVAL
         {
             return Some(prior);
         }
@@ -268,11 +278,19 @@ impl Array {
         Some(latest)
     }
 
-    fn live_window_repaint_after(&self, projected: &Projected, now: Instant) -> Option<Duration> {
+    fn live_window_repaint_after(
+        &self,
+        projected: &Projected,
+        retained_support: bool,
+        now: Instant,
+    ) -> Option<Duration> {
         let (since, prior) = self.live_window?;
-        latest_live_sample_end(projected)
-            .filter(|end| *end > prior.1)
-            .map(|_| LIVE_WINDOW_CADENCE.saturating_sub(now.saturating_duration_since(since)))
+        latest_live_sample_end(projected, retained_support)
+            .filter(|end| *end != prior.1)
+            .map(|_| {
+                crate::requests::LIVE_REFRESH_INTERVAL
+                    .saturating_sub(now.saturating_duration_since(since))
+            })
     }
 }
 
@@ -289,10 +307,11 @@ pub(super) fn admit_traces(
     if console.projected.is_live_shadow() && !console.backend.waveform_viewport_supported {
         return;
     }
-    if let Some(delay) = console
-        .array
-        .live_window_repaint_after(&console.projected, Instant::now())
-    {
+    if let Some(delay) = console.array.live_window_repaint_after(
+        &console.projected,
+        console.backend.live_waveform_support_advertised,
+        Instant::now(),
+    ) {
         ctx.request_repaint_after(delay);
     }
     if console.requests.viewports(
@@ -302,13 +321,19 @@ pub(super) fn admit_traces(
         window,
         crate::nanos_points(width.clamp(96., 1600.)),
         |source, points| {
-            console.projected.viewport(source).is_some_and(|v| {
-                (
-                    v.requested_start_unix_nanos,
-                    v.requested_end_exclusive_unix_nanos,
-                ) == window
-                    && v.envelope_bin_count.is_none_or(|n| n >= points)
-            })
+            (
+                console.projected.viewport(source).is_some_and(|v| {
+                    (
+                        v.requested_start_unix_nanos,
+                        v.requested_end_exclusive_unix_nanos,
+                    ) == window
+                        && v.envelope_bin_count.is_none_or(|n| n >= points)
+                }),
+                console
+                    .projected
+                    .live_waveform_channel(source)
+                    .map(|c| c.retained_revision),
+            )
         },
     ) {
         ctx.request_repaint_after(Duration::from_millis(80));
@@ -316,7 +341,11 @@ pub(super) fn admit_traces(
 }
 pub(super) fn window(console: &mut Console, now: Instant) -> Option<(i64, i64)> {
     if console.projected.is_live_shadow() {
-        return console.array.live_waveform_window(&console.projected, now);
+        return console.array.live_waveform_window(
+            &console.projected,
+            console.backend.live_waveform_support_advertised,
+            now,
+        );
     }
     let (a, b) = console.waveform_window();
     if console.projected.session().is_none() || b <= a {
@@ -1608,6 +1637,10 @@ mod tests {
             monitor::{Monitor, PRODUCT_ID, SCHEMA, Station as MonitoredStation},
             view::{Channel, Health},
         };
+        use eew_backend::waveform::{
+            LIVE_WAVEFORM_SUPPORT_PRODUCT_ID, LIVE_WAVEFORM_SUPPORT_SCHEMA, LiveWaveformSupport,
+            LiveWaveformSupportChannel,
+        };
         use eew_domain::{EvidenceClass, UtcTimestamp};
         use eew_protocol::OpaqueId;
 
@@ -1650,38 +1683,74 @@ mod tests {
         let mut roster = legacy.clone();
         roster.product_id = OpaqueId::new("monitor", PRODUCT_ID)?;
         roster.payload_schema_version = SCHEMA.to_owned();
-        let projection = |secondary| -> Result<Projected, Box<dyn std::error::Error>> {
+        let projection = |secondary,
+                          retained: Option<(u64, i64)>|
+         -> Result<Projected, Box<dyn std::error::Error>> {
             let mut roster = roster.clone();
             let monitor = Monitor {
                 schema_version: SCHEMA.to_owned(),
                 stations: vec![primary.clone(), station("DIF02", secondary)?],
             };
             roster.payload = serde_json::to_value(&monitor)?;
-            let projected = Projected::from_envelopes(&[legacy.clone(), roster]);
+            let mut envelopes = vec![legacy.clone(), roster.clone()];
+            if let Some((retained_revision, end)) = retained {
+                let mut support = roster;
+                support.product_id = OpaqueId::new("support", LIVE_WAVEFORM_SUPPORT_PRODUCT_ID)?;
+                support.payload_schema_version = LIVE_WAVEFORM_SUPPORT_SCHEMA.to_owned();
+                support.payload = serde_json::to_value(LiveWaveformSupport {
+                    schema_version: LIVE_WAVEFORM_SUPPORT_SCHEMA.to_owned(),
+                    channels: vec![LiveWaveformSupportChannel {
+                        canonical_source: "FDSN:XF_DIF02_00_H_H_Z".to_owned(),
+                        retained_revision,
+                        end_exclusive_utc: UtcTimestamp::from_unix_nanos(end)?,
+                    }],
+                })?;
+                envelopes.push(support);
+            }
+            let projected = Projected::from_envelopes(&envelopes);
             assert_eq!(projected.regional_station_monitor(), Some(&monitor));
             Ok(projected)
         };
 
         let now = Instant::now();
         let mut array = Array::default();
-        let initial = projection(40_000_000_000)?;
+        let initial = projection(40_000_000_000, None)?;
         let prior = Some((10_000_000_000, 40_000_000_000));
-        assert_eq!(array.live_waveform_window(&initial, now), prior);
-        assert_eq!(array.live_window_repaint_after(&initial, now), None);
+        assert_eq!(array.live_waveform_window(&initial, false, now), prior);
+        assert_eq!(array.live_window_repaint_after(&initial, false, now), None);
+        assert_eq!(
+            Array::default().live_waveform_window(&initial, true, now),
+            None
+        );
 
         let update = now + Duration::from_millis(200);
-        let secondary = projection(42_000_000_000)?;
-        assert_eq!(array.live_waveform_window(&secondary, update), prior);
+        let secondary = projection(42_000_000_000, None)?;
+        assert_eq!(array.live_waveform_window(&secondary, false, update), prior);
         assert_eq!(
-            array.live_window_repaint_after(&secondary, update),
+            array.live_window_repaint_after(&secondary, false, update),
             Some(Duration::from_millis(300))
         );
-        let wake = now + LIVE_WINDOW_CADENCE;
+        let wake = now + crate::requests::LIVE_REFRESH_INTERVAL;
         assert_eq!(
-            array.live_waveform_window(&secondary, wake),
+            array.live_waveform_window(&secondary, false, wake),
             Some((12_000_000_000, 42_000_000_000))
         );
-        assert_eq!(array.live_window_repaint_after(&secondary, wake), None);
+        assert_eq!(
+            array.live_window_repaint_after(&secondary, false, wake),
+            None
+        );
+
+        let late = projection(41_000_000_000, Some((3, 42_000_000_000)))?;
+        assert_eq!(
+            Array::default().live_waveform_window(&late, true, wake),
+            Some((12_000_000_000, 42_000_000_000)),
+            "opening the array after a late receipt still uses retained sample time"
+        );
+        assert_eq!(
+            late.live_waveform_channel("FDSN:XF_DIF02_00_H_H_Z")
+                .map(|c| c.retained_revision),
+            Some(3)
+        );
 
         // A professional dock and station marks must also work with a regional
         // roster alone. Original samples belong to the selected instrument.

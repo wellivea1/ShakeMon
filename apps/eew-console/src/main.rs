@@ -2321,9 +2321,12 @@ impl Console {
             self.waveform_window(),
             nanos_points(width),
             |source, points| {
-                self.projected
-                    .viewport(source)
-                    .is_some_and(|v| v.envelope_bin_count.is_none_or(|n| n >= points))
+                (
+                    self.projected
+                        .viewport(source)
+                        .is_some_and(|v| v.envelope_bin_count.is_none_or(|n| n >= points)),
+                    None,
+                )
             },
         ) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));

@@ -322,6 +322,7 @@ async fn live_station_signed_idle_update_and_reconnect_preserve_background_state
         products: Arc::from([]),
         active_transport_session: None,
         count_lane: None,
+        waveform_support: Vec::new(),
         health: Health {
             observed: clock.now()?,
             schema_version: SCHEMA.to_owned(),

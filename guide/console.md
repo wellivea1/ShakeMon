@@ -31,7 +31,7 @@ The personal view is a map and one card at the lower left. Read the source line 
 
 On a map with stations enabled, hover over a triangle to inspect its components. Click to pin the preview or follow the station into **Station array** or **Waveforms**. An open triangle can have a known position and unknown sample coverage. A clock beside it reports receipt freshness separately. A gap breaks the trace. Click a channel or use the keyboard to inspect its identity and timing. In **Stations**, the observation inspector exposes the original window, component peaks and waveform links.
 
-For a regional live-shadow channel, **Waveforms** requests the recent window on that channel's sample clock. A held trace can remain visible with a stale label. Check host receipt status in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
+For a regional live-shadow channel, **Waveforms** ends the recent window at the newest retained sample time. **Station array** uses a common endpoint from the retained channels. A late record can fill a gap in either view without moving the endpoint backward. A held trace can remain visible with a stale label. Check transport receipt freshness separately in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
 
 ## Network monitor
 

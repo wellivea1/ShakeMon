@@ -16,10 +16,9 @@ use eew_backend::{
 use eew_protocol::{LineageReference, Sha256Hex};
 
 use super::{MarkerProjection, TimeScope, Trace, utc_label};
-use crate::{Console, client::BackendView, nanos_points, theme};
+use crate::{Console, client::BackendView, nanos_points, requests::LIVE_REFRESH_INTERVAL, theme};
 
 const WINDOW_NANOS: i64 = 30_000_000_000;
-const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 
 type Window = (i64, i64);
 
@@ -62,7 +61,7 @@ impl LiveWaveform {
                 return Some((prior.window, None));
             }
             let elapsed = now.saturating_duration_since(prior.chosen_at);
-            if let Some(remaining) = REFRESH_INTERVAL.checked_sub(elapsed)
+            if let Some(remaining) = LIVE_REFRESH_INTERVAL.checked_sub(elapsed)
                 && !remaining.is_zero()
             {
                 return Some((prior.window, Some(remaining)));
@@ -78,9 +77,8 @@ impl LiveWaveform {
     }
 }
 
-fn latest_window(channel: &Channel) -> Window {
-    let end = channel.sample_end_utc.unix_nanos();
-    ((end - WINDOW_NANOS).max(0), end)
+fn latest_window(end: i64) -> Window {
+    (end.saturating_sub(WINDOW_NANOS), end)
 }
 
 fn viewport_window(viewport: &WaveformViewport) -> Window {
@@ -303,7 +301,12 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
         return;
     };
     let source = &channel.canonical_source;
-    let latest = latest_window(channel);
+    let support = console.projected.live_waveform_channel(source);
+    let latest_end = if backend.live_waveform_support_advertised {
+        support.map(|c| c.end_exclusive_utc.unix_nanos())
+    } else {
+        Some(channel.sample_end_utc.unix_nanos())
+    };
     let retained = console
         .projected
         .viewport_with_capture_parents(source)
@@ -311,7 +314,9 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
             viewport.representation == Representation::RawCounts
                 && viewport.units.as_deref() == Some("counts")
         });
-    if let Some((window, repaint_after)) = live.request_window(backend, source, latest, now) {
+    if let Some((window, repaint_after)) =
+        latest_end.and_then(|end| live.request_window(backend, source, latest_window(end), now))
+    {
         if let Some(delay) = repaint_after {
             ui.ctx().request_repaint_after(delay);
         }
@@ -322,10 +327,13 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
             window,
             nanos_points(ui.available_width()),
             |_, points| {
-                retained.is_some_and(|(viewport, _)| {
-                    viewport_window(viewport) == window
-                        && viewport.envelope_bin_count.is_none_or(|n| n >= points)
-                })
+                (
+                    retained.is_some_and(|(viewport, _)| {
+                        viewport_window(viewport) == window
+                            && viewport.envelope_bin_count.is_none_or(|n| n >= points)
+                    }),
+                    support.map(|c| c.retained_revision),
+                )
             },
         ) {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -349,7 +357,9 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     }
     let Some((viewport, capture_parents)) = retained else {
         if backend.waveform_viewport_supported {
-            ui.label(if backend.connection.is_current() {
+            ui.label(if backend.connection.is_current() && latest_end.is_none() {
+                "No retained original counts for this channel."
+            } else if backend.connection.is_current() {
                 "No raw waveform viewport received for this channel."
             } else {
                 "Backend connection interrupted. No last observed waveform."
@@ -360,10 +370,10 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     let window = viewport_window(viewport);
     ui.label(if remaining.is_none() {
         "Last observed waveform · live input stale or unavailable"
-    } else if window != latest {
+    } else if Some(window) != latest_end.map(latest_window) {
         "Last observed waveform · waiting for latest admitted window"
     } else {
-        "Latest admitted waveform window"
+        "Last received viewport for the retained window"
     });
     ui.label(format!(
         "Requested UTC {} to {} (exclusive). Shaded gaps show intervals without returned samples.",
@@ -599,7 +609,7 @@ mod tests {
             ..Default::default()
         };
         let mut ui = LiveWaveform::default();
-        let original = latest_window(channel);
+        let original = latest_window(channel.sample_end_utc.unix_nanos());
         assert_eq!(original, (12_000_000_000, 42_000_000_000));
         assert_eq!(ui.request_window(&backend, source, original, now), None);
         backend.waveform_viewport_supported = true;
@@ -613,7 +623,7 @@ mod tests {
             Some((original, Some(Duration::from_millis(375))))
         );
         assert_eq!(
-            ui.request_window(&backend, source, next, now + REFRESH_INTERVAL),
+            ui.request_window(&backend, source, next, now + LIVE_REFRESH_INTERVAL),
             Some((next, None))
         );
         backend.connection = Connection::Connecting;

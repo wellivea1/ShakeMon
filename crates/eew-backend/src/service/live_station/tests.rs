@@ -47,6 +47,7 @@ pub(super) fn fixture() -> Result<(super::BackendService, ManualClock, View), Bo
         products: Arc::from([]),
         active_transport_session: Some(Arc::from("authored.1")),
         count_lane: None,
+        waveform_support: Vec::new(),
         health: Health {
             observed: clock.now()?,
             schema_version: SCHEMA.to_owned(),

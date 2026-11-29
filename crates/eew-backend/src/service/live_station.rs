@@ -3,7 +3,13 @@ use super::{
     DELTA_SCHEMA, Delta, Limits, MonotonicTimestamp, Operation, PROTOCOL_VERSION, ProducerIdentity,
     ProductStore, ProtocolTimestamp, Revision, RevisionJournal, identity,
 };
-use crate::live_station::view::{InputMode, View};
+use crate::{
+    live_station::view::{InputMode, View},
+    waveform::{
+        CHANNEL_LIMIT, LIVE_WAVEFORM_SUPPORT_PRODUCT_ID, LIVE_WAVEFORM_SUPPORT_SCHEMA,
+        LiveWaveformSupport, LiveWaveformSupportChannel, valid_live_waveform_channels,
+    },
+};
 use eew_protocol::ProductEnvelope;
 use sha2::{Digest, Sha256};
 
@@ -72,6 +78,13 @@ impl BackendService {
         )?;
         if let Some(monitor) = &source.monitor {
             batch.extend(monitor.rebuild(&self.producer, observed)?);
+        } else if let Some(product) = waveform_support_product(
+            &self.producer,
+            observed,
+            Revision::FIRST,
+            source.latest.waveform_support.clone(),
+        )? {
+            batch.push(product);
         }
         Ok(Some(batch))
     }
@@ -230,6 +243,13 @@ impl BackendService {
         if let (Some(monitor), Some(cut)) = (&mut monitor, monitor_cut) {
             initial.extend(monitor.publish(&cut, &self.producer, observed)?);
             monitor.commit(cut);
+        } else if let Some(product) = waveform_support_product(
+            &self.producer,
+            observed,
+            Revision::FIRST,
+            latest.waveform_support.clone(),
+        )? {
+            initial.push(product);
         }
         initial.extend(self.site_projection()?);
         let generation = self
@@ -359,6 +379,15 @@ impl BackendService {
         let feed_envelope = batch[1].1.clone();
         if let (Some(source), Some(cut)) = (&source.monitor, &monitor) {
             batch.extend(source.publish(cut, &self.producer, observed)?);
+        } else if source.monitor.is_none()
+            && let Some(product) = waveform_support_product(
+                &self.producer,
+                observed,
+                revision,
+                latest.waveform_support.clone(),
+            )?
+        {
+            batch.push(product);
         }
         // Validate the whole candidate before touching current state.
         let mut candidate = ProductStore::with_initial_products(
@@ -454,7 +483,7 @@ fn native_batch(
     let envelope = crate::scenario::envelope(
         producer,
         now,
-        "development.station.health",
+        crate::live_station::view::PRODUCT_ID,
         eew_protocol::ProductKind::StationState,
         &view.health.schema_version,
         revision,
@@ -477,6 +506,37 @@ fn native_batch(
             .map(|p| (crate::live_station::native_operation(&p), p)),
     );
     Ok(batch)
+}
+
+fn waveform_support_product(
+    producer: &ProducerIdentity,
+    observed: eew_core::ClockReading,
+    revision: Revision,
+    mut channels: Vec<LiveWaveformSupportChannel>,
+) -> Result<Option<(Operation, ProductEnvelope)>, BackendError> {
+    if channels.is_empty() {
+        return Ok(None);
+    }
+    channels.sort_unstable_by(|a, b| a.canonical_source.cmp(&b.canonical_source));
+    let support = LiveWaveformSupport {
+        schema_version: LIVE_WAVEFORM_SUPPORT_SCHEMA.to_owned(),
+        channels,
+    };
+    if !support.valid() {
+        return Err(invalid("invalid live waveform support"));
+    }
+    let envelope = crate::scenario::envelope(
+        producer,
+        ProtocolTimestamp::from_utc(observed.utc.utc()),
+        LIVE_WAVEFORM_SUPPORT_PRODUCT_ID,
+        eew_protocol::ProductKind::StationState,
+        LIVE_WAVEFORM_SUPPORT_SCHEMA,
+        revision,
+        eew_protocol::Lifecycle::Active,
+        Vec::new(),
+        serde_json::to_value(support).map_err(|e| invalid(&e.to_string()))?,
+    )?;
+    Ok(Some((Operation::Upsert, envelope)))
 }
 
 fn bounds(
@@ -578,6 +638,19 @@ fn validate_progress(latest: &Arc<View>, previous: &Arc<View>) -> Result<(), Bac
 
 fn validate(view: &View, accepted: usize) -> Result<(), BackendError> {
     view.health.validate()?;
+    if view.waveform_support.len() > CHANNEL_LIMIT
+        || !valid_live_waveform_channels(&view.waveform_support)
+        || view.waveform_support.iter().any(|channel| {
+            !view
+                .health
+                .configured_sources
+                .contains(&channel.canonical_source)
+        })
+    {
+        return Err(invalid(
+            "live waveform support differs from its attachment scope",
+        ));
+    }
     if (view.health.transport_link == crate::LinkState::Connected)
         != view.active_transport_session.is_some()
         || view

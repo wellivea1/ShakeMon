@@ -165,7 +165,7 @@ fn partial_viewport_admission_retries_only_missing_channels() {
         &channels,
         (100, 200),
         128,
-        |_, _| { false }
+        |_, _| (false, None)
     ));
     incoming.try_recv().unwrap().unwrap();
     incoming.try_recv().unwrap().unwrap();
@@ -175,7 +175,7 @@ fn partial_viewport_admission_retries_only_missing_channels() {
         &channels,
         (100, 200),
         128,
-        |_, _| { false }
+        |_, _| (false, None)
     ));
     assert!(!intents.viewports(
         &client,
@@ -183,7 +183,7 @@ fn partial_viewport_admission_retries_only_missing_channels() {
         &channels,
         (100, 200),
         128,
-        |_, _| { false }
+        |_, _| (false, None)
     ));
     let mut desired = Vec::new();
     while let Some(queued) = incoming.try_recv().unwrap() {
@@ -209,7 +209,7 @@ fn an_interrupted_waveform_request_is_readmitted_after_coherent_reconnect() {
         "rejected".to_owned(),
     ];
     let window = (100, 200);
-    let has_viewport = |source: &str, _points: u32| source == "available";
+    let has_viewport = |source: &str, _points: u32| (source == "available", None);
     assert!(!intents.viewports(
         &client,
         &client.view(),
@@ -276,6 +276,51 @@ fn an_interrupted_waveform_request_is_readmitted_after_coherent_reconnect() {
         128,
         has_viewport
     ));
+    assert!(incoming.try_recv().unwrap().is_none());
+}
+
+#[test]
+fn a_late_buffer_revision_reissues_the_same_waveform_window_once() {
+    let (client, incoming) = client();
+    Arc::make_mut(&mut client.view.lock().unwrap()).live_waveform_support_advertised = true;
+    let channels = ["station.A".to_owned()];
+    let window = (100, 200);
+    let mut intents = UiRequests::default();
+    let refresh = |intents: &mut UiRequests, revision| {
+        intents.viewports(&client, &client.view(), &channels, window, 128, |_, _| {
+            (true, revision)
+        })
+    };
+    assert!(!refresh(&mut intents, None));
+    assert!(incoming.try_recv().unwrap().is_none());
+    assert!(!refresh(&mut intents, Some(1)));
+    let initial = incoming.try_recv().unwrap().unwrap();
+    delivery::record(
+        Arc::make_mut(&mut client.view.lock().unwrap()),
+        initial.id,
+        delivery::Phase::Sent,
+    );
+    assert!(refresh(&mut intents, Some(2)));
+    assert!(incoming.try_recv().unwrap().is_none());
+    delivery::record(
+        Arc::make_mut(&mut client.view.lock().unwrap()),
+        initial.id,
+        delivery::Phase::Acknowledged(CommandStatus::Completed),
+    );
+    std::thread::sleep(crate::requests::LIVE_REFRESH_INTERVAL);
+    assert!(!refresh(&mut intents, Some(3)));
+    let updated = incoming.try_recv().unwrap().unwrap();
+    assert_ne!(updated.id, initial.id);
+    assert!(matches!(
+        updated.request,
+        Request::Viewport {
+            canonical_source,
+            start_unix_nanos: 100,
+            end_exclusive_unix_nanos: 200,
+            maximum_points: 128,
+        } if canonical_source == channels[0]
+    ));
+    assert!(!refresh(&mut intents, Some(3)));
     assert!(incoming.try_recv().unwrap().is_none());
 }
 
@@ -523,7 +568,7 @@ fn overlapping_map_consumers_reuse_a_denser_waveform_request() {
             &channels,
             (100, 200),
             points,
-            |_, _| true
+            |_, _| (true, None)
         ));
         let got = incoming
             .try_recv()

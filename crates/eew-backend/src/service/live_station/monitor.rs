@@ -153,6 +153,18 @@ impl Source {
             serde_json::to_value(monitor).map_err(|error| invalid(&error.to_string()))?,
         )?;
         let mut products = vec![(Operation::Upsert, product)];
+        let waveform_support = cut
+            .inputs
+            .iter()
+            .flat_map(|(view, _)| &view.waveform_support)
+            .cloned()
+            .collect();
+        products.extend(super::waveform_support_product(
+            producer,
+            observed,
+            revision,
+            waveform_support,
+        )?);
         if !lanes.is_empty() {
             lanes.sort_unstable_by(|a, b| a.canonical_source.cmp(&b.canonical_source));
             let windows = count_window::Windows {

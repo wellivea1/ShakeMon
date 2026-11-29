@@ -218,6 +218,7 @@ pub struct Projected {
     development_station_health: Option<eew_backend::live_station::view::Health>,
     regional_station_monitor: Option<StationProduct<eew_backend::live_station::monitor::Monitor>>,
     regional_count_windows: Option<StationProduct<count_window::Windows>>,
+    live_waveform_support: Option<StationProduct<eew_backend::waveform::LiveWaveformSupport>>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
     /// Products whose payload could not be decoded, by kind.
@@ -555,6 +556,7 @@ impl Projected {
                 .ledger
                 .push(HeldProduct::of(envelope, drawn, decode_failed));
         }
+        projected.bind_live_waveform_support(envelopes);
         projected.bind_site_motion(envelopes);
         projected.bind_motion_envelopes(envelopes);
         site_policy::bind(&mut projected, envelopes);
@@ -921,6 +923,20 @@ impl Projected {
                 self.regional_count_windows = Some(StationProduct::of(envelope, windows));
             }
             EnvelopeKind::StationState
+                if envelope.payload_schema_version
+                    == eew_backend::waveform::LIVE_WAVEFORM_SUPPORT_SCHEMA =>
+            {
+                let support = decode!(eew_backend::waveform::LiveWaveformSupport);
+                if envelope.product_id.as_str()
+                    != eew_backend::waveform::LIVE_WAVEFORM_SUPPORT_PRODUCT_ID
+                    || !support.valid()
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.live_waveform_support = Some(StationProduct::of(envelope, support));
+            }
+            EnvelopeKind::StationState
                 if matches!(
                     envelope.payload_schema_version.as_str(),
                     eew_backend::live_station::view::SCHEMA
@@ -1133,7 +1149,59 @@ impl Projected {
         true
     }
 
-    /// Orders the typed products and settles the map extent.
+    fn bind_live_waveform_support(&mut self, envelopes: &[ProductEnvelope]) {
+        use eew_backend::{
+            live_station::{monitor, view},
+            waveform::LIVE_WAVEFORM_SUPPORT_PRODUCT_ID,
+        };
+        let Some(support) = &self.live_waveform_support else {
+            return;
+        };
+        let anchor_id = if self.regional_station_monitor.is_some() {
+            monitor::PRODUCT_ID
+        } else {
+            view::PRODUCT_ID
+        };
+        let current_station_product = |id: &str| {
+            envelopes.iter().find(|e| {
+                e.product_id.as_str() == id
+                    && e.product_kind == EnvelopeKind::StationState
+                    && e.lifecycle.is_current()
+            })
+        };
+        let same_cut = current_station_product(anchor_id)
+            .zip(current_station_product(LIVE_WAVEFORM_SUPPORT_PRODUCT_ID))
+            .is_some_and(|(anchor, envelope)| {
+                anchor.revision == envelope.revision
+                    && anchor.created_utc == envelope.created_utc
+                    && anchor.effective_utc == envelope.effective_utc
+                    && anchor.producer == envelope.producer
+            });
+        let configured: std::collections::BTreeSet<_> = self
+            .live_station_healths()
+            .flat_map(|health| health.configured_sources.iter())
+            .collect();
+        if same_cut
+            && support
+                .payload
+                .channels
+                .iter()
+                .all(|channel| configured.contains(&channel.canonical_source))
+        {
+            return;
+        }
+        self.live_waveform_support = None;
+        self.undecodable.push(EnvelopeKind::StationState);
+        if let Some(row) = self
+            .ledger
+            .iter_mut()
+            .find(|row| row.product_id.as_str() == LIVE_WAVEFORM_SUPPORT_PRODUCT_ID)
+        {
+            row.drawn = false;
+            row.decode_failed = true;
+        }
+    }
+
     fn bind_site_motion(&mut self, envelopes: &[ProductEnvelope]) {
         use eew_products::site_motion::PointResult;
         use sha2::{Digest, Sha256};
@@ -2212,6 +2280,25 @@ impl Projected {
             )
     }
 
+    pub(crate) fn live_waveform_channels(
+        &self,
+    ) -> &[eew_backend::waveform::LiveWaveformSupportChannel] {
+        self.live_waveform_support
+            .as_ref()
+            .map_or(&[], |support| support.payload.channels.as_slice())
+    }
+
+    pub(crate) fn live_waveform_channel(
+        &self,
+        source: &str,
+    ) -> Option<&eew_backend::waveform::LiveWaveformSupportChannel> {
+        let channels = self.live_waveform_channels();
+        let index = channels
+            .binary_search_by(|c| c.canonical_source.as_str().cmp(source))
+            .ok()?;
+        channels.get(index)
+    }
+
     #[must_use]
     pub const fn development_station_health(
         &self,
@@ -2680,6 +2767,66 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn retained_waveform_support_requires_the_same_station_cut_and_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_backend::{
+            live_station::{monitor, view::Health},
+            waveform::{
+                LIVE_WAVEFORM_SUPPORT_PRODUCT_ID, LIVE_WAVEFORM_SUPPORT_SCHEMA,
+                LiveWaveformSupport, LiveWaveformSupportChannel,
+            },
+        };
+
+        let fixed = super::development_station_health_for_tests();
+        let health: Health = serde_json::from_value(fixed.payload.clone())?;
+        let source = "FDSN:XF_DIF01_00_H_H_Z";
+        let mut support = fixed.clone();
+        support.product_id = id(LIVE_WAVEFORM_SUPPORT_PRODUCT_ID);
+        support.payload_schema_version = LIVE_WAVEFORM_SUPPORT_SCHEMA.to_owned();
+        support.payload = serde_json::to_value(LiveWaveformSupport {
+            schema_version: LIVE_WAVEFORM_SUPPORT_SCHEMA.to_owned(),
+            channels: vec![LiveWaveformSupportChannel {
+                canonical_source: source.to_owned(),
+                retained_revision: 3,
+                end_exclusive_utc: UtcTimestamp::from_unix_nanos(42_000_000_000)?,
+            }],
+        })?;
+        assert!(
+            Projected::from_envelopes(&[fixed.clone(), support.clone()])
+                .live_waveform_channel(source)
+                .is_some()
+        );
+        let mut old = support.clone();
+        old.revision = fixed.revision.next().ok_or("fixture revision")?;
+        assert!(
+            Projected::from_envelopes(&[fixed.clone(), old])
+                .live_waveform_channel(source)
+                .is_none(),
+            "an equal UTC stamp does not join different revisions"
+        );
+
+        let mut roster = fixed;
+        roster.product_id = id(monitor::PRODUCT_ID);
+        roster.payload_schema_version = monitor::SCHEMA.to_owned();
+        roster.payload = serde_json::to_value(monitor::Monitor {
+            schema_version: monitor::SCHEMA.to_owned(),
+            stations: vec![monitor::Station {
+                network: "XF".to_owned(),
+                station: "DIF01".to_owned(),
+                health,
+                active_transport_session: None,
+            }],
+        })?;
+        support.payload["channels"][0]["canonical_source"] =
+            serde_json::json!("FDSN:XF_DIF02_00_H_H_Z");
+        let rejected = Projected::from_envelopes(&[roster, support]);
+        assert!(rejected.regional_station_monitor().is_some());
+        assert!(rejected.live_waveform_channels().is_empty());
+        assert_eq!(rejected.undecodable_count(), 1);
+        Ok(())
     }
 
     #[test]

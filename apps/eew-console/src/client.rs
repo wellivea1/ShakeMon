@@ -191,6 +191,8 @@ pub struct BackendView {
     pub mode: Option<eew_protocol::BackendMode>,
     /// The latest coherent snapshot explicitly offers waveform reads.
     pub(crate) waveform_viewport_supported: bool,
+    /// The snapshot offers exact retained sample bounds and buffer revisions.
+    pub(crate) live_waveform_support_advertised: bool,
     /// The latest applied snapshot explicitly offers opening a verified replay.
     pub(crate) replay_open_supported: bool,
     pub connection: Connection,
@@ -237,6 +239,7 @@ impl Default for BackendView {
         Self {
             mode: None,
             waveform_viewport_supported: false,
+            live_waveform_support_advertised: false,
             replay_open_supported: false,
             connection: Connection::Connecting,
             replay_generation: 0,
@@ -819,6 +822,7 @@ async fn session(
     hello.supported_product_schema_versions.extend([
         eew_products::source_prediction::FIELD_SCHEMA.to_owned(),
         eew_products::source_intensity::FIELD_SCHEMA.to_owned(),
+        eew_backend::waveform::LIVE_WAVEFORM_SUPPORT_SCHEMA.to_owned(),
     ]);
     hello
         .supported_product_schema_versions
@@ -1286,6 +1290,11 @@ fn apply_message_with_site_hello(
                 .capabilities
                 .commands
                 .contains(&CommandType::RequestWaveformViewport);
+            let live_waveform_support_advertised = snapshot
+                .capabilities
+                .product_schema_versions
+                .iter()
+                .any(|schema| schema == eew_backend::waveform::LIVE_WAVEFORM_SUPPORT_SCHEMA);
             let replay_open_supported = snapshot
                 .capabilities
                 .commands
@@ -1333,6 +1342,7 @@ fn apply_message_with_site_hello(
                     view.qualification = qualification;
                     view.mode = Some(mode);
                     view.waveform_viewport_supported = waveform_viewport_supported;
+                    view.live_waveform_support_advertised = live_waveform_support_advertised;
                     view.replay_open_supported = replay_open_supported;
                     view.stream_epoch = Some(epoch);
                     view.latest_publication_monotonic = Some(backend_publication.at_monotonic);

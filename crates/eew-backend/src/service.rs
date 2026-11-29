@@ -638,6 +638,15 @@ impl BackendService {
                     .product_schema_versions
                     .push(crate::live_station::monitor::SCHEMA.to_owned());
             }
+            if self
+                .live_station
+                .as_ref()
+                .is_some_and(|source| source.waveforms.is_some())
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(crate::waveform::LIVE_WAVEFORM_SUPPORT_SCHEMA.to_owned());
+            }
             if self.regional_count_windows_configured() {
                 capabilities
                     .product_schema_versions
