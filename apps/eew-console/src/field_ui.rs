@@ -294,6 +294,14 @@ pub(crate) fn cell_picker(
     let Some(original) = selection.resolve(projected) else {
         return;
     };
+    native_cell_picker(ui, original, held);
+}
+
+pub(crate) fn native_cell_picker(
+    ui: &mut egui::Ui,
+    original: NativeField<'_>,
+    held: &mut Option<GeoPoint>,
+) {
     let grid = original.grid();
     let (mut row, mut column, _) = held
         .as_ref()

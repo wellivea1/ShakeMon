@@ -2,7 +2,8 @@
 
 use std::{
     borrow::Cow,
-    path::PathBuf,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::mpsc,
     thread::{self, JoinHandle},
@@ -11,11 +12,13 @@ use std::{
 
 use eew_domain::UtcTimestamp;
 use eew_products::{
-    arrival::ArrivalField,
+    arrival::{ArrivalField, Phase},
+    geometry::GeoPoint,
     local_magnitude::{SOURCE_MAGNITUDE_SCHEMA, SourceMagnitudeObservation},
-    source_v2::SourceRevisionV2,
+    source_v2::{LiveSourceTiming, SourceRevisionV2},
 };
-use eew_protocol::{ProductEnvelope, ProductKind, ProtocolTimestamp, Sha256Hex};
+use eew_protocol::{LineageKind, ProductEnvelope, ProductKind, ProtocolTimestamp, Sha256Hex};
+use eew_viz::{camera::DisplayTransform, layout::Rect, raster::Point, tokens::neutral};
 use egui::Ui;
 use serde_json::Value;
 use tokio::{
@@ -26,7 +29,8 @@ use tokio::{
 
 use crate::{
     event_view::{SourceDetails, magnitude_label},
-    theme::{field, note, stacked_field},
+    field_ui::{NativeField, inspect_native_field, native_cell_picker},
+    theme::{field, note, paint, stacked_field},
 };
 
 const READ_DEADLINE: Duration = Duration::from_secs(30);
@@ -155,6 +159,10 @@ async fn inspect(query: &Query) -> Reply {
     let daemon = std::env::current_exe()
         .map_err(|error| error.to_string())?
         .with_file_name(format!("eewd{}", std::env::consts::EXE_SUFFIX));
+    inspect_with(&daemon, query).await
+}
+
+async fn inspect_with(daemon: &Path, query: &Query) -> Reply {
     let mut command = Command::new(daemon);
     command
         .arg("--inspect-regional-event-archive")
@@ -281,7 +289,7 @@ impl Inspector {
                         };
                     }
                 });
-                match &self.state {
+                match &mut self.state {
                     State::Idle => {}
                     State::Reading(_) => {
                         ui.horizontal(|ui| {
@@ -314,6 +322,8 @@ fn input(ui: &mut Ui, name: &str, value: &mut String, limit: usize) {
 }
 
 struct Cut {
+    result_sha: Sha256Hex,
+    finalization_sha: Sha256Hex,
     ordinal: u64,
     disposition: String,
     processing: String,
@@ -353,11 +363,20 @@ impl Cut {
             .transpose()?;
         let products: Vec<ProductEnvelope> =
             serde_json::from_value(cut["products"].clone()).map_err(|error| error.to_string())?;
-        let products = products
+        let mut products = products
             .into_iter()
             .map(Record::decode)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let sources = products
+            .iter()
+            .filter_map(Record::source_reference)
+            .collect::<BTreeMap<_, _>>();
+        for product in &mut products {
+            product.bind_archived_p(&sources, query.processing);
+        }
         Ok(Self {
+            result_sha: query.result_sha,
+            finalization_sha: query.finalization_sha,
             ordinal,
             disposition: disposition.to_owned(),
             processing,
@@ -389,7 +408,95 @@ enum Detail {
     Hypothesis,
     Source(Box<SourceRevisionV2>),
     Magnitude(Box<SourceMagnitudeObservation>),
-    Arrival(Box<ArrivalField>),
+    Arrival(Box<RecordedArrival>),
+}
+
+struct RecordedArrival {
+    field: ArrivalField,
+    timing: Option<LiveSourceTiming>,
+    inspection: Option<ArchivedPInspection>,
+}
+
+#[derive(Default)]
+struct ArchivedPInspection {
+    held: Option<GeoPoint>,
+}
+
+impl ArchivedPInspection {
+    fn show(&mut self, ui: &mut Ui, field: &ArrivalField) {
+        ui.strong("Archived P geographic inspection");
+        let original = NativeField::Arrival(field);
+        native_cell_picker(ui, original, &mut self.held);
+        self.draw_grid(ui, original);
+        if let Some(held) = &self.held {
+            inspect_native_field(ui, original, Some(held), None, false, true);
+        }
+    }
+
+    fn draw_grid(&mut self, ui: &mut Ui, original: NativeField<'_>) {
+        let grid = original.grid();
+        let (frame, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 170.0),
+            egui::Sense::click(),
+        );
+        let viewport = Rect::new(frame.left(), frame.top(), frame.width(), frame.height());
+        let Ok(projection) =
+            DisplayTransform::fit_grid(grid, viewport, ui.ctx().pixels_per_point())
+        else {
+            note(ui, "Geographic view unavailable for this grid.");
+            return;
+        };
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_label("Archived P geographic grid");
+        });
+        if response.clicked()
+            && let Some(point) = response.interact_pointer_pos()
+        {
+            self.held = projection
+                .cell_at(grid, Point::new(point.x, point.y))
+                .and_then(|(row, column)| grid.cell_center(row, column).ok());
+        }
+
+        let bounds = projection.content();
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(bounds.x, bounds.y),
+            egui::vec2(bounds.width, bounds.height),
+        );
+        let painter = ui.painter_at(frame);
+        let outline = egui::Stroke::new(1.0, paint(neutral::HAIRLINE));
+        painter.rect_filled(rect, 0.0, paint(neutral::SURFACE_1));
+        painter.rect_stroke(rect, 0.0, outline, egui::StrokeKind::Inside);
+        let (width, height) = projection.cell_size(grid);
+        for step in [egui::vec2(width, 0.0), egui::vec2(0.0, height)] {
+            let mut start = rect.min + step;
+            let mut end = if step.x > 0.0 {
+                egui::pos2(start.x, rect.bottom())
+            } else {
+                egui::pos2(rect.right(), start.y)
+            };
+            while step.length() >= 6.0
+                && start.x < rect.right() - step.x / 2.0
+                && start.y < rect.bottom() - step.y / 2.0
+            {
+                painter.line_segment([start, end], outline);
+                start += step;
+                end += step;
+            }
+        }
+        if let Some(held) = &self.held {
+            let centre = projection.project_point(held);
+            let cell = egui::Rect::from_center_size(
+                egui::pos2(centre.x, centre.y),
+                egui::vec2(width, height),
+            );
+            painter.rect_stroke(
+                cell,
+                0.0,
+                egui::Stroke::new(2.0, paint(neutral::TEXT_PRIMARY)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
 }
 
 impl Record {
@@ -408,15 +515,63 @@ impl Record {
             (ProductKind::SourceRevision, SOURCE_MAGNITUDE_SCHEMA) => Detail::Magnitude(Box::new(
                 serde_json::from_value(payload).map_err(malformed)?,
             )),
-            (ProductKind::ArrivalField, ArrivalField::SCHEMA) => Detail::Arrival(Box::new(
-                serde_json::from_value(payload).map_err(malformed)?,
-            )),
+            (ProductKind::ArrivalField, ArrivalField::SCHEMA) => {
+                let timing = payload
+                    .get("live_timing")
+                    .and_then(|timing| serde_json::from_value(timing.clone()).ok());
+                Detail::Arrival(Box::new(RecordedArrival {
+                    field: serde_json::from_value(payload).map_err(malformed)?,
+                    timing,
+                    inspection: None,
+                }))
+            }
             _ => return Err("Unsupported original event product schema.".to_owned()),
         };
         Ok(Self { envelope, detail })
     }
 
-    fn show(&self, ui: &mut Ui) {
+    fn source_reference(&self) -> Option<(String, LiveSourceTiming)> {
+        let Detail::Source(source) = &self.detail else {
+            return None;
+        };
+        let timing = source.live_timing.as_ref()?;
+        (self.envelope.lifecycle.is_current()
+            && source.lifecycle.may_drive_display()
+            && source.product_id == self.envelope.product_id.as_str()
+            && u64::from(source.revision) == self.envelope.revision.get()
+            && source.validate().is_ok())
+        .then(|| {
+            (
+                format!("{}:{}", source.product_id, source.revision),
+                timing.clone(),
+            )
+        })
+    }
+
+    fn bind_archived_p(&mut self, sources: &BTreeMap<String, LiveSourceTiming>, processing: u64) {
+        let Detail::Arrival(arrival) = &mut self.detail else {
+            return;
+        };
+        let field = &arrival.field;
+        let bound = arrival.timing.as_ref().is_some_and(|timing| {
+            sources.get(&field.source_revision_id) == Some(timing)
+                && timing.published_monotonic.nanos() <= processing
+                && processing < timing.expiry_monotonic.nanos()
+        });
+        let eligible = field.phase == Phase::P
+            && self.envelope.lifecycle.is_current()
+            && field.schema_version == ArrivalField::SCHEMA
+            && field.product_id == self.envelope.product_id.as_str()
+            && field.validate().is_ok()
+            && bound
+            && self.envelope.lineage.iter().any(|reference| {
+                reference.kind == LineageKind::Product
+                    && reference.id.as_str() == field.source_revision_id
+            });
+        arrival.inspection = eligible.then(ArchivedPInspection::default);
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
         let label = match &self.detail {
             Detail::Hypothesis => Cow::Borrowed("Event hypothesis"),
             Detail::Source(_) => Cow::Borrowed("Source"),
@@ -424,9 +579,9 @@ impl Record {
                 "Local magnitude · {}",
                 magnitude_label(&magnitude.estimate)
             )),
-            Detail::Arrival(arrival) => match arrival.phase {
-                eew_products::arrival::Phase::P => Cow::Borrowed("P arrival field"),
-                eew_products::arrival::Phase::S => Cow::Borrowed("S arrival field"),
+            Detail::Arrival(arrival) => match arrival.field.phase {
+                Phase::P => Cow::Borrowed("P arrival field"),
+                Phase::S => Cow::Borrowed("S arrival field"),
             },
         };
         let envelope = &self.envelope;
@@ -445,7 +600,7 @@ impl Record {
             if let Some(reason) = &envelope.status_reason {
                 stacked_field(ui, "Original disposition", reason);
             }
-            match &self.detail {
+            match &mut self.detail {
                 Detail::Hypothesis => {}
                 Detail::Source(source) => SourceDetails::from(source.as_ref()).show(ui),
                 Detail::Magnitude(magnitude) => {
@@ -461,16 +616,28 @@ impl Record {
                     }
                 }
                 Detail::Arrival(arrival) => {
-                    stacked_field(ui, "Original source revision", &arrival.source_revision_id);
-                    field(ui, "Grid", &arrival.grid.grid_id);
-                    field(ui, "Velocity model", &arrival.velocity_model_id);
+                    stacked_field(
+                        ui,
+                        "Original source revision",
+                        &arrival.field.source_revision_id,
+                    );
+                    field(ui, "Grid", &arrival.field.grid.grid_id);
+                    field(ui, "Velocity model", &arrival.field.velocity_model_id);
+                    if let Some(inspection) = &mut arrival.inspection {
+                        inspection.show(ui, &arrival.field);
+                    } else if arrival.field.phase == Phase::P && envelope.lifecycle.is_current() {
+                        note(
+                            ui,
+                            "Archived geographic inspection unavailable for this cut.",
+                        );
+                    }
                 }
             }
         });
     }
 }
 
-fn show_cut(ui: &mut Ui, cut: &Cut) {
+fn show_cut(ui: &mut Ui, cut: &mut Cut) {
     ui.separator();
     ui.heading(format!(
         "{} · journal ordinal {}",
@@ -488,9 +655,11 @@ fn show_cut(ui: &mut Ui, cut: &Cut) {
     if cut.products.is_empty() {
         note(ui, "This recorded cut contains no product envelopes.");
     }
-    for product in &cut.products {
-        product.show(ui);
-    }
+    ui.push_id((cut.result_sha, cut.finalization_sha, cut.ordinal), |ui| {
+        for product in &mut cut.products {
+            product.show(ui);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -559,5 +728,124 @@ mod tests {
             refusal(message, b""),
             "regional journal terminal SHA-256 mismatch"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the retained sealed run, native inspector receipt and local eewd binary"]
+    async fn sealed_archive_p_geography_uses_the_exact_recorded_cut()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sha2::{Digest, Sha256};
+
+        let run = PathBuf::from(std::env::var_os("EEW_SEALED_ARCHIVE_P_RUN").ok_or("sealed run")?);
+        let receipt = std::env::var_os("EEW_SEALED_ARCHIVE_P_RECEIPT").ok_or("native receipt")?;
+        let daemon =
+            PathBuf::from(std::env::var_os("EEW_SEALED_ARCHIVE_P_EEWD").ok_or("eewd binary")?);
+        let receipt: Value = serde_json::from_slice(&std::fs::read(receipt)?)?;
+        let pinned = &receipt["original_files"];
+        let segment = "regional-source.journal/segment-00000000.jsonl";
+        let bytes = std::fs::read(run.join(segment))?;
+        assert_eq!(pinned[segment], format!("{:x}", Sha256::digest(&bytes)));
+        let query_for = |disposition: &str| -> Result<Query, Box<dyn std::error::Error>> {
+            let observed = &receipt["observations"][disposition];
+            Ok(Query {
+                result: run.join("result.json"),
+                result_sha: Sha256Hex::parse(pinned["result.json"].as_str().ok_or("result pin")?)?,
+                finalization_sha: Sha256Hex::parse(
+                    pinned["regional-source.journal/finalization.jsonl"]
+                        .as_str()
+                        .ok_or("source seal pin")?,
+                )?,
+                processing: observed["processing_ns"]
+                    .as_u64()
+                    .ok_or("processing clock")?,
+                ordinal: Some(observed["ordinal"].as_u64().ok_or("journal ordinal")?),
+            })
+        };
+
+        let active = query_for("active")?;
+        let raw: Value = serde_json::from_slice(
+            bytes
+                .split(|byte| *byte == b'\n')
+                .nth(usize::try_from(active.ordinal.ok_or("active ordinal")?)?)
+                .ok_or("original row")?,
+        )?;
+        let original = raw["products"]
+            .as_array()
+            .and_then(|products| products.iter().find(|p| p["payload"]["phase"] == "P"))
+            .ok_or("original P envelope")?;
+        let mut cut = tokio::time::timeout(READ_DEADLINE, inspect_with(&daemon, &active)).await??;
+        assert_eq!(cut.ordinal, active.ordinal.ok_or("selected ordinal")?);
+        let sources = cut
+            .products
+            .iter()
+            .filter_map(Record::source_reference)
+            .collect::<BTreeMap<_, _>>();
+        let record = cut
+            .products
+            .iter_mut()
+            .find(|record| {
+                original["product_id"].as_str() == Some(record.envelope.product_id.as_str())
+            })
+            .ok_or("bound original P envelope")?;
+        assert_eq!(
+            original["revision"].as_u64(),
+            Some(record.envelope.revision.get())
+        );
+        let Detail::Arrival(arrival) = &mut record.detail else {
+            return Err("expected original P arrival".into());
+        };
+        let inspection = arrival.inspection.as_mut().ok_or("P geography admission")?;
+        inspection.held = Some(arrival.field.grid.cell_center(0, 0)?);
+        let rendered = crate::a11y::tree_of(|ui| inspection.show(ui, &arrival.field));
+        let text = rendered
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let raw_body = &original["payload"];
+        let cell = |surface: &str| raw_body[surface][0].as_f64().ok_or("original cell value");
+        let expected = format!(
+            "{:.6} / {:.6} / {:.6} s; original field epoch",
+            cell("earliest_s")?,
+            cell("nominal_s")?,
+            cell("latest_s")?
+        );
+        for value in [
+            "Archived P geographic grid",
+            "r000c000 · index 0 · held",
+            raw_body["source_revision_id"]
+                .as_str()
+                .ok_or("original source reference")?,
+            &expected,
+        ] {
+            assert!(text.contains(value), "{value}: {text}");
+        }
+        record.envelope.lineage.clear();
+        record.bind_archived_p(&sources, active.processing);
+        assert!(matches!(&record.detail, Detail::Arrival(arrival) if arrival.inspection.is_none()));
+
+        let mut ambiguous = query_for("active")?;
+        ambiguous.ordinal = None;
+        assert!(
+            tokio::time::timeout(READ_DEADLINE, inspect_with(&daemon, &ambiguous))
+                .await?
+                .is_err()
+        );
+        let cancelled = query_for("cancelled")?;
+        let cut = tokio::time::timeout(READ_DEADLINE, inspect_with(&daemon, &cancelled)).await??;
+        let record = cut
+            .products
+            .iter()
+            .find(|record| {
+                original["product_id"].as_str() == Some(record.envelope.product_id.as_str())
+            })
+            .ok_or("original cancelled P envelope")?;
+        assert_eq!(
+            record.envelope.lifecycle,
+            eew_protocol::Lifecycle::Cancelled
+        );
+        assert!(matches!(&record.detail, Detail::Arrival(arrival) if arrival.inspection.is_none()));
+        Ok(())
     }
 }
