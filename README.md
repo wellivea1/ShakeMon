@@ -32,7 +32,7 @@ cargo run -p eewd -- --serve
 cargo run -p eew-console
 ```
 
-Choose **Use map + alert now**. The card identifies the bundled scenario as **Authored demo**. **No active alert** describes the local decision state at the displayed time. **Alert status unavailable** means the console cannot present a current decision. Closing the console leaves the service running. [Getting started](guide/getting-started.md)
+Choose **Use map + alert now**. The card identifies the bundled scenario as **Authored demo**. **Policy unavailable** means the current view has no applicable site assessment. **Alert status unavailable** means the console cannot present a current decision state. Closing the console leaves the service running. [Getting started](guide/getting-started.md)
 
 <a id="dataflow-and-timing"></a>
 <a id="built-for-inspection"></a>

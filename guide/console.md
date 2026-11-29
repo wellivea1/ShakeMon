@@ -11,7 +11,9 @@ The personal view is a map and one card at the lower left. Read the source line 
 
 | What the card shows | How to read it |
 | --- | --- |
-| **No active alert** | The current local view has no active decision to show. This can also occur in a demo or a run without a warning policy. It gives no assurance about shaking at your location. |
+| **Insufficient input** | The monitored live routes have no current verified waveform receipts. |
+| **Policy unavailable** | The current view has no applicable site assessment. Check the reason below the headline. |
+| **Site evaluated below threshold** | A recorded development policy evaluated the selected site and stayed below its issue threshold at the displayed replay time. |
 | **Local decision preview** or a decision record with a revision | The service supplied a development presentation or an admitted decision record. Check the state and revision in Details. A cancellation or expiry ends that decision. A recorded expiry uses the producer's clock. |
 | **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
 | **Display test · local example** | You chose **Details → Preview alert card**. **End test** closes the example. The current card remains visible. |
@@ -30,7 +32,7 @@ For a regional live-shadow channel, **Waveforms** requests the recent window on 
 
 ## Network monitor
 
-The analysis **Map** opens with linked station traces. They sit beside a wide map and below a narrower one. When only station observations are available, the dock shows the readings. Use **Events** to open a published field for a particular source revision. The inspector identifies which product and native cell you are reading. **Products** and **Lineage** expose revisions, parents and model identities. **Map + alert** returns directly to the quiet map.
+The analysis **Map** opens with linked station traces. They sit beside a wide map and below a narrower one. When only station observations are available, the dock shows the readings. Use **Events** to open a published field for a particular source revision. The inspector identifies which product and native cell you are reading. **Products** and **Lineage** expose revisions, parents and model identities. **Map + alert** returns directly to the watch map.
 
 <a id="inspect-the-map-without-changing-the-science"></a>
 
