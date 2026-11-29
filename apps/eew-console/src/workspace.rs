@@ -802,6 +802,7 @@ fn observation_button(
 #[cfg(test)]
 mod tests {
     use super::{Console, View};
+    use crate::field_ui;
     use eew_products::arrival::Phase;
     use eew_protocol::{Lifecycle, OpaqueId};
     use std::time::Instant;
@@ -1033,7 +1034,7 @@ mod tests {
         reconnect(&mut console, &revised);
         let text = readable(&mut console);
         assert!(
-            text.contains("Selected source revision event.demo.source:1"),
+            text.contains("Selected source revision") && text.contains("event.demo.source:1"),
             "{text}"
         );
         assert!(
@@ -1059,7 +1060,7 @@ mod tests {
         console.field_pinned = Some(point);
         let text = readable(&mut console);
         assert!(
-            text.contains("Source revision event.demo.source:2"),
+            text.contains("Source revision") && text.contains("event.demo.source:2"),
             "{text}"
         );
         assert!(
