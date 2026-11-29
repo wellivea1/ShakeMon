@@ -818,7 +818,20 @@ impl Console {
 impl Console {
     /// The surface the field is painting, for the legend and identity chip.
     const fn surface(&self) -> Surface {
-        Surface::Field(self.measure)
+        if self.operator.intensity {
+            Surface::Intensity
+        } else {
+            Surface::Field(self.measure)
+        }
+    }
+
+    fn displayed_grid(&self) -> Option<&eew_products::grid::Grid> {
+        if self.operator.intensity {
+            self.map_intensity()
+                .map(|field| &field.input_prediction.config.grid)
+        } else {
+            self.projected.inspection_grid(self.measure)
+        }
     }
 
     /// Replay position, or zero while the backend has not said.
@@ -931,12 +944,11 @@ impl Console {
     }
 
     fn sync_pinned_to_camera(&mut self) {
-        let Some(cell) = self.pinned.as_mut() else {
+        let Some(mut cell) = self.pinned.take() else {
             return;
         };
         let point = self
-            .projected
-            .inspection_grid(self.measure)
+            .displayed_grid()
             .filter(|grid| **grid == cell.grid)
             .and_then(|grid| grid.cell_center(cell.row, cell.column).ok())
             .zip(scene::map_projection(
@@ -946,8 +958,7 @@ impl Console {
             .map(|(center, projection)| projection.project_point(&center));
         if let Some(point) = point {
             cell.point = point;
-        } else {
-            self.pinned = None;
+            self.pinned = Some(cell);
         }
     }
 
@@ -2425,7 +2436,7 @@ impl Console {
             // cell the reader did not choose. Armed site capture is kept
             // until an eligible click or explicit cancellation.
             self.pinned = projection
-                .zip(self.projected.inspection_grid(self.measure))
+                .zip(self.displayed_grid())
                 .and_then(|(projection, grid)| {
                     projection
                         .cell_at(grid, point)

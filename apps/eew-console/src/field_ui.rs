@@ -370,12 +370,23 @@ pub(crate) fn inspector(
         unavailable(ui, projected, selection);
         return;
     };
-    field(ui, "Track", &original.label());
-    field(ui, "Native grid", &original.grid().grid_id);
     note(
         ui,
         "This inspects the selected original field. The painted surface keeps its own track and scale.",
     );
+    inspect_native_field(ui, original, point, clock, projected.is_live_shadow(), held);
+}
+
+pub(crate) fn inspect_native_field(
+    ui: &mut egui::Ui,
+    original: NativeField<'_>,
+    point: Option<&GeoPoint>,
+    clock: Option<f64>,
+    live: bool,
+    held: bool,
+) {
+    field(ui, "Track", &original.label());
+    field(ui, "Native grid", &original.grid().grid_id);
     let Some(point) = point else {
         note(ui, "Hover the map, or click to hold a geographic location.");
         return;
@@ -407,7 +418,6 @@ pub(crate) fn inspector(
             centre.longitude_deg()
         ),
     );
-    let live = projected.is_live_shadow();
     let clock = if live {
         None
     } else {

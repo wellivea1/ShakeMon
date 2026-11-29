@@ -1798,8 +1798,27 @@ impl Projected {
         self.arrival_fields.iter().collect()
     }
 
-    pub(crate) fn has_arrival_phase(&self, phase: eew_products::arrival::Phase) -> bool {
-        self.arrival_fields.iter().any(|field| field.phase == phase)
+    pub(crate) fn map_arrival_fields(&self) -> impl Iterator<Item = &ArrivalField> {
+        let source_reference = self.map_source.as_deref().and_then(|id| {
+            self.source_revisions
+                .iter()
+                .filter(|source| source.product_id == id && source.lifecycle.may_drive_display())
+                .map(|source| source.revision)
+                .chain(
+                    self.source_estimates
+                        .iter()
+                        .filter(|source| {
+                            source.product_id == id && source.lifecycle.may_drive_display()
+                        })
+                        .map(|source| source.revision),
+                )
+                .max()
+                .map(|revision| format!("{id}:{revision}"))
+        });
+        self.arrival_fields.iter().filter(move |field| {
+            self.map_source.is_none()
+                || source_reference.as_deref() == Some(field.source_revision_id.as_str())
+        })
     }
 
     /// Ground-motion products, in product order.
@@ -3838,6 +3857,7 @@ mod tests {
         )?));
         let mut all = fields.to_vec();
         all.push(direct);
+        check_displayed_source_intensity(&all)?;
         check_nominal_site_reader(&all, &site)?;
         let original = all.clone();
         let projected = Projected::from_envelopes(&all);
@@ -3989,6 +4009,97 @@ mod tests {
             all, original,
             "inspection must not rewrite backend payloads"
         );
+        Ok(())
+    }
+
+    fn check_displayed_source_intensity(
+        envelopes: &[ProductEnvelope],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use eew_protocol::{BackendMode, ClockRunState, ClockState, Rate};
+        use eew_viz::{layout::Rect, ramp::Measure};
+
+        let root = tempfile::tempdir()?;
+        let mut console = crate::Console::new(
+            &egui::Context::default(),
+            root.path().join("mmi.sock").to_string_lossy().into_owned(),
+            false,
+        );
+        let at = ProtocolTimestamp::parse("2026-08-20T00:00:03Z")?;
+        let mut clock = ClockState {
+            state: ClockRunState::Paused,
+            observed_at_utc: at,
+            data_time_utc: Some(at),
+            replay_position_ns: Some(3_000_000_000),
+            clock_uncertainty_ns: 0,
+            rate: Rate::ORIGINAL,
+        };
+        console.backend = std::sync::Arc::new(crate::client::BackendView {
+            mode: Some(BackendMode::ArchiveReplay),
+            connection: crate::client::Connection::Compatible,
+            clock: Some(clock),
+            ..Default::default()
+        });
+        console.projected = Projected::from_envelopes(envelopes);
+        console.view = crate::View::Map;
+        console.tab = crate::SideTab::Inspect;
+        let inspector_text = |console: &mut crate::Console| {
+            crate::a11y::tree_of(|ui| console.inspector_panel(ui))
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert!(console.projected.map_prefers_direct());
+        assert_eq!(
+            console.displayed_grid().ok_or("direct grid")?.grid_id,
+            "independent-native-grid"
+        );
+        assert!(inspector_text(&mut console).contains("Support radius"));
+        let source = console
+            .projected
+            .map_prediction(Measure::Pga)
+            .ok_or("source prediction")?;
+        console.projected.map_source = Some(source.source.product_id.clone());
+        let selected_source_text = inspector_text(&mut console);
+        assert!(!selected_source_text.contains("Support radius"));
+        assert!(!selected_source_text.contains("Larger of the two horizontal"));
+
+        console.projected.map_source = None;
+        console.operator.intensity = true;
+        let intensity = console.map_intensity().ok_or("current MMI")?;
+        let grid = intensity.input_prediction.config.grid.clone();
+        let estimate = intensity.cells[0]
+            .estimate
+            .as_ref()
+            .ok_or("MMI cell")?
+            .value;
+        assert_eq!(console.displayed_grid(), Some(&grid));
+        assert!(matches!(
+            console.surface(),
+            eew_viz::legend::Surface::Intensity
+        ));
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        console.ensure_map_camera(viewport, 1.0);
+        let transform =
+            crate::scene::map_projection(&console.projected, console.map_camera.as_ref())
+                .ok_or("map transform")?;
+        console.choose_map_point(transform.project_point(&grid.cell_center(0, 0)?));
+        let held = console.pinned.as_ref().ok_or("MMI pin")?;
+        assert_eq!((&held.grid, held.row, held.column), (&grid, 0, 0));
+        let shown = inspector_text(&mut console);
+        assert!(
+            shown.contains("Displayed source intensity") && shown.contains("Prediction parent")
+        );
+        assert!(shown.contains(&format!("{estimate:.3} MMI")));
+
+        clock.replay_position_ns = Some(10_000_000_000);
+        std::sync::Arc::make_mut(&mut console.backend).clock = Some(clock);
+        console.sync_pinned_to_camera();
+        assert!(console.pinned.is_none() && console.displayed_grid().is_none());
+        let expired = inspector_text(&mut console);
+        assert!(expired.contains("No current source MMI field is displayed."));
+        assert!(!expired.contains("Support radius"));
         Ok(())
     }
 

@@ -97,7 +97,7 @@ impl Console {
             .show(ctx, |ui| self.inspector_panel(ui));
     }
 
-    fn inspector_panel(&mut self, ui: &mut Ui) {
+    pub(super) fn inspector_panel(&mut self, ui: &mut Ui) {
         let stations = self.view == View::Stations;
         ui.add_space(3.0);
         ui.heading(if stations {
@@ -375,7 +375,12 @@ impl Console {
         ]
         .map(|(layer, phase, label)| {
             (
-                replay_time && self.layers.is_on(layer) && self.projected.has_arrival_phase(phase),
+                replay_time
+                    && self.layers.is_on(layer)
+                    && self
+                        .projected
+                        .map_arrival_fields()
+                        .any(|field| field.phase == phase),
                 phase,
                 label,
             )
@@ -651,6 +656,35 @@ impl Console {
             );
             return;
         }
+        if self.operator.intensity {
+            section(ui, "Displayed source intensity");
+            if self.pinned.is_some() && ui.button("Release cell").clicked() {
+                self.pinned = None;
+            }
+            if let Some(field) = self.map_intensity() {
+                let point = self
+                    .pinned
+                    .as_ref()
+                    .map(|cell| cell.point)
+                    .or(self.hovered)
+                    .zip(scene::map_projection(
+                        &self.projected,
+                        self.map_camera.as_ref(),
+                    ))
+                    .and_then(|(point, projection)| field_ui::geographic_focus(&projection, point));
+                field_ui::inspect_native_field(
+                    ui,
+                    field_ui::NativeField::Intensity(field),
+                    point.as_ref(),
+                    self.backend.position_s(),
+                    self.projected.is_live_shadow(),
+                    self.pinned.is_some(),
+                );
+            } else {
+                theme::note(ui, "No current source MMI field is displayed.");
+            }
+            return;
+        }
         if let Some(inspection) = self.inspection() {
             if self.pinned.is_some() && ui.button("Release cell").clicked() {
                 self.pinned = None;
@@ -693,7 +727,10 @@ impl Console {
                             / f64::from(grid.columns())
                     ),
                 );
-                if let Some(frame) = self.projected.direct_nowcast(self.measure) {
+                if kind == eew_products::ground_motion::ProductKind::DirectObservedNowcast
+                    && let Some(frame) = self.projected.direct_nowcast(self.measure)
+                    && frame.product_id == id
+                {
                     theme::field(
                         ui,
                         "Support radius",
