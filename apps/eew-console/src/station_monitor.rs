@@ -22,6 +22,20 @@ pub(crate) fn receipt_age(
     channel: &Channel,
     now: Instant,
 ) -> Option<Duration> {
+    receipt_age_at(
+        backend,
+        station,
+        channel,
+        backend.publication_monotonic_at(now)?,
+    )
+}
+
+fn receipt_age_at(
+    backend: &BackendView,
+    station: &Station,
+    channel: &Channel,
+    monotonic_nanos: u64,
+) -> Option<Duration> {
     if !backend.connection.is_current()
         || station.health.transport_link != LinkState::Connected
         || station.health.finished
@@ -32,8 +46,7 @@ pub(crate) fn receipt_age(
     {
         return None;
     }
-    backend
-        .publication_monotonic_at(now)?
+    monotonic_nanos
         .checked_sub(channel.receipt_monotonic.nanos())
         .map(Duration::from_nanos)
 }
@@ -170,6 +183,7 @@ pub(crate) fn show(
 ) -> Option<String> {
     ui.heading("Regional station monitor");
     ui.label("Receipt age since verified transport input · host clock unqualified");
+    let monotonic = backend.station_roster_monotonic_at(now);
     let mut selected = None;
     egui::Grid::new("regional-station-monitor")
         .striped(true)
@@ -186,7 +200,8 @@ pub(crate) fn show(
             ui.end_row();
             for station in &monitor.stations {
                 let latest = latest_channel(station);
-                let age = latest.and_then(|channel| receipt_age(backend, station, channel, now));
+                let age = latest
+                    .and_then(|channel| receipt_age_at(backend, station, channel, monotonic?));
                 let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
                 let state = input_state(backend, station, latest.is_some(), age, lease);
                 let identity = format!("{}.{}", station.network, station.station);
@@ -204,8 +219,12 @@ pub(crate) fn show(
                             .iter()
                             .find(|channel| channel.canonical_source == lane.canonical_source)
                             .and_then(|channel| {
-                                let remaining =
-                                    current_receipt_remaining(backend, station, channel, now)?;
+                                let monotonic = monotonic?;
+                                let channel_age =
+                                    receipt_age_at(backend, station, channel, monotonic)?;
+                                let remaining = lease
+                                    .checked_sub(channel_age)
+                                    .filter(|delay| !delay.is_zero())?;
                                 let frame = lane.last_completed.as_ref()?;
                                 if !frame.matches_channel(channel)
                                     || frame.detector_input_completed_monotonic
@@ -213,9 +232,7 @@ pub(crate) fn show(
                                 {
                                     return None;
                                 }
-                                let age = backend
-                                    .publication_monotonic_at(now)?
-                                    .checked_sub(frame.receipt_monotonic.nanos())?;
+                                let age = monotonic.checked_sub(frame.receipt_monotonic.nanos())?;
                                 Some((frame, remaining, Duration::from_nanos(age)))
                             });
                         if let Some((frame, remaining, window_age)) = current {
@@ -758,6 +775,59 @@ mod tests {
         let readable = labels(&mixed, now);
         assert!(!readable.contains("count window"), "{readable}");
         assert!(!readable.contains("0/100 offered"), "{readable}");
+    }
+
+    #[test]
+    fn delayed_peer_cut_cannot_restore_an_unchanged_stale_station() {
+        let first = Instant::now();
+        let now = first + Duration::from_secs(6);
+        let seconds = |whole| MonotonicTimestamp::from_nanos(whole * 1_000_000_000);
+        let mut backend = BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: Connection::Compatible,
+            ..Default::default()
+        };
+        let mut affected = station("XB", "route.a");
+        affected.health.channels[0].receipt_monotonic = seconds(1);
+        affected.health.observed.monotonic = seconds(1);
+        let mut peer = station("XF", "route.b");
+        peer.health.channels[0].receipt_monotonic = seconds(1);
+        peer.health.observed.monotonic = seconds(1);
+        let mut monitor = Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![affected, peer],
+        };
+        let labels = |backend: &BackendView, monitor: &Monitor| {
+            let tree = crate::a11y::tree_of(|ui| {
+                assert_eq!(show(ui, backend, monitor, &Projected::default(), now), None);
+            });
+            tree.nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        monitor.validate().unwrap();
+        backend.record_publication(seconds(2), first);
+        let old = labels(&backend, &monitor);
+        assert_eq!(old.matches("Stale").count(), 2, "{old}");
+        assert_eq!(old.matches("7.0 s").count(), 2, "{old}");
+
+        monitor.stations[1].health.channels[0].receipt_monotonic = seconds(4);
+        monitor.stations[1].health.observed.monotonic = seconds(4);
+        monitor.validate().unwrap();
+        backend.record_publication(seconds(4), now);
+        let monotonic = backend.station_roster_monotonic_at(now).unwrap();
+        let age = |station: &Station| {
+            receipt_age_at(&backend, station, &station.health.channels[0], monotonic)
+        };
+        assert_eq!(age(&monitor.stations[0]), Some(Duration::from_secs(7)));
+        assert_eq!(age(&monitor.stations[1]), Some(Duration::from_secs(4)));
+        let current = labels(&backend, &monitor);
+        for text in ["Stale", "7.0 s", "Receiving", "4.0 s"] {
+            assert_eq!(current.matches(text).count(), 1, "{current}");
+        }
     }
 
     #[test]

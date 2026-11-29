@@ -230,6 +230,8 @@ pub struct BackendView {
     pub latest_message_transit: Option<MessageTransitTiming>,
     pub latest_publication_monotonic: Option<eew_domain::MonotonicTimestamp>,
     pub(crate) site_publication_clock: Option<SitePublicationClock>,
+    /// A same-service, same-epoch lower bound used by the regional station roster.
+    pub(crate) station_roster_clock_floor: Option<(u64, Instant)>,
     /// Local monotonic receipt of the last applied snapshot or delta.
     pub publication_received_at: Instant,
 }
@@ -258,6 +260,7 @@ impl Default for BackendView {
             latest_message_transit: None,
             latest_publication_monotonic: None,
             site_publication_clock: None,
+            station_roster_clock_floor: None,
             publication_received_at: Instant::now(),
         }
     }
@@ -366,14 +369,41 @@ impl BackendView {
     /// Estimate elapsed display time in the backend's publication domain.
     /// Used for local lease expiry, without qualifying the host's UTC clock.
     pub(crate) fn publication_monotonic_at(&self, now: Instant) -> Option<u64> {
-        let elapsed = u64::try_from(
-            now.checked_duration_since(self.publication_received_at)?
-                .as_nanos(),
+        Self::advance_publication_time(
+            self.latest_publication_monotonic?.nanos(),
+            self.publication_received_at,
+            now,
         )
-        .ok()?;
-        self.latest_publication_monotonic?
-            .nanos()
-            .checked_add(elapsed)
+    }
+
+    fn advance_publication_time(nanos: u64, received_at: Instant, now: Instant) -> Option<u64> {
+        let elapsed = u64::try_from(now.checked_duration_since(received_at)?.as_nanos()).ok()?;
+        nanos.checked_add(elapsed)
+    }
+
+    pub(crate) fn station_roster_monotonic_at(&self, now: Instant) -> Option<u64> {
+        let latest = self.publication_monotonic_at(now)?;
+        let floor = self
+            .station_roster_clock_floor
+            .and_then(|(nanos, received)| Self::advance_publication_time(nanos, received, now));
+        Some(floor.map_or(latest, |floor| latest.max(floor)))
+    }
+
+    pub(crate) fn record_publication(
+        &mut self,
+        published: eew_domain::MonotonicTimestamp,
+        received_at: Instant,
+    ) {
+        self.latest_publication_monotonic = Some(published);
+        self.publication_received_at = received_at;
+        if self.mode == Some(BackendMode::LiveShadow) {
+            // A late peer update can advance the cut without advancing this lower bound.
+            self.station_roster_clock_floor = self
+                .station_roster_monotonic_at(received_at)
+                .map(|nanos| (nanos, received_at));
+        } else {
+            self.station_roster_clock_floor = None;
+        }
     }
 
     pub(crate) fn site_publication_time_at(
@@ -1335,6 +1365,7 @@ fn apply_message_with_site_hello(
                     if view.stream_epoch.as_deref() != Some(epoch.as_str()) {
                         view.replay_generation = view.replay_generation.wrapping_add(1);
                         view.site_publication_clock = None;
+                        view.station_roster_clock_floor = None;
                     }
                     if mode == BackendMode::LiveShadow {
                         view.observe_site_publication(
@@ -1353,8 +1384,7 @@ fn apply_message_with_site_hello(
                     view.live_waveform_support_advertised = live_waveform_support_advertised;
                     view.replay_open_supported = replay_open_supported;
                     view.stream_epoch = Some(epoch);
-                    view.latest_publication_monotonic = Some(backend_publication.at_monotonic);
-                    view.publication_received_at = received_at;
+                    view.record_publication(backend_publication.at_monotonic, received_at);
                 },
             );
         }
@@ -1393,9 +1423,7 @@ fn apply_message_with_site_hello(
                                 received_utc,
                                 None,
                             );
-                            view.latest_publication_monotonic =
-                                Some(backend_publication.at_monotonic);
-                            view.publication_received_at = received_at;
+                            view.record_publication(backend_publication.at_monotonic, received_at);
                         },
                     );
                 }
@@ -1597,6 +1625,9 @@ fn publish(
         view.sequence = reducer.applied_sequence().get();
     }
     view.clock = reducer.clock();
+    if view.service_instance_id.as_deref() != Some(service_instance_id.as_str()) {
+        view.station_roster_clock_floor = None;
+    }
     view.service_instance_id = Some(service_instance_id.as_str().to_owned());
     adjust(view);
     if let Some(transit) = transit {
