@@ -7,10 +7,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use eew_backend::source::live::Publisher;
+use eew_backend::{
+    lifecycle::{BackendLifecycle, BackendLifecycleSettings},
+    source::live::Publisher,
+};
 use eew_core::{
-    EventBirth, EventLifecycleCommand, EventLifecycleLimits, EventLifecycleOwner, ManualClock,
-    RELEASE_STAGE_ID,
+    EventBirth, EventLifecycleCommand, EventLifecycleLimits, EventLifecycleOwner,
+    EventLifecycleProducer, EventLifecycleRecord, ManualClock, RELEASE_STAGE_ID,
 };
 use eew_domain::{ContentHash, DurationNanos, EvidenceClass, ServerReceiptTimestamp};
 use eew_products::{
@@ -54,31 +57,38 @@ fn original_config() -> Value {
     })
 }
 
-fn native_parents(
-    label: &str,
-    latitude: f64,
-    source: &eew_backend::source::live::Summary,
-    started: ClockReading,
-    published: ClockReading,
-) -> Result<Vec<ProductEnvelope>> {
-    let cfg = &source.config.source.fitting;
-    let point = GeoPoint::new(latitude, -118.0, 10.0)?;
-    let deadline = 20_000_000_000_u64;
+fn authored_birth(label: &str) -> Result<EventLifecycleCommand> {
+    Ok(EventLifecycleCommand::Birth(EventBirth {
+        evidence_refs: vec![ContentHash::from_hex(&hash(label.as_bytes()))?],
+        lease: DurationNanos::from_nanos(10_000_000_000),
+    }))
+}
+
+fn independent_event(label: &str, clock: &dyn Clock) -> Result<EventLifecycleRecord> {
     let mut owner = EventLifecycleOwner::new(
         ContentHash::from_hex(&hash(label.as_bytes()))?,
         ContentHash::from_hex(&hash(b"authored-conditional-clock"))?,
         EvidenceClass::ComponentOnly,
         EventLifecycleLimits::new(2, 4, 4)?,
     );
-    let clock = ManualClock::new(published.utc, published.monotonic);
-    let records = owner.apply(
-        EventLifecycleCommand::Birth(EventBirth {
-            evidence_refs: vec![ContentHash::from_hex(&hash(b"authored-assignment"))?],
-            lease: DurationNanos::from_nanos(deadline - published.monotonic.nanos()),
-        }),
-        &clock,
-    )?;
-    let event = &records[0];
+    owner
+        .apply(authored_birth(label)?, clock)?
+        .into_iter()
+        .next()
+        .context("authored event birth")
+}
+
+fn native_parents(
+    label: &str,
+    latitude: f64,
+    source: &eew_backend::source::live::Summary,
+    started: ClockReading,
+    published: ClockReading,
+    event: &EventLifecycleRecord,
+) -> Result<Vec<ProductEnvelope>> {
+    let cfg = &source.config.source.fitting;
+    let point = GeoPoint::new(latitude, -118.0, 10.0)?;
+    let deadline = event.expires_at_monotonic.nanos();
     let stem = format!(
         "event.{}.{}",
         event.identity.event_id.authority_sha256.to_hex(),
@@ -192,8 +202,22 @@ fn original_source_event_match_refuses_foreign_revisions_and_assignments() -> Re
         start.utc.utc(),
     )?;
     manual.advance(DurationNanos::from_nanos(10_000_000_000))?;
-    let a = native_parents("a", 34.0, &publisher.summary, start, manual.now()?)?;
-    let b = native_parents("b", 33.99, &publisher.summary, start, manual.now()?)?;
+    let a = native_parents(
+        "a",
+        34.0,
+        &publisher.summary,
+        start,
+        manual.now()?,
+        &independent_event("a", &manual)?,
+    )?;
+    let b = native_parents(
+        "b",
+        33.99,
+        &publisher.summary,
+        start,
+        manual.now()?,
+        &independent_event("b", &manual)?,
+    )?;
     let [original, hypothesis, ..] = a.as_slice() else {
         anyhow::bail!("missing authored source event");
     };
@@ -502,10 +526,66 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
         }
     })
     .await??;
+    let event_root = path.join("events");
+    let mut event_ledger = BackendLifecycle::open_or_create(
+        &event_root,
+        BackendLifecycleSettings {
+            evidence_class: EvidenceClass::ComponentOnly,
+            producer: EventLifecycleProducer {
+                software_sha256: crate::current_binary_hash()?,
+                configuration_sha256: ContentHash::from_hex(
+                    &publisher.summary.configuration_sha256,
+                )?,
+            },
+            max_events: 2,
+            max_evidence_refs: 4,
+            max_lineage_refs: 4,
+            max_commits: 16,
+            max_storage_bytes: 4 * 1024 * 1024,
+        },
+        ContentHash::from_hex(&hash(b"authored-source-events"))?,
+        ContentHash::from_hex(&hash(b"authored-conditional-clock"))?,
+        manual.clone(),
+    )?;
+    let event_registration = hash(&fs::read(event_root.join("registration.json"))?);
     manual.advance(DurationNanos::from_nanos(10_000_000_000))?;
     let published = manual.now()?;
-    let original_a = native_parents("a", 34.0, &publisher.summary, started, published)?;
-    let original_b = native_parents("b", 33.99, &publisher.summary, started, published)?;
+    let mut events = Vec::new();
+    for label in ["a", "b"] {
+        event_ledger.submit(authored_birth(label)?)?;
+        let record = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(receipt) = event_ledger.poll()? {
+                    break receipt
+                        .revisions
+                        .into_iter()
+                        .next()
+                        .context("registered event birth");
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await??;
+        events.push(record);
+    }
+    let event_head = event_ledger.head();
+    event_ledger.close().await?;
+    let original_a = native_parents(
+        "a",
+        34.0,
+        &publisher.summary,
+        started,
+        published,
+        &events[0],
+    )?;
+    let original_b = native_parents(
+        "b",
+        33.99,
+        &publisher.summary,
+        started,
+        published,
+        &events[1],
+    )?;
     let mut current = BTreeMap::new();
     for (original, expected) in [(&original_a, 2), (&original_b, 4)] {
         source_prediction::offer(&forecasts.dispatch, original, true);
@@ -658,6 +738,64 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
             .all(|record| record.state.is_terminal())
     );
     drop(retained);
+    let verified = process(Path::new(&receiver))
+        .args(["--json", "decision", "verify-events", "--root"])
+        .arg(directory.join("decisions"))
+        .args([
+            "--registration-sha256",
+            &final_view.registration_sha256.to_hex(),
+            "--acknowledged-sequence",
+            &final_view.acknowledged_head.sequence.to_string(),
+            "--acknowledged-commit-sha256",
+            &final_view.acknowledged_head.commit_sha256.to_hex(),
+            "--event-root",
+        ])
+        .arg(&event_root)
+        .args([
+            "--event-registration-sha256",
+            &event_registration,
+            "--event-acknowledged-sequence",
+            &event_head.sequence.to_string(),
+            "--event-acknowledged-commit-sha256",
+            &event_head.commit_sha256.to_hex(),
+        ])
+        .output()?;
+    assert!(
+        verified.status.success(),
+        "{}
+{}",
+        String::from_utf8_lossy(&verified.stdout),
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let event_report: Value = serde_json::from_slice(&verified.stdout)?;
+    assert_eq!(
+        event_report["status"],
+        "all_declared_event_references_matched"
+    );
+    assert_eq!(
+        event_report["event_reference_binding"]["all_matches_within_acknowledged_prefixes"],
+        true
+    );
+    let references = event_report["event_reference_binding"]["references"]
+        .as_array()
+        .context("event references")?;
+    assert_eq!(references.len(), events.len());
+    for event in events {
+        let identity = serde_json::to_value(event.identity)?;
+        let row = references
+            .iter()
+            .find(|row| row["reference"] == identity)
+            .context("emitted event identity")?;
+        let exact = ContentHash::from_hex(&hash(&serde_json::to_vec(&event)?))?;
+        assert_eq!(
+            row["matched_revision"]["canonical_record_sha256"],
+            serde_json::to_value(exact)?
+        );
+        assert_eq!(
+            row["matched_revision"]["emission_within_acknowledged_prefix"],
+            true
+        );
+    }
     if let Some(output) = std::env::var_os("EEW_TEST_SOURCE_POLICY_EVIDENCE") {
         retain_control(
             Path::new(&output),
@@ -665,6 +803,10 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
             &transcript,
             public,
             &declaration_sha,
+        )?;
+        fs::write(
+            Path::new(&output).join("registered-event-binding.json"),
+            verified.stdout,
         )?;
     }
     let issued = cut["reference_payload_sha256"]
@@ -714,7 +856,7 @@ async fn independent_receiver_authenticates_scoped_source_decisions() -> Result<
     println!(
         "{}",
         json!({"signed_cuts":adopted.len(),"actions":actions,"scoped_cancellation":true,
-        "tampered_forecast_refused":true,"tampered_original_event_refused":true,"warning_capability":false,"qualification":RELEASE_STAGE_ID})
+        "tampered_forecast_refused":true,"tampered_original_event_refused":true,"registered_event_references":references.len(),"warning_capability":false,"qualification":RELEASE_STAGE_ID})
     );
     Ok(())
 }

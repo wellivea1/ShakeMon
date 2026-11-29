@@ -30,6 +30,8 @@ use super::{
 use std::collections::BTreeMap;
 
 const JOURNAL_NAME: &str = "regional-source.journal";
+const EVENT_LEDGER_DIRECTORY: &str = "regional-source-events";
+
 const CONFIG_NAME: &str = "regional-source-config.json";
 const SIGNATURE_NAME: &str = "regional-source-config.sig";
 
@@ -258,7 +260,7 @@ pub(super) fn start(
 ) -> Result<Run> {
     let bytes = &config.original;
     let mut header = json!({"selection":declaration(selection, config)});
-    let publisher = if station_scoped {
+    let mut publisher = if station_scoped {
         header["station_detector_configurations"] =
             json!(crate::regional_station::station_detector_pins(&bindings));
         let make_publisher = if selection.local_magnitude {
@@ -289,6 +291,14 @@ pub(super) fn start(
                 matches!(&config.policy.profile().rule, PolicyRule::ConditionalSource { velocity_model, .. }
                     if velocity_model == &publisher.summary.config.source.fitting.model),
                 "conditional source policy velocity model differs from the regional source"
+            );
+            publisher.register_event_ledger(
+                &root.join(EVENT_LEDGER_DIRECTORY),
+                crate::current_binary_hash()?,
+                clock.clone(),
+            )?;
+            header["registered_event_ledger"] = event_anchor_summary(
+                publisher.event_ledger_anchor().context("missing registered event startup anchor")?,
             );
             conditional_policy::start(
                 root,
@@ -500,11 +510,23 @@ impl derived::Track for Source {
 
     fn summary(&self) -> Value {
         let mut summary = json!(&self.publisher.summary);
+        if let Some(anchor) = self.publisher.event_ledger_anchor() {
+            summary["registered_event_ledger"] = event_anchor_summary(anchor);
+        }
         if let Some(refusals) = self.publisher.availability_refusals() {
             summary["input_availability_refusals"] = json!(refusals);
         }
         summary
     }
+}
+
+fn event_anchor_summary(anchor: eew_backend::source::live::RegisteredSourceEventAnchor) -> Value {
+    json!({
+        "directory": EVENT_LEDGER_DIRECTORY,
+        "registration_sha256": anchor.registration_sha256.to_hex(),
+        "acknowledged_sequence": anchor.acknowledged_head.sequence,
+        "acknowledged_commit_sha256": anchor.acknowledged_head.commit_sha256.to_hex(),
+    })
 }
 
 #[cfg(test)]

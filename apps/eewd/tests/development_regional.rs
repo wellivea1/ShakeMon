@@ -4479,10 +4479,50 @@ fn verify_conditional_policy_trajectory(
     source: &Value,
     source_rows: &[Value],
 ) -> Result<Value, Box<dyn Error>> {
+    use eew_backend::lifecycle::BackendLifecycle;
+    use eew_core::{EventLifecycleLedgerHead, EventLifecycleRecord};
+    use eew_domain::ContentHash;
     use eew_protocol::ProductEnvelope;
     use std::collections::BTreeMap;
 
     let run = root.join("runs/a");
+    let anchor = &source["processing"]["registered_event_ledger"];
+    let event_root = run.join(
+        anchor["directory"]
+            .as_str()
+            .ok_or("event ledger directory")?,
+    );
+    let registration = ContentHash::from_hex(
+        anchor["registration_sha256"]
+            .as_str()
+            .ok_or("event registration")?,
+    )?;
+    let head = EventLifecycleLedgerHead {
+        sequence: anchor["acknowledged_sequence"]
+            .as_u64()
+            .ok_or("event head sequence")?,
+        commit_sha256: ContentHash::from_hex(
+            anchor["acknowledged_commit_sha256"]
+                .as_str()
+                .ok_or("event head hash")?,
+        )?,
+    };
+    let snapshot = BackendLifecycle::read_snapshot(&event_root, registration, head)?;
+    assert!(!snapshot.has_retained_unacknowledged_tail());
+    assert_eq!(snapshot.ledger().head(), head);
+    let mut ledger_events = BTreeMap::new();
+    for sequence in 1..=head.sequence {
+        let commit: Value = serde_json::from_slice(&fs::read(
+            event_root
+                .join("ledger")
+                .join(format!("commit-{sequence:020}.json")),
+        )?)?;
+        for record in
+            serde_json::from_value::<Vec<EventLifecycleRecord>>(commit["revisions"].clone())?
+        {
+            assert!(ledger_events.insert(record.identity, record).is_none());
+        }
+    }
     let status = &source["conditional_policy"];
     assert_eq!(status["journal_terminal_state"], "closed");
     assert!(status["failure"].is_null(), "{status:#}");
@@ -4572,7 +4612,10 @@ fn verify_conditional_policy_trajectory(
                 *hypothesis_pin,
                 eewd::source_event::envelope_pin(hypothesis_original)?
             );
-            eewd::source_event::match_revision(source_original, hypothesis_original)?;
+            let event = eewd::source_event::match_revision(source_original, hypothesis_original)?;
+            let original: EventLifecycleRecord =
+                serde_json::from_value(hypothesis_original.payload["event_lifecycle"].clone())?;
+            assert_eq!(ledger_events.get(&event), Some(&original));
             assert_eq!(field.payload["measure"]["measure"], "pga");
             assert!(
                 arrival.payload["sources"]
@@ -4597,7 +4640,8 @@ fn verify_conditional_policy_trajectory(
     assert_eq!(status["processing"]["paired_assessments"], paired);
     Ok(
         json!({"paired_assessments": paired, "magnitude_refusals_with_lead": magnitude_refusals,
-        "scored_assessments": 0}),
+        "scored_assessments": 0, "registered_event_revision_matches": paired,
+        "acknowledged_event_commits":head.sequence}),
     )
 }
 

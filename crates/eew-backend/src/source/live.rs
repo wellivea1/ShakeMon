@@ -10,7 +10,7 @@ use crate::{
 };
 use eew_core::{
     Clock, ClockReading, ComponentGroupKey, ComponentGroupRetirement, EventLifecycleCommand,
-    ManualClock, NormalizedWaveformRecord, ResponseCorrectionProfile,
+    EventLifecycleProducer, ManualClock, NormalizedWaveformRecord, ResponseCorrectionProfile,
 };
 use eew_domain::{ContentHash, EvidenceClass, MonotonicTimestamp, UtcTimestamp};
 use eew_ingest::{AdmittedChannelEpoch, SeedLinkStationKey, WaveformSourceIdentity};
@@ -31,9 +31,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+pub use super::registered::RegisteredSourceEventAnchor;
 pub use eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA;
 
 pub const MAX_CONFIG_BYTES: usize = 65_536;
@@ -1150,6 +1153,39 @@ impl Publisher {
         }))
     }
 
+    /// Attach a fresh registered owner before the bounded source worker accepts input.
+    pub fn register_event_ledger(
+        &mut self,
+        root: &Path,
+        software_sha256: ContentHash,
+        clock: Arc<dyn Clock>,
+    ) -> Result<(), crate::BackendError> {
+        if self.regional_work.is_none()
+            || self.last_monotonic.is_some()
+            || self.state.registered_events.is_some()
+        {
+            return Err(error("event ledger must attach to a fresh regional source"));
+        }
+        self.state.registered_events = Some(super::registered::Registered::open(
+            root,
+            &mut self.state.owner,
+            EventLifecycleProducer {
+                software_sha256,
+                configuration_sha256: self.state.config_hash,
+            },
+            clock,
+        )?);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn event_ledger_anchor(&self) -> Option<RegisteredSourceEventAnchor> {
+        self.state
+            .registered_events
+            .as_ref()
+            .map(super::registered::Registered::anchor)
+    }
+
     pub fn update(
         &mut self,
         parents: &[ProductEnvelope],
@@ -1226,6 +1262,12 @@ impl Publisher {
             .as_ref()
             .map(|(station, authority)| (*station, authority));
         let began = Instant::now();
+        let deadline = began
+            .checked_add(COMPUTE_BUDGET)
+            .ok_or_else(|| error("source deadline overflow"))?;
+        if let Some(registered) = &mut self.state.registered_events {
+            registered.begin(deadline);
+        }
         let started = clock.now()?;
         self.check_publication_clock(started.monotonic)?;
         self.state.actual_clock = Some(started);
@@ -1397,12 +1439,7 @@ impl Publisher {
                 at,
             )?;
         } else if try_fit {
-            match self.fit_observations(
-                started.monotonic,
-                began
-                    .checked_add(COMPUTE_BUDGET)
-                    .ok_or_else(|| error("source deadline overflow"))?,
-            )? {
+            match self.fit_observations(started.monotonic, deadline)? {
                 FitAttempt::Complete(result) => {
                     self.state.output.summary.out_of_scope_observations =
                         result.out_of_scope_ids.len();
@@ -1592,13 +1629,10 @@ impl Publisher {
                 .collect::<Vec<_>>();
             let publication_clock = ManualClock::new(completed.utc, completed.monotonic);
             for expected in terminal {
-                self.state
-                    .owner
-                    .apply(
-                        EventLifecycleCommand::PruneTerminal { expected },
-                        &publication_clock,
-                    )
-                    .map_err(error)?;
+                self.state.apply_event_with_clock(
+                    EventLifecycleCommand::PruneTerminal { expected },
+                    &publication_clock,
+                )?;
             }
         }
         for product in &output {

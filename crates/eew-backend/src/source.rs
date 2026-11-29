@@ -4,6 +4,7 @@
 pub mod live;
 mod magnitude;
 pub mod prediction;
+mod registered;
 mod system;
 use crate::{
     BackendError,
@@ -13,9 +14,9 @@ use crate::{
     scenario::ScheduledProduct,
 };
 use eew_core::{
-    ClockReading, EventBirth, EventLifecycleCommand, EventLifecycleLimits, EventLifecycleOwner,
-    EventLifecycleRecord, EventLifecycleRef, EventLifecycleState, EventReplacementKind,
-    ManualClock,
+    Clock, ClockReading, EventBirth, EventLifecycleCommand, EventLifecycleLimits,
+    EventLifecycleOwner, EventLifecycleRecord, EventLifecycleRef, EventLifecycleState,
+    EventReplacementKind, ManualClock,
 };
 use eew_domain::{
     ContentHash, DurationNanos, EvidenceClass, MonotonicTimestamp, ServerReceiptTimestamp,
@@ -51,6 +52,10 @@ fn magnitude_timeline(
     let descriptor = historical.ok_or_else(|| error("magnitude timeline is unavailable"))?;
     Ok((magnitude::Timeline::Historical(descriptor), at))
 }
+
+const EVENT_CAPACITY: usize = 128;
+const EVENT_EVIDENCE_CAPACITY: usize = 64;
+const EVENT_LINEAGE_CAPACITY: usize = 16;
 
 const QUALIFICATION: &str = "uncalibrated development constant-velocity fit; fixed depth assumed; calibrated origin/location uncertainty and clock accuracy unknown; retrospective external phase references with modeled availability; no system picking, H2, warning or captured-latency qualification";
 
@@ -376,6 +381,7 @@ struct Run<'a> {
     config_hash: ContentHash,
     origin: UtcTimestamp,
     owner: EventLifecycleOwner,
+    registered_events: Option<registered::Registered>,
     active: BTreeMap<u64, Track>,
     rays: BTreeMap<u64, Vec<eew_protocol::ProductEnvelope>>,
     observations: Vec<Observation>,
@@ -508,8 +514,14 @@ impl<'a> Run<'a> {
                 authority,
                 config_hash,
                 evidence_class,
-                EventLifecycleLimits::new(128, 64, 16).map_err(error)?,
+                EventLifecycleLimits::new(
+                    EVENT_CAPACITY,
+                    EVENT_EVIDENCE_CAPACITY,
+                    EVENT_LINEAGE_CAPACITY,
+                )
+                .map_err(error)?,
             ),
+            registered_events: None,
             active: BTreeMap::new(),
             rays: BTreeMap::new(),
             observations: Vec::new(),
@@ -610,17 +622,14 @@ impl<'a> Run<'a> {
                 .nanos()
                 .checked_sub(magnitude_at)
                 .ok_or_else(|| error("magnitude attempted to renew expired source"))?;
-            let records = self
-                .owner
-                .apply(
-                    EventLifecycleCommand::Revise {
-                        expected: track.record.identity,
-                        evidence_refs: evidence(&fit)?,
-                        lease: DurationNanos::from_nanos(lease),
-                    },
-                    &self.clock(at)?,
-                )
-                .map_err(error)?;
+            let records = self.apply_event(
+                EventLifecycleCommand::Revise {
+                    expected: track.record.identity,
+                    evidence_refs: evidence(&fit)?,
+                    lease: DurationNanos::from_nanos(lease),
+                },
+                at,
+            )?;
             for record in records {
                 candidate.source_revision =
                     u32::try_from(record.identity.revision).map_err(error)?;
@@ -631,6 +640,26 @@ impl<'a> Run<'a> {
         }
         Ok(())
     }
+    fn apply_event(
+        &mut self,
+        command: EventLifecycleCommand,
+        at: u64,
+    ) -> Result<Vec<EventLifecycleRecord>, BackendError> {
+        let clock = self.clock(at)?;
+        self.apply_event_with_clock(command, &clock)
+    }
+
+    fn apply_event_with_clock(
+        &mut self,
+        command: EventLifecycleCommand,
+        clock: &dyn Clock,
+    ) -> Result<Vec<EventLifecycleRecord>, BackendError> {
+        if let Some(registered) = &mut self.registered_events {
+            return registered.apply(command, clock, &mut self.owner);
+        }
+        self.owner.apply(command, clock).map_err(error)
+    }
+
     fn clock(&self, at: u64) -> Result<ManualClock, BackendError> {
         if let Some(actual) = self.actual_clock {
             return Ok(ManualClock::new(actual.utc, actual.monotonic));
@@ -1130,10 +1159,7 @@ impl<'a> Run<'a> {
                         .map_or(at, |reading| reading.monotonic.nanos())
             })
         {
-            let records = self
-                .owner
-                .apply(EventLifecycleCommand::ExpireDue, &self.clock(deadline)?)
-                .map_err(error)?;
+            let records = self.apply_event(EventLifecycleCommand::ExpireDue, deadline)?;
             for record in records {
                 let sequence = record.identity.event_id.sequence;
                 let Some(track) = self.active.remove(&sequence) else {
@@ -1208,27 +1234,21 @@ impl<'a> Run<'a> {
                     continue;
                 }
                 let created = self.active[&sequence].created_s;
-                let records = self
-                    .owner
-                    .apply(
-                        EventLifecycleCommand::Revise {
-                            expected: parent_refs[0],
-                            evidence_refs: seeds[0].evidence_refs.clone(),
-                            lease: seeds[0].lease,
-                        },
-                        &self.clock(at)?,
-                    )
-                    .map_err(error)?;
+                let records = self.apply_event(
+                    EventLifecycleCommand::Revise {
+                        expected: parent_refs[0],
+                        evidence_refs: seeds[0].evidence_refs.clone(),
+                        lease: seeds[0].lease,
+                    },
+                    at,
+                )?;
                 for record in records {
                     self.publish(record, fits[index].clone(), created, at)?;
                     self.output.summary.revisions += 1;
                 }
             } else if parents.is_empty() {
                 for (&index, seed) in children.iter().zip(seeds) {
-                    let records = self
-                        .owner
-                        .apply(EventLifecycleCommand::Birth(seed), &self.clock(at)?)
-                        .map_err(error)?;
+                    let records = self.apply_event(EventLifecycleCommand::Birth(seed), at)?;
                     for record in records {
                         self.publish(record, fits[index].clone(), seconds(at), at)?;
                         self.output.summary.births += 1;
@@ -1241,26 +1261,19 @@ impl<'a> Run<'a> {
                             .active
                             .remove(&reference.event_id.sequence)
                             .ok_or_else(|| error("missing reassociation parent"))?;
-                        let records = self
-                            .owner
-                            .apply(
-                                EventLifecycleCommand::Transition {
-                                    expected: *reference,
-                                    state: EventLifecycleState::Cancelled,
-                                },
-                                &self.clock(at)?,
-                            )
-                            .map_err(error)?;
+                        let records = self.apply_event(
+                            EventLifecycleCommand::Transition {
+                                expected: *reference,
+                                state: EventLifecycleState::Cancelled,
+                            },
+                            at,
+                        )?;
                         for record in records {
                             self.publish(record, track.fit.clone(), track.created_s, at)?;
                         }
                     }
                     for (&index, seed) in children.iter().zip(seeds) {
-                        for record in self
-                            .owner
-                            .apply(EventLifecycleCommand::Birth(seed), &self.clock(at)?)
-                            .map_err(error)?
-                        {
+                        for record in self.apply_event(EventLifecycleCommand::Birth(seed), at)? {
                             self.publish(record, fits[index].clone(), seconds(at), at)?;
                             self.output.summary.births += 1;
                         }
@@ -1271,17 +1284,14 @@ impl<'a> Run<'a> {
                     } else {
                         EventReplacementKind::Merge
                     };
-                    let records = self
-                        .owner
-                        .apply(
-                            EventLifecycleCommand::Replace {
-                                kind,
-                                parents: parent_refs,
-                                children: seeds,
-                            },
-                            &self.clock(at)?,
-                        )
-                        .map_err(error)?;
+                    let records = self.apply_event(
+                        EventLifecycleCommand::Replace {
+                            kind,
+                            parents: parent_refs,
+                            children: seeds,
+                        },
+                        at,
+                    )?;
                     let mut next = children.iter();
                     for record in records {
                         if record.state.is_terminal() {
@@ -1305,16 +1315,13 @@ impl<'a> Run<'a> {
             let Some(track) = self.active.remove(&sequence) else {
                 continue;
             };
-            let records = self
-                .owner
-                .apply(
-                    EventLifecycleCommand::Transition {
-                        expected: track.record.identity,
-                        state: EventLifecycleState::Cancelled,
-                    },
-                    &self.clock(at)?,
-                )
-                .map_err(error)?;
+            let records = self.apply_event(
+                EventLifecycleCommand::Transition {
+                    expected: track.record.identity,
+                    state: EventLifecycleState::Cancelled,
+                },
+                at,
+            )?;
             for record in records {
                 self.publish(record, track.fit.clone(), track.created_s, at)?;
             }

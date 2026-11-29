@@ -465,19 +465,29 @@ declares PGA or PGV, a positive SI exceedance threshold, a minimum nominal S
 lead, explicit levels and a maximum lease. Its velocity model matches the
 regional source configuration.
 
-`regional-conditional-source-policy.journal` retains each assessment's two
-original envelope hashes. Evaluation joins the same source revision across the
-projections and checks both leases. Compatible inputs yield conditional model
-aleatory probability through the lead cutoff. An unavailable prediction can
-still carry the modeled nominal lead. These private assessments are
-experimental diagnostic products with warning capability disabled.
+`regional-conditional-source-policy.journal` pins each assessment's original
+forecast, arrival, source and event-hypothesis envelopes. Evaluation joins the
+same source revision across the projections and checks both leases. Compatible
+inputs yield conditional model aleatory probability through the lead cutoff.
+An unavailable prediction can still carry the modeled nominal lead. These
+private assessments are experimental diagnostic products with warning
+capability disabled.
 
-The same selection opens a private `regional-conditional-source-decisions`
-directory. Its separate bounded worker retains the admitted assessment and
-both original envelopes. It records acknowledged issue, revision, withdrawal
-and expiry for each source and site. Each decision lease also respects the
-original UTC and monotonic deadlines. The daemon records the directory name
-and exact declaration SHA-256 in `signed_decisions.declaration`.
+The same selection registers the source event owner in the fresh run's private
+`regional-source-events` directory. The source worker adopts an event batch
+after the existing ledger commits and acknowledges its original command and
+clock. It withholds the batch if acknowledgement misses the source update
+deadline. The header and final source summary identify the registration and
+acknowledged head under `registered_event_ledger`.
+
+The separate bounded worker in `regional-conditional-source-decisions` retains
+the admitted assessment and its four original envelopes. It records
+acknowledged issue, revision, withdrawal and expiry for each source and site.
+Each issue and update cites the exact typed event revision. Each decision lease
+respects the original UTC and monotonic deadlines. The daemon records the
+directory and declaration SHA-256 in `signed_decisions.declaration`. With both
+roots stopped, independently retained anchors can be checked with
+[`eewctl decision verify-events`](ledgers.md).
 
 Use `eewd --serve --endpoint LOCAL_ENDPOINT --development-signing-key KEY
 --regional-policy ABSOLUTE_DECISION_DIRECTORY DECLARATION_SHA256` to follow
