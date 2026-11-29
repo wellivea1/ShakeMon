@@ -1010,7 +1010,7 @@ impl Console {
             current_site_summary(
                 &self.backend,
                 &self.projected,
-                self.site_ui.selected_site_id(),
+                self.site_ui.watch_site_id(&self.projected, &self.backend),
                 WatchTime { now, site },
             )
             .and_then(|summary| summary.repaint_after)
