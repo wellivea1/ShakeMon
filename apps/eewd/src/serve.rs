@@ -357,6 +357,7 @@ pub(crate) async fn run_regional_station_view(
     let (request, source_ready) = request
         .with_waveforms(history.clone())
         .with_regional_source();
+    let (request, nowcast_ready) = request.with_regional_nowcast();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     admission.station_view = Some(request);
     let mut capture = tokio::spawn(async move {
@@ -378,6 +379,12 @@ pub(crate) async fn run_regional_station_view(
                     .context("regional source view did not start")?
                 {
                     source.attach(&mut service)?;
+                }
+                if let Some(nowcast) = nowcast_ready
+                    .await
+                    .context("regional direct-motion view did not start")?
+                {
+                    service.attach_development_regional_nowcast(nowcast)?;
                 }
                 let (execution, mut owner) = ExecutionHandle::spawn(service);
                 let mut owner_finished = false;

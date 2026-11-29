@@ -114,6 +114,187 @@ pub(super) fn backend(
     Ok(service)
 }
 
+#[tokio::test]
+async fn localhost_regional_station_view_relays_original_direct_motion_without_source()
+-> Result<(), Box<dyn Error>> {
+    use eew_core::ManualClock;
+    use eew_domain::{DurationNanos, MonotonicTimestamp};
+    use eew_products::direct_motion::{DirectMotionNowcast, LIVE_SCHEMA, MotionMeasure};
+    use std::time::Duration;
+
+    let root = TempDir::new()?;
+    let peer = TcpListener::bind("127.0.0.1:0").await?;
+    let port = peer.local_addr()?.port();
+    let station = STATIONS[0];
+    let path = pooled_descriptor(
+        root.path(),
+        port,
+        port,
+        &STATIONS[..2],
+        &metadata("2000", "Authored direct-motion station view"),
+    )?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["stations"]
+        .as_array_mut()
+        .ok_or("stations")?
+        .truncate(1);
+    config["connections"]
+        .as_array_mut()
+        .ok_or("connections")?
+        .truncate(1);
+    config["verified_station_assembly"] = json!({
+        "maximum_wait_nanos": 2_000_000_000_u64,
+        "release": "complete_triplet_or_deadline",
+        "triplets": [CHANNELS.map(|channel| format!("FDSN:XF_{station}_00_H_H_{}", &channel[2..]))],
+    });
+    let original = root.path().join("motion.json");
+    let bytes = serde_json::to_vec(&json!({
+        "grid": {"grid_id":"authored-local-motion","crs":"EPSG:4326","rows":3,"columns":3,
+            "min_latitude_deg":33.75,"max_latitude_deg":34.25,
+            "min_longitude_deg":-118.25,"max_longitude_deg":-117.75},
+        "radius_km":20.0,"extrapolation_radius_km":12.0,"decay_exponent":1.0,
+        "maximum_data_age_nanos":60_000_000_000_u64,
+    }))?;
+    fs::write(&original, &bytes)?;
+    config["verified_direct_motion"] = json!({
+        "path":original,"sha256":format!("{:x}",Sha256::digest(&bytes)),
+        "authority":"authored.regional.local-motion","maximum_cell_comparisons":100_000,
+    });
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+    for (old, new) in [
+        ("max_records = 18", "max_records = 60"),
+        ("max_file_count = 64", "max_file_count = 256"),
+        ("max_duration_millis = 5000", "max_duration_millis = 30000"),
+        ("frame_timeout_ms = 5000", "frame_timeout_ms = 15000"),
+    ] {
+        replace_profile_limits(&path, old, new)?;
+    }
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let packets = frames(&[station], 12)?;
+    let clock = Arc::new(ManualClock::new(
+        ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_484_006_425_000_000_000)?),
+        MonotonicTimestamp::from_nanos(0),
+    ));
+    let (release, released) = oneshot::channel();
+    let peer_clock = clock.clone();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = peer.accept().await?;
+        negotiate(&mut stream).await?;
+        let mut progress = StationDeliveryProgress::default();
+        for (second, triplet) in packets.chunks_exact(CHANNELS.len()).enumerate() {
+            peer_clock.advance(DurationNanos::from_nanos(250_000_000))?;
+            for packet in triplet {
+                stream.write_all(packet).await?;
+            }
+            progress
+                .wait(&journal, (second + 1) * CHANNELS.len())
+                .await?;
+        }
+        released.await?;
+        stream.shutdown().await?;
+        Ok::<_, PeerError>(())
+    });
+    let (request, ready) = eewd::development_regional::StationViewRequest::new(
+        eew_ingest::SeedLinkStationKey::new("XF", station)?,
+    );
+    let (request, source_ready) = request.with_regional_source();
+    let (request, nowcast_ready) = request.with_regional_nowcast();
+    let (stop, shutdown) = watch::channel(false);
+    let run = {
+        let clock = clock.clone();
+        let context = ConfigValidationContext::new(None, root.path().to_owned());
+        let producer = producer()?;
+        tokio::spawn(async move {
+            eewd::development_regional::run_with_admission(
+                &path,
+                &context,
+                producer,
+                clock,
+                shutdown,
+                eewd::development_regional::RegionalRunOptions {
+                    working_retirement: true,
+                    station_motion: true,
+                    ..Default::default()
+                },
+                eewd::development_regional::RegionalRunAdmission {
+                    station_view: Some(request),
+                    ..Default::default()
+                },
+            )
+            .await
+        })
+    };
+    let is_direct = |p: &eew_protocol::ProductEnvelope| {
+        p.payload_schema_version == LIVE_SCHEMA && p.lifecycle.is_current()
+    };
+    let active = tokio::time::timeout(Duration::from_secs(16), async {
+        let mut service = backend(clock, ready.await?, LiveWaveformHistory::default())?;
+        assert!(source_ready.await?.is_none());
+        service.attach_development_regional_nowcast(
+            nowcast_ready
+                .await?
+                .ok_or("configured direct-motion owner")?,
+        )?;
+        loop {
+            service.drive_lifecycle()?;
+            let products = service.snapshot().products;
+            let fields = products.iter().filter(|p| is_direct(p)).collect::<Vec<_>>();
+            if fields.len() == 2 {
+                let supported = fields
+                    .iter()
+                    .map(|p| serde_json::from_value::<DirectMotionNowcast>(p.payload.clone()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if [MotionMeasure::Pga, MotionMeasure::Pgv]
+                    .iter()
+                    .all(|measure| {
+                        supported.iter().any(|field| {
+                            field.measure == *measure
+                                && field.cells.iter().any(|cell| cell.value_si.is_some())
+                                && field.cells.iter().any(|cell| cell.value_si.is_none())
+                        })
+                    })
+                {
+                    let active = fields.into_iter().cloned().collect::<Vec<_>>();
+                    release
+                        .send(())
+                        .map_err(|()| "loopback peer already ended")?;
+                    loop {
+                        service.drive_lifecycle()?;
+                        if !service.snapshot().products.iter().any(is_direct) {
+                            return Ok::<_, Box<dyn Error>>(active);
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    stop.send_replace(true);
+    let active = active??;
+    peer.await?.map_err(|error| error.to_string())?;
+    let result = run.await??;
+    let direct = &result["verified_direct_motion"];
+    assert_eq!(result["status"], "stopped", "{result:#}");
+    assert_eq!(direct["journal_terminal_state"], "closed", "{direct:#}");
+    let rows = journal_rows(
+        &root.path().join("runs/a/regional-direct-motion.jsonl"),
+        &direct["journal"],
+        Some(8 * 1024 * 1024),
+    )?;
+    for original in active {
+        let wire = serde_json::to_value(&original)?;
+        assert!(
+            rows.iter()
+                .filter_map(|row| row["products"].as_array())
+                .flatten()
+                .any(|p| *p == wire)
+        );
+    }
+    Ok(())
+}
+
 fn check_original_receipts(
     root: &Path,
     observations: [(&Channel, &PublishedViewport); 2],
@@ -329,6 +510,7 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
     let (request, source_ready) = request
         .with_waveforms(history.clone())
         .with_regional_source();
+    let (request, nowcast_ready) = request.with_regional_nowcast();
     let context = ConfigValidationContext::new(None, root.path().to_owned());
     let run_producer = producer()?;
     let run_clock = clock.clone();
@@ -350,6 +532,11 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
     let mut receiver = tokio::time::timeout(std::time::Duration::from_secs(8), ready).await??;
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(8), source_ready)
+            .await??
+            .is_none()
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(8), nowcast_ready)
             .await??
             .is_none()
     );

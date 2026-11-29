@@ -3195,29 +3195,35 @@ pub async fn run_with_admission(
     let slots = Arc::new(Semaphore::new(SCIENTIFIC_WORKERS));
     let mut routes_by_connection = BTreeMap::<String, BTreeMap<String, StationRoute>>::new();
     let mut workers = Vec::new();
-    let regional_direct = direct_config
-        .as_ref()
-        .map(|(selection, bytes)| {
-            let summaries = runtimes
-                .values()
-                .flat_map(RegionalStationRuntime::summaries)
-                .collect::<Vec<_>>();
-            let configurations =
-                crate::regional_station::motion_configurations(&summaries, has_verified_triplets)?;
-            nowcast::start(
-                run_directory,
-                derived::journal_storage(minimum_free, direct_journal_epochs),
-                &producer,
-                selection,
-                bytes,
-                started_at,
-                configurations,
-                clock.clone(),
-                projection_interval,
-                regional_policy.as_ref().map(|run| run.dispatch.clone()),
-            )
-        })
-        .transpose()?;
+    let nowcast_ready = station_view
+        .as_mut()
+        .and_then(station_view::StationViewRequest::take_nowcast_ready);
+    let regional_direct = if let Some((selection, bytes)) = &direct_config {
+        let summaries = runtimes
+            .values()
+            .flat_map(RegionalStationRuntime::summaries)
+            .collect::<Vec<_>>();
+        let configurations =
+            crate::regional_station::motion_configurations(&summaries, has_verified_triplets)?;
+        Some(nowcast::start(
+            run_directory,
+            derived::journal_storage(minimum_free, direct_journal_epochs),
+            &producer,
+            selection,
+            bytes,
+            started_at,
+            configurations,
+            clock.clone(),
+            projection_interval,
+            regional_policy.as_ref().map(|run| run.dispatch.clone()),
+            nowcast_ready,
+        )?)
+    } else {
+        if let Some(ready) = nowcast_ready {
+            ready.send(None).unwrap_or(());
+        }
+        None
+    };
     let source_ready = station_view
         .as_mut()
         .and_then(station_view::StationViewRequest::take_source_ready);

@@ -7,6 +7,7 @@ use eew_backend::{
     ClockQuality, LinkState,
     live_station::{
         Summary,
+        nowcast::RegionalNowcastReceiver,
         view::{Channel, Health, InputMode, SCHEMA, View},
     },
     source::{live::RegionalSourceReceiver, prediction::RegionalPredictionReceiver},
@@ -19,6 +20,7 @@ use tokio::sync::{oneshot, watch};
 
 type Receiver = watch::Receiver<Arc<View>>;
 pub(super) type SourceReady = oneshot::Sender<Option<RegionalSourceViews>>;
+pub(super) type NowcastReady = oneshot::Sender<Option<RegionalNowcastReceiver>>;
 
 pub struct RegionalSourceViews {
     pub(super) source: RegionalSourceReceiver,
@@ -44,6 +46,7 @@ pub struct StationViewRequest {
     ready: oneshot::Sender<Receiver>,
     waveforms: Option<LiveWaveformHistory>,
     source_ready: Option<SourceReady>,
+    nowcast_ready: Option<NowcastReady>,
 }
 
 impl StationViewRequest {
@@ -56,6 +59,7 @@ impl StationViewRequest {
                 ready,
                 waveforms: None,
                 source_ready: None,
+                nowcast_ready: None,
             },
             receiver,
         )
@@ -80,6 +84,20 @@ impl StationViewRequest {
 
     pub(super) fn take_source_ready(&mut self) -> Option<SourceReady> {
         self.source_ready.take()
+    }
+
+    /// Subscribe to the optional source-independent regional motion owner.
+    #[must_use]
+    pub fn with_regional_nowcast(
+        mut self,
+    ) -> (Self, oneshot::Receiver<Option<RegionalNowcastReceiver>>) {
+        let (ready, receiver) = oneshot::channel();
+        self.nowcast_ready = Some(ready);
+        (self, receiver)
+    }
+
+    pub(super) fn take_nowcast_ready(&mut self) -> Option<NowcastReady> {
+        self.nowcast_ready.take()
     }
 
     pub(super) fn attach(

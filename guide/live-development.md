@@ -62,6 +62,11 @@ its original PGA/PGV field for the matching source revision. BA08 requires a
 supported moment magnitude. With only local magnitude, the field's original
 unavailable cells remain visible for inspection.
 
+If the regional descriptor enables verified direct motion, the local console
+also receives the original observed PGA and PGV grids. These come from admitted
+station motion and can appear without source fitting. The map displays supported
+cells within their receipt-clock lease and withholds cells that lack coverage.
+
 The local service can answer raw-count viewport requests for the selected
 station. Its bounded in-memory history retains admitted integer samples on
 their original sample clock. The Station processing panel reports current
