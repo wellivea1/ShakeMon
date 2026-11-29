@@ -175,9 +175,9 @@ jobs:
       - name: Install pinned cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Check advisories, licenses, bans, and sources
-        run: cargo deny check
+        run: cargo deny --locked check
       - name: Check fuzz-package advisories, licenses, bans, and sources
-        run: cargo deny --manifest-path fuzz/Cargo.toml check
+        run: cargo deny --manifest-path fuzz/Cargo.toml --locked check
 
   fuzz-sanitizer-linux:
     name: fuzz-sanitizer-linux (${{ matrix.target }})
