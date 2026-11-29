@@ -245,16 +245,63 @@ fn regional_nowcast_map_and_inspector_hold_exact_support_until_native_station_lo
         }
     }
     assert_eq!(backend.products.as_ref(), grids.as_slice());
-    let details = crate::a11y::tree_of(|ui| {
-        site_ui::field_references(ui, &projection, &site, &backend);
-    });
-    let labels: Vec<_> = details
-        .nodes
+    let ctx = egui::Context::default();
+    crate::install_fonts(&ctx);
+    crate::apply_theme(&ctx);
+    let mut shapes = Vec::new();
+    for _ in 0..2 {
+        shapes = ctx
+            .run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, 2000.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        site_ui::field_references(ui, &projection, &site, &backend);
+                    });
+                },
+            )
+            .shapes;
+    }
+    let visible: Vec<_> = shapes
         .iter()
-        .filter_map(|(_, node)| node.label())
+        .filter_map(|shape| {
+            if let egui::epaint::Shape::Text(text) = &shape.shape
+                && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+            {
+                return Some(text.galley.job.text.as_str());
+            }
+            None
+        })
         .collect();
-    assert!(labels.contains(&"Original publication / lease expiry (same-process monotonic ns)"));
-    assert!(!labels.contains(&"Published / lease expiry replay seconds"));
+    assert!(
+        visible.contains(&"Original publication / lease expiry (same-process monotonic ns)"),
+        "{visible:?}"
+    );
+    assert!(!visible.contains(&"Published / lease expiry replay seconds"));
+    for row in &site_rows {
+        let site_fields::FieldLease::Live {
+            published_ns,
+            expiry_ns,
+        } = row.lease
+        else {
+            return Err("expected original live field lease".into());
+        };
+        let bounds = format!("{published_ns} / {expiry_ns}");
+        let value = format!(
+            "{:.2e} {}",
+            row.value.ok_or("original cell value")?,
+            row.units
+        );
+        assert!(
+            visible.contains(&bounds.as_str()) && visible.contains(&value.as_str()),
+            "{visible:?}"
+        );
+    }
 
     clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
     let lost_one = withdrawals(&stations[..1], clock.now()?, "authored station loss")?;

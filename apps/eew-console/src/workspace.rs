@@ -775,6 +775,22 @@ mod tests {
             .into_owned();
         let mut console = Console::new(&ctx, endpoint, false);
         let mut envelopes = crate::projection::bundled_envelopes_for_tests(6_000_000_000);
+        // The current regional publisher requires the same product identity
+        // in the envelope and its body. Give this authored copy that identity.
+        let original = envelopes
+            .iter_mut()
+            .find(|product| {
+                product.product_kind == eew_protocol::ProductKind::ArrivalField
+                    && product.payload["source_revision_id"] == "event.demo.source:1"
+                    && product.payload["phase"] == Phase::P.label()
+            })
+            .ok_or("authored P arrival envelope")?;
+        original.product_id = OpaqueId::new(
+            "arrival",
+            original.payload["product_id"]
+                .as_str()
+                .ok_or("authored field identity")?,
+        )?;
         console.projected = crate::projection::Projected::from_envelopes(&envelopes);
         let arrival = console
             .projected
