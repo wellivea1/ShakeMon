@@ -1,3 +1,5 @@
+#[path = "recorded_pooled_refusal.rs"]
+mod pooled_refusal;
 #[path = "recorded_policy_receiver.rs"]
 mod recorded_policy_receiver;
 #[path = "recorded_counts.rs"]
