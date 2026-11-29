@@ -211,16 +211,58 @@ impl PreparedConnection {
     }
 }
 
+struct AuthorityFailure {
+    diagnostic: String,
+    station_category: Option<&'static str>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{detail}")]
+struct JournalPressure {
+    detail: &'static str,
+    station_category: &'static str,
+}
+
+impl JournalPressure {
+    const fn byte_limit(detail: &'static str) -> Self {
+        Self {
+            detail,
+            station_category: eew_backend::live_station::view::REGIONAL_JOURNAL_BYTE_LIMIT,
+        }
+    }
+
+    const fn free_space(detail: &'static str) -> Self {
+        Self {
+            detail,
+            station_category: eew_backend::live_station::view::REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+        }
+    }
+}
+
 struct Authority {
-    failure: Mutex<Option<String>>,
+    failure: Mutex<Option<AuthorityFailure>>,
     stop: watch::Sender<bool>,
     leases: Mutex<Vec<Arc<fs::File>>>,
 }
 
 impl Authority {
     fn fail(&self, reason: impl Into<String>) {
+        self.record_failure(reason, None);
+    }
+
+    fn fail_journal(&self, reason: &'static str, error: &anyhow::Error) {
+        let category = error
+            .downcast_ref::<JournalPressure>()
+            .map(|pressure| pressure.station_category);
+        self.record_failure(reason, category);
+    }
+
+    fn record_failure(&self, reason: impl Into<String>, station_category: Option<&'static str>) {
         if let Ok(mut failure) = self.failure.lock() {
-            failure.get_or_insert_with(|| reason.into());
+            failure.get_or_insert_with(|| AuthorityFailure {
+                diagnostic: reason.into(),
+                station_category,
+            });
         }
         self.stop.send_replace(true);
     }
@@ -228,7 +270,20 @@ impl Authority {
     fn failure(&self) -> Option<String> {
         self.failure.lock().map_or_else(
             |_| Some("regional authority state poisoned".to_owned()),
-            |failure| failure.clone(),
+            |failure| failure.as_ref().map(|fault| fault.diagnostic.clone()),
+        )
+    }
+
+    fn station_failure_category(&self) -> Option<&'static str> {
+        self.failure.lock().map_or_else(
+            |_| Some(station_view::PROCESSING_FAILURE),
+            |failure| {
+                failure.as_ref().map(|fault| {
+                    fault
+                        .station_category
+                        .unwrap_or(station_view::PROCESSING_FAILURE)
+                })
+            },
         )
     }
 }
@@ -401,7 +456,13 @@ fn start_selected_journal(
             checkpoint,
         )
     } else {
-        start_journal(path, storage.minimum_free_bytes, authority, checkpoint)
+        start_journal(
+            path,
+            storage.minimum_free_bytes,
+            MAX_JOURNAL_BYTES,
+            authority,
+            checkpoint,
+        )
     }
 }
 
@@ -568,6 +629,7 @@ async fn observe_closed_progress_witnesses<T: Send + 'static>(
 fn start_journal(
     path: &Path,
     minimum_free_bytes: u64,
+    maximum_bytes: usize,
     authority: Arc<Authority>,
     mut checkpoint: Option<checkpoint::Writer>,
 ) -> Result<(Journal, oneshot::Receiver<JournalSummary>)> {
@@ -624,16 +686,16 @@ fn start_journal(
                     bytes.push(b'\n');
                     ensure!(
                         bytes.len() <= MAX_JOURNAL_LINE_BYTES,
-                        "regional journal line capacity"
+                        JournalPressure::byte_limit("regional journal line capacity")
                     );
                     ensure!(
-                        summary.bytes_written.saturating_add(bytes.len()) <= MAX_JOURNAL_BYTES,
-                        "regional journal byte capacity"
+                        summary.bytes_written.saturating_add(bytes.len()) <= maximum_bytes,
+                        JournalPressure::byte_limit("regional journal byte capacity")
                     );
                     ensure!(
                         fs4::available_space(&directory)?
                             >= minimum_free_bytes.saturating_add(bytes.len() as u64),
-                        "regional journal storage pressure"
+                        JournalPressure::free_space("regional journal storage pressure")
                     );
                     output.write_all(&bytes)?;
                     output.flush()?;
@@ -666,7 +728,7 @@ fn start_journal(
         })();
         if let Err(error) = outcome {
             summary.failure = Some(error.to_string());
-            authority.fail("regional journal write failed");
+            authority.fail_journal("regional journal write failed", &error);
         } else {
             summary.sha256 = Some(format!("{:x}", digest.finalize()));
         }
@@ -1561,7 +1623,10 @@ impl StationWorker {
                 self.publish_station_view(
                     update.failure.is_none().then_some(record.as_ref()),
                     &update.products,
-                    update.failure.is_some(),
+                    update
+                        .failure
+                        .as_ref()
+                        .map(|_| station_view::PROCESSING_FAILURE),
                     false,
                 );
             }
@@ -1686,7 +1751,10 @@ impl StationWorker {
                         self.publish_station_view(
                             None,
                             &update.products,
-                            update.failure.is_some(),
+                            update
+                                .failure
+                                .as_ref()
+                                .map(|_| station_view::PROCESSING_FAILURE),
                             false,
                         );
                         self.offer_source(None, &update, magnitude);
@@ -1737,7 +1805,7 @@ impl StationWorker {
         &mut self,
         record: Option<&NormalizedWaveformRecord>,
         products: &[ProductEnvelope],
-        failure: bool,
+        failure_category: Option<&'static str>,
         finished: bool,
     ) {
         if let Some(view) = &mut self.view
@@ -1747,7 +1815,7 @@ impl StationWorker {
                 record,
                 products,
                 self.runtime.processing_summary(&self.key),
-                failure,
+                failure_category,
                 finished,
                 observed,
             );
@@ -1818,7 +1886,12 @@ async fn run_station(
         })
         .await?;
         if finish {
-            worker.publish_station_view(None, &[], worker.authority.failure().is_some(), true);
+            worker.publish_station_view(
+                None,
+                &[],
+                worker.authority.station_failure_category(),
+                true,
+            );
             return Ok(worker.summary());
         }
     }
@@ -4496,6 +4569,187 @@ mod tests {
     }
 
     #[test]
+    fn journal_bounds_reach_the_regional_station_cut_and_a_fresh_owner_clears_them() -> Result<()> {
+        use eew_backend::{
+            BackendService, LinkState,
+            live_station::{
+                DevelopmentStationProcessor, monitor,
+                view::{
+                    Health, REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+                    SCHEMA,
+                },
+            },
+        };
+        use eew_core::ManualClock;
+        use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+        use eew_ingest::{
+            FrameLimits, SeedLinkEndpoint, SeedLinkProtocol, SeedLinkStationSubscription,
+            SeedLinkTransportSecurity,
+        };
+        use eew_protocol::{BackendMode, BuildIdentity, Limits, OpaqueId, ProtocolTimestamp};
+
+        let root = tempfile::tempdir()?;
+        let first = json!({"record_type":"authored_header"});
+        let event = json!({"record_type":"authored_diagnostic","words":"bounded work"});
+        let first_len = serde_json::to_vec(&first)?.len() + 1;
+        let event_len = serde_json::to_vec(&event)?.len() + 1;
+        let byte_limit = first_len + event_len - 1;
+        let producer = ProducerIdentity {
+            component: "fixture.pressure".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build", "fixture.pressure")?,
+                commit_sha: "0".repeat(40),
+                version: "0.1.0".to_owned(),
+                target: "authored".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: eew_protocol::Sha256Hex::from_content_hash(
+                eew_domain::ContentHash::from_bytes([0; 32]),
+            ),
+        };
+        let station = SeedLinkStationKey::new("XF", "PRESS")?;
+        let session = SeedLinkSessionConfig::new(
+            SeedLinkEndpoint::new("127.0.0.1", 18000, SeedLinkTransportSecurity::Plaintext)?,
+            SeedLinkProtocol::V4,
+            vec![SeedLinkStationSubscription::new(
+                station.clone(),
+                vec!["00_H_H_Z.D".to_owned()],
+            )?],
+            Some("ShakeMon::authored-pressure".to_owned()),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            FrameLimits::default(),
+        )?;
+        let utc = UtcTimestamp::from_unix_nanos(1_700_000_000_000_000_000)?;
+        let clock = Arc::new(ManualClock::new(
+            ServerReceiptTimestamp::new(utc),
+            MonotonicTimestamp::from_nanos(10),
+        ));
+        for (name, disk_reserve, fault) in [
+            (
+                "limited",
+                0,
+                Some((
+                    REGIONAL_JOURNAL_BYTE_LIMIT,
+                    "regional journal byte capacity",
+                )),
+            ),
+            (
+                "low-space",
+                u64::MAX,
+                Some((
+                    REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+                    "regional journal storage pressure",
+                )),
+            ),
+            ("fresh", 0, None),
+        ] {
+            let path = root.path().join(format!("{name}.jsonl"));
+            let run = authority();
+            let (mut request, ready) = StationViewRequest::monitor();
+            let processing = DevelopmentStationProcessor::new(producer.clone())?
+                .summary()
+                .clone();
+            let mut publisher = request.attach(
+                &station,
+                &session,
+                ("route.a", None),
+                processing,
+                clock.now()?,
+            )?;
+            let mut service = BackendService::new_with_publication_clock(
+                &format!("fixture.{name}"),
+                &format!("epoch.{name}"),
+                producer.clone(),
+                ProtocolTimestamp::from_utc(utc),
+                Limits {
+                    maximum_message_bytes: 16_777_216,
+                    maximum_snapshot_products: 256,
+                    maximum_delta_changes: 256,
+                    maximum_waveform_viewport_samples: 8192,
+                    journal_capacity: 256,
+                    maximum_monitored_sites: 32,
+                },
+                clock.clone(),
+            )?;
+            request.finish()?;
+            service.attach_development_regional_station_monitor(ready.blocking_recv()?)?;
+            let read_health = |service: &mut BackendService| -> Result<Health> {
+                let cut = service.snapshot();
+                assert_eq!(cut.mode, BackendMode::LiveShadow);
+                let health = cut
+                    .products
+                    .iter()
+                    .find(|p| p.payload_schema_version == SCHEMA)
+                    .context("regional station health envelope")?;
+                let health: Health = serde_json::from_value(health.payload.clone())?;
+                let monitor = cut
+                    .products
+                    .iter()
+                    .find(|product| product.payload_schema_version == monitor::SCHEMA)
+                    .context("regional monitor health envelope")?;
+                let monitor: monitor::Monitor = serde_json::from_value(monitor.payload.clone())?;
+                assert_eq!(monitor.stations.len(), 1);
+                assert_eq!(
+                    monitor.stations[0].health.failure_category,
+                    health.failure_category
+                );
+                Ok(health)
+            };
+            assert!(read_health(&mut service)?.failure_category.is_none());
+
+            let (journal, done) =
+                start_journal(&path, disk_reserve, byte_limit, run.clone(), None)?;
+            assert!(journal.try_emit(first.clone()));
+            match name {
+                "limited" => assert!(journal.try_emit(event.clone())),
+                "fresh" => assert!(journal.seal(json!({"record_type":"finalization"}))),
+                _ => {}
+            }
+            let result = done.blocking_recv()?;
+            assert_eq!(
+                result.failure.as_deref(),
+                fault.map(|(_, diagnostic)| diagnostic)
+            );
+            assert_eq!(
+                run.failure().as_deref(),
+                fault.map(|_| "regional journal write failed")
+            );
+            assert_eq!(*run.stop.borrow(), fault.is_some());
+            if name == "limited" {
+                assert_eq!(result.bytes_written, first_len);
+                assert_eq!(
+                    fs::read(&path)?,
+                    [serde_json::to_vec(&first)?, vec![b'\n']].concat()
+                );
+            }
+            if name == "fresh" {
+                assert_eq!(result.lines_written, 2);
+                assert!(result.sha256.is_some());
+            }
+            publisher.station(
+                None,
+                &[],
+                None,
+                run.station_failure_category(),
+                true,
+                clock.now()?,
+            );
+            assert!(service.poll_development_live_station()?.is_some());
+            let health = read_health(&mut service)?;
+            assert!(health.finished);
+            assert_eq!(health.transport_link, LinkState::Lost);
+            assert_eq!(
+                health.failure_category.as_deref(),
+                fault.map(|(category, _)| category)
+            );
+            assert!(!health.warning_capability);
+            assert_eq!(health.known_loss_events, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn journal_pressure_is_explicit_and_sealing_releases_retained_sender() -> Result<()> {
         let failed = authority();
         let (sender, _receiver) = synchronous::sync_channel(1);
@@ -4513,7 +4767,7 @@ mod tests {
         let root = tempfile::TempDir::new()?;
         let healthy = authority();
         let path = root.path().join("journal.jsonl");
-        let (journal, writer) = start_journal(&path, 0, healthy.clone(), None)?;
+        let (journal, writer) = start_journal(&path, 0, MAX_JOURNAL_BYTES, healthy.clone(), None)?;
         let retained_sender = journal.clone();
         journal.emit(json!({"record_type":"finalization"}));
         journal.sealed.store(true, Ordering::Release);

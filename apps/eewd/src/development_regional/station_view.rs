@@ -23,6 +23,7 @@ use eew_protocol::{ProductEnvelope, ProductKind};
 use tokio::sync::{oneshot, watch};
 
 type Receiver = watch::Receiver<Arc<View>>;
+pub(super) const PROCESSING_FAILURE: &str = "regional_station_processing";
 pub(super) type SourceReady = oneshot::Sender<Option<RegionalSourceViews>>;
 pub(super) type NowcastReady = oneshot::Sender<Option<RegionalNowcastReceiver>>;
 
@@ -429,7 +430,7 @@ impl Publisher {
         record: Option<&NormalizedWaveformRecord>,
         products: &[ProductEnvelope],
         processing: Option<&Summary>,
-        failure: bool,
+        failure_category: Option<&'static str>,
         finished: bool,
         observed: ClockReading,
     ) {
@@ -453,10 +454,10 @@ impl Publisher {
             Some(Vec::new())
         };
         self.update(observed, |view| {
-            let category = if finished && !failure {
+            let category = if finished && failure_category.is_none() {
                 view.health.failure_category.clone()
             } else {
-                failure.then(|| "regional_station_processing".to_owned())
+                failure_category.map(str::to_owned)
             };
             let mut changed = finished || view.health.failure_category != category;
             view.health.failure_category = category;

@@ -29,8 +29,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use super::{
-    Authority, JOURNAL_QUEUE_CAPACITY, Journal, JournalSummary, JournalWork, MAX_JOURNAL_BYTES,
-    MAX_JOURNAL_LINE_BYTES, checkpoint, observe_event_queue_age, spawn_journal_writer,
+    Authority, JOURNAL_QUEUE_CAPACITY, Journal, JournalPressure, JournalSummary, JournalWork,
+    MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, checkpoint, observe_event_queue_age,
+    spawn_journal_writer,
 };
 
 pub(super) const SCHEMA: &str = "eew.development-regional.journal-segment/1";
@@ -424,7 +425,7 @@ impl Receipt {
         let bytes = line(&value)?;
         ensure!(
             bytes.len() <= MAX_FOOTER_BYTES,
-            "regional journal segment seal byte capacity"
+            JournalPressure::byte_limit("regional journal segment seal byte capacity")
         );
         Ok(bytes)
     }
@@ -537,7 +538,7 @@ impl Writer {
                             .map_or(Ok(()), |writer| writer.observe(&value))
                     }) {
                         discarded += 1;
-                        authority.fail("regional segmented journal append failed");
+                        authority.fail_journal("regional segmented journal append failed", &error);
                         failure = Some(error.to_string());
                     }
                     None
@@ -571,7 +572,7 @@ impl Writer {
             }
         }
         if let Err(error) = self.close_segment() {
-            authority.fail("regional segmented journal sealing failed");
+            authority.fail_journal("regional segmented journal sealing failed", &error);
             failure.get_or_insert_with(|| error.to_string());
         }
         let terminal_confirmed = match terminal.lock().ok().and_then(|mut value| value.take()) {
@@ -579,7 +580,10 @@ impl Writer {
                 match self.write_terminal(&mut event, failure.as_deref(), discarded, authority) {
                     Ok(()) => true,
                     Err(error) => {
-                        authority.fail("regional segmented journal terminal write failed");
+                        authority.fail_journal(
+                            "regional segmented journal terminal write failed",
+                            &error,
+                        );
                         failure.get_or_insert_with(|| error.to_string());
                         false
                     }
@@ -641,7 +645,7 @@ impl Writer {
             if !scoped {
                 ensure!(
                     original.len() <= MAX_RESTORED_EVENT_BYTES - self.restored_bytes,
-                    "regional journal restored event byte capacity"
+                    JournalPressure::byte_limit("regional journal restored event byte capacity")
                 );
             }
             compact::project(value)?.filter(|encoded| encoded.len() < original.len())
@@ -652,13 +656,13 @@ impl Writer {
         if self.encoding.is_gzip() && !scoped {
             ensure!(
                 event.len() <= MAX_DECODED_EVENT_BYTES - self.decoded_bytes,
-                "regional journal decoded event byte capacity"
+                JournalPressure::byte_limit("regional journal decoded event byte capacity")
             );
         }
         let line = self.encoding.encode(event)?;
         ensure!(
             line.len() + MAX_FOOTER_BYTES <= self.segment_bytes,
-            "regional journal event cannot fit in a segment"
+            JournalPressure::byte_limit("regional journal event cannot fit in a segment")
         );
         if self.active.as_ref().is_some_and(|active| {
             active.event_bytes + line.len() + MAX_FOOTER_BYTES > self.segment_bytes
@@ -679,7 +683,7 @@ impl Writer {
         let active_bytes = self.active.as_ref().map_or(0, |active| active.event_bytes);
         ensure!(
             required + active_bytes <= self.encoding.data_limit() - self.confirmed_bytes_in_scope(),
-            "regional segmented journal aggregate data byte capacity"
+            JournalPressure::byte_limit("regional segmented journal aggregate data byte capacity")
         );
         self.check_space(required + TERMINAL_RESERVE_BYTES)?;
         if self.active.is_none() {
@@ -745,7 +749,7 @@ impl Writer {
         let seal = self.encoding.encode(&raw_seal)?;
         ensure!(
             seal.len() <= MAX_FOOTER_BYTES,
-            "regional journal stored seal byte capacity"
+            JournalPressure::byte_limit("regional journal stored seal byte capacity")
         );
         self.check_space(seal.len() + TERMINAL_RESERVE_BYTES)?;
         segment.file.write(&seal)?;
@@ -791,7 +795,9 @@ impl Writer {
                 <= self
                     .encoding
                     .total_byte_limit(self.epochs.as_ref().map(|epochs| epochs.maximum)),
-            "regional journal terminal exceeds aggregate byte capacity"
+            JournalPressure::byte_limit(
+                "regional journal terminal exceeds aggregate byte capacity"
+            )
         );
         self.check_space(bytes.len())?;
         let mut terminal = ImmutableObjectWriter::create(&self.directory, TERMINAL_FILE)?;
@@ -830,7 +836,7 @@ impl Writer {
         };
         ensure!(
             scope_bytes <= MAX_DATA_BYTES - self.confirmed_bytes_in_scope(),
-            "regional journal epoch aggregate byte capacity"
+            JournalPressure::byte_limit("regional journal epoch aggregate byte capacity")
         );
         self.check_space(manifest.len() + next_event_bytes + TERMINAL_RESERVE_BYTES)?;
         let epochs = self
@@ -856,7 +862,7 @@ impl Writer {
             .saturating_add(u64::try_from(requested)?);
         ensure!(
             fs4::available_space(&self.directory)? >= needed,
-            "regional segmented journal storage pressure"
+            JournalPressure::free_space("regional segmented journal storage pressure")
         );
         Ok(())
     }
@@ -867,7 +873,7 @@ fn line(value: &Value) -> Result<Vec<u8>> {
     line.push(b'\n');
     ensure!(
         line.len() <= MAX_JOURNAL_LINE_BYTES,
-        "regional journal line capacity"
+        JournalPressure::byte_limit("regional journal line capacity")
     );
     Ok(line)
 }

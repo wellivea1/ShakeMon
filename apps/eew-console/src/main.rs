@@ -1892,7 +1892,10 @@ impl Console {
                         {
                             self.inspector_visible = !self.inspector_visible;
                         }
-                        self.station_loss_status(ui);
+                        operator::station_loss_status(
+                            ui,
+                            self.projected.development_station_health(),
+                        );
                         if !self.presentations.is_empty()
                             && ui
                                 .button(format!("Alerts ({})", self.presentations.len()))
@@ -1947,29 +1950,6 @@ impl Console {
                     });
                 });
             });
-    }
-
-    fn station_loss_status(&self, ui: &mut egui::Ui) {
-        if let Some(health) = self.projected.development_station_health()
-            && (health.known_loss_events > 0
-                || health.discarded_batches > 0
-                || health.failure_category.is_some())
-        {
-            chip(
-                ui,
-                &format!(
-                    "Loss {} / discarded {}{}",
-                    health.known_loss_events,
-                    health.discarded_batches,
-                    if health.failure_category.is_some() {
-                        " · failure"
-                    } else {
-                        ""
-                    },
-                ),
-                Tone::Warn,
-            );
-        }
     }
 
     fn transport(&mut self, ctx: &egui::Context, replay_clock_stale: bool) {

@@ -2,7 +2,12 @@
 
 use std::borrow::Cow;
 
-use eew_backend::decision::{DECISION_VIEW_SCHEMA, DecisionViewScope};
+use eew_backend::{
+    decision::{DECISION_VIEW_SCHEMA, DecisionViewScope},
+    live_station::view::{
+        Health, REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+    },
+};
 use eew_protocol::{BackendMode, Lifecycle, ProductEnvelope, ProductKind};
 use eew_viz::{layout::rhythm, tokens::neutral};
 use egui::{Color32, RichText, Ui};
@@ -21,6 +26,29 @@ pub(super) const fn mode_label(mode: Option<BackendMode>) -> &'static str {
         Some(BackendMode::ArchiveReplay) => "Historical replay",
         Some(BackendMode::OfflineDemo) => "Authored demo",
         None => "Waiting for backend mode",
+    }
+}
+
+pub(super) fn station_loss_status(ui: &mut Ui, health: Option<&Health>) {
+    if let Some(health) = health
+        && (health.known_loss_events > 0
+            || health.discarded_batches > 0
+            || health.failure_category.is_some())
+    {
+        let reason = match health.failure_category.as_deref() {
+            Some(REGIONAL_JOURNAL_BYTE_LIMIT) => " · journal byte limit",
+            Some(REGIONAL_JOURNAL_FREE_SPACE_RESERVE) => " · journal free-space reserve",
+            Some(_) => " · failure",
+            None => "",
+        };
+        theme::chip(
+            ui,
+            &format!(
+                "Loss {} / discarded {}{reason}",
+                health.known_loss_events, health.discarded_batches
+            ),
+            theme::Tone::Warn,
+        );
     }
 }
 
@@ -55,7 +83,7 @@ impl Console {
                             LinkState::NotConfigured | LinkState::Connected => {}
                         }
                     }
-                    self.station_loss_status(ui);
+                    station_loss_status(ui, self.projected.development_station_health());
                     if self.backend.mode == Some(BackendMode::LiveShadow) {
                         ui.label("Clock unqualified");
                     } else if let Some(position) = self.backend.position_s() {
@@ -405,6 +433,48 @@ pub(super) fn map_card(
 mod tests {
     use super::*;
     use crate::{a11y::tree_of, client::Connection, projection};
+
+    #[test]
+    fn operator_status_names_the_regional_journal_bound_and_clears_on_replacement() {
+        for (category, expected) in [
+            (
+                Some(REGIONAL_JOURNAL_BYTE_LIMIT),
+                Some("journal byte limit"),
+            ),
+            (
+                Some(REGIONAL_JOURNAL_FREE_SPACE_RESERVE),
+                Some("journal free-space reserve"),
+            ),
+            (Some("regional_station_processing"), Some(" · failure")),
+            (None, None),
+        ] {
+            let mut health = projection::development_station_health_for_tests();
+            health.payload["failure_category"] = serde_json::json!(category);
+            health.payload["known_loss_events"] = serde_json::json!(0);
+            health.payload["discarded_batches"] = serde_json::json!(0);
+            let projected = Projected::from_envelopes(&[health]);
+            assert!(projected.development_station_health().is_some());
+            let tree =
+                tree_of(|ui| station_loss_status(ui, projected.development_station_health()));
+            let labels = tree
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>();
+            let status = labels
+                .iter()
+                .find(|label| label.contains("Loss 0 / discarded 0"));
+            assert_eq!(
+                status.is_some(),
+                expected.is_some(),
+                "{category:?}: {labels:?}"
+            );
+            if let Some(expected) = expected {
+                assert!(status.is_some_and(|status| status.ends_with(expected)));
+            }
+        }
+    }
 
     #[test]
     fn card_uses_the_acknowledged_revision_and_withholds_it_on_an_incoherent_cut() {
