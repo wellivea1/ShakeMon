@@ -18,6 +18,7 @@ pub(crate) fn show(
     ui: &mut Ui,
     projected: &Projected,
     last_observed: bool,
+    allow_private_history: bool,
 ) -> Option<field_ui::Selection> {
     if last_observed {
         note(ui, "Last observed backend state.");
@@ -117,12 +118,7 @@ pub(crate) fn show(
             )
         })
         .collect();
-    if retained.is_empty() && projected.lifecycle_views().is_empty() {
-        note(
-            ui,
-            "No withdrawn, withheld or acknowledged lifecycle records are available.",
-        );
-    }
+    let has_retained = !retained.is_empty();
     for row in retained {
         ui.label(format!(
             "{} · revision {} · {:?}",
@@ -144,6 +140,14 @@ pub(crate) fn show(
         egui::CollapsingHeader::new("Acknowledged lifecycle records").show(ui, |ui| {
             crate::views::lifecycle_details(ui, projected);
         });
+    }
+    let event_decisions =
+        allow_private_history && crate::views::event_decision_details(ui, projected);
+    if !has_retained && projected.lifecycle_views().is_empty() && !event_decisions {
+        note(
+            ui,
+            "No withdrawn, withheld or acknowledged lifecycle records are available.",
+        );
     }
     selected
 }

@@ -360,11 +360,40 @@ pub(crate) fn lifecycle_details(ui: &mut Ui, projected: &Projected) {
 pub(crate) fn decision_details(
     ui: &mut Ui,
     projected: &Projected,
+    viewport_rows: Option<&mut Vec<serde_json::Value>>,
+) {
+    show_decision_details(ui, projected, viewport_rows, false);
+}
+
+pub(crate) fn event_decision_details(ui: &mut Ui, projected: &Projected) -> bool {
+    if !projected
+        .decision_views()
+        .iter()
+        .flat_map(|view| &view.records)
+        .any(|record| !record.basis.event_refs.is_empty())
+    {
+        return false;
+    }
+    show_decision_details(ui, projected, None, true);
+    true
+}
+
+fn show_decision_details(
+    ui: &mut Ui,
+    projected: &Projected,
     mut viewport_rows: Option<&mut Vec<serde_json::Value>>,
+    event_linked_only: bool,
 ) {
     use crate::projection::RegionalDecisionEnd;
     use eew_backend::decision::DecisionViewScope;
-    section(ui, "Local decision lifecycle");
+    section(
+        ui,
+        if event_linked_only {
+            "Event-linked decision history"
+        } else {
+            "Local decision lifecycle"
+        },
+    );
     note(
         ui,
         "Recorded bookkeeping. Scientific policy and notifications unavailable. Policy references are unverified; data age and host UTC quality are unqualified. Recorded leases have no client countdown.",
@@ -373,6 +402,13 @@ pub(crate) fn decision_details(
         note(ui, "No decision owner view has been published.");
     }
     for projection in projected.decision_views() {
+        let records = projection
+            .records
+            .iter()
+            .filter(|record| !event_linked_only || !record.basis.event_refs.is_empty());
+        if event_linked_only && records.clone().next().is_none() {
+            continue;
+        }
         let view = &projection.view;
         match projection.regional_end {
             Some(RegionalDecisionEnd::UpstreamClosed) => {
@@ -434,7 +470,7 @@ pub(crate) fn decision_details(
                         "No decision records are retained in the current owner cache.",
                     );
                 }
-                for record in &projection.records {
+                for record in records {
                     ui.separator();
                     let summary = ui.label(format!(
                         "Decision {} / revision {} — {:?} ({:?}); cause {:?}",

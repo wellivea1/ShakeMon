@@ -2054,6 +2054,7 @@ impl Console {
                             &console.projected,
                             console.backend.mode.is_some()
                                 && (replay_clock_stale || !console.backend.connection.is_current()),
+                            !console.capture_omits_private_sites(),
                         ) {
                             console.open_field_inspector(field);
                         }

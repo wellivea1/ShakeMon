@@ -22,6 +22,7 @@ pub use decision::{DecisionProjection, RegionalDecisionEnd};
 pub(crate) use decision::{
     amended_regional_envelopes_for_tests, envelopes_for_tests as decision_envelopes_for_tests,
     expired_envelopes_for_tests as expired_decision_envelopes_for_tests,
+    source_linked_terminal_envelopes_for_tests,
 };
 use eew_products::{
     arrival::ArrivalField,
