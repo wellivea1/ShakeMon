@@ -326,6 +326,89 @@ pub(super) async fn run(
     outcome.and(capture_outcome).and(owner_outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_regional_station_view(
+    path: PathBuf,
+    context: eew_core::ConfigValidationContext,
+    producer: ProducerIdentity,
+    options: eewd::development_regional::RegionalRunOptions,
+    mut admission: eewd::development_regional::RegionalRunAdmission,
+    station: eew_ingest::SeedLinkStationKey,
+    endpoint: String,
+    service_instance_id: Option<String>,
+    site_registry_path: Option<PathBuf>,
+    signing_key: Option<PathBuf>,
+) -> Result<()> {
+    let signer = signing_key
+        .as_deref()
+        .map(load_development_signer)
+        .transpose()?;
+    let mut listener = Endpoint::bind(&endpoint)
+        .with_context(|| format!("binding the local endpoint at {endpoint}"))?;
+    let clock = std::sync::Arc::new(eew_core::SystemClock::new());
+    let mut service = build_service(
+        &service_instance_id.unwrap_or_else(|| runtime_identity("service")),
+        &runtime_identity("epoch"),
+        site_registry_path,
+        clock.clone(),
+    )?;
+    let (request, ready) = eewd::development_regional::StationViewRequest::new(station);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    admission.station_view = Some(request);
+    let mut capture = tokio::spawn(async move {
+        eewd::development_regional::run_with_admission(
+            &path, &context, producer, clock, stopped, options, admission,
+        )
+        .await
+    });
+    let startup = tokio::select! {
+        ready = ready => ready.map(Some).context("regional station view did not start"),
+        stopped = tokio::signal::ctrl_c() => stopped.map(|()| None).context("wait for operator stop"),
+    };
+    let outcome =
+        match startup {
+            Ok(Some(receiver)) => async {
+                service.attach_development_live_station(receiver)?;
+                let (execution, mut owner) = ExecutionHandle::spawn(service);
+                let mut owner_finished = false;
+                let outcome = tokio::select! {
+                    result = serve_clients(&mut listener, &execution, signer) => result,
+                    result = tokio::signal::ctrl_c() => result.context("wait for operator stop"),
+                    result = &mut owner => {
+                        owner_finished = true;
+                        result.context("join regional station backend owner")?;
+                        Err(anyhow::anyhow!("regional station backend owner stopped unexpectedly"))
+                    },
+                };
+                stop.send_replace(true);
+                if owner_finished {
+                    outcome
+                } else {
+                    outcome.and(drain_execution_owner(execution, owner).await)
+                }
+            }
+            .await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+    stop.send_replace(true);
+    let capture_result =
+        match tokio::time::timeout(eew_core::DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, &mut capture).await
+        {
+            Ok(result) => result.context("join regional station capture")?,
+            Err(_) => {
+                capture.abort();
+                anyhow::bail!("regional station capture shutdown outcome unknown");
+            }
+        };
+    let report = capture_result?;
+    anyhow::ensure!(
+        report["status"] == "stopped",
+        "regional station capture failed; see the retained regional result"
+    );
+    outcome
+}
+
 async fn drain_execution_owner(
     execution: ExecutionHandle,
     owner: tokio::task::JoinHandle<BackendService>,

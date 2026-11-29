@@ -1,0 +1,227 @@
+//! Optional process-local health view of one fixed regional station route.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use eew_backend::{
+    ClockQuality, LinkState,
+    live_station::{
+        Summary,
+        view::{Channel, Health, InputMode, SCHEMA, View},
+    },
+};
+use eew_core::{Clock, ClockReading, NormalizedWaveformRecord, SeedLinkCaptureEvent};
+use eew_ingest::{SeedLinkProtocol, SeedLinkSessionConfig, SeedLinkStationKey};
+use tokio::sync::{oneshot, watch};
+
+type Receiver = watch::Receiver<Arc<View>>;
+
+pub struct StationViewRequest {
+    pub(super) station: SeedLinkStationKey,
+    ready: oneshot::Sender<Receiver>,
+}
+
+impl StationViewRequest {
+    /// Prepare one subscription to the existing regional station owner.
+    pub fn new(station: SeedLinkStationKey) -> (Self, oneshot::Receiver<Receiver>) {
+        let (ready, receiver) = oneshot::channel();
+        (Self { station, ready }, receiver)
+    }
+
+    pub(super) fn attach(
+        self,
+        session: &SeedLinkSessionConfig,
+        processing: Summary,
+        observed: ClockReading,
+    ) -> Result<Publisher> {
+        let subscription = session
+            .subscriptions()
+            .iter()
+            .find(|subscription| subscription.key() == &self.station)
+            .context("station view requires the selected connection's subscription")?;
+        let mut configured_sources = Vec::new();
+        for selector in subscription.selectors() {
+            let (code, _) = selector
+                .split_once('.')
+                .context("exact waveform selector")?;
+            let stream = match session.protocol() {
+                SeedLinkProtocol::V4 => code.to_owned(),
+                SeedLinkProtocol::V3 => {
+                    let [a, b, c, d, e] = code.as_bytes() else {
+                        anyhow::bail!("invalid exact SeedLink 3 waveform selector");
+                    };
+                    format!(
+                        "{}{}_{}_{}_{}",
+                        char::from(*a),
+                        char::from(*b),
+                        char::from(*c),
+                        char::from(*d),
+                        char::from(*e)
+                    )
+                }
+            };
+            configured_sources.push(format!(
+                "FDSN:{}_{stream}",
+                super::wire_station(&self.station)
+            ));
+        }
+        configured_sources.sort_unstable();
+        configured_sources.dedup();
+        let health = Health {
+            observed,
+            schema_version: SCHEMA.to_owned(),
+            input_mode: InputMode::DevelopmentProvider,
+            processing,
+            motion: None,
+            nowcast: None,
+            source: None,
+            channels: Vec::new(),
+            configured_sources,
+            receipt_stale_after_nanos: 5_000_000_000,
+            transport_link: LinkState::Reconnecting,
+            known_loss_events: 0,
+            retained_products: 0,
+            discarded_batches: 0,
+            failure_category: None,
+            finished: false,
+            clock_quality: ClockQuality::HostUnqualified,
+            data_age_qualified: false,
+            warning_capability: false,
+        };
+        health.validate()?;
+        let (sender, receiver) = watch::channel(Arc::new(View {
+            version: 0,
+            health,
+            products: Arc::from([]),
+            active_transport_session: None,
+        }));
+        self.ready
+            .send(receiver)
+            .map_err(|_| anyhow::anyhow!("regional station view receiver is unavailable"))?;
+        Ok(Publisher(sender))
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Publisher(watch::Sender<Arc<View>>);
+
+impl Publisher {
+    fn update(&self, observed: ClockReading, change: impl FnOnce(&mut View) -> bool) {
+        self.0.send_if_modified(|previous| {
+            if previous.health.finished {
+                return false;
+            }
+            let Some(version) = previous.version.checked_add(1) else {
+                return false;
+            };
+            let view = Arc::make_mut(previous);
+            if !change(view) {
+                return false;
+            }
+            view.version = version;
+            if observed.monotonic >= view.health.observed.monotonic {
+                view.health.observed = observed;
+            }
+            true
+        });
+    }
+
+    pub(super) fn transport(&self, event: &SeedLinkCaptureEvent, clock: &dyn Clock) {
+        let (link, session, loss) = match event {
+            SeedLinkCaptureEvent::ConnectionAttempted { .. }
+            | SeedLinkCaptureEvent::ReconnectScheduled { .. } => {
+                (LinkState::Reconnecting, None, false)
+            }
+            SeedLinkCaptureEvent::Connected { session_id, .. } => (
+                LinkState::Connected,
+                Some(Arc::from(session_id.as_str())),
+                false,
+            ),
+            SeedLinkCaptureEvent::TransportFailure { .. }
+            | SeedLinkCaptureEvent::StorageProbeFailure { .. } => (LinkState::Lost, None, true),
+            SeedLinkCaptureEvent::ExposureExcluded { .. } => {
+                if let Ok(observed) = clock.now() {
+                    self.withheld(observed);
+                }
+                return;
+            }
+            _ => return,
+        };
+        let Ok(observed) = clock.now() else {
+            return;
+        };
+        self.update(observed, |view| {
+            view.health.known_loss_events = view
+                .health
+                .known_loss_events
+                .saturating_add(u64::from(loss));
+            view.health.transport_link = link;
+            view.active_transport_session = session;
+            true
+        });
+    }
+
+    pub(super) fn withheld(&self, observed: ClockReading) {
+        self.update(observed, |view| {
+            view.health.known_loss_events = view.health.known_loss_events.saturating_add(1);
+            view.health.discarded_batches = view.health.discarded_batches.saturating_add(1);
+            true
+        });
+    }
+
+    pub(super) fn station(
+        &self,
+        record: Option<&NormalizedWaveformRecord>,
+        processing: Option<&Summary>,
+        failure: bool,
+        finished: bool,
+        observed: ClockReading,
+    ) {
+        self.update(observed, |view| {
+            let category = if finished && !failure {
+                view.health.failure_category.clone()
+            } else {
+                failure.then(|| "regional_station_processing".to_owned())
+            };
+            let mut changed = finished || view.health.failure_category != category;
+            view.health.failure_category = category;
+            if let Some(processing) = processing
+                && view.health.processing != *processing
+            {
+                view.health.processing = processing.clone();
+                changed = true;
+            }
+            if let Some(record) = record {
+                let channel = Channel::from_record(record);
+                if view
+                    .health
+                    .configured_sources
+                    .contains(&channel.canonical_source)
+                {
+                    let channels = &mut view.health.channels;
+                    match channels
+                        .binary_search_by(|old| old.canonical_source.cmp(&channel.canonical_source))
+                    {
+                        Ok(index) => channels[index] = channel,
+                        Err(index) => channels.insert(index, channel),
+                    }
+                    changed = true;
+                }
+            }
+            if finished {
+                view.health.finished = true;
+                view.health.transport_link = LinkState::Lost;
+                view.active_transport_session = None;
+            }
+            changed
+        });
+    }
+
+    pub(super) fn disconnected(&self, observed: ClockReading) {
+        self.update(observed, |view| {
+            view.active_transport_session = None;
+            view.health.transport_link = LinkState::Lost;
+            true
+        });
+    }
+}

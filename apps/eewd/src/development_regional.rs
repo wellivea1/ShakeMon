@@ -21,9 +21,11 @@ pub(crate) mod raw_epochs;
 mod shadow;
 mod source;
 mod standby;
+mod station_view;
 mod vertical_counts;
 pub use predecessor::PredecessorInput;
 pub use source::SourceSignature;
+pub use station_view::StationViewRequest;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,9 +50,10 @@ use eew_capture::{
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
-    GroundworkPipeline, MAX_CONFIGURATION_BYTES, ResponsePreparationCache, SeedLinkCaptureEvent,
-    SeedLinkIngressConnection, ValidatedConfig, ValidatedSeedLinkProvider,
-    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizedWaveformRecord,
+    ResponsePreparationCache, SeedLinkCaptureEvent, SeedLinkIngressConnection, ValidatedConfig,
+    ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_domain::UtcTimestamp;
@@ -746,6 +749,7 @@ struct StationContinuity {
     generation: Arc<AtomicU64>,
     selected_connection: String,
     standby: Option<Arc<standby::Route>>,
+    view: Option<station_view::Publisher>,
 }
 
 impl StationContinuity {
@@ -847,6 +851,7 @@ fn is_zero(value: &u64) -> bool {
 }
 
 struct StationWorker {
+    view: Option<station_view::Publisher>,
     key: SeedLinkStationKey,
     selected: String,
     runtime: RegionalStationRuntime,
@@ -1542,6 +1547,13 @@ impl StationWorker {
             event["motion_failure"] = json!(reason);
         }
         if self.publish(event, &update.products)? {
+            if delivery.connection == self.selected {
+                self.publish_station_view(
+                    update.failure.is_none().then_some(record.as_ref()),
+                    update.failure.is_some(),
+                    false,
+                );
+            }
             if self.working_retirement
                 && let Some(input) = &update.input_observation
             {
@@ -1660,6 +1672,7 @@ impl StationWorker {
                             .extend(fields);
                     }
                     if self.publish(event, &update.products)? {
+                        self.publish_station_view(None, update.failure.is_some(), false);
                         self.offer_source(None, &update, magnitude);
                     }
                 }
@@ -1702,6 +1715,25 @@ impl StationWorker {
             }
         }
         summary
+    }
+
+    fn publish_station_view(
+        &self,
+        record: Option<&NormalizedWaveformRecord>,
+        failure: bool,
+        finished: bool,
+    ) {
+        if let Some(view) = &self.view
+            && let Ok(observed) = self.clock.now()
+        {
+            view.station(
+                record,
+                self.runtime.processing_summary(&self.key),
+                failure,
+                finished,
+                observed,
+            );
+        }
     }
 }
 
@@ -1768,6 +1800,7 @@ async fn run_station(
         })
         .await?;
         if finish {
+            worker.publish_station_view(None, worker.authority.failure().is_some(), true);
             return Ok(worker.summary());
         }
     }
@@ -1849,6 +1882,11 @@ fn dispatch(
             route
                 .continuity
                 .break_continuity(id, false, &journal.authority);
+            if route.continuity.selected_connection == id
+                && let Some(view) = &route.continuity.view
+            {
+                view.withheld(enqueued_at);
+            }
             let reason = match error {
                 StationDispatchError::Full => "station_queue_full",
                 StationDispatchError::Closed => {
@@ -2207,6 +2245,10 @@ async fn run_connection(
         first.channel_capacity(),
         first.max_payload_bytes(),
     )?;
+    let station_view = routes
+        .values()
+        .filter(|route| route.continuity.selected_connection == group.id)
+        .find_map(|route| route.continuity.view.as_ref());
     let mut observations = DevelopmentCaptureObservations::default();
     let observe = |event: &SeedLinkCaptureEvent| {
         observations.observe(event);
@@ -2219,6 +2261,9 @@ async fn run_connection(
             &clock,
             &journal,
         );
+        if let Some(view) = station_view {
+            view.transport(event, clock.as_ref());
+        }
         if let Some(shadow) = &shadow {
             shadow.transport_event(&group.id, event);
         }
@@ -2260,6 +2305,11 @@ async fn run_connection(
         )
         .await
     };
+    if let Some(view) = station_view
+        && let Ok(observed) = clock.now()
+    {
+        view.disconnected(observed);
+    }
     if matches!(&acquisition, Err(eew_core::AcquisitionError::Clock(_))) {
         authority.fail("regional acquisition authority clock failed");
     }
@@ -2531,7 +2581,7 @@ pub async fn run_with_policy_predecessor(
         options,
         RegionalRunAdmission {
             observed_policy_predecessor,
-            source_signature: None,
+            ..RegionalRunAdmission::default()
         },
     )
     .await
@@ -2543,6 +2593,7 @@ pub struct RegionalRunAdmission {
     pub observed_policy_predecessor:
         Option<crate::regional_policy_publication::recovery::Predecessor>,
     pub source_signature: Option<SourceSignature>,
+    pub station_view: Option<StationViewRequest>,
 }
 
 pub async fn run_with_admission(
@@ -2557,12 +2608,32 @@ pub async fn run_with_admission(
     let RegionalRunAdmission {
         observed_policy_predecessor,
         source_signature,
+        mut station_view,
     } = admission;
     let working_retirement = options.working_retirement;
     let predecessor = &options.predecessor;
     let descriptor = read_bounded(path, MAX_DESCRIPTOR_BYTES)?;
     let config = Arc::new(serde_json::from_slice::<RegionalConfig>(&descriptor)?);
     validate_shape(&config)?;
+    if let Some(view) = &station_view {
+        let matches = |network: &str, station: &str| {
+            view.station.network() == network && view.station.station() == station
+        };
+        ensure!(
+            config
+                .stations
+                .iter()
+                .any(|station| matches(&station.network, &station.station)),
+            "regional station view requires an assigned station"
+        );
+        ensure!(
+            !config
+                .verified_standbys
+                .iter()
+                .any(|station| matches(&station.network, &station.station)),
+            "regional station view requires a fixed selected connection"
+        );
+    }
     let capture_successors = capture_grants::configured(&config.connections);
     ensure!(
         !capture_successors || (working_retirement && !options.shadow_dsp),
@@ -3180,6 +3251,30 @@ pub async fn run_with_admission(
             .selected_connection(&key)
             .context("missing selected station connection")?
             .to_owned();
+        let view = if station_view
+            .as_ref()
+            .is_some_and(|view| view.station == key)
+        {
+            Some(
+                station_view
+                    .take()
+                    .context("station view request")?
+                    .attach(
+                        ingress
+                            .get(&selected)
+                            .context("selected station ingress")?
+                            .connection
+                            .session(),
+                        runtime
+                            .processing_summary(&key)
+                            .context("selected station processing")?
+                            .clone(),
+                        clock.now()?,
+                    )?,
+            )
+        } else {
+            None
+        };
         let standby_route = config
             .verified_standbys
             .iter()
@@ -3243,6 +3338,7 @@ pub async fn run_with_admission(
                 generation: generation.clone(),
                 selected_connection: station.selected_connection.clone(),
                 standby: standby_route,
+                view: view.clone(),
             },
             queue_drops.clone(),
             config.station_queue_capacity,
@@ -3288,6 +3384,7 @@ pub async fn run_with_admission(
             })
             .transpose()?;
         let worker = StationWorker {
+            view,
             key: key.clone(),
             selected,
             runtime,
@@ -4148,6 +4245,7 @@ mod tests {
                         generation: Arc::new(AtomicU64::new(0)),
                         selected_connection: selected.to_owned(),
                         standby: None,
+                        view: None,
                     },
                 },
             );
@@ -4250,6 +4348,7 @@ mod tests {
                 generation: generation.clone(),
                 selected_connection: "primary".to_owned(),
                 standby: Some(standby.clone()),
+                view: None,
             },
             queue_drops.clone(),
             1,

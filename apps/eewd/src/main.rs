@@ -66,7 +66,7 @@ struct Cli {
 
     /// Explicit finite regional provider run using enabled profiles and pinned metadata.
     /// Real transport clocks remain unqualified; no warning delivery or restart resume.
-    #[arg(long, conflicts_with_all = ["serve", "dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
+    #[arg(long, conflicts_with_all = ["dry_run", "development_capture", "development_station_processing", "recorded_regional"])]
     development_regional: Option<PathBuf>,
 
     /// Require a detached signature for the selected regional verified_source input.
@@ -76,6 +76,11 @@ struct Cli {
     /// Independently pinned regional source-fitting Ed25519 public key in lowercase hex.
     #[arg(long, requires = "regional_source_signature")]
     trusted_regional_source_key: Option<String>,
+
+    /// Show one fixed regional station on the local console Station health panel.
+    #[arg(long, num_args=2, value_names=["NETWORK","STATION"], requires_all=["serve","development_regional"],
+        conflicts_with_all=["development_live_shadow","regional_policy_predecessor","lifecycle_root","lifecycle_demo","decision_root","development_replay_checkpoint"])]
+    regional_station_view: Vec<String>,
 
     /// Run bounded station DSP on provisional regional inputs and retain its private diagnostics.
     #[arg(long, requires = "development_regional", conflicts_with_all = ["regional_checkpoint", "regional_predecessor"])]
@@ -293,12 +298,26 @@ async fn run(cli: Cli) -> Result<()> {
         let current_directory = env::current_dir().context("determine current directory")?;
         let context =
             ConfigValidationContext::from_process(find_repository_root(&current_directory))?;
-        let (stop, shutdown) = tokio::sync::watch::channel(false);
-        let interrupt = tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                stop.send_replace(true);
-            }
-        });
+        let options = eewd::development_regional::RegionalRunOptions {
+            working_retirement: cli.regional_working_state,
+            checkpoint: cli.regional_checkpoint,
+            shadow_dsp: cli.regional_shadow_dsp,
+            station_motion: cli.regional_station_motion,
+            journal_segment_bytes: cli.regional_journal_segment_bytes,
+            predecessor: cli
+                .regional_predecessor
+                .as_ref()
+                .map(|result| {
+                    Ok::<_, anyhow::Error>(eewd::development_regional::PredecessorInput {
+                        result: result.clone(),
+                        sha256: cli
+                            .regional_predecessor_sha256
+                            .clone()
+                            .context("regional predecessor SHA-256 required")?,
+                    })
+                })
+                .transpose()?,
+        };
         let producer = serve::development_producer()?;
         let observed_policy_predecessor =
             serve::policy_predecessor(&cli.regional_policy_predecessor, &producer).await?;
@@ -316,36 +335,46 @@ async fn run(cli: Cli) -> Result<()> {
                 Ok(eewd::development_regional::SourceSignature { path, trusted_key })
             })
             .transpose()?;
+        let admission = eewd::development_regional::RegionalRunAdmission {
+            observed_policy_predecessor,
+            source_signature,
+            station_view: None,
+        };
+        if cli.serve {
+            let [network, station] = cli.regional_station_view.as_slice() else {
+                anyhow::bail!(
+                    "serving a regional run requires --regional-station-view NETWORK STATION"
+                );
+            };
+            let endpoint = cli.endpoint.map_or_else(serve::default_endpoint, Ok)?;
+            return serve::run_regional_station_view(
+                path.clone(),
+                context,
+                producer,
+                options,
+                admission,
+                eew_ingest::SeedLinkStationKey::new(network, station)?,
+                endpoint,
+                cli.service_instance_id,
+                cli.site_registry,
+                cli.development_signing_key,
+            )
+            .await;
+        }
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let interrupt = tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                stop.send_replace(true);
+            }
+        });
         let result = eewd::development_regional::run_with_admission(
             path,
             &context,
             producer,
             Arc::new(eew_core::SystemClock::new()),
             shutdown,
-            eewd::development_regional::RegionalRunOptions {
-                working_retirement: cli.regional_working_state,
-                checkpoint: cli.regional_checkpoint,
-                shadow_dsp: cli.regional_shadow_dsp,
-                station_motion: cli.regional_station_motion,
-                journal_segment_bytes: cli.regional_journal_segment_bytes,
-                predecessor: cli
-                    .regional_predecessor
-                    .as_ref()
-                    .map(|result| {
-                        Ok::<_, anyhow::Error>(eewd::development_regional::PredecessorInput {
-                            result: result.clone(),
-                            sha256: cli
-                                .regional_predecessor_sha256
-                                .clone()
-                                .context("regional predecessor SHA-256 required")?,
-                        })
-                    })
-                    .transpose()?,
-            },
-            eewd::development_regional::RegionalRunAdmission {
-                observed_policy_predecessor,
-                source_signature,
-            },
+            options,
+            admission,
         )
         .await;
         interrupt.abort();
@@ -773,6 +802,24 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(base.into_iter().chain([flag])).is_err());
         }
+    }
+
+    #[test]
+    fn regional_station_view_requires_both_the_local_service_and_regional_owner() {
+        let view = ["--regional-station-view", "XF", "REG01"];
+        assert!(Cli::try_parse_from(["eewd", "--serve"].into_iter().chain(view)).is_err());
+        let regional = ["eewd", "--development-regional", "private.json"];
+        assert!(Cli::try_parse_from(regional.into_iter().chain(view)).is_err());
+        assert!(Cli::try_parse_from(regional.into_iter().chain(["--serve"]).chain(view)).is_ok());
+        assert!(
+            Cli::try_parse_from(
+                regional
+                    .into_iter()
+                    .chain(["--serve", "--development-live-shadow"])
+                    .chain(view)
+            )
+            .is_err()
+        );
     }
 
     #[test]

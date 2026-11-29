@@ -25,6 +25,7 @@ unsupported. Neither path has continuous-operation, latency or warning qualifica
 | --- | --- | --- |
 | Raw capture | `eewctl provider capture` or `eewd --development-capture` | Enabled schema-4 development profile; finite raw capture |
 | Regional station processing | `eewd --development-regional PRIVATE_DESCRIPTOR` | Compatible finite v4 profiles, original pinned metadata and explicit station assignments |
+| Regional station health in the console | `eewd --serve --development-regional PRIVATE_DESCRIPTOR --regional-station-view NETWORK STATION` | One explicitly selected station with a fixed connection |
 | Capture with metadata | `eewd --development-capture` | Also enable development StationXML |
 | Station processing | Add `--development-station-processing` | Pinned metadata and supported /5 processing inputs |
 | Local live-shadow service | `eewd --serve --development-live-shadow` | Finite capture plus metadata; separate from replay |
@@ -37,6 +38,14 @@ unsupported. Neither path has continuous-operation, latency or warning qualifica
 > keep raw data and local configuration outside Git, and use an explicit new run
 > directory. These modes do not qualify clocks, scientific accuracy, public alerts
 > or automated protective action.
+
+For an approved regional run, open **System status → Station processing** in
+the console connected to the daemon's local endpoint. The selected station
+shows its configured channels, original admitted receipts, last sample time
+and host UTC receipt time. After a reconnect, the current delivery count
+waits for a fresh receipt from the negotiated session. The last admitted
+receipt stays available for inspection. Events on other regional connections
+remain in the regional journal.
 
 ## Configure and run a finite capture
 
