@@ -310,6 +310,10 @@ fn current_status(
 }
 
 #[cfg(test)]
+#[path = "regional_decision_peer_tests.rs"]
+mod peer_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{error::Error, sync::Arc};
 
