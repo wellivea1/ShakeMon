@@ -33,6 +33,8 @@ On a map with stations enabled, hover over a triangle to inspect its components.
 
 For a regional live-shadow channel, **Waveforms** ends the recent window at the newest retained sample time. **Station array** uses a common endpoint from the retained channels. A late record can fill a gap in either view without moving the endpoint backward. A held trace can remain visible with a stale label. Check transport receipt freshness separately in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
 
+For a configured regional count detector, **Stations** shows how many samples from the last completed window reached the detector and how many opening tests ran. The row withholds those counts when the matching input expires or changes session. Open **Waveforms** for the original window UTC and capture record.
+
 ## Network monitor
 
 The analysis **Map** opens with linked station traces. They sit beside a wide map and below a narrower one. When only station observations are available, the dock shows the readings. Use **Events** to open a published field for a particular source revision. The inspector identifies which product and native cell you are reading. **Products** and **Lineage** expose revisions, parents and model identities. **Map + alert** returns directly to the watch map.

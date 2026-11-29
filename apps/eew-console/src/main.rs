@@ -2096,8 +2096,13 @@ impl Console {
                     }),
                     View::Stations => self.padded_scroll(ui, "stations", |console, ui| {
                         if let Some(monitor) = console.projected.regional_station_monitor()
-                            && let Some(source) =
-                                station_monitor::show(ui, &console.backend, monitor, display_now)
+                            && let Some(source) = station_monitor::show(
+                                ui,
+                                &console.backend,
+                                monitor,
+                                &console.projected,
+                                display_now,
+                            )
                         {
                             console.live_waveform.select(&source);
                             console.selected_channel = Some(source);
