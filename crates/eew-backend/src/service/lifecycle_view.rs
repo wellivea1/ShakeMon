@@ -73,6 +73,9 @@ impl BackendService {
     /// acknowledged checkpoint with degradation; rejected commands remain errors.
     pub fn drive_lifecycle(&mut self) -> Result<Option<Delta>, BackendError> {
         if self.development_live_station_attached() {
+            if let Some(regional) = self.poll_development_regional_source()? {
+                return Ok(Some(regional));
+            }
             return self.poll_development_live_station();
         }
         if let Some(manager) = self.decisions.as_mut() {

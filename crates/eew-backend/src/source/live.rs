@@ -1,5 +1,8 @@
 //! Bounded live consumer of original unselected station candidates and picks.
 //! Reuses the historical fitter, lifecycle owner and native source/arrival publisher.
+mod publication;
+pub use publication::{RegionalSourceReceiver, RegionalSourceSender};
+
 use super::{
     HistoricalSourceConfig, InputProvenance, Run, SourceBasis, SourceRunSummary,
     SystemOnsetSummary, SystemSourceConfig, error,
@@ -1899,7 +1902,7 @@ fn capacity(reason: impl ToString) -> crate::BackendError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use eew_protocol::{BuildIdentity, OpaqueId, Revision};
     use std::error::Error;
@@ -1969,6 +1972,55 @@ mod tests {
             });
         }
         Ok(())
+    }
+
+    pub(crate) fn regional_desktop_fixture(
+        clock: &ManualClock,
+    ) -> Result<(Publisher, Vec<ProductEnvelope>), Box<dyn Error>> {
+        let config = fixture_config()?;
+        let start = clock.now()?.utc.utc();
+        let detectors = [
+            (
+                SeedLinkStationKey::new("XF", "R0")?,
+                StationDetectorConfiguration {
+                    configuration_sha256: Sha256Hex::parse(&"a".repeat(64))?,
+                    response_profile: ResponseCorrectionProfile::CompensatedAnchorV5,
+                },
+            ),
+            (
+                SeedLinkStationKey::new("XF", "R1")?,
+                StationDetectorConfiguration {
+                    configuration_sha256: Sha256Hex::parse(&"b".repeat(64))?,
+                    response_profile: ResponseCorrectionProfile::NyquistRegularizedV6,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut publisher = Publisher::new_regional_station_scoped_with_local_magnitude(
+            &crate::test_support::producer(),
+            &serde_json::to_vec(&config)?,
+            "regional.desktop.test",
+            start,
+            detectors,
+        )?;
+        clock.advance(eew_domain::DurationNanos::from_nanos(5_000_000_000))?;
+        let now = clock.now()?;
+        add_fixture_p_support(
+            &mut publisher,
+            1,
+            now.utc.utc(),
+            now.monotonic.nanos() + config.source.observation_window_nanos,
+        )?;
+        let fit = eew_source::associate(&publisher.state.observations, &config.source.fitting)?;
+        assert_eq!(fit.hypotheses.len(), 1);
+        publisher.state.actual_clock = Some(now);
+        publisher
+            .state
+            .revise(fit.hypotheses, now.monotonic.nanos())?;
+        let batch = publisher.update(&[], clock)?;
+        assert_eq!(batch.len(), 5, "{batch:?}");
+        Ok((publisher, batch))
     }
 
     #[test]

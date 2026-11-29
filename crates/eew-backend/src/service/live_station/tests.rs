@@ -434,3 +434,148 @@ fn live_waveform_command_reports_counts_and_gaps_only_for_configured_channels()
     );
     Ok(())
 }
+
+#[test]
+fn regional_source_desktop_relay_keeps_original_publishers_atomic() -> Result<(), Box<dyn Error>> {
+    use crate::source::live::{SOURCE_MAGNITUDE_SCHEMA, tests::regional_desktop_fixture};
+    use eew_protocol::Lifecycle;
+
+    let (mut service, clock, view) = fixture()?;
+    let (_station, station_view) = tokio::sync::watch::channel(Arc::new(view));
+    service.attach_development_live_station(station_view)?;
+    let (publisher, batch) = regional_desktop_fixture(&clock)?;
+    let (sender, receiver) = publisher.regional_publication_channel()?;
+    service.attach_development_regional_source(receiver)?;
+    assert!(
+        service
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|schema| schema == SOURCE_MAGNITUDE_SCHEMA)
+    );
+    let initial = service.store.sequence();
+    sender.offer_admitted(&batch)?;
+    let update = service
+        .drive_lifecycle()?
+        .ok_or("no desktop regional delta")?;
+    assert_eq!(update.previous_sequence, initial);
+    assert_eq!(update.changes.len(), batch.len());
+    for (change, product) in update.changes.iter().zip(&batch) {
+        assert_eq!(&change.product, product);
+        assert_eq!(service.store.get(&product.product_id), Some(product));
+    }
+    assert_eq!(
+        batch
+            .iter()
+            .filter(|p| p.product_kind == ProductKind::ArrivalField)
+            .count(),
+        2
+    );
+    assert_eq!(
+        batch
+            .iter()
+            .filter(|p| p.payload_schema_version == SOURCE_MAGNITUDE_SCHEMA)
+            .count(),
+        1
+    );
+    let old_epoch = service.stream_epoch.clone();
+    service.reset_stream(0)?;
+    assert_ne!(service.stream_epoch, old_epoch);
+    for product in &batch {
+        assert_eq!(service.store.get(&product.product_id), Some(product));
+    }
+
+    let exact_terminal = crate::live_station::motion::withdrawals(
+        &batch,
+        clock.now()?,
+        "authored regional owner stopped",
+    )?;
+    sender.offer_admitted(&exact_terminal)?;
+    drop(sender);
+    let update = service.drive_lifecycle()?.ok_or("no terminal delta")?;
+    for (change, original) in update.changes.iter().zip(&exact_terminal) {
+        assert_eq!(&change.product, original);
+        assert_eq!(change.product.lifecycle, Lifecycle::Expired);
+        assert_eq!(service.store.get(&original.product_id), Some(original));
+    }
+    assert_eq!(update.changes.len(), batch.len());
+    assert!(
+        service
+            .store
+            .current_products()
+            .iter()
+            .all(|p| !batch.iter().any(|b| b.product_id == p.product_id))
+    );
+    Ok(())
+}
+
+#[test]
+fn regional_source_desktop_relay_rejects_incomplete_cuts_and_withholds_at_the_lease()
+-> Result<(), Box<dyn Error>> {
+    use crate::source::live::{regional_publication_expiry, tests::regional_desktop_fixture};
+    use eew_protocol::Lifecycle;
+
+    let setup = || -> Result<_, Box<dyn Error>> {
+        let (mut service, clock, view) = fixture()?;
+        let (station, station_view) = tokio::sync::watch::channel(Arc::new(view));
+        service.attach_development_live_station(station_view)?;
+        let (publisher, batch) = regional_desktop_fixture(&clock)?;
+        let (sender, receiver) = publisher.regional_publication_channel()?;
+        service.attach_development_regional_source(receiver)?;
+        Ok((service, clock, station, sender, batch))
+    };
+
+    let (mut incomplete, _, _station, sender, batch) = setup()?;
+    let mut malformed = batch.clone();
+    let index = malformed
+        .iter()
+        .position(|p| p.product_kind == ProductKind::ArrivalField)
+        .ok_or("arrival missing")?;
+    malformed.remove(index);
+    sender.offer_admitted(&malformed)?;
+    incomplete.drive_lifecycle()?;
+    assert!(
+        batch
+            .iter()
+            .all(|product| incomplete.store.get(&product.product_id).is_none())
+    );
+    assert!(sender.offer_admitted(&batch).is_err());
+
+    let (mut late, clock, _station, sender, batch) = setup()?;
+    sender.offer_admitted(&batch)?;
+    assert_eq!(
+        late.drive_lifecycle()?
+            .ok_or("initial source")?
+            .changes
+            .len(),
+        batch.len()
+    );
+    let expiry = batch
+        .iter()
+        .map(|p| regional_publication_expiry(p, &batch))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .min()
+        .ok_or("no source lease")?;
+    let previous = clock.now()?.monotonic;
+    clock.advance(DurationNanos::from_nanos(expiry.nanos() - previous.nanos()))?;
+    let expired = late.drive_lifecycle()?.ok_or("lease withhold delta")?;
+    assert_eq!(expired.changes.len(), batch.len());
+    for change in expired.changes {
+        let p = change.product;
+        let old = batch
+            .iter()
+            .find(|old| old.product_id == p.product_id)
+            .ok_or("original")?;
+        assert_eq!(p.lifecycle, Lifecycle::Expired);
+        assert_eq!(p.revision, old.revision.next().ok_or("revision")?);
+        assert_eq!(p.payload, old.payload);
+        assert!(
+            p.status_reason
+                .as_ref()
+                .is_some_and(|reason| reason.contains("desktop lease elapsed"))
+        );
+    }
+    assert!(sender.offer_admitted(&batch).is_err());
+    Ok(())
+}

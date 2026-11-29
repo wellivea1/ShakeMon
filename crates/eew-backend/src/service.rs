@@ -654,6 +654,22 @@ impl BackendService {
                     eew_products::site_arrival::SCHEMA.to_owned(),
                 ]);
             }
+            if let Some(regional) = self
+                .live_station
+                .as_ref()
+                .and_then(|s| s.regional_source.as_ref())
+            {
+                capabilities.product_schema_versions.extend([
+                    "eew.product.event-hypothesis/1".to_owned(),
+                    eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned(),
+                    eew_products::arrival::ArrivalField::SCHEMA.to_owned(),
+                ]);
+                if regional.has_magnitude() {
+                    capabilities
+                        .product_schema_versions
+                        .push(eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA.to_owned());
+                }
+            }
         }
         if self.mode == BackendMode::ArchiveReplay {
             capabilities

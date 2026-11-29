@@ -64,7 +64,7 @@ impl BackendService {
             next_epoch.clone(),
             self.limits.journal_capacity as usize,
         )?;
-        let mut next_store = ProductStore::new(journal);
+        let mut next_store = ProductStore::new(journal.clone());
         // First, so a client always knows what the input is before it is told
         // anything derived from it.
         if self.mode != BackendMode::LiveShadow {
@@ -93,6 +93,17 @@ impl BackendService {
         }
         for (operation, envelope) in self.site_projection()? {
             next_store.apply(operation, envelope)?;
+        }
+        if let Some(regional) = self.regional_retained_products()
+            && !regional.is_empty()
+        {
+            let mut heads = next_store
+                .products()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            heads.extend(regional);
+            next_store = ProductStore::with_initial_products(journal, heads)?;
         }
         let old_store = std::mem::replace(&mut self.store, next_store);
         let old_policy_epoch =
