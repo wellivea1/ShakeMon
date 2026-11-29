@@ -833,6 +833,19 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
     let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
     config["verified_journal_encoding"] = json!("gzip");
     config["verified_journal_maximum_epochs"] = json!(2);
+    // Pin the grant cuts on complete authored station windows. Capture and
+    // sync scheduling on the debug daemon can separate adjacent channels.
+    let triplets = STATIONS[..2]
+        .iter()
+        .map(|station| {
+            CHANNELS.map(|channel| format!("FDSN:XF_{station}_00_H_H_{}", &channel[2..]))
+        })
+        .collect::<Vec<_>>();
+    config["verified_station_assembly"] = json!({
+        "maximum_wait_nanos": 2_000_000_000_u64,
+        "release": "complete_triplet_or_deadline",
+        "triplets": triplets
+    });
     {
         let pin = &mut config["connections"][0]["verified_capture_successors"][0]["profiles"][0];
         let profile = pin["path"].as_str().ok_or("successor profile")?;
@@ -921,11 +934,15 @@ async fn killed_rotating_daemon_recovers_only_the_selected_checkpoint_grants()
         .await
         .map_err(|error| error.to_string())?;
     for (index, channel) in CHANNELS.iter().enumerate() {
-        successor
-            .write_all(&frame(STATIONS[0], channel, 2, index as u64 + 7, 0)?)
-            .await?;
         independent
             .write_all(&frame(STATIONS[1], channel, 1, index as u64 + 4, 0)?)
+            .await?;
+        // Exercise the grant cut when the final successor component arrives late under the default budget.
+        if index + 1 == CHANNELS.len() {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        successor
+            .write_all(&frame(STATIONS[0], channel, 2, index as u64 + 7, 0)?)
             .await?;
     }
     let after = wait_checkpoint_for(&checkpoint, |snapshot| {
