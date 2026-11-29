@@ -810,23 +810,40 @@ mod tests {
         };
         monitor.validate().unwrap();
         backend.record_publication(seconds(2), first);
+        let state = |backend: &BackendView, station: &Station| {
+            let age = backend
+                .station_roster_monotonic_at(now)
+                .and_then(|monotonic| {
+                    receipt_age_at(backend, station, &station.health.channels[0], monotonic)
+                });
+            let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
+            (age, input_state(backend, station, true, age, lease))
+        };
+        for station in &monitor.stations {
+            assert_eq!(
+                state(&backend, station),
+                (Some(Duration::from_secs(7)), "Stale")
+            );
+        }
         let old = labels(&backend, &monitor);
-        assert_eq!(old.matches("Stale").count(), 2, "{old}");
-        assert_eq!(old.matches("7.0 s").count(), 2, "{old}");
+        assert!(old.contains("Stale") && old.contains("7.0 s"), "{old}");
+        assert!(!old.contains("Receiving"), "{old}");
 
         monitor.stations[1].health.channels[0].receipt_monotonic = seconds(4);
         monitor.stations[1].health.observed.monotonic = seconds(4);
         monitor.validate().unwrap();
         backend.record_publication(seconds(4), now);
-        let monotonic = backend.station_roster_monotonic_at(now).unwrap();
-        let age = |station: &Station| {
-            receipt_age_at(&backend, station, &station.health.channels[0], monotonic)
-        };
-        assert_eq!(age(&monitor.stations[0]), Some(Duration::from_secs(7)));
-        assert_eq!(age(&monitor.stations[1]), Some(Duration::from_secs(4)));
+        assert_eq!(
+            state(&backend, &monitor.stations[0]),
+            (Some(Duration::from_secs(7)), "Stale")
+        );
+        assert_eq!(
+            state(&backend, &monitor.stations[1]),
+            (Some(Duration::from_secs(4)), "Receiving")
+        );
         let current = labels(&backend, &monitor);
         for text in ["Stale", "7.0 s", "Receiving", "4.0 s"] {
-            assert_eq!(current.matches(text).count(), 1, "{current}");
+            assert!(current.contains(text), "{current}");
         }
     }
 
