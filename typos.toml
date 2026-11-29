@@ -25,6 +25,8 @@ datas = "datas"
 FinDer = "FinDer"
 libmseed = "libmseed"
 libslink = "libslink"
+# Registered FDSN station code used in the joint historical replay.
+LAF = "LAF"
 miniSEED = "miniSEED"
 ND = "ND"
 NonLinLoc = "NonLinLoc"

@@ -523,6 +523,7 @@ pub struct DetectorInputPipeline {
     assembler: ComponentAssembler,
     health: WaveformHealthAnalyzer,
     correction: CausalResponseCorrectionAnalyzer,
+    archived_pdr_correction: Option<CausalResponseCorrectionAnalyzer>,
     resampling: CausalResamplingAnalyzer,
     orientation: CanonicalOrientationAnalyzer,
     coherence: ComponentCoherenceAnalyzer,
@@ -594,6 +595,7 @@ impl DetectorInputPipeline {
                 config.response_correction(),
                 config.response_correction_profile(),
             ),
+            archived_pdr_correction: None,
             resampling: CausalResamplingAnalyzer::new(config.resampling()),
             orientation: CanonicalOrientationAnalyzer::new(config.orientation()),
             coherence: ComponentCoherenceAnalyzer::new(config.component_coherence()),
@@ -615,6 +617,31 @@ impl DetectorInputPipeline {
     pub fn with_pdr_response_coefficients(mut self, coefficients: PdrResponseCoefficients) -> Self {
         self.correction.set_pdr_response_coefficients(coefficients);
         self
+    }
+
+    pub(crate) fn with_archived_pdr_correction(
+        mut self,
+        coefficients: PdrResponseCoefficients,
+    ) -> Self {
+        let mut correction = CausalResponseCorrectionAnalyzer::with_profile(
+            self.config.response_correction(),
+            ResponseCorrectionProfile::PdrFixedDevelopment,
+        );
+        correction.set_pdr_response_coefficients(coefficients);
+        self.archived_pdr_correction = Some(correction);
+        self
+    }
+
+    fn correction_for_group(
+        &mut self,
+        group: &ComponentGroupKey,
+    ) -> &mut CausalResponseCorrectionAnalyzer {
+        if let Some(correction) = self.archived_pdr_correction.as_mut()
+            && ResponseCorrectionProfile::is_registered_pdr_fixed_group(group)
+        {
+            return correction;
+        }
+        &mut self.correction
     }
 
     #[must_use]
@@ -763,6 +790,9 @@ impl DetectorInputPipeline {
             let discarded = self.assembler.reset_preserving_closed_progress()?;
             self.health.reset()?;
             self.correction.reset()?;
+            if let Some(correction) = self.archived_pdr_correction.as_mut() {
+                correction.reset()?;
+            }
             self.resampling.reset()?;
             self.coherence.reset()?;
             Ok(discarded)
@@ -829,6 +859,10 @@ impl DetectorInputPipeline {
 
     #[must_use]
     pub fn statistics(&self) -> DetectorInputPipelineStatistics {
+        let mut response_correction = self.correction.statistics();
+        if let Some(correction) = &self.archived_pdr_correction {
+            response_correction.include(correction.statistics());
+        }
         DetectorInputPipelineStatistics {
             schema_version: "eew.detector-input-pipeline.statistics/1",
             pipeline_identity: DETECTOR_INPUT_PIPELINE_IDENTITY,
@@ -840,7 +874,7 @@ impl DetectorInputPipeline {
             station_barriers: self.counters.station_barriers,
             component_assembly: self.assembler.statistics(),
             waveform_health: self.health.statistics(),
-            response_correction: self.correction.statistics(),
+            response_correction,
             resampling: self.resampling.statistics(),
             orientation: self.orientation.statistics(),
             component_coherence: self.coherence.statistics(),
@@ -889,7 +923,9 @@ impl DetectorInputPipeline {
         let mut processed = Vec::with_capacity(windows.len());
         for window in windows {
             let health = self.health.assess_window(&window)?;
-            let corrected = self.correction.process_window(&window, &health)?;
+            let corrected = self
+                .correction_for_group(&window.summary().group)
+                .process_window(&window, &health)?;
             let resampling = self.resampling.process_window(&corrected)?;
             let orientation = self.orientation.process_window(&resampling)?;
             let component_coherence = self.coherence.process_window(&orientation)?;
@@ -1027,7 +1063,8 @@ impl DetectorInputPipeline {
     ) -> Result<(), DetectorInputPipelineError> {
         let sources = summary.barrier_sources();
         self.health.reset_sources(&sources)?;
-        self.correction.reset_sources(&sources)?;
+        self.correction_for_group(&summary.group)
+            .reset_sources(&sources)?;
         self.resampling.reset_sources(&sources)?;
         self.coherence.reset_group(&summary.group)?;
         self.counters.station_barriers = self

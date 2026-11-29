@@ -269,6 +269,7 @@ pub use coverage_watermark::{
     CoverageWatermarkError, CoverageWatermarkReplayResult, CoverageWatermarkReplaySummary,
     CoverageWatermarkStager, CoverageWindowDecision, CoverageWindowOutcome, MissingComponent,
     run_coverage_watermark_replay, run_coverage_watermark_replay_cancellable,
+    run_coverage_watermark_replay_cancellable_with_laf_pdr_response,
     run_coverage_watermark_replay_cancellable_with_pdr_response,
 };
 pub use decision_lifecycle::{
@@ -465,10 +466,11 @@ pub use response_correction::{
     CausalResponseCorrectionFrequencyResponse, CausalResponseCorrectionSamples,
     CausalResponseCorrectionStatistics, DEVELOPMENT_DISPLACEMENT_IDENTITY,
     DEVELOPMENT_DISPLACEMENT_WARMUP_NANOS, DisplacementStartup, InstrumentResponseGridError,
-    MAX_CORRECTION_RESPONSE_STAGES, RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES,
-    ResponseCorrectionContinuity, ResponseCorrectionImplementation, ResponseCorrectionProfile,
-    ResponseCorrectionResetReason, ResponseCorrectionUnavailableReason, ResponseCorrectionValidity,
-    ResponseDesignPreparation, ResponsePreparationCache, ResponseRoot,
+    MAX_CORRECTION_RESPONSE_STAGES, PDR_FIXED_SNAPSHOT_SHA256,
+    RESPONSE_CORRECTION_LOOKAHEAD_SAMPLES, ResponseCorrectionContinuity,
+    ResponseCorrectionImplementation, ResponseCorrectionProfile, ResponseCorrectionResetReason,
+    ResponseCorrectionUnavailableReason, ResponseCorrectionValidity, ResponseDesignPreparation,
+    ResponsePreparationCache, ResponseRoot,
 };
 pub use rt0_control::{
     MAX_RT0_CONTROL_ARTIFACT_BYTES, MAX_RT0_RAW_OBJECTS, MAX_RT0_RESULT_EVIDENCE_REFERENCES,

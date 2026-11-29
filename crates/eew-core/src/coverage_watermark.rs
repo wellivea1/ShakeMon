@@ -52,8 +52,8 @@ use crate::{
     DetectorInputPipeline, DetectorInputPipelineConfig, DetectorInputPipelineError,
     DetectorInputPipelineStatistics, ExpectedGroupIdentity, ExpectedStreamIdentity,
     ExpectedStreamRegistry, FrontierAdvance, FrontierError, GridSampleRate, ManualClock,
-    NormalizedWaveformRecord, PdrResponseCoefficients, SampleGrid, SampleGridError,
-    StreamObservation, WindowIndex,
+    NormalizedWaveformRecord, PdrResponseCoefficients, ResponseCorrectionProfile, SampleGrid,
+    SampleGridError, StreamObservation, WindowIndex,
 };
 
 /// Historical version-1 identity of the coverage-watermark runner, ADR-0041.
@@ -240,6 +240,10 @@ impl CoverageWatermarkReplayResult {
 pub enum CoverageWatermarkError {
     #[error("coverage-watermark preparation cancelled; no partial result returned")]
     Cancelled,
+    #[error(
+        "the joint archive correction requires the registered CI.LAF. and CI.PDR. groups and the /6 base profile"
+    )]
+    InvalidLafPdrResponseScope,
     #[error("group {group} declares streams at {first} Hz and {second} Hz; one grid is required")]
     GroupRateDisagreement {
         group: String,
@@ -644,9 +648,50 @@ pub fn run_coverage_watermark_replay_cancellable_with_pdr_response(
         registry,
         pipeline_config,
         limits,
-        Some(pdr_response),
+        Some(PdrArchiveCorrection::EntireReplay(pdr_response)),
         cancelled,
     )
+}
+
+/// Runs the registered LAF/PDR archive pair on the same verified coverage clock.
+/// Each group's response is admitted and applied by its existing corrector.
+///
+/// # Errors
+///
+/// Returns an error on a different instrument scope or any normal replay failure.
+pub fn run_coverage_watermark_replay_cancellable_with_laf_pdr_response(
+    plan: CausalArchiveReplayPlan,
+    registry: ExpectedStreamRegistry,
+    pipeline_config: DetectorInputPipelineConfig,
+    limits: CausalArchiveReplayLimits,
+    pdr_response: PdrResponseCoefficients,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CoverageWatermarkReplayResult, CoverageWatermarkError> {
+    if pipeline_config.response_correction_profile()
+        != ResponseCorrectionProfile::NyquistRegularizedV6
+        || registry.groups().count() != 2
+        || !registry.groups().all(|group| {
+            group.network() == "CI"
+                && matches!(group.station(), "LAF" | "PDR")
+                && group.location().is_empty()
+                && group.channel_family() == "HH"
+        })
+    {
+        return Err(CoverageWatermarkError::InvalidLafPdrResponseScope);
+    }
+    run_coverage_watermark_replay_inner(
+        plan,
+        registry,
+        pipeline_config,
+        limits,
+        Some(PdrArchiveCorrection::RegisteredGroup(pdr_response)),
+        cancelled,
+    )
+}
+
+enum PdrArchiveCorrection {
+    EntireReplay(PdrResponseCoefficients),
+    RegisteredGroup(PdrResponseCoefficients),
 }
 
 fn run_coverage_watermark_replay_inner(
@@ -654,7 +699,7 @@ fn run_coverage_watermark_replay_inner(
     registry: ExpectedStreamRegistry,
     pipeline_config: DetectorInputPipelineConfig,
     limits: CausalArchiveReplayLimits,
-    pdr_response: Option<PdrResponseCoefficients>,
+    pdr_response: Option<PdrArchiveCorrection>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<CoverageWatermarkReplayResult, CoverageWatermarkError> {
     if cancelled() {
@@ -663,8 +708,15 @@ fn run_coverage_watermark_replay_inner(
     let (records, plan_summary) = plan.into_parts();
     let mut stager =
         CoverageWatermarkStager::new(registry, pipeline_config, limits.max_output_frames())?;
-    if let Some(coefficients) = pdr_response {
-        stager.pipeline = stager.pipeline.with_pdr_response_coefficients(coefficients);
+    if let Some(correction) = pdr_response {
+        stager.pipeline = match correction {
+            PdrArchiveCorrection::EntireReplay(coefficients) => {
+                stager.pipeline.with_pdr_response_coefficients(coefficients)
+            }
+            PdrArchiveCorrection::RegisteredGroup(coefficients) => {
+                stager.pipeline.with_archived_pdr_correction(coefficients)
+            }
+        };
     }
 
     let clock = ManualClock::new(
