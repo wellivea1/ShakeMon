@@ -2671,25 +2671,25 @@ async fn wait_for_standby_row(
     journal: &Path,
     kind: &str,
     status: Option<&str>,
-) -> Result<(), PeerError> {
-    tokio::time::timeout(std::time::Duration::from_secs(7), async {
+) -> Result<Value, PeerError> {
+    let row = tokio::time::timeout(std::time::Duration::from_secs(7), async {
         loop {
-            if fs::read_to_string(journal).is_ok_and(|rows| {
+            if let Some(row) = fs::read_to_string(journal).ok().and_then(|rows| {
                 rows.lines()
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                    .any(|row| {
+                    .find(|row| {
                         row["record_type"] == kind
                             && status.is_none_or(|wanted| row["proof"]["status"] == wanted)
                     })
             }) {
-                break;
+                return row;
             }
             tokio::time::sleep(std::time::Duration::from_millis(15)).await;
         }
     })
     .await
     .map_err(|_| format!("standby journal did not emit {kind} ({status:?})"))?;
-    Ok(())
+    Ok(row)
 }
 
 #[tokio::test]
@@ -2718,6 +2718,16 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             .push(profile(root.path(), "b", primary_station, b_port)?);
         config["verified_standbys"] =
             json!([{"network":"XF","station":primary_station,"connection":"b"}]);
+        // This fixture requires a complete primary overlap reference. Each
+        // component waits for real disk verification before reaching assembly.
+        let triplets = [primary_station, healthy_station].map(|station| {
+            CHANNELS.map(|channel| format!("FDSN:XF_{station}_00_H_H_{}", &channel[2..]))
+        });
+        config["verified_station_assembly"] = json!({
+            "maximum_wait_nanos": 2_000_000_000_u64,
+            "release": "complete_triplet_or_deadline",
+            "triplets": triplets,
+        });
         fs::write(&path, serde_json::to_vec(&config)?)?;
         replace_profile_limits(
             &path,
@@ -2790,7 +2800,16 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             }
             progress.wait(&observed, 12).await?;
             a.shutdown().await?;
-            wait_for_standby_row(&observed, "connection_replacement", None).await?;
+            let handover = wait_for_standby_row(&observed, "connection_replacement", None).await?;
+            assert_eq!(handover["station"], primary_station);
+            assert_eq!(handover["previous_connection"], "a");
+            assert_eq!(handover["replacement_connection"], "b");
+            if conflicting {
+                assert_eq!(handover["status"], "withheld", "{handover:#}");
+                assert_eq!(handover["reason"], "replacement_occurrence_conflicts");
+            } else {
+                assert_eq!(handover["status"], "selected", "{handover:#}");
+            }
             b.write_all(&stale).await?;
             for packet in future.iter().chain(&healthy_frames[3..]) {
                 b.write_all(packet).await?;
@@ -2850,17 +2869,32 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 .find(|report| report["connection"] == name)
                 .and_then(|report| report["read_back_verified_records"].as_u64())
         };
+        let b_expected = if renew_session { 24 } else { 16 };
         assert_eq!(verified("a"), Some(6));
-        assert_eq!(verified("b"), Some(if renew_session { 24 } else { 16 }));
-        let journal_text = fs::read_to_string(journal)?;
+        assert_eq!(verified("b"), Some(b_expected));
+        let a_capture = verify_capture_directory(&FilesystemCaptureStorage::open_existing(
+            root.path().join("runs/a/raw"),
+        )?)?;
+        let b_capture = verify_capture_directory(&FilesystemCaptureStorage::open_existing(
+            root.path().join("runs/b/raw"),
+        )?)?;
+        assert_eq!(a_capture.len(), 6);
+        assert_eq!(b_capture.len(), usize::try_from(b_expected)?);
+        let rows = verified_cold_journal(journal.parent().ok_or("run root")?, &result)?;
+        let delivered = rows
+            .iter()
+            .filter(|row| row["record_type"] == "station_delivery")
+            .count();
         assert_eq!(
-            result["journal"]["sha256"],
-            format!("{:x}", Sha256::digest(journal_text.as_bytes()))
+            delivered,
+            if renew_session {
+                24
+            } else if conflicting {
+                22
+            } else {
+                21
+            }
         );
-        let rows = journal_text
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?;
         let handover = rows
             .iter()
             .position(|row| row["record_type"] == "connection_replacement")
@@ -2930,6 +2964,8 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 );
                 assert_eq!(proof["selected"]["provider"], "authored-a");
                 assert_eq!(proof["replacement"]["provider"], "authored-b");
+                verify_standby_witness_receipt(&proof["selected"], &a_capture)?;
+                verify_standby_witness_receipt(&proof["replacement"], &b_capture)?;
             }
             assert!(after.iter().any(|row| {
                 row["record_type"] == "standby_input_withheld"
@@ -2966,6 +3002,8 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 assert_eq!(old["endpoint"], new["endpoint"]);
                 assert_ne!(old["transport_session"], new["transport_session"]);
                 assert_eq!(old["sample_bits_sha256"], new["sample_bits_sha256"]);
+                verify_standby_witness_receipt(old, &b_capture)?;
+                verify_standby_witness_receipt(new, &b_capture)?;
             }
             assert!(
                 after[..index]
@@ -2992,6 +3030,19 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             );
         }
     }
+    Ok(())
+}
+
+fn verify_standby_witness_receipt(
+    witness: &Value,
+    captures: &[eew_capture::VerifiedCapture],
+) -> Result<(), Box<dyn Error>> {
+    let parent = captures
+        .iter()
+        .find(|capture| witness["record_id"] == capture.receipt().record_id)
+        .ok_or("standby proof parent is absent from verified capture")?;
+    assert_eq!(witness["manifest_sha256"], parent.receipt().manifest_sha256);
+    assert_eq!(witness["payload_sha256"], parent.receipt().payload_sha256);
     Ok(())
 }
 
