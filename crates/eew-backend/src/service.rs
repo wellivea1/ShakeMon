@@ -636,7 +636,7 @@ impl BackendService {
             if self
                 .live_station
                 .as_ref()
-                .is_some_and(|s| s.latest.health.nowcast.is_some())
+                .is_some_and(|s| s.latest.health.nowcast.is_some() || s.regional_nowcast.is_some())
             {
                 capabilities
                     .product_schema_versions

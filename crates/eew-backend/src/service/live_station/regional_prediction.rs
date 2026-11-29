@@ -97,7 +97,7 @@ impl BackendService {
                         "regional prediction desktop relay missed an admitted cut",
                     ));
                 }
-                self.commit_regional_source_cut(next, changes, now)
+                self.commit_regional_products(next, changes, now)
             })();
             if let Err(error) = staged {
                 tracing::warn!(%error, "refused regional prediction desktop cut");

@@ -7,6 +7,7 @@ use crate::live_station::view::{InputMode, View};
 use eew_protocol::ProductEnvelope;
 use sha2::{Digest, Sha256};
 
+mod regional_nowcast;
 mod regional_prediction;
 mod regional_source;
 
@@ -15,6 +16,7 @@ pub(super) const QUALIFICATION: &str = "EXPERIMENTAL DEVELOPMENT LIVE SHADOW · 
 pub(super) struct Source {
     receiver: tokio::sync::watch::Receiver<Arc<View>>,
     pub(super) regional_source: Option<crate::source::live::RegionalSourceReceiver>,
+    pub(super) regional_nowcast: Option<crate::live_station::nowcast::RegionalNowcastReceiver>,
     pub(super) regional_prediction: Option<crate::source::prediction::RegionalPredictionReceiver>,
     pub(super) latest: Arc<View>,
     pub(super) waveforms: Option<crate::waveform::LiveWaveformHistory>,
@@ -199,6 +201,7 @@ impl BackendService {
         self.live_station = Some(Source {
             receiver,
             regional_source: None,
+            regional_nowcast: None,
             regional_prediction: None,
             latest: Arc::clone(&latest),
             waveforms,

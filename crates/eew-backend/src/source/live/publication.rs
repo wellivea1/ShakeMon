@@ -85,6 +85,10 @@ impl Publisher {
 }
 
 impl RegionalSourceSender {
+    pub(crate) fn refuse(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
     /// Offer one exact cut after the authoritative owner admits it to its journal.
     /// The producer never waits on desktop IPC. A missed cut closes the projection.
     pub fn offer_admitted(&self, products: &[ProductEnvelope]) -> Result<(), crate::BackendError> {

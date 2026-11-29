@@ -29,13 +29,22 @@ impl BackendService {
 
     pub(in crate::service) fn regional_retained_products(&self) -> Option<Vec<ProductEnvelope>> {
         let station = self.live_station.as_ref()?;
-        let regional = station.regional_source.as_ref()?;
+        if station.regional_source.is_none() && station.regional_nowcast.is_none() {
+            return None;
+        }
         Some(
             self.store
                 .products()
                 .into_iter()
                 .filter(|p| {
-                    regional.owns(p)
+                    station
+                        .regional_source
+                        .as_ref()
+                        .is_some_and(|source| source.owns(p))
+                        || station
+                            .regional_nowcast
+                            .as_ref()
+                            .is_some_and(|nowcast| nowcast.owns(p))
                         || station
                             .regional_prediction
                             .as_ref()
@@ -120,7 +129,7 @@ impl BackendService {
         let withheld = crate::live_station::motion::withdrawals(&history, now, reason)?;
         let mut next = self.store.fork_committed()?;
         let changes = apply(&mut next, withheld)?;
-        let delta = self.commit_regional_source_cut(next, changes, now)?;
+        let delta = self.commit_regional_products(next, changes, now)?;
         source.stop();
         source.next_expiry = None;
         Ok(delta)
@@ -154,11 +163,11 @@ impl BackendService {
                 "regional source cannot withhold all active heads in a desktop delta",
             ));
         }
-        let delta = self.commit_regional_source_cut(next, changes, now)?;
+        let delta = self.commit_regional_products(next, changes, now)?;
         Ok((delta, expiry))
     }
 
-    pub(super) fn commit_regional_source_cut(
+    pub(super) fn commit_regional_products(
         &mut self,
         store: ProductStore,
         changes: Vec<Change>,

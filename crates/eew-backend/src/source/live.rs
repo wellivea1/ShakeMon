@@ -1,6 +1,6 @@
 //! Bounded live consumer of original unselected station candidates and picks.
 //! Reuses the historical fitter, lifecycle owner and native source/arrival publisher.
-pub(super) mod publication;
+pub(crate) mod publication;
 pub use publication::{RegionalSourceReceiver, RegionalSourceSender};
 
 use super::{

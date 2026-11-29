@@ -1,4 +1,7 @@
 //! Bounded live projection of original independent station motion.
+mod publication;
+pub use publication::{RegionalNowcastReceiver, RegionalNowcastSender};
+
 use std::collections::BTreeMap;
 
 use eew_core::{Clock, ClockReading};
@@ -95,6 +98,7 @@ pub struct Publisher {
     start: UtcTimestamp,
     inputs: BTreeMap<String, (NowcastInput, MonotonicTimestamp)>,
     active: Option<Active>,
+    returned: publication::ReturnedCut,
     episode: u64,
     next_age: Option<(i64, MonotonicTimestamp)>,
     last_monotonic: Option<MonotonicTimestamp>,
@@ -209,6 +213,7 @@ impl Publisher {
             start,
             inputs: BTreeMap::new(),
             active: None,
+            returned: publication::ReturnedCut::default(),
             episode: 0,
             next_age: None,
             last_monotonic: None,
@@ -246,6 +251,7 @@ impl Publisher {
         parents: &[ProductEnvelope],
         clock: &dyn Clock,
     ) -> Result<(ClockReading, Vec<ProductEnvelope>), crate::BackendError> {
+        self.returned = publication::ReturnedCut::default();
         self.check_station_producers(parents)?;
         let confirmed = (!matches!(self.comparison_budget, ComparisonBudget::LegacyRun))
             .then(|| self.summary.clone());
@@ -256,7 +262,10 @@ impl Publisher {
         {
             self.summary = confirmed;
         }
-        outcome.map(|products| (checked, products))
+        outcome.map(|products| {
+            self.record_returned_cut(&products);
+            (checked, products)
+        })
     }
 
     // Validate the complete station batch before changing leases or admitted inputs.
@@ -552,6 +561,7 @@ impl Publisher {
     }
 
     pub fn retire_withdrawn(&mut self) -> Result<(), crate::BackendError> {
+        self.returned = publication::ReturnedCut::default();
         self.retire_projection()?;
         self.inputs.clear();
         self.invalidated = false;
@@ -598,6 +608,7 @@ impl Publisher {
             .summary
             .expiry_products
             .saturating_add(withdrawals.len() as u64);
+        self.record_returned_cut(&withdrawals);
         Ok((withdrawals, !self.inputs.is_empty()))
     }
 
@@ -619,6 +630,7 @@ impl Publisher {
             .summary
             .expiry_products
             .saturating_add(products.len() as u64);
+        self.record_returned_cut(&products);
         Ok(products)
     }
 
@@ -672,7 +684,7 @@ fn bad(reason: impl std::fmt::Display) -> crate::BackendError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use eew_core::{ClockError, ManualClock};
     use eew_domain::ServerReceiptTimestamp;
@@ -798,6 +810,55 @@ mod tests {
             UtcTimestamp::from_unix_nanos(30_020_000_000).unwrap(),
         ));
         (publisher, parent)
+    }
+
+    pub(crate) fn regional_desktop_motion_fixture(
+        clock: &ManualClock,
+    ) -> Result<(Publisher, [ProductEnvelope; 3]), Box<dyn std::error::Error>> {
+        use eew_domain::DurationNanos;
+
+        let (template, original) = fixture(60_000_000_000);
+        let start = clock.now()?.utc.utc();
+        clock.advance(DurationNanos::from_nanos(20_000_000))?;
+        let now = clock.now()?;
+        let expiry = UtcTimestamp::from_unix_nanos(now.utc.utc().unix_nanos() + 30_000_000_000)?;
+        let make = |index: u8| -> Result<ProductEnvelope, Box<dyn std::error::Error>> {
+            let mut product = original.clone();
+            product.product_id = OpaqueId::new("motion", format!("motion.regional.{index}"))?;
+            product.producer.configuration_sha256 =
+                Sha256Hex::from_content_hash(ContentHash::from_bytes([index; 32]));
+            product.created_utc = ProtocolTimestamp::from_utc(now.utc.utc());
+            product.effective_utc = product.created_utc;
+            product.expiry_utc = Some(ProtocolTimestamp::from_utc(expiry));
+            product.payload["observation_id"] = serde_json::json!(product.product_id.as_str());
+            product.payload["station_id"] = serde_json::json!(format!("XF.AUTH{index}.00"));
+            product.payload["session_start_utc"] = serde_json::to_value(start)?;
+            product.payload["available_at_utc"] = serde_json::to_value(now.utc.utc())?;
+            product.payload["motion_processing_completed"] = serde_json::to_value(now)?;
+            for measure in ["pga", "pgv"] {
+                product.payload[measure]["valid_grid_start_utc"] = serde_json::to_value(start)?;
+                product.payload[measure]["valid_grid_end_exclusive_utc"] =
+                    serde_json::to_value(now.utc.utc())?;
+            }
+            Ok(product)
+        };
+        let products = [make(1)?, make(2)?, make(3)?];
+        let configurations = MotionConfigurations::ByStation(
+            products
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (format!("XF.AUTH{}", i + 1), p.producer.configuration_sha256))
+                .collect(),
+        );
+        let publisher = Publisher::new_regional_working(
+            &original.producer,
+            template.original_config(),
+            ContentHash::from_bytes([3; 32]),
+            start,
+            configurations,
+            16,
+        )?;
+        Ok((publisher, products))
     }
 
     #[test]

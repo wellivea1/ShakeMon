@@ -774,3 +774,215 @@ fn regional_prediction_desktop_keeps_native_successor_in_the_same_epoch()
     }
     Ok(())
 }
+
+#[test]
+fn regional_nowcast_desktop_is_source_independent_and_keeps_original_cells_and_lease()
+-> Result<(), Box<dyn Error>> {
+    use crate::live_station::nowcast::tests::regional_desktop_motion_fixture;
+    use eew_products::direct_motion::{DirectMotionNowcast, LIVE_SCHEMA, MotionMeasure};
+    use eew_protocol::Lifecycle;
+    use sha2::{Digest, Sha256};
+
+    let (mut service, clock, view) = fixture()?;
+    let (_station, station_view) = tokio::sync::watch::channel(Arc::new(view));
+    service.attach_development_live_station(station_view)?;
+    let (mut publisher, originals) = regional_desktop_motion_fixture(&clock)?;
+    let (sender, receiver) = publisher.regional_publication_channel()?;
+    service.attach_development_regional_nowcast(receiver)?;
+    assert!(
+        service
+            .capabilities()
+            .product_schema_versions
+            .iter()
+            .any(|s| s == LIVE_SCHEMA)
+    );
+
+    let first = publisher.update(&originals[..2], &clock)?;
+    assert_eq!(first.len(), 2);
+    let reading = clock.now()?;
+    for (i, product) in first.iter().enumerate() {
+        let grid: DirectMotionNowcast = serde_json::from_value(product.payload.clone())?;
+        assert_eq!(grid.measure, [MotionMeasure::Pga, MotionMeasure::Pgv][i]);
+        assert_eq!(grid.inputs.len(), 2);
+        assert!(
+            grid.cells
+                .iter()
+                .all(|cell| cell.value_si.is_some_and(|x| x > 0.0))
+        );
+        for (typed, original) in grid.inputs.iter().zip(&originals) {
+            assert_eq!(typed.motion.observation_id, original.product_id.as_str());
+            assert_eq!(
+                typed.payload_sha256,
+                format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&original.payload)?)
+                )
+            );
+            assert_eq!(
+                typed.expiry_unix_nanos,
+                original.expiry_utc.ok_or("input lease")?.unix_nanos()
+            );
+        }
+        let expiry = grid
+            .live_timing
+            .ok_or("original regional lease")?
+            .expiry_monotonic;
+        assert_eq!(expiry.nanos(), reading.monotonic.nanos() + 30_000_000_000);
+    }
+    sender.offer_admitted(&publisher, &first)?;
+    let delta = service
+        .drive_lifecycle()?
+        .ok_or("regional direct motion desktop cut")?;
+    assert_eq!(
+        delta
+            .changes
+            .into_iter()
+            .map(|c| c.product)
+            .collect::<Vec<_>>(),
+        first
+    );
+    assert!(service.store.products().iter().all(|p| !matches!(
+        p.product_kind,
+        ProductKind::SourceRevision | ProductKind::EventHypothesis
+    )));
+    assert!(
+        originals
+            .iter()
+            .all(|p| service.store.get(&p.product_id).is_none())
+    );
+    service.reset_stream(0)?;
+    for product in &first {
+        assert_eq!(service.store.get(&product.product_id), Some(product));
+    }
+
+    // The existing owner recovery retains the actual terminal envelopes and
+    // begins a genuinely new episode from the original still-leased inputs.
+    let (closed, retry) = publisher.recover_regional_publication_lease(
+        &first,
+        reading,
+        "authored admission lease miss",
+    )?;
+    assert!(retry);
+    sender.offer_admitted(&publisher, &closed)?;
+    let terminal = service
+        .drive_lifecycle()?
+        .ok_or("regional direct motion recovery cut")?;
+    assert_eq!(
+        terminal
+            .changes
+            .into_iter()
+            .map(|c| c.product)
+            .collect::<Vec<_>>(),
+        closed
+    );
+    assert!(closed.iter().all(|p| p.lifecycle == Lifecycle::Expired));
+    let fresh = publisher.update(&[], &clock)?;
+    assert_eq!(fresh.len(), 2);
+    assert!(
+        fresh
+            .iter()
+            .zip(&first)
+            .all(|(a, b)| a.product_id != b.product_id)
+    );
+    let epoch = service.stream_epoch.clone();
+    sender.offer_admitted(&publisher, &fresh)?;
+    let available = service
+        .drive_lifecycle()?
+        .ok_or("regional direct motion recovery grids")?;
+    assert_eq!(
+        available
+            .changes
+            .into_iter()
+            .map(|c| c.product)
+            .collect::<Vec<_>>(),
+        fresh
+    );
+    assert_eq!(service.stream_epoch, epoch);
+
+    assert!(matches!(
+        publisher.update(&originals[2..], &clock),
+        Err(crate::BackendError::DevelopmentDirectMotionCapacity { .. })
+    ));
+    let closed = publisher.withdraw_published(&fresh, reading, "authored projection pressure")?;
+    sender.offer_admitted(&publisher, &closed)?;
+    drop(sender);
+    let terminal = service
+        .drive_lifecycle()?
+        .ok_or("regional direct motion pressure terminal cut")?;
+    assert_eq!(
+        terminal
+            .changes
+            .into_iter()
+            .map(|c| c.product)
+            .collect::<Vec<_>>(),
+        closed
+    );
+    assert!(
+        service
+            .store
+            .current_products()
+            .iter()
+            .all(|p| p.payload_schema_version != LIVE_SCHEMA)
+    );
+    assert_eq!(service.stream_epoch, epoch);
+    assert!(service.development_live_station_attached());
+    Ok(())
+}
+
+#[test]
+fn regional_nowcast_desktop_refuses_a_changed_admission_and_withholds_only_its_pair()
+-> Result<(), Box<dyn Error>> {
+    use crate::live_station::nowcast::tests::regional_desktop_motion_fixture;
+    use eew_protocol::Lifecycle;
+
+    let (mut service, clock, view) = fixture()?;
+    let (_station, station_view) = tokio::sync::watch::channel(Arc::new(view));
+    service.attach_development_live_station(station_view)?;
+    let (mut publisher, originals) = regional_desktop_motion_fixture(&clock)?;
+    let (sender, receiver) = publisher.regional_publication_channel()?;
+    service.attach_development_regional_nowcast(receiver)?;
+    let first = publisher.update(&originals[..2], &clock)?;
+    sender.offer_admitted(&publisher, &first)?;
+    service.drive_lifecycle()?.ok_or("approved nowcast")?;
+
+    let mut changed = first.clone();
+    changed[0].payload["inputs"][0]["payload_sha256"] = serde_json::json!("0".repeat(64));
+    assert!(sender.offer_admitted(&publisher, &changed).is_err());
+    let withdrawn = service
+        .drive_lifecycle()?
+        .ok_or("closed nowcast projection")?;
+    assert_eq!(withdrawn.changes.len(), 2);
+    for change in withdrawn.changes {
+        let old = first
+            .iter()
+            .find(|p| p.product_id == change.product.product_id)
+            .ok_or("original nowcast")?;
+        assert_eq!(change.product.lifecycle, Lifecycle::Expired);
+        assert_eq!(
+            change.product.revision,
+            old.revision.next().ok_or("revision")?
+        );
+        assert_eq!(change.product.payload, old.payload);
+        assert_eq!(change.product.lineage, old.lineage);
+    }
+    assert!(sender.offer_admitted(&publisher, &first).is_err());
+    assert!(service.development_live_station_attached());
+    Ok(())
+}
+
+#[test]
+fn regional_nowcast_desktop_rejects_a_rewritten_native_terminal() -> Result<(), Box<dyn Error>> {
+    use crate::live_station::nowcast::tests::regional_desktop_motion_fixture;
+
+    let (_service, clock, _view) = fixture()?;
+    let (mut publisher, originals) = regional_desktop_motion_fixture(&clock)?;
+    let (sender, _receiver) = publisher.regional_publication_channel()?;
+    let original = publisher.update(&originals[..2], &clock)?;
+    sender.offer_admitted(&publisher, &original)?;
+    let terminal = publisher.withdraw_published(&original, clock.now()?, "native closing cut")?;
+    let mut changed = terminal.clone();
+    changed[0].status_reason = Some("rewritten reason".to_owned());
+    assert!(sender.offer_admitted(&publisher, &changed).is_err());
+    assert!(sender.offer_admitted(&publisher, &terminal).is_err());
+    Ok(())
+}
