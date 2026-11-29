@@ -1201,6 +1201,26 @@ fn preflight_document(
                     let declaration_text = std::str::from_utf8(&declaration)
                         .map_err(|_| StationXmlError::InvalidUtf8)?;
                     let attributes = BytesStart::from_content(declaration_text, "xml".len());
+                    let mut quote = None;
+                    let mut bytes = attributes.attributes_raw().iter().copied().peekable();
+                    // The attribute reader accepts adjacent quoted attributes.
+                    // XML declarations require whitespace between them.
+                    while let Some(byte) = bytes.next() {
+                        match quote {
+                            Some(delimiter) if byte == delimiter => {
+                                if bytes.peek().is_some_and(|next| {
+                                    !matches!(*next, b' ' | b'\t' | b'\r' | b'\n')
+                                }) {
+                                    return Err(invalid_xml(
+                                        "XML declaration attributes must be separated by whitespace",
+                                    ));
+                                }
+                                quote = None;
+                            }
+                            None if matches!(byte, b'\'' | b'"') => quote = Some(byte),
+                            _ => {}
+                        }
+                    }
                     let mut standalone_seen = false;
                     for attribute in attributes.attributes() {
                         let attribute =
@@ -3348,6 +3368,10 @@ mod tests {
                     r#"encoding="ISO-8859-1" standalone="yes""#,
                     r#"standalone="yes" encoding="ISO-8859-1""#,
                 ),
+            ),
+            (
+                "adjacent declaration attributes",
+                valid.replace(r#"1.0" encoding"#, r#"1.0"encoding"#),
             ),
             ("declaration placement", format!("<!-- prefix -->{valid}")),
         ];
