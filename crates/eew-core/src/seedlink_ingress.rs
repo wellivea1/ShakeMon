@@ -1,10 +1,13 @@
 //! Subscription and durable-input admission shared by recorded regional ingress.
 //!
-//! Cursors belong to one provider/endpoint/session configuration and one station.
-//! They describe verified durable input, not scientific success or sample loss.
+//! Admission and resume follow each station's normalized input. Raw payload
+//! identity is also retained at the verified transport frontier, independently
+//! of metadata eligibility.
+
+use std::collections::{BTreeMap, VecDeque};
 
 use eew_capture::VerifiedCapture;
-use eew_domain::{ContentHash, EndpointId, ProviderId};
+use eew_domain::{ContentHash, EndpointId, ProviderId, RecordIdentity, TransportSessionId};
 use eew_ingest::{
     AdmittedStationXmlSnapshot, ResumeState, SeedLinkProtocol, SeedLinkSessionConfig,
     SeedLinkStationKey, SequenceDisposition, SequenceTracker, WaveformSourceIdentity,
@@ -23,7 +26,18 @@ pub struct SeedLinkIngressConnection {
     session: SeedLinkSessionConfig,
     resume: ResumeState,
     sequences: SequenceTracker,
-    latest_payload: std::collections::BTreeMap<SeedLinkStationKey, ContentHash>,
+    latest_payload: BTreeMap<SeedLinkStationKey, ContentHash>,
+    verified_payloads: BTreeMap<SeedLinkStationKey, VecDeque<VerifiedPayload>>,
+}
+
+// A live route or replay can interleave the first successor receipts with
+// the predecessor. Older sessions retain their immutable capture evidence.
+const VERIFIED_SESSION_HEADS: usize = 2;
+
+struct VerifiedPayload {
+    session: TransportSessionId,
+    sequence: u64,
+    digest: ContentHash,
 }
 
 pub struct SeedLinkIngressAdmission {
@@ -87,7 +101,8 @@ impl SeedLinkIngressConnection {
             session,
             resume,
             sequences,
-            latest_payload: Default::default(),
+            latest_payload: BTreeMap::new(),
+            verified_payloads: BTreeMap::new(),
         })
     }
 
@@ -98,9 +113,9 @@ impl SeedLinkIngressConnection {
         &self.resume
     }
 
-    /// Consumes a genuinely verified capture. A failed binding, subscription or
-    /// normalization does not advance any station's cursor or sequence state.
-    /// An epoch refusal follows exact subscription and sequence conflict checks.
+    /// Consumes a genuinely verified capture. Binding and subscription checks
+    /// precede transport custody. Normalization must succeed to advance the
+    /// resume cursor or the corresponding admission sequence.
     pub fn admit_verified(
         &mut self,
         capture: &VerifiedCapture,
@@ -110,7 +125,8 @@ impl SeedLinkIngressConnection {
         let admitted = admit_seedlink_input(capture.record(), self.session.protocol())?;
         let station = self.subscribed_station(admitted.source(), format)?;
         let station_id = format!("{}_{}", station.network(), station.station());
-        let sequence_number = capture.record().metadata().identity().sequence().get();
+        let identity = capture.record().metadata().identity();
+        let sequence_number = identity.sequence().get();
         let payload = ContentHash::from_bytes(Sha256::digest(capture.record().payload()).into());
         let sequence = self.sequences.classify(&station_id, sequence_number)?;
         if matches!(sequence, SequenceDisposition::Duplicate { .. })
@@ -118,6 +134,7 @@ impl SeedLinkIngressConnection {
         {
             return Err(SeedLinkIngressError::SequenceConflict);
         }
+        self.bind_verified_payload(&station, identity, payload)?;
         let record = normalize_admitted_seedlink_capture(capture, admitted, snapshots)?;
         if !matches!(
             sequence,
@@ -134,6 +151,43 @@ impl SeedLinkIngressConnection {
             record,
         })
     }
+    fn bind_verified_payload(
+        &mut self,
+        station: &SeedLinkStationKey,
+        identity: &RecordIdentity,
+        digest: ContentHash,
+    ) -> Result<(), SeedLinkIngressError> {
+        let heads = self.verified_payloads.entry(station.clone()).or_default();
+        let sequence = identity.sequence().get();
+        if let Some(head) = heads
+            .iter_mut()
+            .find(|head| &head.session == identity.session())
+        {
+            match SequenceDisposition::following(self.session.protocol(), head.sequence, sequence) {
+                SequenceDisposition::Duplicate { .. } => {
+                    if head.digest != digest {
+                        return Err(SeedLinkIngressError::SequenceConflict);
+                    }
+                }
+                SequenceDisposition::Reordered { .. } => {}
+                _ => {
+                    head.sequence = sequence;
+                    head.digest = digest;
+                }
+            }
+        } else {
+            if heads.len() == VERIFIED_SESSION_HEADS {
+                heads.pop_front();
+            }
+            heads.push_back(VerifiedPayload {
+                session: identity.session().clone(),
+                sequence,
+                digest,
+            });
+        }
+        Ok(())
+    }
+
     /// Reuses the configured provider, exact wire format, decoded channel and
     /// pinned epoch checks. The provisional lane cannot mutate a durable cursor.
     pub fn ingest_shadow(

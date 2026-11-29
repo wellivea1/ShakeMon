@@ -44,6 +44,39 @@ pub enum SequenceDisposition {
     },
 }
 
+impl SequenceDisposition {
+    /// Compares two validated sequence numbers from the same station in input order.
+    #[must_use]
+    pub fn following(protocol: SeedLinkProtocol, previous: u64, current: u64) -> Self {
+        if current == previous {
+            return Self::Duplicate { sequence: current };
+        }
+        if protocol == SeedLinkProtocol::V3 && previous == SEEDLINK_V3_MAX_SEQUENCE && current == 0
+        {
+            return Self::LegacyV3Wrap { previous, current };
+        }
+        if current == 0 {
+            return Self::Reset { previous, current };
+        }
+        if current < previous {
+            return Self::Reordered {
+                highest_seen: previous,
+                current,
+            };
+        }
+
+        if previous.checked_add(1) == Some(current) {
+            Self::Contiguous { previous, current }
+        } else {
+            Self::Discontinuity {
+                previous,
+                current,
+                skipped_values: current.saturating_sub(previous).saturating_sub(1),
+            }
+        }
+    }
+}
+
 /// Bounded deterministic sequence state for one provider endpoint/protocol.
 #[derive(Clone, Debug)]
 pub struct SequenceTracker {
@@ -92,34 +125,11 @@ impl SequenceTracker {
             return Ok(SequenceDisposition::First { current });
         };
 
-        if current == previous {
-            return Ok(SequenceDisposition::Duplicate { sequence: current });
-        }
-        if self.protocol == SeedLinkProtocol::V3
-            && previous == SEEDLINK_V3_MAX_SEQUENCE
-            && current == 0
-        {
-            return Ok(SequenceDisposition::LegacyV3Wrap { previous, current });
-        }
-        if current == 0 {
-            return Ok(SequenceDisposition::Reset { previous, current });
-        }
-        if current < previous {
-            return Ok(SequenceDisposition::Reordered {
-                highest_seen: previous,
-                current,
-            });
-        }
-
-        if previous.checked_add(1) == Some(current) {
-            Ok(SequenceDisposition::Contiguous { previous, current })
-        } else {
-            Ok(SequenceDisposition::Discontinuity {
-                previous,
-                current,
-                skipped_values: current.saturating_sub(previous).saturating_sub(1),
-            })
-        }
+        Ok(SequenceDisposition::following(
+            self.protocol,
+            previous,
+            current,
+        ))
     }
 
     /// Records an observation. Reordered and repeated packets keep the

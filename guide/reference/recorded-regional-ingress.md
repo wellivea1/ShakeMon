@@ -90,8 +90,15 @@ sequence, metadata epoch, sample rate and the existing normalization contract.
 Sequence/resume state belongs to a connection and station. Equal sequence values
 at different stations or endpoints have no deduplication meaning. Numerical
 sequence gaps remain discontinuities, not counted lost samples. Latest-sequence
-repetition with different payload bytes is refused. Repeated/reordered transport
-input is recorded and withheld from scientific processing.
+repetition with different payload bytes is refused. After exact subscription
+checks, the adapter binds the latest in-order wire payload for each station
+across its two most recently bound transport sessions. An untracked session
+replaces the oldest binding once both slots are filled. This preserves the
+payload binding during a reconnect and covers records whose metadata admission
+fails. Older sessions retain their original capture receipts.
+The resume cursor advances only after successful normalization. The original
+bytes remain eligible for retry against a covering metadata epoch. Repeated or
+reordered admitted input is recorded and withheld from scientific processing.
 
 Secondary deliveries remain visible with their original capture, metadata,
 sample, timing and provider identities. For the most recent matching channel
