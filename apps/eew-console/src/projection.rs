@@ -38,7 +38,7 @@ use eew_products::{
 };
 use eew_protocol::{
     Lifecycle, LineageKind, LineageReference, MONITORED_SITE_STATE_SCHEMA, MonitoredSite, OpaqueId,
-    ProductEnvelope, ProductKind as EnvelopeKind, ProtocolTimestamp, Revision,
+    ProductEnvelope, ProductKind as EnvelopeKind, ProtocolTimestamp, Revision, Sha256Hex,
 };
 
 /// One product the backend holds, as this console can describe it.
@@ -132,6 +132,14 @@ impl<T> StationProduct<T> {
     }
 }
 
+/// Original envelope details used only by the station motion inspector.
+#[derive(Clone, Debug)]
+pub(crate) struct StationMotionProvenance {
+    revision: Revision,
+    pub producer_configuration_sha256: Sha256Hex,
+    pub models: Vec<LineageReference>,
+}
+
 /// One validated private-site product with its envelope identity and provenance.
 ///
 /// The payload is typed, but remains backend-authored configuration or explicit
@@ -185,6 +193,7 @@ pub struct Projected {
     source_intensities: Vec<StationProduct<eew_products::source_intensity::SourceIntensityField>>,
     stations: Vec<StationObservation>,
     station_motion: Vec<StationProduct<StationMotionObservation>>,
+    station_motion_provenance: std::collections::BTreeMap<OpaqueId, StationMotionProvenance>,
     station_mmi: Vec<StationProduct<StationMmiObservation>>,
     post_event_reviews: Vec<StationProduct<eew_products::post_event::StationMotionReview>>,
     detections: Vec<StationProduct<DetectionCandidate>>,
@@ -883,6 +892,19 @@ impl Projected {
                     self.undecodable.push(envelope.product_kind);
                     return false;
                 }
+                let _previous = self.station_motion_provenance.insert(
+                    envelope.product_id.clone(),
+                    StationMotionProvenance {
+                        revision: envelope.revision,
+                        producer_configuration_sha256: envelope.producer.configuration_sha256,
+                        models: envelope
+                            .lineage
+                            .iter()
+                            .filter(|parent| parent.kind == LineageKind::Model)
+                            .cloned()
+                            .collect(),
+                    },
+                );
                 self.station_motion
                     .push(StationProduct::of(envelope, motion));
             }
@@ -1914,6 +1936,15 @@ impl Projected {
     #[must_use]
     pub fn station_motion(&self) -> &[StationProduct<StationMotionObservation>] {
         &self.station_motion
+    }
+
+    pub(crate) fn station_motion_provenance(
+        &self,
+        motion: &StationProduct<StationMotionObservation>,
+    ) -> Option<&StationMotionProvenance> {
+        self.station_motion_provenance
+            .get(&motion.product_id)
+            .filter(|provenance| provenance.revision == motion.revision)
     }
 
     pub(crate) fn site_arrival_count(&self) -> usize {
@@ -6057,6 +6088,126 @@ mod tests {
             }
         }
         readable
+    }
+
+    #[test]
+    fn same_archive_cut_keeps_selected_station_motion_provenance_separate() {
+        use eew_protocol::{
+            BackendMode, ClockRunState, ClockState, LineageKind, LineageReference, Rate,
+        };
+
+        let authored = |name: &str, seed: u8| {
+            let mut product = motion_fixture();
+            product.product_id = id(&format!("authored.motion.{name}"));
+            product.payload["observation_id"] = product.product_id.as_str().into();
+            product.payload["station_id"] = format!("Authored station {name}").into();
+            let hashes: Vec<_> = (seed..seed + 6)
+                .map(|byte| format!("{byte:02x}").repeat(32))
+                .collect();
+            product.payload["pipeline_configuration_sha256"] = hashes[0].clone().into();
+            product.producer.configuration_sha256 = Sha256Hex::parse(&hashes[1]).unwrap();
+            for (input, response) in product.payload["inputs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(&hashes[2..5])
+            {
+                input["response_sha256"] = response.clone().into();
+            }
+            let model = id(&format!("authored.model.{name}"));
+            product.lineage = vec![
+                LineageReference {
+                    kind: LineageKind::Model,
+                    id: model.clone(),
+                    sha256: Some(Sha256Hex::parse(&hashes[5]).unwrap()),
+                },
+                LineageReference {
+                    kind: LineageKind::CaptureSegment,
+                    id: id("authored.capture"),
+                    sha256: None,
+                },
+            ];
+            let mut visible = hashes;
+            visible.push(model.as_str().to_owned());
+            (product, visible)
+        };
+        let (first, first_visible) = authored("alpha", 1);
+        let (second, second_visible) = authored("beta", 11);
+        let backend = crate::client::BackendView {
+            mode: Some(BackendMode::ArchiveReplay),
+            connection: crate::client::Connection::Compatible,
+            clock: Some(ClockState {
+                state: ClockRunState::Paused,
+                observed_at_utc: first.created_utc,
+                data_time_utc: Some(first.created_utc),
+                replay_position_ns: Some(0),
+                clock_uncertainty_ns: 0,
+                rate: Rate::ORIGINAL,
+            }),
+            products: vec![first.clone(), second.clone()].into(),
+            ..Default::default()
+        };
+        let view = Projected::from_backend(&backend, std::time::Instant::now());
+        assert_eq!(view.station_motion().len(), 2);
+        for (selected, belongs, other) in [
+            (&first.product_id, &first_visible, &second_visible),
+            (&second.product_id, &second_visible, &first_visible),
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            ctx.enable_accesskit();
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 1_800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| {
+                            let disclosure = ui.make_persistent_id(egui::Id::new((
+                                "motion-selection-details",
+                                selected.as_str(),
+                            )));
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ctx, disclosure, true,
+                            )
+                            .store(ctx);
+                            crate::motion_ui::inspector(ui, &view, Some(selected));
+                        })
+                        .inner
+                },
+            );
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let readable = tree
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                readable.contains("Original window and inputs"),
+                "{readable}"
+            );
+            for expected in belongs {
+                assert!(
+                    readable.contains(expected),
+                    "missing {expected}: {readable}"
+                );
+            }
+            for unrelated in other {
+                assert!(
+                    !readable.contains(unrelated),
+                    "cross-station {unrelated}: {readable}"
+                );
+            }
+            assert!(!readable.contains("authored.capture"), "{readable}");
+        }
     }
 
     #[test]

@@ -915,6 +915,14 @@ async fn archived_laf_pdr_joint_preserves_station_release_and_custody() -> Resul
         assert_eq!(opened.stream_epoch, pdr_cut.stream_epoch);
         assert_eq!(opened.stream_epoch, laf_cut.stream_epoch);
         assert_ne!(pdr.product_id, laf.product_id);
+        assert_eq!(
+            laf_cut
+                .products
+                .iter()
+                .find(|product| product.product_id == pdr.product_id),
+            Some(&pdr),
+            "the original PDR event window remains present at the common LAF release cut"
+        );
         let pdr_value: StationMotionObservation = serde_json::from_value(pdr.payload.clone())?;
         let laf_value: StationMotionObservation = serde_json::from_value(laf.payload.clone())?;
         for value in [&pdr_value, &laf_value] {
