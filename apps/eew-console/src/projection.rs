@@ -278,10 +278,10 @@ fn replay_prediction_matches_source(
         return true;
     }
     let revision = u64::from(field.source.revision);
-    let mut originals = envelopes.iter().filter(|product| {
-        product.product_id.as_str() == field.source.product_id
-            && (product.lifecycle.is_current() || product.revision.get() >= revision)
-    });
+    // A retained terminal source prevents later revisions of the same ID.
+    let mut originals = envelopes
+        .iter()
+        .filter(|product| product.product_id.as_str() == field.source.product_id);
     let Some(first) = originals.next() else {
         return true;
     };
@@ -755,9 +755,6 @@ impl Projected {
                                         && original.payload_schema_version
                                             == eew_products::source_prediction::FIELD_SCHEMA
                                         && original.product_id.as_str() == parent.product_id
-                                        && (original.lifecycle.is_current()
-                                            || original.revision.get()
-                                                >= u64::from(parent.revision))
                                 })
                                 .all(|original| {
                                     original.lifecycle.is_current()
@@ -4423,13 +4420,20 @@ mod tests {
         // A documented withdrawal or replacement supersedes the old intensity.
         let mut cancelled = parent.clone();
         cancelled.lifecycle = Lifecycle::Cancelled;
+        cancelled.status_reason = Some("authored cancellation".to_owned());
+        cancelled.validate()?;
         let mut next_source = input.source.clone();
         next_source.revision += 1;
         next_source.supersedes_revision = Some(input.source.revision);
+        let next_source_body = serde_json::to_value(&next_source)?;
+        let next_source_hash = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&next_source_body)?)
+        );
         let next_prediction = eew_source::ground_motion::predict_field(
             &input.config,
             &next_source,
-            &input.source_payload_sha256,
+            &next_source_hash,
             &input.configuration_sha256,
             input.measure,
         )?;
@@ -4440,6 +4444,18 @@ mod tests {
             "{}:{}",
             next_prediction.source.product_id, next_prediction.source.revision
         ));
+        next.lineage[0].sha256 = Some(Sha256Hex::parse(&next_source_hash)?);
+        let next_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&next.payload)?));
+        let mut next_child = child.clone();
+        next_child.revision = next.revision;
+        next_child.payload = serde_json::to_value(SourceIntensityField::from_prediction(
+            next_prediction,
+            next_hash.clone(),
+            original.configuration_sha256.clone(),
+            original.config.clone(),
+        )?)?;
+        next_child.lineage[0].id = id(&format!("{}:{}", next.product_id, next.revision.get()));
+        next_child.lineage[0].sha256 = Some(Sha256Hex::parse(&next_hash)?);
 
         let mut source_envelope = envelope(
             &input.source.product_id,
@@ -4449,10 +4465,34 @@ mod tests {
         );
         source_envelope.payload_schema_version =
             eew_products::source_v2::SourceRevisionV2::SCHEMA.to_owned();
+        source_envelope.revision = Revision::new(u64::from(input.source.revision))?;
         assert_eq!(
             verify(&[source_envelope.clone(), parent.clone(), child.clone()]),
             1,
         );
+        let mut next_source_envelope = source_envelope.clone();
+        next_source_envelope.revision = next.revision;
+        next_source_envelope.payload = next_source_body;
+        assert_eq!(
+            verify(&[next_source_envelope, next.clone(), next_child.clone()]),
+            1,
+        );
+        assert_eq!(verify(std::slice::from_ref(&next_child)), 1);
+        assert_eq!(
+            verify(&[cancelled.clone(), next_child.clone()]),
+            0,
+            "an older cancelled physical parent cannot be treated as absent"
+        );
+        let mut expired_source = source_envelope.clone();
+        expired_source.lifecycle = Lifecycle::Expired;
+        expired_source.status_reason = Some("authored lease elapsed".to_owned());
+        expired_source.validate()?;
+        let retired = Projected::from_envelopes(&[expired_source, next.clone(), next_child]);
+        assert!(
+            retired.source_predictions().is_empty() && retired.source_intensities().is_empty(),
+            "an older expired source cannot be treated as absent"
+        );
+
         source_envelope.payload["magnitude"]["value"] = serde_json::json!(6.25);
         let mismatched_source =
             Projected::from_envelopes(&[source_envelope, parent.clone(), child.clone()]);
