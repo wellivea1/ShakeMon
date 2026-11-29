@@ -46,8 +46,36 @@ authoring step. Resolve names relative to that directory using
 listed station and that each position matches the bundled StationXML for all
 three channels. The separate `stage-receipt.json` binds this inventory to the
 original rehearsal ZIP and manifest. The developer setup and
-launcher scripts are excluded from the payload. The native launcher, WiX
-bundle, publisher signing and clean-user installation checks remain pending.
+launcher scripts are excluded from the payload. The WiX bundle, publisher
+signing and clean-user installation checks remain pending.
+
+### Build the offline launcher
+
+Use CMake and the Windows x64 MSVC toolchain on the packaging host. Use
+the staged manifest digest from the independently verified stage receipt.
+
+```powershell
+cmake -S tools/windows-offline-launcher -B LAUNCHER_BUILD -G "Visual Studio 17 2022" -A x64 `
+    -DSHAKEMON_STAGED_MANIFEST=PAYLOAD/package-manifest.json `
+    -DSHAKEMON_STAGED_MANIFEST_SHA256=STAGED_MANIFEST_SHA256
+cmake --build LAUNCHER_BUILD --config Release
+```
+
+Put the resulting `ShakeMon.exe` beside the staged manifest, paired binaries
+and catalog. `ShakeMon.exe --check-payload` verifies those installed bytes
+without opening a window or starting the pair. Opening `ShakeMon.exe` starts
+the offline daemon and verifies that its owned process is serving the new
+local pipe before opening the console. The console receives the absolute
+catalog path and its original digest. Closing the console leaves the offline
+daemon available. Opening `ShakeMon.exe` again uses the same owner for that
+user and version directory. `ShakeMon.exe --stop` terminates that owner's
+session-only process group.
+
+This launch path is limited to the authored, session-only offline runtime.
+The signed installer still needs a publisher trust anchor, pipe access
+verification from another local account, and clean-user installation and
+recovery checks. A durable live runtime requires its own drain and
+maintenance protocol.
 
 ## First run inside ShakeMon
 
