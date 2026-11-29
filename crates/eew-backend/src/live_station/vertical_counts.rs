@@ -43,6 +43,7 @@ pub enum CountRelease {
     #[default]
     Deadline,
     CompleteChannelOrDeadline,
+    PrecisionAlignedChannelOrDeadline,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -62,10 +63,23 @@ impl Default for CountAssembly {
 }
 
 impl CountAssembly {
+    pub fn validate_recorded(self) -> Result<(), crate::BackendError> {
+        if self.release == CountRelease::PrecisionAlignedChannelOrDeadline {
+            return Err(fail(
+                "precision-aligned vertical count release requires verified regional working-state ingress",
+            ));
+        }
+        eew_core::ComponentAssemblyConfig::default()
+            .with_reorder_window_nanos(self.maximum_wait_nanos)
+            .map_err(fail)?;
+        Ok(())
+    }
+
     pub fn validate_verified_regional(self) -> Result<(), crate::BackendError> {
         let ceiling = match self.release {
             CountRelease::Deadline => eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS,
-            CountRelease::CompleteChannelOrDeadline => {
+            CountRelease::CompleteChannelOrDeadline
+            | CountRelease::PrecisionAlignedChannelOrDeadline => {
                 ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS
             }
         };
@@ -133,6 +147,7 @@ impl Station {
         producer: ProducerIdentity,
         selection: CountAssembly,
     ) -> Result<Self, crate::BackendError> {
+        selection.validate_recorded()?;
         Self::build(vertical, producer, Some(selection), false, false)
     }
 
@@ -182,9 +197,12 @@ impl Station {
         } else {
             (cfg, station)
         };
-        let extended_wait = (regional
-            && configured.release == CountRelease::CompleteChannelOrDeadline
-            && configured.maximum_wait_nanos > eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS)
+        let precision_aligned =
+            configured.release == CountRelease::PrecisionAlignedChannelOrDeadline;
+        let extended_wait = (precision_aligned
+            || (regional
+                && configured.release == CountRelease::CompleteChannelOrDeadline
+                && configured.maximum_wait_nanos > eew_core::MAX_COMPONENT_REORDER_WINDOW_NANOS))
             .then_some(configured.maximum_wait_nanos);
         let assembly = if extended_wait.is_some() {
             base.component_assembly()
@@ -195,7 +213,8 @@ impl Station {
         };
         let release = match configured.release {
             CountRelease::Deadline => ComponentReleasePolicy::Deadline,
-            CountRelease::CompleteChannelOrDeadline => {
+            CountRelease::CompleteChannelOrDeadline
+            | CountRelease::PrecisionAlignedChannelOrDeadline => {
                 ComponentReleasePolicy::CompleteChannelOrDeadline {
                     canonical_source: vertical.to_owned(),
                 }
@@ -228,11 +247,22 @@ impl Station {
             Config::unselected(),
         );
         let bytes = match extended_wait {
+            Some(wait) if precision_aligned => {
+                serde_json::to_vec(&("regional-precision-aligned-count-window/1", basis, wait))
+            }
             Some(wait) => serde_json::to_vec(&("regional-extended-count-window/1", basis, wait)),
             None => serde_json::to_vec(&basis),
         }
         .map_err(fail)?;
         let assembler = match extended_wait {
+            Some(wait) if precision_aligned => {
+                ComponentAssembler::with_precision_aligned_single_channel_coverage_wait(
+                    assembly,
+                    vertical.to_owned(),
+                    wait,
+                )
+                .map_err(fail)?
+            }
             Some(wait) => ComponentAssembler::with_single_channel_coverage_wait(
                 assembly,
                 vertical.to_owned(),

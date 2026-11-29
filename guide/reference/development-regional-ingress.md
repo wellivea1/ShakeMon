@@ -140,6 +140,14 @@ wait of five seconds. A source entry can override the shared assembly settings
 using an object with `source` and `assembly` fields. This lets a longer-packet
 channel use a longer bound while the other channel uses the shared settings.
 
+The experimental `precision_aligned_channel_or_deadline` selection uses the
+same seven-second ceiling. It releases complete windows when each sample has
+one original owner and the existing channel processor accepts the encoded
+timing precision and continuity. Partial windows, true gaps and overlap still
+follow the ordered deadline path. This value is available only to the verified
+regional working-state count lane. The observed timing improvement comes
+from historical replays with authored record-availability clocks.
+
 The `qualified_vertical_count_update` journal rows
 carry raw lineage, window release, valid sample counts, threshold tests, and
 experimental count-domain candidates. Each station result records the selected

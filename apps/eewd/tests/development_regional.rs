@@ -3511,19 +3511,40 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
     let source = "FDSN:CI_PASC_00_H_H_Z";
     config["verified_vertical_counts"] = json!({
         "sources":[{"source":source,
-            "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":7_000_000_000_u64}}],
+            "assembly":{"release":"precision_aligned_channel_or_deadline","maximum_wait_nanos":7_000_000_000_u64}}],
         "assembly":{"release":"complete_channel_or_deadline","maximum_wait_nanos":5_000_000_000_u64}});
     config["verified_station_assembly"] = json!({"maximum_wait_nanos":5_000_000_000_u64,
         "release":"complete_triplet_or_deadline",
         "triplets":[["FDSN:CI_PASC_00_H_H_E","FDSN:CI_PASC_00_H_H_N",source]]});
     let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
-    for (release, maximum_wait_nanos) in [
-        ("complete_channel_or_deadline", 7_000_000_001_u64),
-        ("deadline", 7_000_000_000_u64),
+    for (release, maximum_wait_nanos, selected_source, refusal) in [
+        (
+            "complete_channel_or_deadline",
+            7_000_000_001_u64,
+            source,
+            "vertical count wait exceeds",
+        ),
+        (
+            "precision_aligned_channel_or_deadline",
+            7_000_000_001_u64,
+            source,
+            "vertical count wait exceeds",
+        ),
+        (
+            "deadline",
+            7_000_000_000_u64,
+            source,
+            "vertical count wait exceeds",
+        ),
+        (
+            "precision_aligned_channel_or_deadline",
+            7_000_000_000_u64,
+            "FDSN:CI_PASC_00_H_H_N",
+            "unregistered regional vertical count source",
+        ),
     ] {
         let mut invalid = config.clone();
-        invalid["verified_vertical_counts"]["sources"][0]["assembly"] =
-            json!({"release":release,"maximum_wait_nanos":maximum_wait_nanos});
+        invalid["verified_vertical_counts"]["sources"][0] = json!({"source":selected_source,"assembly":{"release":release,"maximum_wait_nanos":maximum_wait_nanos}});
         fs::write(&path, serde_json::to_vec(&invalid)?)?;
         let (_stop, shutdown) = watch::channel(false);
         let error = eewd::development_regional::run_with_options(
@@ -3539,10 +3560,7 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
         )
         .await
         .unwrap_err();
-        assert!(
-            error.to_string().contains("vertical count wait exceeds"),
-            "{error}"
-        );
+        assert!(error.to_string().contains(refusal), "{error}");
         assert!(!root.path().join("runs/a").exists());
     }
     fs::write(&path, serde_json::to_vec(&config)?)?;
@@ -3566,13 +3584,31 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
             predecessor,
             ..Default::default()
         };
-        let wires = seconds
+        let mut wires = Vec::new();
+        if directory == "a" {
+            wires.push(regional_fixture::qualified_count_packet_on_grid(
+                "HHZ", 0, 0, 93, 50, 1,
+            )?);
+            wires.push(regional_fixture::qualified_count_packet_on_grid(
+                "HHZ",
+                0,
+                500_000_000,
+                91,
+                50,
+                2,
+            )?);
+        }
+        let split_digests = wires
             .iter()
-            .enumerate()
-            .map(|(index, second)| {
-                regional_fixture::qualified_count_packet("HHZ", *second, (index + 1) as u64)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|wire| format!("{:x}", Sha256::digest(&wire[wire.len() - 512..])))
+            .collect::<Vec<_>>();
+        for second in seconds.into_iter().filter(|&second| second != 0) {
+            wires.push(regional_fixture::qualified_count_packet(
+                "HHZ",
+                second,
+                u64::try_from(wires.len())? + 1,
+            )?);
+        }
         let journal = root
             .path()
             .join("runs")
@@ -3630,11 +3666,40 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
                     > 0
             );
             assert!(counts["counters"]["candidates"].as_u64().unwrap() > 0);
-            assert_eq!(
-                updates[0]["update"]["frames"][0]["window_release"]["emission_reason"],
-                "complete_channel_coverage"
+            assert!(
+                updates[0]["update"]["frames"]
+                    .as_array()
+                    .ok_or("first split frames")?
+                    .is_empty()
             );
-            let window = &updates[0]["update"]["frames"][0]["window_release"];
+            let split = updates[1];
+            let frames = split["update"]["frames"]
+                .as_array()
+                .ok_or("joined split frames")?;
+            assert_eq!(frames.len(), 2, "{split}");
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(
+                    frame["window_release"]["emission_reason"],
+                    "complete_channel_coverage"
+                );
+                let input = &frame["input"];
+                assert_eq!(input["availability"]["state"], "available", "{input}");
+                assert_eq!(input["basis"]["canonical_source"], source);
+                let owner = &input["source_ownership"];
+                assert_eq!(owner["raw_record_sha256"], split_digests[i]);
+                assert_eq!(owner["capture_record_id"], updates[i]["capture_record_id"]);
+                assert_eq!(owner["source_first_index"], 0);
+                assert_eq!(owner["window_first_index"], 50 * i);
+                assert_eq!(owner["sample_count"], 50);
+            }
+            let first_start = updates[0]["update"]["input_observation"]["record_start_utc"]
+                .as_i64()
+                .ok_or("first original UTC")?;
+            let second_start = split["update"]["input_observation"]["record_start_utc"]
+                .as_i64()
+                .ok_or("second original UTC")?;
+            assert_eq!(second_start - first_start, 499_998_000);
+            let window = &frames[0]["window_release"];
             assert_eq!(
                 window["deadline"].as_u64().ok_or("count deadline")?
                     - window["first_observed_at"]
@@ -3644,12 +3709,15 @@ async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
             );
             let position = rows
                 .iter()
-                .position(|row| row == updates[0])
+                .position(|row| row == split)
                 .ok_or("first count update")?;
-            assert!(
+            assert_eq!(
                 rows[..position]
                     .iter()
-                    .all(|row| row["record_type"] != "station_delivery")
+                    .filter(|row| row["record_type"] == "station_delivery")
+                    .count(),
+                1,
+                "the split emitted at the second receipt before its delivery outcome"
             );
             let candidates: Vec<_> = updates
                 .iter()

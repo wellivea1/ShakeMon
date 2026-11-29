@@ -670,22 +670,28 @@ impl PendingWindow {
         if !exact_phase {
             let basis = select_window_timing_basis(window, &self.slices)?;
             for source in &triplet.sources {
-                let processing =
-                    build_channel_processing(window, self.channel_slices(source), &basis)?;
-                if !processing.continuous_processing_eligible
-                    || processing.within_window_boundaries.iter().any(|boundary| {
-                        !matches!(
-                            boundary.sample_continuity,
-                            SampleContinuity::Contiguous
-                                | SampleContinuity::ContiguousWithinPrecision { .. }
-                        )
-                    })
-                {
+                if !Self::precision_aligned(window, self.channel_slices(source), &basis)? {
                     return Ok(false);
                 }
             }
         }
         Ok(true)
+    }
+
+    fn precision_aligned<'a>(
+        window: WindowIndex,
+        slices: impl Iterator<Item = &'a ComponentSampleSlice>,
+        basis: &ComponentWindowTimingBasis,
+    ) -> Result<bool, ComponentAssemblyError> {
+        let processing = build_channel_processing(window, slices, basis)?;
+        Ok(processing.continuous_processing_eligible
+            && processing.within_window_boundaries.iter().all(|boundary| {
+                matches!(
+                    boundary.sample_continuity,
+                    SampleContinuity::Contiguous
+                        | SampleContinuity::ContiguousWithinPrecision { .. }
+                )
+            }))
     }
 }
 
@@ -881,10 +887,21 @@ impl ComponentReleasePolicy {
         &self,
         key: WindowIndex,
         window: &PendingWindow,
+        precision_aligned_single_channel: bool,
     ) -> Result<Option<ComponentEmissionReason>, ComponentAssemblyError> {
         Ok(match self {
-            Self::CompleteChannelOrDeadline { .. } if window.complete_channel_coverage() => {
-                Some(ComponentEmissionReason::CompleteChannelCoverage)
+            Self::CompleteChannelOrDeadline { .. } => {
+                let complete = if precision_aligned_single_channel {
+                    PendingWindow::complete_slices(window.slices.iter(), false)
+                        && PendingWindow::precision_aligned(
+                            key,
+                            window.slices.iter(),
+                            &select_window_timing_basis(key, &window.slices)?,
+                        )?
+                } else {
+                    window.complete_channel_coverage()
+                };
+                complete.then_some(ComponentEmissionReason::CompleteChannelCoverage)
             }
             Self::DeclaredTriplet { triplet, release }
                 if *release != TripletRelease::Deadline
@@ -1619,6 +1636,7 @@ fn payload_digest(
 pub struct ComponentAssembler {
     config: ComponentAssemblyConfig,
     release_policy: ComponentReleasePolicy,
+    precision_aligned_single_channel: bool,
     deadline_wait_nanos: u64,
     last_processing_time: Option<MonotonicTimestamp>,
     pending: BTreeMap<WindowKey, PendingWindow>,
@@ -1654,6 +1672,7 @@ impl ComponentAssembler {
         Self {
             config,
             release_policy,
+            precision_aligned_single_channel: false,
             deadline_wait_nanos: config.reorder_window_nanos(),
             last_processing_time: None,
             pending: BTreeMap::new(),
@@ -1682,6 +1701,20 @@ impl ComponentAssembler {
             ComponentReleasePolicy::CompleteChannelOrDeadline { canonical_source },
             deadline_wait_nanos,
         )
+    }
+
+    /// Explicit one-channel development control using the existing channel
+    /// processor's timing precision and continuity checks before early release.
+    /// The first-observation deadline and source ordering remain in force.
+    pub fn with_precision_aligned_single_channel_coverage_wait(
+        config: ComponentAssemblyConfig,
+        canonical_source: String,
+        deadline_wait_nanos: u64,
+    ) -> Result<Self, ComponentAssemblyError> {
+        let mut assembler =
+            Self::with_single_channel_coverage_wait(config, canonical_source, deadline_wait_nanos)?;
+        assembler.precision_aligned_single_channel = true;
+        Ok(assembler)
     }
 
     pub(crate) fn with_coverage_wait(
@@ -2423,7 +2456,11 @@ impl ComponentAssembler {
             }
             let reason = if window.deadline.is_some_and(|deadline| deadline <= now) {
                 ComponentEmissionReason::Deadline
-            } else if let Some(reason) = self.release_policy.coverage_reason(key.window, window)? {
+            } else if let Some(reason) = self.release_policy.coverage_reason(
+                key.window,
+                window,
+                self.precision_aligned_single_channel,
+            )? {
                 reason
             } else if last_due.get(&route).is_some_and(|due| key < *due) {
                 ComponentEmissionReason::PrecedingExpiredWindow
@@ -4574,6 +4611,131 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn precision_aligned_single_channel_releases_only_unique_continuous_coverage()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("PRECV", "precision-aligned-vertical", &zne_specs())?;
+        let record = |start, values, sequence| {
+            normalized_record(
+                &metadata, "PRECV", "HHZ", start, 100.0, values, sequence, "a",
+            )
+        };
+        let first = record(0, (0..50).collect(), 1)?;
+        let source = canonical_source(&first).to_owned();
+        let config = standard_config(16)?;
+        let wait = ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS;
+        let t = MonotonicTimestamp::from_nanos;
+        let second = record(500_000_002, (50..100).collect(), 2)?;
+        let mut exact =
+            ComponentAssembler::with_single_channel_coverage_wait(config, source.clone(), wait)?;
+        assert!(exact.ingest(&first, t(0))?.emitted().is_empty());
+        assert!(exact.ingest(&second, t(1))?.emitted().is_empty());
+        let baseline = exact.advance_to(t(wait))?;
+        assert_eq!(baseline.len(), 1);
+
+        for (second_start, count, early) in [
+            (500_000_002, 50, true),
+            (500_000_004, 50, false),
+            (510_000_002, 49, false),
+            (490_000_002, 51, false),
+        ] {
+            let mut control =
+                ComponentAssembler::with_precision_aligned_single_channel_coverage_wait(
+                    config,
+                    source.clone(),
+                    wait,
+                )?;
+            assert!(control.ingest(&first, t(0))?.emitted().is_empty());
+            assert!(control.advance_to(t(1))?.is_empty());
+            let second = record(second_start, (50..50 + count).collect(), 2)?;
+            let windows = control.ingest(&second, t(2))?.into_emitted();
+            if early {
+                assert_eq!(windows.len(), 1);
+                let window = &windows[0];
+                assert_eq!(window.summary().deadline, Some(t(wait)));
+                assert_eq!(
+                    window.summary().emission_reason,
+                    ComponentEmissionReason::CompleteChannelCoverage
+                );
+                assert_eq!(window.channels(), baseline[0].channels());
+                assert_eq!(
+                    window.channels()[0].original_values(),
+                    baseline[0].channels()[0].original_values()
+                );
+                assert!(control.advance_to(t(wait))?.is_empty());
+            } else {
+                assert!(windows.is_empty());
+                let expired = control.advance_to(t(wait))?;
+                assert_eq!(expired.len(), 1);
+                assert_eq!(
+                    expired[0].summary().emission_reason,
+                    ComponentEmissionReason::Deadline
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn precision_aligned_single_channel_keeps_earlier_partial_window_in_order()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("PRGAP", "precision-aligned-ordered", &zne_specs())?;
+        let record = |second, nanos, count, sequence| {
+            normalized_record_in_second(
+                &metadata,
+                "PRGAP",
+                "HHZ",
+                second,
+                nanos,
+                100.0,
+                vec![1; count],
+                sequence,
+                "a",
+            )
+        };
+        let first = record(3, 0, 50, 1)?;
+        let wait = ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS;
+        let t = MonotonicTimestamp::from_nanos;
+        let mut control = ComponentAssembler::with_precision_aligned_single_channel_coverage_wait(
+            standard_config(16)?,
+            canonical_source(&first).to_owned(),
+            wait,
+        )?;
+        assert!(control.ingest(&first, t(0))?.emitted().is_empty());
+        assert!(
+            control
+                .ingest(&record(4, 0, 50, 2)?, t(1))?
+                .emitted()
+                .is_empty()
+        );
+        assert!(
+            control
+                .ingest(&record(4, 500_000_002, 50, 3)?, t(2))?
+                .emitted()
+                .is_empty()
+        );
+        assert!(control.advance_to(t(wait - 1))?.is_empty());
+        let windows = control.advance_to(t(wait))?;
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].channels()[0].covered_samples(), 50);
+        assert_eq!(
+            windows[0].summary().emission_reason,
+            ComponentEmissionReason::Deadline
+        );
+        assert_eq!(windows[1].channels()[0].covered_samples(), 100);
+        assert_eq!(
+            windows[1].summary().emission_reason,
+            ComponentEmissionReason::CompleteChannelCoverage
+        );
+        let late = control.ingest(&record(3, 500_000_000, 50, 4)?, t(wait + 1))?;
+        assert!(matches!(
+            late.observation().disposition,
+            ComponentInputDisposition::Late { .. }
+        ));
+        assert!(late.emitted().is_empty());
         Ok(())
     }
 

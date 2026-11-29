@@ -137,6 +137,20 @@ fn recorded_count_assembly_compares_coverage_and_deadline_at_the_same_wait()
     header["qualified_vertical_counts"]["maximum_wait_nanos"] = json!(5_000_000_001_u64);
     fs::write(&index_path, format!("{header}\n{tail}"))?;
     assert!(run_series(&index_path, &root.join("refused"), producer()?).is_err());
+
+    header["qualified_vertical_counts"] = json!({
+        "release": "precision_aligned_channel_or_deadline",
+        "maximum_wait_nanos": 5_000_000_000_u64,
+    });
+    fs::write(&index_path, format!("{header}\n{tail}"))?;
+    let unsupported = root.join("unsupported-precision-release");
+    let error = run_series(&index_path, &unsupported, producer()?).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires verified regional working-state ingress")
+    );
+    assert!(!unsupported.exists());
     Ok(())
 }
 
