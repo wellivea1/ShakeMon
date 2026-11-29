@@ -183,6 +183,7 @@ pub struct Projected {
     site_policy: Vec<site_policy::PolicyProjection>,
     site_reviews: Vec<StationProduct<eew_backend::site::review::Review>>,
     hypocenter: Option<GeoPoint>,
+    source_revisions: Vec<SourceRevision>,
     source_estimates: Vec<eew_products::source_v2::SourceRevisionV2>,
     source_magnitudes:
         Vec<StationProduct<eew_products::local_magnitude::SourceMagnitudeObservation>>,
@@ -716,10 +717,11 @@ impl Projected {
                     source.geometry,
                     SourceGeometry::ExternalReviewedSource { .. }
                 ) {
-                    self.external = Some(source);
+                    self.external = Some(source.clone());
                 } else {
                     self.hypocenter = source.geometry.hypocenter().cloned();
                 }
+                self.source_revisions.push(source);
             }
             EnvelopeKind::RuptureProgress => {
                 self.patches = decode!(Vec<FaultPatch>);
@@ -1205,6 +1207,8 @@ impl Projected {
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
         self.source_magnitudes
             .sort_by(|a, b| a.product_id.cmp(&b.product_id));
+        self.source_revisions
+            .sort_by(|left, right| left.product_id.cmp(&right.product_id));
         self.source_estimates
             .sort_by(|left, right| left.product_id.cmp(&right.product_id));
         self.hypotheses
@@ -1807,6 +1811,9 @@ impl Projected {
     #[must_use]
     pub fn source_estimates(&self) -> &[eew_products::source_v2::SourceRevisionV2] {
         &self.source_estimates
+    }
+    pub(crate) fn source_revisions(&self) -> &[SourceRevision] {
+        &self.source_revisions
     }
     #[must_use]
     pub fn hypotheses(&self) -> &[eew_products::source::EventHypothesis] {

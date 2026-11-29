@@ -21,6 +21,7 @@ visible throughout the app.
 | View | Use it to… | Keep in mind |
 | --- | --- | --- |
 | **Map** | Inspect original fields and select admitted station observations against offline geographic context. | A station marker, a direct-motion field and a source estimate have different meanings. |
+| **Events** | Inspect published hypotheses, source revisions and retained lifecycle records. Open an original linked arrival or shaking field in the map inspector. | A reviewed catalogue source and a modelled estimate are separate records. |
 | **Products** | Inspect published products, revisions and retained lifecycle/decision records. | Bookkeeping records and development previews are not delivered warnings. |
 | **Stations** | Read station observations, candidate detections, phase picks and development conversions. | A candidate or pick is not an associated event; unavailable motion is not zero. |
 | **Waveforms** | Inspect historical traces and their detection/pick markers. | Read the trace's own units and source identity; raw counts are not physical ground motion. |

@@ -78,7 +78,7 @@ impl<'a> NativeField<'a> {
             Self::Motion(f) => &f.grid,
         }
     }
-    fn label(self) -> String {
+    pub(crate) fn label(self) -> String {
         match self {
             Self::Arrival(f) => format!("Conditional {} · {}", f.phase.label(), self.id()),
             Self::Direct(f) => format!("Direct {} · {}", f.measure.label(), self.id()),

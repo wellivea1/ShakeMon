@@ -17,6 +17,7 @@ mod alerts;
 mod atlas;
 mod client;
 mod context;
+mod event_view;
 mod field_ui;
 mod frame_report;
 mod glyphs;
@@ -1988,6 +1989,21 @@ impl Console {
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
             .show(ctx, |ui| match self.view {
                 View::Map => self.map_workspace(ui),
+                View::Events => self.padded_scroll(ui, "events", |console, ui| {
+                    if let Some(field) = event_view::show(
+                        ui,
+                        &console.projected,
+                        console.backend.mode.is_some()
+                            && (replay_clock_stale || !console.backend.connection.is_current()),
+                    ) {
+                        console.view = View::Map;
+                        console.tab = SideTab::Inspect;
+                        console.inspector_visible = true;
+                        console.selected_field = Some(field);
+                        console.field_pinned = None;
+                        console.pinned = None;
+                    }
+                }),
                 View::Products => self.padded_scroll(ui, "products", |console, ui| {
                     if console
                         .screenshot

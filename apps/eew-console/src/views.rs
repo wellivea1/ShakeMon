@@ -35,6 +35,8 @@ use egui::{Align, FontFamily, FontId, Layout, RichText, Ui};
 pub enum View {
     /// The replay map.
     Map,
+    /// Event hypotheses, source revisions and their original linked fields.
+    Events,
     /// Whole surfaces compared across product kinds.
     Products,
     /// Every station observation as a table.
@@ -62,9 +64,10 @@ impl View {
     }
 
     /// Every destination, in rail order.
-    pub const fn all() -> [Self; 6] {
+    pub const fn all() -> [Self; 7] {
         [
             Self::Map,
+            Self::Events,
             Self::Products,
             Self::Stations,
             Self::Waveforms,
@@ -77,6 +80,7 @@ impl View {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Map => "Map",
+            Self::Events => "Events",
             Self::Products => "Products",
             Self::Stations => "Stations",
             Self::Waveforms => "Waveforms",
@@ -180,6 +184,10 @@ fn glyph(painter: &egui::Painter, view: View, centre: egui::Pos2, tint: eew_viz:
                     stroke,
                 );
             }
+        }
+        View::Events => {
+            painter.circle_stroke(centre, size, stroke);
+            painter.circle_filled(centre, 2.6, paint(tint));
         }
         View::Products => {
             // Four panes: small multiples.
