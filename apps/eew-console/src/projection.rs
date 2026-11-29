@@ -14,6 +14,8 @@ use eew_backend::WaveformViewport;
 use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
 
 mod decision;
+#[cfg(test)]
+mod regional_nowcast_tests;
 mod site_policy;
 pub use decision::{DecisionProjection, RegionalDecisionEnd};
 #[cfg(test)]
@@ -358,7 +360,10 @@ impl Projected {
                 return true;
             };
             let current = backend.connection == crate::client::Connection::Compatible
-                && source_now.is_some_and(|mono| mono < timing.expiry_monotonic.nanos());
+                && source_now.is_some_and(|mono| {
+                    mono >= timing.completed_monotonic.nanos()
+                        && mono < timing.expiry_monotonic.nanos()
+                });
             if !current {
                 withheld.insert(product.product_id.clone());
             }

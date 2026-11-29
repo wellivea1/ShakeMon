@@ -113,6 +113,16 @@ pub(crate) fn next_repaint_after(backend: &BackendView, now: Instant) -> Option<
         .filter(|product| product.lifecycle.is_current())
         .filter_map(|product| {
             let (published, expiry) = match product.product_kind {
+                ProductKind::GroundMotionGrid
+                    if product.payload_schema_version
+                        == eew_products::direct_motion::LIVE_SCHEMA =>
+                {
+                    let timing = product.payload.get("live_timing")?;
+                    (
+                        Some(timing.get("completed_monotonic")?.as_u64()?),
+                        Some(timing.get("expiry_monotonic")?.as_u64()?),
+                    )
+                }
                 ProductKind::SourceRevision
                 | ProductKind::EventHypothesis
                 | ProductKind::ArrivalField
