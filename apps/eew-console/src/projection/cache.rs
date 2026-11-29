@@ -64,6 +64,14 @@ impl ProjectionCache {
                         .source_predictions()
                         .iter()
                         .any(|p| &p.payload.source.product_id == id)
+                    || (projected.is_live_shadow()
+                        && backend.products.iter().any(|p| {
+                            p.product_id.as_str() == id
+                                && p.product_kind == eew_protocol::ProductKind::SourceRevision
+                                && p.payload_schema_version
+                                    == eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA
+                                && p.lifecycle.is_current()
+                        }))
             });
         }
         self.refresh_at = live::next_repaint_after(backend, now)

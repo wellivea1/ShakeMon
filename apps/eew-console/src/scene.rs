@@ -444,8 +444,10 @@ pub fn inspect(
         {
             row.availability = if compatible {
                 let cell = field.cells.get(inspection.target.index)?;
-                let current = clock_s >= field.source.generated_time_s
-                    && field.source.expiry_time_s.is_some_and(|t| clock_s < t);
+                let live = projected.is_live_shadow() && field.source.live_timing.is_some();
+                let current = live
+                    || (clock_s >= field.source.generated_time_s
+                        && field.source.expiry_time_s.is_some_and(|t| clock_s < t));
                 let value = cell
                     .prediction
                     .as_ref()
@@ -462,7 +464,11 @@ pub fn inspect(
                         |value| CellValue::ReportedUnknownUncertainty { value },
                     ),
                     support_count: 0,
-                    age_s: (clock_s - field.source.generated_time_s).max(0.0),
+                    age_s: if live {
+                        f64::NAN
+                    } else {
+                        (clock_s - field.source.generated_time_s).max(0.0)
+                    },
                     extrapolated: true,
                     dominant: !projected.map_prefers_direct(),
                     qualification: format!(
@@ -565,9 +571,17 @@ pub fn build_layers(
             );
         } else if !projected.map_prefers_direct()
             && let Some(field) = projected.map_prediction(options.measure)
-            && let Some(clock_s) = clock_s
         {
-            push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
+            if projected.is_live_shadow() {
+                eew_viz::fields::push_live_source_prediction(
+                    &mut surface,
+                    &projection,
+                    field,
+                    &fields,
+                );
+            } else if let Some(clock_s) = clock_s {
+                push_source_prediction(&mut surface, &projection, field, clock_s, &fields);
+            }
         } else if projected.map_source.is_none()
             && projected.direct_nowcasts().is_empty()
             && let Some(motion) = projected.legacy_motion_for(options.measure)
@@ -714,13 +728,22 @@ pub fn build_product_preview(
                     &options,
                 );
             } else if let Some(field) = source {
-                eew_viz::fields::push_source_prediction(
-                    &mut picture,
-                    &transform,
-                    field,
-                    clock_s,
-                    &options,
-                );
+                if projected.is_live_shadow() {
+                    eew_viz::fields::push_live_source_prediction(
+                        &mut picture,
+                        &transform,
+                        field,
+                        &options,
+                    );
+                } else {
+                    eew_viz::fields::push_source_prediction(
+                        &mut picture,
+                        &transform,
+                        field,
+                        clock_s,
+                        &options,
+                    );
+                }
             } else if let Some(grid) = grid {
                 eew_viz::fields::push_ground_motion_grid(
                     &mut picture,

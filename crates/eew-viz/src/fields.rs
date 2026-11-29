@@ -120,18 +120,44 @@ pub fn push_source_prediction(
     clock_s: f64,
     options: &FieldOptions,
 ) {
+    if !clock_s.is_finite()
+        || clock_s < field.source.generated_time_s
+        || field.source.expiry_time_s.is_none_or(|t| clock_s >= t)
+        || !field.source.lifecycle.may_drive_display()
+    {
+        return;
+    }
+    let stale =
+        options.show_age && clock_s - field.source.generated_time_s >= options.ages.stale_at_s;
+    push_source_prediction_cells(scene, projection, field, options, stale);
+}
+
+/// Draw a live prediction already checked against its source and original lease.
+/// The rendering step does not assign a replay time or a qualified age.
+pub fn push_live_source_prediction(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    field: &eew_products::source_prediction::SourcePredictionField,
+    options: &FieldOptions,
+) {
+    if field.source.live_timing.is_some() && field.source.lifecycle.may_drive_display() {
+        push_source_prediction_cells(scene, projection, field, options, false);
+    }
+}
+
+fn push_source_prediction_cells(
+    scene: &mut Scene,
+    projection: &DisplayTransform,
+    field: &eew_products::source_prediction::SourcePredictionField,
+    options: &FieldOptions,
+    stale: bool,
+) {
     use eew_products::source_prediction::Measure as SourceMeasure;
     let measure = match field.measure {
         SourceMeasure::Pga => Measure::Pga,
         SourceMeasure::Pgv => Measure::Pgv,
         SourceMeasure::Sa { .. } => return,
     };
-    if clock_s < field.source.generated_time_s
-        || field.source.expiry_time_s.is_none_or(|t| clock_s >= t)
-        || !field.source.lifecycle.may_drive_display()
-    {
-        return;
-    }
     let g = &field.config.grid;
     let northwest = projection.project(g.max_latitude_deg(), g.min_longitude_deg());
     let southeast = projection.project(g.min_latitude_deg(), g.max_longitude_deg());
@@ -150,9 +176,7 @@ pub fn push_source_prediction(
             };
             let (position, _) = ramp::normalise(measure, value * 100.0);
             let mut colour = ramp::field_colour(position);
-            if options.show_age
-                && clock_s - field.source.generated_time_s >= options.ages.stale_at_s
-            {
+            if stale {
                 colour = colour.desaturate(STALENESS_DESATURATION);
             }
             scene.push(Command::FieldCell {

@@ -366,7 +366,7 @@ pub(crate) fn inspector(
                 &format!("{}:{}", f.source.product_id, f.source.revision),
             );
             if let Some(cell) = f.cells.get(index) {
-                if prediction_current(f, clock, live) {
+                if (live && f.source.live_timing.is_some()) || prediction_current(f, clock, live) {
                     field(
                         ui,
                         "Original median",
