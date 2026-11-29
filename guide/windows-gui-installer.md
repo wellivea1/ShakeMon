@@ -94,6 +94,16 @@ verification from another local account, and clean-user installation and
 recovery checks. A durable live runtime requires its own drain and
 maintenance protocol.
 
+Include the original `payload/package-manifest.json` and the separately
+receipted `payload/ShakeMon.exe` alongside the manifest's 28 listed members.
+The launcher embeds the exact manifest, daemon, console and catalog pins.
+`--check-payload` checks those four files. Verify the remaining members and
+the publisher through the package.
+
+Finalize any signing of the daemon and console executables before generating
+the payload manifest and building the matching launcher. Signing the launcher
+changes its SHA-256. Record the final launcher digest in the release inventory.
+
 ## First run inside ShakeMon
 
 The staged offline picker is available through the paired console's
