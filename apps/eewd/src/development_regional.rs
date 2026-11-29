@@ -305,20 +305,24 @@ impl Journal {
         true
     }
 
-    fn seal(&self, value: Value) {
+    fn seal(&self, value: Value) -> bool {
         if let Some(terminal) = &self.terminal {
             match terminal.lock() {
                 Ok(mut slot) if !self.sealed.load(Ordering::Acquire) => {
                     *slot = Some(value);
                     self.sealed.store(true, Ordering::Release);
+                    true
                 }
-                _ => self
-                    .authority
-                    .fail("regional journal terminal state unavailable"),
+                _ => {
+                    self.authority
+                        .fail("regional journal terminal state unavailable");
+                    false
+                }
             }
         } else {
-            self.emit(value);
+            let admitted = self.try_emit(value);
             self.sealed.store(true, Ordering::Release);
+            admitted
         }
     }
 
@@ -3214,6 +3218,9 @@ pub async fn run_with_admission(
             )
         })
         .transpose()?;
+    let source_ready = station_view
+        .as_mut()
+        .and_then(station_view::StationViewRequest::take_source_ready);
     let regional_source = if let Some((selection, configuration)) = &source_config {
         let bindings = crate::regional_station::station_detector_bindings(
             runtimes
@@ -3233,8 +3240,12 @@ pub async fn run_with_admission(
             source_sites,
             source_prediction,
             conditional_source_policy,
+            source_ready,
         )?)
     } else {
+        if let Some(ready) = source_ready {
+            ready.send(None).unwrap_or(());
+        }
         None
     };
     for station in &config.stations {

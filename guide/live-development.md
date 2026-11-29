@@ -52,6 +52,13 @@ The local display keeps a bounded prefix and counts omitted batches in station
 processing diagnostics. The regional source owner and journal retain their
 independent data and admission limits.
 
+If the regional descriptor enables verified source fitting, **Events** shows
+its admitted event hypotheses, source and magnitude revisions, and linked
+P/S arrival fields. The panel shows the original source publication time and
+its clock basis. Once a revision is withdrawn or its presentation lease
+expires, the current map and arrivals stop using it. See the retained event
+records for the original status.
+
 The local service can answer raw-count viewport requests for the selected
 station. Its bounded in-memory history retains admitted integer samples on
 their original sample clock. The Station processing panel reports current

@@ -257,6 +257,7 @@ pub(super) fn start(
     sites: Option<site_arrivals::Configuration>,
     prediction: Option<source_prediction::Configuration>,
     policy: Option<conditional_policy::Configuration>,
+    source_ready: Option<super::station_view::SourceReady>,
 ) -> Result<Run> {
     let bytes = &config.original;
     let mut header = json!({"selection":declaration(selection, config)});
@@ -337,6 +338,12 @@ pub(super) fn start(
             )
         })
         .transpose()?;
+    let (view, ready) = if let Some(ready) = source_ready {
+        let (sender, receiver) = publisher.regional_publication_channel()?;
+        (Some(sender), Some((ready, receiver)))
+    } else {
+        (None, None)
+    };
     let receiver_reoffer_at = Arc::new(AtomicU64::new(0));
     let source = derived::Run::start(
         root,
@@ -347,12 +354,16 @@ pub(super) fn start(
             sites: sites.as_ref().map(|run| run.dispatch.clone()),
             prediction: prediction.as_ref().map(|run| run.dispatch.clone()),
             conditional_event_custody: policy.is_some(),
+            view,
         },
         started,
         clock,
         header,
         None,
     )?;
+    if let Some((ready, receiver)) = ready {
+        ready.send(Some(receiver)).unwrap_or(());
+    }
     Ok(Run {
         source,
         receiver_reoffer_at,
@@ -368,6 +379,17 @@ pub(super) struct Source {
     sites: Option<site_arrivals::Dispatch>,
     prediction: Option<source_prediction::Dispatch>,
     conditional_event_custody: bool,
+    view: Option<eew_backend::source::live::RegionalSourceSender>,
+}
+
+impl Source {
+    fn publish_to_view(&self, products: &[ProductEnvelope]) {
+        if let Some(view) = &self.view
+            && let Err(error) = view.offer_admitted(products)
+        {
+            tracing::debug!(%error, "regional source presentation unavailable");
+        }
+    }
 }
 
 impl derived::Input for Work {
@@ -503,9 +525,14 @@ impl derived::Track for Source {
     }
 
     fn admitted_batch(&self, products: &[ProductEnvelope]) {
+        self.publish_to_view(products);
         if let Some(prediction) = &self.prediction {
             source_prediction::offer(prediction, products, self.conditional_event_custody);
         }
+    }
+
+    fn terminal_admitted(&self, products: &[ProductEnvelope]) {
+        self.publish_to_view(products);
     }
 
     fn summary(&self) -> Value {

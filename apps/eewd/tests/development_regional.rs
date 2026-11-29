@@ -4158,6 +4158,7 @@ async fn authored_regional_source_run(
     let input_a = frames(first, SECONDS)?;
     let input_b = frames(second, SECONDS)?;
     let (stop, shutdown) = watch::channel(false);
+    let (view_checked, wait_for_view) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let (accepted_a, accepted_b) = tokio::try_join!(a.accept(), b.accept())?;
         let (mut stream_a, _) = accepted_a;
@@ -4201,6 +4202,9 @@ async fn authored_regional_source_run(
             stop.send_replace(true);
             return Ok::<_, PeerError>(());
         }
+        if local_magnitude {
+            tokio::time::timeout(Duration::from_secs(12), wait_for_view).await??;
+        }
         peer_clock
             .advance(PACKET_BATCH_STEP)
             .map_err(|error| error.to_string())?;
@@ -4229,11 +4233,61 @@ async fn authored_regional_source_run(
         let (request, ready) = eewd::development_regional::StationViewRequest::new(
             eew_ingest::SeedLinkStationKey::new("XF", stations[0])?,
         );
-        (Some(request), Some(ready))
+        let (request, source_ready) = request.with_regional_source();
+        (Some(request), Some((ready, source_ready)))
     } else {
         (None, None)
     };
-    let result = eewd::development_regional::run_with_admission(
+    let is_source = |product: &ProductEnvelope| {
+        matches!(
+            product.product_kind,
+            ProductKind::EventHypothesis | ProductKind::SourceRevision | ProductKind::ArrivalField
+        )
+    };
+    let observe = async {
+        let Some((ready, source_ready)) = ready else {
+            return Ok::<_, Box<dyn Error>>(None);
+        };
+        let receiver = ready.await?;
+        let mut service = station_view::backend(
+            clock.clone(),
+            receiver,
+            eew_backend::waveform::LiveWaveformHistory::default(),
+        )?;
+        service.attach_development_regional_source(
+            source_ready
+                .await?
+                .ok_or("configured regional source view")?,
+        )?;
+        let presented = tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                service.drive_lifecycle()?;
+                let snapshot = service.snapshot();
+                let products = snapshot
+                    .products
+                    .into_iter()
+                    .filter(is_source)
+                    .filter(|product| product.lifecycle.is_current())
+                    .collect::<Vec<_>>();
+                if products.iter().any(|product| {
+                    product.product_kind == ProductKind::SourceRevision
+                        && product.payload["magnitude"]["value"].is_number()
+                }) && [ProductKind::EventHypothesis, ProductKind::ArrivalField]
+                    .iter()
+                    .all(|kind| products.iter().any(|product| product.product_kind == *kind))
+                {
+                    return Ok::<_, eew_backend::BackendError>(products);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        view_checked
+            .send(())
+            .map_err(|()| "regional source test peer already ended")?;
+        Ok(Some((service, presented)))
+    };
+    let run = eewd::development_regional::run_with_admission(
         &path,
         &context,
         producer()?,
@@ -4248,8 +4302,10 @@ async fn authored_regional_source_run(
             station_view: request,
             ..Default::default()
         },
-    )
-    .await?;
+    );
+    let (result, presentation) = tokio::join!(run, observe);
+    let presentation = presentation?;
+    let result = result?;
     peer.await?.map_err(|error| error.to_string())?;
     assert_eq!(result["status"], "stopped", "{result:#}");
     let source = &result["verified_source"];
@@ -4312,15 +4368,26 @@ async fn authored_regional_source_run(
         "{source:#}"
     );
     let station = fs::read_to_string(station_journal)?;
-    if let Some(ready) = ready {
-        let receiver = ready.await?;
-        assert!(receiver.borrow().health.finished);
-        let mut service = station_view::backend(
-            clock,
-            receiver,
-            eew_backend::waveform::LiveWaveformHistory::default(),
-        )?;
+    if let Some((mut service, presented)) = presentation {
+        for product in presented {
+            let original = serde_json::to_value(&product)?;
+            assert!(
+                rows.iter()
+                    .filter_map(|row| row["products"].as_array())
+                    .any(|batch| batch.contains(&original)),
+                "original regional product missing from admitted journal: {}",
+                product.product_id.as_str()
+            );
+        }
+        while service.drive_lifecycle()?.is_some() {}
         let snapshot = service.snapshot();
+        assert!(
+            snapshot
+                .products
+                .iter()
+                .filter(|product| is_source(product))
+                .all(|product| !product.lifecycle.is_current())
+        );
         let is_observation = |product: &ProductEnvelope| {
             matches!(
                 product.product_kind,

@@ -9,6 +9,7 @@ use eew_backend::{
         Summary,
         view::{Channel, Health, InputMode, SCHEMA, View},
     },
+    source::live::RegionalSourceReceiver,
     waveform::LiveWaveformHistory,
 };
 use eew_core::{Clock, ClockReading, NormalizedWaveformRecord, SeedLinkCaptureEvent};
@@ -17,11 +18,13 @@ use eew_protocol::{ProductEnvelope, ProductKind};
 use tokio::sync::{oneshot, watch};
 
 type Receiver = watch::Receiver<Arc<View>>;
+pub(super) type SourceReady = oneshot::Sender<Option<RegionalSourceReceiver>>;
 
 pub struct StationViewRequest {
     pub(super) station: SeedLinkStationKey,
     ready: oneshot::Sender<Receiver>,
     waveforms: Option<LiveWaveformHistory>,
+    source_ready: Option<SourceReady>,
 }
 
 impl StationViewRequest {
@@ -33,6 +36,7 @@ impl StationViewRequest {
                 station,
                 ready,
                 waveforms: None,
+                source_ready: None,
             },
             receiver,
         )
@@ -43,6 +47,20 @@ impl StationViewRequest {
     pub fn with_waveforms(mut self, history: LiveWaveformHistory) -> Self {
         self.waveforms = Some(history);
         self
+    }
+
+    /// Subscribe to the optional regional source owner without changing station scope.
+    #[must_use]
+    pub fn with_regional_source(
+        mut self,
+    ) -> (Self, oneshot::Receiver<Option<RegionalSourceReceiver>>) {
+        let (ready, receiver) = oneshot::channel();
+        self.source_ready = Some(ready);
+        (self, receiver)
+    }
+
+    pub(super) fn take_source_ready(&mut self) -> Option<SourceReady> {
+        self.source_ready.take()
     }
 
     pub(super) fn attach(

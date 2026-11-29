@@ -326,7 +326,9 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
         eew_ingest::SeedLinkStationKey::new("XF", STATIONS[0])?,
     );
     let history = LiveWaveformHistory::default();
-    let request = request.with_waveforms(history.clone());
+    let (request, source_ready) = request
+        .with_waveforms(history.clone())
+        .with_regional_source();
     let context = ConfigValidationContext::new(None, root.path().to_owned());
     let run_producer = producer()?;
     let run_clock = clock.clone();
@@ -346,6 +348,11 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
         .await
     });
     let mut receiver = tokio::time::timeout(std::time::Duration::from_secs(8), ready).await??;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(8), source_ready)
+            .await??
+            .is_none()
+    );
     let mut service = backend(clock, receiver.clone(), history)?;
     assert!(
         service

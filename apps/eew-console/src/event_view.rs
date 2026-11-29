@@ -34,7 +34,7 @@ pub(crate) fn show(ui: &mut Ui, projected: &Projected, last_observed: bool) -> O
         .show(ui, |ui| {
             field(
                 ui,
-                "Created in replay",
+                "Created relative to session",
                 &format::replay_clock(hypothesis.created_time_s),
             );
             let revisions = hypothesis
@@ -240,6 +240,14 @@ impl SourceDetails<'_> {
             field(ui, "Supersedes revision", &previous.to_string());
         }
         if let Some(source) = self.estimate {
+            if let Some(timing) = &source.live_timing {
+                field(
+                    ui,
+                    "Source publication UTC",
+                    &eew_protocol::ProtocolTimestamp::from_utc(timing.published_utc).to_string(),
+                );
+                field(ui, "Clock basis", &timing.clock_basis);
+            }
             note(ui, &source.qualification);
         }
     }
