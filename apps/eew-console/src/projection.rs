@@ -235,10 +235,30 @@ pub struct LifecycleRow {
 pub(crate) mod cache;
 pub(crate) mod live;
 
+fn archive_shaking_cut_unavailable(backend: &crate::client::BackendView) -> bool {
+    backend.mode == Some(eew_protocol::BackendMode::ArchiveReplay)
+        && !backend.connection.is_current()
+}
+
 impl Projected {
     pub fn from_backend(backend: &crate::client::BackendView, now: std::time::Instant) -> Self {
         let mut projected = Self::from_envelopes(&backend.products);
         projected.backend_mode = backend.mode;
+        if archive_shaking_cut_unavailable(backend) {
+            projected.motions.clear();
+            projected.direct_nowcasts.clear();
+            projected.source_predictions.clear();
+            projected.source_intensities.clear();
+            for product in &mut projected.ledger {
+                if product.drawn && product.kind == EnvelopeKind::GroundMotionGrid {
+                    product.drawn = false;
+                    product.display_withheld_reason = Some(
+                        "Shaking field unavailable until a coherent replay cut is received."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         if backend.mode != Some(eew_protocol::BackendMode::LiveShadow) {
             return projected;
         }
@@ -408,7 +428,11 @@ impl Projected {
         self.stations.len() + self.station_motion.len()
     }
 
+    /// The live status counter excludes archive availability notices.
     pub(crate) fn display_withheld_count(&self) -> usize {
+        if self.backend_mode == Some(eew_protocol::BackendMode::ArchiveReplay) {
+            return 0;
+        }
         self.ledger
             .iter()
             .filter(|product| product.display_withheld_reason.is_some())

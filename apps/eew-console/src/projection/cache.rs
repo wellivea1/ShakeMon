@@ -1,6 +1,6 @@
 //! Reuse immutable projection until its inputs or original display lease change.
 
-use super::{Projected, live};
+use super::{Projected, archive_shaking_cut_unavailable, live};
 use crate::client::BackendView;
 use std::{sync::Arc, time::Instant};
 
@@ -59,10 +59,11 @@ impl ProjectionCache {
         *projected = Projected::from_backend(backend, now);
         if same_stream {
             projected.map_source = selected.filter(|id| {
-                projected
-                    .source_predictions()
-                    .iter()
-                    .any(|p| &p.payload.source.product_id == id)
+                archive_shaking_cut_unavailable(backend)
+                    || projected
+                        .source_predictions()
+                        .iter()
+                        .any(|p| &p.payload.source.product_id == id)
             });
         }
         self.refresh_at = live::next_repaint_after(backend, now)
@@ -216,6 +217,65 @@ mod tests {
         assert!(cache.refresh(&backend, now, &mut projected));
         Arc::make_mut(&mut backend).products = backend.products.to_vec().into();
         assert!(cache.refresh(&backend, now, &mut projected));
+    }
+
+    #[test]
+    fn archive_shaking_is_unavailable_until_the_projection_receives_a_coherent_cut() {
+        use eew_protocol::ProductKind;
+
+        let now = Instant::now();
+        let mut original_field = super::super::bundled_envelopes_for_tests(6_000_000_000)
+            .into_iter()
+            .find(|product| {
+                product.payload_schema_version
+                    == eew_products::ground_motion::GroundMotionGrid::SCHEMA
+            })
+            .unwrap();
+        let field_id = original_field.product_id.clone();
+        original_field.payload["product_id"] = serde_json::json!(field_id.as_str());
+        let mut backend = Arc::new(BackendView {
+            mode: Some(eew_protocol::BackendMode::ArchiveReplay),
+            connection: Connection::Compatible,
+            clock: Some(replay_clock(6_000_000_000)),
+            products: vec![original_field].into(),
+            ..Default::default()
+        });
+        let original = Arc::clone(&backend.products);
+        let mut cache = ProjectionCache::default();
+        let mut projected = Projected::default();
+        assert!(cache.refresh(&backend, now, &mut projected));
+        let offered = |view: &Projected| {
+            crate::field_ui::fields(view)
+                .iter()
+                .any(|field| field.id() == field_id.as_str())
+        };
+        assert!(offered(&projected));
+
+        for connection in [
+            Connection::Disconnected { since: now },
+            Connection::Resnapshotting,
+            Connection::CatchingUp,
+        ] {
+            Arc::make_mut(&mut backend).connection = connection;
+            assert!(cache.refresh(&backend, now, &mut projected));
+            assert!(!offered(&projected));
+            assert!(projected.legacy_motion_for(crate::Measure::Pga).is_none());
+            assert!(projected.direct_nowcasts().is_empty());
+            assert!(projected.source_predictions().is_empty());
+            let held = projected
+                .current()
+                .into_iter()
+                .find(|product| product.product_id == field_id)
+                .unwrap();
+            assert_eq!(held.kind, ProductKind::GroundMotionGrid);
+            assert!(!held.drawn);
+            assert!(held.display_withheld_reason.is_some());
+            assert_eq!(projected.display_withheld_count(), 0);
+            assert!(Arc::ptr_eq(&original, &backend.products));
+        }
+        Arc::make_mut(&mut backend).connection = Connection::Compatible;
+        assert!(cache.refresh(&backend, now, &mut projected));
+        assert!(offered(&projected));
     }
 
     #[test]
