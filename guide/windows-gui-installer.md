@@ -89,9 +89,7 @@ Windows user, session and version directory. `ShakeMon.exe --stop`
 terminates that owner's offline process group.
 
 This launch path is limited to the authored, session-only offline runtime.
-The signed installer still needs a publisher trust anchor and clean-user
-installation and recovery checks. A durable live runtime requires its own
-drain and maintenance protocol.
+A durable live runtime requires its own drain and maintenance protocol.
 
 Include the original `payload/package-manifest.json` and the separately
 receipted `payload/ShakeMon.exe` alongside the manifest's 28 listed members.
@@ -132,6 +130,88 @@ exact candidate and its bundled authored replay.
 3. Verify A still receives the original replay from the same daemon PID.
    Start and stop B's own launcher and verify that A's daemon and replay
    remain current.
+
+### Build the per-user MSI
+
+Use the staged launcher and its independently recorded receipt SHA-256.
+Use a new three-part Windows Installer version for each candidate.
+The Windows x64 build path has been exercised with WiX 5.0.2.
+
+```powershell
+python tools/build-windows-msi.py FRESH_STAGE FRESH_MSI_OUTPUT `
+    --launcher-receipt-sha256 LAUNCHER_RECEIPT_SHA256 `
+    --version 0.1.1 --wix PATH_TO_WIX_EXE
+```
+
+This builds the unsigned `ShakeMon-x64.msi` and its `msi-build-receipt.json`.
+The builder checks the pinned receipt chain and snapshots the verified files
+before WiX reads them. Standard Windows Installer validation runs before the
+output appears. WiX reports the current-user file locations.
+
+The MSI installs the paired runtime, both offline replays and the icon under
+`Versions\VERSION` in the program directory. The default program directory
+is `%LOCALAPPDATA%\Programs\ShakeMon`. The bootstrapper can pass a validated
+program directory through `SHAKEMON_TARGET_FOLDER`. Each version has its own
+files, Windows Installer identity and registration under
+`HKCU\Software\ShakeMon\Installer\Versions\VERSION`. A second package
+with the same version is refused. Repair and removal use that version's
+registered directory. Settings and user recordings live outside the installer
+inventory. The runtime MSI leaves the current Start menu shortcut alone.
+
+The Windows rehearsal stages two versions and uses the native shortcut
+helper to switch a test link with one move in the same directory. It
+exercises the installed files, registration and link independently. The
+release launcher needs a stable program path for the Start menu and copies of
+the shortcut pinned elsewhere. The installer can use the same helper to
+publish or repair the branded link to that stable launcher.
+
+The signed bootstrapper will hold current-user installer ownership from the
+first state read through activation. It stages the incoming version while the
+prior one is available. Its active installation record binds the program
+directory, version, MSI product and verified inventory. The stable launcher
+reads and verifies that record before starting a version. The installed
+inventory must match a publisher-verified manifest bound to the bundle.
+Sign the runtime binaries before hashing them into the stage. Build the
+launcher from those file identities, sign it, and bind its final bytes,
+the replay files and the MSI to the release manifest. Verify the publisher
+and signing policy before staging. [WiX signing](https://docs.firegiant.com/wix/tools/signing/)
+
+Keep the previous bundle registration and runtime throughout incoming
+verification and readiness checks. Switch the active installation record in
+one operation after the verified successor is ready. If readiness requires
+stopping the prior runtime first, restore it on failure and report whether it
+resumed. Retiring the former bundle is a separate, version-scoped step.
+Defer Burn's related-bundle removal during staging. Only the confirmed
+successor can authorize retirement of the prior version. Keep the distinct
+runtime packages out of the release's Apps & Features listing and make
+maintenance available from the branded bundle.
+
+On restart, match the active record to the registered MSI and verified files.
+Repair a missing or modified shortcut using that verified installation.
+An interrupted stage remains available for retry or removal. When the active
+installation cannot be verified, offer repair choices for verified installed
+packages and leave both versions available for recovery.
+
+| Recovery state | Installer text and available action |
+| --- | --- |
+| Staging or signature check failed and the current version is verified | **Update didn't finish**. Show the verified current version and whether it is running. Offer **Open current version** and **Details**. |
+| The owned runtime did not stop | **ShakeMon is still running**. Keep the current version selected. Offer **Retry** after the owner can respond. |
+| The new version failed its readiness check after the previous runtime stopped | **The new version didn't start**. Verify the previous version, restart it if the installer stopped it, and show whether monitoring resumed. Offer **Open current version** when its launch target is verified. |
+| The active record or installation is inconsistent | **Installation needs repair**. Offer **Details** and repair choices for verified packages. Announce the state and focus the next available action. |
+| The new version is ready and cleanup of the previous version failed | **ShakeMon is ready**. Show the active version and offer **Retry removing the previous version**. |
+
+Keep the diagnostic code and log location copyable in **Details**. A retry
+revalidates the active record, MSI identity and program directory before it
+acts. State the actual replay or live-test mode in the launched app.
+
+An authored major-upgrade fault restored files but left incorrect Windows
+Installer registration with both standard removal schedules tested. The
+version-specific MSI keeps the previous installation out of the incoming
+transaction.
+
+This build is an input to the signed GUI bundle. The signed installer still
+needs a publisher trust anchor, pipe access verification from another local
+account, and clean-user installation and recovery checks.
 
 ## First run inside ShakeMon
 
