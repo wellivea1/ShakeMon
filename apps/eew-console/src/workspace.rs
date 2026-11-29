@@ -143,7 +143,7 @@ impl Console {
         }
     }
 
-    pub(super) fn map_workspace(&mut self, ui: &mut Ui) {
+    pub(super) fn map_workspace(&mut self, ui: &mut Ui, replay_clock_stale: bool) {
         egui::TopBottomPanel::top("map_toolbar")
             .frame(
                 egui::Frame::NONE
@@ -206,7 +206,7 @@ impl Console {
                     review.legend(ui);
                 }
             });
-        if self.projected.observation_count() > 0 && ui.available_height() >= 420.0 {
+        if self.station_strip_visible && ui.available_height() >= 420.0 {
             egui::TopBottomPanel::bottom("map_stations")
                 .exact_height(96.0)
                 .frame(
@@ -218,7 +218,7 @@ impl Console {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show_inside(ui, |ui| self.map(ui));
+            .show_inside(ui, |ui| self.map(ui, replay_clock_stale));
     }
 
     fn station_strip(&mut self, ui: &mut Ui) {
@@ -231,6 +231,10 @@ impl Console {
                 }
             });
         });
+        if self.projected.observation_count() == 0 {
+            theme::note(ui, "No station observations in this view.");
+            return;
+        }
         egui::ScrollArea::horizontal()
             .id_salt("map_station_strip")
             .auto_shrink([false, true])

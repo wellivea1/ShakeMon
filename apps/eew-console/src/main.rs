@@ -24,6 +24,7 @@ mod glyphs;
 mod jma_map;
 mod map_interaction;
 mod motion_ui;
+mod operator;
 mod paint;
 mod panels;
 mod projection;
@@ -124,7 +125,6 @@ fn main() -> eframe::Result<()> {
                 Box::new(Console::new(
                     &cc.egui_ctx,
                     backend_endpoint()?,
-                    size[0],
                     include_private_sites,
                 ))
             };
@@ -696,6 +696,9 @@ struct Console {
     selected_field: Option<String>,
     field_pinned: Option<eew_products::geometry::GeoPoint>,
     system_visible: bool,
+    alert_details_visible: bool,
+    replay_controls_visible: bool,
+    station_strip_visible: bool,
     cell_edges: bool,
     atlas: Option<Result<atlas::Atlas, String>>,
     /// Which destination the rail has selected.
@@ -744,12 +747,7 @@ impl Console {
     /// The context rather than nothing: the connection worker uses it to ask
     /// for a frame when the backend says something, which is what lets a paused
     /// console draw nothing at all until there is something to draw.
-    fn new(
-        context: &egui::Context,
-        endpoint: String,
-        initial_width: f32,
-        include_private_sites: bool,
-    ) -> Self {
+    fn new(context: &egui::Context, endpoint: String, include_private_sites: bool) -> Self {
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -773,6 +771,9 @@ impl Console {
             selected_field: None,
             field_pinned: None,
             system_visible: false,
+            alert_details_visible: false,
+            replay_controls_visible: false,
+            station_strip_visible: false,
             cell_edges: false,
             atlas: None,
             view: if screenshot::argument("--screenshot-view").as_deref() == Some("waveforms") {
@@ -781,8 +782,7 @@ impl Console {
                 View::Map
             },
             tab: SideTab::Inspect,
-            // Reserve room for a regional map beside the navigation and inspector.
-            inspector_visible: initial_width >= 1120.0,
+            inspector_visible: false,
             shortcuts_visible: false,
             layers: {
                 let mut layers = LayerSet::default();
@@ -1506,19 +1506,35 @@ impl eframe::App for Console {
         }
 
         self.disclaimer(ctx);
-        self.app_bar(ctx, replay_clock_stale);
-        self.transport(ctx, replay_clock_stale);
-        self.nav_rail(ctx);
+        if self.view == View::Map {
+            self.operator_bar(ctx, replay_clock_stale);
+        } else {
+            self.app_bar(ctx, replay_clock_stale);
+        }
+        if self.view != View::Map
+            || (self.replay_controls_visible
+                && self.backend.mode != Some(eew_protocol::BackendMode::LiveShadow))
+        {
+            self.transport(ctx, replay_clock_stale);
+        }
+        if self.view != View::Map {
+            self.alert_details_visible = false;
+            self.nav_rail(ctx);
+        }
         if matches!(self.view, View::Map | View::Stations) {
             self.side_column(ctx);
         }
         let viewport_decision_rows = self.body(ctx, replay_clock_stale, display_now);
-        let viewport_decision_rows = if self.system_visible || self.shortcuts_visible {
-            None
-        } else {
-            viewport_decision_rows
-        };
+        let viewport_decision_rows =
+            if self.system_visible || self.alert_details_visible || self.shortcuts_visible {
+                None
+            } else {
+                viewport_decision_rows
+            };
         self.system_window(ctx);
+        if self.alert_details_visible {
+            self.alert_details(ctx, replay_clock_stale);
+        }
         self.shortcut_overlay(ctx);
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
@@ -1783,18 +1799,27 @@ impl Console {
     /// Section 8.5: always visible, never dismissable.
     fn disclaimer(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("disclaimer")
-            .exact_height(chrome::DISCLAIMER_H)
+            .min_height(chrome::DISCLAIMER_H)
             .frame(
                 egui::Frame::NONE
                     .fill(paint(status::WARN_DIM))
-                    .inner_margin(egui::Margin::symmetric(rhythm::PANEL_PADDING_INSET, 0)),
+                    .inner_margin(egui::Margin::symmetric(rhythm::PANEL_PADDING_INSET, 3)),
             )
             .show(ctx, |ui| {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        RichText::new(if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) { "EXPERIMENTAL LIVE SHADOW · HOST CLOCK UNQUALIFIED · PROTECTIVE ACTION DISABLED" } else { DISCLAIMER })
-                            .size(theme::SMALL_PT)
-                            .color(paint(status::WARN)),
+                let text = if self.backend.mode == Some(eew_protocol::BackendMode::LiveShadow) {
+                    "EXPERIMENTAL LIVE SHADOW · HOST CLOCK UNQUALIFIED · PROTECTIVE ACTION DISABLED"
+                } else {
+                    DISCLAIMER
+                };
+                ui.vertical_centered(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(text)
+                                .size(theme::SMALL_PT)
+                                .color(paint(status::WARN)),
+                        )
+                        .wrap()
+                        .halign(egui::Align::Center),
                     );
                 });
             });
@@ -1815,18 +1840,7 @@ impl Console {
                     // subtitle. The subtitle is the mode rather than a tagline:
                     // a reader looking up should learn what they are being
                     // shown, and that it is a replay is the important part.
-                    panels::app_bar_identity(
-                        ui,
-                        APP_NAME,
-                        match self.backend.mode {
-                            Some(eew_protocol::BackendMode::LiveShadow) => {
-                                "Development live shadow"
-                            }
-                            Some(eew_protocol::BackendMode::ArchiveReplay) => "Historical replay",
-                            Some(eew_protocol::BackendMode::OfflineDemo) => "Authored demo",
-                            _ => "Waiting for backend mode",
-                        },
-                    );
+                    panels::app_bar_identity(ui, APP_NAME, operator::mode_label(self.backend.mode));
                     ui.add_space(rhythm::SECTION_GAP);
                     // The link, in the position the references give a system
                     // status pill. Driven by the backend's own connection
@@ -1858,26 +1872,7 @@ impl Console {
                         {
                             self.inspector_visible = !self.inspector_visible;
                         }
-                        if let Some(health) = self.projected.development_station_health()
-                            && (health.known_loss_events > 0
-                                || health.discarded_batches > 0
-                                || health.failure_category.is_some())
-                        {
-                            chip(
-                                ui,
-                                &format!(
-                                    "Loss {} / discarded {}{}",
-                                    health.known_loss_events,
-                                    health.discarded_batches,
-                                    if health.failure_category.is_some() {
-                                        " Â· failure"
-                                    } else {
-                                        ""
-                                    }
-                                ),
-                                Tone::Warn,
-                            );
-                        }
+                        self.station_loss_status(ui);
                         if !self.presentations.is_empty()
                             && ui
                                 .button(format!("Alerts ({})", self.presentations.len()))
@@ -1932,6 +1927,29 @@ impl Console {
                     });
                 });
             });
+    }
+
+    fn station_loss_status(&self, ui: &mut egui::Ui) {
+        if let Some(health) = self.projected.development_station_health()
+            && (health.known_loss_events > 0
+                || health.discarded_batches > 0
+                || health.failure_category.is_some())
+        {
+            chip(
+                ui,
+                &format!(
+                    "Loss {} / discarded {}{}",
+                    health.known_loss_events,
+                    health.discarded_batches,
+                    if health.failure_category.is_some() {
+                        " · failure"
+                    } else {
+                        ""
+                    },
+                ),
+                Tone::Warn,
+            );
+        }
     }
 
     fn transport(&mut self, ctx: &egui::Context, replay_clock_stale: bool) {
@@ -1991,7 +2009,7 @@ impl Console {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(paint(neutral::CANVAS)))
             .show(ctx, |ui| match self.view {
-                View::Map => self.map_workspace(ui),
+                View::Map => self.map_workspace(ui, replay_clock_stale),
                 View::Events => self.padded_scroll(ui, "events", |console, ui| {
                     if let Some(field) = event_view::show(
                         ui,
@@ -2219,7 +2237,7 @@ impl Console {
             .unwrap_or((0, 1))
     }
 
-    fn map(&mut self, ui: &mut egui::Ui) {
+    fn map(&mut self, ui: &mut egui::Ui, replay_clock_stale: bool) {
         let available = ui.available_rect_before_wrap();
         let inset = rhythm::PANEL_PADDING;
         let map_controls_rect = egui::Rect::from_min_size(
@@ -2434,6 +2452,22 @@ impl Console {
         if let Some(scale) = scale_rect {
             notice_chrome.max.x = (scale.left() - rhythm::CONTROL_GAP).max(chrome_rect.left());
         }
+        let (alert_rect, details) = operator::map_card(
+            ui,
+            notice_chrome,
+            &self.backend,
+            &self.projected,
+            &self.presentations,
+            replay_clock_stale,
+            self.screenshot
+                .as_ref()
+                .is_some_and(screenshot::Capture::omits_private_sites),
+        );
+        if details {
+            self.alert_details_visible = true;
+            self.system_visible = false;
+        }
+        notice_chrome.max.y = (alert_rect.top() - rhythm::CONTROL_GAP).max(notice_chrome.top());
         let map_notices = panels::map_notices(
             ui,
             notice_chrome,
@@ -2478,7 +2512,12 @@ impl Console {
             .into_iter()
             .map(|r| egui::Rect::from_min_size(egui::pos2(r.x, r.y), egui::vec2(r.width, r.height)))
             .collect::<Vec<_>>();
-            occupied.extend([map_controls.response.rect, key_rect, map_notices.inner_rect]);
+            occupied.extend([
+                map_controls.response.rect,
+                key_rect,
+                map_notices.inner_rect,
+                alert_rect,
+            ]);
             occupied.extend(scale_rect);
             occupied.extend(reference_label);
             if self.layers.is_on(Layer::Graticule) {
@@ -2515,12 +2554,14 @@ impl Console {
                 !map_controls.response.rect.contains(*position)
                     && !key_rect.contains(*position)
                     && !map_notices.inner_rect.contains(*position)
+                    && !alert_rect.contains(*position)
             })
             .map(|position| Point::new(position.x, position.y));
         let pointer_over_chrome = response.hover_pos().is_some_and(|position| {
             map_controls.response.rect.contains(position)
                 || key_rect.contains(position)
                 || map_notices.inner_rect.contains(position)
+                || alert_rect.contains(position)
         });
         if !pointer_over_chrome && response.dragged_by(egui::PointerButton::Primary) {
             let delta = response.drag_delta();
