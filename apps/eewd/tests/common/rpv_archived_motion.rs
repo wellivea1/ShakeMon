@@ -6,7 +6,7 @@ use super::{
     Stream, SystemTime, UNIX_EPOCH, connect, read_frame, snapshot, write_frame,
 };
 use eew_products::ground_motion_v2::{MotionPeaks, StationMotionObservation};
-use eew_protocol::{ProductKind, Revision};
+use eew_protocol::{ProductKind, Revision, Sha256Hex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
@@ -216,6 +216,7 @@ async fn verify_motion(
         assert_eq!(value.inputs.len(), 3);
         for input in &value.inputs {
             let binding = format!("{}:{}", input.canonical_source, input.metadata_epoch_sha256);
+            let snapshot_digest = Sha256Hex::parse(&input.metadata_snapshot_sha256)?;
             assert_eq!(
                 reference["metadata_snapshot_sha256"],
                 input.metadata_snapshot_sha256
@@ -226,11 +227,7 @@ async fn verify_motion(
             );
             assert_eq!(reference["response_sha256"], input.response_sha256);
             assert!(envelope.lineage.iter().any(|lineage| {
-                lineage.id.as_str() == binding
-                    && lineage
-                        .sha256
-                        .as_ref()
-                        .is_some_and(|hash| hash.as_str() == input.metadata_snapshot_sha256)
+                lineage.id.as_str() == binding && lineage.sha256 == Some(snapshot_digest)
             }));
         }
         assert_eq!(value.available_at_utc, envelope.created_utc.utc());
