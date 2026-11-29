@@ -503,3 +503,101 @@ impl Publisher {
         self.transport_state(connection, (LinkState::Lost, None, false), observed);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{LinkState, StationViewRequest, Summary};
+    use eew_core::{Clock, SystemClock};
+    use eew_ingest::{
+        FrameLimits, SeedLinkEndpoint, SeedLinkProtocol, SeedLinkSessionConfig, SeedLinkStationKey,
+        SeedLinkStationSubscription, SeedLinkTransportSecurity,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn standby_receipt_scope_changes_only_with_selected_route() -> anyhow::Result<()> {
+        let key = SeedLinkStationKey::new("XF", "REG01")?;
+        let session = SeedLinkSessionConfig::new(
+            SeedLinkEndpoint::new(
+                "127.0.0.1".to_owned(),
+                18000,
+                SeedLinkTransportSecurity::Plaintext,
+            )?,
+            SeedLinkProtocol::V4,
+            vec![SeedLinkStationSubscription::new(
+                key.clone(),
+                vec!["00_H_H_Z.3D".to_owned()],
+            )?],
+            Some("authored-station-monitor/1".to_owned()),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            FrameLimits::default(),
+        )?;
+        let processing = Summary {
+            configuration_sha256: "0".repeat(64),
+            records_consumed: 0,
+            frames_consumed: 0,
+            frames_available: 0,
+            candidates: 0,
+            picks: 0,
+            continuity_resets: 0,
+            failure: None,
+            warning_capability: false,
+        };
+        let observed = SystemClock::new().now()?;
+        let (mut request, mut ready) = StationViewRequest::monitor();
+        let publisher = request.attach(
+            &key,
+            &session,
+            ("primary", Some("standby")),
+            processing,
+            observed,
+        )?;
+        request.finish()?;
+        let subscriptions = ready.try_recv()?;
+        let [subscription] = subscriptions.as_slice() else {
+            anyhow::bail!("expected one exact station")
+        };
+        let receiver = &subscription.receiver;
+        let connect = |connection: &str, session| {
+            publisher.transport_state(
+                connection,
+                (LinkState::Connected, Some(Arc::from(session)), false),
+                observed,
+            );
+        };
+        let lose = |connection: &str| {
+            publisher.transport_state(connection, (LinkState::Lost, None, true), observed);
+        };
+        connect("primary", "primary.session");
+        let original = Arc::clone(&receiver.borrow());
+        assert_eq!(
+            original.active_transport_session.as_deref(),
+            Some("primary.session")
+        );
+        connect("standby", "standby.session");
+        assert_eq!(receiver.borrow().version, original.version);
+
+        lose("primary");
+        assert_eq!(receiver.borrow().health.transport_link, LinkState::Lost);
+        assert_eq!(receiver.borrow().health.known_loss_events, 1);
+        assert!(receiver.borrow().active_transport_session.is_none());
+        publisher.select("standby", observed);
+        let replacement = Arc::clone(&receiver.borrow());
+        assert_eq!(replacement.health.transport_link, LinkState::Connected);
+        assert_eq!(
+            replacement.active_transport_session.as_deref(),
+            Some("standby.session")
+        );
+        assert_eq!(replacement.health.known_loss_events, 1);
+        assert!(replacement.health.channels.is_empty());
+
+        connect("primary", "primary.successor");
+        lose("primary");
+        assert_eq!(receiver.borrow().version, replacement.version);
+        lose("standby");
+        assert_eq!(receiver.borrow().health.known_loss_events, 2);
+        assert!(receiver.borrow().active_transport_session.is_none());
+        Ok(())
+    }
+}

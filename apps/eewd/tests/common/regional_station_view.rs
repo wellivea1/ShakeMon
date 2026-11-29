@@ -18,7 +18,7 @@ use eew_protocol::{
 };
 use tokio::sync::oneshot;
 
-pub(super) async fn wait_for_view(
+async fn wait_for_view(
     receiver: &mut watch::Receiver<Arc<View>>,
     wanted: impl Fn(&View) -> bool,
 ) -> Result<Arc<View>, Box<dyn Error>> {
