@@ -114,7 +114,7 @@ fn failed_bundled_load_preserves_open_archive_and_old_feed() {
     let mut backend = service();
     let directory = tempfile::tempdir().unwrap();
     let written = crate::demo_session::write(directory.path()).unwrap();
-    backend.open_session(&written.descriptor).unwrap();
+    backend.open_session(&written.descriptor, None).unwrap();
     backend.feed_revision = Revision::new(u64::MAX).unwrap();
     backend.feed.revision = backend.feed_revision;
     backend

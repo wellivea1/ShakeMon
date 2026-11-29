@@ -578,6 +578,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn events_history_exposes_original_event_linked_terminals_only() {
+        let events = |projected: &Projected, allow_private_history| {
+            readable(&super::tree_of(|ui| {
+                let history = ui.make_persistent_id("event records");
+                ui.data_mut(|data| data.insert_temp(history, 2_usize));
+                assert!(
+                    crate::event_view::show(ui, projected, false, allow_private_history).is_none()
+                );
+            }))
+        };
+        let project = |products: Vec<_>| {
+            let backend = BackendView {
+                connection: Connection::Compatible,
+                mode: Some(eew_protocol::BackendMode::LiveShadow),
+                products: products.into(),
+                ..Default::default()
+            };
+            Projected::from_backend(&backend, std::time::Instant::now())
+        };
+        let linked = project(crate::projection::source_linked_terminal_envelopes_for_tests());
+        assert_eq!(linked.decision_views()[0].records.len(), 3);
+        assert!(linked.hypocenter().is_none() && linked.grid().is_none());
+        let text = events(&linked, true);
+        for expected in [
+            "event-linked decision history".to_owned(),
+            "recorded bookkeeping".to_owned(),
+            "recorded leases have no client countdown".to_owned(),
+            "final regional decision cut".to_owned(),
+            "decision 1 / revision 2 — cancelled (cancel)".to_owned(),
+            "decision 2 / revision 2 — expired (expire)".to_owned(),
+            format!(
+                "event reference authority {}; event 17 / revision 3",
+                "21".repeat(32)
+            ),
+            format!(
+                "event reference authority {}; event 8 / revision 4",
+                "22".repeat(32)
+            ),
+        ] {
+            assert!(text.contains(&expected), "missing {expected}: {text}");
+        }
+        assert!(!text.contains("decision 3 / revision"), "{text}");
+        assert!(
+            !text.contains("no withdrawn, withheld or acknowledged"),
+            "{text}"
+        );
+
+        let eventless = project(crate::projection::expired_decision_envelopes_for_tests(
+            Some("upstream_closed"),
+        ));
+        assert_eq!(eventless.decision_views()[0].records.len(), 1);
+        for hidden in [events(&eventless, true), events(&linked, false)] {
+            assert!(
+                hidden.contains("no withdrawn, withheld or acknowledged"),
+                "{hidden}"
+            );
+            assert!(
+                !hidden.contains("event-linked decision history"),
+                "{hidden}"
+            );
+            assert!(!hidden.contains("decision 1 / revision"), "{hidden}");
+        }
+    }
+
     /// Nodes of an interactive role, as `(role, label)`.
     fn controls(update: &accesskit::TreeUpdate) -> Vec<(accesskit::Role, String)> {
         update

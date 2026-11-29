@@ -32,6 +32,7 @@ mod evaluations;
 mod tests;
 pub use evaluations::{EVALUATIONS_QUALIFICATION, EVALUATIONS_SCHEMA, EvaluationHistory};
 
+const ORIGINAL_RECEIPT_QUALIFICATION: &str = "experimental historical observed-motion policy preview using verified receipt UTC and monotonic pairs; host and sample UTC accuracy unqualified; thresholds use observed finite-window motion; no current decision, warning or protective-action capability";
 const MAX_EPISODES: usize = 128;
 const MAX_HISTORY: usize = 512;
 type EpisodeKey = (String, String, u64, String);
@@ -168,6 +169,12 @@ pub struct PolicyPreview {
 }
 
 impl PolicyPreview {
+    /// Whether this preview uses independently sampled, unqualified receipt clocks.
+    #[must_use]
+    pub fn uses_original_receipt_clocks(&self) -> bool {
+        self.qualification == ORIGINAL_RECEIPT_QUALIFICATION
+    }
+
     /// Validates recorded replay state without adopting it into a host-clock
     /// decision owner, evaluating current leases or authoring a new decision.
     pub fn recorded_owner(&self) -> Result<Option<DecisionLifecycleOwner>, BackendError> {
@@ -179,7 +186,16 @@ impl PolicyPreview {
             EvidenceClass::ComponentOnly => super::recorded::observed_only(&self.config),
             _ => false,
         };
+        let original_receipts = self.uses_original_receipt_clocks();
+        let supported_clock_basis = self.qualification == QUALIFICATION
+            || (original_receipts
+                && matches!(
+                    self.evidence_class,
+                    EvidenceClass::ComponentOnly | EvidenceClass::SyntheticFaultInjection
+                )
+                && super::recorded::observed_only(&self.config));
         if !supported_evidence
+            || !supported_clock_basis
             || self.schema_version != PREVIEW_SCHEMA
             || self.product_id.is_empty()
             || self.product_id.len() > 160
@@ -190,7 +206,6 @@ impl PolicyPreview {
             || !self.experimental
             || self.warning_capability
             || self.protective_action_capability
-            || self.qualification != QUALIFICATION
         {
             return Err(error("invalid policy preview header/qualification"));
         }
@@ -269,7 +284,9 @@ impl PolicyPreview {
         }
         let mut refs = BTreeSet::new();
         let mut last = 0;
+        let mut last_utc = None;
         for record in &self.history {
+            let utc = record.generated_at_utc.utc().unix_nanos();
             owner.validate_recorded_revision(record).map_err(error)?;
             if record.schema_version != eew_core::DECISION_LIFECYCLE_RECORD_SCHEMA
                 || record.identity.decision_id.authority_sha256 != owner.authority_sha256()
@@ -277,7 +294,8 @@ impl PolicyPreview {
                 || record.evidence_class != self.evidence_class
                 || record.generated_at_monotonic.nanos() < last
                 || record.generated_at_monotonic.nanos() > self.evaluated_replay_nanos
-                || record.generated_at_utc.utc().unix_nanos() > self.evaluated_unix_nanos
+                || utc > self.evaluated_unix_nanos
+                || original_receipts && last_utc.is_some_and(|last| utc < last)
                 || !refs.insert((
                     record.identity.decision_id.sequence,
                     record.identity.revision,
@@ -286,6 +304,7 @@ impl PolicyPreview {
                 return Err(error("invalid recorded preview history"));
             }
             last = record.generated_at_monotonic.nanos();
+            last_utc = Some(utc);
         }
         Ok(Some(owner))
     }
@@ -302,6 +321,7 @@ pub(crate) struct Runtime {
     config: PolicyConfig,
     config_hash: String,
     epoch: String,
+    original_receipt_clocks: bool,
     owner: DecisionLifecycleOwner,
     episodes: BTreeMap<EpisodeKey, Episode>,
     history: Vec<DecisionLifecycleRecord>,
@@ -368,6 +388,11 @@ impl Runtime {
         epoch: &str,
         preview: &PolicyPreview,
     ) -> Result<Self, BackendError> {
+        if preview.uses_original_receipt_clocks() {
+            return Err(error(
+                "original receipt replay requires its verified run inputs",
+            ));
+        }
         let mut runtime = Self::new(config, epoch, preview.evidence_class)?;
         if runtime.config != preview.config {
             return Err(error("reconstruction policy configuration mismatch"));
@@ -450,6 +475,15 @@ impl Runtime {
         epoch: &str,
         evidence_class: EvidenceClass,
     ) -> Result<Self, BackendError> {
+        Self::new_with_clock_basis(config, epoch, evidence_class, false)
+    }
+
+    pub(super) fn new_with_clock_basis(
+        config: PolicyConfig,
+        epoch: &str,
+        evidence_class: EvidenceClass,
+        original_receipt_clocks: bool,
+    ) -> Result<Self, BackendError> {
         config.validate().map_err(error)?;
         let config_hash = configuration_hash(&config)?;
         let authority = hash(&(
@@ -463,6 +497,7 @@ impl Runtime {
             config,
             config_hash,
             epoch: epoch.to_owned(),
+            original_receipt_clocks,
             owner: DecisionLifecycleOwner::new(authority, clock_epoch, evidence_class, limits()?),
             episodes: BTreeMap::new(),
             history: Vec::new(),
@@ -484,7 +519,9 @@ impl Runtime {
 
     pub(super) fn expiry_due(&self, reading: ClockReading) -> bool {
         self.owner.records().any(|record| {
-            !record.state.is_terminal() && reading.monotonic >= record.expires_at_monotonic
+            !record.state.is_terminal()
+                && (reading.monotonic >= record.expires_at_monotonic
+                    || self.original_receipt_clocks && utc_lease_remaining(record, reading) == 0)
         })
     }
     fn apply(
@@ -556,7 +593,12 @@ impl Runtime {
             utc: ServerReceiptTimestamp::new(now.utc()),
             monotonic: MonotonicTimestamp::from_nanos(position),
         };
-        self.expire_through(clock)?;
+        if self.original_receipt_clocks {
+            self.apply(DecisionLifecycleCommand::ExpireDue, clock)?;
+            self.cancel_elapsed_utc_leases(clock)?;
+        } else {
+            self.expire_through(clock)?;
+        }
         let mut contexts = BTreeMap::new();
         for e in store.products() {
             if !e.lifecycle.is_current() || e.expiry_utc.is_none_or(|t| t <= now) {
@@ -752,7 +794,12 @@ impl Runtime {
             experimental: true,
             warning_capability: false,
             protective_action_capability: false,
-            qualification: QUALIFICATION.to_owned(),
+            qualification: if self.original_receipt_clocks {
+                ORIGINAL_RECEIPT_QUALIFICATION
+            } else {
+                QUALIFICATION
+            }
+            .to_owned(),
         };
         if let Some(rows) = rows {
             payload.rows = rows;
@@ -815,6 +862,73 @@ impl Runtime {
         Ok(Some(envelope))
     }
 
+    fn cancel_unavailable(
+        &mut self,
+        record: DecisionLifecycleRecord,
+        mut evaluation: PolicyEvaluation,
+        clock: ClockReading,
+    ) -> Result<(), BackendError> {
+        let mut basis = record.basis;
+        if evaluation.parent_schema == direct_motion::LIVE_SCHEMA {
+            evaluation.evaluated_replay_nanos = clock.monotonic.nanos();
+            evaluation.evaluated_unix_nanos = clock.utc.utc().unix_nanos();
+            evaluation.score = PolicyScore::unavailable(
+                super::ConditionUnavailable::InputLeaseUnavailable,
+                &evaluation.score.units,
+            );
+            basis.evaluation_sha256 = hash(&evaluation)?;
+            self.evaluations.insert(basis.evaluation_sha256, evaluation);
+        } else {
+            basis.evaluation_sha256 =
+                hash(&("site-policy-input-unavailable/1", &evaluation, clock))?;
+        }
+        self.apply(
+            DecisionLifecycleCommand::Cancel {
+                expected: record.identity,
+                basis,
+            },
+            clock,
+        )?;
+        Ok(())
+    }
+
+    fn cancel_elapsed_utc_leases(&mut self, clock: ClockReading) -> Result<(), BackendError> {
+        let elapsed = self
+            .owner
+            .records()
+            .filter(|record| !record.state.is_terminal() && utc_lease_remaining(record, clock) == 0)
+            .cloned()
+            .collect::<Vec<_>>();
+        for record in elapsed {
+            let evaluation = self
+                .evaluations
+                .get(&record.basis.evaluation_sha256)
+                .cloned()
+                .ok_or_else(|| error("original receipt decision evaluation missing"))?;
+            self.cancel_unavailable(record, evaluation, clock)?;
+        }
+        Ok(())
+    }
+
+    fn input_lease_was_withdrawn(&self, evaluation: &PolicyEvaluation) -> bool {
+        // The bounded history also retains original evidence when its episode
+        // was pruned after a newer grid or a gap. A repeat is not fresh input.
+        self.history
+            .iter()
+            .filter(|record| record.action == DecisionAction::Cancel)
+            .filter_map(|record| self.evaluations.get(&record.basis.evaluation_sha256))
+            .any(|previous| {
+                previous.score.unavailable
+                    == Some(super::ConditionUnavailable::InputLeaseUnavailable)
+                    && previous.site_id == evaluation.site_id
+                    && previous.site_revision == evaluation.site_revision
+                    && previous.policy_sha256 == evaluation.policy_sha256
+                    && previous.parent_product_id == evaluation.parent_product_id
+                    && previous.parent_revision == evaluation.parent_revision
+                    && previous.parent_payload_sha256 == evaluation.parent_payload_sha256
+            })
+    }
+
     fn evaluate_jobs(
         &mut self,
         jobs: Vec<(PolicyProfile, PolicyEvaluation, u64)>,
@@ -849,31 +963,7 @@ impl Runtime {
                 .filter(|r| !r.state.is_terminal())
                 .cloned()
             {
-                let mut basis = record.basis;
-                if episode.evaluation.parent_schema == direct_motion::LIVE_SCHEMA {
-                    let mut evaluation = episode.evaluation;
-                    evaluation.evaluated_replay_nanos = clock.monotonic.nanos();
-                    evaluation.evaluated_unix_nanos = clock.utc.utc().unix_nanos();
-                    evaluation.score = PolicyScore::unavailable(
-                        super::ConditionUnavailable::InputLeaseUnavailable,
-                        &evaluation.score.units,
-                    );
-                    basis.evaluation_sha256 = hash(&evaluation)?;
-                    self.evaluations.insert(basis.evaluation_sha256, evaluation);
-                } else {
-                    basis.evaluation_sha256 = hash(&(
-                        "site-policy-input-unavailable/1",
-                        &episode.evaluation,
-                        clock,
-                    ))?;
-                }
-                self.apply(
-                    DecisionLifecycleCommand::Cancel {
-                        expected: record.identity,
-                        basis,
-                    },
-                    clock,
-                )?;
+                self.cancel_unavailable(record, episode.evaluation, clock)?;
             }
             if let Some(record) = self.owner.record(episode.decision.decision_id).cloned() {
                 self.apply(
@@ -885,7 +975,7 @@ impl Runtime {
             }
         }
 
-        for (profile, evaluation, lease) in jobs {
+        for (profile, mut evaluation, lease) in jobs {
             let key = (
                 profile.policy_id.clone(),
                 evaluation.site_id.clone(),
@@ -902,14 +992,26 @@ impl Runtime {
             // Rebinding a current-clock reference is not fresh scientific input.
             // Preserve its deadline until the parent, site or profile changes.
             let lease = match (previous.as_ref(), live) {
-                (Some(previous), Some(record)) if previous.signal == signal => lease.min(
-                    record
+                (Some(previous), Some(record)) if previous.signal == signal => {
+                    let remaining = record
                         .expires_at_monotonic
                         .nanos()
-                        .saturating_sub(clock.monotonic.nanos()),
-                ),
+                        .saturating_sub(clock.monotonic.nanos());
+                    let remaining = if self.original_receipt_clocks {
+                        remaining.min(utc_lease_remaining(record, clock))
+                    } else {
+                        remaining
+                    };
+                    lease.min(remaining)
+                }
                 _ => lease,
             };
+            if self.original_receipt_clocks && self.input_lease_was_withdrawn(&evaluation) {
+                evaluation.score = PolicyScore::unavailable(
+                    super::ConditionUnavailable::InputLeaseUnavailable,
+                    &evaluation.score.units,
+                );
+            }
             let score = if lease > 0 {
                 evaluation.score.value
             } else {
@@ -1033,6 +1135,21 @@ fn signal(
         &evaluation.parent_payload_sha256,
     ))
 }
+fn utc_lease_remaining(record: &DecisionLifecycleRecord, clock: ClockReading) -> u64 {
+    let committed = record
+        .expires_at_monotonic
+        .nanos()
+        .saturating_sub(record.generated_at_monotonic.nanos());
+    let elapsed = clock
+        .utc
+        .utc()
+        .unix_nanos()
+        .checked_sub(record.generated_at_utc.utc().unix_nanos())
+        .and_then(|delta| u64::try_from(delta).ok())
+        .unwrap_or(u64::MAX);
+    committed.saturating_sub(elapsed)
+}
+
 fn position_deadline(clock: ClockReading, lease: u64) -> Option<u64> {
     clock.monotonic.nanos().checked_add(lease)
 }

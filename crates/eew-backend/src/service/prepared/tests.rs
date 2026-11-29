@@ -15,7 +15,7 @@ fn snapshot(backend: &mut BackendService) -> Snapshot {
 
 fn prepared(backend: &BackendService, directory: &Path) -> PreparedReplay {
     let written = crate::demo_session::write(directory).unwrap();
-    PreparedReplay::prepare(&backend.producer, &written.descriptor).unwrap()
+    PreparedReplay::prepare(&backend.producer, &written.descriptor, false).unwrap()
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn retained_schedule_preparation_memory_probe() -> Result<(), Box<dyn std::error
     let mut prepared = None;
     let started = std::time::Instant::now();
     let counts = allocation_counter::measure(|| {
-        prepared = Some(PreparedReplay::prepare(&producer, Path::new(&path)));
+        prepared = Some(PreparedReplay::prepare(&producer, Path::new(&path), false));
     });
     let prepared = prepared.ok_or("preparation did not return")??;
     emit(
@@ -439,23 +439,44 @@ fn activation_clock_fault_after_rebuild_restores_running_replay() {
 }
 
 #[test]
+fn replay_reconstruction_retains_the_original_descriptor_digest_field_presence() {
+    let backend = service();
+    let directory = tempfile::tempdir().unwrap();
+    let written = crate::demo_session::write(directory.path()).unwrap();
+    for include_digest in [false, true] {
+        let original =
+            PreparedReplay::prepare(&backend.producer, &written.descriptor, include_digest)
+                .unwrap();
+        let reconstructed = PreparedReplay::prepare_for_reconstruction(
+            &backend.producer,
+            &written.descriptor,
+            &original.baseline,
+        )
+        .unwrap();
+        assert_eq!(reconstructed.baseline, original.baseline);
+    }
+}
+
+#[test]
 fn cancelled_preparation_returns_no_session_and_disabled_cancellation_preserves_native_output() {
     let backend = service();
     let dir = tempfile::tempdir().unwrap();
     let written = crate::demo_session::write(dir.path()).unwrap();
     let called = std::cell::Cell::new(0);
     let stopped =
-        PreparedReplay::prepare_cancellable(&backend.producer, &written.descriptor, &|| {
+        PreparedReplay::prepare_cancellable(&backend.producer, &written.descriptor, None, &|| {
             let next = called.get() + 1;
             called.set(next);
             next >= 5
         });
     assert!(stopped.is_err());
     assert_eq!(called.get(), 5);
-    let normal = PreparedReplay::prepare(&backend.producer, &written.descriptor).unwrap();
+    let normal = PreparedReplay::prepare(&backend.producer, &written.descriptor, false).unwrap();
     let cooperative =
-        PreparedReplay::prepare_cancellable(&backend.producer, &written.descriptor, &|| false)
-            .unwrap();
+        PreparedReplay::prepare_cancellable(&backend.producer, &written.descriptor, None, &|| {
+            false
+        })
+        .unwrap();
     assert_eq!(normal.baseline, cooperative.baseline);
     assert_eq!(
         normal

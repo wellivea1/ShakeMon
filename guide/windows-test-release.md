@@ -43,9 +43,13 @@ The rehearsal selects a region in the launcher. The launcher passes the
 selected descriptor through the existing
 [console session argument](historical-replay.md#open-a-local-session).
 The installed console's own startup layout remains a separate choice.
-The proposed desktop flow opens the same admitted session in all three layouts. The first
-in-app region picker is sketched for **Details → Change region** on Watch
-and **Tools → Region** in analytical layouts.
+The desktop flow opens the same admitted session in all three layouts. Start
+the paired console with `--bundled-regions ABSOLUTE_CATALOG_PATH CATALOG_SHA256`
+to offer the staged recordings in first-run setup, in **Change region…** under
+Watch **Details**, and in the analytical **Tools** menu. Use the catalog digest
+from the staged package manifest. The daemon verifies the descriptor digest
+before replacing the open session. The console remembers a region after its
+command completes and the new coherent session matches the original pin.
 
 ~~~text
 ShakeMon                           Offline replay · Metropolitan France
@@ -69,7 +73,8 @@ sample and replay clocks, and current availability.
 | First launch | Show **Opening offline replay** until the matching coherent session is current. Keep the candidate region in the picker. |
 | Switch pending | Keep the previous map with its original region label. Withhold current alert state while the new cut is being admitted. Let the user leave the picker and see that verification is pending. |
 | Switch confirmed | Bind the command to its expected service, prior epoch and requested session. Update region, map fit, roster, source and Watch together after matching completion and a coherent new snapshot. Delayed cuts from a prior epoch stay historical. Save the new region preference at this point. |
-| Refusal, timeout or mismatch | Explain the failure and obtain a current cut. Restore the previous region only after confirming its session. If the service has already admitted a different session, display the actual session and explain the mismatch. Withhold current numeric products until the clock and connection are established. |
+| Slow verification | Keep tracking the submitted command. Hold the previous map and show **Still verifying the recording** until the command completes or the connection is lost. |
+| Refusal, loss or mismatch | Explain the failure and obtain a current cut. A new connection cancels any unfinished pinned preparation. Display the actual admitted session when ready. Withhold current numeric products until the clock and connection are established. |
 | Replay current | Identify **Offline station replay**. Use **Policy unavailable** when the pack has no applicable evaluation. An evaluated quiet interval has its own decision state. |
 
 Use native labelled choices with visible focus and selection. Tab reaches

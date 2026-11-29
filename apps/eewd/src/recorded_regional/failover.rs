@@ -275,19 +275,20 @@ impl ColdFailover {
                         | RegionalDeliveryDisposition::ConflictingRedundant
                 )
             };
-            let same_scope = selected.is_some()
-                && old.selected == selected
-                && old.alternative.provider == input.provider_id
+            let same_standby = old.alternative.provider == input.provider_id
                 && old.alternative.endpoint == input.endpoint_id
                 && old.alternative.transport_session == input.session_id
                 && old.alternative.same_metadata(input);
             // Exact comparisons for the current primary receipt take priority
             // over disjoint, newer sample time on the same standby route.
-            let ahead_preserves_overlap = same_scope
+            let ahead_preserves_overlap = same_standby
+                && selected.is_some()
+                && old.selected == selected
                 && exact_comparison(old.disposition)
                 && disposition == RegionalDeliveryDisposition::UnprovedRedundant
                 && old.alternative.sample_end <= input.record_start_utc;
-            let late_overlap_replaces_ahead = same_scope
+            // The ahead packet may have arrived before the primary advanced.
+            let late_overlap_replaces_ahead = same_standby
                 && old.disposition == RegionalDeliveryDisposition::UnprovedRedundant
                 && exact_comparison(disposition)
                 && input.record_end_exclusive_utc <= old.alternative.sample_start;

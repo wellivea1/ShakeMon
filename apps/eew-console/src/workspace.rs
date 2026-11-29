@@ -108,6 +108,16 @@ impl Console {
         self.pinned = None;
     }
 
+    pub(super) fn open_motion_inspector(&mut self, id: eew_protocol::OpaqueId) {
+        self.selected_station_observation = None;
+        self.selected_jma_station.clear();
+        self.selected_motion = Some(id);
+        self.field_pinned = None;
+        self.inspector_visible = true;
+        self.pinned = None;
+        self.tab = SideTab::Inspect;
+    }
+
     pub(super) fn inspector_panel(&mut self, ui: &mut Ui) {
         let stations = self.view == View::Stations;
         ui.add_space(3.0);
@@ -137,9 +147,7 @@ impl Console {
             if let Some(channel) =
                 motion_ui::inspector(ui, &self.projected, self.selected_motion.as_ref())
             {
-                self.selected_channel = Some(channel);
-                self.reveal_waveform_channel = true;
-                self.view = View::Waveforms;
+                self.open_waveform_channel(channel);
             }
             return;
         }
@@ -156,6 +164,13 @@ impl Console {
                     self.inspector_tab(ui);
                 }
             });
+    }
+
+    pub(super) fn open_waveform_channel(&mut self, source: String) {
+        self.live_waveform.select(&source);
+        self.selected_channel = Some(source);
+        self.reveal_waveform_channel = true;
+        self.view = View::Waveforms;
     }
 
     fn inspector_tab(&mut self, ui: &mut Ui) {

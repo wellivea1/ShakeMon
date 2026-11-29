@@ -22,6 +22,7 @@ pub use decision::{DecisionProjection, RegionalDecisionEnd};
 pub(crate) use decision::{
     amended_regional_envelopes_for_tests, envelopes_for_tests as decision_envelopes_for_tests,
     expired_envelopes_for_tests as expired_decision_envelopes_for_tests,
+    source_linked_terminal_envelopes_for_tests,
 };
 use eew_products::{
     arrival::ArrivalField,
@@ -228,6 +229,7 @@ pub struct Projected {
     regional_station_monitor: Option<StationProduct<eew_backend::live_station::monitor::Monitor>>,
     regional_count_windows: Option<StationProduct<count_window::Windows>>,
     regional_count_details: Option<StationProduct<count_window::Details>>,
+    regional_count_intake: Option<StationProduct<count_window::Intake>>,
     live_waveform_support: Option<StationProduct<eew_backend::waveform::LiveWaveformSupport>>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
@@ -1067,6 +1069,34 @@ impl Projected {
                     return false;
                 }
                 self.regional_count_details = Some(StationProduct::of(envelope, details));
+            }
+            EnvelopeKind::StationState
+                if envelope.payload_schema_version == count_window::INTAKE_SCHEMA =>
+            {
+                let intake = decode!(count_window::Intake);
+                let same_cut = envelopes.iter().any(|parent| {
+                    parent.product_id.as_str() == eew_backend::live_station::monitor::PRODUCT_ID
+                        && parent.product_kind == EnvelopeKind::StationState
+                        && parent.payload_schema_version
+                            == eew_backend::live_station::monitor::SCHEMA
+                        && parent.lifecycle.is_current()
+                        && parent.revision == envelope.revision
+                        && parent.created_utc == envelope.created_utc
+                        && parent.effective_utc == envelope.effective_utc
+                        && parent.producer == envelope.producer
+                });
+                if envelope.product_id.as_str() != count_window::INTAKE_PRODUCT_ID
+                    || !intake.valid()
+                    || intake.capture_parents() != envelope.lineage
+                    || !same_cut
+                    || self
+                        .backend_mode
+                        .is_some_and(|mode| mode != eew_protocol::BackendMode::LiveShadow)
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.regional_count_intake = Some(StationProduct::of(envelope, intake));
             }
             EnvelopeKind::StationState
                 if envelope.payload_schema_version
@@ -2463,6 +2493,32 @@ impl Projected {
             .find(|lane| lane.canonical_source == source)
     }
 
+    pub(crate) fn regional_count_closed_prefix(
+        &self,
+        station: &eew_backend::live_station::monitor::Station,
+        channel: &eew_backend::live_station::view::Channel,
+    ) -> Option<&count_window::ClosedPrefix> {
+        let monitor = self.regional_station_monitor.as_ref()?;
+        let intake = self.regional_count_intake.as_ref()?;
+        if monitor.revision != intake.revision
+            || monitor.created_utc != intake.created_utc
+            || monitor.effective_utc != intake.effective_utc
+            || station.active_transport_session.as_deref()
+                != Some(channel.transport_session.as_str())
+            || station.health.transport_link != eew_backend::LinkState::Connected
+            || self
+                .regional_count_lane(&channel.canonical_source)
+                .is_none()
+        {
+            return None;
+        }
+        intake
+            .payload
+            .prefixes
+            .iter()
+            .find(|prefix| prefix.matches_channel(channel))
+    }
+
     fn bind_count_window_details(&mut self) {
         let Some(details) = &self.regional_count_details else {
             return;
@@ -2953,6 +3009,9 @@ pub(crate) fn bundled_with_external_reference_for_tests() -> Projected {
     envelopes.push(envelope);
     Projected::from_envelopes(&envelopes)
 }
+
+#[cfg(test)]
+pub(super) use tests::motion_fixture as authored_motion_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -3577,7 +3636,7 @@ mod tests {
         }
     }
 
-    fn motion_fixture() -> ProductEnvelope {
+    pub(crate) fn motion_fixture() -> ProductEnvelope {
         let mut item = envelope(
             "motion.1",
             ProductKind::StationGroundMotion,
@@ -4045,7 +4104,7 @@ mod tests {
         );
 
         let (local, incompatible) = pair(2, "ML_hutton_boore1987_development")?;
-        backend.products = vec![local, incompatible].into();
+        backend.products = vec![local.clone(), incompatible.clone()].into();
         projected = Projected::from_backend(&backend, received);
         assert!(
             projected.source_predictions()[0]
@@ -4058,6 +4117,64 @@ mod tests {
                 })
         );
         assert_eq!(painted_cells(&projected, f64::NAN)?, 0);
+
+        let demo = super::bundled_at_for_tests(6_000_000_000);
+        let arrivals = demo
+            .arrival_fields()
+            .into_iter()
+            .map(|arrival| {
+                let mut arrival = arrival.clone();
+                arrival.source_revision_id = format!("{}:{}", local.product_id, local.revision);
+                let mut body = serde_json::to_value(&arrival)?;
+                body["live_timing"] = local.payload["live_timing"].clone();
+                let mut original = envelope(
+                    &arrival.product_id,
+                    ProductKind::ArrivalField,
+                    Lifecycle::Active,
+                    body,
+                );
+                original.payload_schema_version = super::ArrivalField::SCHEMA.to_owned();
+                original.created_utc = local.created_utc;
+                original.effective_utc = local.effective_utc;
+                original.expiry_utc = local.expiry_utc;
+                Ok(original)
+            })
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        assert_eq!(arrivals.len(), 2);
+        let event_panel = |view: &Projected| {
+            crate::a11y::tree_of(|ui| {
+                assert!(crate::event_view::show(ui, view, false, true).is_none());
+            })
+            .nodes
+            .iter()
+            .flat_map(|(_, node)| node.label().into_iter().chain(node.value()))
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        let no_forecast = "No current source prediction field is attached to this revision.";
+        let refusal = "Original field has 4 of 4 cells unavailable because the source magnitude is incompatible with the forecast model.";
+        backend.products = [local.clone(), incompatible]
+            .into_iter()
+            .chain(arrivals.iter().cloned())
+            .collect::<Vec<_>>()
+            .into();
+        let attached = event_panel(&Projected::from_backend(&backend, received));
+        assert!(attached.contains(refusal), "{attached}");
+        assert!(attached.contains("Inspect Source Pga"), "{attached}");
+        assert!(!attached.contains(no_forecast), "{attached}");
+
+        backend.products = std::iter::once(local)
+            .chain(arrivals)
+            .collect::<Vec<_>>()
+            .into();
+        let absent = event_panel(&Projected::from_backend(&backend, received));
+        assert!(absent.contains(no_forecast), "{absent}");
+        assert!(!absent.contains(refusal), "{absent}");
+        assert!(!absent.contains("Inspect Source Pga"), "{absent}");
+        for text in [attached, absent] {
+            assert!(text.contains("Inspect Conditional P"), "{text}");
+            assert!(text.contains("Inspect Conditional S"), "{text}");
+        }
 
         backend.products = vec![parent, child].into();
         backend.latest_publication_monotonic = Some(MonotonicTimestamp::from_nanos(9));

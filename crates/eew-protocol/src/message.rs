@@ -366,6 +366,9 @@ pub struct CommandArguments {
     pub scenario_id: Option<OpaqueId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub descriptor_path: Option<String>,
+    /// Require the verified descriptor bytes to match this digest before opening a replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_descriptor_sha256: Option<Sha256Hex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seek_position_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -907,6 +910,14 @@ impl Command {
         }
 
         let arguments = &self.arguments;
+        if arguments.expected_descriptor_sha256.is_some()
+            && (self.command_type != CommandType::OpenVerifiedReplay
+                || self.protocol_version != PROTOCOL_VERSION)
+        {
+            return Err(MessageError::UnexpectedCommandArguments {
+                command: self.command_type,
+            });
+        }
         let present = usize::from(arguments.scenario_id.is_some())
             + usize::from(arguments.descriptor_path.is_some())
             + usize::from(arguments.seek_position_ns.is_some())

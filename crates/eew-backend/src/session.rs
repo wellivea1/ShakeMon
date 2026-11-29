@@ -648,6 +648,7 @@ pub fn client_hello(
             crate::live_station::monitor::SCHEMA.to_owned(),
             crate::live_station::count_window::SCHEMA.to_owned(),
             crate::live_station::count_window::DETAILS_SCHEMA.to_owned(),
+            crate::live_station::count_window::INTAKE_SCHEMA.to_owned(),
             eew_products::source_v2::SourceRevisionV2::LIVE_SCHEMA.to_owned(),
             eew_products::site_arrival::SCHEMA.to_owned(),
             eew_products::direct_motion::LIVE_SCHEMA.to_owned(),

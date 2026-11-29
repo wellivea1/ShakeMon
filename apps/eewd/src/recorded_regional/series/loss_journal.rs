@@ -4,18 +4,21 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use eew_core::ClockReading;
+use eew_domain::ContentHash;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::development_regional::{MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES};
+use crate::development_regional::{
+    MAX_JOURNAL_BYTES, MAX_JOURNAL_LINE_BYTES, MAX_RESULT_BYTES, read_closed_primary_journal,
+};
 
-use super::{RecordedRegionalConfig, hash, read_bounded};
+use super::{RecordedRegionalConfig, hash, policy::OriginalRun, read_bounded};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,8 +28,8 @@ pub(super) struct Pin {
 }
 
 pub(super) struct OriginalLossJournal {
-    pub(super) run_sha256: String,
-    pub(super) journal_sha256: String,
+    pub(super) declaration: Value,
+    original_run: OriginalRun,
     result: Value,
     observations: BTreeMap<(String, String), (ClockReading, u64)>,
 }
@@ -70,51 +73,29 @@ impl OriginalLossJournal {
             started.monotonic <= completed.monotonic,
             "original loss journal run clock regresses"
         );
-        let expected_hash = journal["sha256"]
-            .as_str()
-            .context("missing synced flat journal digest")?;
-        let expected_bytes = journal["bytes_written"]
-            .as_u64()
-            .context("missing journal byte count")?;
         let expected_lines = journal["lines_written"]
             .as_u64()
             .context("missing journal line count")?;
         ensure!(
-            expected_bytes <= MAX_JOURNAL_BYTES as u64 && expected_lines >= 2,
-            "original loss journal exceeds its bounds or lacks terminal records"
+            expected_lines >= 2,
+            "original loss journal lacks terminal records"
         );
-        let mut input =
-            BufReader::new(File::open(root.join("regional.jsonl"))?).take(expected_bytes + 1);
+        let segmented = result.get("segmented_journal");
         let mut observations = BTreeMap::new();
-        let mut line = Vec::new();
-        let mut byte_count = 0;
         let mut line_count = 0;
-        let mut digest = Sha256::new();
-        loop {
-            line.clear();
-            let size = (&mut input)
-                .take((MAX_JOURNAL_LINE_BYTES + 1) as u64)
-                .read_until(b'\n', &mut line)?;
-            if size == 0 {
-                break;
-            }
-            byte_count += size as u64;
+        let mut observe = |row: Value| -> Result<()> {
             line_count += 1;
             ensure!(
-                size <= MAX_JOURNAL_LINE_BYTES
-                    && line.ends_with(b"\n")
-                    && line_count <= expected_lines
-                    && byte_count <= expected_bytes,
-                "original loss journal line or total capacity"
+                line_count <= expected_lines,
+                "original loss journal has too many rows"
             );
-            digest.update(&line);
-            let row: Value = serde_json::from_slice(&line)?;
             if line_count == 1 {
                 ensure!(
                     row["record_type"] == "header"
                         && row["warning_capability"] == false
                         && row["started_at"] == result["started_at"]
-                        && row["descriptor_sha256"] == result["descriptor_sha256"],
+                        && row["descriptor_sha256"] == result["descriptor_sha256"]
+                        && row.get("segmented_journal") == segmented,
                     "original loss journal header differs from regional result"
                 );
             } else if line_count == expected_lines {
@@ -122,9 +103,12 @@ impl OriginalLossJournal {
                     row["record_type"] == "finalization"
                         && row["warning_capability"] == false
                         && row["completed_at"] == result["completed_at"]
-                        && row.get("authority_failure").is_some_and(Value::is_null),
+                        && row.get("authority_failure").is_some_and(Value::is_null)
+                        && (segmented.is_none() || row["stations"] == result["stations"]),
                     "original loss journal has no matching successful finalization"
                 );
+            } else if row["record_type"] == "finalization" {
+                anyhow::bail!("original loss journal continued past finalization");
             } else if row["record_type"] == "capture_event"
                 && row["capture_event"]["event"] == "transport_failure"
                 && let Some(session) = row["capture_event"]["session_id"].as_str()
@@ -152,19 +136,43 @@ impl OriginalLossJournal {
                     "duplicate original loss observation for one transport session"
                 );
             }
+            Ok(())
+        };
+        let original_run = OriginalRun {
+            result_sha256: ContentHash::from_hex(&pin.sha256)?,
+            started,
+            completed,
+        };
+        let mut declaration = json!({"run_result_sha256": pin.sha256});
+        if let Some(layout) = segmented {
+            ensure!(
+                journal["sha256"].is_null(),
+                "ambiguous original loss journal layout"
+            );
+            read_closed_primary_journal(root, &result, &mut observe)?;
+            declaration["segmented_journal"] = layout.clone();
+        } else {
+            ensure!(
+                journal["segments"].is_null(),
+                "missing original loss journal segment layout"
+            );
+            let digest = read_flat(root, journal, &mut observe)?;
+            declaration["journal_sha256"] = json!(digest);
         }
         ensure!(
-            line_count == expected_lines
-                && byte_count == expected_bytes
-                && format!("{:x}", digest.finalize()) == expected_hash,
-            "original loss journal digest or counts differ"
+            line_count == expected_lines,
+            "original loss journal row count differs"
         );
         Ok(Self {
-            run_sha256: pin.sha256,
-            journal_sha256: expected_hash.to_owned(),
+            declaration,
+            original_run,
             result,
             observations,
         })
+    }
+
+    pub(super) fn original_run(&self) -> OriginalRun {
+        self.original_run
     }
 
     pub(super) fn verify_connection(&self, start: &Value, result: &Value) -> Result<()> {
@@ -184,4 +192,47 @@ impl OriginalLossJournal {
             .get(&(connection.to_owned(), session.to_owned()))
             .copied()
     }
+}
+
+fn read_flat<'a>(
+    root: &Path,
+    journal: &'a Value,
+    mut observe: impl FnMut(Value) -> Result<()>,
+) -> Result<&'a str> {
+    let expected_hash = journal["sha256"]
+        .as_str()
+        .context("missing synced flat journal digest")?;
+    let expected_bytes = journal["bytes_written"]
+        .as_u64()
+        .context("missing journal byte count")?;
+    ensure!(
+        expected_bytes <= MAX_JOURNAL_BYTES as u64,
+        "original loss journal exceeds its bounds"
+    );
+    let mut input =
+        BufReader::new(File::open(root.join("regional.jsonl"))?).take(expected_bytes + 1);
+    let mut line = Vec::new();
+    let mut byte_count = 0;
+    let mut digest = Sha256::new();
+    loop {
+        line.clear();
+        let size = (&mut input)
+            .take((MAX_JOURNAL_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if size == 0 {
+            break;
+        }
+        byte_count += size as u64;
+        ensure!(
+            size <= MAX_JOURNAL_LINE_BYTES && line.ends_with(b"\n") && byte_count <= expected_bytes,
+            "original loss journal line or total capacity"
+        );
+        digest.update(&line);
+        observe(serde_json::from_slice(&line)?)?;
+    }
+    ensure!(
+        byte_count == expected_bytes && format!("{:x}", digest.finalize()) == expected_hash,
+        "original loss journal digest or counts differ"
+    );
+    Ok(expected_hash)
 }

@@ -460,8 +460,9 @@ mod tests {
 
     use super::*;
     use crate::{
+        View,
         client::Connection,
-        projection::{Projected, development_station_health_for_tests},
+        projection::{Projected, authored_motion_fixture, development_station_health_for_tests},
     };
     use eew_backend::waveform::{SampleRun, ViewportRequest, build_viewport};
     use eew_domain::{MonotonicTimestamp, UtcTimestamp};
@@ -579,6 +580,88 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn motion_input_action_selects_the_original_channel_in_live_and_replay() {
+        use eew_protocol::BackendMode;
+
+        let prior = "FDSN:XF_DIF01_00_H_H_Z";
+        let source = "FDSN:XF_DIF01_00_H_H_E";
+        let mut motion = authored_motion_fixture();
+        motion.payload["inputs"][2]["canonical_source"] = source.into();
+        let gap = viewport_envelope(source, &[39, 41], &[]);
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = root.path().join("motion-waveform.sock");
+        for mode in [BackendMode::LiveShadow, BackendMode::ArchiveReplay] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            ctx.enable_accesskit();
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let mut console = Console::new(&ctx, endpoint.to_string_lossy().into_owned(), false);
+            console.backend = std::sync::Arc::new(BackendView {
+                connection: Connection::Compatible,
+                mode: Some(mode),
+                ..Default::default()
+            });
+            console.projected = Projected::from_envelopes(&[motion.clone(), gap.clone()]);
+            console.view = View::Stations;
+            console.selected_motion = Some(motion.product_id.clone());
+            console.selected_channel = Some(prior.to_owned());
+            console.live_waveform.select(prior);
+            let retained = console.projected.viewport(source).unwrap().clone();
+            assert!(retained.gaps.iter().any(|gap| {
+                gap.start_unix_nanos == 40_000_000_000
+                    && gap.end_exclusive_unix_nanos == 41_000_000_000
+            }));
+
+            let render = |console: &mut Console, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(960.0, 1_800.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| console.inspector_panel(ui));
+                    },
+                )
+                .platform_output
+                .accesskit_update
+                .unwrap()
+            };
+            let button = |tree: &accesskit::TreeUpdate, label: &str| {
+                tree.nodes
+                    .iter()
+                    .find_map(|(id, node)| (node.label() == Some(label)).then_some(*id))
+                    .unwrap()
+            };
+            let click = |target| {
+                vec![egui::Event::AccessKitActionRequest(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target,
+                        data: None,
+                    },
+                )]
+            };
+            let collapsed = render(&mut console, Vec::new());
+            let open = render(
+                &mut console,
+                click(button(&collapsed, "Original window and inputs")),
+            );
+            let input = button(&open, &format!("Open waveform {source}"));
+            drop(render(&mut console, click(input)));
+            assert_eq!(console.view, View::Waveforms);
+            assert_eq!(console.selected_channel.as_deref(), Some(source));
+            assert_eq!(console.live_waveform.selected.as_deref(), Some(source));
+            assert!(console.reveal_waveform_channel);
+            assert_eq!(console.projected.viewport(source), Some(&retained));
+        }
     }
 
     #[test]

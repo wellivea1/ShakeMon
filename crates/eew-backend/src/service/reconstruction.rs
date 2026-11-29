@@ -1,7 +1,7 @@
 //! Recompute original inputs before adopting any persisted replay products.
 use super::{
-    BackendError, BackendMode, BackendService, ClockRunState, Operation, ProductStore,
-    ProtocolTimestamp, Rate, Revision, RevisionJournal, Sequence, identity,
+    BackendError, BackendMode, BackendService, ClockRunState, Operation, PreparedReplay,
+    ProductStore, ProtocolTimestamp, Rate, Revision, RevisionJournal, Sequence, identity,
 };
 use crate::{
     reconstruction::{
@@ -403,8 +403,14 @@ impl BackendService {
             self.sites.clone(),
             Arc::clone(&self.publication_clock),
         )?;
+        let prepared = PreparedReplay::prepare_for_reconstruction(
+            &self.producer,
+            &replay.descriptor_path,
+            &replay.snapshot.products,
+        )
+        .map_err(|_| failure("reconstruction input verification failed"))?;
         candidate
-            .open_session(&replay.descriptor_path)
+            .activate_prepared_replay(prepared)
             .map_err(|_| failure("reconstruction input verification failed"))?;
         let origin = candidate
             .session

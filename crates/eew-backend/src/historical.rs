@@ -694,6 +694,8 @@ pub enum SessionError {
     },
     #[error("the session names no station metadata")]
     NoMetadata,
+    #[error("replay descriptor SHA-256 differs from the expected digest")]
+    DescriptorDigestMismatch,
     #[error("the session descriptor {path} is {observed} bytes, over the {maximum} byte limit")]
     DescriptorTooLarge {
         path: PathBuf,
@@ -1200,11 +1202,12 @@ fn verify_cancellable(
 /// Returns [`SessionError`] when the descriptor cannot be read, is not the
 /// expected schema, or fails verification.
 pub fn verify_file_path(path: &Path) -> Result<VerifiedSession, SessionError> {
-    verify_file_path_cancellable(path, &|| false)
+    verify_file_path_cancellable(path, None, &|| false)
 }
 
 pub(crate) fn verify_file_path_cancellable(
     path: &Path,
+    expected_digest: Option<eew_protocol::Sha256Hex>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<VerifiedSession, SessionError> {
     stop_if_cancelled(cancelled)?;
@@ -1226,6 +1229,12 @@ pub(crate) fn verify_file_path_cancellable(
             maximum: MAX_SESSION_DESCRIPTOR_BYTES,
         });
     }
+    let digest = eew_protocol::Sha256Hex::from_content_hash(eew_domain::ContentHash::from_bytes(
+        Sha256::digest(&bytes).into(),
+    ));
+    if expected_digest.is_some_and(|expected| expected != digest) {
+        return Err(SessionError::DescriptorDigestMismatch);
+    }
     let mut descriptor: HistoricalSession =
         serde_json::from_slice(&bytes).map_err(|error| SessionError::UnreadableFile {
             path: path.to_path_buf(),
@@ -1242,9 +1251,7 @@ pub(crate) fn verify_file_path_cancellable(
         // Keep the spelling used to resolve relative file references. A
         // canonicalized descriptor path could change their recorded identities.
         path.to_path_buf(),
-        eew_protocol::Sha256Hex::from_content_hash(eew_domain::ContentHash::from_bytes(
-            Sha256::digest(&bytes).into(),
-        )),
+        digest,
     ));
     Ok(verified)
 }

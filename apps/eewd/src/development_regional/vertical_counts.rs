@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::{
-    count_window::CompletedBatch,
+    count_window::{ClosedPrefix, CompletedBatch},
     vertical_counts::{CountAssembly, SOURCES, Station, Update},
 };
 use eew_core::{
@@ -145,6 +145,168 @@ mod tests {
         }])).is_err());
         Ok(())
     }
+
+    #[test]
+    fn exact_contiguous_prefix_is_disclosed_only_after_window_closure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            development_regional::regional_fixture::{metadata, qualified_count_packet_on_grid},
+            recorded_regional::{Connection, Metadata, load_snapshots},
+        };
+        use eew_capture::{CaptureWriter, FilesystemCaptureStorage, verify_manifest_file};
+        use eew_core::{Clock, ManualClock};
+        use eew_domain::{
+            DurationNanos, EndpointId, EvidenceClass, MonotonicTimestamp, ProviderId,
+            RawRecordMetadata, RawTransportRecord, RecordIdentity, RecordSequence,
+            ServerReceiptTimestamp, SourceIdentity, TransportSessionId,
+        };
+        use eew_protocol::{
+            BuildIdentity, OpaqueId, ProducerIdentity, ProtocolTimestamp, Sha256Hex,
+        };
+        use sha2::{Digest, Sha256};
+        use std::{fs, sync::Arc};
+
+        const SOURCE: &str = "FDSN:CI_PASC_00_H_H_Z";
+        const WIRE_SOURCE: &str = "SEEDLINK:CI_PASC:00_H_H_Z.2D";
+        const ENDPOINT: &str = "seedlink4+plaintext://authored-prefix.invalid:18000";
+        let root = tempfile::tempdir()?;
+        let storage = Arc::new(FilesystemCaptureStorage::open_existing(root.path())?);
+        let utc = ProtocolTimestamp::parse("2017-01-10T00:00:00Z")?.utc();
+        let clock = ManualClock::new(
+            ServerReceiptTimestamp::new(utc),
+            MonotonicTimestamp::from_nanos(0),
+        );
+        clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
+        let xml = metadata("2000", "Authored count-window prefix")
+            .replace("Network code=\"XF\"", "Network code=\"CI\"")
+            .replace("Station code=\"REG01\"", "Station code=\"PASC\"");
+        let metadata_path = root.path().join("authored.xml");
+        fs::write(&metadata_path, &xml)?;
+        let snapshots = load_snapshots(&[Metadata {
+            path: metadata_path,
+            sha256: format!("{:x}", Sha256::digest(xml.as_bytes())),
+            provider_id: "authored-prefix".to_owned(),
+            endpoint_id: ENDPOINT.to_owned(),
+            session_id: "authored-count".to_owned(),
+            retrieved_at: clock.now()?.utc,
+            source_url: "https://authored-prefix.invalid/stations".to_owned(),
+            parser_identity: eew_ingest::StationXmlAdmissionProfile::LegacyV2
+                .parser_identity()
+                .to_owned(),
+        }])?;
+        let config: Connection = serde_json::from_value(serde_json::json!({
+            "id":"a", "provider_id":"authored-prefix", "host":"authored-prefix.invalid",
+            "port":18000, "protocol":"v4", "security":"plaintext",
+            "capture_directory":root.path(),
+            "subscriptions":[{"network":"CI","station":"PASC","selectors":["00_H_H_Z.2D"]}]
+        }))?;
+        let mut ingress = config.ingress()?;
+        let mut records = Vec::new();
+        let receipt_clock = clock.clone();
+        for (sequence, start, samples) in [(1, 0, 72), (2, 720_000_000, 100)] {
+            let wire = qualified_count_packet_on_grid("HHZ", 0, start, 93, samples, sequence)?;
+            let raw = RawTransportRecord::new(
+                RawRecordMetadata::new(
+                    RecordIdentity::new(
+                        ProviderId::new("authored-prefix")?,
+                        EndpointId::new(ENDPOINT)?,
+                        TransportSessionId::new("authored-count")?,
+                        SourceIdentity::new(WIRE_SOURCE, WIRE_SOURCE)?,
+                        RecordSequence::new(sequence)?,
+                    ),
+                    receipt_clock.now()?.utc,
+                    receipt_clock.now()?.monotonic,
+                    EvidenceClass::SyntheticFaultInjection,
+                ),
+                wire,
+            )?;
+            let captured = CaptureWriter::new(storage.clone()).capture(&raw)?;
+            let verified = verify_manifest_file(storage.as_ref(), &captured.manifest_file)?;
+            records.push(Arc::new(
+                ingress.admit_verified(&verified, &[&snapshots[0]])?.record,
+            ));
+            receipt_clock.advance(DurationNanos::from_nanos(6_000_000_000))?;
+        }
+        assert_eq!(
+            records[0]
+                .admitted_miniseed()
+                .expected_next_sample_time_utc(),
+            records[1].admitted_miniseed().start_time_utc(),
+        );
+        let producer = ProducerIdentity {
+            component: "authored-prefix".to_owned(),
+            build: BuildIdentity {
+                build_id: OpaqueId::new("build", "authored-prefix")?,
+                commit_sha: "0".repeat(40),
+                version: "0.1.0".to_owned(),
+                target: "authored".to_owned(),
+                dirty: false,
+            },
+            configuration_sha256: Sha256Hex::parse(&"0".repeat(64))?,
+        };
+        for (release, wait, expected) in [
+            ("deadline", 250_000_000_u64, true),
+            ("complete_channel_or_deadline", 7_000_000_000, false),
+        ] {
+            let selection: Selection = serde_json::from_value(serde_json::json!({
+                "sources":[SOURCE], "assembly":{"release":release, "maximum_wait_nanos":wait},
+            }))?;
+            let source = selection
+                .resolve(DevelopmentSeedLinkFormat::MiniSeed2)?
+                .into_values()
+                .next()
+                .unwrap();
+            let mut lane = super::Lane::new(source, producer.clone(), None, false)?;
+            let clock = ManualClock::new(
+                ServerReceiptTimestamp::new(utc),
+                MonotonicTimestamp::from_nanos(0),
+            );
+            clock.advance(DurationNanos::from_nanos(1_000_000_000))?;
+            assert!(
+                lane.ingest(&records[0], &clock)
+                    .unwrap()
+                    .closed_prefix
+                    .is_none()
+            );
+            clock.advance(DurationNanos::from_nanos(250_000_000))?;
+            let closed = lane.advance(&clock, false);
+            assert_eq!(closed.is_some(), expected);
+            if let Some(closed) = closed {
+                let super::WindowChange::Completed(completed) = closed.window else {
+                    return Err("first record's completed count window is unavailable".into());
+                };
+                assert_eq!(
+                    completed.latest.observation.capture_record_id.as_str(),
+                    records[0].input_record_id(),
+                );
+                assert!(closed.closed_prefix.is_none());
+            }
+            clock.advance(DurationNanos::from_nanos(5_750_000_000))?;
+            let report = lane.ingest(&records[1], &clock).unwrap();
+            assert_eq!(report.closed_prefix.is_some(), expected);
+            if let Some(prefix) = report.closed_prefix {
+                assert_eq!(prefix.closed_prefix_samples, 28);
+                assert_eq!(prefix.source_sample_count, 100);
+                assert_eq!(
+                    prefix.capture_record_id.as_str(),
+                    records[1].input_record_id()
+                );
+                assert_eq!(
+                    prefix.capture_parent().sha256,
+                    Some(Sha256Hex::parse(&records[1].capture().unwrap().chunk_id)?),
+                );
+                assert_eq!(
+                    prefix.finalized_through_start_utc,
+                    records[0].admitted_miniseed().start_time_utc()
+                );
+                assert!(prefix.matches_channel(
+                    &eew_backend::live_station::view::Channel::from_record(&records[1])
+                ));
+                assert!(matches!(report.window, super::WindowChange::Unchanged));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -167,6 +329,7 @@ pub(super) enum WindowChange {
 pub(super) struct Report {
     pub journal: Value,
     pub window: WindowChange,
+    pub closed_prefix: Option<ClosedPrefix>,
 }
 
 pub(super) struct Lane {
@@ -231,10 +394,19 @@ impl Lane {
             return Some(Report {
                 journal: json!({"withheld_before_utc":floor, "reason":"overlaps_cold_native_prefix"}),
                 window: WindowChange::Unchanged,
+                closed_prefix: None,
             });
         }
         let update = self.processor.ingest(record, clock);
-        self.observe(update)
+        let closed_prefix = update
+            .as_ref()
+            .ok()
+            .and_then(|update| update.observation.as_ref())
+            .and_then(|input| ClosedPrefix::from_accepted_input(record, input));
+        self.observe(update).map(|mut report| {
+            report.closed_prefix = closed_prefix;
+            report
+        })
     }
 
     pub fn advance(&mut self, clock: &dyn Clock, finish: bool) -> Option<Report> {
@@ -268,6 +440,7 @@ impl Lane {
                 return Some(Report {
                     journal: json!({"failure":self.failure}),
                     window: WindowChange::Withheld,
+                    closed_prefix: None,
                 });
             }
         };
@@ -306,6 +479,7 @@ impl Lane {
             journal: json!({"input_observation":update.observation,"withheld_before_utc":update.withheld_before,
                 "frames":update.frames}),
             window,
+            closed_prefix: None,
         })
     }
 

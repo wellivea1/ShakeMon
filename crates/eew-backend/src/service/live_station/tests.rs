@@ -205,12 +205,13 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
         observation: witness.clone(),
         disposition: Some(count_window::Disposition::Offered),
     };
-    view.count_lane = Some(count_window::Lane {
+    view.count_lane = Some(crate::live_station::view::RegionalCountLane {
         canonical_source: source.to_owned(),
         last_completed: Some(count_window::CompletedBatch::from_windows(
             latest.clone(),
             earlier.iter(),
         )),
+        latest_closed_prefix: None,
     });
     view.active_transport_session = Some(Arc::from(session));
     view.health.observed = clock.now()?;
@@ -306,6 +307,160 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
             .iter()
             .any(|change| change.product.product_id == roster)
     );
+    Ok(())
+}
+
+#[test]
+fn regional_monitor_keeps_closed_prefix_only_for_the_exact_current_receipt()
+-> Result<(), Box<dyn Error>> {
+    use crate::{
+        LinkState,
+        live_station::{count_window, monitor, view::RegionalCountLane},
+        waveform::LiveWaveformHistory,
+    };
+    use eew_ingest::SeedLinkStationKey;
+    use eew_protocol::{OpaqueId, Sha256Hex};
+
+    let (_, _, mut view) = fixture()?;
+    let source = "FDSN:CI_GSC__H_N_Z";
+    view.health.configured_sources = vec![source.to_owned()];
+    let channel = &mut view.health.channels[0];
+    channel.canonical_source = source.to_owned();
+    channel.capture_record_id = "a".repeat(64);
+    let witness = count_window::ClosedPrefix {
+        canonical_source: source.to_owned(),
+        capture_record_id: OpaqueId::new("capture_record_id", &channel.capture_record_id)?,
+        capture_chunk_sha256: Sha256Hex::parse(&"b".repeat(64))?,
+        capture_payload_sha256: Sha256Hex::parse(&channel.payload_sha256)?,
+        miniseed_sha256: Sha256Hex::parse(&"c".repeat(64))?,
+        transport_session: channel.transport_session.clone(),
+        metadata_snapshot_sha256: Sha256Hex::parse(&channel.snapshot_sha256)?,
+        metadata_epoch_sha256: Sha256Hex::parse(&channel.epoch_sha256)?,
+        receipt_monotonic: channel.receipt_monotonic,
+        record_start_utc: channel.sample_start_utc,
+        source_sample_count: 100,
+        closed_prefix_samples: 28,
+        finalized_through_start_utc: channel.sample_start_utc,
+    };
+    let completed = count_window::CompletedBatch::from_windows(
+        count_window::CompletedWindow {
+            observation: count_window::Observation {
+                capture_record_id: OpaqueId::new("capture_record_id", "4".repeat(64))?,
+                capture_chunk_sha256: Sha256Hex::parse(&"5".repeat(64))?,
+                miniseed_sha256: Sha256Hex::parse(&"6".repeat(64))?,
+                transport_session: witness.transport_session.clone(),
+                metadata_snapshot_sha256: witness.metadata_snapshot_sha256,
+                metadata_epoch_sha256: witness.metadata_epoch_sha256,
+                configuration_sha256: Sha256Hex::parse(&"7".repeat(64))?,
+                receipt_monotonic: MonotonicTimestamp::from_nanos(8),
+                detector_input_completed_monotonic: MonotonicTimestamp::from_nanos(9),
+                start_utc: eew_domain::UtcTimestamp::from_unix_nanos(
+                    witness.record_start_utc.unix_nanos() - 720_000_000,
+                )?,
+                end_exclusive_utc: witness.record_start_utc,
+                source_first_sample_index: 0,
+                window_first_sample_index: 0,
+                source_sample_count: 72,
+                samples_offered: 0,
+                warmup_samples: 0,
+                opening_tests: 0,
+            },
+            disposition: Some(count_window::Disposition::FilterWarmup {
+                samples_after_frame: 72,
+                required_samples: 150,
+            }),
+        },
+        std::iter::empty(),
+    );
+    view.count_lane = Some(RegionalCountLane {
+        canonical_source: source.to_owned(),
+        last_completed: Some(completed.clone()),
+        latest_closed_prefix: Some(witness.clone()),
+    });
+    let intake_id = super::identity(count_window::INTAKE_PRODUCT_ID)?;
+    let roster_id = super::identity(monitor::PRODUCT_ID)?;
+    let windows_id = super::identity(count_window::PRODUCT_ID)?;
+    let details_id = super::identity(count_window::DETAILS_PRODUCT_ID)?;
+    let check = |service: &super::BackendService,
+                 expected_prefixes: &[count_window::ClosedPrefix],
+                 expected_window: Option<&count_window::CompletedBatch>| {
+        let intake = service.store.get(&intake_id).unwrap();
+        let roster = service.store.get(&roster_id).unwrap();
+        let windows = service.store.get(&windows_id).unwrap();
+        let details = service.store.get(&details_id).unwrap();
+        for product in [intake, windows, details] {
+            assert_eq!(product.revision, roster.revision);
+            assert_eq!(product.created_utc, roster.created_utc);
+            assert_eq!(product.effective_utc, roster.effective_utc);
+            assert_eq!(product.producer, roster.producer);
+        }
+        let expected_observation = expected_window.map(|batch| &batch.latest.observation);
+        let completed_parents = expected_observation
+            .map(count_window::Observation::capture_parent)
+            .into_iter()
+            .collect::<Vec<_>>();
+        let legacy: count_window::Windows =
+            serde_json::from_value(windows.payload.clone()).unwrap();
+        let detailed: count_window::Details =
+            serde_json::from_value(details.payload.clone()).unwrap();
+        assert_eq!(
+            legacy.lanes[0].last_completed.as_ref(),
+            expected_observation
+        );
+        assert_eq!(detailed.lanes[0].last_completed.as_ref(), expected_window);
+        assert_eq!(windows.lineage, completed_parents);
+        assert_eq!(details.lineage, completed_parents);
+
+        let product: count_window::Intake = serde_json::from_value(intake.payload.clone()).unwrap();
+        assert_eq!(product.prefixes, expected_prefixes);
+        assert_eq!(product.capture_parents(), intake.lineage);
+    };
+    // Each successor starts from the same published cut with both parents.
+    for case in ["accepted_clean", "wrong_receipt", "different_epoch", "loss"] {
+        let (mut service, clock, _) = fixture()?;
+        let (sender, receiver) = tokio::sync::watch::channel(Arc::new(view.clone()));
+        service.attach_development_regional_station_monitor(vec![monitor::Subscription {
+            station: SeedLinkStationKey::new("CI", "GSC")?,
+            receiver,
+            waveforms: LiveWaveformHistory::default(),
+        }])?;
+        check(&service, std::slice::from_ref(&witness), Some(&completed));
+
+        clock.advance(DurationNanos::from_nanos(1))?;
+        let mut next = view.clone();
+        next.version += 1;
+        next.health.observed = clock.now()?;
+        let expected_window = match case {
+            "accepted_clean" | "wrong_receipt" => {
+                let channel = &mut next.health.channels[0];
+                channel.capture_record_id = "d".repeat(64);
+                channel.payload_sha256 = "8".repeat(64);
+                channel.sample_start_utc = channel.sample_end_utc;
+                channel.sample_end_utc = eew_domain::UtcTimestamp::from_unix_nanos(
+                    channel.sample_start_utc.unix_nanos() + 1_000_000_000,
+                )?;
+                channel.receipt_utc = next.health.observed.utc;
+                channel.receipt_monotonic = next.health.observed.monotonic;
+                if case == "accepted_clean" {
+                    next.count_lane.as_mut().unwrap().latest_closed_prefix = None;
+                }
+                Some(&completed)
+            }
+            "different_epoch" => {
+                next.health.channels[0].epoch_sha256 = "e".repeat(64);
+                None
+            }
+            "loss" => {
+                next.health.transport_link = LinkState::Lost;
+                next.active_transport_session = None;
+                None
+            }
+            _ => unreachable!(),
+        };
+        sender.send_replace(Arc::new(next));
+        assert!(service.poll_development_live_station()?.is_some());
+        check(&service, &[], expected_window);
+    }
     Ok(())
 }
 

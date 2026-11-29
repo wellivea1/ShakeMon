@@ -181,7 +181,7 @@ fn natural_grouped_policy_replay_checks_intervals_and_measures_one_forward_seek(
     target.longitude_degrees = -118.4375;
     backend.sites.create(target, backend.origin)?;
     let preparation = Instant::now();
-    let prepared = PreparedReplay::prepare(&backend.producer, &path)?;
+    let prepared = PreparedReplay::prepare(&backend.producer, &path, false)?;
     let preparation_seconds = preparation.elapsed().as_secs_f64();
     backend.activate_prepared_replay(prepared)?;
     let end = backend.replay_duration_ns();

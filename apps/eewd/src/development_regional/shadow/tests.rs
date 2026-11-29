@@ -25,10 +25,7 @@ use super::{
     Authority, AuthorityClock, Dispatch, Journal, MAX_QUEUE_RESIDENCE_NANOS, QueuedInput, Route,
     Station, Work,
 };
-use crate::development_regional::JournalWork;
-
-#[path = "../../../tests/common/regional.rs"]
-mod regional_fixture;
+use crate::development_regional::{JournalWork, regional_fixture};
 
 type TestResult = Result<(), Box<dyn Error>>;
 

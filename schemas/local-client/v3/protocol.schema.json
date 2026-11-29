@@ -262,6 +262,10 @@
                       "maxLength": 4096,
                       "minLength": 1,
                       "type": "string"
+                    },
+                    "expected_descriptor_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
                     }
                   },
                   "required": [

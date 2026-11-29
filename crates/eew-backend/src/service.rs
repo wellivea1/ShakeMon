@@ -16,7 +16,8 @@ use eew_protocol::{
     BackendMode, BackendPublication, Capabilities, Change, ClockRunState, ClockState, Command,
     CommandArtifact, CommandResult, CommandStatus, CommandType, DELTA_SCHEMA, Delta, ErrorCategory,
     Limits, Operation, PROTOCOL_VERSION, ProducerIdentity, ProductStore, ProtocolTimestamp, Rate,
-    Recoverability, Revision, RevisionJournal, SNAPSHOT_SCHEMA, Sequence, Snapshot, TypedError,
+    Recoverability, Revision, RevisionJournal, SNAPSHOT_SCHEMA, Sequence, Sha256Hex, Snapshot,
+    TypedError,
 };
 
 use crate::{
@@ -651,6 +652,7 @@ impl BackendService {
                 capabilities.product_schema_versions.extend([
                     crate::live_station::count_window::SCHEMA.to_owned(),
                     crate::live_station::count_window::DETAILS_SCHEMA.to_owned(),
+                    crate::live_station::count_window::INTAKE_SCHEMA.to_owned(),
                 ]);
             }
             if self
@@ -1024,6 +1026,14 @@ impl BackendService {
             ));
         }
         if self.completed.full() {
+            if command.arguments.expected_descriptor_sha256.is_some() {
+                return Some(self.reject_unadmitted(
+                    command,
+                    ErrorCategory::ResourceExhausted,
+                    "command receipt window is full; resnapshot before requesting a pinned replay",
+                    Recoverability::RequestResnapshot,
+                ));
+            }
             if let Err(error) = self.retire_receipt_window() {
                 return Some(self.rejection(
                     command,
@@ -1188,7 +1198,10 @@ impl BackendService {
                         Recoverability::RetrySameConnection,
                     ));
                 };
-                match self.open_session(Path::new(path)) {
+                match self.open_session(
+                    Path::new(path),
+                    command.arguments.expected_descriptor_sha256,
+                ) {
                     Ok(delta) => delta,
                     // A refused session is information the user needs -- which
                     // file, and what was wrong with it -- not a backend fault.
@@ -1776,15 +1789,23 @@ impl BackendService {
     /// Returns the delta that announced it. Failure is a string rather than an
     /// error type because it goes straight to a user: what they need is which
     /// file and what was wrong with it, not a variant to match on.
-    fn open_session(&mut self, path: &Path) -> Result<Option<Delta>, String> {
+    fn open_session(
+        &mut self,
+        path: &Path,
+        expected_descriptor_sha256: Option<Sha256Hex>,
+    ) -> Result<Option<Delta>, String> {
         if self.reconstruction_file.is_some() && !path.is_absolute() {
             return Err(
                 "development replay reconstruction requires an absolute descriptor path".to_owned(),
             );
         }
-        let prepared = PreparedReplay::prepare(&self.producer, path)?;
-        self.activate_prepared_replay(prepared)
-            .map_err(|error| error.to_string())?;
+        let prepared = PreparedReplay::prepare_cancellable(
+            &self.producer,
+            path,
+            expected_descriptor_sha256,
+            &|| false,
+        )?;
+        self.activate_requested_replay(prepared, expected_descriptor_sha256)?;
         Ok(None)
     }
 

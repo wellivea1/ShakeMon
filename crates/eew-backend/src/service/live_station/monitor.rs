@@ -99,6 +99,7 @@ impl Source {
     ) -> Result<Vec<(Operation, ProductEnvelope)>, BackendError> {
         let mut stations = Vec::with_capacity(self.subscriptions.len());
         let mut lanes = Vec::new();
+        let mut prefixes = Vec::new();
         for (subscription, (view, closed)) in self.subscriptions.iter().zip(&cut.inputs) {
             let mut health = view.health.clone();
             if observed.monotonic < health.observed.monotonic {
@@ -136,7 +137,21 @@ impl Source {
                     batch.earlier_refusals.retain(in_current_scope);
                     batch.earlier_refusals_truncated |= batch.earlier_refusals.len() != before;
                 }
-                lanes.push(lane);
+                if let Some(prefix) = lane.latest_closed_prefix
+                    && prefix.canonical_source == lane.canonical_source
+                    && active_transport_session.as_deref()
+                        == Some(prefix.transport_session.as_str())
+                    && health
+                        .channels
+                        .iter()
+                        .any(|channel| prefix.matches_channel(channel))
+                {
+                    prefixes.push(prefix);
+                }
+                lanes.push(count_window::Lane {
+                    canonical_source: lane.canonical_source,
+                    last_completed: lane.last_completed,
+                });
             }
             stations.push(Station {
                 network: subscription.station.network().to_owned(),
@@ -208,6 +223,26 @@ impl Source {
                 serde_json::to_value(details).map_err(|error| invalid(&error.to_string()))?,
             )?;
             products.push((Operation::Upsert, details_product));
+            prefixes.sort_unstable_by(|a, b| a.canonical_source.cmp(&b.canonical_source));
+            let intake = count_window::Intake {
+                schema_version: count_window::INTAKE_SCHEMA.to_owned(),
+                prefixes,
+            };
+            if !intake.valid() {
+                return Err(invalid("invalid closed-prefix intake observation"));
+            }
+            let intake_product = crate::scenario::envelope(
+                producer,
+                ProtocolTimestamp::from_utc(observed.utc.utc()),
+                count_window::INTAKE_PRODUCT_ID,
+                ProductKind::StationState,
+                count_window::INTAKE_SCHEMA,
+                revision,
+                Lifecycle::Active,
+                intake.capture_parents(),
+                serde_json::to_value(intake).map_err(|error| invalid(&error.to_string()))?,
+            )?;
+            products.push((Operation::Upsert, intake_product));
         }
         Ok(products)
     }

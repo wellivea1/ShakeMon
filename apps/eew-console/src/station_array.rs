@@ -15,6 +15,11 @@ pub(super) struct Epoch {
     longitude: f64,
     start_unix_nanos: i64,
     end_exclusive_unix_nanos: i64,
+    // Missing or malformed provenance leaves older geography usable for raw traces.
+    #[serde(default)]
+    snapshot_sha256: serde_json::Value,
+    #[serde(default)]
+    epoch_sha256: serde_json::Value,
 }
 impl Epoch {
     pub(super) fn position(&self) -> Option<GeoPoint> {
@@ -156,6 +161,36 @@ pub(super) fn stations(projected: &Projected, time: Option<i64>) -> Vec<Station>
             .sort_by(|a, b| channel_order(a).cmp(&channel_order(b)));
     }
     result.into_values().collect()
+}
+
+/// Joins the raw archive instrument to a unique motion product on the same cut.
+/// A raw source with two active epochs cannot identify an original observation.
+pub(super) fn current_archive_motion<'a>(
+    projected: &'a Projected,
+    station: &Station,
+    replay_utc: i64,
+) -> Option<&'a eew_protocol::OpaqueId> {
+    let mut matching = projected.station_motion().iter().filter(|motion| {
+        !motion.payload.inputs.is_empty()
+            && motion.payload.inputs.iter().all(|input| {
+                if !station.channels.contains(&input.canonical_source) {
+                    return false;
+                }
+                let mut epochs = projected.channel_geography.iter().filter(|epoch| {
+                    epoch.source == input.canonical_source && epoch.includes(Some(replay_utc))
+                });
+                let Some(epoch) = epochs.next() else {
+                    return false;
+                };
+                epochs.next().is_none()
+                    && epoch.position().is_some()
+                    && epoch.snapshot_sha256.as_str()
+                        == Some(input.metadata_snapshot_sha256.as_str())
+                    && epoch.epoch_sha256.as_str() == Some(input.metadata_epoch_sha256.as_str())
+            })
+    });
+    let motion = matching.next()?;
+    matching.next().is_none().then_some(&motion.product_id)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

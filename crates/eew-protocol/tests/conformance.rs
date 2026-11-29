@@ -531,6 +531,64 @@ fn every_rust_command_shape_matches_the_canonical_schema() -> Result<(), Box<dyn
 }
 
 #[test]
+fn replay_descriptor_digest_is_optional_and_specific_to_the_current_open_command()
+-> Result<(), Box<dyn Error>> {
+    let mut request = command(
+        CommandType::OpenVerifiedReplay,
+        CommandArguments {
+            descriptor_path: Some("session.json".to_owned()),
+            ..CommandArguments::default()
+        },
+    )?;
+    let old = serde_json::to_value(&request)?;
+    assert!(old["arguments"].get("expected_descriptor_sha256").is_none());
+    request.validate(limits())?;
+    assert!(current_schema_accepts("command", &old)?);
+
+    let digest = Sha256Hex::parse(&"a".repeat(64))?;
+    request.arguments.expected_descriptor_sha256 = Some(digest);
+    request.validate(limits())?;
+    let mut wire = serde_json::to_value(&request)?;
+    assert_eq!(
+        wire["arguments"]["expected_descriptor_sha256"],
+        digest.to_hex()
+    );
+    assert!(current_schema_accepts("command", &wire)?);
+    assert_eq!(serde_json::from_value::<Command>(wire.clone())?, request);
+    wire["arguments"]["expected_descriptor_sha256"] = serde_json::json!("A".repeat(64));
+    assert!(serde_json::from_value::<Command>(wire.clone()).is_err());
+    assert!(!current_schema_accepts("command", &wire)?);
+
+    request.protocol_version = PROTOCOL_VERSION_V2.to_owned();
+    request.schema_version = eew_protocol::COMMAND_SCHEMA_V2.to_owned();
+    assert!(request.validate(limits()).is_err());
+    assert!(!schema_accepts(
+        "v2",
+        "command",
+        &serde_json::to_value(&request)?
+    )?);
+    request.arguments.expected_descriptor_sha256 = None;
+    request.validate(limits())?;
+    assert!(schema_accepts(
+        "v2",
+        "command",
+        &serde_json::to_value(&request)?
+    )?);
+    request.protocol_version = PROTOCOL_VERSION.to_owned();
+    request.schema_version = COMMAND_SCHEMA.to_owned();
+    request.arguments.expected_descriptor_sha256 = Some(digest);
+    request.arguments.descriptor_path = None;
+    assert!(request.validate(limits()).is_err());
+    request.command_type = CommandType::Pause;
+    assert!(request.validate(limits()).is_err());
+    assert!(!current_schema_accepts(
+        "command",
+        &serde_json::to_value(&request)?
+    )?);
+    Ok(())
+}
+
+#[test]
 fn tagged_rust_wire_messages_match_the_logical_message_schema() -> Result<(), Box<dyn Error>> {
     let vectors = vectors("v3")?;
     let fixtures = field(&vectors, "fixtures")?

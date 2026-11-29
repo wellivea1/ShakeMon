@@ -1,0 +1,343 @@
+//! Select a staged recording and remember only a confirmed backend transition.
+use crate::{
+    brand, client::BackendView, regions::RegionCatalog, requests::UiRequests, setup, theme,
+};
+use eew_protocol::Sha256Hex;
+use eew_viz::tokens::{neutral, status};
+use egui::{Align, Color32, Context, Key, Layout, Modifiers, Rect, Sense, vec2};
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(super) struct RegionUi {
+    catalog: Option<RegionCatalog>,
+    preference_path: Option<PathBuf>,
+    open: bool,
+    focus: bool,
+    selected: usize,
+    load_saved: bool,
+    return_focus: Option<egui::Id>,
+    error: Option<String>,
+}
+
+impl RegionUi {
+    pub(super) fn load(
+        args: &[String],
+        preference_path: Option<PathBuf>,
+        begin_on_startup: bool,
+    ) -> Self {
+        let mut matches = args
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| *value == "--bundled-regions");
+        let Some((index, _)) = matches.next() else {
+            return Self::default();
+        };
+        let supplied = args
+            .get(index + 1..=index + 2)
+            .filter(|_| matches.next().is_none());
+        let catalog = supplied
+            .ok_or_else(|| "Supply the installed region catalog and its SHA-256.".to_owned())
+            .and_then(|pair| {
+                let pin = Sha256Hex::parse(&pair[1])
+                    .map_err(|_| "The region catalog SHA-256 is invalid.".to_owned())?;
+                RegionCatalog::load(Path::new(&pair[0]), &pin)
+            });
+        match catalog {
+            Ok(catalog) => {
+                let saved = preference_path
+                    .as_deref()
+                    .and_then(|path| setup::load_preference::<String>(path).ok());
+                let selected =
+                    saved.and_then(|id| catalog.regions.iter().position(|region| region.id == id));
+                Self {
+                    catalog: Some(catalog),
+                    preference_path,
+                    selected: selected.unwrap_or(0),
+                    open: begin_on_startup && selected.is_none(),
+                    focus: true,
+                    load_saved: begin_on_startup && selected.is_some(),
+                    ..Self::default()
+                }
+            }
+            Err(error) => Self {
+                open: begin_on_startup,
+                error: Some(error),
+                ..Self::default()
+            },
+        }
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.catalog.is_some() || self.error.is_some()
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn current(&self, backend: &BackendView) -> Option<usize> {
+        self.catalog.as_ref()?.regions.iter().position(|region| {
+            crate::requests::matches_region_session(
+                backend,
+                &region.session_id,
+                &region.descriptor_sha256,
+            )
+        })
+    }
+
+    pub(super) fn current_label(&self, backend: &BackendView) -> Option<&str> {
+        let index = self.current(backend)?;
+        Some(&self.catalog.as_ref()?.regions[index].label)
+    }
+
+    pub(super) fn open(&mut self, backend: &BackendView, return_focus: egui::Id) {
+        self.return_focus = Some(return_focus);
+        if let Some(current) = self.current(backend) {
+            self.selected = current;
+        }
+        self.open = true;
+        self.focus = true;
+    }
+
+    pub(super) fn reopen_saved(&mut self, backend: &BackendView, requests: &mut UiRequests) {
+        if !self.load_saved || !backend.connection.is_current() {
+            return;
+        }
+        self.load_saved = false;
+        if backend.can_open_replay() && self.current(backend) != Some(self.selected) {
+            self.open = true;
+            if let Some(catalog) = &self.catalog {
+                requests.begin_region_open(backend, &catalog.regions[self.selected]);
+            }
+        }
+    }
+
+    fn close(&mut self, ctx: &Context) {
+        self.open = false;
+        if let Some(id) = self.return_focus.take() {
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn confirmed(&mut self, ctx: &Context, id: &str) {
+        if self
+            .preference_path
+            .as_deref()
+            .is_some_and(|path| setup::save_preference(path, &id).is_err())
+        {
+            self.error =
+                Some("The recording opened. The startup region could not be saved.".to_owned());
+            self.open = true;
+        } else {
+            self.error = None;
+            self.close(ctx);
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        card: Option<Rect>,
+        backend: &BackendView,
+        requests: &mut UiRequests,
+    ) {
+        if !self.open {
+            return;
+        }
+        let current = self.current(backend);
+        let bounds = setup::sheet_bounds(ctx.content_rect(), card);
+        let id = egui::Id::new("region selection sheet");
+        let area = egui::Area::new(id)
+            .kind(egui::UiKind::Modal)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fixed_pos(bounds.min);
+        let mut close = false;
+        let mut submit = false;
+        let mut next_focus = None;
+        egui::Modal::new(id)
+            .area(area)
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(theme::paint(neutral::CANVAS))
+                    .inner_margin(12),
+            )
+            .show(ctx, |ui| {
+                ui.set_width((bounds.width() - 26.).max(130.));
+                ui.horizontal(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(vec2(22., 22.), Sense::hover());
+                    brand::paint(ui.painter(), mark, theme::paint(neutral::ACCENT));
+                    ui.heading("Choose a region");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = ui.small_button("Close").clicked();
+                    });
+                });
+                ui.separator();
+                let body = (bounds.bottom() - ui.cursor().min.y - 54.).max(32.);
+                egui::ScrollArea::vertical()
+                    .max_height(body)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(catalog) = &self.catalog {
+                            for (index, region) in catalog.regions.iter().enumerate() {
+                                let response =
+                                    ui.radio_value(&mut self.selected, index, &region.label);
+                                if self.focus && self.selected == index {
+                                    response.request_focus();
+                                    self.focus = false;
+                                }
+                                if response.has_focus()
+                                    && ui.input_mut(|input| {
+                                        [
+                                            Key::ArrowUp,
+                                            Key::ArrowDown,
+                                            Key::ArrowLeft,
+                                            Key::ArrowRight,
+                                        ]
+                                        .into_iter()
+                                        .any(|key| input.consume_key(Modifiers::NONE, key))
+                                    })
+                                {
+                                    next_focus = Some(1 - index);
+                                }
+                                let info = format!(
+                                    "{} authored stations · {} s at {} Hz",
+                                    region.stations.len(),
+                                    region.duration_s,
+                                    region.sample_rate_hz
+                                );
+                                ui.small(if current == Some(index) {
+                                    format!("Current offline replay · {info}")
+                                } else {
+                                    info
+                                });
+                            }
+                            let region = &catalog.regions[self.selected];
+                            egui::CollapsingHeader::new("Bundled station channels").show(
+                                ui,
+                                |ui| {
+                                    for station in &region.stations {
+                                        ui.label(format!(
+                                            "{} · {}",
+                                            station.id,
+                                            station.channels.join(", ")
+                                        ))
+                                        .on_hover_text(
+                                            format!("{:.3}°, {:.3}°", station.lat, station.lon),
+                                        );
+                                    }
+                                    let [west, south, east, north] = region.extent;
+                                    ui.small(format!(
+                                        "Coverage · Latitude {:.1}° to {:.1}° · Longitude {:.1}° to {:.1}°",
+                                        south, north, west, east
+                                    ));
+                                },
+                            );
+                            if requests.withholding_region_watch() {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(if requests.region_open_taking_longer() {
+                                        "Still verifying the recording"
+                                    } else {
+                                        "Checking the local replay session"
+                                    });
+                                });
+                            } else if !backend.can_open_replay() {
+                                ui.label("Wait for a connected service that can open recordings.");
+                            }
+                        }
+                        if let Some(error) =
+                            self.error.as_deref().or_else(|| requests.session_failure())
+                        {
+                            ui.colored_label(theme::paint(status::WARN), error);
+                        }
+                    });
+                ui.separator();
+                let can_open = self.catalog.is_some()
+                    && backend.can_open_replay()
+                    && !requests.opening_session()
+                    && !requests.withholding_region_watch()
+                    && current != Some(self.selected);
+                submit = ui
+                    .add_enabled(can_open, egui::Button::new("Open offline replay"))
+                    .clicked();
+            });
+        if let Some(index) = next_focus {
+            self.selected = index;
+            self.focus = true;
+            ctx.request_repaint();
+        }
+        if submit && let Some(catalog) = &self.catalog {
+            self.error = None;
+            requests.begin_region_open(backend, &catalog.regions[self.selected]);
+            ctx.request_repaint();
+        }
+        if close || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.close(ctx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{client::Connection, regions::Region};
+    use eew_protocol::BackendMode;
+
+    #[test]
+    fn region_sheet_exposes_named_choices_and_disables_open_until_the_service_can_open_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let preference = directory.path().join("startup-region.json");
+        let digest = Sha256Hex::parse(&"a".repeat(64))?;
+        let catalog = RegionCatalog {
+            regions: [
+                ("Southern California", "southern-california"),
+                ("Metropolitan France", "metropolitan-france"),
+            ]
+            .map(|(label, id)| Region {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                session_id: format!("shakemon.authored.{id}"),
+                descriptor_path: PathBuf::from(format!("{id}/session.json")),
+                descriptor_sha256: digest,
+                extent: [-121., 31., -115., 36.],
+                stations: Vec::new(),
+                duration_s: 12,
+                sample_rate_hz: 100,
+            }),
+        };
+        let mut picker = RegionUi {
+            catalog: Some(catalog),
+            preference_path: Some(preference.clone()),
+            open: true,
+            focus: true,
+            ..RegionUi::default()
+        };
+        let mut requests = UiRequests::default();
+        let mut backend = BackendView::default();
+        let mut render = |backend: &BackendView| {
+            crate::a11y::tree_of(|ui| picker.show(ui.ctx(), None, backend, &mut requests))
+        };
+        let waiting = render(&backend);
+        for label in ["Southern California", "Metropolitan France"] {
+            assert!(waiting.nodes.iter().any(|(_, node)| {
+                node.role() == accesskit::Role::RadioButton && node.label() == Some(label)
+            }));
+        }
+        let open_disabled = |tree: &accesskit::TreeUpdate| {
+            tree.nodes.iter().find_map(|(_, node)| {
+                (node.label() == Some("Open offline replay")).then_some(node.is_disabled())
+            })
+        };
+        assert_eq!(open_disabled(&waiting), Some(true));
+        backend.connection = Connection::Compatible;
+        backend.mode = Some(BackendMode::OfflineDemo);
+        backend.replay_open_supported = true;
+        assert_eq!(open_disabled(&render(&backend)), Some(false));
+        assert!(!preference.exists());
+        Ok(())
+    }
+}

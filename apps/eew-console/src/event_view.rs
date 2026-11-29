@@ -7,6 +7,7 @@ use crate::{
 };
 use eew_products::{
     source::{LifecycleState, MagnitudeEstimate, SourceGeometry, SourceRevision},
+    source_prediction::UnavailableReason,
     source_v2::SourceRevisionV2,
 };
 use eew_protocol::ProductKind;
@@ -18,6 +19,7 @@ pub(crate) fn show(
     ui: &mut Ui,
     projected: &Projected,
     last_observed: bool,
+    allow_private_history: bool,
 ) -> Option<field_ui::Selection> {
     if last_observed {
         note(ui, "Last observed backend state.");
@@ -117,12 +119,7 @@ pub(crate) fn show(
             )
         })
         .collect();
-    if retained.is_empty() && projected.lifecycle_views().is_empty() {
-        note(
-            ui,
-            "No withdrawn, withheld or acknowledged lifecycle records are available.",
-        );
-    }
+    let has_retained = !retained.is_empty();
     for row in retained {
         ui.label(format!(
             "{} · revision {} · {:?}",
@@ -144,6 +141,14 @@ pub(crate) fn show(
         egui::CollapsingHeader::new("Acknowledged lifecycle records").show(ui, |ui| {
             crate::views::lifecycle_details(ui, projected);
         });
+    }
+    let event_decisions =
+        allow_private_history && crate::views::event_decision_details(ui, projected);
+    if !has_retained && projected.lifecycle_views().is_empty() && !event_decisions {
+        note(
+            ui,
+            "No withdrawn, withheld or acknowledged lifecycle records are available.",
+        );
     }
     selected
 }
@@ -275,10 +280,16 @@ impl SourceDetails<'_> {
         let linked = fields.iter().copied().filter(|field| {
             self.state.may_drive_display() && self.matches_field(*field, &revision_id)
         });
+        let live_source = self.state.may_drive_display()
+            && self
+                .estimate
+                .is_some_and(|source| source.live_timing.is_some());
         let mut found = false;
+        let mut found_prediction = false;
         let mut selected = None;
         for field in linked {
             found = true;
+            found_prediction |= matches!(field, NativeField::Prediction(_));
             let caption = field.label();
             if fields
                 .iter()
@@ -301,8 +312,40 @@ impl SourceDetails<'_> {
             if ui.button(format!("Inspect {caption}")).clicked() {
                 selected = Some(binding);
             }
+            if live_source && let NativeField::Prediction(prediction) = field {
+                let incompatible = prediction
+                    .cells
+                    .iter()
+                    .filter(|cell| {
+                        cell.unavailable_reason == Some(UnavailableReason::IncompatibleMagnitude)
+                    })
+                    .count();
+                if incompatible > 0 {
+                    note(
+                        ui,
+                        &format!(
+                            "Original field has {incompatible} of {} cells unavailable because the source magnitude is incompatible with the forecast model.",
+                            prediction.cells.len()
+                        ),
+                    );
+                } else if prediction
+                    .cells
+                    .iter()
+                    .all(|cell| cell.prediction.is_none())
+                {
+                    note(
+                        ui,
+                        "The original source prediction field has no available cells.",
+                    );
+                }
+            }
         }
-        if !found {
+        if live_source && !found_prediction {
+            note(
+                ui,
+                "No current source prediction field is attached to this revision.",
+            );
+        } else if !found {
             note(
                 ui,
                 "No arrival or shaking field identifies this source revision.",
@@ -385,7 +428,7 @@ mod tests {
                 .any(|field| { source.matches_field(field, "event.demo.source:2") })
         );
         let tree = crate::a11y::tree_of(|ui| {
-            assert!(show(ui, &projected, true).is_none());
+            assert!(show(ui, &projected, true, true).is_none());
         });
         let text: Vec<_> = tree
             .nodes

@@ -1,8 +1,9 @@
-//! One completed count-detector window per configured regional count lane.
+//! Latest intake and completed count-detector diagnostics for regional count lanes.
 
 pub use eew_core::QualifiedCountUnavailableReason;
 use eew_core::{
-    HealthUseRecommendation, QualifiedCountAvailability, QualifiedCountDetectorInputFrameSummary,
+    ComponentInputDisposition, ComponentInputObservation, HealthUseRecommendation,
+    NormalizedWaveformRecord, QualifiedCountAvailability, QualifiedCountDetectorInputFrameSummary,
 };
 use eew_domain::{MonotonicTimestamp, UtcTimestamp};
 use eew_protocol::{LineageKind, LineageReference, OpaqueId, Sha256Hex};
@@ -12,7 +13,126 @@ pub const SCHEMA: &str = "eew.product.regional-count-detector-windows/1";
 pub const PRODUCT_ID: &str = "development.regional.count-detector-windows";
 pub const DETAILS_SCHEMA: &str = "eew.product.regional-count-window-details/1";
 pub const DETAILS_PRODUCT_ID: &str = "development.regional.count-window-details";
+pub const INTAKE_SCHEMA: &str = "eew.product.regional-count-intake/1";
+pub const INTAKE_PRODUCT_ID: &str = "development.regional.count-intake";
 const MAX_EARLIER_REFUSALS: usize = 8;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedPrefix {
+    pub canonical_source: String,
+    pub capture_record_id: OpaqueId,
+    pub capture_chunk_sha256: Sha256Hex,
+    pub capture_payload_sha256: Sha256Hex,
+    pub miniseed_sha256: Sha256Hex,
+    pub transport_session: String,
+    pub metadata_snapshot_sha256: Sha256Hex,
+    pub metadata_epoch_sha256: Sha256Hex,
+    pub receipt_monotonic: MonotonicTimestamp,
+    pub record_start_utc: UtcTimestamp,
+    pub source_sample_count: u32,
+    pub closed_prefix_samples: u32,
+    pub finalized_through_start_utc: UtcTimestamp,
+}
+
+impl ClosedPrefix {
+    /// The assembler owns the disposition. The verified input supplies custody.
+    #[must_use]
+    pub fn from_accepted_input(
+        record: &NormalizedWaveformRecord,
+        input: &ComponentInputObservation,
+    ) -> Option<Self> {
+        let capture = record.capture()?;
+        let native = record.admitted_miniseed();
+        let source = native.source().source().canonical();
+        let prefix = input.closed_prefix.as_ref()?;
+        if input.disposition != ComponentInputDisposition::AcceptedPending
+            || input.capture_record_id != capture.record_id
+            || input.canonical_source != source
+            || input.record_start_utc != native.start_time_utc()
+        {
+            return None;
+        }
+        let metadata = record.metadata().epoch();
+        let raw = record.raw_transport();
+        let observation = Self {
+            canonical_source: source.to_owned(),
+            capture_record_id: OpaqueId::new("capture_record_id", &capture.record_id).ok()?,
+            capture_chunk_sha256: Sha256Hex::parse(&capture.chunk_id).ok()?,
+            capture_payload_sha256: Sha256Hex::parse(&capture.payload_sha256).ok()?,
+            miniseed_sha256: Sha256Hex::from_content_hash(native.raw_sha256()),
+            transport_session: raw.identity().session().as_str().to_owned(),
+            metadata_snapshot_sha256: Sha256Hex::from_content_hash(metadata.snapshot_sha256()),
+            metadata_epoch_sha256: Sha256Hex::from_content_hash(metadata.epoch_sha256()),
+            receipt_monotonic: raw.arrival_monotonic(),
+            record_start_utc: input.record_start_utc,
+            source_sample_count: u32::try_from(record.original_samples().len()).ok()?,
+            closed_prefix_samples: prefix.sample_count,
+            finalized_through_start_utc: prefix.finalized_through_start_utc,
+        };
+        observation.valid().then_some(observation)
+    }
+
+    fn valid(&self) -> bool {
+        super::vertical_counts::SOURCES.contains(&self.canonical_source.as_str())
+            && Sha256Hex::parse(self.capture_record_id.as_str()).is_ok()
+            && !self.transport_session.is_empty()
+            && self.transport_session.len() <= 1024
+            && (1..self.source_sample_count).contains(&self.closed_prefix_samples)
+    }
+
+    #[must_use]
+    pub fn matches_channel(&self, channel: &super::view::Channel) -> bool {
+        self.canonical_source == channel.canonical_source
+            && self.capture_record_id.as_str() == channel.capture_record_id
+            && self.transport_session == channel.transport_session
+            && self.receipt_monotonic == channel.receipt_monotonic
+            && self.record_start_utc == channel.sample_start_utc
+            && self.finalized_through_start_utc < channel.sample_end_utc
+            && Sha256Hex::parse(&channel.payload_sha256).ok() == Some(self.capture_payload_sha256)
+            && Sha256Hex::parse(&channel.snapshot_sha256).ok()
+                == Some(self.metadata_snapshot_sha256)
+            && Sha256Hex::parse(&channel.epoch_sha256).ok() == Some(self.metadata_epoch_sha256)
+    }
+
+    #[must_use]
+    pub fn capture_parent(&self) -> LineageReference {
+        LineageReference {
+            kind: LineageKind::CaptureSegment,
+            id: self.capture_record_id.clone(),
+            sha256: Some(self.capture_chunk_sha256),
+        }
+    }
+}
+
+/// Latest accepted intake for which a leading original slice was already closed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Intake {
+    pub schema_version: String,
+    pub prefixes: Vec<ClosedPrefix>,
+}
+
+impl Intake {
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.schema_version == INTAKE_SCHEMA
+            && self.prefixes.len() <= super::vertical_counts::SOURCES.len()
+            && self.prefixes.iter().all(ClosedPrefix::valid)
+            && self
+                .prefixes
+                .windows(2)
+                .all(|pair| pair[0].canonical_source < pair[1].canonical_source)
+    }
+
+    #[must_use]
+    pub fn capture_parents(&self) -> Vec<LineageReference> {
+        self.prefixes
+            .iter()
+            .map(ClosedPrefix::capture_parent)
+            .collect()
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]

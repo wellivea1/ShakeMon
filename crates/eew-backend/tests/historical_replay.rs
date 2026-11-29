@@ -249,6 +249,7 @@ fn a_verified_session_opens_and_publishes_what_it_holds() -> Result<(), Box<dyn 
         session.payload["session_id"].as_str(),
         Some("session.test.replay")
     );
+    assert!(session.payload.get("descriptor_sha256").is_none());
     // Eighteen records read, and none refused: three channels of six.
     assert_eq!(session.payload["records_read"].as_u64(), Some(18));
     assert_eq!(session.payload["records_refused"].as_u64(), Some(0));
@@ -268,6 +269,86 @@ fn a_verified_session_opens_and_publishes_what_it_holds() -> Result<(), Box<dyn 
         session.payload["evidence_class"].as_str(),
         Some("synthetic_fault_injection")
     );
+    Ok(())
+}
+
+#[test]
+fn descriptor_digest_matches_exact_opened_bytes_before_replacing_the_active_session()
+-> Result<(), Box<dyn Error>> {
+    let scratch = Scratch::new("pinned-open")?;
+    let path = write_session(&scratch)?;
+    let mut bytes = fs::read(&path)?;
+    let original = Sha256Hex::parse(&hex(&Sha256::digest(&bytes)))?;
+    let mut service = service()?;
+    let request = |digest| CommandArguments {
+        descriptor_path: Some(path.display().to_string()),
+        expected_descriptor_sha256: Some(digest),
+        ..CommandArguments::default()
+    };
+    let opened = service.handle(&command(
+        "c.pinned.open",
+        CommandType::OpenVerifiedReplay,
+        request(original),
+    )?)?;
+    let epoch = epoch_after_open(&opened)?;
+    let previous = opened.snapshot.ok_or("verified archive snapshot")?.products;
+    let published = |products: &[eew_protocol::ProductEnvelope]| {
+        products
+            .iter()
+            .find(|product| product.product_kind == ProductKind::HistoricalSession)
+            .map(|product| product.payload.clone())
+            .ok_or("published historical session")
+    };
+    let old_session = published(&previous)?;
+    assert_eq!(old_session["descriptor_sha256"], original.to_hex());
+
+    // The logical session ID and references survive a bytewise file change.
+    bytes.push(b'\n');
+    fs::write(&path, &bytes)?;
+    let changed = Sha256Hex::parse(&hex(&Sha256::digest(&bytes)))?;
+    let rejected = service.handle(&command_in(
+        &epoch,
+        "c.pinned.refused",
+        CommandType::OpenVerifiedReplay,
+        request(original),
+    )?)?;
+    assert_eq!(rejected.result.status, CommandStatus::Rejected);
+    assert!(
+        rejected
+            .result
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("descriptor SHA-256")),
+        "{:?}",
+        rejected.result
+    );
+    assert!(rejected.snapshot.is_none() && rejected.delta.is_none());
+    assert_eq!(service.stream_epoch().as_str(), epoch);
+    assert_eq!(service.snapshot().products, previous);
+    assert_eq!(
+        service
+            .session()
+            .and_then(|s| s.verified.descriptor_origin())
+            .map(|(_, hash)| hash),
+        Some(original),
+    );
+
+    let reopened = service.handle(&command_in(
+        &epoch,
+        "c.pinned.reopen",
+        CommandType::OpenVerifiedReplay,
+        request(changed),
+    )?)?;
+    assert_eq!(reopened.result.status, CommandStatus::Completed);
+    assert_ne!(epoch_after_open(&reopened)?, epoch);
+    let new_session = published(
+        &reopened
+            .snapshot
+            .ok_or("replacement archive snapshot")?
+            .products,
+    )?;
+    assert_eq!(new_session["session_id"], old_session["session_id"]);
+    assert_eq!(new_session["descriptor_sha256"], changed.to_hex());
     Ok(())
 }
 

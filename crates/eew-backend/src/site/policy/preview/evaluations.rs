@@ -3,7 +3,7 @@ use super::{
     BackendError, MAX_EPISODES, MAX_HISTORY, PolicyEvaluation, PolicyPreview, PreviewScope,
     Runtime, error, hash, identity, output, site_identity,
 };
-use eew_core::DecisionTargetRef;
+use eew_core::{DecisionAction, DecisionTargetRef};
 use eew_domain::ContentHash;
 use eew_protocol::{
     Lifecycle, MonitoredSite, ProducerIdentity, ProductEnvelope, ProductKind, ProductStore,
@@ -102,6 +102,7 @@ impl EvaluationHistory {
             .ok_or_else(|| error("policy owner missing"))?;
         let origin =
             i128::from(preview.evaluated_unix_nanos) - i128::from(preview.evaluated_replay_nanos);
+        let original_receipts = preview.uses_original_receipt_clocks();
         for evaluation in &self.evaluations {
             let digest = hash(evaluation)?;
             let profile = preview
@@ -111,12 +112,17 @@ impl EvaluationHistory {
                 .find(|p| p.policy_id == evaluation.policy_id)
                 .ok_or_else(|| error("recorded evaluation profile missing"))?;
             evaluation.validate(profile)?;
+            let utc = evaluation.evaluated_unix_nanos;
+            let monotonic = evaluation.evaluated_replay_nanos;
+            let clock_mismatch = if original_receipts {
+                utc > preview.evaluated_unix_nanos
+            } else {
+                i128::from(utc) - i128::from(monotonic) != origin
+            };
             if !required.contains(&digest)
                 || !held.insert(digest)
-                || evaluation.evaluated_replay_nanos > preview.evaluated_replay_nanos
-                || i128::from(evaluation.evaluated_unix_nanos)
-                    - i128::from(evaluation.evaluated_replay_nanos)
-                    != origin
+                || monotonic > preview.evaluated_replay_nanos
+                || clock_mismatch
             {
                 return Err(error("original evaluation hash or replay clock mismatch"));
             }
@@ -131,6 +137,14 @@ impl EvaluationHistory {
                 .chain(preview.history.iter())
                 .filter(|r| r.basis.evaluation_sha256 == digest)
             {
+                let generated_utc = record.generated_at_utc.utc().unix_nanos();
+                let generated_monotonic = record.generated_at_monotonic.nanos();
+                // Expiry reuses its earlier assessment. Other original receipt
+                // revisions carry the assessment from their exact supplied cut.
+                let receipt_clock_mismatch = original_receipts
+                    && (generated_utc < utc
+                        || (record.action != DecisionAction::Expire
+                            && (generated_utc != utc || generated_monotonic != monotonic)));
                 if record.basis.policy_sha256 != evaluation.policy_sha256
                     || record.basis.policy_class != profile.policy_class
                     || record.basis.targets
@@ -144,7 +158,8 @@ impl EvaluationHistory {
                         }]
                     || record.basis.evidence_refs != evidence
                     || !record.basis.event_refs.is_empty()
-                    || record.generated_at_monotonic.nanos() < evaluation.evaluated_replay_nanos
+                    || generated_monotonic < monotonic
+                    || receipt_clock_mismatch
                 {
                     return Err(error("original evaluation decision binding mismatch"));
                 }

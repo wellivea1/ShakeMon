@@ -18,6 +18,9 @@ mod source_prediction;
 pub use observed_policy::replay_observed_policy;
 mod predecessor;
 pub(crate) mod raw_epochs;
+#[cfg(test)]
+#[path = "../tests/common/regional.rs"]
+mod regional_fixture;
 mod shadow;
 mod source;
 mod source_archive;
@@ -51,10 +54,10 @@ use eew_capture::{
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
-    GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizationError, NormalizedWaveformRecord,
-    ResponsePreparationCache, SeedLinkCaptureEvent, SeedLinkIngressConnection,
-    SeedLinkIngressError, ValidatedConfig, ValidatedSeedLinkProvider,
-    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
+    GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizationError, ResponsePreparationCache,
+    SeedLinkCaptureEvent, SeedLinkIngressConnection, SeedLinkIngressError, ValidatedConfig,
+    ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
+    run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_domain::UtcTimestamp;
@@ -1595,6 +1598,7 @@ impl StationWorker {
             }
         }
         self.activity.enter(StationStage::ProcessingInput);
+        let mut closed_prefix = None;
         if delivery.connection == self.selected
             && self.generation.load(Ordering::Acquire) == generation
             && let Some(lane) = &mut self.vertical_counts
@@ -1618,6 +1622,7 @@ impl StationWorker {
             if !admitted || self.authority.failure().is_some() {
                 return Ok(());
             }
+            closed_prefix = update.closed_prefix;
             self.publish_count_window(update.window, generation);
         }
         let update =
@@ -1674,7 +1679,15 @@ impl StationWorker {
         if self.publish(event, &update.products)? {
             if delivery.connection == self.selected {
                 self.publish_station_view(
-                    update.failure.is_none().then_some(record.as_ref()),
+                    update
+                        .failure
+                        .is_none()
+                        .then(|| station_view::DeliveredRecord {
+                            record: record.as_ref(),
+                            closed_prefix,
+                            generation: Arc::clone(&self.generation),
+                            expected_generation: generation,
+                        }),
                     &update.products,
                     update
                         .failure
@@ -1873,7 +1886,7 @@ impl StationWorker {
 
     fn publish_station_view(
         &mut self,
-        record: Option<&NormalizedWaveformRecord>,
+        record: Option<station_view::DeliveredRecord<'_>>,
         products: &[ProductEnvelope],
         failure_category: Option<&'static str>,
         finished: bool,
@@ -2641,6 +2654,22 @@ pub fn inspect_closed_checkpoint_journal(
     })?;
     ensure!(finalized, "checkpoint journal has no finalization");
     Ok(())
+}
+
+/// Verify the original descriptor and visit the closed primary journal in event order.
+/// Callers bind `result` to its pinned bytes and use rows only after success.
+pub(crate) fn read_closed_primary_journal(
+    root: &Path,
+    result: &Value,
+    observe: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let descriptor = read_bounded(&root.join("regional-config.json"), MAX_DESCRIPTOR_BYTES)?;
+    ensure!(
+        result["descriptor_sha256"] == hash(&descriptor),
+        "closed regional journal descriptor SHA-256 mismatch"
+    );
+    let config: RegionalConfig = serde_json::from_slice(&descriptor)?;
+    checkpoint::read_closed_journal(root, result, &config, observe)
 }
 
 /// Run only when explicitly requested. Parsing, pin checks and readiness precede

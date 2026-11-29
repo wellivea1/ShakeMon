@@ -42,6 +42,7 @@ const NOMINAL: &str = "eew.product.nominal-site-motion/1";
 const IO_DEADLINE: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const QUALIFICATION: &str = "experimental recorded regional policy replay; original decisions retain authored clocks; current signed local test transport uses unqualified host clocks; warning and protective-action capability disabled";
+const ORIGINAL_RECEIPT_QUALIFICATION: &str = "experimental recorded regional policy replay on original host receipt and loss clocks; recorded UTC and current signed local test transport clocks are unqualified; warning and protective-action capability disabled";
 
 struct Cut {
     clock: ClockReading,
@@ -116,6 +117,7 @@ struct Timeline {
     instance: OpaqueId,
     epoch: OpaqueId,
     caps: Capabilities,
+    original_receipts: bool,
     started: OnceLock<Instant>,
     clock: SystemClock,
 }
@@ -160,6 +162,7 @@ impl Timeline {
         let mut recorded = RecordedProducts::default();
         let mut product_locations = BTreeMap::new();
         let mut declaration: Option<Value> = None;
+        let mut original_receipts = false;
         let mut after = 0;
         let mut segment = 0;
         let mut segment_start = None;
@@ -222,6 +225,18 @@ impl Timeline {
                             "recorded policy segment identity/order/selection mismatch"
                         );
                         let selected = &row["native_observed_policy"];
+                        if let Some(basis) = selected.get("clock_basis") {
+                            let pin = selected["original_run_result_sha256"]
+                                .as_str()
+                                .context("missing original policy clock run digest")?;
+                            eew_domain::ContentHash::from_hex(pin)?;
+                            ensure!(
+                                *basis == "original_receipt"
+                                    && row["observed_loss_journal"]["run_result_sha256"] == pin,
+                                "original policy clock run differs from the recorded loss journal"
+                            );
+                            original_receipts = true;
+                        }
                         if let Some(previous) = &declaration {
                             ensure!(
                                 previous == selected,
@@ -263,7 +278,8 @@ impl Timeline {
                             serde_json::from_value(row["processing_clock"].clone())?;
                         ensure!(
                             cuts.last()
-                                .is_none_or(|prior| prior.clock.monotonic <= clock.monotonic),
+                                .is_none_or(|prior| prior.clock.monotonic <= clock.monotonic
+                                    && (!original_receipts || prior.clock.utc <= clock.utc)),
                             "policy processing clock regressed"
                         );
                         let products: Vec<ProductEnvelope> =
@@ -310,7 +326,7 @@ impl Timeline {
                             product_array_bytes <= MAX_SNAPSHOT_PRODUCT_BYTES,
                             "recorded policy snapshot exceeds its working set"
                         );
-                        validate_policy(&store, clock)?;
+                        validate_policy(&store, clock, original_receipts)?;
                         let products = store
                             .products()
                             .iter()
@@ -420,6 +436,7 @@ impl Timeline {
             instance,
             epoch,
             caps,
+            original_receipts,
             started: OnceLock::new(),
             clock: SystemClock::new(),
         })
@@ -580,7 +597,14 @@ impl Timeline {
                     clock,
                     capabilities: self.caps.clone(),
                     products,
-                    qualification: Some(QUALIFICATION.to_owned()),
+                    qualification: Some(
+                        if self.original_receipts {
+                            ORIGINAL_RECEIPT_QUALIFICATION
+                        } else {
+                            QUALIFICATION
+                        }
+                        .to_owned(),
+                    ),
                 };
                 snapshot.validate(self.caps.limits)?;
                 LogicalMessage::Snapshot(Box::new(snapshot))
@@ -606,7 +630,11 @@ impl Timeline {
     }
 }
 
-fn validate_policy(store: &ProductStore, clock: ClockReading) -> Result<()> {
+fn validate_policy(
+    store: &ProductStore,
+    clock: ClockReading,
+    original_receipts: bool,
+) -> Result<()> {
     let mut previews = 0;
     for p in store
         .products()
@@ -627,6 +655,10 @@ fn validate_policy(store: &ProductStore, clock: ClockReading) -> Result<()> {
             preview.evaluated_replay_nanos == clock.monotonic.nanos()
                 && preview.evaluated_unix_nanos == clock.utc.utc().unix_nanos(),
             "original policy and availability clocks disagree"
+        );
+        ensure!(
+            preview.uses_original_receipt_clocks() == original_receipts,
+            "original policy preview clock basis differs from the segment declaration"
         );
         let owner = preview.recorded_owner()?;
         if owner.is_some() {

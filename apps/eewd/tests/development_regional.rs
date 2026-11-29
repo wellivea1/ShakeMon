@@ -2697,13 +2697,25 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
 
-    for (conflicting, renew_session, ahead_first) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, false, true),
+    #[derive(PartialEq, Eq)]
+    enum AheadPacket {
+        AfterOverlap,
+        BeforeOverlap,
+        BeforePrimaryAdvance,
+    }
+    use AheadPacket::{AfterOverlap, BeforeOverlap, BeforePrimaryAdvance};
+
+    for (conflicting, renew_session, ahead_order) in [
+        (false, false, AfterOverlap),
+        (true, false, AfterOverlap),
+        (false, true, AfterOverlap),
+        (false, false, BeforeOverlap),
+        (true, false, BeforeOverlap),
+        (false, false, BeforePrimaryAdvance),
+        (true, false, BeforePrimaryAdvance),
     ] {
+        let ahead_first = ahead_order != AfterOverlap;
+        let advance_primary_after_ahead = ahead_order == BeforePrimaryAdvance;
         let root = TempDir::new()?;
         let primary = TcpListener::bind("127.0.0.1:0").await?;
         let standby = TcpListener::bind("127.0.0.1:0").await?;
@@ -2799,15 +2811,21 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 a.write_all(packet).await?;
             }
             wait_for_station_motion(&observed, &[primary_station]).await?;
+            let mut progress = StationDeliveryProgress::default();
+            if advance_primary_after_ahead {
+                b.write_all(&ahead).await?;
+                progress.wait(&observed, 4).await?;
+            }
             for packet in &primary_frames[3..] {
                 a.write_all(packet).await?;
             }
-            let mut progress = StationDeliveryProgress::default();
-            progress.wait(&observed, 6).await?;
+            progress
+                .wait(&observed, 6 + usize::from(advance_primary_after_ahead))
+                .await?;
             for packet in &healthy_frames[..3] {
                 b.write_all(packet).await?;
             }
-            if ahead_first {
+            if ahead_first && !advance_primary_after_ahead {
                 b.write_all(&ahead).await?;
                 progress.wait(&observed, 10).await?;
             }
@@ -2950,6 +2968,22 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
         let (overlap_index, overlap_standby) = standby_delivery(overlap_sequence)
             .ok_or("standby comparison before selected transport loss")?;
         assert_eq!(ahead_index < overlap_index, ahead_first);
+        if advance_primary_after_ahead {
+            let (selected_index, _) = rows[..loss_index]
+                .iter()
+                .enumerate()
+                .find(|(_, row)| {
+                    row["record_type"] == "station_delivery"
+                        && row["station"] == primary_station
+                        && row["connection"] == "a"
+                        && row["normalization"]["canonical_source"]
+                            == overlap_standby["normalization"]["canonical_source"]
+                        && row["normalization"]["record_start_utc"]
+                            == overlap_standby["normalization"]["record_start_utc"]
+                })
+                .ok_or("new selected primary receipt")?;
+            assert!(ahead_index < selected_index && selected_index < overlap_index);
+        }
         if ahead_first {
             assert_eq!(overlap_standby["sequence"]["kind"], "contiguous");
             assert_eq!(overlap_standby["sequence"]["previous"], ahead_sequence);

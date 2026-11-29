@@ -182,17 +182,37 @@ pub(super) fn project_current(
 
 #[cfg(test)]
 pub(crate) fn envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
-    decision_envelopes_for_tests(final_reason, false, None)
+    decision_envelopes_for_tests(final_reason, false, None, &[])
 }
 
 #[cfg(test)]
 pub(crate) fn expired_envelopes_for_tests(final_reason: Option<&str>) -> Vec<ProductEnvelope> {
-    decision_envelopes_for_tests(final_reason, true, None)
+    decision_envelopes_for_tests(final_reason, true, None, &[])
 }
 
 #[cfg(test)]
 pub(crate) fn amended_regional_envelopes_for_tests(action: DecisionAction) -> Vec<ProductEnvelope> {
-    decision_envelopes_for_tests(None, false, Some(action))
+    decision_envelopes_for_tests(None, false, Some(action), &[])
+}
+
+#[cfg(test)]
+pub(crate) fn source_linked_terminal_envelopes_for_tests() -> Vec<ProductEnvelope> {
+    use eew_core::{EventLifecycleRef, LifecycleEventId};
+    use eew_domain::ContentHash;
+
+    let event = |authority, sequence, revision| EventLifecycleRef {
+        event_id: LifecycleEventId {
+            authority_sha256: ContentHash::from_bytes([authority; 32]),
+            sequence,
+        },
+        revision,
+    };
+    decision_envelopes_for_tests(
+        Some("upstream_closed"),
+        true,
+        Some(DecisionAction::Cancel),
+        &[event(0x21, 17, 3), event(0x22, 8, 4)],
+    )
 }
 
 #[cfg(test)]
@@ -214,6 +234,7 @@ fn decision_envelopes_for_tests(
     final_reason: Option<&str>,
     expire: bool,
     amendment: Option<DecisionAction>,
+    source_events: &[eew_core::EventLifecycleRef],
 ) -> Vec<ProductEnvelope> {
     use eew_backend::decision::{
         BackendDecision, BackendDecisionSettings, REGIONAL_CLOCK_RECOVERY_LINEAGE,
@@ -279,7 +300,7 @@ fn decision_envelopes_for_tests(
                         snapshot_sha256: digest(8),
                     }],
                     evidence_refs: vec![digest(9)],
-                    event_refs: vec![],
+                    event_refs: source_events.first().copied().into_iter().collect(),
                 },
                 level: 2,
                 lease: DurationNanos::from_nanos(1000),
@@ -294,16 +315,30 @@ fn decision_envelopes_for_tests(
                 let command = if action == DecisionAction::Cancel {
                     DecisionLifecycleCommand::Cancel {
                         expected,
-                        basis: draft.basis,
+                        basis: draft.basis.clone(),
                     }
                 } else {
                     DecisionLifecycleCommand::Revise {
                         expected,
                         action,
-                        draft,
+                        draft: draft.clone(),
                     }
                 };
                 manager.submit(command).expect("amend");
+                wait_for_commit(&mut manager).await;
+            }
+            if let [_, second] = source_events {
+                draft.basis.event_refs = vec![*second];
+                draft.basis.evaluation_sha256 = digest(12);
+                manager
+                    .submit(DecisionLifecycleCommand::Issue(draft.clone()))
+                    .expect("issue for the second event");
+                wait_for_commit(&mut manager).await;
+                draft.basis.event_refs.clear();
+                draft.basis.evaluation_sha256 = digest(13);
+                manager
+                    .submit(DecisionLifecycleCommand::Issue(draft))
+                    .expect("issue without an event reference");
                 wait_for_commit(&mut manager).await;
             }
         }

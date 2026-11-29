@@ -13,10 +13,10 @@ use eew_backend::{
     ClockQuality, LinkState,
     live_station::{
         Summary,
-        count_window::{CompletedBatch, Lane},
+        count_window::{ClosedPrefix, CompletedBatch},
         monitor::Subscription,
         nowcast::RegionalNowcastReceiver,
-        view::{Channel, Health, InputMode, SCHEMA, View},
+        view::{Channel, Health, InputMode, RegionalCountLane, SCHEMA, View},
     },
     site::{arrival::RegionalSiteArrivalsReceiver, policy::current::RegionalDecisionReceiver},
     source::{live::RegionalSourceReceiver, prediction::RegionalPredictionReceiver},
@@ -32,6 +32,13 @@ pub(super) const PROCESSING_FAILURE: &str = "regional_station_processing";
 pub(super) type SourceReady = oneshot::Sender<Option<RegionalSourceViews>>;
 pub(super) type NowcastReady = oneshot::Sender<Option<RegionalNowcastReceiver>>;
 pub(super) type DecisionReady = oneshot::Sender<Option<RegionalDecisionReceiver>>;
+
+pub(super) struct DeliveredRecord<'a> {
+    pub record: &'a NormalizedWaveformRecord,
+    pub closed_prefix: Option<ClosedPrefix>,
+    pub generation: Arc<AtomicU64>,
+    pub expected_generation: u64,
+}
 
 pub struct RegionalSourceViews {
     pub(super) source: RegionalSourceReceiver,
@@ -360,9 +367,10 @@ impl Publisher {
 
     pub(super) fn enable_count_lane(&self, source: &str, observed: ClockReading) {
         self.update(observed, |view| {
-            view.count_lane = Some(Lane {
+            view.count_lane = Some(RegionalCountLane {
                 canonical_source: source.to_owned(),
                 last_completed: None,
+                latest_closed_prefix: None,
             });
             true
         });
@@ -374,9 +382,11 @@ impl Publisher {
     }
 
     fn discard_count_window(view: &mut View) -> bool {
-        view.count_lane
-            .as_mut()
-            .is_some_and(|lane| lane.last_completed.take().is_some())
+        view.count_lane.as_mut().is_some_and(|lane| {
+            let completed = lane.last_completed.take().is_some();
+            let intake = lane.latest_closed_prefix.take().is_some();
+            completed || intake
+        })
     }
 
     pub(super) fn count_window(
@@ -524,28 +534,28 @@ impl Publisher {
 
     pub(super) fn station(
         &mut self,
-        record: Option<&NormalizedWaveformRecord>,
+        delivered: Option<DeliveredRecord<'_>>,
         products: &[ProductEnvelope],
         processing: Option<&Summary>,
         failure_category: Option<&'static str>,
         finished: bool,
         observed: ClockReading,
     ) {
-        let witness = record.and_then(|record| {
-            let channel = Channel::from_record(record);
+        let witness = delivered.and_then(|input| {
+            let channel = Channel::from_record(input.record);
             self.views
                 .borrow()
                 .health
                 .configured_sources
                 .contains(&channel.canonical_source)
-                .then_some((record, channel))
+                .then_some((input, channel))
         });
         let support =
             witness
                 .as_ref()
                 .zip(self.waveforms.as_ref())
-                .and_then(|((record, _), history)| {
-                    history.retain(record).unwrap_or_else(|reason| {
+                .and_then(|((input, _), history)| {
+                    history.retain(input.record).unwrap_or_else(|reason| {
                         tracing::debug!(%reason, "regional station waveform retention refused");
                         None
                     })
@@ -593,15 +603,24 @@ impl Publisher {
                 }
                 Some(_) => {}
             }
-            if let Some((_, channel)) = witness {
+            if let Some((input, channel)) = witness {
                 if let Some(lane) = &mut view.count_lane
                     && lane.canonical_source == channel.canonical_source
-                    && lane
+                {
+                    if lane
                         .last_completed
                         .as_ref()
                         .is_some_and(|batch| !batch.latest.observation.matches_channel(&channel))
-                {
-                    lane.last_completed = None;
+                    {
+                        lane.last_completed = None;
+                    }
+                    lane.latest_closed_prefix = input.closed_prefix.filter(|prefix| {
+                        input.generation.load(Ordering::Acquire) == input.expected_generation
+                            && view.health.transport_link == LinkState::Connected
+                            && view.active_transport_session.as_deref()
+                                == Some(prefix.transport_session.as_str())
+                            && prefix.matches_channel(&channel)
+                    });
                 }
                 let channels = &mut view.health.channels;
                 match channels

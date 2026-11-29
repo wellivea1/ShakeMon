@@ -22,6 +22,20 @@ pub(crate) fn receipt_age(
     channel: &Channel,
     now: Instant,
 ) -> Option<Duration> {
+    receipt_age_at(
+        backend,
+        station,
+        channel,
+        backend.publication_monotonic_at(now)?,
+    )
+}
+
+fn receipt_age_at(
+    backend: &BackendView,
+    station: &Station,
+    channel: &Channel,
+    monotonic_nanos: u64,
+) -> Option<Duration> {
     if !backend.connection.is_current()
         || station.health.transport_link != LinkState::Connected
         || station.health.finished
@@ -32,8 +46,7 @@ pub(crate) fn receipt_age(
     {
         return None;
     }
-    backend
-        .publication_monotonic_at(now)?
+    monotonic_nanos
         .checked_sub(channel.receipt_monotonic.nanos())
         .map(Duration::from_nanos)
 }
@@ -170,6 +183,7 @@ pub(crate) fn show(
 ) -> Option<String> {
     ui.heading("Regional station monitor");
     ui.label("Receipt age since verified transport input · host clock unqualified");
+    let monotonic = backend.station_roster_monotonic_at(now);
     let mut selected = None;
     egui::Grid::new("regional-station-monitor")
         .striped(true)
@@ -186,7 +200,8 @@ pub(crate) fn show(
             ui.end_row();
             for station in &monitor.stations {
                 let latest = latest_channel(station);
-                let age = latest.and_then(|channel| receipt_age(backend, station, channel, now));
+                let age = latest
+                    .and_then(|channel| receipt_age_at(backend, station, channel, monotonic?));
                 let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
                 let state = input_state(backend, station, latest.is_some(), age, lease);
                 let identity = format!("{}.{}", station.network, station.station);
@@ -198,26 +213,24 @@ pub(crate) fn show(
                         .iter()
                         .filter_map(|source| projected.regional_count_lane(source))
                     {
-                        let current = station
-                            .health
-                            .channels
-                            .iter()
+                        let receipt = station.health.channels.iter()
                             .find(|channel| channel.canonical_source == lane.canonical_source)
                             .and_then(|channel| {
-                                let remaining =
-                                    current_receipt_remaining(backend, station, channel, now)?;
-                                let frame = lane.last_completed.as_ref()?;
-                                if !frame.matches_channel(channel)
-                                    || frame.detector_input_completed_monotonic
-                                        > backend.latest_publication_monotonic?
-                                {
-                                    return None;
-                                }
-                                let age = backend
-                                    .publication_monotonic_at(now)?
-                                    .checked_sub(frame.receipt_monotonic.nanos())?;
-                                Some((frame, remaining, Duration::from_nanos(age)))
+                                let age = receipt_age_at(backend, station, channel, monotonic?)?;
+                                let remaining = lease.checked_sub(age).filter(|delay| !delay.is_zero())?;
+                                Some((channel, remaining))
                             });
+                        let current = receipt.and_then(|(channel, remaining)| {
+                            let frame = lane.last_completed.as_ref()?;
+                            if !frame.matches_channel(channel)
+                                || frame.detector_input_completed_monotonic
+                                    > backend.latest_publication_monotonic?
+                            {
+                                return None;
+                            }
+                            let age = monotonic?.checked_sub(frame.receipt_monotonic.nanos())?;
+                            Some((frame, remaining, Duration::from_nanos(age)))
+                        });
                         if let Some((frame, remaining, window_age)) = current {
                             ui.small(format!(
                                 "Last count window · {}/{} offered",
@@ -250,6 +263,15 @@ pub(crate) fn show(
                             ui.ctx().request_repaint_after(remaining);
                         } else {
                             ui.small("No current count window");
+                        }
+                        if let Some((channel, remaining)) = receipt
+                            && let Some(prefix) = projected.regional_count_closed_prefix(station, channel)
+                        {
+                            ui.small(format!(
+                                "Latest intake · {} original samples arrived after assembly closed their window",
+                                prefix.closed_prefix_samples,
+                            ));
+                            ui.ctx().request_repaint_after(remaining);
                         }
                     }
                 });
@@ -491,6 +513,7 @@ mod tests {
         station.station = "PASC".to_owned();
         station.health.configured_sources = vec![source.clone()];
         station.health.channels[0].canonical_source = source.clone();
+        station.health.channels[0].capture_record_id = "a".repeat(64);
         station.health.channels[0].receipt_monotonic =
             MonotonicTimestamp::from_nanos(2_000_000_010);
         station.health.observed.monotonic = MonotonicTimestamp::from_nanos(2_000_000_012);
@@ -559,6 +582,60 @@ mod tests {
         );
         assert!(readable.lines().any(|line| line == "1.0 s"), "{readable}");
         assert!(readable.contains("Offer reason unavailable"), "{readable}");
+
+        let message =
+            "Latest intake · 28 original samples arrived after assembly closed their window";
+        assert!(!readable.contains(message));
+        let current = &monitor.stations[0].health.channels[0];
+        let prefix = count_window::ClosedPrefix {
+            canonical_source: source.clone(),
+            capture_record_id: OpaqueId::new("capture_record_id", &current.capture_record_id)
+                .unwrap(),
+            capture_chunk_sha256: Sha256Hex::parse(&"b".repeat(64)).unwrap(),
+            capture_payload_sha256: Sha256Hex::parse(&current.payload_sha256).unwrap(),
+            miniseed_sha256: Sha256Hex::parse(&"c".repeat(64)).unwrap(),
+            transport_session: current.transport_session.clone(),
+            metadata_snapshot_sha256: Sha256Hex::parse(&current.snapshot_sha256).unwrap(),
+            metadata_epoch_sha256: Sha256Hex::parse(&current.epoch_sha256).unwrap(),
+            receipt_monotonic: current.receipt_monotonic,
+            record_start_utc: current.sample_start_utc,
+            source_sample_count: 100,
+            closed_prefix_samples: 28,
+            finalized_through_start_utc: current.sample_start_utc,
+        };
+        let intake = count_window::Intake {
+            schema_version: count_window::INTAKE_SCHEMA.to_owned(),
+            prefixes: vec![prefix],
+        };
+        let mut intake_cut = station_cut.clone();
+        intake_cut.product_id =
+            OpaqueId::new("product_id", count_window::INTAKE_PRODUCT_ID).unwrap();
+        intake_cut.payload_schema_version = count_window::INTAKE_SCHEMA.to_owned();
+        intake_cut.payload = serde_json::to_value(&intake).unwrap();
+        intake_cut.lineage = intake.capture_parents();
+        let both = Projected::from_envelopes(&[
+            station_cut.clone(),
+            detector_cut.clone(),
+            intake_cut.clone(),
+        ]);
+        let readable = labels(&both, now);
+        assert!(readable.contains(message), "{readable}");
+        assert!(
+            readable.contains("Last count window · 0/100 offered"),
+            "{readable}"
+        );
+        assert!(!labels(&both, now + Duration::from_secs(5)).contains(message));
+
+        let mut unrelated = station_cut.clone();
+        unrelated.payload["stations"][0]["health"]["channels"][0]["capture_record_id"] =
+            serde_json::json!("d".repeat(64));
+        let wrong_parent =
+            Projected::from_envelopes(&[unrelated, detector_cut.clone(), intake_cut.clone()]);
+        assert!(!labels(&wrong_parent, now).contains(message));
+        intake_cut.revision = intake_cut.revision.next().unwrap();
+        let wrong_cut =
+            Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone(), intake_cut]);
+        assert!(!labels(&wrong_cut, now).contains(message));
 
         let detail_cut = |observation, disposition, earlier: &[count_window::CompletedWindow]| {
             let details = count_window::Details {
@@ -758,6 +835,76 @@ mod tests {
         let readable = labels(&mixed, now);
         assert!(!readable.contains("count window"), "{readable}");
         assert!(!readable.contains("0/100 offered"), "{readable}");
+    }
+
+    #[test]
+    fn delayed_peer_cut_cannot_restore_an_unchanged_stale_station() {
+        let first = Instant::now();
+        let now = first + Duration::from_secs(6);
+        let seconds = |whole: u64| MonotonicTimestamp::from_nanos(whole * 1_000_000_000);
+        let mut backend = BackendView {
+            mode: Some(eew_protocol::BackendMode::LiveShadow),
+            connection: Connection::Compatible,
+            ..Default::default()
+        };
+        let mut affected = station("XB", "route.a");
+        affected.health.channels[0].receipt_monotonic = seconds(1);
+        affected.health.observed.monotonic = seconds(1);
+        let mut peer = station("XF", "route.b");
+        peer.health.channels[0].receipt_monotonic = seconds(1);
+        peer.health.observed.monotonic = seconds(1);
+        let mut monitor = Monitor {
+            schema_version: SCHEMA.to_owned(),
+            stations: vec![affected, peer],
+        };
+        let labels = |backend: &BackendView, monitor: &Monitor| {
+            let tree = crate::a11y::tree_of(|ui| {
+                assert_eq!(show(ui, backend, monitor, &Projected::default(), now), None);
+            });
+            tree.nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        monitor.validate().unwrap();
+        backend.record_publication(seconds(2), first);
+        let state = |backend: &BackendView, station: &Station| {
+            let age = backend
+                .station_roster_monotonic_at(now)
+                .and_then(|monotonic| {
+                    receipt_age_at(backend, station, &station.health.channels[0], monotonic)
+                });
+            let lease = Duration::from_nanos(station.health.receipt_stale_after_nanos);
+            (age, input_state(backend, station, true, age, lease))
+        };
+        for station in &monitor.stations {
+            assert_eq!(
+                state(&backend, station),
+                (Some(Duration::from_secs(7)), "Stale")
+            );
+        }
+        let old = labels(&backend, &monitor);
+        assert!(old.contains("Stale") && old.contains("7.0 s"), "{old}");
+        assert!(!old.contains("Receiving"), "{old}");
+
+        monitor.stations[1].health.channels[0].receipt_monotonic = seconds(4);
+        monitor.stations[1].health.observed.monotonic = seconds(4);
+        monitor.validate().unwrap();
+        backend.record_publication(seconds(4), now);
+        assert_eq!(
+            state(&backend, &monitor.stations[0]),
+            (Some(Duration::from_secs(7)), "Stale")
+        );
+        assert_eq!(
+            state(&backend, &monitor.stations[1]),
+            (Some(Duration::from_secs(4)), "Receiving")
+        );
+        let current = labels(&backend, &monitor);
+        for text in ["Stale", "7.0 s", "Receiving", "4.0 s"] {
+            assert!(current.contains(text), "{current}");
+        }
     }
 
     #[test]

@@ -51,6 +51,12 @@ bundle, publisher signing and clean-user installation checks remain pending.
 
 ## First run inside ShakeMon
 
+The staged offline picker is available through the paired console's
+[`--bundled-regions` launch arguments](windows-test-release.md#region-selection-and-the-quiet-map).
+The catalog pin comes from the staged manifest. A region switch brings over
+the verified replay and its station identities. **Change region…** also opens
+the picker from Watch **Details** and the analytical **Tools** menu.
+
 Keep the setup sheet above the map, at the upper right on wide windows. Keep one Watch card at the lower left. The map is useful immediately with either bundled replay. **Use offline replay** closes setup into a saved Map + alert start, or the user can choose a different start from **Startup layout…**. Station explorer and Network monitor use the same admitted region and source. [First-run and workspace rules](design-language.md#first-launch-and-startup-layout)
 
 | Step | User-facing controls | Service and state checks |
@@ -63,7 +69,7 @@ Keep the setup sheet above the map, at the upper right on wide windows. Keep one
 | Review local alerts | Review the site, the observed or conditional basis supported by the active profile and the in-app presentation. Offer **Try a display test** and **Enable personal test alerts**. | Display the test in a clearly labelled sample card in the sheet. The current Watch card stays visible. A real alert closes the display test. The sample never enters policy or decision history. Enabling binds the site and eligible policy to Watch. The current cut determines the next state. |
 | Watch | Single card with source, local state and **Details**. Include **Personal testing setup…**, **Change region…** and **Startup layout…** in Details and the analytical Tools menu. **Open offline replay** returns directly to the selected region's bundled replay. | Retain the exact mode, site, policy, input lineage, decision identity, revision and lease. Historical terminal records keep their original state and are never shown as a new alert on a fresh connection. |
 
-During a region change, the draft lives in the sheet. Keep the admitted map and its original source label. On submission, mark the change pending and withhold current decisions once their source authority is uncertain. Accept a matching terminal command result and a coherent snapshot for the requested session before saving the new preference. On timeout or refusal, refresh current state and present the actual admitted session. An accepted region transition updates map extent, traces and Watch together. [Session switching contract](windows-test-release.md#region-selection-and-the-quiet-map)
+During a region change, the draft lives in the sheet. Keep the admitted map and its original source label. On submission, mark the change pending and withhold current decisions once their source authority is uncertain. Accept a matching terminal command result and a coherent snapshot for the requested session before saving the new preference. Keep tracking a slow command and show progress. On connection loss or refusal, refresh and present the actual admitted session. An accepted region transition updates map extent, traces and Watch together. [Session switching contract](windows-test-release.md#region-selection-and-the-quiet-map)
 
 The card has distinct **Insufficient input**, **Policy unavailable**, **Site evaluated below threshold**, and **Alert status unavailable** states. Issue and update include the admitted revision. Cancellation and expiry use explicit terminal text. A disconnect removes the old current decision and its map action. On reconnect use the latest signed admitted state and retain its original clocks. A recovering feed first has to supply usable current evidence for a new evaluation. [Operator parity and acceptance](operator-parity.md#how-to-test-the-milestone)
 
