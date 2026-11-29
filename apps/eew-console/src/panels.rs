@@ -914,48 +914,130 @@ pub(crate) fn track_summary(ui: &mut Ui, projected: &Projected) {
     });
 }
 
+fn historical_station_processing(ui: &mut Ui, summary: &serde_json::Value) {
+    let profile = match summary["station_processing"].as_str() {
+        Some("compensated_anchor_v5_development") => "Compensated development (/5)",
+        Some("nyquist_regularized_v6_development") => "Nyquist-regularized development (/6)",
+        _ => return,
+    };
+    section(ui, "Historical station processing");
+    theme::card(ui, |ui| {
+        field(ui, "Input profile", profile);
+        if summary["scientific_path_available"].as_bool() == Some(true) {
+            field(ui, "Representation", "0.5–20 Hz · 50 Hz canonical Z/N/E");
+            for (label, key) in [
+                ("Frames consumed", "frames_consumed"),
+                ("Canonical frames available", "frames_available"),
+                ("Candidates", "candidates"),
+                ("Picks", "picks"),
+            ] {
+                if let Some(value) = summary[key].as_u64() {
+                    field(ui, label, &value.to_string());
+                }
+            }
+            historical_response_status(ui, &summary["response_correction_status"]);
+        } else {
+            field(ui, "Processing", "Unavailable for this session");
+            if let Some(reason) = summary["scientific_path_unavailable_reason"].as_str() {
+                note(ui, reason);
+            }
+        }
+        note(
+            ui,
+            "Unselected detector and picker thresholds. Historical sample clock. Clock accuracy unknown.",
+        );
+    });
+}
+
+fn historical_response_status(ui: &mut Ui, status: &serde_json::Value) {
+    let Some(components) = status["components"].as_object() else {
+        return;
+    };
+    egui::CollapsingHeader::new("Response correction by component")
+        .default_open(true)
+        .show(ui, |ui| {
+            if components.is_empty() {
+                note(ui, "No component reached response correction.");
+            }
+            for (channel, component) in components {
+                if let Some((corrected, withheld)) = component["corrected_windows"]
+                    .as_u64()
+                    .zip(component["withheld_windows"].as_u64())
+                {
+                    field(
+                        ui,
+                        channel,
+                        &format!("{corrected} corrected / {withheld} withheld"),
+                    );
+                }
+                if let Some(reasons) = component["reasons"].as_array() {
+                    for reason in reasons {
+                        if let Some((windows, label)) = reason["windows"]
+                            .as_u64()
+                            .zip(historical_response_reason(&reason["native_reason"]))
+                        {
+                            note(ui, &format!("{label} · {windows} windows"));
+                        }
+                    }
+                }
+                if let Some(windows) = component["omitted_reason_windows"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                {
+                    field(ui, "Refusal detail omitted", &format!("{windows} windows"));
+                }
+            }
+            if let Some(windows) = status["omitted_component_windows"]
+                .as_u64()
+                .filter(|n| *n > 0)
+            {
+                field(
+                    ui,
+                    "Component detail omitted",
+                    &format!("{windows} windows"),
+                );
+            }
+            note(
+                ui,
+                "Response-stage counts. Waveforms shows the original raw counts.",
+            );
+        });
+}
+
+fn historical_response_reason(reason: &serde_json::Value) -> Option<String> {
+    let code = reason["reason"].as_str()?;
+    let (code, details) = if code == "bounded_full_response_rejected" {
+        let detail = &reason["detail"];
+        (detail["rejection"].as_str().unwrap_or(code), detail)
+    } else {
+        (code, reason)
+    };
+    if code == "no_registered_candidate" {
+        return Some("No registered correction candidate passed".to_owned());
+    }
+    let mut label = code.replace('_', " ");
+    if let Some((zeros, poles)) = details["zero_count"]
+        .as_u64()
+        .zip(details["pole_count"].as_u64())
+    {
+        let origin = details["origin_zero_count"]
+            .as_u64()
+            .map_or_else(String::new, |count| format!(", {count} origin zeros"));
+        label = format!("{label} ({zeros} zeros, {poles} poles{origin})");
+    }
+    if let Some(stage) = details["stage_number"].as_u64() {
+        label = format!("Stage {stage} · {label}");
+    }
+    Some(label)
+}
+
 pub(crate) fn status_details(ui: &mut Ui, backend: &BackendView, projected: &Projected) {
     live_shadow(ui, projected, backend);
     if let Some(summary) = projected
         .session()
         .and_then(|session| session.get("scientific_run"))
-        && summary
-            .get("station_processing")
-            .and_then(serde_json::Value::as_str)
-            == Some("compensated_anchor_v5_development")
     {
-        section(ui, "Historical station processing");
-        theme::card(ui, |ui| {
-            field(ui, "Input profile", "Compensated development");
-            if summary
-                .get("scientific_path_available")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                field(ui, "Representation", "0.5–20 Hz; 50 Hz canonical Z/N/E");
-                for (label, key) in [
-                    ("Frames consumed", "frames_consumed"),
-                    ("Candidates", "candidates"),
-                    ("Picks", "picks"),
-                ] {
-                    if let Some(value) = summary.get(key).and_then(serde_json::Value::as_u64) {
-                        field(ui, label, &value.to_string());
-                    }
-                }
-            } else {
-                field(ui, "Processing", "Unavailable for this session");
-                if let Some(reason) = summary
-                    .get("scientific_path_unavailable_reason")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    note(ui, reason);
-                }
-            }
-            note(
-                ui,
-                "Unselected detector/picker thresholds. Admission covers only the declared development inputs. Historical availability; clock accuracy unknown.",
-            );
-        });
+        historical_station_processing(ui, summary);
     }
     let undrawn = projected.undrawn().len();
     if undrawn > 0 {

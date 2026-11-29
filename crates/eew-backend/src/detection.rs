@@ -53,6 +53,8 @@ use crate::{
     scenario::ScheduledProduct,
 };
 
+mod response_status;
+
 #[cfg(test)]
 mod magnitude_natural_tests;
 
@@ -80,6 +82,8 @@ pub struct DetectionRunSummary {
     /// Actual explicit input selection; absent on the unchanged legacy summary.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub station_processing: Option<HistoricalStationProcessing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_correction_status: Option<response_status::ResponseStatus>,
     /// Frames actually offered to StationProcessor, including unavailable ones.
     /// Pipeline emissions can include a final frame not returned by the runner.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -199,6 +203,7 @@ impl DetectionRun {
                 station_motion: motion_summary,
                 schema_version: summary_schema(context.station_processing),
                 station_processing: context.station_processing,
+                response_correction_status: None,
                 frames_consumed: context.station_processing.map(|_| 0),
                 runner_identity: eew_core::COVERAGE_WATERMARK_REPLAY_IDENTITY,
                 scientific_path_available: false,
@@ -626,9 +631,15 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
     let session_start_nanos = session_origin.utc().unix_nanos();
     let replay = result.summary().clone();
     let frames_consumed = result.frames().len();
+    let mut response_correction_status = context
+        .station_processing
+        .map(|_| response_status::ResponseStatus::default());
     for frame in result.into_frames() {
         crate::preparation::checkpoint(cancelled)?;
         observe_frame(&frame);
+        if let Some(status) = &mut response_correction_status {
+            status.observe(&frame);
+        }
         if let Some(publisher) = motion.as_mut() {
             scheduled.extend_products(publisher.observe(&frame)?, cancelled)?;
         }
@@ -719,6 +730,7 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
             station_motion: motion_summary,
             schema_version: summary_schema(context.station_processing),
             station_processing: context.station_processing,
+            response_correction_status,
             frames_consumed: context
                 .station_processing
                 .map(|_| u64::try_from(frames_consumed).unwrap_or(u64::MAX)),

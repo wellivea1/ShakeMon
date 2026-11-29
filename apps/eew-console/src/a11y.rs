@@ -234,6 +234,91 @@ mod tests {
     use super::{HARNESS_SIZE, tree_of};
 
     #[test]
+    fn historical_response_profile_and_component_refusal_reach_operator_status() {
+        for (profile, source, observed, frames, corrected, expected, native_reason) in [
+            (
+                "compensated_anchor_v5_development",
+                "FDSN:CI_PDR__H_H_Z",
+                240_u64,
+                0_u64,
+                0_u64,
+                [
+                    "compensated development (/5)",
+                    "no registered correction candidate passed",
+                ],
+                serde_json::json!({
+                    "reason": "bounded_full_response_rejected",
+                    "detail": {"rejection":"no_registered_candidate"},
+                }),
+            ),
+            (
+                "nyquist_regularized_v6_development",
+                "FDSN:CI_LAF__H_H_Z",
+                241,
+                240,
+                241,
+                [
+                    "nyquist-regularized development (/6)",
+                    "241 corrected / 0 withheld",
+                ],
+                serde_json::Value::Null,
+            ),
+            (
+                "nyquist_regularized_v6_development",
+                "FDSN:CI_RPV__H_H_E",
+                240,
+                0,
+                0,
+                [
+                    "nyquist-regularized development (/6)",
+                    "stage 1 · unsupported root cardinality (2 zeros, 5 poles)",
+                ],
+                serde_json::json!({
+                    "reason":"unsupported_root_cardinality", "stage_number":1,
+                    "zero_count":2, "pole_count":5,
+                }),
+            ),
+        ] {
+            let withheld = observed - corrected;
+            let reasons = if native_reason.is_null() {
+                Vec::new()
+            } else {
+                vec![serde_json::json!({"native_reason": native_reason, "windows": withheld})]
+            };
+            let mut session = crate::projection::development_station_health_for_tests();
+            session.product_kind = eew_protocol::ProductKind::HistoricalSession;
+            session.payload_schema_version = eew_backend::HISTORICAL_SESSION_SCHEMA.to_owned();
+            session.payload = serde_json::json!({"scientific_run":{
+                "station_processing": profile,
+                "scientific_path_available": true,
+                "frames_consumed": observed,
+                "frames_available": frames,
+                "response_correction_status": {"components": {(source): {
+                    "corrected_windows": corrected, "withheld_windows": withheld, "reasons": reasons,
+                }}},
+            }});
+            let projected = crate::projection::Projected::from_envelopes(&[session]);
+            let text = readable(&tree_of(|ui| {
+                crate::panels::status_details(
+                    ui,
+                    &crate::client::BackendView::default(),
+                    &projected,
+                )
+            }));
+            for label in [
+                "historical sample clock",
+                "canonical frames available",
+                "original raw counts",
+                &source.to_ascii_lowercase(),
+                expected[0],
+                expected[1],
+            ] {
+                assert!(text.contains(label), "missing {label}: {text}");
+            }
+        }
+    }
+
+    #[test]
     fn development_station_health_and_clock_limits_reach_accessibility_tree() {
         let health = crate::projection::development_station_health_for_tests();
         let mut feed = eew_backend::FeedHealth::bundled();
