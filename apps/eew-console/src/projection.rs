@@ -1165,14 +1165,19 @@ impl Projected {
                         .map(|t| t.parent_product_id.as_str())
                         .collect::<std::collections::BTreeSet<_>>()
                         == current_parent_ids);
-            let site_matches = self.sites.iter().any(|s| {
-                s.payload.site_id.as_str() == p.site_id
-                    && s.payload.revision.get() == p.site_revision
-                    && s.payload.horizontal_uncertainty_metres
-                        == p.horizontal_coordinate_uncertainty_metres
-                    && (s.payload.active
-                        || p.state == eew_products::site_motion::ReferenceState::SiteInactive)
-            });
+            let site_point = self
+                .sites
+                .iter()
+                .map(|s| &s.payload)
+                .find(|s| {
+                    s.site_id.as_str() == p.site_id
+                        && s.revision.get() == p.site_revision
+                        && s.horizontal_uncertainty_metres
+                            == p.horizontal_coordinate_uncertainty_metres
+                        && (s.active
+                            || p.state == eew_products::site_motion::ReferenceState::SiteInactive)
+                })
+                .and_then(|s| GeoPoint::new(s.latitude_degrees, s.longitude_degrees, 0.0).ok());
             let parents_match = p.tracks.iter().all(|t| {
                 let Some(e) = by_id.get(t.parent_product_id.as_str()) else {
                     return false;
@@ -1213,8 +1218,17 @@ impl Projected {
                             && self.ledger.iter().any(|l| {
                                 l.product_id == e.product_id && l.drawn && !l.decode_failed
                             })))
+                    && match &t.result {
+                        PointResult::SourceMmi { cell } => site_point
+                            .as_ref()
+                            .and_then(|point| self.source_mmi_at_site(t, point))
+                            .is_some_and(|expected| {
+                                eew_products::source_intensity::matches_conversion(cell, &expected)
+                            }),
+                        _ => true,
+                    }
             });
-            if site_matches && parents_match && set_matches {
+            if site_point.is_some() && parents_match && set_matches {
                 self.site_motion.push(reference);
             } else {
                 self.undecodable.push(EnvelopeKind::SiteImpact);
@@ -1230,6 +1244,31 @@ impl Projected {
         }
         self.site_motion
             .sort_by(|a, b| a.product_id.cmp(&b.product_id));
+    }
+
+    fn source_mmi_at_site(
+        &self,
+        track: &eew_products::site_motion::MotionTrack,
+        point: &GeoPoint,
+    ) -> Option<eew_products::source_intensity::IntensityCell> {
+        let field = self.source_intensities.iter().find(|field| {
+            field.product_id.as_str() == track.parent_product_id
+                && field.revision.get() == track.parent_revision
+        })?;
+        let prediction = &field.payload.input_prediction;
+        let motion = eew_source::ground_motion::predict_point(
+            &prediction.config,
+            &prediction.source,
+            point,
+            prediction.measure,
+        )
+        .ok()?;
+        eew_products::source_intensity::convert_point_cell(
+            &prediction.source,
+            prediction.measure,
+            &motion,
+        )
+        .ok()
     }
 
     fn bind_motion_envelopes(&mut self, envelopes: &[ProductEnvelope]) {
@@ -4433,6 +4472,46 @@ mod tests {
                 .site_motion_for(&site.site_id, site.revision)
                 .len(),
             1
+        );
+        let mut at_cell_centre = p.clone();
+        let track = at_cell_centre
+            .tracks
+            .iter_mut()
+            .find(|t| matches!(t.result, PointResult::SourceMmi { .. }))
+            .ok_or("source MMI track")?;
+        let grid = projected
+            .source_intensities()
+            .iter()
+            .find(|field| field.product_id.as_str() == track.parent_product_id)
+            .ok_or("original MMI field")?;
+        let geometry = &grid.payload.input_prediction.config.grid;
+        let (row, col) = geometry
+            .cell_containing(point.latitude_deg(), point.longitude_deg())
+            .ok_or("containing MMI cell")?;
+        let index = usize::try_from(row * geometry.columns() + col)?;
+        let grid_cell = grid.payload.cells.get(index).ok_or("grid MMI")?;
+        let PointResult::SourceMmi { cell: exact } = &track.result else {
+            return Err("expected exact MMI".into());
+        };
+        assert!(
+            (grid_cell.estimate.as_ref().ok_or("grid estimate")?.value
+                - exact.estimate.as_ref().ok_or("exact estimate")?.value)
+                .abs()
+                > 0.1,
+            "the test site must be off centre"
+        );
+        track.result = PointResult::SourceMmi {
+            cell: grid_cell.clone(),
+        };
+        at_cell_centre.validate()?;
+        let mut mismatched_location = parents.clone();
+        mismatched_location.last_mut().ok_or("reference")?.payload =
+            serde_json::to_value(&at_cell_centre)?;
+        assert!(
+            Projected::from_envelopes(&mismatched_location)
+                .site_motion_for(&site.site_id, site.revision)
+                .is_empty(),
+            "a valid cell-centre MMI from the original field is not the saved-site MMI"
         );
         for (pointer, value) in [
             ("/site_revision", serde_json::json!(99)),
