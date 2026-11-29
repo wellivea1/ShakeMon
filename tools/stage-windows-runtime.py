@@ -10,6 +10,7 @@ import struct
 import sys
 import tempfile
 from pathlib import Path
+from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 TARGET = "x86_64-pc-windows-msvc"
@@ -22,6 +23,8 @@ DEVELOPER_FILES = {"Install-ShakeMon.ps1", "START-HERE.txt"}
 DEVELOPER_LAUNCHER = "Start-ShakeMon.ps1"
 MAXIMUM_ARCHIVE_BYTES = 512 * 1024**2
 MAXIMUM_JSON_BYTES = 1024**2
+MAXIMUM_STATIONXML_BYTES = 16 * 1024**2
+STATIONXML = {"s": "http://www.fdsn.org/xml/station/1"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -57,6 +60,53 @@ def read_inventory(rows, name):
             f"invalid inventory row for {row[name]}",
         )
     return inventory
+
+
+def verify_region_geography(archive, metadata_path, region):
+    region_id = region["id"]
+    extent = region["extent"]
+    require(
+        isinstance(extent, list) and len(extent) == 4
+        and all(type(value) in (int, float) for value in extent),
+        f"invalid region extent in {region_id}",
+    )
+    west, south, east, north = extent
+    require(
+        -180 <= west < east <= 180 and -90 <= south < north <= 90,
+        f"invalid region extent in {region_id}",
+    )
+
+    info = archive.getinfo(metadata_path)
+    require(info.file_size <= MAXIMUM_STATIONXML_BYTES, f"oversized StationXML in {region_id}")
+    with archive.open(info) as source:
+        stations = ElementTree.parse(source).findall("s:Network[@code='XF']/s:Station", STATIONXML)
+    metadata_stations = {node.attrib["code"]: node for node in stations}
+    require(
+        len(metadata_stations) == len(stations) == len(region["stations"]),
+        f"catalog station roster differs from StationXML in {region_id}",
+    )
+    for station in region["stations"]:
+        station_id = station["id"]
+        lat, lon = station["lat"], station["lon"]
+        require(
+            type(lat) in (int, float) and type(lon) in (int, float)
+            and south <= lat <= north and west <= lon <= east,
+            f"{station_id} is outside the region extent in {region_id}",
+        )
+        node = metadata_stations.get(station_id.split(".")[1])
+        require(node is not None, f"{station_id} missing from StationXML in {region_id}")
+        channels = node.findall("s:Channel[@locationCode='00']", STATIONXML)
+        require(
+            sorted(channel.attrib["code"] for channel in channels) == sorted(station["channels"]),
+            f"{station_id} channels differ from StationXML in {region_id}",
+        )
+        for geometry in [node, *channels]:
+            latitude = float(geometry.findtext("s:Latitude", namespaces=STATIONXML))
+            longitude = float(geometry.findtext("s:Longitude", namespaces=STATIONXML))
+            require(
+                (latitude, longitude) == (lat, lon),
+                f"{station_id} position differs from StationXML in {region_id}",
+            )
 
 
 def verify_regions(archive, members):
@@ -134,6 +184,7 @@ def verify_regions(archive, members):
                 f"replay reference does not match the package manifest for {path}",
             )
             allowed.add(path)
+        verify_region_geography(archive, f"payload/{directory}/stations.xml", region)
         allowed.add(descriptor_path)
     return allowed
 
@@ -293,7 +344,7 @@ def main():
     args = parser.parse_args()
     try:
         receipt = stage(args.archive, args.archive_sha256, args.manifest_sha256, args.output)
-    except (BadZipFile, KeyError, OSError, TypeError, ValueError) as error:
+    except (BadZipFile, ElementTree.ParseError, KeyError, OSError, TypeError, ValueError) as error:
         print(f"Windows runtime staging refused: {error}", file=sys.stderr)
         return 1
     print(json_bytes(receipt).decode("utf-8").rstrip())

@@ -42,8 +42,10 @@ python tools/stage-windows-runtime.py VERIFIED_ZIP FRESH_STAGE `
 The stage's `payload` directory supplies the paired x64 binaries, licenses,
 notices, original build provenance and both authored offline packs to the MSI
 authoring step. Resolve names relative to that directory using
-`payload/package-manifest.json`. The separate `stage-receipt.json` binds this
-inventory to the original rehearsal ZIP and manifest. The developer setup and
+`payload/package-manifest.json`. Staging checks that the viewport contains every
+listed station and that each position matches the bundled StationXML for all
+three channels. The separate `stage-receipt.json` binds this inventory to the
+original rehearsal ZIP and manifest. The developer setup and
 launcher scripts are excluded from the payload. The native launcher, WiX
 bundle, publisher signing and clean-user installation checks remain pending.
 
