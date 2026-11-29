@@ -1841,6 +1841,16 @@ fn declared_triplet_keeps_auxiliary_channels_out_of_the_motion_owner() -> Result
 #[test]
 fn declared_triplet_withdraws_current_motion_only_for_a_forward_selected_epoch_refusal()
 -> Result<(), Box<dyn Error>> {
+    check_selected_epoch_refusal(75)
+}
+
+#[test]
+fn declared_triplet_withdraws_current_motion_at_an_explicit_sequence_reset_refusal()
+-> Result<(), Box<dyn Error>> {
+    check_selected_epoch_refusal(0)
+}
+
+fn check_selected_epoch_refusal(selected_refusal_sequence: u64) -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
     let root = temp.path();
     let mut descriptor = fixture(root, 24)?;
@@ -1874,10 +1884,19 @@ fn declared_triplet_withdraws_current_motion_only_for_a_forward_selected_epoch_r
         let record_end = u64::try_from(index / CHANNELS.len() + 1)? * 1_000_000_000;
         delivery["processing_clock"] = json!(clock(record_end + 10)?);
     }
+    let mut replayed = Vec::new();
+    if selected_refusal_sequence == 0 {
+        replayed.extend(deliveries.iter().rev().take(2).cloned());
+        for (index, delivery) in replayed.iter_mut().enumerate() {
+            delivery["processing_clock"] = json!(clock(24_000_000_076 + u64::try_from(index)?)?);
+        }
+    }
     let mut refusals = Vec::new();
-    for (seconds, channel, sequence, metadata_index) in
-        [(24, "HNZ", 73, 0), (22, "HHN", 74, 1), (24, "HHN", 75, 1)]
-    {
+    for (seconds, channel, sequence, metadata_index, cut_offset) in [
+        (24, "HNZ", 73, 0, 73),
+        (22, "HHN", 74, 1, 74),
+        (24, "HHN", selected_refusal_sequence, 1, 75),
+    ] {
         let original = capture(
             &storage,
             "a",
@@ -1886,7 +1905,7 @@ fn declared_triplet_withdraws_current_motion_only_for_a_forward_selected_epoch_r
             frame_at(station, channel, seconds, sequence, 0)?,
             "authored-recorded-series",
         )?;
-        let cut = clock(24_000_000_000 + sequence)?;
+        let cut = clock(24_000_000_000 + cut_offset)?;
         refusals.push((original.receipt().record_id.clone(), cut));
         deliveries.push(json!({
             "connection": "a",
@@ -1896,6 +1915,7 @@ fn declared_triplet_withdraws_current_motion_only_for_a_forward_selected_epoch_r
             "processing_clock": cut,
         }));
     }
+    deliveries.extend(replayed.iter().cloned());
     let mut continuation = station_deliveries(&storage, "a", station, 25..30, 0)?;
     for (index, delivery) in continuation.iter_mut().enumerate() {
         let record_end = 26 + u64::try_from(index / CHANNELS.len())?;
@@ -1954,6 +1974,40 @@ fn declared_triplet_withdraws_current_motion_only_for_a_forward_selected_epoch_r
         assert!(row["terminal_motion_products"].is_null(), "{row:#}");
     }
     let (cut_index, cut) = refused[2];
+    assert_eq!(cut["scope"], "declared_station_epoch_refused");
+    let expected_refusal =
+        format!("no StationXML epoch covers waveform FDSN:XF_{station}_00_H_H_N");
+    assert!(
+        cut["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(&expected_refusal))
+    );
+    if selected_refusal_sequence == 0 {
+        let reoffers: Vec<_> = retained[cut_index + 1..]
+            .iter()
+            .filter(|row| row["record_type"] == "delivery")
+            .take(replayed.len())
+            .collect();
+        assert_eq!(reoffers.len(), 2);
+        assert_eq!(result["transport_overlaps_withheld"], 2);
+        assert_eq!(
+            reoffers[0]["sequence"],
+            json!({"kind":"duplicate","sequence":72})
+        );
+        assert_eq!(
+            reoffers[1]["sequence"],
+            json!({"kind":"reordered","highest_seen":72,"current":71})
+        );
+        for (row, original) in reoffers.into_iter().zip(&replayed) {
+            assert_eq!(
+                row["capture"]["manifest_sha256"],
+                original["manifest_sha256"]
+            );
+            assert_eq!(row["processing_clock"], original["processing_clock"]);
+            assert_eq!(row["transport_overlap_withheld"], true);
+            assert!(row["products"].is_null());
+        }
+    }
     let prior = retained[..cut_index]
         .iter()
         .flat_map(|row| row["products"].as_array().into_iter().flatten())

@@ -640,11 +640,17 @@ impl RecordedHost {
                     let source = WaveformSourceIdentity::from_fdsn_source_id(canonical_source)?;
                     let station = SeedLinkStationKey::new(source.network(), source.station())?;
                     let sequence = verified.record().metadata().identity().sequence().get();
-                    if connection
-                        .resume()
-                        .cursor(&station)
-                        .is_none_or(|last| sequence > last)
-                    {
+                    if connection.resume().cursor(&station).is_none_or(|last| {
+                        !matches!(
+                            SequenceDisposition::following(
+                                connection.session().protocol(),
+                                last,
+                                sequence,
+                            ),
+                            SequenceDisposition::Duplicate { .. }
+                                | SequenceDisposition::Reordered { .. }
+                        )
+                    }) {
                         let clock = ManualClock::new(
                             delivery.processing_clock.utc,
                             delivery.processing_clock.monotonic,
