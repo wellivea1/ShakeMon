@@ -6,6 +6,9 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use super::*;
 
+#[path = "regional_scale_cold.rs"]
+mod cold;
+
 const OWNERS: [&str; 10] = [
     "REG01", "REG02", "REG03", "REG07", "REG08", "REG04", "REG05", "REG06", "REG09", "REG10",
 ];
@@ -37,11 +40,11 @@ async fn send_round(
     peer: &mut TcpStream,
     owners: &[&str],
     second: u8,
-    affected: bool,
+    sequence_start: u64,
 ) -> Result<(), Box<dyn Error>> {
     for station in owners {
         for (index, channel) in CHANNELS.iter().enumerate() {
-            let sequence = first_sequence(second, affected) + u64::try_from(index)?;
+            let sequence = sequence_start + u64::try_from(index)?;
             peer.write_all(&frame(station, channel, second, sequence, 0)?)
                 .await?;
         }
@@ -199,29 +202,17 @@ fn verify_route(
     Ok(deliveries.len())
 }
 
-#[tokio::test]
-#[ignore = "explicit paced ten-station localhost capture and route recovery"]
-#[expect(
-    clippy::print_stdout,
-    reason = "the opt-in control prints scoped engineering evidence"
-)]
-async fn authored_ten_station_runtime_sustains_a_healthy_route_through_reconnect()
--> Result<(), Box<dyn Error>> {
-    let root = TempDir::new()?;
-    let listener_a = TcpListener::bind("127.0.0.1:0").await?;
-    let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+fn ten_station_descriptor(
+    root: &Path,
+    a_port: u16,
+    b_port: u16,
+) -> Result<PathBuf, Box<dyn Error>> {
     let xml = regional_fixture::metadata_for_stations(
         "2000",
         "Authored ten-station route recovery",
         OWNERS.map(|owner| (owner, (34.0, -118.0))),
     );
-    let path = pooled_descriptor(
-        root.path(),
-        listener_a.local_addr()?.port(),
-        listener_b.local_addr()?.port(),
-        &OWNERS,
-        &xml,
-    )?;
+    let path = pooled_descriptor(root, a_port, b_port, &OWNERS, &xml)?;
     for (old, new) in [
         ("max_records = 18", "max_records = 390"),
         ("max_file_count = 64", "max_file_count = 1024"),
@@ -245,6 +236,25 @@ async fn authored_ten_station_runtime_sustains_a_healthy_route_through_reconnect
         "triplets": OWNERS.map(|station| ["Z", "N", "E"].map(|axis| format!("FDSN:XF_{station}_00_H_H_{axis}"))),
     });
     fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    Ok(path)
+}
+
+#[tokio::test]
+#[ignore = "explicit paced ten-station localhost capture and route recovery"]
+#[expect(
+    clippy::print_stdout,
+    reason = "the opt-in control prints scoped engineering evidence"
+)]
+async fn authored_ten_station_runtime_sustains_a_healthy_route_through_reconnect()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener_a = TcpListener::bind("127.0.0.1:0").await?;
+    let listener_b = TcpListener::bind("127.0.0.1:0").await?;
+    let path = ten_station_descriptor(
+        root.path(),
+        listener_a.local_addr()?.port(),
+        listener_b.local_addr()?.port(),
+    )?;
     let journal = root.path().join("runs/a/regional.jsonl");
     let (monitor, ready) = eewd::development_regional::StationViewRequest::monitor();
     let (stop, stopped) = watch::channel(false);
@@ -311,16 +321,16 @@ async fn authored_ten_station_runtime_sustains_a_healthy_route_through_reconnect
                                 && row["capture_event"]["category"] == "clean_eof"
                         })
                         .await?;
-                        send_round(&mut b, right, second, false).await
+                        send_round(&mut b, right, second, first_sequence(second, false)).await
                     },
                 )?;
                 a = fresh_a;
             } else if outage(second) {
-                send_round(&mut b, right, second, false).await?;
+                send_round(&mut b, right, second, first_sequence(second, false)).await?;
             } else {
                 tokio::try_join!(
-                    send_round(&mut a, left, second, true),
-                    send_round(&mut b, right, second, false)
+                    send_round(&mut a, left, second, first_sequence(second, true)),
+                    send_round(&mut b, right, second, first_sequence(second, false))
                 )?;
             }
             sent += PER_ROUTE * 3 * if outage(second) { 1 } else { 2 };
