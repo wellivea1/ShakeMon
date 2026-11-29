@@ -92,13 +92,8 @@ pub(crate) fn show(
             )
             .show(ui, |ui| {
                 source.show(ui);
-                if let Some(id) = source.linked_fields(ui, &fields) {
-                    selected = Some(field_ui::Selection::from_event(
-                        projected,
-                        &id,
-                        source.id,
-                        source.revision,
-                    ));
+                if let Some(field) = source.linked_fields(ui, projected, &fields) {
+                    selected = Some(field);
                 }
             });
         }
@@ -269,7 +264,12 @@ impl SourceDetails<'_> {
         }
     }
 
-    fn linked_fields(&self, ui: &mut Ui, fields: &[NativeField<'_>]) -> Option<String> {
+    fn linked_fields(
+        &self,
+        ui: &mut Ui,
+        projected: &Projected,
+        fields: &[NativeField<'_>],
+    ) -> Option<field_ui::Selection> {
         section(ui, "Linked arrivals and shaking");
         let revision_id = format!("{}:{}", self.id, self.revision);
         let linked = fields.iter().copied().filter(|field| {
@@ -287,8 +287,19 @@ impl SourceDetails<'_> {
                 != 1
             {
                 note(ui, &format!("{caption} · field identity is ambiguous"));
-            } else if ui.button(format!("Inspect {caption}")).clicked() {
-                selected = Some(field.id().to_owned());
+                continue;
+            }
+            let Some(binding) =
+                field_ui::Selection::from_event(projected, field.id(), self.id, self.revision)
+            else {
+                note(
+                    ui,
+                    &format!("{caption} · original field identity unavailable"),
+                );
+                continue;
+            };
+            if ui.button(format!("Inspect {caption}")).clicked() {
+                selected = Some(binding);
             }
         }
         if !found {

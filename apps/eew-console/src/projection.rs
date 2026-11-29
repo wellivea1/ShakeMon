@@ -77,6 +77,8 @@ pub struct HeldProduct {
     pub decode_failed: bool,
     /// Local display withholding; never changes the backend's lifecycle/body.
     pub display_withheld_reason: Option<String>,
+    /// Display ID of a decoded field, which can differ from its envelope ID.
+    field_id: Option<String>,
 }
 
 impl HeldProduct {
@@ -94,6 +96,12 @@ impl HeldProduct {
             drawn,
             decode_failed,
             display_withheld_reason: None,
+            field_id: match envelope.product_kind {
+                EnvelopeKind::ArrivalField | EnvelopeKind::GroundMotionGrid if drawn => {
+                    envelope.payload["product_id"].as_str().map(str::to_owned)
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -1492,12 +1500,19 @@ impl Projected {
             .collect()
     }
 
-    pub(crate) fn current_product_revision(&self, id: &str) -> Option<Revision> {
-        self.ledger
-            .iter()
-            .filter(|row| row.product_id.as_str() == id && row.lifecycle.is_current())
-            .map(|row| row.revision)
-            .max()
+    pub(crate) fn current_field_origin(&self, id: &str) -> Option<(&OpaqueId, Revision)> {
+        let mut origins = self.ledger.iter().filter(|row| {
+            row.field_id.as_deref() == Some(id)
+                && row.lifecycle.is_current()
+                && row.drawn
+                && !row.decode_failed
+                && row.display_withheld_reason.is_none()
+        });
+        let origin = origins.next()?;
+        origins
+            .next()
+            .is_none()
+            .then_some((&origin.product_id, origin.revision))
     }
 
     /// Products the producer withdrew, with the reason it gave.

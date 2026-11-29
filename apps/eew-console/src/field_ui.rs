@@ -14,7 +14,7 @@ use eew_products::{
     source_intensity::SourceIntensityField,
     source_prediction::SourcePredictionField,
 };
-use eew_protocol::Revision;
+use eew_protocol::{OpaqueId, Revision};
 use eew_viz::{
     camera::{DisplayTransform, MapCameraState},
     format,
@@ -113,7 +113,8 @@ pub(crate) struct Selection {
 struct EventField {
     source_id: String,
     source_revision: u32,
-    field_revision: Option<Revision>,
+    field_origin: OpaqueId,
+    field_revision: Revision,
 }
 
 impl Selection {
@@ -126,15 +127,17 @@ impl Selection {
         id: &str,
         source_id: &str,
         source_revision: u32,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        let (field_origin, field_revision) = projected.current_field_origin(id)?;
+        Some(Self {
             id: id.to_owned(),
             original: Some(EventField {
                 source_id: source_id.to_owned(),
                 source_revision,
-                field_revision: projected.current_product_revision(id),
+                field_origin: field_origin.clone(),
+                field_revision,
             }),
-        }
+        })
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -154,7 +157,8 @@ impl Selection {
         let field = matches.next()?;
         if let Some(original) = &self.original
             && (matches.next().is_some()
-                || original.field_revision != projected.current_product_revision(&self.id)
+                || projected.current_field_origin(&self.id)
+                    != Some((&original.field_origin, original.field_revision))
                 || !original.matches(projected, field))
         {
             return None;
@@ -320,11 +324,15 @@ fn unavailable(ui: &mut egui::Ui, projected: &Projected, selection: &Selection) 
             &format!("{}:{}", original.source_id, original.source_revision),
         );
     }
+    let origin = selection
+        .original
+        .as_ref()
+        .map_or(id, |original| original.field_origin.as_str());
     let reason = projected
         .current()
         .into_iter()
         .chain(projected.withdrawn())
-        .find(|p| p.product_id.as_str() == id)
+        .find(|p| p.product_id.as_str() == origin)
         .and_then(|p| {
             p.display_withheld_reason
                 .as_deref()

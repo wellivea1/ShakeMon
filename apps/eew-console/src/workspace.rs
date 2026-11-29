@@ -873,23 +873,17 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         let mut console = Console::new(&ctx, endpoint, false);
-        let mut envelopes = crate::projection::bundled_envelopes_for_tests(6_000_000_000);
-        // The current regional publisher requires the same product identity
-        // in the envelope and its body. Give this authored copy that identity.
+        let envelopes = crate::projection::bundled_envelopes_for_tests(6_000_000_000);
+        // The bundled legacy ray has different envelope and display identities.
         let original = envelopes
-            .iter_mut()
+            .iter()
             .find(|product| {
                 product.product_kind == eew_protocol::ProductKind::ArrivalField
                     && product.payload["source_revision_id"] == "event.demo.source:1"
                     && product.payload["phase"] == Phase::P.label()
             })
             .ok_or("authored P arrival envelope")?;
-        original.product_id = OpaqueId::new(
-            "arrival",
-            original.payload["product_id"]
-                .as_str()
-                .ok_or("authored field identity")?,
-        )?;
+        let origin = original.product_id.clone();
         console.projected = crate::projection::Projected::from_envelopes(&envelopes);
         let arrival = console
             .projected
@@ -900,6 +894,7 @@ mod tests {
             })
             .ok_or("authored P field")?;
         let field_id = arrival.product_id.clone();
+        assert_ne!(origin.as_str(), field_id);
         let point = arrival
             .grid
             .cell_center(arrival.grid.rows() / 2, arrival.grid.columns() / 2)?;
@@ -986,9 +981,41 @@ mod tests {
             assert!(!text.contains(old_inspector), "{text}");
         }
 
+        let reconnect = |console: &mut Console, products: &[eew_protocol::ProductEnvelope]| {
+            std::sync::Arc::make_mut(&mut console.backend).connection =
+                crate::client::Connection::Disconnected { since: now };
+            console.reconcile_workspace();
+            std::sync::Arc::make_mut(&mut console.backend).connection =
+                crate::client::Connection::Compatible;
+            console.projected = crate::projection::Projected::from_envelopes(products);
+            console.reconcile_workspace();
+        };
+        reconnect(&mut console, &envelopes);
+        assert!(readable(&mut console).contains("Original earliest / nominal / latest"));
+
+        let mut field_only = envelopes.clone();
+        let updated_ray = field_only
+            .iter_mut()
+            .find(|product| product.product_id == origin)
+            .ok_or("legacy ray envelope")?;
+        updated_ray.revision = updated_ray.revision.next().ok_or("field-only revision")?;
+        reconnect(&mut console, &field_only);
+        let text = readable(&mut console);
+        assert!(
+            text.contains("Open the current revision in Events"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Original earliest / nominal / latest"),
+            "{text}"
+        );
+        open_current_ray(&mut console)?;
+        console.field_pinned = Some(point);
+        assert!(readable(&mut console).contains("Original earliest / nominal / latest"));
+
         // The live publisher reuses a ray field ID on magnitude-only revisions
         // while advancing both the child envelope and its source parent.
-        let mut revised = envelopes.clone();
+        let mut revised = field_only;
         let source = revised
             .iter_mut()
             .find(|product| product.product_id.as_str() == "event.demo.source")
@@ -998,18 +1025,12 @@ mod tests {
         source.payload["supersedes_revision"] = serde_json::json!(1);
         let ray = revised
             .iter_mut()
-            .find(|product| product.product_id.as_str() == field_id)
+            .find(|product| product.product_id == origin)
             .ok_or("authored original field envelope")?;
         ray.revision = ray.revision.next().ok_or("next field revision")?;
         ray.payload["source_revision_id"] = serde_json::json!("event.demo.source:2");
 
-        std::sync::Arc::make_mut(&mut console.backend).connection =
-            crate::client::Connection::Disconnected { since: now };
-        console.reconcile_workspace();
-        std::sync::Arc::make_mut(&mut console.backend).connection =
-            crate::client::Connection::Compatible;
-        console.projected = crate::projection::Projected::from_envelopes(&revised);
-        console.reconcile_workspace();
+        reconnect(&mut console, &revised);
         let text = readable(&mut console);
         assert!(
             text.contains("Selected source revision event.demo.source:1"),
@@ -1046,9 +1067,20 @@ mod tests {
             "{text}"
         );
 
+        // The same producer can start an unrelated stream which reuses both
+        // IDs and revision numbers. The old event selection cannot reopen it.
+        std::sync::Arc::make_mut(&mut console.backend).stream_epoch =
+            Some("epoch.authored-replacement".into());
+        reconnect(&mut console, &revised);
+        assert!(console.selected_field.is_none());
+        assert!(console.field_pinned.is_none());
+        open_current_ray(&mut console)?;
+        console.field_pinned = Some(point);
+        assert!(readable(&mut console).contains("Original earliest / nominal / latest"));
+
         let withdrawn = revised
             .iter_mut()
-            .find(|product| product.product_id.as_str() == field_id)
+            .find(|product| product.product_id == origin)
             .ok_or("authored revised field envelope")?;
         withdrawn.lifecycle = Lifecycle::Cancelled;
         withdrawn.revision = withdrawn.revision.next().ok_or("withdrawal revision")?;
