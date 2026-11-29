@@ -106,6 +106,7 @@ impl<'a> NativeField<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
     id: String,
+    field_origin: Option<OpaqueId>,
     original: Option<EventField>,
 }
 
@@ -113,13 +114,24 @@ pub(crate) struct Selection {
 struct EventField {
     source_id: String,
     source_revision: u32,
-    field_origin: OpaqueId,
     field_revision: Revision,
 }
 
 impl Selection {
     pub(crate) fn product(id: String) -> Self {
-        Self { id, original: None }
+        Self {
+            id,
+            field_origin: None,
+            original: None,
+        }
+    }
+
+    fn from_map(id: &str, field_origin: &OpaqueId) -> Self {
+        Self {
+            id: id.to_owned(),
+            field_origin: Some(field_origin.clone()),
+            original: None,
+        }
     }
 
     pub(crate) fn from_event(
@@ -131,10 +143,10 @@ impl Selection {
         let (field_origin, field_revision) = projected.current_field_origin(id)?;
         Some(Self {
             id: id.to_owned(),
+            field_origin: Some(field_origin.clone()),
             original: Some(EventField {
                 source_id: source_id.to_owned(),
                 source_revision,
-                field_origin: field_origin.clone(),
                 field_revision,
             }),
         })
@@ -149,7 +161,7 @@ impl Selection {
         Some((&original.source_id, original.source_revision))
     }
 
-    fn resolve<'a>(&self, projected: &'a Projected) -> Option<NativeField<'a>> {
+    pub(crate) fn resolve<'a>(&self, projected: &'a Projected) -> Option<NativeField<'a>> {
         self.resolve_from(projected, &fields(projected))
     }
 
@@ -158,13 +170,20 @@ impl Selection {
         projected: &'a Projected,
         available: &[NativeField<'a>],
     ) -> Option<NativeField<'a>> {
+        let (origin, revision) = projected.current_field_origin(&self.id)?;
+        if self
+            .field_origin
+            .as_ref()
+            .is_some_and(|held| held != origin)
+        {
+            return None;
+        }
         let mut matches = available.iter().copied().filter(|f| f.id() == self.id);
         let field = matches.next()?;
-        if let Some(original) = &self.original
-            && (matches.next().is_some()
-                || projected.current_field_origin(&self.id)
-                    != Some((&original.field_origin, original.field_revision))
-                || !original.matches(projected, field))
+        if matches.next().is_some()
+            || self.original.as_ref().is_some_and(|original| {
+                revision != original.field_revision || !original.matches(projected, field)
+            })
         {
             return None;
         }
@@ -198,8 +217,8 @@ impl EventField {
     }
 }
 
-/// Ordinary picker selections follow the product identity. Events selects
-/// the original source and field revisions for inspection.
+/// Map selections follow the admitted envelope across compatible revisions.
+/// Events selects the exact source and field revisions for inspection.
 pub(crate) fn picker(
     ui: &mut egui::Ui,
     projected: &Projected,
@@ -231,16 +250,30 @@ pub(crate) fn picker(
                 *selected = None;
                 changed = true;
             }
-            for original in available {
-                if ui
-                    .selectable_label(
-                        resolved.is_some_and(|selected| selected.id() == original.id()),
-                        original.label(),
-                    )
-                    .clicked()
-                {
-                    *selected = Some(Selection::product(original.id().to_owned()));
-                    changed = true;
+            if available
+                .windows(2)
+                .any(|pair| pair[0].id() == pair[1].id())
+            {
+                note(
+                    ui,
+                    "Fields sharing a display ID are unavailable for inspection.",
+                );
+            }
+            for choices in available.chunk_by(|left, right| left.id() == right.id()) {
+                for original in choices {
+                    let response = ui.add_enabled(
+                        choices.len() == 1,
+                        egui::Button::selectable(
+                            resolved.is_some_and(|held| held.id() == original.id()),
+                            original.label(),
+                        ),
+                    );
+                    if response.clicked()
+                        && let Some((origin, _)) = projected.current_field_origin(original.id())
+                    {
+                        *selected = Some(Selection::from_map(original.id(), origin));
+                        changed = true;
+                    }
                 }
             }
         });
@@ -325,10 +358,7 @@ fn unavailable(ui: &mut egui::Ui, projected: &Projected, selection: &Selection) 
             &format!("{}:{}", original.source_id, original.source_revision),
         );
     }
-    let origin = selection
-        .original
-        .as_ref()
-        .map_or(id, |original| original.field_origin.as_str());
+    let origin = selection.field_origin.as_ref().map_or(id, OpaqueId::as_str);
     let reason = projected
         .current()
         .into_iter()
@@ -675,11 +705,15 @@ mod tests {
     };
 
     fn arrival(grid: &Grid, id: &str) -> ArrivalField {
+        arrival_for_phase(grid, id, Phase::P)
+    }
+
+    fn arrival_for_phase(grid: &Grid, id: &str, phase: Phase) -> ArrivalField {
         point_source_arrival_field(
             ArrivalFieldRequest {
                 product_id: id.to_owned(),
                 source_revision_id: "source:1".to_owned(),
-                phase: Phase::P,
+                phase,
                 origin_time_s: 0.0,
                 model: &VelocityModel::new("authored", 6.0, 3.5, 0.1).expect("model"),
                 grid,
@@ -718,6 +752,134 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    fn click_picker_option(projected: &Projected, label: &str) -> Option<Selection> {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let mut selection = None;
+        let frame = |input, selection: &mut Option<Selection>| {
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_min_size(egui::vec2(900.0, 600.0));
+                    picker(ui, projected, selection);
+                });
+            })
+            .platform_output
+            .accesskit_update
+        };
+        let target = |tree: accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .into_iter()
+                .find_map(|(id, node)| (node.label() == Some(label)).then_some(id))
+        };
+        let click = |target| egui::RawInput {
+            events: vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                },
+            )],
+            ..Default::default()
+        };
+        let combo = (0..2)
+            .filter_map(|_| frame(egui::RawInput::default(), &mut selection))
+            .find_map(|tree| target(tree, "Native scientific field"))
+            .expect("native field combo box");
+        let opened = frame(click(combo), &mut selection);
+        let option = opened
+            .into_iter()
+            .chain((0..2).filter_map(|_| frame(egui::RawInput::default(), &mut selection)))
+            .find_map(|tree| target(tree, label))
+            .expect("native field menu option");
+        let _ = frame(click(option), &mut selection);
+        selection
+    }
+
+    #[test]
+    fn manual_field_picker_withholds_aliases_and_follows_the_chosen_envelope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_protocol::{Lifecycle, Operation, ProductKind, ProductStore, RevisionJournal};
+
+        let journal = RevisionJournal::new(
+            OpaqueId::new("test", "service.field-picker")?,
+            OpaqueId::new("test", "epoch.field-picker")?,
+            16,
+        )?;
+        let mut store = ProductStore::new(journal);
+        let project = |store: &ProductStore| {
+            Projected::from_envelopes(&store.products().into_iter().cloned().collect::<Vec<_>>())
+        };
+        let grid = Grid::new("original-p", 34.0, 36.0, -119.0, -117.0, 2, 2)?;
+        let other_grid = Grid::new("original-s", 34.0, 36.0, -119.0, -117.0, 2, 2)?;
+        let p = arrival(&grid, "shared-display-id");
+        let s = arrival_for_phase(&other_grid, &p.product_id, Phase::S);
+        let template = crate::projection::bundled_envelopes_for_tests(40_000_000_000).remove(0);
+        let envelope = |id, body: &ArrivalField| -> Result<_, Box<dyn std::error::Error>> {
+            let mut envelope = template.clone();
+            envelope.product_id = OpaqueId::new("test", id)?;
+            envelope.product_kind = ProductKind::ArrivalField;
+            envelope.payload_schema_version = ArrivalField::SCHEMA.to_owned();
+            envelope.payload = serde_json::to_value(body)?;
+            envelope.revision = Revision::FIRST;
+            envelope.lifecycle = Lifecycle::Active;
+            Ok(envelope)
+        };
+        let mut original = envelope("original.envelope.p", &p)?;
+        store.apply(Operation::Upsert, original.clone())?;
+        let first = project(&store);
+
+        original.revision = Revision::new(2)?;
+        original.payload["grid"]["grid_id"] = serde_json::json!("revised-p");
+        store.apply(Operation::Upsert, original.clone())?;
+        let revised = project(&store);
+
+        store.apply(Operation::Upsert, envelope("original.envelope.s", &s)?)?;
+        let ambiguous = project(&store);
+        assert_eq!(ambiguous.arrival_fields().len(), 2);
+        let attempted = click_picker_option(&ambiguous, &NativeField::Arrival(&s).label());
+        assert!(
+            attempted.is_none(),
+            "choosing S with a shared display ID can silently inspect P, got grid {:?}",
+            attempted
+                .as_ref()
+                .and_then(|selection| selection.resolve(&ambiguous))
+                .map(|field| field.grid().grid_id.as_str())
+        );
+
+        let selected = click_picker_option(&first, &NativeField::Arrival(&p).label())
+            .ok_or("explicit selection of the unambiguous P field")?;
+        assert_eq!(
+            selected
+                .resolve(&revised)
+                .map(|field| field.grid().grid_id.as_str()),
+            Some("revised-p")
+        );
+        assert!(selected.resolve(&ambiguous).is_none());
+        assert!(
+            Selection::product(p.product_id)
+                .resolve(&ambiguous)
+                .is_none()
+        );
+
+        original.revision = Revision::new(3)?;
+        original.lifecycle = Lifecycle::Cancelled;
+        original.status_reason = Some("Authored P origin withdrawn".to_owned());
+        store.apply(Operation::Cancel, original)?;
+        let remaining = project(&store);
+        assert!(selected.resolve(&remaining).is_none());
+        let selected = click_picker_option(&remaining, &NativeField::Arrival(&s).label())
+            .ok_or("explicit selection of the remaining S field")?;
+        assert_eq!(
+            selected
+                .resolve(&remaining)
+                .map(|field| field.grid().grid_id.as_str()),
+            Some("original-s")
+        );
+        Ok(())
     }
 
     #[test]
