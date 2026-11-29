@@ -433,7 +433,7 @@ impl BackendService {
             limits,
             sites,
             publication_clock,
-            DemoExtent::RegionalV2,
+            DemoExtent::default(),
         )
     }
 
@@ -637,6 +637,20 @@ impl BackendService {
                 capabilities
                     .product_schema_versions
                     .push(crate::live_station::monitor::SCHEMA.to_owned());
+            }
+            if self.regional_count_windows_configured() {
+                capabilities
+                    .product_schema_versions
+                    .push(crate::live_station::count_window::SCHEMA.to_owned());
+            }
+            if self
+                .live_station
+                .as_ref()
+                .is_some_and(|s| s.regional_decision.is_some())
+            {
+                capabilities
+                    .product_schema_versions
+                    .push(crate::site::policy::current::SCHEMA.to_owned());
             }
             if self
                 .live_station

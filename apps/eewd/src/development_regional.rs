@@ -44,7 +44,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use eew_backend::live_station::vertical_counts::CountAssembly;
 use eew_capture::{
     CaptureError, CaptureReceipt, CaptureStorage,
     verify_capture_directory_count_concurrent_with_progress, verify_manifest_file,
@@ -156,7 +155,7 @@ fn displacement_declaration(startup: eew_core::DisplacementStartup) -> Value {
 impl RegionalConfig {
     fn vertical_count_sources(
         &self,
-    ) -> Result<BTreeMap<SeedLinkStationKey, (&'static str, CountAssembly)>> {
+    ) -> Result<BTreeMap<SeedLinkStationKey, vertical_counts::ResolvedSource>> {
         self.verified_vertical_counts
             .as_ref()
             .map(|selection| selection.resolve(self.format))
@@ -1283,6 +1282,9 @@ impl StationWorker {
             let mut event = json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":self.observed_generation});
             if let Some(lane) = &mut self.vertical_counts {
                 event["qualified_vertical_counts"] = lane.reset(self.selected != previous);
+                if let Some(view) = &self.view {
+                    view.clear_count_window();
+                }
             }
             if self.working_retirement {
                 event["closed_progress_snapshot"] = json!(self.runtime.summaries());
@@ -1557,15 +1559,17 @@ impl StationWorker {
             if self.authority.failure().is_some() {
                 return Ok(());
             }
-            self.journal
-                .emit(json!({"record_type":"qualified_vertical_count_update",
+            let admitted =
+                self.journal
+                    .try_emit(json!({"record_type":"qualified_vertical_count_update",
                 "network":self.key.network(),"station":self.key.station(),
                 "connection":self.selected,"generation":self.observed_generation,
                 "capture_record_id":delivery.receipt.record_id,"canonical_source":lane.source,
-                "update":update,"warning_capability":false}));
-            if self.authority.failure().is_some() {
+                "update":update.journal,"warning_capability":false}));
+            if !admitted || self.authority.failure().is_some() {
                 return Ok(());
             }
+            self.publish_count_window(update.window, generation);
         }
         let update =
             self.runtime
@@ -1689,13 +1693,17 @@ impl StationWorker {
             if self.authority.failure().is_some() {
                 return Ok(());
             }
-            self.journal
-                .emit(json!({"record_type":"qualified_vertical_count_update",
+            let admitted = self.journal.try_emit(
+                json!({"record_type":"qualified_vertical_count_update",
                 "network":self.key.network(),"station":self.key.station(),
                 "connection":self.selected,"generation":generation,"finished":finish,
-                "canonical_source":lane.source,"update":update,"warning_capability":false}));
-            if self.authority.failure().is_some() {
+                "canonical_source":lane.source,"update":update.journal,"warning_capability":false}),
+            );
+            if !admitted || self.authority.failure().is_some() {
                 return Ok(());
+            }
+            if !finish {
+                self.publish_count_window(update.window, fenced);
             }
         }
         let updates = self.runtime.advance(self.clock.as_ref(), finish)?;
@@ -1801,6 +1809,19 @@ impl StationWorker {
         summary
     }
 
+    fn publish_count_window(&self, change: vertical_counts::WindowChange, generation: u64) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        match change {
+            vertical_counts::WindowChange::Unchanged => {}
+            vertical_counts::WindowChange::Withheld => view.clear_count_window(),
+            vertical_counts::WindowChange::Completed(window) => {
+                view.count_window(*window, &self.generation, generation);
+            }
+        }
+    }
+
     fn publish_station_view(
         &mut self,
         record: Option<&NormalizedWaveformRecord>,
@@ -1839,7 +1860,7 @@ async fn run_station(
     mut worker: StationWorker,
     mut receiver: mpsc::Receiver<StationMessage>,
     slots: Arc<Semaphore>,
-) -> Result<Value> {
+) -> Result<(Value, Option<station_view::Publisher>)> {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1892,7 +1913,7 @@ async fn run_station(
                 worker.authority.station_failure_category(),
                 true,
             );
-            return Ok(worker.summary());
+            return Ok((worker.summary(), worker.view));
         }
     }
 }
@@ -2166,8 +2187,8 @@ fn prepare(
         if let Some(triplet) = triplets.remove(&key) {
             triplet.check_subscription(&key, subscription.selectors(), config.format)?;
         }
-        if let Some((source, _)) = vertical_sources.remove(&key) {
-            vertical_counts::check_subscription(source, subscription.selectors())?;
+        if let Some(selection) = vertical_sources.remove(&key) {
+            vertical_counts::check_subscription(selection.source, subscription.selectors())?;
         }
     }
     ensure!(
@@ -3261,6 +3282,9 @@ pub async fn run_with_admission(
         header["verified_standbys"] = json!(config.verified_standbys);
         header["handover_policy"] = json!("verified_cold_standby_v2");
     }
+    let decision_ready = station_view
+        .as_mut()
+        .and_then(station_view::StationViewRequest::take_decision_ready);
     let regional_policy = if let Some(configuration) = observed_config {
         let root = run_directory.to_owned();
         let policy_clock = clock.clone();
@@ -3273,11 +3297,15 @@ pub async fn run_with_admission(
                     started_at,
                     policy_clock,
                     observed_policy_predecessor,
+                    decision_ready,
                 )
             })
             .await??,
         )
     } else {
+        if let Some(ready) = decision_ready {
+            ready.send(None).unwrap_or(());
+        }
         None
     };
     if let Some(wait) = config.verified_capture_handoff_wait_millis {
@@ -3384,27 +3412,32 @@ pub async fn run_with_admission(
         let view = if let Some(request) = &mut station_view
             && request.tracks(&key)
         {
-            Some(
-                request.attach(
-                    &key,
-                    ingress
-                        .get(&selected)
-                        .context("selected station ingress")?
-                        .connection
-                        .session(),
-                    (
-                        &selected,
-                        standby_route
-                            .as_ref()
-                            .map(|route| route.connection.as_str()),
-                    ),
-                    runtime
-                        .processing_summary(&key)
-                        .context("selected station processing")?
-                        .clone(),
-                    clock.now()?,
-                )?,
-            )
+            let observed = clock.now()?;
+            let view = request.attach(
+                &key,
+                ingress
+                    .get(&selected)
+                    .context("selected station ingress")?
+                    .connection
+                    .session(),
+                (
+                    &selected,
+                    standby_route
+                        .as_ref()
+                        .map(|route| route.connection.as_str()),
+                ),
+                runtime
+                    .processing_summary(&key)
+                    .context("selected station processing")?
+                    .clone(),
+                observed,
+            )?;
+            if request.fixed().is_none()
+                && let Some(selection) = vertical_sources.get(&key)
+            {
+                view.enable_count_lane(selection.source, observed);
+            }
+            Some(view)
         } else {
             None
         };
@@ -3481,7 +3514,7 @@ pub async fn run_with_admission(
         let activity = Arc::new(StationActivity::new());
         let count_lane = vertical_sources
             .get(&key)
-            .map(|&(source, assembly)| {
+            .map(|&selection| {
                 let closed = restored
                     .as_ref()
                     .and_then(|progress| progress.stations.get(&key))
@@ -3500,15 +3533,9 @@ pub async fn run_with_admission(
                     .transpose()?;
                 let verified_handoffs = grant_handoff
                     .as_ref()
-                    .is_some_and(|handoff| handoff.selects(source));
-                vertical_counts::Lane::new(
-                    source,
-                    producer.clone(),
-                    assembly,
-                    closed,
-                    verified_handoffs,
-                )
-                .map(Box::new)
+                    .is_some_and(|handoff| handoff.selects(selection.source));
+                vertical_counts::Lane::new(selection, producer.clone(), closed, verified_handoffs)
+                    .map(Box::new)
             })
             .transpose()?;
         let worker = StationWorker {
@@ -3611,10 +3638,14 @@ pub async fn run_with_admission(
     external_stop.abort();
     let shadow_finish = shadow.map(|shadow| tokio::spawn(shadow.finish()));
     let mut station_results = Vec::new();
+    let mut finished_station_views = Vec::new();
     let deadline = tokio::time::Instant::now() + DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT;
     for (key, mut worker, activity) in workers {
         match tokio::time::timeout_at(deadline, &mut worker).await {
-            Ok(Ok(Ok(summary))) => station_results.push(summary),
+            Ok(Ok(Ok((summary, view)))) => {
+                station_results.push(summary);
+                finished_station_views.extend(view);
+            }
             _ => {
                 worker.abort();
                 authority.fail("regional station drain outcome unknown");
@@ -3683,9 +3714,17 @@ pub async fn run_with_admission(
         None
     };
     let completed_at = clock.now().ok();
-    journal.seal(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
+    let terminal_admitted = journal.seal(json!({"record_type":"finalization", "completed_at":completed_at, "authority_failure":authority.failure(), "stations":station_results, "warning_capability":false}));
     drop(journal);
     let journal = finish_journal(writer, &authority, DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT).await;
+    // Stations can finish before the primary writer confirms its terminal record.
+    publish_final_journal_failure(
+        finished_station_views,
+        terminal_admitted,
+        journal.as_ref(),
+        &authority,
+        clock.as_ref(),
+    );
     let status = if authority.failure().is_some()
         || connection_results.iter().any(|c| !c["failure"].is_null())
     {
@@ -3841,6 +3880,43 @@ async fn finish_journal(
         _ => {
             authority.fail("regional journal drain outcome unknown");
             None
+        }
+    }
+}
+
+fn publish_final_journal_failure(
+    station_views: Vec<station_view::Publisher>,
+    terminal_admitted: bool,
+    journal: Option<&JournalSummary>,
+    authority: &Authority,
+    clock: &dyn Clock,
+) {
+    use eew_backend::live_station::view::{
+        REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
+        REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+    };
+
+    if station_views.is_empty()
+        || (terminal_admitted
+            && journal.is_some_and(|summary| {
+                summary.failure.is_none()
+                    && summary
+                        .segments
+                        .as_ref()
+                        .is_none_or(journal_segments::Summary::terminal_confirmed)
+            }))
+    {
+        return;
+    }
+    let category = match authority.station_failure_category() {
+        Some(category @ (REGIONAL_JOURNAL_BYTE_LIMIT | REGIONAL_JOURNAL_FREE_SPACE_RESERVE)) => {
+            category
+        }
+        _ => REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
+    };
+    if let Ok(observed) = clock.now() {
+        for view in station_views {
+            view.final_journal_failure(category, observed);
         }
     }
 }
@@ -4635,32 +4711,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn journal_bounds_reach_the_regional_station_cut_and_a_fresh_owner_clears_them() -> Result<()> {
-        use eew_backend::{
-            BackendService, LinkState,
-            live_station::{
-                DevelopmentStationProcessor, monitor,
-                view::{
-                    Health, REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
-                    SCHEMA,
-                },
-            },
-        };
-        use eew_core::ManualClock;
-        use eew_domain::{MonotonicTimestamp, ServerReceiptTimestamp, UtcTimestamp};
+    fn journal_status_fixture(
+        name: &str,
+        clock: Arc<eew_core::ManualClock>,
+    ) -> Result<(station_view::Publisher, eew_backend::BackendService)> {
+        use eew_backend::{BackendService, live_station::DevelopmentStationProcessor};
         use eew_ingest::{
             FrameLimits, SeedLinkEndpoint, SeedLinkProtocol, SeedLinkStationSubscription,
             SeedLinkTransportSecurity,
         };
-        use eew_protocol::{BackendMode, BuildIdentity, Limits, OpaqueId, ProtocolTimestamp};
+        use eew_protocol::{BuildIdentity, Limits, OpaqueId, ProtocolTimestamp};
 
-        let root = tempfile::tempdir()?;
-        let first = json!({"record_type":"authored_header"});
-        let event = json!({"record_type":"authored_diagnostic","words":"bounded work"});
-        let first_len = serde_json::to_vec(&first)?.len() + 1;
-        let event_len = serde_json::to_vec(&event)?.len() + 1;
-        let byte_limit = first_len + event_len - 1;
         let producer = ProducerIdentity {
             component: "fixture.pressure".to_owned(),
             build: BuildIdentity {
@@ -4687,6 +4748,86 @@ mod tests {
             Duration::from_secs(1),
             FrameLimits::default(),
         )?;
+        let (mut request, ready) = StationViewRequest::monitor();
+        let processing = DevelopmentStationProcessor::new(producer.clone())?
+            .summary()
+            .clone();
+        let publisher = request.attach(
+            &station,
+            &session,
+            ("route.a", None),
+            processing,
+            clock.now()?,
+        )?;
+        let mut service = BackendService::new_with_publication_clock(
+            &format!("fixture.{name}"),
+            &format!("epoch.{name}"),
+            producer,
+            ProtocolTimestamp::from_utc(clock.now()?.utc.utc()),
+            Limits {
+                maximum_message_bytes: 16_777_216,
+                maximum_snapshot_products: 256,
+                maximum_delta_changes: 256,
+                maximum_waveform_viewport_samples: 8192,
+                journal_capacity: 256,
+                maximum_monitored_sites: 32,
+            },
+            clock,
+        )?;
+        request.finish()?;
+        service.attach_development_regional_station_monitor(ready.blocking_recv()?)?;
+        Ok((publisher, service))
+    }
+
+    fn journal_status_monitor_health(
+        service: &mut eew_backend::BackendService,
+    ) -> Result<eew_backend::live_station::view::Health> {
+        use eew_backend::live_station::{
+            monitor,
+            view::{Health, SCHEMA},
+        };
+        use eew_protocol::BackendMode;
+
+        let cut = service.snapshot();
+        assert_eq!(cut.mode, BackendMode::LiveShadow);
+        let health = cut
+            .products
+            .iter()
+            .find(|p| p.payload_schema_version == SCHEMA)
+            .context("regional station health envelope")?;
+        let health: Health = serde_json::from_value(health.payload.clone())?;
+        let monitor = cut
+            .products
+            .iter()
+            .find(|product| product.payload_schema_version == monitor::SCHEMA)
+            .context("regional monitor health envelope")?;
+        let monitor: monitor::Monitor = serde_json::from_value(monitor.payload.clone())?;
+        assert_eq!(monitor.stations.len(), 1);
+        if health.finished {
+            assert!(monitor.stations[0].active_transport_session.is_none());
+        }
+        assert_eq!(
+            monitor.stations[0].health.failure_category,
+            health.failure_category
+        );
+        Ok(health)
+    }
+
+    #[test]
+    fn journal_bounds_reach_the_regional_station_cut_and_a_fresh_owner_clears_them() -> Result<()> {
+        use eew_backend::{
+            LinkState,
+            live_station::view::{
+                REGIONAL_JOURNAL_BYTE_LIMIT, REGIONAL_JOURNAL_FREE_SPACE_RESERVE,
+            },
+        };
+        use eew_core::ManualClock;
+        let root = tempfile::tempdir()?;
+        let first = json!({"record_type":"authored_header"});
+        let event = json!({"record_type":"authored_diagnostic","words":"bounded work"});
+        let first_len = serde_json::to_vec(&first)?.len() + 1;
+        let event_len = serde_json::to_vec(&event)?.len() + 1;
+        let byte_limit = first_len + event_len - 1;
         let utc = UtcTimestamp::from_unix_nanos(1_700_000_000_000_000_000)?;
         let clock = Arc::new(ManualClock::new(
             ServerReceiptTimestamp::new(utc),
@@ -4713,57 +4854,12 @@ mod tests {
         ] {
             let path = root.path().join(format!("{name}.jsonl"));
             let run = authority();
-            let (mut request, ready) = StationViewRequest::monitor();
-            let processing = DevelopmentStationProcessor::new(producer.clone())?
-                .summary()
-                .clone();
-            let mut publisher = request.attach(
-                &station,
-                &session,
-                ("route.a", None),
-                processing,
-                clock.now()?,
-            )?;
-            let mut service = BackendService::new_with_publication_clock(
-                &format!("fixture.{name}"),
-                &format!("epoch.{name}"),
-                producer.clone(),
-                ProtocolTimestamp::from_utc(utc),
-                Limits {
-                    maximum_message_bytes: 16_777_216,
-                    maximum_snapshot_products: 256,
-                    maximum_delta_changes: 256,
-                    maximum_waveform_viewport_samples: 8192,
-                    journal_capacity: 256,
-                    maximum_monitored_sites: 32,
-                },
-                clock.clone(),
-            )?;
-            request.finish()?;
-            service.attach_development_regional_station_monitor(ready.blocking_recv()?)?;
-            let read_health = |service: &mut BackendService| -> Result<Health> {
-                let cut = service.snapshot();
-                assert_eq!(cut.mode, BackendMode::LiveShadow);
-                let health = cut
-                    .products
-                    .iter()
-                    .find(|p| p.payload_schema_version == SCHEMA)
-                    .context("regional station health envelope")?;
-                let health: Health = serde_json::from_value(health.payload.clone())?;
-                let monitor = cut
-                    .products
-                    .iter()
-                    .find(|product| product.payload_schema_version == monitor::SCHEMA)
-                    .context("regional monitor health envelope")?;
-                let monitor: monitor::Monitor = serde_json::from_value(monitor.payload.clone())?;
-                assert_eq!(monitor.stations.len(), 1);
-                assert_eq!(
-                    monitor.stations[0].health.failure_category,
-                    health.failure_category
-                );
-                Ok(health)
-            };
-            assert!(read_health(&mut service)?.failure_category.is_none());
+            let (mut publisher, mut service) = journal_status_fixture(name, clock.clone())?;
+            assert!(
+                journal_status_monitor_health(&mut service)?
+                    .failure_category
+                    .is_none()
+            );
 
             let (journal, done) =
                 start_journal(&path, disk_reserve, byte_limit, run.clone(), None)?;
@@ -4803,7 +4899,7 @@ mod tests {
                 clock.now()?,
             );
             assert!(service.poll_development_live_station()?.is_some());
-            let health = read_health(&mut service)?;
+            let health = journal_status_monitor_health(&mut service)?;
             assert!(health.finished);
             assert_eq!(health.transport_link, LinkState::Lost);
             assert_eq!(
@@ -4813,6 +4909,87 @@ mod tests {
             assert!(!health.warning_capability);
             assert_eq!(health.known_loss_events, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_journal_refusal_reaches_finished_station_with_prefix_intact() -> Result<()> {
+        use eew_backend::{
+            LinkState, live_station::view::REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED,
+        };
+        use eew_core::ManualClock;
+
+        let root = tempfile::tempdir()?;
+        let run = authority();
+        let clock = Arc::new(ManualClock::new(
+            ServerReceiptTimestamp::new(UtcTimestamp::from_unix_nanos(1_700_000_000_000_000_000)?),
+            MonotonicTimestamp::from_nanos(10),
+        ));
+        let (mut publisher, mut service) = journal_status_fixture("terminal", clock.clone())?;
+        let directory = root.path().join("regional.journal");
+        let (journal, done) = journal_segments::start(
+            &directory,
+            0,
+            8 * 1024,
+            journal_segments::Encoding::Gzip,
+            None,
+            run.clone(),
+            None,
+        )?;
+        let terminal_path = directory.join("finalization.jsonl");
+        let existing_terminal = b"authored immutable name collision";
+        fs::write(&terminal_path, existing_terminal)?;
+        let original = json!({"record_type":"authored_header"});
+        assert!(journal.try_emit(original.clone()));
+
+        publisher.station(None, &[], None, None, true, clock.now()?);
+        assert!(service.poll_development_live_station()?.is_some());
+        let before = journal_status_monitor_health(&mut service)?;
+        assert!(before.finished);
+        assert_eq!(before.transport_link, LinkState::Lost);
+        assert!(before.failure_category.is_none());
+        assert!(run.failure().is_none());
+
+        let terminal_admitted = journal.seal(json!({"record_type":"finalization"}));
+        assert!(terminal_admitted);
+        drop(journal);
+        let result = done.blocking_recv()?;
+        assert_eq!(
+            run.failure().as_deref(),
+            Some("regional segmented journal terminal write failed")
+        );
+        assert!(result.failure.is_some());
+        assert_eq!(result.lines_written, 1);
+        let journal_state = serde_json::to_value(&result)?;
+        let segments = &journal_state["segments"];
+        assert_eq!(segments["confirmed_event_count"], 1);
+        assert_eq!(segments["discarded_queued_events"], 0);
+        assert_eq!(segments["terminal_confirmed"], false);
+        assert_eq!(segments["suffix_outcome_unknown"], true);
+        let receipt = &segments["completed_segments"][0];
+        let segment = fs::read(directory.join(receipt["file"].as_str().context("segment name")?))?;
+        assert_eq!(receipt["file_sha256"], hash(&segment));
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::MultiGzDecoder::new(segment.as_slice()),
+            &mut decoded,
+        )?;
+        let original_line = decoded.lines().next().context("confirmed journal row")?;
+        assert_eq!(serde_json::from_str::<Value>(original_line)?, original);
+        assert_eq!(fs::read(terminal_path)?.as_slice(), existing_terminal);
+
+        assert_eq!(journal_status_monitor_health(&mut service)?, before);
+        publish_final_journal_failure(
+            vec![publisher],
+            terminal_admitted,
+            Some(&result),
+            &run,
+            clock.as_ref(),
+        );
+        assert!(service.poll_development_live_station()?.is_some());
+        let mut expected = before;
+        expected.failure_category = Some(REGIONAL_JOURNAL_FINALIZATION_UNCONFIRMED.to_owned());
+        assert_eq!(journal_status_monitor_health(&mut service)?, expected);
         Ok(())
     }
 

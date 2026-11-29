@@ -225,8 +225,8 @@ fn compare_playback(reference: &Playback, actual: &Playback) -> Result<(), Box<d
 
 #[test]
 fn two_runs_of_the_bundled_scenario_agree() -> Result<(), Box<dyn Error>> {
-    let first = play_through(DemoExtent::RegionalV2)?;
-    let second = play_through(DemoExtent::RegionalV2)?;
+    let first = play_through(DemoExtent::default())?;
+    let second = play_through(DemoExtent::default())?;
     assert_eq!(
         first.fingerprints, second.fingerprints,
         "the bundled scenario is not deterministic between runs"

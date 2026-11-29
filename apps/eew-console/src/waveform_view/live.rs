@@ -7,7 +7,10 @@ use std::{
 
 use eew_backend::{
     FEED_HEALTH_SCHEMA, FeedHealth, LinkState, Representation, WaveformViewport,
-    live_station::view::{Channel, Health},
+    live_station::{
+        count_window::Lane,
+        view::{Channel, Health},
+    },
 };
 
 use eew_protocol::{LineageReference, Sha256Hex};
@@ -191,6 +194,46 @@ fn show_custody(
     }
 }
 
+fn show_count_window(ui: &mut egui::Ui, lane: &Lane, channel: &Channel, receiving: bool) {
+    egui::CollapsingHeader::new("Count detector").show(ui, |ui| {
+        let Some(frame) = lane
+            .last_completed
+            .as_ref()
+            .filter(|frame| receiving && frame.matches_channel(channel))
+        else {
+            ui.label("No current completed detector window");
+            return;
+        };
+        ui.strong("Last completed detector window");
+        ui.label(format!(
+            "Sample UTC {} to {} (exclusive)",
+            utc_label(frame.start_utc.unix_nanos()),
+            utc_label(frame.end_exclusive_utc.unix_nanos()),
+        ));
+        ui.label(format!(
+            "{} samples offered · {} warmup · {} opening tests",
+            frame.samples_offered, frame.warmup_samples, frame.opening_tests
+        ));
+        theme::stacked_field(
+            ui,
+            "Window capture record",
+            frame.capture_record_id.as_str(),
+        );
+        if frame.capture_record_id.as_str() != channel.capture_record_id {
+            theme::stacked_field(
+                ui,
+                "Latest channel intake record",
+                &channel.capture_record_id,
+            );
+        }
+        theme::stacked_field(
+            ui,
+            "Window metadata epoch",
+            &frame.metadata_epoch_sha256.to_hex(),
+        );
+    });
+}
+
 pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     ui.heading("Live waveforms");
     ui.label("Experimental station input · raw counts · host clock unqualified");
@@ -300,6 +343,9 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
     }
     if !backend.waveform_viewport_supported {
         ui.label(unsupported);
+    }
+    if let Some(lane) = console.projected.regional_count_lane(source) {
+        show_count_window(ui, lane, channel, remaining.is_some());
     }
     let Some((viewport, capture_parents)) = retained else {
         if backend.waveform_viewport_supported {

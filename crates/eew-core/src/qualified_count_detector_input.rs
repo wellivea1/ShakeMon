@@ -14,7 +14,7 @@ use std::{
 
 use eew_capture::CaptureReceipt;
 use eew_domain::{ContentHash, EndpointId, MonotonicTimestamp, ProviderId, UtcTimestamp};
-use eew_ingest::MiniSeedSamples;
+use eew_ingest::{MiniSeedSamples, TimingPrecisionBasis};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -82,6 +82,11 @@ const MAX_QUALIFIED_RECORD_SAMPLES: usize = 692;
 /// Explicit regional count scope for exact, capture-verified transport handoffs.
 pub const QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY: &str =
     "eew-core/qualified-count-detector-input/4";
+pub const QUALIFIED_COUNT_PASC_CORRECTION_INPUT_IDENTITY: &str =
+    "eew-core/qualified-count-detector-input/5";
+pub const QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_INPUT_IDENTITY: &str =
+    "eew-core/qualified-count-detector-input/6";
+pub const QUALIFIED_COUNT_PASC_SOURCE: &str = "FDSN:CI_PASC_00_H_H_Z";
 
 /// Versioned causal initialization; the registered zero-state path is retained.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -116,6 +121,8 @@ pub struct QualifiedCountDetectorInputConfig {
     development_profile97: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     verified_regional_handoffs: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pasc_correction_continuity: bool,
 }
 
 impl QualifiedCountDetectorInputConfig {
@@ -127,6 +134,7 @@ impl QualifiedCountDetectorInputConfig {
             initialization: QualifiedCountInitialization::ZeroState,
             development_profile97: false,
             verified_regional_handoffs: false,
+            pasc_correction_continuity: false,
             passband: CausalPassbandConfig::new(
                 QUALIFIED_COUNT_HIGH_PASS_HZ,
                 QUALIFIED_COUNT_LOW_PASS_HZ,
@@ -145,6 +153,7 @@ impl QualifiedCountDetectorInputConfig {
         self.initialization = initialization;
         if initialization.is_zero_state() {
             self.verified_regional_handoffs = false;
+            self.pasc_correction_continuity = false;
         }
         self
     }
@@ -167,9 +176,22 @@ impl QualifiedCountDetectorInputConfig {
         self
     }
 
+    /// Select the PASC development representation for adjacent +93/+94 µs records.
+    #[must_use]
+    pub const fn with_pasc_correction_continuity(mut self) -> Self {
+        self.initialization = QualifiedCountInitialization::FirstSampleAnchor;
+        self.development_profile97 = true;
+        self.pasc_correction_continuity = true;
+        self
+    }
+
     #[must_use]
     pub const fn pipeline_identity(self) -> &'static str {
-        if self.verified_regional_handoffs {
+        if self.pasc_correction_continuity && self.verified_regional_handoffs {
+            QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_INPUT_IDENTITY
+        } else if self.pasc_correction_continuity {
+            QUALIFIED_COUNT_PASC_CORRECTION_INPUT_IDENTITY
+        } else if self.verified_regional_handoffs {
             QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY
         } else if self.development_profile97 {
             QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
@@ -294,6 +316,21 @@ pub struct QualifiedCountSourceOwnership {
     pub sample_count: u32,
 }
 
+/// Original ownership and the signed, precision-checked PASC timestamp boundary.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PascCorrectionContinuity {
+    pub previous: QualifiedCountSourceOwnership,
+    pub current: QualifiedCountSourceOwnership,
+    pub previous_profile_id: String,
+    pub current_profile_id: String,
+    pub previous_end_utc: UtcTimestamp,
+    pub current_start_utc: UtcTimestamp,
+    pub previous_correction_nanos: i64,
+    pub current_correction_nanos: i64,
+    pub residual_nanos: i64,
+    pub allowed_nanos: u64,
+}
+
 /// Exact first raw sample used as the constant-prehistory assumption.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct QualifiedCountFirstSampleAnchor {
@@ -371,6 +408,8 @@ pub struct QualifiedCountDetectorInputFrameSummary {
     pub continuity: QualifiedCountContinuity,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_capture_handoff: Option<VerifiedCaptureHandoff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pasc_correction_continuity: Option<PascCorrectionContinuity>,
     pub availability: QualifiedCountAvailability,
     pub validity: Option<QualifiedCountValidity>,
     pub basis: Option<QualifiedCountInputBasis>,
@@ -498,7 +537,15 @@ struct StreamState {
     basis: StreamBasis,
     next_expected_utc: UtcTimestamp,
     last_verified_capture: Option<Arc<CaptureReceipt>>,
+    last_owner: Option<RecordOwner>,
     anchor: Option<QualifiedCountFirstSampleAnchor>,
+}
+
+#[derive(Clone, Debug)]
+struct RecordOwner {
+    slice: QualifiedCountSourceOwnership,
+    original_sample_count: usize,
+    applied_correction_nanos: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -511,6 +558,8 @@ struct QualifiedSlice {
     input_hash: String,
     observed_profile_id: String,
     source_ownership: QualifiedCountSourceOwnership,
+    original_sample_count: usize,
+    applied_correction_nanos: i64,
     verified_capture: Option<Arc<CaptureReceipt>>,
     output_start_utc: UtcTimestamp,
     output_end_exclusive_utc: UtcTimestamp,
@@ -527,6 +576,7 @@ struct PreparedFrame {
     output_hash: Option<String>,
     continuity: QualifiedCountContinuity,
     verified_capture_handoff: Option<VerifiedCaptureHandoff>,
+    pasc_correction_continuity: Option<PascCorrectionContinuity>,
     availability: QualifiedCountAvailability,
     validity: Option<QualifiedCountValidity>,
     basis: Option<QualifiedCountInputBasis>,
@@ -719,6 +769,15 @@ impl QualifiedCountDetectorInputAnalyzer {
         }
 
         let mut prepared = Vec::with_capacity(channel.slices().len());
+        let eligible_pasc = self.config.pasc_correction_continuity
+            && channel.canonical_source() == QUALIFIED_COUNT_PASC_SOURCE
+            && channel.continuous_processing_eligible()
+            && channel
+                .slices()
+                .iter()
+                .map(|slice| u64::from(slice.count()))
+                .sum::<u64>()
+                == u64::from(channel.covered_samples());
         for (slice_index, slice) in channel.slices().iter().enumerate() {
             let boundary_reasons = boundary_reasons(component, slice_index, slice.record());
             // This product emits one frame per retained raw slice, so an exact
@@ -757,6 +816,17 @@ impl QualifiedCountDetectorInputAnalyzer {
                 channel_health,
                 boundary_reasons,
                 handoff_proof_for_slice(component, slice_index, slice.record()),
+                if eligible_pasc {
+                    pasc_boundary_for_slice(
+                        component,
+                        channel_health,
+                        channel.slices(),
+                        slice_index,
+                    )
+                } else {
+                    None
+                },
+                eligible_pasc,
             )?);
         }
 
@@ -808,6 +878,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                     output_value_bits_sha256: prepared.output_hash,
                     continuity: prepared.continuity,
                     verified_capture_handoff: prepared.verified_capture_handoff,
+                    pasc_correction_continuity: prepared.pasc_correction_continuity,
                     availability: prepared.availability,
                     validity: prepared.validity,
                     basis: prepared.basis,
@@ -823,7 +894,9 @@ impl QualifiedCountDetectorInputAnalyzer {
                     lookahead_samples: QUALIFIED_COUNT_LOOKAHEAD_SAMPLES,
                     experimental: true,
                     warning_capability: false,
-                    qualification: if self.config.verified_regional_handoffs {
+                    qualification: if self.config.pasc_correction_continuity {
+                        "qualified digital-count PASC development with proven adjacent Blockette 1001 correction changes; experimental processing only; no physical amplitude or warning qualification"
+                    } else if self.config.verified_regional_handoffs {
                         "qualified digital-count regional development with exact verified capture handoffs; experimental processing only; no physical amplitude or warning qualification"
                     } else if self.config.development_profile97 {
                         "qualified digital-count development profile with +97 us header correction; experimental development only; no physical amplitude or warning qualification"
@@ -848,6 +921,8 @@ impl QualifiedCountDetectorInputAnalyzer {
         health: &ChannelWaveformHealthSummary,
         mut reasons: Vec<QualifiedCountResetReason>,
         verified_handoff: Option<&VerifiedCaptureHandoff>,
+        pasc_boundary: Option<&SampleContinuity>,
+        retain_pasc_owner: bool,
     ) -> Result<PreparedFrame, QualifiedCountDetectorInputError> {
         if slice.input.len() > self.config.max_samples_per_frame() {
             return Err(QualifiedCountDetectorInputError::SampleCapacityExceeded {
@@ -870,6 +945,7 @@ impl QualifiedCountDetectorInputAnalyzer {
             reasons.extend(basis_reset_reasons(previous, &slice.basis));
         }
         let mut matching_handoff = None;
+        let mut pasc_correction_continuity = None;
         if let Some(previous) = self.streams.get(&slice.key) {
             if self.config.verified_regional_handoffs
                 && previous.basis.session_id != slice.basis.session_id
@@ -882,7 +958,16 @@ impl QualifiedCountDetectorInputAnalyzer {
                 reasons
                     .retain(|reason| *reason != QualifiedCountResetReason::TransportSessionChanged);
             }
-            if previous.next_expected_utc != slice.output_start_utc {
+            if reasons == [QualifiedCountResetReason::QualifiedProfileChanged] {
+                pasc_correction_continuity = pasc_boundary
+                    .and_then(|boundary| prove_pasc_boundary(previous, &slice, boundary));
+                if pasc_correction_continuity.is_some() {
+                    reasons.clear();
+                }
+            }
+            if pasc_correction_continuity.is_none()
+                && previous.next_expected_utc != slice.output_start_utc
+            {
                 let previous_nanos = previous.next_expected_utc.unix_nanos();
                 let current_nanos = slice.output_start_utc.unix_nanos();
                 if current_nanos > previous_nanos {
@@ -941,6 +1026,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                     basis: slice.basis.clone(),
                     next_expected_utc: slice.output_start_utc,
                     last_verified_capture: None,
+                    last_owner: None,
                     anchor: if self.config.initialization.is_zero_state() {
                         None
                     } else {
@@ -963,6 +1049,9 @@ impl QualifiedCountDetectorInputAnalyzer {
         if verified_capture_handoff.is_some() {
             state.basis.session_id.clone_from(&slice.basis.session_id);
         }
+        if pasc_correction_continuity.is_some() {
+            state.basis.profile_id.clone_from(&slice.basis.profile_id);
+        }
         if state.filter.design() != design || state.basis != slice.basis {
             return Err(QualifiedCountDetectorInputError::WindowSummaryMismatch);
         }
@@ -981,6 +1070,11 @@ impl QualifiedCountDetectorInputAnalyzer {
         if self.config.verified_regional_handoffs {
             state.last_verified_capture = slice.verified_capture;
         }
+        state.last_owner = retain_pasc_owner.then(|| RecordOwner {
+            slice: slice.source_ownership.clone(),
+            original_sample_count: slice.original_sample_count,
+            applied_correction_nanos: slice.applied_correction_nanos,
+        });
         self.last_bases
             .insert(slice.key.clone(), slice.basis.clone());
         let required_warmup_samples = duration_samples(
@@ -1020,6 +1114,7 @@ impl QualifiedCountDetectorInputAnalyzer {
             output_hash: Some(output_hash),
             continuity,
             verified_capture_handoff,
+            pasc_correction_continuity,
             availability: QualifiedCountAvailability::Available,
             validity: Some(validity),
             basis: Some(slice.public_basis),
@@ -1079,6 +1174,7 @@ impl QualifiedCountDetectorInputAnalyzer {
                 QualifiedCountContinuity::FirstObserved
             },
             verified_capture_handoff: None,
+            pasc_correction_continuity: None,
             availability: QualifiedCountAvailability::Unavailable { reason },
             validity: None,
             basis: None,
@@ -1219,6 +1315,8 @@ fn qualify_slice(
         public_basis,
         observed_profile_id: profile_id,
         source_ownership: ownership,
+        original_sample_count: admitted.samples().len(),
+        applied_correction_nanos: admitted.applied_time_correction_nanos(),
         verified_capture: record.verified_seedlink_capture().cloned(),
         input_hash: count_input_hash(source),
         input,
@@ -1250,6 +1348,83 @@ fn stream_key(record: &crate::NormalizedWaveformRecord) -> StreamKey {
             .canonical()
             .to_owned(),
     }
+}
+
+fn pasc_boundary_for_slice<'a>(
+    component: &'a ComponentRecordSummary,
+    health: &'a ChannelWaveformHealthSummary,
+    slices: &[crate::ComponentSampleSlice],
+    index: usize,
+) -> Option<&'a SampleContinuity> {
+    if index == 0 {
+        return health.retained_sample_continuity.as_ref();
+    }
+    let previous = slices.get(index - 1)?.record().input_record_id();
+    let current = slices.get(index)?.record().input_record_id();
+    component
+        .processing
+        .within_window_boundaries
+        .iter()
+        .find(|boundary| {
+            boundary.previous_capture_record_id == previous
+                && boundary.current_capture_record_id == current
+                && !boundary.processing_reset_required
+        })
+        .map(|boundary| &boundary.sample_continuity)
+}
+
+fn prove_pasc_boundary(
+    previous: &StreamState,
+    current: &QualifiedSlice,
+    boundary: &SampleContinuity,
+) -> Option<PascCorrectionContinuity> {
+    let owner = previous.last_owner.as_ref()?;
+    let SampleContinuity::ContiguousWithinPrecision {
+        residual_nanos,
+        allowed_nanos,
+        previous_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,
+        current_basis: TimingPrecisionBasis::MiniSeed2Blockette1001,
+    } = *boundary
+    else {
+        return None;
+    };
+    let corrections = match (
+        previous.basis.profile_id.as_str(),
+        current.basis.profile_id.as_str(),
+    ) {
+        (EXP0018_QUALIFIED_PROFILE_EBB1, EXP0018_QUALIFIED_PROFILE_6B91) => (94_000, 93_000),
+        (EXP0018_QUALIFIED_PROFILE_6B91, EXP0018_QUALIFIED_PROFILE_EBB1) => (93_000, 94_000),
+        _ => return None,
+    };
+    let previous_end = previous.next_expected_utc.unix_nanos();
+    let current_start = current.output_start_utc.unix_nanos();
+    if corrections
+        != (
+            owner.applied_correction_nanos,
+            current.applied_correction_nanos,
+        )
+        || current.source_ownership.source_first_index != 0
+        || owner.slice.source_first_index as usize + owner.slice.sample_count as usize
+            != owner.original_sample_count
+        || owner.slice.capture_record_id == current.source_ownership.capture_record_id
+        || residual_nanos.unsigned_abs() > allowed_nanos
+        || previous_end.checked_sub(corrections.0)? != current_start.checked_sub(corrections.1)?
+        || current_start.checked_sub(previous_end)? != residual_nanos
+    {
+        return None;
+    }
+    Some(PascCorrectionContinuity {
+        previous: owner.slice.clone(),
+        current: current.source_ownership.clone(),
+        previous_profile_id: previous.basis.profile_id.clone(),
+        current_profile_id: current.basis.profile_id.clone(),
+        previous_end_utc: previous.next_expected_utc,
+        current_start_utc: current.output_start_utc,
+        previous_correction_nanos: corrections.0,
+        current_correction_nanos: corrections.1,
+        residual_nanos,
+        allowed_nanos,
+    })
 }
 
 fn handoff_proof_for_slice<'a>(
@@ -1579,11 +1754,21 @@ mod tests {
         identity: &str,
         station: &str,
     ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
+        snapshot_for_codes(sensitivity, input_unit, identity, "XF", station)
+    }
+
+    fn snapshot_for_codes(
+        sensitivity: f64,
+        input_unit: &str,
+        identity: &str,
+        network: &str,
+        station: &str,
+    ) -> Result<eew_ingest::AdmittedStationXmlSnapshot, Box<dyn Error>> {
         let document = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <FDSNStationXML xmlns="http://www.fdsn.org/xml/station/1" schemaVersion="1.2">
   <Source>qualified-count-test</Source><Created>2026-08-14T00:00:00Z</Created>
-  <Network code="XF" startDate="2020-01-01T00:00:00Z">
+  <Network code="{network}" startDate="2020-01-01T00:00:00Z">
     <Station code="{station}" startDate="2020-01-01T00:00:00Z">
       <Latitude>34</Latitude><Longitude>-118</Longitude><Elevation>100</Elevation>
       <Site><Name>Qualified count fixture</Name></Site>
@@ -1632,6 +1817,16 @@ mod tests {
         sequence: u64,
         profile: eew_ingest::MiniSeedAdmissionProfile,
     ) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
+        normalized_record_in_session(bytes, metadata, sequence, profile, "waveform-session")
+    }
+
+    fn normalized_record_in_session(
+        bytes: &[u8],
+        metadata: &eew_ingest::AdmittedStationXmlSnapshot,
+        sequence: u64,
+        profile: eew_ingest::MiniSeedAdmissionProfile,
+        session: &str,
+    ) -> Result<Arc<crate::NormalizedWaveformRecord>, Box<dyn Error>> {
         let admitted =
             eew_ingest::admit_miniseed_with_profile(bytes, MiniSeedLimits::default(), profile)?;
         let source = admitted.source();
@@ -1646,7 +1841,7 @@ mod tests {
             RecordIdentity::new(
                 ProviderId::new("waveform-provider")?,
                 EndpointId::new("waveform-endpoint")?,
-                TransportSessionId::new("waveform-session")?,
+                TransportSessionId::new(session)?,
                 SourceIdentity::new(&subscription, &subscription)?,
                 RecordSequence::new(sequence)?,
             ),
@@ -1699,6 +1894,14 @@ mod tests {
 
     fn shifted_record(offset_samples: usize, sequence: u64) -> Result<Vec<u8>, Box<dyn Error>> {
         shifted_bytes(PROFILE_6B91, offset_samples, sequence)
+    }
+
+    fn pasc_bytes(offset: usize, sequence: u64, correction: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut bytes = shifted_record(offset, sequence)?;
+        bytes[8..13].copy_from_slice(b"PASC ");
+        bytes[18..20].copy_from_slice(b"CI");
+        bytes[61] = correction;
+        Ok(bytes)
     }
 
     fn assembled(
@@ -1842,7 +2045,11 @@ mod tests {
         windows: Vec<AssembledComponentWindow>,
         config: QualifiedCountDetectorInputConfig,
     ) -> Result<Vec<QualifiedCountDetectorInputFrame>, Box<dyn Error>> {
-        let mut health = WaveformHealthAnalyzer::new(WaveformHealthConfig::default());
+        let mut health = if config.pasc_correction_continuity {
+            WaveformHealthAnalyzer::with_retained_sample_continuity(WaveformHealthConfig::default())
+        } else {
+            WaveformHealthAnalyzer::new(WaveformHealthConfig::default())
+        };
         let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(config);
         let clock = anchor_clock()?;
         let mut result = Vec::new();
@@ -1851,6 +2058,133 @@ mod tests {
             result.extend(analyzer.process_window(&window, &assessed, &clock)?);
         }
         Ok(result)
+    }
+
+    #[test]
+    fn pasc_correction_proves_both_transition_directions_and_keeps_raw_utc()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot_for_codes(2.0, "M/S", "pasc-correction", "CI", "PASC")?;
+        let exact = anchored_config()?.with_development_profile97();
+        for (offset, before, after, residual) in [(0, 94, 93, -1_000), (8, 93, 94, 1_000)] {
+            let first = normalized_record(&pasc_bytes(offset, 1, before)?, &metadata, 1)?;
+            let second = normalized_record(&pasc_bytes(offset + 692, 2, after)?, &metadata, 2)?;
+            let windows = assembled(&[first.clone(), second.clone()])?;
+            let observed =
+                anchored_windows_scoped(windows.clone(), exact.with_pasc_correction_continuity())?;
+            let frozen = anchored_windows_scoped(windows, exact)?;
+            let transition = observed
+                .iter()
+                .map(QualifiedCountDetectorInputFrame::summary)
+                .find(|frame| {
+                    frame.source_ownership.capture_record_id == second.input_record_id()
+                        && frame.source_ownership.source_first_index == 0
+                })
+                .ok_or("first slice of second original")?;
+            let proof = transition
+                .pasc_correction_continuity
+                .as_ref()
+                .ok_or("precision boundary")?;
+            assert_eq!(proof.previous.capture_record_id, first.input_record_id());
+            assert_eq!(proof.current, transition.source_ownership);
+            assert_eq!(
+                proof.previous.source_first_index + proof.previous.sample_count,
+                692
+            );
+            assert_eq!(proof.residual_nanos, residual);
+            assert_eq!(proof.allowed_nanos, 2_001);
+            assert_eq!(
+                proof.previous_end_utc,
+                first.admitted_miniseed().expected_next_sample_time_utc()
+            );
+            assert_eq!(
+                proof.current_start_utc,
+                second.admitted_miniseed().start_time_utc()
+            );
+            assert_eq!(transition.output_start_utc, proof.current_start_utc);
+            assert_eq!(transition.continuity, QualifiedCountContinuity::Continuous);
+            assert_eq!(
+                transition.validity.ok_or("validity")?.samples_before_frame,
+                692
+            );
+            let legacy = frozen
+                .iter()
+                .map(QualifiedCountDetectorInputFrame::summary)
+                .find(|frame| frame.source_ownership == transition.source_ownership)
+                .ok_or("matching original in exact path")?;
+            assert_eq!(legacy.output_start_utc, transition.output_start_utc);
+            assert_eq!(
+                legacy.input_count_bits_sha256,
+                transition.input_count_bits_sha256
+            );
+            assert!(legacy.pasc_correction_continuity.is_none());
+            assert!(matches!(
+                legacy.continuity,
+                QualifiedCountContinuity::Reset { .. }
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pasc_correction_keeps_gap_profile_metadata_and_session_refusals()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot_for_codes(2.0, "M/S", "pasc-correction", "CI", "PASC")?;
+        let changed_metadata = snapshot_for_codes(4.0, "M/S", "pasc-new-epoch", "CI", "PASC")?;
+        let config = anchored_config()?.with_pasc_correction_continuity();
+        let first = normalized_record(&pasc_bytes(8, 1, 94)?, &metadata, 1)?;
+        for (offset, correction, epoch, session, expected) in [
+            (701, 93, &metadata, "waveform-session", "gap"),
+            (700, 92, &metadata, "waveform-session", "unknown profile"),
+            (700, 93, &changed_metadata, "waveform-session", "metadata"),
+            (700, 93, &metadata, "new-waveform-session", "session"),
+        ] {
+            let second = normalized_record_in_session(
+                &pasc_bytes(offset, 2, correction)?,
+                epoch,
+                2,
+                eew_ingest::MiniSeedAdmissionProfile::CurrentV2,
+                session,
+            )?;
+            let observed =
+                anchored_windows_scoped(assembled(&[first.clone(), second.clone()])?, config)?;
+            let transition = observed
+                .iter()
+                .map(QualifiedCountDetectorInputFrame::summary)
+                .find(|frame| {
+                    frame.source_ownership.capture_record_id == second.input_record_id()
+                        && frame.source_ownership.source_first_index == 0
+                })
+                .ok_or("first slice at refused boundary")?;
+            assert!(
+                transition.pasc_correction_continuity.is_none(),
+                "{expected}"
+            );
+            let QualifiedCountContinuity::Reset { reasons } = &transition.continuity else {
+                return Err(format!("{expected} failed to reset").into());
+            };
+            assert!(
+                match expected {
+                    "gap" => reasons.iter().any(|reason| matches!(
+                        reason,
+                        QualifiedCountResetReason::Gap {
+                            duration_nanos: 9_999_000
+                        }
+                    )),
+                    "unknown profile" => matches!(
+                        transition.availability,
+                        QualifiedCountAvailability::Unavailable {
+                            reason: QualifiedCountUnavailableReason::UnqualifiedHeaderProfile { .. },
+                        }
+                    ),
+                    "metadata" => reasons.contains(&QualifiedCountResetReason::SensitivityChanged),
+                    "session" =>
+                        reasons.contains(&QualifiedCountResetReason::TransportSessionChanged),
+                    _ => false,
+                },
+                "{expected}: {transition:?}"
+            );
+        }
+        Ok(())
     }
 
     fn anchored_trace(

@@ -353,6 +353,7 @@ pub(crate) async fn run_regional_station_view(
         clock.clone(),
     )?;
     use eewd::development_regional::StationViewRequest;
+    let attach_site_decision = station.is_none();
     let (request, fixed, monitor) = if let Some(station) = station {
         let (request, ready) = StationViewRequest::new(station);
         let history = eew_backend::waveform::LiveWaveformHistory::default();
@@ -367,6 +368,12 @@ pub(crate) async fn run_regional_station_view(
     };
     let (request, source_ready) = request.with_regional_source();
     let (request, nowcast_ready) = request.with_regional_nowcast();
+    let (request, decision_ready) = if attach_site_decision {
+        let (request, ready) = request.with_regional_decision();
+        (request, Some(ready))
+    } else {
+        (request, None)
+    };
     let (stop, stopped) = tokio::sync::watch::channel(false);
     admission.station_view = Some(request);
     admission.finalized_predecessor_only = true;
@@ -406,6 +413,13 @@ pub(crate) async fn run_regional_station_view(
                     .context("regional direct-motion view did not start")?
                 {
                     service.attach_development_regional_nowcast(nowcast)?;
+                }
+                if let Some(ready) = decision_ready
+                    && let Some(decision) = ready
+                        .await
+                        .context("regional site decision view did not start")?
+                {
+                    service.attach_development_regional_decision(decision)?;
                 }
                 let (execution, mut owner) = ExecutionHandle::spawn(service);
                 let mut owner_finished = false;

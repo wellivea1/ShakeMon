@@ -10,19 +10,20 @@ use std::{
     time::Duration,
 };
 
-use eew_domain::{EndpointId, ProviderId};
-use eew_ingest::{MiniSeedEncoding, MiniSeedSamples, MiniSeedVersion};
+use eew_domain::{EndpointId, ProviderId, UtcTimestamp};
+use eew_ingest::{MiniSeedEncoding, MiniSeedSamples, MiniSeedVersion, TimingPrecision};
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
     AssembledComponentWindow, AssembledComponentWindowSummary, ComponentChannelWindow,
-    ComponentEligibility, ComponentRecordSummary, GridSampleRate, MetadataContinuity,
-    NormalizedWaveformRecord, RateContinuity, ResponseContinuity, SampleContinuity,
-    SessionContinuity,
+    ComponentEligibility, ComponentRecordSummary, ComponentSampleSlice, GridSampleRate,
+    MetadataContinuity, NormalizedWaveformRecord, RateContinuity, ResponseContinuity,
+    SampleContinuity, SessionContinuity, WindowIndex, components::compare_sample_times,
 };
 
 pub const WAVEFORM_HEALTH_ANALYZER_IDENTITY: &str = "eew-core/causal-waveform-health/2";
+const RETAINED_SAMPLE_HEALTH_ANALYZER_IDENTITY: &str = "eew-core/causal-waveform-health/3";
 pub const DEFAULT_STUCK_MIN_DURATION_NANOS: u64 = 2_000_000_000;
 pub const DEFAULT_CLIPPING_MIN_DURATION_NANOS: u64 = 20_000_000;
 pub const DEFAULT_SPIKE_WINDOW_DURATION_NANOS: u64 = 400_000_000;
@@ -432,6 +433,9 @@ pub struct ChannelWaveformHealthSummary {
     pub capture_record_id: String,
     pub canonical_source: String,
     pub continuity: HealthContinuity,
+    /// Measured across retained sample boundaries when both windows supplied samples.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained_sample_continuity: Option<SampleContinuity>,
     pub availability: WaveformHealthAvailability,
     pub data_quality_flags: DataQualityFlagAssessment,
     pub saturation: EncodingRailAssessment,
@@ -527,6 +531,12 @@ struct NoiseEntry {
     duration_nanos: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RetainedSampleBoundary {
+    utc: UtcTimestamp,
+    precision: TimingPrecision,
+}
+
 #[derive(Clone, Debug)]
 struct StreamHealthState {
     encoding: MiniSeedEncoding,
@@ -539,6 +549,7 @@ struct StreamHealthState {
     spike_outlier_started_record_id: Option<String>,
     noise_history: VecDeque<NoiseEntry>,
     noise_clean_exposure_nanos: u64,
+    retained_end: Option<RetainedSampleBoundary>,
 }
 
 impl StreamHealthState {
@@ -554,6 +565,7 @@ impl StreamHealthState {
             spike_outlier_started_record_id: None,
             noise_history: VecDeque::new(),
             noise_clean_exposure_nanos: 0,
+            retained_end: None,
         }
     }
 }
@@ -583,6 +595,7 @@ pub enum WaveformHealthError {
 #[derive(Clone, Debug)]
 pub struct WaveformHealthAnalyzer {
     config: WaveformHealthConfig,
+    retained_sample_continuity: bool,
     streams: BTreeMap<StreamKey, StreamHealthState>,
     counters: Counters,
 }
@@ -592,8 +605,27 @@ impl WaveformHealthAnalyzer {
     pub fn new(config: WaveformHealthConfig) -> Self {
         Self {
             config,
+            retained_sample_continuity: false,
             streams: BTreeMap::new(),
             counters: Counters::default(),
+        }
+    }
+
+    /// Measure gaps and overlaps at the actual first-owned samples rather than
+    /// the enclosing window's selected timing basis.
+    #[must_use]
+    pub fn with_retained_sample_continuity(config: WaveformHealthConfig) -> Self {
+        Self {
+            retained_sample_continuity: true,
+            ..Self::new(config)
+        }
+    }
+
+    const fn analyzer_identity(&self) -> &'static str {
+        if self.retained_sample_continuity {
+            RETAINED_SAMPLE_HEALTH_ANALYZER_IDENTITY
+        } else {
+            WAVEFORM_HEALTH_ANALYZER_IDENTITY
         }
     }
 
@@ -717,7 +749,7 @@ impl WaveformHealthAnalyzer {
         bump(&mut self.counters.input_windows)?;
         Ok(HealthAssessedComponentWindowSummary {
             schema_version: "eew.health-assessed-component-window.summary/2",
-            analyzer_identity: WAVEFORM_HEALTH_ANALYZER_IDENTITY,
+            analyzer_identity: self.analyzer_identity(),
             config: self.config,
             component_window: window.summary().clone(),
             station_health,
@@ -749,8 +781,31 @@ impl WaveformHealthAnalyzer {
             .ok_or(WaveformHealthError::ComponentCountMismatch)?;
         let key = stream_key(record);
         let encoding = record.admitted_miniseed().encoding();
-        let (continuity, reset_existing, discarded_pending) =
-            continuity(component, self.streams.get(&key), encoding);
+        let previous = self.streams.get(&key);
+        let (retained_sample_continuity, retained_end) = if self.retained_sample_continuity {
+            let (start, end) = retained_sample_bounds(channel)?;
+            let continuity = previous
+                .and_then(|state| state.retained_end)
+                .map(|previous| {
+                    compare_sample_times(
+                        previous.utc,
+                        start.utc,
+                        previous.precision,
+                        start.precision,
+                    )
+                    .map_err(|_| WaveformHealthError::TimeArithmeticOverflow)
+                })
+                .transpose()?;
+            (continuity, Some(end))
+        } else {
+            (None, None)
+        };
+        let (continuity, reset_existing, discarded_pending) = continuity(
+            component,
+            previous,
+            encoding,
+            retained_sample_continuity.as_ref(),
+        );
         if !self.streams.contains_key(&key) && self.streams.len() >= self.config.max_tracked_streams
         {
             return Err(WaveformHealthError::TrackedStreamCapacityExceeded {
@@ -820,6 +875,7 @@ impl WaveformHealthAnalyzer {
             preliminary_fault,
             self.config,
         )?;
+        state.retained_end = retained_end;
         let (level, detection_recommendation, amplitude_recommendation, reasons) =
             evaluate_record_health(
                 data_quality_flags,
@@ -840,10 +896,11 @@ impl WaveformHealthAnalyzer {
         )?;
         Ok(ChannelWaveformHealthSummary {
             schema_version: "eew.channel-waveform-health.summary/2",
-            analyzer_identity: WAVEFORM_HEALTH_ANALYZER_IDENTITY,
+            analyzer_identity: self.analyzer_identity(),
             capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
+            retained_sample_continuity,
             availability: WaveformHealthAvailability::Available,
             data_quality_flags,
             saturation,
@@ -872,7 +929,7 @@ impl WaveformHealthAnalyzer {
         let key = stream_key(record);
         let encoding = record.admitted_miniseed().encoding();
         let (continuity, _, discarded_pending) =
-            continuity(component, self.streams.get(&key), encoding);
+            continuity(component, self.streams.get(&key), encoding, None);
         let continuity = append_health_reset_reason(
             continuity,
             HealthResetReason::ComponentProcessingBasisReset,
@@ -884,10 +941,11 @@ impl WaveformHealthAnalyzer {
         bump(&mut self.counters.ineligible_records)?;
         Ok(ChannelWaveformHealthSummary {
             schema_version: "eew.channel-waveform-health.summary/2",
-            analyzer_identity: WAVEFORM_HEALTH_ANALYZER_IDENTITY,
+            analyzer_identity: self.analyzer_identity(),
             capture_record_id: record.input_record_id().to_owned(),
             canonical_source: canonical_source(record).to_owned(),
             continuity,
+            retained_sample_continuity: None,
             availability: WaveformHealthAvailability::Unavailable {
                 reason:
                     WaveformHealthUnavailableReason::ComponentContinuousProcessingContractRejected,
@@ -1012,10 +1070,49 @@ fn canonical_source(record: &NormalizedWaveformRecord) -> &str {
     record.admitted_miniseed().source().source().canonical()
 }
 
+fn retained_sample_bounds(
+    channel: &ComponentChannelWindow,
+) -> Result<(RetainedSampleBoundary, RetainedSampleBoundary), WaveformHealthError> {
+    let (first, following) = channel
+        .slices()
+        .split_first()
+        .ok_or(WaveformHealthError::ComponentCountMismatch)?;
+    let end_index = |slice: &ComponentSampleSlice| {
+        slice
+            .window_first_index()
+            .checked_add(slice.count())
+            .ok_or(WaveformHealthError::SampleArithmeticOverflow)
+    };
+    let (mut last, mut end) = (first, end_index(first)?);
+    // Slices are in window-sample order. Only a slice extending the tail owns
+    // any later sample; a later slice sharing the tail cannot replace its owner.
+    for slice in following {
+        let index = end_index(slice)?;
+        if index > end {
+            (last, end) = (slice, index);
+        }
+    }
+    let window = WindowIndex::from_index(channel.processing().timing_basis.window_index);
+    let boundary = |slice: &ComponentSampleSlice, index| {
+        Ok(RetainedSampleBoundary {
+            utc: slice
+                .observed_grid()
+                .sample_start(window, index)
+                .map_err(|_| WaveformHealthError::TimeArithmeticOverflow)?,
+            precision: slice.record().admitted_miniseed().timing_precision(),
+        })
+    };
+    Ok((
+        boundary(first, first.window_first_index())?,
+        boundary(last, end)?,
+    ))
+}
+
 fn continuity(
     component: &ComponentRecordSummary,
     state: Option<&StreamHealthState>,
     encoding: MiniSeedEncoding,
+    retained_sample_continuity: Option<&SampleContinuity>,
 ) -> (HealthContinuity, bool, bool) {
     let Some(previous) = state else {
         let assembler_first =
@@ -1046,7 +1143,12 @@ fn continuity(
         };
     };
     let mut reasons = Vec::new();
-    match component.sample_continuity {
+    let sample_continuity = match &component.sample_continuity {
+        boundary @ (SampleContinuity::FirstObserved
+        | SampleContinuity::ConflictingDuplicateSource) => boundary,
+        boundary => retained_sample_continuity.unwrap_or(boundary),
+    };
+    match *sample_continuity {
         SampleContinuity::FirstObserved => {
             reasons.push(HealthResetReason::AssemblerFirstObservation);
         }
@@ -2571,6 +2673,163 @@ mod tests {
             recovery_summary.channels[0].detection_recommendation,
             HealthUseRecommendation::Exclude
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retained_sample_gap_discards_pending_spike_after_a_late_closed_prefix()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("GAPQC", &[("HHZ", 100.0)])?;
+        let record = |second, nanos, values, sequence| {
+            normalized_record(
+                &metadata,
+                "GAPQC",
+                "HHZ",
+                second,
+                nanos,
+                100.0,
+                integer_samples(values),
+                sequence,
+                "session-a",
+                MiniSeedVersion::V3,
+                0,
+            )
+        };
+        let mut pending_values = baseline_pattern(80);
+        pending_values[79] = 10_000;
+        let pending = record(3, 0, pending_values, 1)?;
+        let late = record(3, 800_000_000, baseline_pattern(120), 2)?;
+        let mut assembler = assembler(0)?;
+        let t = MonotonicTimestamp::from_nanos;
+        let first = assembler.ingest(&pending, t(1))?.into_emitted();
+        let update = assembler.ingest(&late, t(2))?;
+        let withheld = update
+            .observation()
+            .closed_prefix
+            .as_ref()
+            .ok_or("closed prefix")?;
+        assert_eq!(withheld.sample_count, 20);
+        let second = update.into_emitted();
+        let [first] = first.as_slice() else {
+            return Err("expected one prefix window".into());
+        };
+        let [second] = second.as_slice() else {
+            return Err("expected one successor window".into());
+        };
+        assert_eq!(
+            second.summary().components[0].sample_continuity,
+            SampleContinuity::Contiguous
+        );
+        assert_eq!(second.channels()[0].slices()[0].source_first_index(), 20);
+
+        let mut analyzer = WaveformHealthAnalyzer::with_retained_sample_continuity(test_config(8)?);
+        let pending_health = analyzer.assess_window(first)?;
+        assert_eq!(pending_health.channels[0].spikes.pending_outlier_samples, 1);
+        let health = analyzer.assess_window(second)?;
+        assert_eq!(
+            health.analyzer_identity,
+            RETAINED_SAMPLE_HEALTH_ANALYZER_IDENTITY
+        );
+        let channel = &health.channels[0];
+        assert_eq!(
+            channel.continuity,
+            HealthContinuity::Reset {
+                reasons: vec![HealthResetReason::Gap {
+                    duration_nanos: 200_000_000
+                }],
+            }
+        );
+        assert!(matches!(
+            channel.retained_sample_continuity,
+            Some(SampleContinuity::Gap {
+                duration_nanos: 200_000_000,
+                ..
+            })
+        ));
+        assert!(channel.spikes.discarded_pending_run_on_reset);
+        assert_eq!(channel.spikes.confirmed_spikes, 0);
+        assert_eq!(analyzer.statistics().state_resets, 1);
+
+        let mut frozen = WaveformHealthAnalyzer::new(test_config(8)?);
+        frozen.assess_window(first)?;
+        let frozen = frozen.assess_window(second)?;
+        assert_eq!(frozen.analyzer_identity, WAVEFORM_HEALTH_ANALYZER_IDENTITY);
+        assert_eq!(frozen.channels[0].continuity, HealthContinuity::Continuous);
+        assert_eq!(frozen.channels[0].retained_sample_continuity, None);
+        assert_eq!(frozen.channels[0].spikes.confirmed_spikes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_sample_continuity_preserves_exact_and_precision_aligned_partial_windows()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot("PREQC", &[("HHZ", 100.0)])?;
+        let record = |second, nanos, values, sequence| {
+            normalized_record(
+                &metadata,
+                "PREQC",
+                "HHZ",
+                second,
+                nanos,
+                100.0,
+                integer_samples(values),
+                sequence,
+                "session-a",
+                MiniSeedVersion::V3,
+                0,
+            )
+        };
+        let first = record(3, 200_000_000, baseline_pattern(40), 1)?;
+        let next = record(4, 0, baseline_pattern(100), 3)?;
+        let t = MonotonicTimestamp::from_nanos;
+        for shift in [0, 2] {
+            let mut values = baseline_pattern(40);
+            values[39] = 10_000;
+            let tail = record(3, 600_000_000 + shift, values, 2)?;
+            let mut assembler = assembler(10)?;
+            assert!(assembler.ingest(&first, t(0))?.emitted().is_empty());
+            assert!(assembler.ingest(&tail, t(1))?.emitted().is_empty());
+            let first_window = assembler.advance_to(t(10))?;
+            let [first_window] = first_window.as_slice() else {
+                return Err("expected one partial window".into());
+            };
+            assert_eq!(first_window.channels()[0].covered_samples(), 80);
+            assert!(assembler.ingest(&next, t(11))?.emitted().is_empty());
+            let next_window = assembler.advance_to(t(21))?;
+            let [next_window] = next_window.as_slice() else {
+                return Err("expected one successor window".into());
+            };
+            assert_eq!(
+                next_window.summary().components[0].sample_continuity,
+                SampleContinuity::Contiguous
+            );
+
+            let mut analyzer =
+                WaveformHealthAnalyzer::with_retained_sample_continuity(test_config(8)?);
+            let pending = analyzer.assess_window(first_window)?;
+            assert_eq!(pending.channels[0].spikes.pending_outlier_samples, 1);
+            let continued = analyzer.assess_window(next_window)?;
+            let channel = &continued.channels[0];
+            assert_eq!(channel.continuity, HealthContinuity::Continuous);
+            assert_eq!(channel.spikes.confirmed_spikes, 1);
+            assert!(!channel.spikes.discarded_pending_run_on_reset);
+            assert_eq!(analyzer.statistics().state_resets, 0);
+            if shift == 0 {
+                assert_eq!(
+                    channel.retained_sample_continuity,
+                    Some(SampleContinuity::Contiguous)
+                );
+            } else {
+                assert!(matches!(
+                    channel.retained_sample_continuity,
+                    Some(SampleContinuity::ContiguousWithinPrecision {
+                        residual_nanos: -2,
+                        allowed_nanos: 3,
+                        ..
+                    })
+                ));
+            }
+        }
         Ok(())
     }
 

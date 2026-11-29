@@ -248,6 +248,10 @@ mod tests {
         let mut raw = serde_json::to_value(&fixed)?;
         raw.as_object_mut().unwrap().remove("grid");
         let request: FieldRequest = serde_json::from_value(raw)?;
+        let center = GeoPoint::new(34.5, -117.5, 10.0)?;
+        let fault = eew_products::rupture::RectangularFault::new(
+            center, 320.0, 85.0, 40.0, 12.0, 0.3, 0.55, 2.8,
+        )?;
         for (geometry, magnitude, reason) in [
             (
                 source.geometry.clone(),
@@ -256,6 +260,14 @@ mod tests {
             ),
             (
                 SourceGeometry::UnknownTentative,
+                source.magnitude.clone(),
+                UnavailableReason::UnsupportedGeometry,
+            ),
+            (
+                SourceGeometry::RectangularFiniteFault {
+                    hypocenter: fault.hypocenter()?,
+                    fault,
+                },
                 source.magnitude.clone(),
                 UnavailableReason::UnsupportedGeometry,
             ),

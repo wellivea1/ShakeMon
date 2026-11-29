@@ -1,11 +1,8 @@
 //! The bundled demo's synthetic stations and ground-motion field.
 //!
-//! Ported from the console, which built these for itself. Two couplings were
-//! broken on the way: the console's version reached into `eew-viz` for a
-//! bearing calculation and for a staleness threshold, and a backend that
-//! depended on a renderer would have the dependency exactly backwards. The
-//! bearing is spherical trigonometry and is computed here; the threshold is a
-//! property of the observation, not of how it is drawn, and is stated here.
+//! The current fixture evaluates attenuation at the closest point on its
+//! declared rupture. The earlier editions retain their epicentral distance
+//! and authored coverage fault for replay compatibility.
 //!
 //! Nothing here is measured. Every value is a fixed synthetic relation, and the
 //! products that carry them say so.
@@ -14,15 +11,16 @@ use eew_products::{
     geometry::GeoPoint,
     grid::Grid,
     ground_motion::{Causality, CellQuality, GroundMotionGrid, ProductKind, StationObservation},
+    rupture::RectangularFault,
 };
 
 use crate::BackendError;
 
-/// Beyond this distance the field is extrapolated rather than supported.
+/// Archived editions' authored support and age categories.
 const SUPPORTED_WITHIN_KM: f64 = 110.0;
 /// Beyond this distance the demo reports an old observation.
 const STALE_BEYOND_KM: f64 = 135.0;
-/// Centre bearing of the demo's coverage gap.
+/// Centre bearing of the archived coverage-gap example.
 const GAP_BEARING_DEG: f64 = 118.0;
 /// Half-width of that gap.
 const GAP_HALF_WIDTH_DEG: f64 = 13.0;
@@ -158,11 +156,21 @@ fn initial_bearing_deg(from: &GeoPoint, to: &GeoPoint) -> f64 {
 ///
 /// Returns [`BackendError::ScenarioUnavailable`] when a fixed coordinate is
 /// refused, which would mean a contract changed under the fixture.
-pub fn build(grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
-    let _ = grid;
+pub fn build(_grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
     let hypocenter = GeoPoint::new(CENTRE_LAT_DEG - 0.03, CENTRE_LON_DEG, 8.0)
         .map_err(|_| BackendError::ScenarioUnavailable { part: "hypocenter" })?;
+    observations(|site| eew_products::geometry::great_circle_km(&hypocenter, site))
+}
 
+pub(crate) fn finite_fault_stations(
+    fault: &RectangularFault,
+) -> Result<Vec<StationObservation>, BackendError> {
+    observations(|site| fault.distance_to_surface_km(site))
+}
+
+fn observations(
+    distance: impl Fn(&GeoPoint) -> f64,
+) -> Result<Vec<StationObservation>, BackendError> {
     let mut observations = Vec::with_capacity(SITES.len());
     for site in &SITES {
         let location = GeoPoint::new(site.latitude, site.longitude, 0.0).map_err(|_| {
@@ -170,7 +178,6 @@ pub fn build(grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
                 part: "station site",
             }
         })?;
-        let distance = eew_products::geometry::great_circle_km(&hypocenter, &location);
         observations.push(StationObservation {
             observation_id: format!("obs-{}", site.name),
             station_id: site.name.to_owned(),
@@ -178,7 +185,7 @@ pub fn build(grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
             measure: "PGA".to_owned(),
             units: "cm/s^2".to_owned(),
             component: "geometric_mean_horizontal".to_owned(),
-            value: synthetic_pga(distance) * site.factor,
+            value: synthetic_pga(distance(&location)) * site.factor,
             sigma_ln: 0.35,
             causality: Causality::Causal,
             data_age_s: site.age_s,
@@ -196,7 +203,7 @@ pub fn build(grid: &Grid) -> Result<Vec<StationObservation>, BackendError> {
     Ok(observations)
 }
 
-/// The demo's modelled ground-motion field.
+/// The archived editions' epicentral field, including their coverage fault.
 ///
 /// # Errors
 ///
@@ -207,45 +214,64 @@ pub fn motion(
     hypocenter: &GeoPoint,
     coverage_radius_km: f64,
 ) -> Result<GroundMotionGrid, BackendError> {
-    let count = grid.cell_count();
-    let mut values = Vec::with_capacity(count);
-    let mut ages = Vec::with_capacity(count);
-    let mut extrapolated = Vec::with_capacity(count);
-    let mut quality = Vec::with_capacity(count);
-    let mut support = Vec::with_capacity(count);
-
-    let centers = grid
-        .cell_centers()
-        .map_err(|_| BackendError::ScenarioUnavailable {
-            part: "cell centres",
-        })?;
-    for site in &centers {
+    let mut field = source_grid(grid, "synthetic_reference_attenuation_v1");
+    for (i, site) in centers(grid)?.iter().enumerate() {
         let distance = eew_products::geometry::great_circle_km(hypocenter, site);
-        values.push(synthetic_pga(distance));
+        field.values.push(synthetic_pga(distance));
 
-        // A coherent wedge with no coverage, and a band beyond it that goes
-        // stale, so the honesty encodings appear in the bundled scenario
-        // rather than only in tests. A regular lattice of unpainted cells
-        // reads as a rendering fault; a real gap in a network is a region.
+        // Preserve the original missing-data and staleness fault cases for
+        // clients explicitly replaying either of the archived editions.
         let bearing = initial_bearing_deg(hypocenter, site);
         let in_gap = (bearing - GAP_BEARING_DEG).abs() <= GAP_HALF_WIDTH_DEG;
-        quality.push(
+        field.quality.push(
             if distance > coverage_radius_km || (in_gap && distance > SUPPORTED_WITHIN_KM) {
                 CellQuality::Missing
             } else {
                 CellQuality::Ok
             },
         );
-        extrapolated.push(distance > SUPPORTED_WITHIN_KM);
-        ages.push(if distance > STALE_BEYOND_KM {
+        field.extrapolated[i] = distance > SUPPORTED_WITHIN_KM;
+        field.data_age_s[i] = if distance > STALE_BEYOND_KM {
             14.0
         } else {
             1.5
-        });
-        support.push(u32::from(distance <= SUPPORTED_WITHIN_KM));
+        };
+        field.support_count[i] = u32::from(distance <= SUPPORTED_WITHIN_KM);
     }
+    Ok(field)
+}
 
-    Ok(GroundMotionGrid {
+/// Whole-event source prediction. Its validity limit is measured from the
+/// fault surface. Station values, receipt ages and gaps belong to their own
+/// products and do not carve sectors out of this field.
+pub(crate) fn finite_fault_motion(
+    grid: &Grid,
+    fault: &RectangularFault,
+    max_rupture_distance_km: f64,
+) -> Result<GroundMotionGrid, BackendError> {
+    let mut field = source_grid(grid, "synthetic_finite_fault_rrup_v1");
+    for receiver in centers(grid)? {
+        let distance = fault.distance_to_surface_km(&receiver);
+        field.values.push(synthetic_pga(distance));
+        field.quality.push(if distance <= max_rupture_distance_km {
+            CellQuality::Ok
+        } else {
+            CellQuality::Unsupported
+        });
+    }
+    Ok(field)
+}
+
+fn centers(grid: &Grid) -> Result<Vec<GeoPoint>, BackendError> {
+    grid.cell_centers()
+        .map_err(|_| BackendError::ScenarioUnavailable {
+            part: "cell centres",
+        })
+}
+
+fn source_grid(grid: &Grid, model: &str) -> GroundMotionGrid {
+    let count = grid.cell_count();
+    GroundMotionGrid {
         schema_version: GroundMotionGrid::SCHEMA.to_owned(),
         product_id: "bundled-source-prediction".to_owned(),
         product_kind: ProductKind::SourcePrediction,
@@ -254,16 +280,16 @@ pub fn motion(
         source_revision_id: Some("event.demo.source:1".to_owned()),
         grid: grid.clone(),
         sigma_ln: vec![0.65; count],
-        support_count: support,
+        support_count: vec![0; count],
         nearest_observation_km: vec![None; count],
-        data_age_s: ages,
-        extrapolated,
-        quality,
-        values,
-        model_id: "synthetic_reference_attenuation_v1".to_owned(),
+        data_age_s: vec![0.0; count],
+        extrapolated: vec![false; count],
+        quality: Vec::with_capacity(count),
+        values: Vec::with_capacity(count),
+        model_id: model.to_owned(),
         qualification: "development_unqualified".to_owned(),
         expiry_time_s: None,
-    })
+    }
 }
 
 #[cfg(test)]

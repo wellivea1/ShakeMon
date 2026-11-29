@@ -1187,6 +1187,7 @@ fn exercise_live_station_bridge(
     let mut view = View {
         version: 0,
         products: Arc::from([]),
+        count_lane: None,
         active_transport_session: channels
             .iter()
             .max_by_key(|c| c.receipt_monotonic)
@@ -3180,6 +3181,7 @@ fn live_source_saved_site_arrivals_use_actual_pipeline_and_deletion_preserves_na
     let view = View {
         version: 0,
         products: Arc::from(prefix.clone()),
+        count_lane: None,
         active_transport_session: channels
             .iter()
             .max_by_key(|c| c.receipt_monotonic)

@@ -321,6 +321,7 @@ async fn live_station_signed_idle_update_and_reconnect_preserve_background_state
         version: 0,
         products: Arc::from([]),
         active_transport_session: None,
+        count_lane: None,
         health: Health {
             observed: clock.now()?,
             schema_version: SCHEMA.to_owned(),

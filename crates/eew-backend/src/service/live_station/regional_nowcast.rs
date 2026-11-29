@@ -73,6 +73,7 @@ impl BackendService {
                             "regional nowcast desktop relay missed an admitted cut",
                         ));
                     }
+                    self.project_regional_decision(owner, &mut next, &mut changes, now)?;
                     self.commit_regional_products(next, changes, now)
                 })();
                 if let Err(error) = result {
@@ -103,6 +104,7 @@ impl BackendService {
         for product in terminal {
             apply_product(&mut next, product, &mut changes)?;
         }
+        self.project_regional_decision(owner, &mut next, &mut changes, now)?;
         let delta = self.commit_regional_products(next, changes, now)?;
         owner.stop();
         Ok(delta)

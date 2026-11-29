@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ProductError,
-    geometry::{GeoPoint, offset_to_geopoint},
+    geometry::{EARTH_RADIUS_KM, GeoPoint, offset_to_geopoint},
 };
 
 /// Whether a patch has ruptured at a given time.
@@ -155,6 +155,47 @@ impl RectangularFault {
         self.plane_point(self.hypocenter_along_km(), self.hypocenter_down_km())
     }
 
+    /// Corners of the rectangular plane, in order around its perimeter.
+    ///
+    /// # Errors
+    /// Returns a geometry error if a corner is above the surface or outside
+    /// the regional coordinate representation.
+    pub fn corners(&self) -> Result<[GeoPoint; 4], ProductError> {
+        let along = self.length_km / 2.0;
+        let down = self.width_km / 2.0;
+        Ok([
+            self.plane_point(-along, -down)?,
+            self.plane_point(along, -down)?,
+            self.plane_point(along, down)?,
+            self.plane_point(-along, down)?,
+        ])
+    }
+
+    /// Shortest three-dimensional distance to the bounded rupture plane, in km.
+    /// Uses the same regional east/north/depth coordinates as `plane_point`.
+    /// An off-centre hypocentre affects onset times, not this geometric distance.
+    #[must_use]
+    pub fn distance_to_surface_km(&self, receiver: &GeoPoint) -> f64 {
+        let mean_lat = (self.center.latitude_deg() + receiver.latitude_deg()) / 2.0;
+        let delta_lon = (receiver.longitude_deg() - self.center.longitude_deg() + 180.0)
+            .rem_euclid(360.0)
+            - 180.0;
+        let east = EARTH_RADIUS_KM * delta_lon.to_radians() * mean_lat.to_radians().cos();
+        let north =
+            EARTH_RADIUS_KM * (receiver.latitude_deg() - self.center.latitude_deg()).to_radians();
+        let depth = receiver.depth_km() - self.center.depth_km();
+        let (sin_strike, cos_strike) = self.strike_deg.to_radians().sin_cos();
+        let (sin_dip, cos_dip) = self.dip_deg.to_radians().sin_cos();
+
+        let along = east * sin_strike + north * cos_strike;
+        let cross = east * cos_strike - north * sin_strike;
+        let down = cross * cos_dip + depth * sin_dip;
+        let normal = depth * cos_dip - cross * sin_dip;
+        let beyond_end = (along.abs() - self.length_km / 2.0).max(0.0);
+        let beyond_edge = (down.abs() - self.width_km / 2.0).max(0.0);
+        beyond_end.hypot(beyond_edge).hypot(normal)
+    }
+
     /// Returns patches in row-major order with down-dip rows outermost.
     ///
     /// Patch identity is stable for a given `(along_count, down_count)` pair so
@@ -228,6 +269,42 @@ mod tests {
             2.8,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn shortest_distance_uses_the_dipping_face_and_its_bounded_edges() {
+        let center = GeoPoint::new(35.0, -117.0, 10.0).unwrap();
+        let fault = RectangularFault::new(center, 0.0, 30.0, 40.0, 12.0, 0.1, 0.8, 2.8).unwrap();
+        let surface = |east, north| offset_to_geopoint(&center, east, north, 0.0).unwrap();
+        let distance = |east, north| fault.distance_to_surface_km(&surface(east, north));
+        // North-striking, east-dipping. The normal under the middle lands
+        // inside the face. Beyond the end, it also has a 5 km strike offset.
+        let normal = 10.0 * 30_f64.to_radians().cos();
+        assert!((distance(0.0, 0.0) - normal).abs() < 1e-8);
+        assert!((distance(0.0, 25.0) - normal.hypot(5.0)).abs() < 1e-8);
+        // Up-dip edge is 7 km deep, 6*cos(30°) km west of the centre.
+        let offset_from_edge = 10.0 - 6.0 * 30_f64.to_radians().cos();
+        assert!((distance(-10.0, 0.0) - offset_from_edge.hypot(7.0)).abs() < 1e-8);
+        for corner in fault.corners().unwrap() {
+            assert!(fault.distance_to_surface_km(&corner) < 1e-8);
+        }
+    }
+
+    #[test]
+    fn rotating_a_vertical_rupture_rotates_the_distance_field() {
+        let center = GeoPoint::new(46.3, -122.1, 10.0).unwrap();
+        let make = |strike| {
+            RectangularFault::new(center, strike, 90.0, 40.0, 12.0, 0.5, 0.5, 3.0).unwrap()
+        };
+        let north = offset_to_geopoint(&center, 0.0, 30.0, 0.0).unwrap();
+        let east = offset_to_geopoint(&center, 30.0, 0.0, 0.0).unwrap();
+        let end_distance = 10_f64.hypot(4.0);
+        let side_distance = 30_f64.hypot(4.0);
+        for (strike, end, side) in [(0.0, north, east), (90.0, east, north)] {
+            let rupture = make(strike);
+            assert!((rupture.distance_to_surface_km(&end) - end_distance).abs() < 1e-8);
+            assert!((rupture.distance_to_surface_km(&side) - side_distance).abs() < 1e-8);
+        }
     }
 
     #[test]

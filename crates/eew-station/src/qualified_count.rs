@@ -10,7 +10,7 @@ use eew_core::{
     Clock, ClockError, EncodingRailAssessment, HealthUseRecommendation, QualifiedCountAvailability,
     QualifiedCountContinuity, QualifiedCountDetectorInputFrame, QualifiedCountFirstSampleAnchor,
     QualifiedCountInitialization, QualifiedCountInputBasis, QualifiedCountResetReason,
-    RepeatedRailAssessment, WaveformHealthLevel,
+    QualifiedCountSourceOwnership, RepeatedRailAssessment, WaveformHealthLevel,
 };
 use eew_detect::{
     CandidateDetector, Phase, ResetReason, Step, ThresholdBasis,
@@ -38,6 +38,10 @@ pub const QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/qualified-count-frame-to-candidate/3";
 pub const QUALIFIED_COUNT_HANDOFF_STATION_PROCESSOR_IDENTITY: &str =
     "eew-station/qualified-count-frame-to-candidate/4";
+const QUALIFIED_COUNT_PASC_CORRECTION_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/5";
+const QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_STATION_PROCESSOR_IDENTITY: &str =
+    "eew-station/qualified-count-frame-to-candidate/6";
 
 /// Caller-owned resource configuration. Scientific detector configuration is
 /// still supplied by the detector factory and carries its own identity and
@@ -51,6 +55,8 @@ pub struct QualifiedCountStationProcessorConfig {
     development_profile97: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     verified_regional_handoffs: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pasc_correction_continuity: bool,
 }
 
 impl QualifiedCountStationProcessorConfig {
@@ -66,6 +72,7 @@ impl QualifiedCountStationProcessorConfig {
             initialization: QualifiedCountInitialization::ZeroState,
             development_profile97: false,
             verified_regional_handoffs: false,
+            pasc_correction_continuity: false,
         })
     }
 
@@ -77,6 +84,7 @@ impl QualifiedCountStationProcessorConfig {
         self.initialization = initialization;
         if initialization.is_zero_state() {
             self.verified_regional_handoffs = false;
+            self.pasc_correction_continuity = false;
         }
         self
     }
@@ -98,8 +106,20 @@ impl QualifiedCountStationProcessorConfig {
         self
     }
 
+    #[must_use]
+    pub const fn with_pasc_correction_continuity(mut self) -> Self {
+        self.initialization = QualifiedCountInitialization::FirstSampleAnchor;
+        self.development_profile97 = true;
+        self.pasc_correction_continuity = true;
+        self
+    }
+
     const fn input_pipeline_identity(self) -> &'static str {
-        if self.verified_regional_handoffs {
+        if self.pasc_correction_continuity && self.verified_regional_handoffs {
+            eew_core::QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_INPUT_IDENTITY
+        } else if self.pasc_correction_continuity {
+            eew_core::QUALIFIED_COUNT_PASC_CORRECTION_INPUT_IDENTITY
+        } else if self.verified_regional_handoffs {
             eew_core::QUALIFIED_COUNT_HANDOFF_INPUT_IDENTITY
         } else if self.development_profile97 {
             eew_core::QUALIFIED_COUNT_DEVELOPMENT_INPUT_IDENTITY
@@ -109,7 +129,11 @@ impl QualifiedCountStationProcessorConfig {
     }
 
     const fn processor_identity(self) -> &'static str {
-        if self.verified_regional_handoffs {
+        if self.pasc_correction_continuity && self.verified_regional_handoffs {
+            QUALIFIED_COUNT_PASC_CORRECTION_HANDOFF_STATION_PROCESSOR_IDENTITY
+        } else if self.pasc_correction_continuity {
+            QUALIFIED_COUNT_PASC_CORRECTION_STATION_PROCESSOR_IDENTITY
+        } else if self.verified_regional_handoffs {
             QUALIFIED_COUNT_HANDOFF_STATION_PROCESSOR_IDENTITY
         } else if self.development_profile97 {
             QUALIFIED_COUNT_DEVELOPMENT_STATION_PROCESSOR_IDENTITY
@@ -254,7 +278,16 @@ struct StationState<D> {
     basis: StationBasis,
     state_start_utc: Option<UtcTimestamp>,
     next_input_utc: UtcTimestamp,
+    previous_ownership: Option<QualifiedCountSourceOwnership>,
+    pending_crossing: Option<OriginalCrossing>,
     last_reset_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct OriginalCrossing {
+    index: u64,
+    utc: UtcTimestamp,
+    capture_record_id: String,
 }
 
 #[derive(Clone, Debug, Error, PartialEq)]
@@ -478,6 +511,8 @@ where
                     basis: station_basis.clone(),
                     state_start_utc: None,
                     next_input_utc: summary.output_start_utc,
+                    previous_ownership: None,
+                    pending_crossing: None,
                     last_reset_reasons: vec!["first_frame".to_owned()],
                 },
             );
@@ -492,8 +527,8 @@ where
                 .get_mut(&key)
                 .ok_or(QualifiedCountStationError::ContradictoryFrame)?;
             station.detector.reset(detector_reason);
-            station.basis = station_basis;
             station.state_start_utc = None;
+            station.pending_crossing = None;
             station.last_reset_reasons = resets.iter().map(|reason| reason.label()).collect();
             for reset in &resets {
                 outcome.resets.push(reset.clone());
@@ -504,7 +539,12 @@ where
             .stations
             .get_mut(&key)
             .ok_or(QualifiedCountStationError::ContradictoryFrame)?;
+        station.basis = station_basis;
         station.next_input_utc = summary.output_end_exclusive_utc;
+        station.previous_ownership = self
+            .config
+            .pasc_correction_continuity
+            .then(|| summary.source_ownership.clone());
 
         let eligibility = eligibility(summary.health.detection_recommendation);
         let Some(validity) = summary.validity else {
@@ -527,19 +567,63 @@ where
             .ok_or(QualifiedCountStationError::ContradictoryFrame)?;
         let stream = stream_identity(basis);
         let mut crossings = Vec::new();
-        for value in valid_values {
+        for (offset, value) in valid_values.iter().enumerate() {
             let latest_index = station.detector.samples_seen();
+            let previous_phase = station.detector.phase();
             let step = observe_sample(&mut station.detector, *value, eligibility);
-            if let Some(onset) = step.candidate {
-                crossings.push((latest_index, onset, step.phase));
+            if self.config.pasc_correction_continuity {
+                if step.phase == Phase::Triggered && previous_phase != Phase::Triggered {
+                    let utc = super::sample_instant(
+                        valid_start,
+                        u64::try_from(offset)
+                            .map_err(|_| QualifiedCountStationError::CounterOverflow)?,
+                        summary.sample_rate_hz,
+                    );
+                    station.pending_crossing = Some(OriginalCrossing {
+                        index: latest_index,
+                        utc,
+                        capture_record_id: summary.source_ownership.capture_record_id.clone(),
+                    });
+                }
+                if let Some(onset) = step.candidate {
+                    let original = station
+                        .pending_crossing
+                        .take()
+                        .filter(|crossing| crossing.index == onset.first_crossing_index)
+                        .ok_or(QualifiedCountStationError::ContradictoryFrame)?;
+                    let confirmed_at = super::sample_instant(
+                        valid_start,
+                        u64::try_from(offset)
+                            .map_err(|_| QualifiedCountStationError::CounterOverflow)?,
+                        summary.sample_rate_hz,
+                    );
+                    crossings.push((
+                        onset,
+                        step.phase,
+                        original.utc,
+                        confirmed_at,
+                        original.capture_record_id,
+                    ));
+                }
+                if step.phase != Phase::Triggered {
+                    station.pending_crossing = None;
+                }
+            } else if let Some(onset) = step.candidate {
+                crossings.push((
+                    onset,
+                    step.phase,
+                    super::sample_instant(
+                        origin,
+                        onset.first_crossing_index,
+                        summary.sample_rate_hz,
+                    ),
+                    super::sample_instant(origin, latest_index, summary.sample_rate_hz),
+                    summary.source_ownership.capture_record_id.clone(),
+                ));
             }
             bump(&mut self.counters.valid_samples_observed)?;
         }
-        for (latest_index, onset, phase) in crossings {
-            let first_crossing_utc =
-                super::sample_instant(origin, onset.first_crossing_index, summary.sample_rate_hz);
-            let latest_sample_utc =
-                super::sample_instant(origin, latest_index, summary.sample_rate_hz);
+        for (onset, phase, first_crossing_utc, latest_sample_utc, source_reference) in crossings {
             let candidate_id =
                 super::candidate_identity(&stream, first_crossing_utc, onset.first_crossing_value)
                     .map_err(|error| QualifiedCountStationError::IdentitySerialization {
@@ -596,7 +680,7 @@ where
                     sample_rate_hz: summary.sample_rate_hz,
                     canonical_orientation: false,
                     reset_reasons: station.last_reset_reasons.clone(),
-                    source_reference: Some(summary.source_ownership.capture_record_id.clone()),
+                    source_reference: Some(source_reference),
                 },
                 latency: CandidateLatency::default(),
                 timing: None,
@@ -679,10 +763,28 @@ fn station_resets<D>(
         }
     };
     if let Some(station) = station {
-        if station.next_input_utc != summary.output_start_utc {
+        let correction_continues =
+            summary
+                .pasc_correction_continuity
+                .as_ref()
+                .is_some_and(|proof| {
+                    let mut previous_basis = station.basis.clone();
+                    previous_basis
+                        .qualified_profile_id
+                        .clone_from(&basis.qualified_profile_id);
+                    summary.continuity == QualifiedCountContinuity::Continuous
+                        && station.previous_ownership.as_ref() == Some(&proof.previous)
+                        && summary.source_ownership == proof.current
+                        && station.next_input_utc == proof.previous_end_utc
+                        && summary.output_start_utc == proof.current_start_utc
+                        && station.basis.qualified_profile_id == proof.previous_profile_id
+                        && basis.qualified_profile_id == proof.current_profile_id
+                        && &previous_basis == basis
+                });
+        if station.next_input_utc != summary.output_start_utc && !correction_continues {
             resets.push(QualifiedCountStationResetReason::TimeDiscontinuity);
         }
-        if &station.basis != basis {
+        if &station.basis != basis && !correction_continues {
             resets.push(QualifiedCountStationResetReason::InputBasisChanged);
         }
     }

@@ -274,6 +274,8 @@ impl Console {
     }
 
     pub(super) fn map_workspace(&mut self, ui: &mut Ui) {
+        use eew_products::arrival::Phase;
+        use eew_viz::layers::Layer;
         egui::TopBottomPanel::top("analysis tools")
             .frame(
                 egui::Frame::new()
@@ -363,17 +365,45 @@ impl Console {
                     });
                 });
             });
-        if self.layers.is_on(eew_viz::layers::Layer::Field)
+        let scalar_key = self.layers.is_on(Layer::Field)
             && self.has_scalar_data()
-            && (self.operator.intensity || self.projected.map_field_info(self.measure).is_some())
-        {
+            && (self.operator.intensity || self.projected.map_field_info(self.measure).is_some());
+        let replay_time = self.backend.position_s().is_some();
+        let arrivals = [
+            (Layer::PFront, Phase::P, "P arrival"),
+            (Layer::SFront, Phase::S, "S arrival"),
+        ]
+        .map(|(layer, phase, label)| {
+            (
+                replay_time && self.layers.is_on(layer) && self.projected.has_arrival_phase(phase),
+                phase,
+                label,
+            )
+        });
+        if scalar_key || arrivals.iter().any(|(visible, _, _)| *visible) {
             egui::TopBottomPanel::bottom("geographic field key")
                 .frame(
                     egui::Frame::new()
                         .fill(paint(neutral::SURFACE_1))
                         .inner_margin(egui::Margin::symmetric(8, 2)),
                 )
-                .show_inside(ui, |ui| self.field_key(ui));
+                .show_inside(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if scalar_key {
+                            self.field_key(ui);
+                        }
+                        for (visible, phase, label) in arrivals {
+                            if visible {
+                                ui.horizontal(|ui| {
+                                    theme::swatch(ui, &legend::phase_swatch(phase));
+                                    ui.label(RichText::new(label).size(11.5)).on_hover_text(
+                                        "Line of equal phase arrival time at the replay clock",
+                                    );
+                                });
+                            }
+                        }
+                    });
+                });
         }
         if self.layers.is_on(eew_viz::layers::Layer::Stations)
             && let Some(review) = self.projected.jma_bulletin()

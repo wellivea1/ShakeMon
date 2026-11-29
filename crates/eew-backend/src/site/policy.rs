@@ -10,6 +10,7 @@ use eew_products::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod current;
 mod host;
 pub use host::{HostAssessment, HostObservedPolicy, HostReference};
 mod host_source;

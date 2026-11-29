@@ -10,8 +10,8 @@
 //! console then draws a map with something missing, which is honest, instead of
 //! a map with something invented, which is not.
 
-use eew_backend::WaveformViewport;
 use eew_backend::lifecycle::{LIFECYCLE_VIEW_SCHEMA, LifecycleView};
+use eew_backend::{WaveformViewport, live_station::count_window};
 
 mod decision;
 #[cfg(test)]
@@ -183,6 +183,7 @@ pub struct Projected {
     picks: Vec<StationProduct<PhasePick>>,
     lifecycle_views: Vec<LifecycleProjection>,
     decision_views: Vec<DecisionProjection>,
+    current_site_decision: Option<eew_backend::site::policy::current::CurrentSiteDecision>,
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     site_motion: Vec<StationProduct<eew_products::site_motion::NominalSiteMotion>>,
@@ -206,7 +207,8 @@ pub struct Projected {
     /// What the input link is doing, when the backend has said.
     feed: Option<eew_backend::FeedHealth>,
     development_station_health: Option<eew_backend::live_station::view::Health>,
-    regional_station_monitor: Option<eew_backend::live_station::monitor::Monitor>,
+    regional_station_monitor: Option<StationProduct<eew_backend::live_station::monitor::Monitor>>,
+    regional_count_windows: Option<StationProduct<count_window::Windows>>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
     /// Products whose payload could not be decoded, by kind.
@@ -479,6 +481,12 @@ impl Projected {
                 == Some(bulletin.data.stations.len() as u64))
         .then_some(bulletin)
     }
+    pub(crate) fn current_site_decision(
+        &self,
+    ) -> Option<&eew_backend::site::policy::current::CurrentSiteDecision> {
+        self.current_site_decision.as_ref()
+    }
+
     pub(crate) fn is_live_shadow(&self) -> bool {
         self.backend_mode == Some(eew_protocol::BackendMode::LiveShadow)
             || self.development_station_health.is_some()
@@ -533,6 +541,13 @@ impl Projected {
         projected.bind_site_motion(envelopes);
         projected.bind_motion_envelopes(envelopes);
         site_policy::bind(&mut projected, envelopes);
+        projected.current_site_decision = decision::project_current(&projected, envelopes);
+        if let Some(held) = projected.ledger.iter_mut().find(|entry| {
+            entry.payload_schema_version == eew_backend::site::policy::current::SCHEMA
+        }) {
+            held.drawn = projected.current_site_decision.is_some();
+            held.decode_failed = !held.drawn;
+        }
         projected.finish()
     }
 
@@ -843,7 +858,20 @@ impl Projected {
                     self.undecodable.push(envelope.product_kind);
                     return false;
                 }
-                self.regional_station_monitor = Some(monitor);
+                self.regional_station_monitor = Some(StationProduct::of(envelope, monitor));
+            }
+            EnvelopeKind::StationState
+                if envelope.payload_schema_version == count_window::SCHEMA =>
+            {
+                let windows = decode!(count_window::Windows);
+                if envelope.product_id.as_str() != count_window::PRODUCT_ID
+                    || !windows.valid()
+                    || windows.capture_parents() != envelope.lineage
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.regional_count_windows = Some(StationProduct::of(envelope, windows));
             }
             EnvelopeKind::StationState
                 if matches!(
@@ -1747,6 +1775,10 @@ impl Projected {
         self.arrival_fields.iter().collect()
     }
 
+    pub(crate) fn has_arrival_phase(&self, phase: eew_products::arrival::Phase) -> bool {
+        self.arrival_fields.iter().any(|field| field.phase == phase)
+    }
+
     /// Ground-motion products, in product order.
     #[must_use]
     pub fn motions(&self) -> Vec<&GroundMotionGrid> {
@@ -2016,7 +2048,22 @@ impl Projected {
     pub(crate) fn regional_station_monitor(
         &self,
     ) -> Option<&eew_backend::live_station::monitor::Monitor> {
-        self.regional_station_monitor.as_ref()
+        self.regional_station_monitor
+            .as_ref()
+            .map(|monitor| &monitor.payload)
+    }
+
+    pub(crate) fn regional_count_lane(&self, source: &str) -> Option<&count_window::Lane> {
+        let monitor = self.regional_station_monitor.as_ref()?;
+        let windows = self.regional_count_windows.as_ref()?;
+        if monitor.revision != windows.revision || monitor.created_utc != windows.created_utc {
+            return None;
+        }
+        windows
+            .payload
+            .lanes
+            .iter()
+            .find(|lane| lane.canonical_source == source)
     }
 
     pub(crate) fn live_station_healths(

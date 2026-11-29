@@ -13,10 +13,12 @@ The personal view is a map and one card at the lower left. Read the source line 
 | --- | --- |
 | **Insufficient input** | The monitored live routes have no current verified waveform receipts. |
 | **Policy unavailable** | The current view has no applicable site assessment. Check the reason below the headline. |
-| **Site evaluated below threshold** | A recorded development policy evaluated the selected site and stayed below its issue threshold at the displayed replay time. |
+| **Site evaluated below threshold** | An applicable development policy scored the selected site below its issue threshold. The card identifies the recorded replay cut or the currently supported live-shadow assessment. |
 | **Local decision preview** | The service supplied a development presentation. Check its revision in Details. |
+| **Active site decision** | In an explicitly configured regional development session, the selected site has an admitted observed-motion decision. Time spent in local IPC counts against the original decision and measurement leases. The card requires a fresh publication from the service. |
+| **Site decision · Expired** or **Cancelled** | The regional policy producer published a terminal revision for the selected site. |
 | **Recorded decision** | The card shows the last recorded state and revision. Current alert status is unknown. The recorded expiry uses the producer's clock. Open Details to inspect the decision. |
-| **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
+| **Alert status unavailable** | The console cannot present current decision state. Examples include disconnection, stalled regional publications, a stale replay clock, or an ambiguous or faulted decision owner. Read the reason beneath the headline. The map itself can still be explored. |
 | **Display test · local example** | You chose **Details → Preview alert card**. **End test** closes the example. The current card remains visible. |
 
 **Details** shows the service connection, data source and alert output. Acknowledging an available local presentation records that choice on the device. To see more on the same map, expand **Workspaces and map layers** and turn on **Stations and traces** or **Published event and shaking layers**. Both start off for a personal user. For measurements used by a site decision, open **Sites** from the workspace chooser. Desktop notifications, sound, speech and automated protective actions are disabled.
@@ -41,7 +43,9 @@ The analysis **Map** opens with linked station traces. They sit beside a wide ma
 
 Drag to pan, use the wheel to zoom, or use the map controls to fit the available geography. **Inspector** opens the property pane. Select the displayed field and read its measure, units, age, support and scale. A coordinate graticule is an optional geographic reference. Scientific cell edges follow the actual data grid.
 
-A station observation, a field estimated from nearby stations and a source-based shaking forecast have different meanings. Changing map opacity or zoom leaves each underlying value alone. A regular grid paints a single value per native cell. Missing coverage leaves the cartography visible. Each eligible source revision can have its own footprint. The demo's 300 km field is an authored example. The backend's named models and available station data determine real coverage. A reported JMA station intensity is a point on its own ordinal scale. [Source-model footprint](reference/source-models.md#inspect-conditional-ground-motion-scenarios) · [Reported JMA intensities](historical-replay.md#reviewed-jma-station-intensities) · [Map sources](../assets/map-context/operator/README.md)
+A station observation, a field estimated from nearby stations and a source-based shaking forecast have different meanings. Changing map opacity or zoom leaves each underlying value alone. A regular grid paints a single value per native cell. Missing coverage leaves the cartography visible. Each eligible source revision can have its own footprint. In the bundled finite-fault demo, peak acceleration decays with the shortest three-dimensional distance to the 40 km rupture. The example reports cells within 300 km of that surface. Its solid cyan P line and dashed violet S line mark equal arrival times. These can look nearly round even where the shaking values follow the fault. The backend's named models and available station data determine real coverage. A reported JMA station intensity is a point on its own ordinal scale. [Source-model footprint](reference/source-models.md#inspect-conditional-ground-motion-scenarios) · [Reported JMA intensities](historical-replay.md#reviewed-jma-station-intensities) · [Map sources](../assets/map-context/operator/README.md)
+
+![Near-fault comparison using the authored replay’s native PGA cells. The corrected high-shaking region follows the northwest–southeast rupture.](images/finite-fault-shaking.png)
 
 ### Keep sites private
 

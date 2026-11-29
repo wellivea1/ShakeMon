@@ -227,6 +227,7 @@ pub struct BackendView {
     /// explicitly retains unavailable publication/delivery boundaries.
     pub latest_message_transit: Option<MessageTransitTiming>,
     pub latest_publication_monotonic: Option<eew_domain::MonotonicTimestamp>,
+    pub(crate) site_publication_clock: Option<SitePublicationClock>,
     /// Local monotonic receipt of the last applied snapshot or delta.
     pub publication_received_at: Instant,
 }
@@ -253,9 +254,36 @@ impl Default for BackendView {
             deliveries: VecDeque::new(),
             latest_message_transit: None,
             latest_publication_monotonic: None,
+            site_publication_clock: None,
             publication_received_at: Instant::now(),
         }
     }
+}
+
+/// The first writer admission follows the exact hello on this same-host IPC
+/// connection. Both processes use the host monotonic clock with separate origins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SitePublicationClock {
+    pub hello_started_at: Instant,
+    pub first_writer_nanos: u64,
+}
+
+impl SitePublicationClock {
+    fn upper_monotonic_at(self, now: Instant) -> Option<u64> {
+        let elapsed = u64::try_from(
+            now.checked_duration_since(self.hello_started_at)?
+                .as_nanos(),
+        )
+        .ok()?;
+        self.first_writer_nanos.checked_add(elapsed)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SitePublicationTime {
+    pub monotonic_nanos: u64,
+    pub utc_nanos: i64,
+    pub writer_age: Duration,
 }
 
 impl BackendView {
@@ -280,6 +308,80 @@ impl BackendView {
         self.latest_publication_monotonic?
             .nanos()
             .checked_add(elapsed)
+    }
+
+    pub(crate) fn site_publication_time_at(
+        &self,
+        now: Instant,
+        wall_utc: Option<ProtocolTimestamp>,
+    ) -> Option<SitePublicationTime> {
+        use eew_protocol::UtcBoundaryEvidence;
+        let monotonic_nanos = self.site_publication_clock?.upper_monotonic_at(now)?;
+        let writer_age_nanos =
+            monotonic_nanos.checked_sub(self.latest_publication_monotonic?.nanos())?;
+        let received_age = now.checked_duration_since(self.publication_received_at)?;
+        let transit = self.latest_message_transit.as_ref()?;
+        let UtcBoundaryEvidence::Observed {
+            at_utc: writer_utc, ..
+        } = transit.backend_publication_utc
+        else {
+            return None;
+        };
+        let UtcBoundaryEvidence::Observed {
+            at_utc: received_utc,
+            ..
+        } = transit.client_validated_utc
+        else {
+            return None;
+        };
+        let wall_utc = wall_utc?;
+        if received_utc < writer_utc || wall_utc < received_utc {
+            return None;
+        }
+        // A positive wall step can spend the original UTC cap immediately.
+        // Both monotonic projections prevent slower wall time replenishing it.
+        let received_floor = received_utc
+            .unix_nanos()
+            .checked_add(i64::try_from(received_age.as_nanos()).ok()?)?;
+        let writer_floor = writer_utc
+            .unix_nanos()
+            .checked_add(i64::try_from(writer_age_nanos).ok()?)?;
+        Some(SitePublicationTime {
+            monotonic_nanos,
+            utc_nanos: wall_utc.unix_nanos().max(received_floor).max(writer_floor),
+            writer_age: Duration::from_nanos(writer_age_nanos),
+        })
+    }
+
+    fn observe_site_publication(
+        &mut self,
+        writer: &BackendPublication,
+        received_at: Instant,
+        received_utc: ProtocolTimestamp,
+        first_hello: Option<Instant>,
+    ) {
+        use eew_protocol::UtcBoundaryEvidence::Observed;
+        let writer_nanos = writer.at_monotonic.nanos();
+        if let Some(hello_started_at) = first_hello {
+            self.site_publication_clock = Some(SitePublicationClock {
+                hello_started_at,
+                first_writer_nanos: writer_nanos,
+            });
+        } else if self
+            .latest_publication_monotonic
+            .is_none_or(|last| last > writer.at_monotonic)
+            || self.latest_message_transit.as_ref().is_some_and(|last| {
+                matches!(last.backend_publication_utc, Observed { at_utc, .. } if at_utc > writer.at_utc)
+                    || matches!(last.client_validated_utc, Observed { at_utc, .. } if at_utc > received_utc)
+            })
+        {
+            self.site_publication_clock = None;
+        }
+        self.site_publication_clock = self.site_publication_clock.filter(|anchor| {
+            anchor
+                .upper_monotonic_at(received_at)
+                .is_some_and(|upper| writer_nanos <= upper)
+        });
     }
 
     /// A retained backend answer for one locally issued command.
@@ -587,6 +689,7 @@ fn record_session_loss(view: &SharedView, detail: String) {
             };
         }
         view.pending_commands = 0;
+        view.site_publication_clock = None;
         for delivered in &mut view.deliveries {
             if matches!(
                 delivered.phase,
@@ -614,6 +717,7 @@ async fn session(
         view.connection = Connection::Connecting;
         view.pending_commands = 0;
         view.authentication_sha256 = None;
+        view.site_publication_clock = None;
     }
     let mut reducer = ClientReducer::new(client_limits());
 
@@ -627,8 +731,12 @@ async fn session(
     hello
         .supported_product_schema_versions
         .push(DECISION_VIEW_SCHEMA.to_owned());
+    hello
+        .supported_product_schema_versions
+        .push(eew_backend::site::policy::current::SCHEMA.to_owned());
     let authentication_clock = Arc::new(AuthenticationClock::new());
     let mut receiver = None;
+    let mut site_hello = local_ipc_endpoint(endpoint).then(Instant::now);
     let exchange = async {
         if let Some(keys) = keys {
             let request = SignedSessionRequest::new(hello).map_err(|e| e.to_string())?;
@@ -674,6 +782,15 @@ async fn session(
             }
             let declaration = regional_decision_declaration(hello.mode, &hello.stream_epoch)
                 .map_err(str::to_owned)?;
+            if hello.mode != BackendMode::LiveShadow
+                || !hello
+                    .capabilities
+                    .product_schema_versions
+                    .iter()
+                    .any(|schema| schema == eew_backend::site::policy::current::SCHEMA)
+            {
+                site_hello = None;
+            }
             if declaration.is_some() && server.authentication.is_none() {
                 return Err(
                     "The regional decision relay requires a trusted signing key.".to_owned(),
@@ -695,6 +812,7 @@ async fn session(
         _ => return Err("the backend did not begin with a hello".to_owned()),
     };
 
+    let site_clock_supported = site_hello.is_some();
     let (reader, mut writer) = tokio::io::split(stream);
     let (incoming_tx, mut incoming_rx) = tokio::sync::mpsc::channel(INCOMING_CAPACITY);
     let reader_task = tokio::spawn(read_pump(
@@ -824,10 +942,16 @@ async fn session(
             break Err(error);
         }
         let authentication = message.authentication;
+        let first_hello = site_hello.take().filter(|_| {
+            matches!(&message.message, LogicalMessage::Snapshot(snapshot)
+                if snapshot.stream_epoch == stream_epoch && snapshot.mode == BackendMode::LiveShadow)
+        });
         if let LogicalMessage::CommandResult(result) = &message.message {
             in_flight.remove(&result.command_id);
         }
+        let mut site_epoch_changed = false;
         if let LogicalMessage::Snapshot(snapshot) = &message.message {
+            site_epoch_changed = site_clock_supported && snapshot.stream_epoch != stream_epoch;
             stream_epoch = snapshot.stream_epoch.clone();
         }
         if let Err(error) = apply(
@@ -836,8 +960,14 @@ async fn session(
             view,
             &service_instance_id,
             wake,
+            first_hello,
         ) {
             break Err(error);
+        }
+        if site_epoch_changed {
+            break Err(
+                "The current site stream changed and requires a fresh local hello.".to_owned(),
+            );
         }
         if regional_deadline.is_some() {
             if !view.lock().is_ok_and(|view| view.connection.is_current()) {
@@ -1015,20 +1145,38 @@ fn apply(
     view: &SharedView,
     service_instance_id: &OpaqueId,
     wake: &Wake,
+    first_site_hello: Option<Instant>,
 ) -> Result<(), String> {
     // Anything that reaches here changed what the console would draw, so it
     // asks for exactly one frame. This is the whole of the console's repaint
     // policy besides input and animation.
-    let outcome = apply_message(message, reducer, view, service_instance_id);
+    let outcome = apply_message_with_site_hello(
+        message,
+        reducer,
+        view,
+        service_instance_id,
+        first_site_hello,
+    );
     wake.request();
     outcome
 }
 
+#[cfg(test)]
 fn apply_message(
     message: LogicalMessage,
     reducer: &mut ClientReducer,
     view: &SharedView,
     service_instance_id: &OpaqueId,
+) -> Result<(), String> {
+    apply_message_with_site_hello(message, reducer, view, service_instance_id, None)
+}
+
+fn apply_message_with_site_hello(
+    message: LogicalMessage,
+    reducer: &mut ClientReducer,
+    view: &SharedView,
+    service_instance_id: &OpaqueId,
+    first_site_hello: Option<Instant>,
 ) -> Result<(), String> {
     match message {
         LogicalMessage::Snapshot(snapshot) => {
@@ -1053,7 +1201,14 @@ fn apply_message(
             reducer
                 .apply_snapshot(&snapshot)
                 .map_err(|error| error.to_string())?;
-            let transit = current_message_transit(message_id, generated_utc, &backend_publication)?;
+            let received_at = Instant::now();
+            let received_utc = now_timestamp()?;
+            let transit = current_message_transit(
+                message_id,
+                generated_utc,
+                &backend_publication,
+                received_utc,
+            )?;
             publish(
                 view,
                 reducer,
@@ -1063,6 +1218,17 @@ fn apply_message(
                 |view| {
                     if view.stream_epoch.as_deref() != Some(epoch.as_str()) {
                         view.replay_generation = view.replay_generation.wrapping_add(1);
+                        view.site_publication_clock = None;
+                    }
+                    if mode == BackendMode::LiveShadow {
+                        view.observe_site_publication(
+                            &backend_publication,
+                            received_at,
+                            received_utc,
+                            first_site_hello,
+                        );
+                    } else {
+                        view.site_publication_clock = None;
                     }
                     mark_snapshot_compatible(view);
                     view.qualification = qualification;
@@ -1071,7 +1237,7 @@ fn apply_message(
                     view.replay_open_supported = replay_open_supported;
                     view.stream_epoch = Some(epoch);
                     view.latest_publication_monotonic = Some(backend_publication.at_monotonic);
-                    view.publication_received_at = Instant::now();
+                    view.publication_received_at = received_at;
                 },
             );
         }
@@ -1088,8 +1254,14 @@ fn apply_message(
                     let backend_publication = backend_publication.ok_or_else(|| {
                         "the delta has no backend publication boundary".to_owned()
                     })?;
-                    let transit =
-                        current_message_transit(message_id, generated_utc, &backend_publication)?;
+                    let received_at = Instant::now();
+                    let received_utc = now_timestamp()?;
+                    let transit = current_message_transit(
+                        message_id,
+                        generated_utc,
+                        &backend_publication,
+                        received_utc,
+                    )?;
                     publish(
                         view,
                         reducer,
@@ -1098,9 +1270,15 @@ fn apply_message(
                         !delta.changes.is_empty(),
                         |view| {
                             view.connection = Connection::Compatible;
+                            view.observe_site_publication(
+                                &backend_publication,
+                                received_at,
+                                received_utc,
+                                None,
+                            );
                             view.latest_publication_monotonic =
                                 Some(backend_publication.at_monotonic);
-                            view.publication_received_at = Instant::now();
+                            view.publication_received_at = received_at;
                         },
                     );
                 }
@@ -1303,10 +1481,10 @@ fn publish(
     }
     view.clock = reducer.clock();
     view.service_instance_id = Some(service_instance_id.as_str().to_owned());
+    adjust(view);
     if let Some(transit) = transit {
         view.latest_message_transit = Some(transit);
     }
-    adjust(view);
     drop(guard);
     drop(retired_products);
 }
@@ -1315,12 +1493,13 @@ fn current_message_transit(
     message_id: OpaqueId,
     generated_utc: ProtocolTimestamp,
     backend_publication: &BackendPublication,
+    received_utc: ProtocolTimestamp,
 ) -> Result<MessageTransitTiming, String> {
     MessageTransitTiming::current_with_publication(
         message_id,
         generated_utc,
         backend_publication,
-        now_timestamp()?,
+        received_utc,
     )
     .map_err(|error| error.to_string())
 }
@@ -1506,6 +1685,14 @@ fn fallback_identity() -> OpaqueId {
 }
 
 /// Opens the platform-local endpoint.
+fn local_ipc_endpoint(endpoint: &str) -> bool {
+    const WINDOWS_PREFIX: &str = r"\\.\pipe\";
+    !cfg!(windows)
+        || endpoint
+            .get(..WINDOWS_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WINDOWS_PREFIX))
+}
+
 #[cfg(windows)]
 async fn connect_stream(
     endpoint: &str,
@@ -1783,6 +1970,151 @@ mod tests {
         let socket = directory.join("decision.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("local listener");
         (socket.to_string_lossy().into_owned(), listener)
+    }
+
+    #[tokio::test]
+    async fn local_site_clock_spends_delayed_ipc_and_never_reanchors_without_a_hello() {
+        use super::{SharedView, Wake, now_timestamp, queue, session};
+        use eew_backend::{DEFAULT_MAX_FRAME_BYTES, read_frame, write_frame};
+        use eew_protocol::{HelloDirection, SERVER_HELLO_SCHEMA, ServerHello};
+        use std::time::Duration;
+
+        async fn wait_for_writer(
+            view: &SharedView,
+            writer: MonotonicTimestamp,
+        ) -> Arc<BackendView> {
+            loop {
+                let frame = view.lock().expect("view").clone();
+                if frame.latest_publication_monotonic == Some(writer)
+                    && frame.connection.is_current()
+                {
+                    return frame;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        let directory = tempfile::tempdir().expect("local endpoint directory");
+        let (endpoint, listener) = local_test_listener(directory.path());
+        let view = Arc::new(Mutex::new(Arc::new(BackendView::default())));
+        let (_commands, mut requests) = queue::channel(Arc::clone(&view));
+        let wake = Wake::new(egui::Context::default());
+        let engine = session(
+            &endpoint,
+            &view,
+            &mut requests,
+            "console.site.test",
+            &wake,
+            None,
+        );
+        let peer = async {
+            #[cfg(windows)]
+            let mut wire = {
+                listener.connect().await.expect("connect");
+                listener
+            };
+            #[cfg(unix)]
+            let (mut wire, _) = listener.accept().await.expect("connect");
+            let client_hello: LogicalMessage = read_frame(&mut wire, DEFAULT_MAX_FRAME_BYTES)
+                .await
+                .expect("exact hello");
+            assert!(matches!(client_hello, LogicalMessage::ClientHello(_)));
+            let service = OpaqueId::new("test", "service.current-site").expect("service");
+            let stream = OpaqueId::new("test", "stream.current-site").expect("stream");
+            let mut state = snapshot(&service, &stream);
+            state.mode = BackendMode::LiveShadow;
+            state.capabilities.modes = vec![BackendMode::LiveShadow];
+            state.capabilities.product_schema_versions =
+                vec![eew_backend::site::policy::current::SCHEMA.to_owned()];
+            let hello = ServerHello {
+                schema_version: SERVER_HELLO_SCHEMA.to_owned(),
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                direction: HelloDirection::ServerToClient,
+                message_id: OpaqueId::new("test", "message.hello").expect("message"),
+                generated_utc: state.generated_utc,
+                service_instance_id: service,
+                stream_epoch: stream,
+                mode: state.mode,
+                build: console_build(),
+                selected_protocol_version: PROTOCOL_VERSION.to_owned(),
+                capabilities: state.capabilities.clone(),
+                resnapshot_required: true,
+            };
+            write_frame(
+                &mut wire,
+                &LogicalMessage::ServerHello(Box::new(hello)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("hello");
+
+            let writer_start = Instant::now();
+            let publisher_clock = || {
+                BackendPublication::host_unqualified(
+                    now_timestamp().expect("publisher UTC"),
+                    MonotonicTimestamp::from_nanos(
+                        u64::try_from(writer_start.elapsed().as_nanos())
+                            .expect("monotonic writer stamp"),
+                    ),
+                )
+            };
+            let stamp = publisher_clock();
+            state.backend_publication = Some(stamp.clone());
+            let delay = Duration::from_millis(30);
+            tokio::time::sleep(delay).await;
+            write_frame(
+                &mut wire,
+                &LogicalMessage::Snapshot(Box::new(state.clone())),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("delayed snapshot");
+            let first = wait_for_writer(&view, stamp.at_monotonic).await;
+            let first_anchor = first
+                .site_publication_clock
+                .expect("coherent initial anchor");
+            assert!(first_anchor.hello_started_at <= writer_start);
+            let estimate = first
+                .site_publication_time_at(first.publication_received_at, now_timestamp().ok())
+                .expect("site estimate");
+            assert!(estimate.writer_age >= delay);
+            assert_eq!(first.latest_publication_monotonic, Some(stamp.at_monotonic));
+
+            let stamp = publisher_clock();
+            state.backend_publication = Some(stamp.clone());
+            write_frame(
+                &mut wire,
+                &LogicalMessage::Snapshot(Box::new(state.clone())),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("unsolicited snapshot");
+            let refresh = wait_for_writer(&view, stamp.at_monotonic).await;
+            let anchor = refresh.site_publication_clock.expect("retained anchor");
+            assert_eq!(anchor.hello_started_at, first_anchor.hello_started_at);
+            assert_eq!(anchor.first_writer_nanos, first_anchor.first_writer_nanos);
+
+            state.stream_epoch = OpaqueId::new("test", "stream.site-replacement").expect("stream");
+            let stamp = publisher_clock();
+            state.backend_publication = Some(stamp.clone());
+            write_frame(
+                &mut wire,
+                &LogicalMessage::Snapshot(Box::new(state)),
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("replacement snapshot");
+            let replacement = wait_for_writer(&view, stamp.at_monotonic).await;
+            assert!(replacement.site_publication_clock.is_none());
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(engine, peer) })
+                .await
+                .expect("bounded pipe test");
+        let reason = result.expect_err("scope change requires a new connection");
+        assert!(reason.contains("requires a fresh local hello"), "{reason}");
+        record_session_loss(&view, reason);
+        assert!(view.lock().expect("view").site_publication_clock.is_none());
     }
 
     #[tokio::test]

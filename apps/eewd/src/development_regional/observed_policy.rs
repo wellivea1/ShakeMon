@@ -18,7 +18,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use eew_backend::{
     decision::{BackendDecision, BackendDecisionSettings},
-    site::policy::{HostAssessment, HostObservedPolicy},
+    site::policy::{
+        HostAssessment, HostObservedPolicy,
+        current::{
+            CurrentSiteDecisionStatus, DirectMotionParent, RegionalDecisionSender,
+            UnavailableReason, below_issue_threshold,
+        },
+    },
 };
 use eew_capture::ImmutableObjectWriter;
 use eew_core::{
@@ -172,6 +178,7 @@ struct Worker {
     terminal_prunes: usize,
     terminal: Arc<AtomicU8>,
     status: Arc<derived::Status>,
+    view: Option<RegionalDecisionSender>,
 }
 #[derive(Clone, Copy)]
 enum CutControl {
@@ -294,6 +301,7 @@ impl Worker {
             terminal_prunes: 0,
             terminal: Arc::new(AtomicU8::new(UPSTREAM_PENDING)),
             status,
+            view: None,
         };
         Ok((worker, declaration))
     }
@@ -400,12 +408,20 @@ impl Worker {
             "policy reference identity differs"
         );
         let mut evidence = vec![reference_hash];
+        let mut view_parent = None;
         if let Some(id) = evaluation.parent_payload_sha256 {
             let mut found = false;
             for parent in parents {
                 let bytes = serde_json::to_vec(&parent.payload)?;
                 if digest(&bytes) == id {
                     self.cut_store().retain(&bytes)?;
+                    if self.view.is_some() {
+                        view_parent = Some(DirectMotionParent {
+                            product_id: parent.product_id.clone(),
+                            revision: parent.revision,
+                            payload_sha256: id,
+                        });
+                    }
                     found = true;
                     break;
                 }
@@ -499,10 +515,69 @@ impl Worker {
         let bytes = serde_json::to_vec(&cut)?;
         self.cut_store()
             .write(&format!("cut-{ordinal:08}.json"), &bytes, false)?;
-        self.previous = Some(digest(&bytes).to_hex());
+        let cut_sha256 = digest(&bytes);
+        self.previous = Some(cut_sha256.to_hex());
         self.ordinal = ordinal;
         self.revisions += revisions.len();
         self.terminal_prunes += usize::from(trigger == TERMINAL_PRUNE_TRIGGER);
+        if let Some(view) = &self.view {
+            if revisions.is_empty()
+                && live.is_none()
+                && matches!(trigger, "grid" | GRID_INPUT_GAP_TRIGGER)
+            {
+                let quiet = || {
+                    let score = evaluation.score.value?;
+                    let issue_score = self.policy.profile().levels.first()?.issue_score;
+                    let valid_until_monotonic = evaluation.valid_until_monotonic?;
+                    let valid_until_utc_nanos = evaluation.valid_until_utc_nanos?;
+                    if trigger != "grid"
+                        || level.is_some()
+                        || evaluation.score.unavailable.is_some()
+                        || !below_issue_threshold(score, issue_score)
+                        || decision_check_clock.utc < evaluation.evaluated_at.utc
+                        || decision_check_clock.monotonic >= valid_until_monotonic
+                        || decision_check_clock.utc.utc().unix_nanos() >= valid_until_utc_nanos
+                    {
+                        return None;
+                    }
+                    Some(CurrentSiteDecisionStatus::EvaluatedBelowThreshold {
+                        parent: view_parent.clone()?,
+                        cut_sha256,
+                        evaluation_sha256: evaluation_hash,
+                        score,
+                        issue_score,
+                        evaluated_at: evaluation.evaluated_at,
+                        valid_until_monotonic,
+                        valid_until_utc_nanos,
+                    })
+                };
+                view.offer_admitted(quiet().unwrap_or(CurrentSiteDecisionStatus::Unavailable {
+                    reason: UnavailableReason::ParentUnavailable,
+                }));
+            }
+            for record in revisions {
+                let status = if record.state.is_terminal() {
+                    CurrentSiteDecisionStatus::Terminal { record, cut_sha256 }
+                } else if let (Some(parent), Some(deadline), Some(valid_until_utc_nanos)) = (
+                    view_parent.clone(),
+                    evaluation.valid_until_monotonic,
+                    evaluation.valid_until_utc_nanos,
+                ) && record.basis.evaluation_sha256 == evaluation_hash
+                {
+                    CurrentSiteDecisionStatus::Active {
+                        valid_until_monotonic: deadline.min(record.expires_at_monotonic),
+                        valid_until_utc_nanos,
+                        record,
+                        parent,
+                        cut_sha256,
+                    }
+                } else {
+                    view.fail();
+                    break;
+                };
+                view.offer_admitted(status);
+            }
+        }
         Ok(retry_grid)
     }
 
@@ -532,6 +607,9 @@ impl Worker {
     fn process(&mut self, inputs: &Inbox) -> Result<&'static str> {
         loop {
             let at = self.clock.now()?;
+            if let Some(view) = &self.view {
+                view.progress(at.monotonic);
+            }
             if self.due(at) {
                 self.cut_and_continue("lease_expiry", &[], None, None)?;
             }
@@ -708,6 +786,7 @@ impl Run {
         started: ClockReading,
         clock: Arc<AuthorityClock>,
         predecessor: Option<recovery::Predecessor>,
+        decision_ready: Option<super::station_view::DecisionReady>,
     ) -> Result<Self> {
         let dispatch = Arc::new(Inbox::new(clock.clone()));
         let origin = PolicyOrigin {
@@ -726,6 +805,16 @@ impl Run {
             clock,
             dispatch.status.clone(),
         )?;
+        if let Some(ready) = decision_ready {
+            let (sender, receiver) =
+                eew_backend::site::policy::current::regional_publication_channel(
+                    &worker.policy,
+                    worker.active_decisions()?.owner(),
+                    started.monotonic,
+                );
+            worker.view = Some(sender);
+            ready.send(Some(receiver)).unwrap_or(());
+        }
         let terminal = worker.terminal.clone();
         let declaration_hash = configuration
             .epochs
@@ -762,6 +851,9 @@ impl Run {
                 let outcome = worker.process(&inputs);
                 if let Err(error) = &outcome {
                     worker.status.fail(error.to_string());
+                    if let Some(view) = &worker.view {
+                        view.fail();
+                    }
                 }
                 let end = outcome.unwrap_or("unconfirmed");
                 let bytes =

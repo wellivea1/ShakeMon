@@ -26,6 +26,7 @@ type StationProcessorFor<D> = StationProcessor<D, fn(f64) -> Result<D, StationEr
 pub use eew_detect::refine::WindowPosition as RefinementWindowPosition;
 pub use eew_station::StationProcessorConfig;
 
+pub mod count_window;
 pub mod displacement;
 pub mod monitor;
 pub mod motion;

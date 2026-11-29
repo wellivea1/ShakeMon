@@ -48,6 +48,8 @@ Terrain and water establish orientation. Roads, labels and scientific marks use 
 
 Paint terrain first, then the scientific surface, then geographic linework, source and station marks, and labels. Reserve screen space for selected marks before placing town names. The night palette changes terrain and label contrast while preserving each mark’s meaning. The analysis toolbar owns zoom, fit and layer controls. The map edge holds the distance scale and a key for the displayed field.
 
+A solid cyan P line and a dashed violet S line show where the published phase arrival time equals the replay clock. When the field and replay clock are available, the analysis map labels each enabled front separately from the shaded shaking field. A finite source can give strongly elongated near-fault shaking and almost circular first arrivals in a uniform velocity model.
+
 A published regular grid draws **one value per native cell**. Missing or unsupported cells leave the base visible. Edges are optional and follow the actual rows and columns. The opacity control changes only compositing. Numerical inspection uses the original value and grid. Reported point intensities use their own ordinal scale. Preserve the distinction between an epicentre, an estimate at a cell, and an observation at a station.
 
 ## Symbols and station inspection

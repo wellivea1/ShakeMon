@@ -3341,7 +3341,7 @@ fn canonical_source(record: &NormalizedWaveformRecord) -> &str {
 /// fraction of the sample interval: a fraction scales with rate, so one rule
 /// would permit 5 ms at 100 Hz and 500 ms at 1 Hz, concealing real data loss
 /// on low-rate streams while looking strict on fast ones.
-fn compare_sample_times(
+pub(crate) fn compare_sample_times(
     previous_end: UtcTimestamp,
     current_start: UtcTimestamp,
     previous_precision: TimingPrecision,

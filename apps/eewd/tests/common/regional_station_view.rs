@@ -1035,7 +1035,7 @@ type LocalMonitorStream = tokio::net::windows::named_pipe::NamedPipeClient;
 #[cfg(not(windows))]
 type LocalMonitorStream = tokio::net::UnixStream;
 
-async fn connect_local_monitor(
+pub(super) async fn connect_local_monitor(
     endpoint: &str,
 ) -> Result<(LocalMonitorStream, eew_protocol::Snapshot, OpaqueId), Box<dyn Error>> {
     use eew_backend::{DEFAULT_MAX_FRAME_BYTES, client_hello, read_frame, write_frame};

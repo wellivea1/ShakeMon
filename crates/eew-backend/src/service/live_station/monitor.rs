@@ -5,6 +5,7 @@ use super::{
 use crate::{
     LinkState,
     live_station::{
+        count_window,
         monitor::{MAX_STATIONS, Monitor, PRODUCT_ID, SCHEMA, Station, Subscription},
         view::View,
     },
@@ -83,14 +84,21 @@ impl Source {
         Ok(Some(Cut { inputs, revision }))
     }
 
-    fn envelope(
+    pub(super) fn has_count_lanes(&self) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|subscription| subscription.receiver.borrow().count_lane.is_some())
+    }
+
+    fn envelopes(
         &self,
         cut: &Cut,
         producer: &ProducerIdentity,
         observed: ClockReading,
         revision: Revision,
-    ) -> Result<(Operation, ProductEnvelope), BackendError> {
+    ) -> Result<Vec<(Operation, ProductEnvelope)>, BackendError> {
         let mut stations = Vec::with_capacity(self.subscriptions.len());
+        let mut lanes = Vec::new();
         for (subscription, (view, closed)) in self.subscriptions.iter().zip(&cut.inputs) {
             let mut health = view.health.clone();
             if observed.monotonic < health.observed.monotonic {
@@ -110,6 +118,17 @@ impl Source {
             } else {
                 None
             };
+            if let Some(mut lane) = view.count_lane.clone() {
+                lane.last_completed = lane.last_completed.filter(|window| {
+                    active_transport_session.as_deref() == Some(window.transport_session.as_str())
+                        && window.detector_input_completed_monotonic <= observed.monotonic
+                        && health.channels.iter().any(|channel| {
+                            channel.canonical_source == lane.canonical_source
+                                && window.matches_channel(channel)
+                        })
+                });
+                lanes.push(lane);
+            }
             stations.push(Station {
                 network: subscription.station.network().to_owned(),
                 station: subscription.station.station().to_owned(),
@@ -133,7 +152,30 @@ impl Source {
             Vec::new(),
             serde_json::to_value(monitor).map_err(|error| invalid(&error.to_string()))?,
         )?;
-        Ok((Operation::Upsert, product))
+        let mut products = vec![(Operation::Upsert, product)];
+        if !lanes.is_empty() {
+            lanes.sort_unstable_by(|a, b| a.canonical_source.cmp(&b.canonical_source));
+            let windows = count_window::Windows {
+                schema_version: count_window::SCHEMA.to_owned(),
+                lanes,
+            };
+            if !windows.valid() {
+                return Err(invalid("invalid count-detector window observation"));
+            }
+            let count_product = crate::scenario::envelope(
+                producer,
+                ProtocolTimestamp::from_utc(observed.utc.utc()),
+                count_window::PRODUCT_ID,
+                ProductKind::StationState,
+                count_window::SCHEMA,
+                revision,
+                Lifecycle::Active,
+                windows.capture_parents(),
+                serde_json::to_value(windows).map_err(|error| invalid(&error.to_string()))?,
+            )?;
+            products.push((Operation::Upsert, count_product));
+        }
+        Ok(products)
     }
 
     pub(super) fn publish(
@@ -141,8 +183,8 @@ impl Source {
         cut: &Cut,
         producer: &ProducerIdentity,
         observed: ClockReading,
-    ) -> Result<(Operation, ProductEnvelope), BackendError> {
-        self.envelope(cut, producer, observed, cut.revision)
+    ) -> Result<Vec<(Operation, ProductEnvelope)>, BackendError> {
+        self.envelopes(cut, producer, observed, cut.revision)
     }
 
     pub(super) fn commit(&mut self, cut: Cut) {
@@ -153,12 +195,12 @@ impl Source {
         &self,
         producer: &ProducerIdentity,
         observed: ClockReading,
-    ) -> Result<(Operation, ProductEnvelope), BackendError> {
+    ) -> Result<Vec<(Operation, ProductEnvelope)>, BackendError> {
         let cut = self
             .accepted
             .as_ref()
             .ok_or_else(|| invalid("regional monitor cut unavailable"))?;
-        self.envelope(cut, producer, observed, Revision::FIRST)
+        self.envelopes(cut, producer, observed, Revision::FIRST)
     }
 
     pub(super) fn rebuild_committed(&mut self) {

@@ -6,12 +6,19 @@ use super::{
     Stream, SystemTime, UNIX_EPOCH, connect, read_frame, snapshot, write_frame,
 };
 use eew_products::ground_motion_v2::{MotionPeaks, StationMotionObservation};
-use eew_protocol::{ProductKind, Revision, Sha256Hex};
+use eew_protocol::{Delta, ProductEnvelope, ProductKind, Revision, Sha256Hex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 
 const REFERENCE: &str = "ede0790d583b367ce60875b8dc2e6bf09e936897eaa2db8e57c2423329b6bb43";
+const ORIGINAL_SEEK_NS: u64 = 180_000_000_000;
+const ORIGINAL_START_UTC_NS: i64 = 1_795_887_074_000_400_000;
+const EVENT_START_UTC_NS: i64 = 1_795_887_036_000_400_000;
+// The latest complete source record needed for the event window ends here.
+// Several adjacent sample windows share that modeled archive availability.
+const EVENT_RELEASE_NS: u64 = 130_730_400_000;
+
 const MODES: [(&str, &str, &str); 3] = [
     (
         "compensated",
@@ -43,7 +50,7 @@ async fn send(
     id: &str,
     command_type: CommandType,
     arguments: CommandArguments,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Option<Box<Delta>>, Box<dyn Error>> {
     let command = Command {
         schema_version: COMMAND_SCHEMA.to_owned(),
         protocol_version: PROTOCOL_VERSION.to_owned(),
@@ -57,19 +64,30 @@ async fn send(
         arguments,
     };
     let id = command.command_id.clone();
+    let after_sequence = command.arguments.after_sequence;
     write_frame(
         stream,
         &LogicalMessage::Command(Box::new(command)),
         DEFAULT_MAX_FRAME_BYTES,
     )
     .await?;
+    let mut caught_up = None;
     loop {
         match read_frame(stream, DEFAULT_MAX_FRAME_BYTES).await? {
             LogicalMessage::CommandResult(result)
                 if result.command_id == id && result.status != CommandStatus::Accepted =>
             {
                 assert_eq!(result.status, CommandStatus::Completed, "{result:?}");
-                return Ok(());
+                return Ok(caught_up);
+            }
+            LogicalMessage::Delta(delta)
+                if command_type == CommandType::RequestCatchUp
+                    && Some(delta.previous_sequence) == after_sequence =>
+            {
+                assert!(
+                    caught_up.replace(delta).is_none(),
+                    "duplicate catch-up delta"
+                );
             }
             LogicalMessage::ProtocolError(error) => return Err(format!("{error:?}").into()),
             _ => {}
@@ -85,7 +103,7 @@ async fn command_and_snapshot(
 ) -> Result<Snapshot, Box<dyn Error>> {
     let mut stream = connect(endpoint).await?;
     let (initial, client) = snapshot(&mut stream).await?;
-    send(&mut stream, &initial, client, id, command_type, arguments).await?;
+    let _ = send(&mut stream, &initial, client, id, command_type, arguments).await?;
     drop(stream);
     let mut stream = connect(endpoint).await?;
     let (adopted, _) = snapshot(&mut stream).await?;
@@ -176,6 +194,99 @@ async fn open_modes(
     selected.ok_or_else(|| "selected pipeline fingerprint".into())
 }
 
+fn compare_motion_window(
+    envelope: &ProductEnvelope,
+    cut: &Snapshot,
+    reference: &Value,
+    fingerprint: &str,
+    start: i64,
+) -> Result<(), Box<dyn Error>> {
+    let value: StationMotionObservation = serde_json::from_value(envelope.payload.clone())?;
+    value.validate()?;
+    if !envelope.lifecycle.is_current() || value.pgv.peaks.is_none() || value.pga.peaks.is_none() {
+        return Err(format!(
+            "RPV motion at {start} withheld: {:?}, PGV {:?}, PGA {:?}",
+            envelope.lifecycle, value.pgv.unavailable_reason, value.pga.unavailable_reason
+        )
+        .into());
+    }
+    assert_eq!(value.station_id, "CI.RPV.");
+    assert_eq!(value.input_unit.as_deref(), Some("M/S"));
+    assert_eq!(value.pipeline_configuration_sha256, fingerprint);
+    assert_eq!(value.evidence_class, "historical_scientific_replay");
+    assert_eq!(value.source_clock_accuracy, "unknown");
+    assert!(value.experimental && !value.warning_capability);
+    assert_eq!(value.inputs.len(), 3);
+    for input in &value.inputs {
+        let binding = format!("{}:{}", input.canonical_source, input.metadata_epoch_sha256);
+        let snapshot_digest = Sha256Hex::parse(&input.metadata_snapshot_sha256)?;
+        assert_eq!(
+            reference["metadata_snapshot_sha256"],
+            input.metadata_snapshot_sha256
+        );
+        assert_eq!(
+            reference["metadata_epochs"][&input.canonical_source],
+            input.metadata_epoch_sha256
+        );
+        assert_eq!(reference["response_sha256"], input.response_sha256);
+        assert!(envelope.lineage.iter().any(|lineage| {
+            lineage.id.as_str() == binding && lineage.sha256 == Some(snapshot_digest)
+        }));
+    }
+    assert_eq!(value.available_at_utc, envelope.created_utc.utc());
+    let expiry = envelope.expiry_utc.ok_or("station motion lease")?;
+    let cursor = cut.clock.data_time_utc.ok_or("historical sample clock")?;
+    assert!(envelope.created_utc <= cursor && cursor < expiry);
+    assert_eq!(
+        expiry.unix_nanos() - envelope.created_utc.unix_nanos(),
+        30_000_000_000
+    );
+    assert!(envelope.revision > Revision::FIRST);
+    assert_eq!(value.instrument_residual_delay_nanos, Some(19_770_000));
+    assert_eq!(value.pgv.conversion_delay_nanos, 0);
+    assert_eq!(value.pga.conversion_history_samples, 33);
+    assert_eq!(value.pga.conversion_delay_nanos, 320_000_000);
+    assert_eq!(value.sample_rate_hz, 50);
+    assert_eq!(
+        value.causality,
+        eew_products::ground_motion::Causality::Causal
+    );
+    let end = start + 1_000_000_000;
+    for metric in [&value.pgv, &value.pga] {
+        assert_eq!(metric.valid_sample_count, 50);
+        assert_eq!(
+            metric.valid_grid_start_utc.map(|utc| utc.unix_nanos()),
+            Some(start)
+        );
+        assert_eq!(
+            metric
+                .valid_grid_end_exclusive_utc
+                .map(|utc| utc.unix_nanos()),
+            Some(end),
+        );
+    }
+    let expected = &reference["motion_windows"][start.to_string()];
+    assert!(expected.is_object(), "missing fixed reference at {start}");
+    compare_peaks(
+        &expected["pgv"],
+        value.pgv.peaks.as_ref().ok_or("PGV peaks")?,
+    )?;
+    compare_peaks(
+        &expected["pga"],
+        value.pga.peaks.as_ref().ok_or("PGA peaks")?,
+    )
+}
+
+fn original_window_start(envelope: &ProductEnvelope) -> Option<i64> {
+    envelope.payload["waveform_health"]["component_window"]["record_start_utc"].as_i64()
+}
+
+fn is_event_motion(envelope: &ProductEnvelope) -> bool {
+    envelope.product_kind == ProductKind::StationGroundMotion
+        && (envelope.payload["pgv"]["valid_grid_start_utc"].as_i64() == Some(EVENT_START_UTC_NS)
+            || original_window_start(envelope) == Some(EVENT_START_UTC_NS))
+}
+
 #[allow(
     clippy::print_stdout,
     reason = "the ignored archive control emits the matched replay position"
@@ -185,89 +296,131 @@ async fn verify_motion(
     reference: &Value,
     fingerprint: &str,
 ) -> Result<(), Box<dyn Error>> {
-    for seconds in [180_u64, 215, 235] {
-        let cut = command_and_snapshot(
-            endpoint,
-            &format!("seek-{seconds}"),
-            CommandType::Seek,
-            CommandArguments {
-                seek_position_ns: Some(seconds * 1_000_000_000),
-                ..Default::default()
-            },
-        )
-        .await?;
-        assert_eq!(cut.clock.replay_position_ns, Some(seconds * 1_000_000_000));
-        let Some(envelope) = cut.products.iter().find(|product| {
+    let cut = command_and_snapshot(
+        endpoint,
+        "seek-180",
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(ORIGINAL_SEEK_NS),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(cut.clock.replay_position_ns, Some(ORIGINAL_SEEK_NS));
+    let envelope = cut
+        .products
+        .iter()
+        .find(|product| {
             product.product_kind == ProductKind::StationGroundMotion
                 && product.lifecycle.is_current()
                 && product.payload["pgv"]["peaks"].is_object()
                 && product.payload["pga"]["peaks"].is_object()
-        }) else {
-            continue;
-        };
-        let value: StationMotionObservation = serde_json::from_value(envelope.payload.clone())?;
-        value.validate()?;
-        assert_eq!(value.station_id, "CI.RPV.");
-        assert_eq!(value.input_unit.as_deref(), Some("M/S"));
-        assert_eq!(value.pipeline_configuration_sha256, fingerprint);
-        assert_eq!(value.evidence_class, "historical_scientific_replay");
-        assert_eq!(value.source_clock_accuracy, "unknown");
-        assert!(value.experimental && !value.warning_capability);
-        assert_eq!(value.inputs.len(), 3);
-        for input in &value.inputs {
-            let binding = format!("{}:{}", input.canonical_source, input.metadata_epoch_sha256);
-            let snapshot_digest = Sha256Hex::parse(&input.metadata_snapshot_sha256)?;
-            assert_eq!(
-                reference["metadata_snapshot_sha256"],
-                input.metadata_snapshot_sha256
-            );
-            assert_eq!(
-                reference["metadata_epochs"][&input.canonical_source],
-                input.metadata_epoch_sha256
-            );
-            assert_eq!(reference["response_sha256"], input.response_sha256);
-            assert!(envelope.lineage.iter().any(|lineage| {
-                lineage.id.as_str() == binding && lineage.sha256 == Some(snapshot_digest)
-            }));
-        }
-        assert_eq!(value.available_at_utc, envelope.created_utc.utc());
-        let expiry = envelope.expiry_utc.ok_or("station motion lease")?;
-        let cursor = cut.clock.data_time_utc.ok_or("historical sample clock")?;
-        assert!(envelope.created_utc <= cursor && cursor < expiry);
-        assert_eq!(
-            expiry.unix_nanos() - envelope.created_utc.unix_nanos(),
-            30_000_000_000
-        );
-        assert!(envelope.revision > Revision::FIRST);
-        assert_eq!(value.instrument_residual_delay_nanos, Some(19_770_000));
-        assert_eq!(value.pgv.conversion_delay_nanos, 0);
-        assert_eq!(value.pga.conversion_history_samples, 33);
-        assert_eq!(value.pga.conversion_delay_nanos, 320_000_000);
-        let start = value
-            .pgv
-            .valid_grid_start_utc
-            .ok_or("original motion sample grid")?;
-        if value.pgv.valid_sample_count != 50
-            || value.pga.valid_sample_count != 50
-            || value.pga.valid_grid_start_utc != Some(start)
-        {
-            continue;
-        }
-        let start = start.unix_nanos();
-        let expected = &reference["motion_windows"][start.to_string()];
-        assert!(expected.is_object(), "missing fixed reference at {start}");
-        compare_peaks(
-            &expected["pgv"],
-            value.pgv.peaks.as_ref().ok_or("PGV peaks")?,
-        )?;
-        compare_peaks(
-            &expected["pga"],
-            value.pga.peaks.as_ref().ok_or("PGA peaks")?,
-        )?;
-        println!("RPV pipe: seek {seconds}s, 50 samples at original UTC {start}, warning=false");
-        return Ok(());
-    }
-    Err("no active full-window RPV motion at the retained seek points".into())
+        })
+        .ok_or("no current numeric RPV motion at the original 180 s seek")?;
+    compare_motion_window(
+        envelope,
+        &cut,
+        reference,
+        fingerprint,
+        ORIGINAL_START_UTC_NS,
+    )?;
+    println!(
+        "RPV pipe: seek 180s, 50 samples at original UTC {ORIGINAL_START_UTC_NS}, warning=false"
+    );
+    Ok(())
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "the ignored archive control reports the retained event revision and release"
+)]
+async fn verify_event_motion(
+    endpoint: &str,
+    reference: &Value,
+    fingerprint: &str,
+) -> Result<(), Box<dyn Error>> {
+    // A snapshot keeps only the latest station revision. Recover the committed
+    // window from bounded same-epoch catch-up, even when a sibling supersedes it.
+    let before = command_and_snapshot(
+        endpoint,
+        "seek-before-event-motion-release",
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(EVENT_RELEASE_NS - 1),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(before.clock.replay_position_ns, Some(EVENT_RELEASE_NS - 1));
+    assert!(
+        !before.products.iter().any(is_event_motion),
+        "event station motion was present before complete-record availability"
+    );
+
+    let after = command_and_snapshot(
+        endpoint,
+        "seek-event-motion-release",
+        CommandType::Seek,
+        CommandArguments {
+            seek_position_ns: Some(EVENT_RELEASE_NS),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(after.clock.replay_position_ns, Some(EVENT_RELEASE_NS));
+    assert_eq!(before.stream_epoch, after.stream_epoch);
+    let mut stream = connect(endpoint).await?;
+    let (current, client) = snapshot(&mut stream).await?;
+    assert_eq!(current.stream_epoch, after.stream_epoch);
+    assert_eq!(current.sequence, after.sequence);
+    let delta = send(
+        &mut stream,
+        &current,
+        client,
+        "catch-up-event-motion-release",
+        CommandType::RequestCatchUp,
+        CommandArguments {
+            after_sequence: Some(before.sequence),
+            ..Default::default()
+        },
+    )
+    .await?
+    .ok_or("no retained motion changes at the modeled event availability")?;
+    assert_eq!(delta.service_instance_id, after.service_instance_id);
+    assert_eq!(delta.stream_epoch, after.stream_epoch);
+    assert_eq!(delta.previous_sequence, before.sequence);
+    assert_eq!(delta.sequence, after.sequence);
+    assert_eq!(delta.clock.replay_position_ns, Some(EVENT_RELEASE_NS));
+    assert!(!delta.coalesced);
+
+    let station_changes = delta
+        .changes
+        .iter()
+        .map(|change| &change.product)
+        .filter(|product| product.product_kind == ProductKind::StationGroundMotion);
+    let mut event_changes = station_changes
+        .clone()
+        .filter(|product| is_event_motion(product));
+    let envelope = event_changes.next().ok_or_else(|| {
+        let observed: Vec<_> = station_changes.map(original_window_start).collect();
+        format!(
+            "event window {EVENT_START_UTC_NS} absent from retained station windows {observed:?}"
+        )
+    })?;
+    assert!(
+        event_changes.next().is_none(),
+        "duplicate event-window revision"
+    );
+    assert_eq!(Some(envelope.created_utc), after.clock.data_time_utc);
+    compare_motion_window(envelope, &after, reference, fingerprint, EVENT_START_UTC_NS)?;
+    println!(
+        concat!(
+            "RPV pipe: event window {} at replay release {} ns, ",
+            "revision {:?}, 50 samples, warning=false"
+        ),
+        EVENT_START_UTC_NS, EVENT_RELEASE_NS, envelope.revision
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -301,7 +454,8 @@ async fn archived_rpv_phase_slope_uses_verified_descriptor_and_original_motion()
     let _daemon = Daemon(process.spawn()?);
     tokio::time::timeout(Duration::from_secs(180), async {
         let selected = open_modes(&endpoint, evidence, &reference).await?;
-        verify_motion(&endpoint, &reference, &selected).await
+        verify_motion(&endpoint, &reference, &selected).await?;
+        verify_event_motion(&endpoint, &reference, &selected).await
     })
     .await?
 }
