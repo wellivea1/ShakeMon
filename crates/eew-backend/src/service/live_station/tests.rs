@@ -163,12 +163,54 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
         warmup_samples: 98,
         opening_tests: 0,
     };
+    let refused = |record: String,
+                   chunk: String,
+                   start: &str,
+                   end: &str|
+     -> Result<count_window::CompletedWindow, Box<dyn Error>> {
+        let mut observation = witness.clone();
+        observation.capture_record_id = OpaqueId::new("capture_record_id", record)?;
+        observation.capture_chunk_sha256 = Sha256Hex::parse(&chunk)?;
+        observation.start_utc = ProtocolTimestamp::parse(start)?.utc();
+        observation.end_exclusive_utc = ProtocolTimestamp::parse(end)?.utc();
+        observation.source_first_sample_index = 0;
+        observation.source_sample_count = u32::try_from(
+            (observation.end_exclusive_utc.unix_nanos() - observation.start_utc.unix_nanos())
+                / 10_000_000,
+        )?;
+        observation.samples_offered = 0;
+        observation.warmup_samples = 0;
+        Ok(count_window::CompletedWindow {
+            observation,
+            disposition: Some(count_window::Disposition::InputRefused {
+                reason: count_window::QualifiedCountUnavailableReason::ComponentProcessingBasisUnavailable,
+            }),
+        })
+    };
+    let earlier = [
+        refused(
+            "77".repeat(32),
+            "88".repeat(32),
+            "2026-10-11T00:00:00.800Z",
+            "2026-10-11T00:00:00.910Z",
+        )?,
+        refused(
+            "99".repeat(32),
+            "aa".repeat(32),
+            "2026-10-11T00:00:00.810Z",
+            "2026-10-11T00:00:00.950Z",
+        )?,
+    ];
+    let latest = count_window::CompletedWindow {
+        observation: witness.clone(),
+        disposition: Some(count_window::Disposition::Offered),
+    };
     view.count_lane = Some(count_window::Lane {
         canonical_source: source.to_owned(),
-        last_completed: Some(count_window::CompletedWindow {
-            observation: witness.clone(),
-            disposition: Some(count_window::Disposition::Offered),
-        }),
+        last_completed: Some(count_window::CompletedBatch::from_windows(
+            latest.clone(),
+            earlier.iter(),
+        )),
     });
     view.active_transport_session = Some(Arc::from(session));
     view.health.observed = clock.now()?;
@@ -206,16 +248,23 @@ fn count_window_keeps_its_98_of_98_warmup_parent_and_withholds_after_loss()
     assert_eq!(companion.producer, before.producer);
     assert_eq!(companion.created_utc, before.created_utc);
     assert_eq!(companion.effective_utc, before.effective_utc);
-    assert_eq!(companion.lineage, before.lineage);
+    assert_eq!(
+        companion.lineage,
+        [
+            witness.capture_parent(),
+            earlier[0].observation.capture_parent(),
+            earlier[1].observation.capture_parent()
+        ]
+    );
     let details: count_window::Details = serde_json::from_value(companion.payload.clone())?;
     assert_eq!(details.observations(), initial);
-    assert_eq!(
-        details.lanes[0]
-            .last_completed
-            .as_ref()
-            .and_then(|window| window.disposition.as_ref()),
-        Some(&count_window::Disposition::Offered)
-    );
+    let published = details.lanes[0]
+        .last_completed
+        .as_ref()
+        .ok_or("completed batch")?;
+    assert_eq!(published.latest, latest);
+    assert_eq!(published.earlier_refusals, earlier);
+    assert!(!published.earlier_refusals_truncated);
     let monitor: monitor::Monitor =
         serde_json::from_value(service.store.get(&roster).ok_or("roster")?.payload.clone())?;
     assert_eq!(

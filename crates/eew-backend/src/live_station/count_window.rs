@@ -12,6 +12,7 @@ pub const SCHEMA: &str = "eew.product.regional-count-detector-windows/1";
 pub const PRODUCT_ID: &str = "development.regional.count-detector-windows";
 pub const DETAILS_SCHEMA: &str = "eew.product.regional-count-window-details/1";
 pub const DETAILS_PRODUCT_ID: &str = "development.regional.count-window-details";
+const MAX_EARLIER_REFUSALS: usize = 8;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -182,19 +183,83 @@ impl CompletedWindow {
                 None => true,
             }
     }
+
+    fn is_refusal(&self) -> bool {
+        matches!(
+            self.disposition,
+            Some(Disposition::InputRefused { .. } | Disposition::HealthWithheld)
+        )
+    }
+}
+
+/// One processing update can finish several original slices before the next station cut.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletedBatch {
+    pub latest: CompletedWindow,
+    pub earlier_refusals: Vec<CompletedWindow>,
+    pub earlier_refusals_truncated: bool,
+}
+
+impl CompletedBatch {
+    #[must_use]
+    pub fn from_windows<'a>(
+        latest: CompletedWindow,
+        earlier: impl DoubleEndedIterator<Item = &'a CompletedWindow>,
+    ) -> Self {
+        let mut earlier_refusals = Vec::new();
+        let mut earlier_refusals_truncated = false;
+        for window in earlier.rev().filter(|window| window.is_refusal()) {
+            if earlier_refusals.len() == MAX_EARLIER_REFUSALS {
+                earlier_refusals_truncated = true;
+                break;
+            }
+            if same_basis(&window.observation, &latest.observation) {
+                earlier_refusals.push(window.clone());
+            } else {
+                earlier_refusals_truncated = true;
+            }
+        }
+        earlier_refusals.reverse();
+        Self {
+            latest,
+            earlier_refusals,
+            earlier_refusals_truncated,
+        }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.latest.valid()
+            && self.earlier_refusals.len() <= MAX_EARLIER_REFUSALS
+            && self.earlier_refusals.iter().all(|window| {
+                window.is_refusal()
+                    && window.valid()
+                    && same_basis(&window.observation, &self.latest.observation)
+                    && window.observation != self.latest.observation
+                    && window.observation.detector_input_completed_monotonic
+                        <= self.latest.observation.detector_input_completed_monotonic
+            })
+    }
+}
+
+fn same_basis(left: &Observation, right: &Observation) -> bool {
+    left.transport_session == right.transport_session
+        && left.metadata_snapshot_sha256 == right.metadata_snapshot_sha256
+        && left.metadata_epoch_sha256 == right.metadata_epoch_sha256
+        && left.configuration_sha256 == right.configuration_sha256
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Details {
     pub schema_version: String,
-    pub lanes: Vec<Lane<CompletedWindow>>,
+    pub lanes: Vec<Lane<CompletedBatch>>,
 }
 
 impl Details {
     #[must_use]
     pub fn valid(&self) -> bool {
-        self.schema_version == DETAILS_SCHEMA && valid_lanes(&self.lanes, CompletedWindow::valid)
+        self.schema_version == DETAILS_SCHEMA && valid_lanes(&self.lanes, CompletedBatch::valid)
     }
 
     pub(crate) fn observations(&self) -> Windows {
@@ -208,7 +273,7 @@ impl Details {
                     last_completed: lane
                         .last_completed
                         .as_ref()
-                        .map(|window| window.observation.clone()),
+                        .map(|batch| batch.latest.observation.clone()),
                 })
                 .collect(),
         }
@@ -216,14 +281,20 @@ impl Details {
 
     #[must_use]
     pub fn capture_parents(&self) -> Vec<LineageReference> {
-        self.lanes
+        let mut parents = Vec::new();
+        for batch in self
+            .lanes
             .iter()
-            .filter_map(|lane| {
-                lane.last_completed
-                    .as_ref()
-                    .map(|window| window.observation.capture_parent())
-            })
-            .collect()
+            .filter_map(|lane| lane.last_completed.as_ref())
+        {
+            for window in std::iter::once(&batch.latest).chain(&batch.earlier_refusals) {
+                let parent = window.observation.capture_parent();
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+            }
+        }
+        parents
     }
 }
 

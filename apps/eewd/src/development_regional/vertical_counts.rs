@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::{
-    count_window::CompletedWindow,
+    count_window::CompletedBatch,
     vertical_counts::{CountAssembly, SOURCES, Station, Update},
 };
 use eew_core::{
@@ -161,7 +161,7 @@ struct Counters {
 pub(super) enum WindowChange {
     Unchanged,
     Withheld,
-    Completed(Box<CompletedWindow>),
+    Completed(Box<CompletedBatch>),
 }
 
 pub(super) struct Report {
@@ -286,13 +286,20 @@ impl Lane {
                 frame.diagnostics.opening_threshold_crossings as u64;
             self.counters.candidates += frame.candidates.len() as u64;
         }
-        let window = match update.frames.last() {
-            Some(frame) => frame
-                .count_window
-                .clone()
-                .map_or(WindowChange::Withheld, |window| {
-                    WindowChange::Completed(Box::new(window))
-                }),
+        let window = match update.frames.split_last() {
+            Some((frame, earlier)) => {
+                frame
+                    .count_window
+                    .clone()
+                    .map_or(WindowChange::Withheld, |window| {
+                        let earlier = earlier
+                            .iter()
+                            .filter_map(|frame| frame.count_window.as_ref());
+                        WindowChange::Completed(Box::new(CompletedBatch::from_windows(
+                            window, earlier,
+                        )))
+                    })
+            }
             None => WindowChange::Unchanged,
         };
         Some(Report {

@@ -119,7 +119,7 @@ impl Source {
                 None
             };
             if let Some(mut lane) = view.count_lane.clone() {
-                lane.last_completed = lane.last_completed.filter(|window| {
+                let in_current_scope = |window: &count_window::CompletedWindow| {
                     let window = &window.observation;
                     active_transport_session.as_deref() == Some(window.transport_session.as_str())
                         && window.detector_input_completed_monotonic <= observed.monotonic
@@ -127,7 +127,15 @@ impl Source {
                             channel.canonical_source == lane.canonical_source
                                 && window.matches_channel(channel)
                         })
-                });
+                };
+                lane.last_completed = lane
+                    .last_completed
+                    .filter(|batch| in_current_scope(&batch.latest));
+                if let Some(batch) = &mut lane.last_completed {
+                    let before = batch.earlier_refusals.len();
+                    batch.earlier_refusals.retain(in_current_scope);
+                    batch.earlier_refusals_truncated |= batch.earlier_refusals.len() != before;
+                }
                 lanes.push(lane);
             }
             stations.push(Station {

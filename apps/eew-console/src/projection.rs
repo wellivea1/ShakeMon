@@ -623,6 +623,7 @@ impl Projected {
                 current
             });
         }
+        projected.bind_count_window_details();
         projected.bind_live_waveform_support(envelopes);
         projected.bind_site_motion(envelopes);
         projected.bind_motion_envelopes(envelopes);
@@ -1013,13 +1014,18 @@ impl Projected {
             {
                 let details = decode!(count_window::Details);
                 let same_cut = [
-                    eew_backend::live_station::monitor::PRODUCT_ID,
-                    count_window::PRODUCT_ID,
+                    (
+                        eew_backend::live_station::monitor::PRODUCT_ID,
+                        eew_backend::live_station::monitor::SCHEMA,
+                    ),
+                    (count_window::PRODUCT_ID, count_window::SCHEMA),
                 ]
                 .iter()
-                .all(|id| {
+                .all(|(id, schema)| {
                     envelopes.iter().any(|parent| {
                         parent.product_id.as_str() == *id
+                            && parent.product_kind == EnvelopeKind::StationState
+                            && parent.payload_schema_version == *schema
                             && parent.lifecycle.is_current()
                             && parent.revision == envelope.revision
                             && parent.created_utc == envelope.created_utc
@@ -2426,15 +2432,65 @@ impl Projected {
             .find(|lane| lane.canonical_source == source)
     }
 
-    pub(crate) fn regional_count_disposition(
+    fn bind_count_window_details(&mut self) {
+        let Some(details) = &self.regional_count_details else {
+            return;
+        };
+        let bound = self
+            .regional_station_monitor
+            .as_ref()
+            .zip(self.regional_count_windows.as_ref())
+            .is_some_and(|(monitor, windows)| {
+                monitor.revision == details.revision
+                    && monitor.created_utc == details.created_utc
+                    && monitor.effective_utc == details.effective_utc
+                    && windows.revision == details.revision
+                    && windows.created_utc == details.created_utc
+                    && windows.effective_utc == details.effective_utc
+                    && windows.payload.lanes.len() == details.payload.lanes.len()
+                    && windows
+                        .payload
+                        .lanes
+                        .iter()
+                        .zip(&details.payload.lanes)
+                        .all(|(legacy, detailed)| {
+                            legacy.canonical_source == detailed.canonical_source
+                                && legacy.last_completed.as_ref()
+                                    == detailed
+                                        .last_completed
+                                        .as_ref()
+                                        .map(|batch| &batch.latest.observation)
+                                && monitor.payload.stations.iter().any(|station| {
+                                    station
+                                        .health
+                                        .configured_sources
+                                        .contains(&legacy.canonical_source)
+                                })
+                        })
+            });
+        if !bound {
+            let product_id = details.product_id.clone();
+            self.regional_count_details = None;
+            if let Some(held) = self
+                .ledger
+                .iter_mut()
+                .find(|product| product.product_id == product_id)
+            {
+                held.drawn = false;
+                held.display_withheld_reason = Some(
+                    "Count window details do not match the decoded station and observation cut."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn regional_count_batch(
         &self,
         source: &str,
         observation: &count_window::Observation,
-    ) -> Option<&count_window::Disposition> {
-        if self.regional_count_lane(source)?.last_completed.as_ref()? != observation {
-            return None;
-        }
-        let completed = self
+    ) -> Option<&count_window::CompletedBatch> {
+        let batch = self
             .regional_count_details
             .as_ref()?
             .payload
@@ -2443,10 +2499,7 @@ impl Projected {
             .find(|lane| lane.canonical_source == source)?
             .last_completed
             .as_ref()?;
-        if completed.observation != *observation {
-            return None;
-        }
-        completed.disposition.as_ref()
+        (batch.latest.observation == *observation).then_some(batch)
     }
 
     pub(crate) fn live_station_healths(

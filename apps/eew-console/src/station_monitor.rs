@@ -113,11 +113,10 @@ fn input_state(
 }
 
 pub(crate) fn count_window_explanation(
-    projected: &Projected,
-    source: &str,
+    disposition: Option<&Disposition>,
     observation: &Observation,
 ) -> Option<String> {
-    let text = match projected.regional_count_disposition(source, observation) {
+    let text = match disposition {
         Some(Disposition::InputRefused { reason }) => match reason {
             QualifiedCountUnavailableReason::ComponentProcessingBasisUnavailable => {
                 "Input refused · component basis unavailable".to_owned()
@@ -229,10 +228,24 @@ pub(crate) fn show(
                                 frame.opening_tests,
                                 window_age.as_secs_f64(),
                             ));
-                            if let Some(explanation) =
-                                count_window_explanation(projected, &lane.canonical_source, frame)
+                            let batch =
+                                projected.regional_count_batch(&lane.canonical_source, frame);
+                            let disposition =
+                                batch.and_then(|batch| batch.latest.disposition.as_ref());
+                            if let Some(explanation) = count_window_explanation(disposition, frame)
                             {
                                 ui.small(explanation);
+                            }
+                            if let Some(batch) = batch {
+                                if !batch.earlier_refusals.is_empty() {
+                                    ui.small(format!(
+                                        "Earlier refusals · {}",
+                                        batch.earlier_refusals.len()
+                                    ));
+                                }
+                                if batch.earlier_refusals_truncated {
+                                    ui.small("Some earlier refusals unavailable");
+                                }
                             }
                             ui.ctx().request_repaint_after(remaining);
                         } else {
@@ -552,10 +565,13 @@ mod tests {
                 schema_version: count_window::DETAILS_SCHEMA.to_owned(),
                 lanes: vec![count_window::Lane {
                     canonical_source: source.clone(),
-                    last_completed: Some(count_window::CompletedWindow {
-                        observation,
-                        disposition: Some(disposition),
-                    }),
+                    last_completed: Some(count_window::CompletedBatch::from_windows(
+                        count_window::CompletedWindow {
+                            observation,
+                            disposition: Some(disposition),
+                        },
+                        std::iter::empty(),
+                    )),
                 }],
             };
             let mut envelope = detector_cut.clone();
@@ -592,6 +608,34 @@ mod tests {
             assert!(readable.contains(expected), "{readable}");
             assert!(!readable.contains("Offer reason unavailable"), "{readable}");
         }
+        let mut later_warmup = detail_cut(
+            observation.clone(),
+            Disposition::FilterWarmup {
+                samples_after_frame: 100,
+                required_samples: 150,
+            },
+        );
+        let earlier = |source_first_sample_index| {
+            let mut observation = observation.clone();
+            observation.source_first_sample_index = source_first_sample_index;
+            count_window::CompletedWindow {
+                observation,
+                disposition: Some(Disposition::InputRefused {
+                    reason: QualifiedCountUnavailableReason::ComponentProcessingBasisUnavailable,
+                }),
+            }
+        };
+        let older_refusals = [earlier(3), earlier(5)];
+        later_warmup.payload["lanes"][0]["last_completed"]["earlier_refusals"] =
+            serde_json::to_value(&older_refusals).unwrap();
+        let batch =
+            Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone(), later_warmup]);
+        let readable = labels(&batch, now);
+        assert!(readable.contains("Earlier refusals · 2"), "{readable}");
+        assert!(
+            readable.contains("No filter-valid samples · 100/150 warmup"),
+            "{readable}"
+        );
         let mut wrong_origin = observation.clone();
         wrong_origin.source_first_sample_index += 1;
         let wrong = detail_cut(wrong_origin, Disposition::HealthWithheld);
