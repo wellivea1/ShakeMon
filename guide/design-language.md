@@ -23,7 +23,7 @@ The setup sheet opens over the real map, at the upper right. A personal user can
 
 The two analytical layouts let the user choose any workspace as home, including **Map + alert**. Choosing **Map** also exposes the starting trace-dock placement. A layout diagram on the review step follows those choices. The service connection and data source shown below it come from the running client. A personal display test is explicitly labelled and ends in place.
 
-On small windows the body scrolls between the fixed title and actions, above the alert card. An active local alert dismisses an untouched first-run sheet. **Close** and **Esc** discard the draft. On later launches the app opens the saved home directly. Visiting another workspace is temporary. In the map card use **Details → Startup layout…** to change the choice. Expanded workspaces provide the same command under **Tools**.
+On small windows the body scrolls between the fixed title and actions, above the alert card. **Tab** and **Shift+Tab** stay within the setup controls until the sheet closes. An active local alert dismisses an untouched first-run sheet. **Close** and **Esc** discard the draft. On later launches the app opens the saved home directly. Visiting another workspace is temporary. In the map card use **Details → Startup layout…** to change the choice. Expanded workspaces provide the same command under **Tools**.
 
 The startup preference belongs to the local OS user. It contains the selected layout, workspace and dock placement. Alert policy, delivery, provider connections and scientific configuration remain service responsibilities.
 
