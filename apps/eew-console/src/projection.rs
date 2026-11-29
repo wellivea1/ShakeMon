@@ -273,10 +273,6 @@ fn replay_prediction_matches_source(
 ) -> bool {
     use eew_products::source_v2::SourceRevisionV2;
     use sha2::{Digest, Sha256};
-    if field.source.live_timing.is_some() {
-        // Live ancestry and display leases use the original live publication.
-        return true;
-    }
     let revision = u64::from(field.source.revision);
     // A retained terminal source prevents later revisions of the same ID.
     let mut originals = envelopes
@@ -316,8 +312,8 @@ fn original_arrival_parent<'a>(
 
 impl Projected {
     pub fn from_backend(backend: &crate::client::BackendView, now: std::time::Instant) -> Self {
-        let mut projected = Self::from_envelopes(&backend.products);
-        projected.backend_mode = backend.mode;
+        let source_now = backend.publication_monotonic_at(now);
+        let mut projected = Self::from_cut(&backend.products, Some(backend), source_now);
         if backend.mode == Some(eew_protocol::BackendMode::ArchiveReplay) {
             // Bind immutable originals once per product cut. The site panel
             // checks the latest reported replay time without rehashing parents.
@@ -364,7 +360,6 @@ impl Projected {
         if backend.mode != Some(eew_protocol::BackendMode::LiveShadow) {
             return projected;
         }
-        let source_now = backend.publication_monotonic_at(now);
         let mut withheld = std::collections::BTreeSet::new();
         for product in backend.products.iter() {
             if product.lifecycle.is_current()
@@ -394,18 +389,9 @@ impl Projected {
                 .filter(|p| !withheld.contains(&p.product_id))
                 .cloned()
                 .collect();
-            projected = Self::from_envelopes(&visible);
+            projected = Self::from_cut(&visible, Some(backend), source_now);
             projected.ledger = ledger;
-            projected.backend_mode = backend.mode;
         }
-        projected.source_predictions.retain(|product| {
-            let current =
-                live::prediction_has_current_source(backend, &product.payload, source_now);
-            if !current {
-                withheld.insert(product.product_id.clone());
-            }
-            current
-        });
         projected.source_magnitudes.retain(|product| {
             let current = live::magnitude_has_current_source(backend, &product.payload, source_now);
             if !current {
@@ -502,8 +488,6 @@ impl Projected {
             if withheld.contains(&product.product_id) {
                 product.drawn = false;
                 product.display_withheld_reason = Some(match product.payload_schema_version.as_str() {
-                    eew_products::source_prediction::FIELD_SCHEMA =>
-                        "Shaking field unavailable without its exact current source revision and display lease.",
                     eew_products::local_magnitude::SOURCE_MAGNITUDE_SCHEMA =>
                         "Local magnitude unavailable without its exact current source revision and display lease.",
                     _ => "Live field withheld: connection/publication boundary unavailable or display lease elapsed; delivery accuracy unqualified",
@@ -579,9 +563,21 @@ impl Projected {
     /// Only current products are drawn. A cancelled or expired product is
     /// retained by the reducer so its absence can be explained, and drawing it
     /// would be presenting a withdrawn value as a live one.
+    #[cfg(test)]
     #[must_use]
     pub fn from_envelopes(envelopes: &[ProductEnvelope]) -> Self {
-        let mut projected = Self::default();
+        Self::from_cut(envelopes, None, None)
+    }
+
+    fn from_cut(
+        envelopes: &[ProductEnvelope],
+        backend: Option<&crate::client::BackendView>,
+        source_now: Option<u64>,
+    ) -> Self {
+        let mut projected = Self {
+            backend_mode: backend.and_then(|view| view.mode),
+            ..Self::default()
+        };
         for envelope in envelopes {
             // Recorded whatever happens to it. A withdrawn product is not drawn
             // -- that would present a retracted value as a live one -- but a
@@ -601,6 +597,30 @@ impl Projected {
             projected
                 .ledger
                 .push(HeldProduct::of(envelope, drawn, decode_failed));
+        }
+        if let Some(backend) =
+            backend.filter(|view| view.mode == Some(eew_protocol::BackendMode::LiveShadow))
+        {
+            // Bind the same-cut original and live lease before any site view
+            // can consume the decoded prediction.
+            let ledger = &mut projected.ledger;
+            projected.source_predictions.retain(|product| {
+                let current = live::prediction_has_current_source(
+                    backend,
+                    &product.payload,
+                    source_now,
+                );
+                if !current
+                    && let Some(held) = ledger.iter_mut().find(|row| row.product_id == product.product_id)
+                {
+                    held.drawn = false;
+                    held.display_withheld_reason = Some(
+                        "Shaking field unavailable without its exact current source revision and display lease."
+                            .to_owned(),
+                    );
+                }
+                current
+            });
         }
         projected.bind_live_waveform_support(envelopes);
         projected.bind_site_motion(envelopes);
@@ -720,15 +740,20 @@ impl Projected {
                             .as_ref()
                             .is_some_and(|h| h.to_hex() == field.source_payload_sha256)
                 });
-                if field.product_id != envelope.product_id.as_str()
-                    || u64::from(field.revision) != envelope.revision.get()
-                    || field.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
-                    || !parent_bound
-                    || !replay_prediction_matches_source(
+                let source_bound = if field.source.live_timing.is_some() {
+                    self.backend_mode == Some(eew_protocol::BackendMode::LiveShadow)
+                } else {
+                    replay_prediction_matches_source(
                         &field,
                         envelope.payload.get("source"),
                         envelopes,
                     )
+                };
+                if field.product_id != envelope.product_id.as_str()
+                    || u64::from(field.revision) != envelope.revision.get()
+                    || field.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
+                    || !parent_bound
+                    || !source_bound
                     || field.validate().is_err()
                     || eew_source::ground_motion::validate_field_values(&field).is_err()
                 {
@@ -781,6 +806,8 @@ impl Projected {
                     || field.configuration_sha256 != envelope.producer.configuration_sha256.to_hex()
                     || !parent_bound
                     || !parent_payload_matches
+                    // Live source publication does not emit a converted MMI child.
+                    || parent.source.live_timing.is_some()
                     || !replay_prediction_matches_source(
                         parent,
                         envelope.payload.pointer("/input_prediction/source"),
@@ -3606,11 +3633,13 @@ mod tests {
         use eew_products::{
             grid::Grid,
             source::MagnitudeEstimate,
+            source_intensity,
             source_prediction::{
                 self, DistanceBasis, FaultStyle, FieldConfig, ReferenceSiteScenario, Region,
             },
             source_v2::{LIVE_CLOCK_BASIS, LiveSourceTiming, SourceRevisionV2},
         };
+        use eew_protocol::{BackendMode, ClockRunState, ClockState, Rate};
         use eew_viz::{layers::LayerSet, layout::Rect, raster::Command};
         use sha2::{Digest, Sha256};
         use std::{
@@ -3646,6 +3675,7 @@ mod tests {
                 source.generated_time_s = source.effective_time_s;
                 source.expiry_time_s = Some(source.generated_time_s + 11.0);
                 source.supersedes_revision = revision.checked_sub(1).filter(|n| *n != 0);
+                source.origin_time.nominal_s = 0.0;
                 source.magnitude = MagnitudeEstimate::ProvisionalUncalibrated {
                     value: 6.0,
                     scale: magnitude.to_owned(),
@@ -3692,6 +3722,8 @@ mod tests {
                 child.payload_schema_version = source_prediction::FIELD_SCHEMA.to_owned();
                 child.producer.configuration_sha256 =
                     Sha256Hex::parse(&field.configuration_sha256)?;
+                child.created_utc = parent.created_utc;
+                child.effective_utc = child.created_utc;
                 child.expiry_utc = parent.expiry_utc;
                 child.lineage = vec![
                     eew_protocol::LineageReference {
@@ -3720,13 +3752,15 @@ mod tests {
             publication_received_at: received,
             ..Default::default()
         };
-        let painted_cells = |projected: &Projected| -> Result<usize, Box<dyn std::error::Error>> {
+        let painted_cells = |projected: &Projected,
+                             replay_time_s: f64|
+         -> Result<usize, Box<dyn std::error::Error>> {
             let preview = crate::scene::build_product_preview(
                 projected,
                 super::ProductKind::SourcePrediction,
                 Rect::new(0.0, 0.0, 120.0, 120.0),
                 1.0,
-                f64::NAN,
+                replay_time_s,
                 eew_viz::ramp::Measure::Pga,
                 &LayerSet::default(),
             )?;
@@ -3739,7 +3773,56 @@ mod tests {
         let mut cache = super::cache::ProjectionCache::default();
         let mut projected = Projected::from_backend(&backend, received);
         assert!(cache.refresh(&Arc::new(backend.clone()), received, &mut projected));
-        assert_eq!(painted_cells(&projected)?, 4);
+        assert_eq!(painted_cells(&projected, f64::NAN)?, 4);
+
+        let field = serde_json::from_value(child.payload.clone())?;
+        let field_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&child.payload)?));
+        let intensity = source_intensity::SourceIntensityField::from_prediction(
+            field,
+            field_hash.clone(),
+            child.producer.configuration_sha256.to_hex(),
+            source_intensity::FieldConfig {
+                component_model_id: source_intensity::COMPONENT_MODEL_ID.to_owned(),
+                gmice_model_id: eew_products::intensity::WORDEN_BILINEAR_ID.to_owned(),
+                region: source_intensity::Region::California,
+                distance_basis: source_intensity::DistanceBasis::PointHypocentralRuptureScenario,
+            },
+        )?;
+        let mut live_intensity = child.clone();
+        live_intensity.product_id = id(&intensity.product_id);
+        live_intensity.payload_schema_version = source_intensity::FIELD_SCHEMA.to_owned();
+        live_intensity.payload = serde_json::to_value(&intensity)?;
+        live_intensity.lineage = vec![eew_protocol::LineageReference {
+            kind: eew_protocol::LineageKind::Product,
+            id: id(&format!("{}:{}", child.product_id, child.revision.get())),
+            sha256: Some(Sha256Hex::parse(&field_hash)?),
+        }];
+        live_intensity.validate()?;
+
+        for mode in [BackendMode::ArchiveReplay, BackendMode::OfflineDemo] {
+            let replay = crate::client::BackendView {
+                mode: Some(mode),
+                products: vec![parent.clone(), child.clone(), live_intensity.clone()].into(),
+                clock: Some(ClockState {
+                    state: ClockRunState::Paused,
+                    observed_at_utc: parent.created_utc,
+                    data_time_utc: Some(ProtocolTimestamp::from_utc(
+                        UtcTimestamp::from_unix_nanos(
+                            parent.created_utc.unix_nanos() + 1_000_000_000,
+                        )?,
+                    )),
+                    replay_position_ns: Some(5_000_000_000),
+                    clock_uncertainty_ns: u64::MAX,
+                    rate: Rate::ORIGINAL,
+                }),
+                ..backend.clone()
+            };
+            let view = Projected::from_backend(&replay, received);
+            assert!(view.source_predictions().is_empty());
+            assert!(view.source_intensities().is_empty());
+            assert_eq!(painted_cells(&view, 5.0)?, 0);
+        }
+
         projected.map_source = Some(successor.product_id.as_str().to_owned());
 
         backend.products = vec![successor.clone(), child.clone()].into();
@@ -3752,16 +3835,43 @@ mod tests {
         assert!(projected.current().iter().any(|p| {
             p.product_id == child.product_id && p.display_withheld_reason.is_some() && !p.drawn
         }));
-        assert_eq!(painted_cells(&projected)?, 0);
+        assert_eq!(painted_cells(&projected, f64::NAN)?, 0);
 
         backend.products = vec![successor.clone(), next_child.clone()].into();
         assert!(cache.refresh(&Arc::new(backend.clone()), received, &mut projected));
         assert_eq!(projected.source_predictions()[0].revision.get(), 2);
-        assert_eq!(painted_cells(&projected)?, 4);
+        assert_eq!(painted_cells(&projected, f64::NAN)?, 4);
 
         let mut changed_envelope = successor.clone();
         changed_envelope.producer.build.dirty = true;
         backend.products = vec![changed_envelope, next_child.clone()].into();
+        assert!(
+            Projected::from_backend(&backend, received)
+                .source_predictions()
+                .is_empty()
+        );
+
+        backend.products = vec![next_child.clone()].into();
+        assert!(
+            Projected::from_backend(&backend, received)
+                .source_predictions()
+                .is_empty()
+        );
+
+        let mut wrong_embedded = next_child.clone();
+        wrong_embedded.payload["source"]["origin_time"]["nominal_s"] = serde_json::json!(-0.0);
+        assert_eq!(wrong_embedded.payload, next_child.payload);
+        backend.products = vec![successor.clone(), wrong_embedded].into();
+        assert!(
+            Projected::from_backend(&backend, received)
+                .source_predictions()
+                .is_empty()
+        );
+
+        let mut early_forecast = next_child.clone();
+        early_forecast.created_utc = child.created_utc;
+        early_forecast.effective_utc = child.effective_utc;
+        backend.products = vec![successor.clone(), early_forecast].into();
         assert!(
             Projected::from_backend(&backend, received)
                 .source_predictions()
@@ -3795,7 +3905,7 @@ mod tests {
                         == Some(source_prediction::UnavailableReason::IncompatibleMagnitude)
                 })
         );
-        assert_eq!(painted_cells(&projected)?, 0);
+        assert_eq!(painted_cells(&projected, f64::NAN)?, 0);
 
         backend.products = vec![parent, child].into();
         backend.latest_publication_monotonic = Some(MonotonicTimestamp::from_nanos(9));
@@ -3804,17 +3914,17 @@ mod tests {
         let expiry = published + Duration::from_secs(11);
         assert!(cache.refresh(&early, received, &mut projected));
         assert!(projected.source_estimates().is_empty());
-        assert_eq!(painted_cells(&projected)?, 0);
+        assert_eq!(painted_cells(&projected, f64::NAN)?, 0);
         assert_eq!(cache.repaint_after(received), Some(Duration::from_nanos(1)));
         assert!(cache.refresh(&early, published, &mut projected));
-        assert_eq!(painted_cells(&projected)?, 4);
+        assert_eq!(painted_cells(&projected, f64::NAN)?, 4);
         assert_eq!(
             cache.repaint_after(published),
             Some(Duration::from_secs(11))
         );
         assert!(cache.refresh(&early, expiry, &mut projected));
         assert!(projected.source_estimates().is_empty());
-        assert_eq!(painted_cells(&projected)?, 0);
+        assert_eq!(painted_cells(&projected, f64::NAN)?, 0);
         Ok(())
     }
 
@@ -4427,6 +4537,27 @@ mod tests {
                 .len()
         };
         assert_eq!(verify(std::slice::from_ref(child)), 1);
+        for mode in [
+            eew_protocol::BackendMode::ArchiveReplay,
+            eew_protocol::BackendMode::OfflineDemo,
+        ] {
+            for (detached, expected) in [(child, (0, 1)), (parent, (1, 0))] {
+                let backend = crate::client::BackendView {
+                    connection: crate::client::Connection::Compatible,
+                    mode: Some(mode),
+                    products: vec![detached.clone()].into(),
+                    ..Default::default()
+                };
+                let projected = Projected::from_backend(&backend, std::time::Instant::now());
+                assert_eq!(
+                    (
+                        projected.source_predictions().len(),
+                        projected.source_intensities().len()
+                    ),
+                    expected
+                );
+            }
+        }
 
         // A self-contained MMI remains readable when its parent is omitted.
         // A documented withdrawal or replacement supersedes the old intensity.

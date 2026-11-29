@@ -131,12 +131,12 @@ pub(super) fn prediction_has_current_source(
 ) -> bool {
     use sha2::{Digest, Sha256};
 
-    if !backend.connection.is_current()
-        || !field
-            .source
-            .live_timing
-            .as_ref()
-            .is_some_and(|timing| in_source_lease(timing, now))
+    let Some(timing) = field.source.live_timing.as_ref() else {
+        return false;
+    };
+    if backend.mode != Some(BackendMode::LiveShadow)
+        || !backend.connection.is_current()
+        || !in_source_lease(timing, now)
     {
         return false;
     }
@@ -152,13 +152,20 @@ pub(super) fn prediction_has_current_source(
     else {
         return false;
     };
-    prediction
-        .expiry_utc
-        .zip(parent.expiry_utc)
-        .is_some_and(|(field, source)| field <= source)
-        && serde_json::to_value(&field.source).is_ok_and(|body| body == parent.payload)
+    timing.published_utc == parent.created_utc.utc()
+        && prediction.created_utc >= parent.created_utc
+        && prediction.effective_utc == prediction.created_utc
+        && prediction
+            .expiry_utc
+            .zip(parent.expiry_utc)
+            .is_some_and(|(field, source)| field <= source)
         && serde_json::to_vec(&parent.payload).is_ok_and(|bytes| {
-            format!("{:x}", Sha256::digest(bytes)) == field.source_payload_sha256
+            format!("{:x}", Sha256::digest(&bytes)) == field.source_payload_sha256
+                && prediction
+                    .payload
+                    .get("source")
+                    .and_then(|value| serde_json::to_vec(value).ok())
+                    .is_some_and(|embedded| bytes == embedded)
         })
         && serde_json::to_vec(parent).is_ok_and(|bytes| {
             let digest = format!("{:x}", Sha256::digest(bytes));

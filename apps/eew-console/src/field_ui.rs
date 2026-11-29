@@ -425,6 +425,7 @@ pub(super) fn prediction_current(
     live: bool,
 ) -> bool {
     !live
+        && value.source.live_timing.is_none()
         && clock.is_some_and(|now| {
             now >= value.source.generated_time_s
                 && value
