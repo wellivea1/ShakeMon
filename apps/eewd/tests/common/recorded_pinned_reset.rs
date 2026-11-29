@@ -6,19 +6,13 @@ use eew_ingest::{SeedLinkProtocol, SequenceDisposition};
 fn segment_index(
     root: &Path,
     name: &str,
-    segment: Value,
+    mut segments: Vec<Value>,
     finish: &Value,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let path = root.join(format!("{name}.jsonl"));
-    index(
-        &path,
-        &[
-            segment,
-            json!({"record_type":"finish","processing_clock":finish}),
-        ],
-        1,
-        8 * 1024 * 1024,
-    )?;
+    let count = u64::try_from(segments.len())?;
+    segments.push(json!({"record_type":"finish","processing_clock":finish}));
+    index(&path, &segments, count, 8 * 1024 * 1024)?;
     let original = fs::read_to_string(&path)?;
     let (header, tail) = original.split_once('\n').ok_or("index header")?;
     let mut header: Value = serde_json::from_str(header)?;
@@ -33,15 +27,26 @@ fn segment_index(
     Ok(path)
 }
 
-fn segment_rows(path: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
-    Ok(fs::read_to_string(path.join("segment-00000000.jsonl"))?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?)
+fn segment_rows(path: &Path, ordinal: u64) -> Result<Vec<Value>, Box<dyn Error>> {
+    Ok(
+        fs::read_to_string(path.join(format!("segment-{ordinal:08}.jsonl")))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?,
+    )
 }
 
 #[test]
 fn recorded_reset_recovers_only_from_the_pinned_capture_order() -> Result<(), Box<dyn Error>> {
+    check_recorded_reset(false)
+}
+
+#[test]
+fn a_verified_new_transport_session_ends_the_previous_reset_fence() -> Result<(), Box<dyn Error>> {
+    check_recorded_reset(true)
+}
+
+fn check_recorded_reset(continue_with_new_session: bool) -> Result<(), Box<dyn Error>> {
     let temp = TempDir::new()?;
     let root = temp.path();
     let storage = Arc::new(FilesystemCaptureStorage::new(root.join("raw"))?);
@@ -190,16 +195,19 @@ fn recorded_reset_recovers_only_from_the_pinned_capture_order() -> Result<(), Bo
         "start_sha256":format!("{:x}",Sha256::digest(start_bytes)),
         "result_sha256":format!("{:x}",Sha256::digest(closed)),
     }});
-    let unproved = root.join("without-original-order");
-    let without = segment_index(root, "without-order", segment.clone(), &finish)?;
-    let prior = run_series(&without, &unproved, producer()?)?;
+    let unproved = segment.clone();
+    segment["observed_loss_journal"] = json!({
+        "result":result_path,"sha256":format!("{:x}",Sha256::digest(&result_bytes)),
+    });
+    if continue_with_new_session {
+        return check_successor(root, segment, &descriptor, start, connection_result);
+    }
+    let without = segment_index(root, "without-order", vec![unproved], &finish)?;
+    let prior = run_series(&without, &root.join("without-original-order"), producer()?)?;
     assert_eq!(prior["refused"], 1);
     assert_eq!(prior["transport_overlaps_withheld"], 3);
     assert_eq!(prior["cursors"][0]["durable_resume_sequence"], 72);
 
-    segment["observed_loss_journal"] = json!({
-        "result":result_path,"sha256":format!("{:x}",Sha256::digest(&result_bytes)),
-    });
     let mut replayed = descriptor.clone();
     replayed["deliveries"][70] = descriptor["deliveries"][68].clone();
     replayed["deliveries"][70]["processing_clock"] =
@@ -208,20 +216,20 @@ fn recorded_reset_recovers_only_from_the_pinned_capture_order() -> Result<(), Bo
     let mut replayed = segment.clone();
     replayed["path"] = replayed_segment["path"].clone();
     replayed["sha256"] = replayed_segment["sha256"].clone();
-    let rejected = segment_index(root, "old-manifest-reoffer", replayed, &finish)?;
+    let rejected = segment_index(root, "old-manifest-reoffer", vec![replayed], &finish)?;
     assert!(
         run_series(&rejected, &root.join("reoffered"), producer()?).is_err_and(|error| error
             .to_string()
             .contains("closed capture epoch receipt or transport identity differs"))
     );
 
-    let pinned = segment_index(root, "proved-order", segment, &finish)?;
+    let pinned = segment_index(root, "proved-order", vec![segment], &finish)?;
     let output = root.join("with-original-order");
     let result = run_series(&pinned, &output, producer()?)?;
     assert_eq!(result["refused"], 1);
     assert_eq!(result["transport_overlaps_withheld"], 0);
     assert_eq!(result["cursors"][0]["durable_resume_sequence"], 3);
-    let rows = segment_rows(&output)?;
+    let rows = segment_rows(&output, 0)?;
     assert!(
         !rows
             .iter()
@@ -267,5 +275,104 @@ fn recorded_reset_recovers_only_from_the_pinned_capture_order() -> Result<(), Bo
                 && row["observation"]["components"]["emission_reason"]
                     == "complete_triplet_coverage")
     );
+    Ok(())
+}
+
+fn check_successor(
+    root: &Path,
+    first: Value,
+    descriptor: &Value,
+    mut start: Value,
+    mut closed: Value,
+) -> Result<(), Box<dyn Error>> {
+    let successor = root.join("successor-capture");
+    fs::create_dir(&successor)?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(successor.join("raw"))?);
+    let station = STATIONS[0];
+    let session = "authored-verified-new-session";
+    let mut deliveries = Vec::new();
+    for (index, channel) in CHANNELS.into_iter().enumerate() {
+        let sequence = u64::try_from(index)? + 4;
+        let arrival = 26_000_000_000 + sequence;
+        let capture = capture_at(
+            &storage,
+            "a",
+            station,
+            sequence,
+            frame_at(station, channel, 25, sequence, 0)?,
+            session,
+            arrival,
+        )?;
+        deliveries.push(json!({
+            "connection":"a","manifest_file":capture.receipt().manifest_file,
+            "manifest_sha256":capture.receipt().manifest_sha256,
+            "metadata_index":0,"processing_clock":clock(arrival)?,
+        }));
+    }
+    for path in ["regional-config.json", "station-profile-0.toml"] {
+        fs::copy(root.join(path), successor.join(path))?;
+    }
+    start["started_at"] = json!(clock(25_000_000_101)?);
+    closed["read_back_verified_records"] = json!(3);
+    closed["observations"]["captured_frames"] = json!(3);
+    closed["acquisition"]["captured_frames"] = json!(3);
+    let start = serde_json::to_vec(&start)?;
+    let closed = serde_json::to_vec(&closed)?;
+    fs::write(successor.join("start.json"), &start)?;
+    fs::write(successor.join("connection-result.json"), &closed)?;
+
+    let finish = json!(clock(26_000_000_100)?);
+    let mut next = descriptor.clone();
+    next["connections"][0]["capture_directory"] = json!(storage.root());
+    next["deliveries"] = json!(deliveries);
+    next["finish_clock"] = finish.clone();
+    let mut second = pin(&successor.join("descriptor.json"), &next)?;
+    second["closed_capture_epochs"] = json!({"a":{
+        "start_sha256":format!("{:x}",Sha256::digest(start)),
+        "result_sha256":format!("{:x}",Sha256::digest(closed)),
+    }});
+    // The existing closed epoch admits the new transport without requiring a
+    // detailed regional journal for a later authored-clock segment.
+    let path = segment_index(root, "verified-successor", vec![first, second], &finish)?;
+    let output = root.join("verified-successor-output");
+    let result = run_series(&path, &output, producer()?)?;
+    assert_eq!(result["segments"], 2);
+    assert_eq!(result["deliveries"], 76);
+    assert_eq!(result["refused"], 1);
+    assert_eq!(result["transport_overlaps_withheld"], 0);
+    assert_eq!(result["cursors"][0]["durable_resume_sequence"], 6);
+
+    let rows = segment_rows(&output, 1)?;
+    let boundary = rows
+        .iter()
+        .position(|row| row["record_type"] == "connection_loss")
+        .ok_or("verified old-session loss")?;
+    assert_eq!(
+        rows[boundary]["cause"],
+        "original_transport_session_changed"
+    );
+    assert_eq!(
+        rows[boundary]["affected_stations"],
+        json!([{"network":"XF","station":station}])
+    );
+    let accepted: Vec<_> = rows[boundary + 1..]
+        .iter()
+        .filter(|row| row["record_type"] == "delivery")
+        .collect();
+    assert_eq!(accepted.len(), 3);
+    for (index, (row, original)) in accepted.into_iter().zip(&deliveries).enumerate() {
+        let sequence = index + 4;
+        assert_eq!(
+            row["capture"]["manifest_sha256"],
+            original["manifest_sha256"]
+        );
+        assert_eq!(row["processing_clock"], original["processing_clock"]);
+        assert_eq!(row["normalization"]["session_id"], session);
+        assert_eq!(
+            row["sequence"],
+            json!({"kind":"contiguous","previous":sequence-1,"current":sequence})
+        );
+        assert_eq!(row["disposition"], "processed");
+    }
     Ok(())
 }
