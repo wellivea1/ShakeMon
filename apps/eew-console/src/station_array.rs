@@ -210,6 +210,16 @@ pub(super) fn coverage(station: &Station, projected: &Projected, time: Option<i6
     }
 }
 
+const LIVE_WINDOW_CADENCE: Duration = Duration::from_millis(500);
+
+fn latest_live_sample_end(projected: &Projected) -> Option<i64> {
+    projected
+        .live_station_healths()
+        .flat_map(|health| &health.channels)
+        .map(|channel| channel.sample_end_utc.unix_nanos())
+        .max()
+}
+
 #[derive(Default)]
 pub(super) struct Array {
     pub ready: bool,
@@ -241,6 +251,29 @@ impl Array {
         self.live_window = None;
         self.page = 0;
     }
+
+    fn live_waveform_window(&mut self, projected: &Projected, now: Instant) -> Option<(i64, i64)> {
+        let end = latest_live_sample_end(projected)?;
+        let span = self.span_seconds.unwrap_or(30) * 1_000_000_000;
+        let latest = (end.saturating_sub(span), end);
+        if let Some((since, prior)) = self.live_window
+            && prior != latest
+            && now.saturating_duration_since(since) < LIVE_WINDOW_CADENCE
+        {
+            return Some(prior);
+        }
+        if self.live_window.is_none_or(|old| old.1 != latest) {
+            self.live_window = Some((now, latest));
+        }
+        Some(latest)
+    }
+
+    fn live_window_repaint_after(&self, projected: &Projected, now: Instant) -> Option<Duration> {
+        let (since, prior) = self.live_window?;
+        latest_live_sample_end(projected)
+            .filter(|end| *end > prior.1)
+            .map(|_| LIVE_WINDOW_CADENCE.saturating_sub(now.saturating_duration_since(since)))
+    }
 }
 
 pub(super) fn admit_traces(
@@ -256,17 +289,11 @@ pub(super) fn admit_traces(
     if console.projected.is_live_shadow() && !console.backend.waveform_viewport_supported {
         return;
     }
-    if let Some((since, prior)) = console.array.live_window
-        && console
-            .projected
-            .development_station_health()
-            .is_some_and(|h| {
-                h.channels
-                    .iter()
-                    .any(|c| c.sample_end_utc.unix_nanos() > prior.1)
-            })
+    if let Some(delay) = console
+        .array
+        .live_window_repaint_after(&console.projected, Instant::now())
     {
-        ctx.request_repaint_after(Duration::from_millis(500).saturating_sub(since.elapsed()));
+        ctx.request_repaint_after(delay);
     }
     if console.requests.viewports(
         &console.client,
@@ -289,24 +316,7 @@ pub(super) fn admit_traces(
 }
 pub(super) fn window(console: &mut Console, now: Instant) -> Option<(i64, i64)> {
     if console.projected.is_live_shadow() {
-        let end = console
-            .projected
-            .live_station_healths()
-            .flat_map(|health| &health.channels)
-            .map(|c| c.sample_end_utc.unix_nanos())
-            .max()?;
-        let span = console.array.span_seconds.unwrap_or(30) * 1_000_000_000;
-        let latest = (end.saturating_sub(span), end);
-        if let Some((since, prior)) = console.array.live_window
-            && prior != latest
-            && now.saturating_duration_since(since) < Duration::from_millis(500)
-        {
-            return Some(prior);
-        }
-        if console.array.live_window.is_none_or(|old| old.1 != latest) {
-            console.array.live_window = Some((now, latest));
-        }
-        return Some(latest);
+        return console.array.live_waveform_window(&console.projected, now);
     }
     let (a, b) = console.waveform_window();
     if console.projected.session().is_none() || b <= a {
@@ -1573,6 +1583,90 @@ mod tests {
             reduction_method:"exact".into(),
         }
     }
+    #[test]
+    fn secondary_live_station_advances_the_window_after_the_shared_throttle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use eew_backend::live_station::{
+            monitor::{Monitor, PRODUCT_ID, SCHEMA, Station as MonitoredStation},
+            view::{Channel, Health},
+        };
+        use eew_domain::{EvidenceClass, UtcTimestamp};
+        use eew_protocol::OpaqueId;
+
+        let mut legacy = crate::projection::development_station_health_for_tests();
+        let template: Health = serde_json::from_value(legacy.payload)?;
+        let station = |code: &str, end: i64| -> Result<_, Box<dyn std::error::Error>> {
+            let mut health = template.clone();
+            health.transport_link = eew_backend::LinkState::Connected;
+            health.finished = false;
+            health.failure_category = None;
+            let source = format!("FDSN:XF_{code}_00_H_H_Z");
+            health.configured_sources = vec![source.clone()];
+            health.channels = vec![Channel {
+                canonical_source: source,
+                provider: "authored".to_owned(),
+                endpoint: "localhost".to_owned(),
+                transport_session: code.to_owned(),
+                capture_record_id: format!("{code}.{end}"),
+                payload_sha256: "a".repeat(64),
+                snapshot_sha256: "b".repeat(64),
+                epoch_sha256: "c".repeat(64),
+                latitude_degrees: 0.0,
+                longitude_degrees: 0.0,
+                elevation_meters: 0.0,
+                sample_start_utc: UtcTimestamp::from_unix_nanos(end - 1)?,
+                sample_end_utc: UtcTimestamp::from_unix_nanos(end)?,
+                receipt_utc: health.observed.utc,
+                receipt_monotonic: health.observed.monotonic,
+                evidence_class: EvidenceClass::SyntheticFaultInjection,
+            }];
+            Ok(MonitoredStation {
+                network: "XF".to_owned(),
+                station: code.to_owned(),
+                health,
+                active_transport_session: Some(code.to_owned()),
+            })
+        };
+        let primary = station("DIF01", 40_000_000_000)?;
+        legacy.payload = serde_json::to_value(&primary.health)?;
+        let mut roster = legacy.clone();
+        roster.product_id = OpaqueId::new("monitor", PRODUCT_ID)?;
+        roster.payload_schema_version = SCHEMA.to_owned();
+        let projection = |secondary| -> Result<Projected, Box<dyn std::error::Error>> {
+            let mut roster = roster.clone();
+            let monitor = Monitor {
+                schema_version: SCHEMA.to_owned(),
+                stations: vec![primary.clone(), station("DIF02", secondary)?],
+            };
+            roster.payload = serde_json::to_value(&monitor)?;
+            let projected = Projected::from_envelopes(&[legacy.clone(), roster]);
+            assert_eq!(projected.regional_station_monitor(), Some(&monitor));
+            Ok(projected)
+        };
+
+        let now = Instant::now();
+        let mut array = Array::default();
+        let initial = projection(40_000_000_000)?;
+        let prior = Some((10_000_000_000, 40_000_000_000));
+        assert_eq!(array.live_waveform_window(&initial, now), prior);
+        assert_eq!(array.live_window_repaint_after(&initial, now), None);
+
+        let update = now + Duration::from_millis(200);
+        let secondary = projection(42_000_000_000)?;
+        assert_eq!(array.live_waveform_window(&secondary, update), prior);
+        assert_eq!(
+            array.live_window_repaint_after(&secondary, update),
+            Some(Duration::from_millis(300))
+        );
+        let wake = now + LIVE_WINDOW_CADENCE;
+        assert_eq!(
+            array.live_waveform_window(&secondary, wake),
+            Some((12_000_000_000, 42_000_000_000))
+        );
+        assert_eq!(array.live_window_repaint_after(&secondary, wake), None);
+        Ok(())
+    }
+
     #[test]
     fn live_station_coverage_uses_an_observed_sample_inside_the_latest_record() {
         let mut v = exact();
