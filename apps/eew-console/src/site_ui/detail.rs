@@ -89,7 +89,7 @@ fn overview(ui: &mut Ui, projected: &Projected, site: &MonitoredSite, backend: &
     } else if !site.active {
         small(ui, "Values withheld: site monitoring is inactive.");
     } else {
-        let references = projected.site_arrivals_for(&site.site_id, site.revision);
+        let references = projected.site_arrivals_for(&site.site_id, site.revision, backend);
         if references.is_empty() {
             small(
                 ui,

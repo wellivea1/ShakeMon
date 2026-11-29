@@ -1075,7 +1075,7 @@ pub(crate) fn nominal_site_arrivals(
     use eew_products::site_arrival::SiteReferenceClock;
     heading(ui, "Backend conditional nominal P/S references");
     small(ui, eew_products::site_arrival::QUALIFICATION);
-    let references = projected.site_arrivals_for(&site.site_id, site.revision);
+    let references = projected.site_arrivals_for(&site.site_id, site.revision, backend);
     if references.is_empty() {
         exact_field(
             ui,

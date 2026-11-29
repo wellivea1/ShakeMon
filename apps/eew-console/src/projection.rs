@@ -179,6 +179,8 @@ pub struct Projected {
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
     site_motion: Vec<StationProduct<eew_products::site_motion::NominalSiteMotion>>,
     site_arrivals: Vec<StationProduct<eew_products::site_arrival::NominalSiteArrivals>>,
+    /// Verified original arrival parent leases. A bound reference may have no expiry.
+    replay_site_arrival_expiry: std::collections::BTreeMap<OpaqueId, Option<ProtocolTimestamp>>,
     motion_envelopes: Vec<StationProduct<eew_products::motion_envelope::NominalMotionEnvelope>>,
     site_policy: Vec<site_policy::PolicyProjection>,
     site_reviews: Vec<StationProduct<eew_backend::site::review::Review>>,
@@ -240,10 +242,54 @@ fn archive_shaking_cut_unavailable(backend: &crate::client::BackendView) -> bool
         && !backend.connection.is_current()
 }
 
+fn original_arrival_parent<'a>(
+    envelopes: &'a [ProductEnvelope],
+    parent: &eew_products::site_arrival::OriginalParent,
+) -> Option<&'a ProductEnvelope> {
+    use sha2::Digest;
+    envelopes.iter().find(|product| {
+        product.product_id.as_str() == parent.product_id
+            && product.revision.get() == parent.revision
+            && product.lifecycle.is_current()
+            && product.payload_schema_version == parent.schema
+            && serde_json::to_vec(product).is_ok_and(|bytes| {
+                format!("{:x}", sha2::Sha256::digest(bytes)) == parent.envelope_sha256
+            })
+    })
+}
+
 impl Projected {
     pub fn from_backend(backend: &crate::client::BackendView, now: std::time::Instant) -> Self {
         let mut projected = Self::from_envelopes(&backend.products);
         projected.backend_mode = backend.mode;
+        if backend.mode == Some(eew_protocol::BackendMode::ArchiveReplay) {
+            // Bind immutable originals once per product cut. The site panel
+            // checks the latest reported replay time without rehashing parents.
+            projected.replay_site_arrival_expiry = projected
+                .site_arrivals
+                .iter()
+                .filter_map(|reference| {
+                    use eew_products::site_arrival::SiteReferenceClock;
+                    let SiteReferenceClock::Replay {
+                        evaluated_unix_nanos,
+                        ..
+                    } = reference.payload.clock
+                    else {
+                        return None;
+                    };
+                    let mut parents = reference.payload.sources.iter().flat_map(|source| {
+                        std::iter::once(&source.source)
+                            .chain(source.original_arrivals.iter().flatten())
+                    });
+                    let expiry = parents.try_fold(None, |earliest, parent| {
+                        let original = original_arrival_parent(&backend.products, parent)?;
+                        (original.effective_utc.unix_nanos() <= evaluated_unix_nanos)
+                            .then(|| earliest.into_iter().chain(original.expiry_utc).min())
+                    })?;
+                    Some((reference.product_id.clone(), expiry))
+                })
+                .collect();
+        }
         if archive_shaking_cut_unavailable(backend) {
             projected.motions.clear();
             projected.direct_nowcasts.clear();
@@ -338,19 +384,7 @@ impl Projected {
             let valid = product.payload.sources.iter().all(|s| {
                 std::iter::once(&s.source)
                     .chain(s.original_arrivals.iter().flatten())
-                    .all(|parent| {
-                        backend.products.iter().any(|p| {
-                            p.product_id.as_str() == parent.product_id
-                                && p.revision.get() == parent.revision
-                                && p.lifecycle.is_current()
-                                && p.payload_schema_version == parent.schema
-                                && serde_json::to_vec(p).is_ok_and(|bytes| {
-                                    use sha2::Digest;
-                                    format!("{:x}", sha2::Sha256::digest(bytes))
-                                        == parent.envelope_sha256
-                                })
-                        })
-                    })
+                    .all(|parent| original_arrival_parent(&backend.products, parent).is_some())
             });
             let current = valid
                 && match product.payload.clock {
@@ -1592,11 +1626,43 @@ impl Projected {
         &self,
         site_id: &OpaqueId,
         revision: Revision,
+        backend: &crate::client::BackendView,
     ) -> Vec<&StationProduct<eew_products::site_arrival::NominalSiteArrivals>> {
+        use eew_products::site_arrival::SiteReferenceClock;
+        use eew_protocol::BackendMode;
+
+        if !backend.connection.is_current() {
+            return Vec::new();
+        }
+        let replay_clock = backend.clock.filter(|_| {
+            backend.mode == Some(BackendMode::ArchiveReplay)
+                && !backend.replay_clock_stale_at(std::time::Instant::now())
+        });
         self.site_arrivals
             .iter()
             .filter(|r| {
-                r.payload.site_id == site_id.as_str() && r.payload.site_revision == revision.get()
+                r.payload.site_id == site_id.as_str()
+                    && r.payload.site_revision == revision.get()
+                    && match r.payload.clock {
+                        SiteReferenceClock::Replay {
+                            evaluated_replay_nanos,
+                            evaluated_unix_nanos,
+                        } => replay_clock.is_some_and(|clock| {
+                            clock
+                                .replay_position_ns
+                                .is_some_and(|position| position >= evaluated_replay_nanos)
+                                && clock.data_time_utc.is_some_and(|now| {
+                                    now.unix_nanos() >= evaluated_unix_nanos
+                                        && self
+                                            .replay_site_arrival_expiry
+                                            .get(&r.product_id)
+                                            .is_some_and(|expiry| expiry.is_none_or(|at| now < at))
+                                })
+                        }),
+                        SiteReferenceClock::Live { .. } => {
+                            backend.mode == Some(BackendMode::LiveShadow)
+                        }
+                    }
             })
             .collect()
     }
@@ -2576,7 +2642,7 @@ mod tests {
         let site_id = OpaqueId::new("site_id", "site.clock").unwrap();
         assert_eq!(
             Projected::from_backend(&backend, received)
-                .site_arrivals_for(&site_id, Revision::FIRST)
+                .site_arrivals_for(&site_id, Revision::FIRST, &backend)
                 .len(),
             1
         );
@@ -2585,7 +2651,7 @@ mod tests {
         assert!(expired.source_estimates().is_empty());
         assert!(
             expired
-                .site_arrivals_for(&site_id, Revision::FIRST)
+                .site_arrivals_for(&site_id, Revision::FIRST, &backend)
                 .is_empty()
         );
         assert!(expired.ledger[0].display_withheld_reason.is_some());
@@ -2599,7 +2665,7 @@ mod tests {
         );
         assert!(
             Projected::from_backend(&backend, received)
-                .site_arrivals_for(&site_id, Revision::FIRST)
+                .site_arrivals_for(&site_id, Revision::FIRST, &backend)
                 .is_empty()
         );
         backend.connection = crate::client::Connection::Compatible;
@@ -2612,7 +2678,7 @@ mod tests {
         );
         assert!(
             Projected::from_backend(&backend, received)
-                .site_arrivals_for(&site_id, Revision::FIRST)
+                .site_arrivals_for(&site_id, Revision::FIRST, &backend)
                 .is_empty()
         );
         backend.latest_publication_monotonic = Some(eew_domain::MonotonicTimestamp::from_nanos(10));
@@ -2620,7 +2686,7 @@ mod tests {
             Revision::FIRST.next().unwrap();
         assert!(
             Projected::from_backend(&backend, received)
-                .site_arrivals_for(&site_id, Revision::FIRST)
+                .site_arrivals_for(&site_id, Revision::FIRST, &backend)
                 .is_empty()
         );
         std::sync::Arc::make_mut(&mut backend.products)[0] = original.clone();
@@ -2628,6 +2694,119 @@ mod tests {
             backend.products.as_ref(),
             vec![original, point_envelope].as_slice()
         );
+    }
+
+    #[test]
+    fn replay_site_arrivals_follow_original_parent_lease_on_clock_only_updates() {
+        use crate::client::{BackendView, Connection};
+        use eew_products::site_arrival::{
+            self, ArrivalReferenceState, ArrivalUnavailable, NominalSiteArrivals, OriginalParent,
+            SiteReferenceClock, SourceArrivalReference,
+        };
+        use eew_protocol::{BackendMode, ClockRunState, ClockState, Rate};
+        use sha2::Digest;
+        use std::{sync::Arc, time::Instant};
+
+        let mut parent = development_source("archive.site.source");
+        let evaluated = parent.effective_utc;
+        let expiry = ProtocolTimestamp::from_utc(
+            UtcTimestamp::from_unix_nanos(evaluated.unix_nanos() + 1_000_000_000).unwrap(),
+        );
+        parent.expiry_utc = Some(expiry);
+        let reference_id = "archive.site.arrivals";
+        let site = OpaqueId::new("site", "site.archive").unwrap();
+        let reference = NominalSiteArrivals {
+            schema_version: site_arrival::SCHEMA.to_owned(),
+            product_id: reference_id.to_owned(),
+            revision: 1,
+            site_id: site.as_str().to_owned(),
+            site_revision: 1,
+            horizontal_coordinate_uncertainty_metres: 25.0,
+            location_treatment:
+                eew_products::site_motion::LocationTreatment::ConditionalNominalSurfaceOnly,
+            clock: SiteReferenceClock::Replay {
+                evaluated_replay_nanos: 10_000_000_000,
+                evaluated_unix_nanos: evaluated.unix_nanos(),
+            },
+            state: ArrivalReferenceState::SourcesEvaluated,
+            parent_count: 1,
+            sources: vec![SourceArrivalReference {
+                source: OriginalParent {
+                    product_id: parent.product_id.as_str().to_owned(),
+                    revision: 1,
+                    schema: parent.payload_schema_version.clone(),
+                    envelope_sha256: format!(
+                        "{:x}",
+                        sha2::Sha256::digest(serde_json::to_vec(&parent).unwrap())
+                    ),
+                    expiry_monotonic: None,
+                },
+                original_arrivals: [None, None],
+                source_expiry_monotonic: None,
+                values: None,
+                unavailable: Some(ArrivalUnavailable::OriginalArrivalsAbsent),
+            }],
+            experimental: true,
+            warning_capability: false,
+            qualification: site_arrival::QUALIFICATION.to_owned(),
+        };
+        let mut product = envelope(
+            reference_id,
+            ProductKind::SiteImpact,
+            Lifecycle::Active,
+            serde_json::to_value(reference).unwrap(),
+        );
+        product.payload_schema_version = site_arrival::SCHEMA.to_owned();
+        let initial_clock = ClockState {
+            state: ClockRunState::Paused,
+            observed_at_utc: evaluated,
+            data_time_utc: Some(evaluated),
+            replay_position_ns: Some(10_000_000_000),
+            clock_uncertainty_ns: 0,
+            rate: Rate::ORIGINAL,
+        };
+        let now = Instant::now();
+        let backend = Arc::new(BackendView {
+            mode: Some(BackendMode::ArchiveReplay),
+            connection: Connection::Compatible,
+            clock: Some(initial_clock),
+            products: vec![parent, product].into(),
+            ..Default::default()
+        });
+        let mut cache = super::cache::ProjectionCache::default();
+        let mut projected = Projected::default();
+        let offered = |view: &Projected, backend: &BackendView| {
+            !view
+                .site_arrivals_for(&site, Revision::FIRST, backend)
+                .is_empty()
+        };
+        assert!(cache.refresh(&backend, now, &mut projected));
+        assert!(offered(&projected, &backend));
+        let expired = Arc::new(BackendView {
+            clock: Some(ClockState {
+                data_time_utc: Some(expiry),
+                replay_position_ns: Some(11_000_000_000),
+                ..initial_clock
+            }),
+            ..backend.as_ref().clone()
+        });
+        assert!(!cache.refresh(&expired, now, &mut projected));
+        assert!(!offered(&projected, &expired));
+        assert!(Arc::ptr_eq(&backend.products, &expired.products));
+        let reconnect = Arc::new(BackendView {
+            connection: Connection::Resnapshotting,
+            ..backend.as_ref().clone()
+        });
+        assert!(cache.refresh(&reconnect, now, &mut projected));
+        assert!(!offered(&projected, &reconnect));
+        assert!(cache.refresh(&backend, now, &mut projected));
+        assert!(offered(&projected, &backend));
+        let mut replaced = backend.as_ref().clone();
+        Arc::make_mut(&mut replaced.products)[0].revision = Revision::FIRST.next().unwrap();
+        assert!(!offered(
+            &Projected::from_backend(&replaced, now),
+            &replaced
+        ));
     }
 
     #[test]
