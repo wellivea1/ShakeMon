@@ -151,11 +151,13 @@ from historical replays with authored record-availability clocks.
 The `qualified_vertical_count_update` journal rows
 carry raw lineage, window release, valid sample counts, threshold tests, and
 experimental count-domain candidates. Each station result records the selected
-configuration, counters and fault state. The count lane resets on a selected
-route generation change, and a cold successor withholds packets overlapping the
-verified native predecessor prefix. These rows support private count-domain
-diagnostics. Physical phases, source and decision products use their own
-admission paths.
+configuration, counters and fault state. A true overlap inside a released
+window preserves both original slices in the diagnostics, withholds their
+count frames from the detector and clears the count filter history. The count
+lane resets on a selected route generation change, and a cold successor
+withholds packets overlapping the verified native predecessor prefix. These
+rows support private count-domain diagnostics. Physical phases, source and
+decision products use their own admission paths.
 
 The verified count lane measures waveform-health continuity between the
 actual retained sample boundaries. The health record carries the resulting

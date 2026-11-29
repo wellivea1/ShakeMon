@@ -769,15 +769,20 @@ impl QualifiedCountDetectorInputAnalyzer {
         }
 
         let mut prepared = Vec::with_capacity(channel.slices().len());
+        // Component assembly can materialize first-owner values across an
+        // overlap. This path processes each original slice in full, so it
+        // also needs unique ownership and compatible slice timing.
+        let slice_samples = channel
+            .slices()
+            .iter()
+            .map(|slice| u64::from(slice.count()))
+            .sum::<u64>();
+        let safe_slices = slice_samples == u64::from(channel.covered_samples())
+            && safe_exact_slice_boundaries(component);
         let eligible_pasc = self.config.pasc_correction_continuity
             && channel.canonical_source() == QUALIFIED_COUNT_PASC_SOURCE
             && channel.continuous_processing_eligible()
-            && channel
-                .slices()
-                .iter()
-                .map(|slice| u64::from(slice.count()))
-                .sum::<u64>()
-                == u64::from(channel.covered_samples());
+            && safe_slices;
         for (slice_index, slice) in channel.slices().iter().enumerate() {
             let boundary_reasons = boundary_reasons(component, slice_index, slice.record());
             // This product emits one frame per retained raw slice, so an exact
@@ -786,8 +791,7 @@ impl QualifiedCountDetectorInputAnalyzer {
             // correctly rejects treating the whole window as one interval.
             // Timing ambiguity, loss, overlap, or conflicting ownership still
             // cannot be repaired by splitting and remains closed.
-            if !channel.continuous_processing_eligible() && !safe_exact_slice_boundaries(component)
-            {
+            if !safe_slices {
                 prepared.push(self.unavailable_slice(
                     slice,
                     channel_health,
@@ -2058,6 +2062,111 @@ mod tests {
             result.extend(analyzer.process_window(&window, &assessed, &clock)?);
         }
         Ok(result)
+    }
+
+    #[test]
+    fn overlapping_window_refuses_both_count_owners_and_restarts_cleanly()
+    -> Result<(), Box<dyn Error>> {
+        let metadata = snapshot_for_codes(2.0, "M/S", "pasc-overlap", "CI", "PASC")?;
+        let first = normalized_record(&pasc_bytes(0, 1, 93)?, &metadata, 1)?;
+        let second = normalized_record(&pasc_bytes(682, 2, 93)?, &metadata, 2)?;
+        let wait = ComponentAssembler::MAX_SINGLE_CHANNEL_COVERAGE_WAIT_NANOS;
+        let time = MonotonicTimestamp::from_nanos;
+        let mut assembler =
+            ComponentAssembler::with_precision_aligned_single_channel_coverage_wait(
+                ComponentAssemblyConfig::default(),
+                QUALIFIED_COUNT_PASC_SOURCE.to_owned(),
+                wait,
+            )?;
+        let prefix = assembler.ingest(&first, time(0))?.into_emitted();
+        assert!(!prefix.is_empty());
+        assert!(
+            assembler
+                .ingest(&second, time(1_000_000_000))?
+                .emitted()
+                .is_empty()
+        );
+        assert!(assembler.advance_to(time(wait - 1))?.is_empty());
+        let released = assembler.advance_to(time(wait))?;
+        let [overlap, next, ..] = released.as_slice() else {
+            return Err("expected the expired overlap and the next complete window".into());
+        };
+        let channel = &overlap.channels()[0];
+        assert!(channel.continuous_processing_eligible());
+        assert_eq!(channel.covered_samples(), 100);
+        assert_eq!(
+            overlap.summary().emission_reason,
+            crate::ComponentEmissionReason::Deadline
+        );
+        assert!(matches!(
+            channel.processing().within_window_boundaries[0].sample_continuity,
+            SampleContinuity::Overlap {
+                duration_nanos: 100_000_000,
+                ..
+            }
+        ));
+
+        let config = anchored_config()?.with_development_profile97();
+        for config in [config, config.with_pasc_correction_continuity()] {
+            let mut health = WaveformHealthAnalyzer::with_retained_sample_spike_ownership(
+                WaveformHealthConfig::default(),
+            );
+            let clock = anchor_clock()?;
+            let mut analyzer = QualifiedCountDetectorInputAnalyzer::new(config);
+            let mut frames = Vec::new();
+            for window in &prefix {
+                frames.extend(analyzer.process_window(
+                    window,
+                    &health.assess_window(window)?,
+                    &clock,
+                )?);
+            }
+            clock.advance(eew_domain::DurationNanos::from_nanos(wait))?;
+            for window in [overlap, next] {
+                frames.extend(analyzer.process_window(
+                    window,
+                    &health.assess_window(window)?,
+                    &clock,
+                )?);
+            }
+            let [.., earlier, left, right, clean] = frames.as_slice() else {
+                return Err(
+                    "expected a warmed frame, two overlapping owners and a clean frame".into(),
+                );
+            };
+            assert!(
+                earlier
+                    .valid_values()
+                    .is_some_and(|values| !values.is_empty())
+            );
+            for (frame, slice) in [(left, &channel.slices()[0]), (right, &channel.slices()[1])] {
+                assert_eq!(frame.summary().source_ownership, source_ownership(slice));
+                assert!(matches!(
+                    frame.summary().availability,
+                    QualifiedCountAvailability::Unavailable {
+                        reason:
+                            QualifiedCountUnavailableReason::ComponentProcessingBasisUnavailable
+                    }
+                ));
+                assert!(frame.values().is_none());
+                assert!(frame.summary().validity.is_none());
+            }
+            assert!(matches!(
+                &right.summary().continuity,
+                QualifiedCountContinuity::Reset { reasons }
+                    if reasons.contains(&QualifiedCountResetReason::Overlap { duration_nanos: 100_000_000 })
+            ));
+            assert_eq!(
+                clean
+                    .summary()
+                    .validity
+                    .ok_or("clean window")?
+                    .samples_before_frame,
+                0
+            );
+            assert!(clean.valid_values().is_none());
+        }
+        Ok(())
     }
 
     #[test]
