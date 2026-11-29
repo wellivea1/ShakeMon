@@ -1283,6 +1283,7 @@ pub(crate) fn nominal_site_motion(
     if references.is_empty() {
         exact_field(ui, "Availability", "no matching backend reference");
     }
+    let clock_stale = backend.replay_clock_stale_at(std::time::Instant::now());
     let now = backend
         .clock
         .as_ref()
@@ -1307,6 +1308,8 @@ pub(crate) fn nominal_site_motion(
         for track in &p.tracks {
             let mut reason = if !backend.connection.is_current() {
                 Some("backend snapshot not current".to_owned())
+            } else if clock_stale {
+                Some("reported replay clock stale or stalled".to_owned())
             } else if !site.active {
                 Some("site monitoring inactive".to_owned())
             } else if now.is_none() {
@@ -1491,6 +1494,7 @@ pub(crate) fn motion_envelopes(
     }
     heading(ui, "Experimental submitted-amplitude maximum");
     small(ui, eew_products::motion_envelope::QUALIFICATION);
+    let clock_stale = backend.replay_clock_stale_at(std::time::Instant::now());
     let now = backend
         .clock
         .as_ref()
@@ -1522,6 +1526,8 @@ pub(crate) fn motion_envelopes(
             heading(ui, &format!("Submitted maximum · {:?}", pair.measure));
             let mut reason = if !backend.connection.is_current() {
                 Some("backend snapshot not current")
+            } else if clock_stale {
+                Some("reported replay clock stale or stalled")
             } else if !site.active {
                 Some("site monitoring inactive")
             } else if now.is_none() {
@@ -1999,12 +2005,13 @@ pub(crate) fn field_references(
             site.horizontal_uncertainty_metres
         ),
     );
-    let rows = site_fields::inspect(
-        projected,
-        site,
-        backend.position_s(),
-        backend.connection.is_current(),
-    );
+    let position = if backend.replay_clock_stale_at(std::time::Instant::now()) {
+        exact_field(ui, "Availability", "reported replay clock stale or stalled");
+        None
+    } else {
+        backend.position_s()
+    };
+    let rows = site_fields::inspect(projected, site, position, backend.connection.is_current());
     for (kind, present) in [
         (
             "Source motion",

@@ -1,5 +1,5 @@
 //! Bounded conditional model grids from an original source revision.
-use super::{Input, Measure, predict};
+use super::{Input, Measure, Prediction, predict};
 use eew_products::{
     ProductError,
     geometry::{GeoPoint, great_circle_km},
@@ -50,6 +50,74 @@ pub fn predict_field(
     };
     field.validate()?;
     Ok(field)
+}
+
+/// Check published values against the pinned model at each declared cell centre.
+/// Wire shape and custody are checked separately by the reader.
+pub fn validate_field_values(field: &SourcePredictionField) -> Result<(), ProductError> {
+    field.config.validate()?;
+    field
+        .config
+        .grid
+        .require_cell_length(field.cells.len(), "source prediction cells")?;
+    let points = field.config.grid.cell_centers()?;
+    for (actual, point) in field.cells.iter().zip(&points) {
+        let expected = point_cell(&field.config, &field.source, point, field.measure)?;
+        if !matches_point_prediction(actual, &expected) {
+            return Err(ProductError::Invalid {
+                field: "source prediction cells".to_owned(),
+                requirement: "must match the declared reference model at their cell centres"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Compare an original result with the same operator evaluated at the target.
+/// Allow rounding across supported platforms and keep refusal states distinct.
+#[must_use]
+pub fn matches_point_prediction(actual: &PredictionCell, expected: &PredictionCell) -> bool {
+    let distance_matches = match (
+        actual.point_surface_projection_distance_km,
+        expected.point_surface_projection_distance_km,
+    ) {
+        (Some(a), Some(b)) => (a - b).abs() <= 2e-9,
+        (None, None) => true,
+        _ => false,
+    };
+    distance_matches
+        && actual.unavailable_reason == expected.unavailable_reason
+        && match (&actual.prediction, &expected.prediction) {
+            (Some(a), Some(b)) => matches_parameters(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+fn matches_parameters(actual: &Prediction, expected: &Prediction) -> bool {
+    actual.measure == expected.measure
+        && actual.total_sigma_ln == expected.total_sigma_ln
+        && [
+            (actual.median_si, expected.median_si),
+            (actual.ln_median_native, expected.ln_median_native),
+            (actual.within_event_sigma_ln, expected.within_event_sigma_ln),
+            (
+                actual.between_event_sigma_ln,
+                expected.between_event_sigma_ln,
+            ),
+            (
+                actual.model_aleatory_sigma_ln,
+                expected.model_aleatory_sigma_ln,
+            ),
+            (actual.reference_rock_pga_g, expected.reference_rock_pga_g),
+            (actual.source_term, expected.source_term),
+            (actual.path_term, expected.path_term),
+            (actual.linear_site_term, expected.linear_site_term),
+            (actual.nonlinear_site_term, expected.nonlinear_site_term),
+        ]
+        .into_iter()
+        .all(|(a, b)| (a - b).abs() <= 2e-12 * b.abs().max(1.0))
 }
 
 /// Same conditional operator at a declared nominal surface coordinate.
@@ -582,6 +650,52 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_field_accepts_round_tripped_predictions_and_rejects_consistent_wrong_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (config, source) = fixture()?;
+        for measure in [Measure::Pga, Measure::Pgv, Measure::Sa { period_s: 1.0 }] {
+            let field = predict_field(&config, &source, &"a".repeat(64), &"b".repeat(64), measure)?;
+            let wire: SourcePredictionField = serde_json::from_slice(&serde_json::to_vec(&field)?)?;
+            validate_field_values(&wire)?;
+        }
+
+        let pga = predict_field(
+            &config,
+            &source,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            Measure::Pga,
+        )?;
+        let mut shifted = pga.clone();
+        for cell in &mut shifted.cells {
+            if let Some(prediction) = cell.prediction.as_mut() {
+                prediction.source_term += 2.0;
+                prediction.ln_median_native += 2.0;
+                prediction.median_si *= 2.0_f64.exp();
+            }
+        }
+        shifted.validate()?;
+        assert!(validate_field_values(&shifted).is_err());
+
+        let mut wrong_site = pga;
+        wrong_site.config.reference_site.vs30_mps = 450.0;
+        wrong_site.validate()?;
+        assert!(validate_field_values(&wrong_site).is_err());
+
+        let mut withdrawn = source;
+        withdrawn.lifecycle = LifecycleState::Expired;
+        let unavailable = predict_field(
+            &config,
+            &withdrawn,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            Measure::Pga,
+        )?;
+        validate_field_values(&unavailable)?;
         Ok(())
     }
 }
