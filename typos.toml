@@ -14,6 +14,10 @@ extend-exclude = [
   "tools/gis-format-spike/evidence/geopackage-packaging-timing-report.json",
 ]
 
+[default.extend-identifiers]
+# Exact network, station and channel identity in the recorded-response test.
+CI_LAF__H_H_Z = "CI_LAF__H_H_Z"
+
 [default.extend-words]
 # Published Boore-Atkinson model prefix and original USGS case identities.
 BA = "BA"
