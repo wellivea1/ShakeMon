@@ -317,7 +317,7 @@ impl Station {
         producer.configuration_sha256 =
             Sha256Hex::parse(&format!("{:x}", Sha256::digest(bytes))).map_err(fail)?;
         let health = if regional {
-            WaveformHealthAnalyzer::with_retained_sample_continuity(base.waveform_health())
+            WaveformHealthAnalyzer::with_retained_sample_spike_ownership(base.waveform_health())
         } else {
             WaveformHealthAnalyzer::new(base.waveform_health())
         };

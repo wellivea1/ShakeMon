@@ -515,7 +515,11 @@ impl ComponentChannelWindow {
             match slice.record().physical() {
                 PhysicalSampleState::Available(samples) => {
                     let source = samples.values().get(slice.source_range())?;
-                    place_owned(&mut placed, slice.window_first_index(), source)?;
+                    place_owned(
+                        &mut placed,
+                        slice.window_first_index(),
+                        source.iter().copied(),
+                    )?;
                 }
                 PhysicalSampleState::Unavailable { .. } => return None,
             }
@@ -552,21 +556,21 @@ impl ComponentChannelWindow {
                         return None;
                     }
                     let placed = integer.get_or_insert_with(|| vec![None; expected]);
-                    place_owned(placed, at, values.get(range)?)?;
+                    place_owned(placed, at, values.get(range)?.iter().copied())?;
                 }
                 MiniSeedSamples::Float32(values) => {
                     if integer.is_some() || float64.is_some() {
                         return None;
                     }
                     let placed = float32.get_or_insert_with(|| vec![None; expected]);
-                    place_owned(placed, at, values.get(range)?)?;
+                    place_owned(placed, at, values.get(range)?.iter().copied())?;
                 }
                 MiniSeedSamples::Float64(values) => {
                     if integer.is_some() || float32.is_some() {
                         return None;
                     }
                     let placed = float64.get_or_insert_with(|| vec![None; expected]);
-                    place_owned(placed, at, values.get(range)?)?;
+                    place_owned(placed, at, values.get(range)?.iter().copied())?;
                 }
             }
         }
@@ -581,6 +585,17 @@ impl ComponentChannelWindow {
             ));
         }
         float64.map(|placed| MiniSeedSamples::Float64(placed.into_iter().flatten().collect()))
+    }
+
+    /// Original capture identifiers in the same retained first-owner order as
+    /// the values returned by `original_values`.
+    pub(crate) fn original_sample_record_ids(&self) -> Option<Vec<&str>> {
+        let mut placed = vec![None; self.expected_samples as usize];
+        for slice in &self.slices {
+            let ids = std::iter::repeat_n(slice.record().input_record_id(), slice.count() as usize);
+            place_owned(&mut placed, slice.window_first_index(), ids)?;
+        }
+        Some(placed.into_iter().flatten().collect())
     }
 
     /// The record a consumer should read identity and metadata from.
@@ -1278,14 +1293,18 @@ fn integral_hertz(rounded: f64) -> Option<u32> {
 /// supplied, so network arrival permutation cannot select a different value. Returns `None` if
 /// the slice would run past the window, which the caller reports as no values
 /// rather than silently truncating.
-fn place_owned<T: Copy>(placed: &mut [Option<T>], at: u32, source: &[T]) -> Option<()> {
+fn place_owned<T>(
+    placed: &mut [Option<T>],
+    at: u32,
+    source: impl ExactSizeIterator<Item = T>,
+) -> Option<()> {
     let start = at as usize;
     let end = start.checked_add(source.len())?;
     if end > placed.len() {
         return None;
     }
     for (target, value) in placed[start..end].iter_mut().zip(source) {
-        target.get_or_insert(*value);
+        target.get_or_insert(value);
     }
     Some(())
 }
