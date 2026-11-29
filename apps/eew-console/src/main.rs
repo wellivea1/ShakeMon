@@ -1721,22 +1721,7 @@ impl eframe::App for Console {
         }
         self.open_recording_window(ctx);
         self.shortcut_overlay(ctx);
-        let card = (self.view == View::Watch)
-            .then_some(self.operator.card_rect)
-            .flatten();
-        if let Some(layout) = self.setup.show(
-            ctx,
-            card,
-            operator::mode(self.backend.mode),
-            self.backend.connection.description(),
-        ) {
-            self.view = layout.home;
-            self.operator.apply_startup_layout(layout);
-            self.inspector_visible = false;
-            self.system_visible = false;
-            self.shortcuts_visible = false;
-            ctx.request_repaint();
-        }
+        self.show_startup_setup(ctx, display_now, client::now_timestamp().ok());
         // Text fields and controls resolve focus and consume input before the
         // canvas/global bindings run. A click-and-type frame must not leak a
         // space into replay control or a letter into a layer toggle.

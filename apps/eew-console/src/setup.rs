@@ -1,5 +1,6 @@
 //! Local startup layout and the optional setup sheet.
 use crate::{View, brand, operator, theme};
+use eew_protocol::MonitoredSite;
 use eew_viz::tokens::neutral;
 use egui::{Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -7,6 +8,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -139,9 +141,21 @@ impl Draft {
         }
         ui.add_space(3.);
         ui.small("Experimental alerts appear in this window. External delivery is disabled.");
+        if self.layout.profile == Profile::Personal
+            && ui.button("Personal testing setup…").clicked()
+        {
+            self.step = Step::Review;
+            self.automatic = false;
+        }
     }
 
-    fn review(&mut self, ui: &mut Ui, source: &str, connection: &str) {
+    fn review(
+        &mut self,
+        ui: &mut Ui,
+        source: &str,
+        connection: &str,
+        personal: Option<&PersonalWatchReview<'_>>,
+    ) {
         ui.strong(self.layout.profile.title());
         if self.layout.profile != Profile::Personal {
             ui.horizontal_wrapped(|ui| {
@@ -176,11 +190,19 @@ impl Draft {
         ui.add_space(3.);
         service_facts(ui, source, connection);
         if self.layout.profile == Profile::Personal {
+            if let Some(personal) = personal {
+                personal.show(ui);
+            }
             display_test(ui, &mut self.preview);
         }
     }
 
-    fn actions(&mut self, ui: &mut Ui, first_run: bool) -> Option<Decision> {
+    fn actions(
+        &mut self,
+        ui: &mut Ui,
+        first_run: bool,
+        personal: Option<&PersonalWatchReview<'_>>,
+    ) -> Option<Decision> {
         let mut decision = None;
         if self.error.is_some() {
             ui.horizontal_wrapped(|ui| {
@@ -194,6 +216,18 @@ impl Draft {
             return decision;
         }
         let step = self.step;
+        if step == Step::Review
+            && self.layout.profile == Profile::Personal
+            && let Some(personal) = personal
+            && ui
+                .add_enabled(
+                    personal.ready,
+                    egui::Button::new("Remember this site and open Watch"),
+                )
+                .clicked()
+        {
+            return Some(Decision::OpenWatch);
+        }
         let quick_personal =
             first_run && step == Step::Layout && self.layout.profile == Profile::Personal;
         ui.horizontal(|ui| {
@@ -223,6 +257,40 @@ impl Draft {
         });
         decision
     }
+}
+
+pub(super) struct PersonalWatchReview<'a> {
+    pub feed: &'static str,
+    pub clock: &'static str,
+    pub policy: String,
+    pub site: Option<&'a MonitoredSite>,
+    pub ready: bool,
+    pub repaint_after: Option<Duration>,
+    pub preference_error: Option<&'static str>,
+}
+
+impl PersonalWatchReview<'_> {
+    fn show(&self, ui: &mut Ui) {
+        ui.separator();
+        ui.strong("Personal test alerts");
+        theme::stacked_field(ui, "Regional feed", self.feed);
+        theme::stacked_field(ui, "Publication clock", self.clock);
+        theme::stacked_field(ui, "Local site policy", &self.policy);
+        if let Some(site) = self.site {
+            theme::stacked_field(ui, "Private monitored site", &site.label);
+            if let Some(profile) = &site.local_decision_profile_id {
+                theme::stacked_field(ui, "Configured policy", profile.as_str());
+            }
+        }
+        if let Some(error) = self.preference_error {
+            ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), error);
+        }
+    }
+}
+
+pub(super) enum Applied {
+    Layout(StartupLayout),
+    OpenWatch,
 }
 
 pub(super) struct Setup {
@@ -289,6 +357,16 @@ impl Setup {
     pub(super) fn open(&mut self) {
         self.draft = Some(Draft::new(self.current, false));
     }
+    pub(super) fn open_personal_review(&mut self) {
+        let mut draft = Draft::new(StartupLayout::default(), false);
+        draft.step = Step::Review;
+        self.draft = Some(draft);
+    }
+
+    pub(super) fn open_watch_for_session(&mut self) -> Option<StartupLayout> {
+        self.apply(StartupLayout::default(), false)
+    }
+
     pub(super) fn close(&mut self) {
         self.draft = None;
     }
@@ -341,7 +419,8 @@ impl Setup {
         reserved: Option<Rect>,
         source: &str,
         connection: &str,
-    ) -> Option<StartupLayout> {
+        personal: Option<&PersonalWatchReview<'_>>,
+    ) -> Option<Applied> {
         let draft = self.draft.as_mut()?;
         let bounds = sheet_bounds(ctx.content_rect(), reserved);
         let mut decision = None;
@@ -380,7 +459,15 @@ impl Setup {
                 });
                 ui.separator();
                 // Keep the footer accessible and leave the Watch card visible at smaller sizes.
-                let body_height = (bounds.bottom() - ui.cursor().min.y - 54.).max(32.);
+                let actions_height = if draft.step == Step::Review
+                    && draft.layout.profile == Profile::Personal
+                    && personal.is_some()
+                {
+                    80.
+                } else {
+                    54.
+                };
+                let body_height = (bounds.bottom() - ui.cursor().min.y - actions_height).max(32.);
                 egui::ScrollArea::vertical()
                     .id_salt(("setup content", draft.step == Step::Review))
                     .max_height(body_height)
@@ -388,20 +475,21 @@ impl Setup {
                     .show(ui, |ui| {
                         match draft.step {
                             Step::Layout => draft.choose_profile(ui),
-                            Step::Review => draft.review(ui, source, connection),
+                            Step::Review => draft.review(ui, source, connection, personal),
                         }
                         if let Some(msg) = draft.error.as_deref().or(read_notice) {
                             ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), msg);
                         }
                     });
                 ui.separator();
-                if let Some(action) = draft.actions(ui, first_run) {
+                if let Some(action) = draft.actions(ui, first_run, personal) {
                     decision = Some(action);
                 }
             });
         match decision {
-            Some(Decision::Save(layout)) => self.apply(layout, true),
-            Some(Decision::Session(layout)) => self.apply(layout, false),
+            Some(Decision::Save(layout)) => self.apply(layout, true).map(Applied::Layout),
+            Some(Decision::Session(layout)) => self.apply(layout, false).map(Applied::Layout),
+            Some(Decision::OpenWatch) => Some(Applied::OpenWatch),
             Some(Decision::Cancel) => {
                 self.close();
                 ctx.request_repaint();
@@ -415,6 +503,7 @@ impl Setup {
 enum Decision {
     Save(StartupLayout),
     Session(StartupLayout),
+    OpenWatch,
     Cancel,
 }
 
@@ -804,7 +893,7 @@ mod tests {
         let mut draft = Draft::new(StartupLayout::default(), true);
         let tree = crate::a11y::tree_of(|ui| {
             draft.choose_profile(ui);
-            draft.actions(ui, true);
+            draft.actions(ui, true, None);
         });
         let names: Vec<_> = tree
             .nodes
@@ -820,6 +909,280 @@ mod tests {
         for command in ["Use map + alert now", "Review layout"] {
             assert!(names.contains(&command), "{names:?}");
         }
+    }
+
+    #[test]
+    fn first_run_personal_review_only_opens_watch_for_a_current_bound_local_site()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{
+            Console,
+            client::{BackendView, Connection, SitePublicationClock},
+            projection::{self, Projected},
+            site_ui,
+        };
+        use eew_backend::{
+            LinkState,
+            live_station::{
+                monitor::{self, Monitor, Station},
+                view::{Channel, Health},
+            },
+            site::policy::current::{
+                self, CurrentSiteDecision, CurrentSiteDecisionStatus, UnavailableReason,
+            },
+        };
+        use eew_domain::{ContentHash, EvidenceClass, UtcTimestamp};
+        use eew_protocol::{
+            BackendMode, BackendPublication, LineageKind, LineageReference, MessageTransitTiming,
+            OpaqueId, ProductKind, ProtocolTimestamp, Sha256Hex,
+        };
+        use sha2::{Digest, Sha256};
+        use std::{sync::Arc, time::Instant};
+
+        let root = tempfile::tempdir()?;
+        let layout_path = root.path().join("startup-layout.json");
+        let watch_path = root.path().join("watch-site.json");
+        let mut site = projection::bundled_with_site_for_tests()
+            .sites()
+            .first()
+            .ok_or("explicit site fixture")?
+            .payload
+            .clone();
+        site.persistence = eew_protocol::SitePersistencePolicy::LocalFile;
+        site.label = "Private authored Watch location".into();
+        site.local_decision_profile_id = Some(OpaqueId::new("profile", "test.setup.policy")?);
+        let site_pin = ContentHash::from_bytes(Sha256::digest(serde_json::to_vec(&site)?).into());
+        let mut roster = projection::development_station_health_for_tests();
+        let mut health: Health = serde_json::from_value(roster.payload.clone())?;
+        let now = Instant::now();
+        let wall = ProtocolTimestamp::from_utc(health.observed.utc.utc());
+        health.transport_link = LinkState::Connected;
+        health.finished = false;
+        health.failure_category = None;
+        let life = Duration::from_millis(250);
+        health.receipt_stale_after_nanos = u64::try_from(life.as_nanos())?;
+        health.channels = vec![Channel {
+            canonical_source: health.configured_sources[0].clone(),
+            provider: "authored".into(),
+            endpoint: "localhost".into(),
+            transport_session: "verified.transport".into(),
+            capture_record_id: "original.record".into(),
+            payload_sha256: "a".repeat(64),
+            snapshot_sha256: "b".repeat(64),
+            epoch_sha256: "c".repeat(64),
+            latitude_degrees: 0.,
+            longitude_degrees: 0.,
+            elevation_meters: 0.,
+            sample_start_utc: UtcTimestamp::from_unix_nanos(1)?,
+            sample_end_utc: UtcTimestamp::from_unix_nanos(2)?,
+            receipt_utc: health.observed.utc,
+            receipt_monotonic: health.observed.monotonic,
+            evidence_class: EvidenceClass::SyntheticFaultInjection,
+        }];
+        let writer = BackendPublication::host_unqualified(wall, health.observed.monotonic);
+        let transit = MessageTransitTiming::current_with_publication(
+            OpaqueId::new("frame", "setup.publication")?,
+            wall,
+            &writer,
+            wall,
+        )?;
+        roster.product_id = OpaqueId::new("monitor", monitor::PRODUCT_ID)?;
+        roster.payload_schema_version = monitor::SCHEMA.into();
+        roster.payload = serde_json::to_value(Monitor {
+            schema_version: monitor::SCHEMA.into(),
+            stations: vec![Station {
+                network: "XF".into(),
+                station: "DIF01".into(),
+                active_transport_session: Some("verified.transport".into()),
+                health,
+            }],
+        })?;
+        let mut policy = roster.clone();
+        policy.product_id = OpaqueId::new("site policy", current::PRODUCT_ID)?;
+        policy.product_kind = ProductKind::DiagnosticEvent;
+        policy.payload_schema_version = current::SCHEMA.into();
+        policy.expiry_utc = None;
+        policy.lineage = vec![LineageReference {
+            kind: LineageKind::Configuration,
+            id: OpaqueId::new("registry marker", current::WATCH_REGISTRY_LINEAGE)?,
+            sha256: Some(Sha256Hex::from_content_hash(ContentHash::from_bytes(
+                [7; 32],
+            ))),
+        }];
+        policy.payload = serde_json::to_value(CurrentSiteDecision {
+            schema_version: current::SCHEMA.into(),
+            site_id: site.site_id.clone(),
+            site_revision: site.revision,
+            site_snapshot_sha256: site_pin,
+            profile_id: "test.setup.policy".into(),
+            policy_sha256: ContentHash::from_bytes([9; 32]),
+            status: CurrentSiteDecisionStatus::Unavailable {
+                reason: UnavailableReason::AwaitingDecision,
+            },
+            experimental: true,
+            warning_capability: false,
+            protective_action_capability: false,
+        })?;
+        let mut products: Vec<_> =
+            eew_backend::site::site_product_envelopes(&site, &roster.producer)?
+                .into_iter()
+                .map(|(_, envelope)| envelope)
+                .collect();
+        products.extend([roster, policy]);
+        let live = BackendView {
+            connection: Connection::Compatible,
+            mode: Some(BackendMode::LiveShadow),
+            service_instance_id: Some("service.setup".into()),
+            stream_epoch: Some("epoch.setup".into()),
+            publication_received_at: now,
+            latest_publication_monotonic: Some(writer.at_monotonic),
+            latest_message_transit: Some(transit),
+            site_publication_clock: Some(SitePublicationClock {
+                hello_started_at: now,
+                first_writer_nanos: writer.at_monotonic.nanos(),
+            }),
+            products: products.into(),
+            ..BackendView::default()
+        };
+
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        crate::apply_theme(&ctx);
+        ctx.enable_accesskit();
+        let endpoint = root.path().join("setup-fixture.sock");
+        let mut console = Console::new(&ctx, endpoint.to_string_lossy().into_owned(), false);
+        console.view = View::Watch;
+        console.setup = Setup::from_path(Some(layout_path.clone()), true);
+        console.site_ui = site_ui::State::with_watch_preference(Some(watch_path.clone()));
+        console.projected = Projected::from_envelopes(&live.products);
+        console.backend = Arc::new(BackendView {
+            connection: Connection::Connecting,
+            ..live.clone()
+        });
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1100., 800.));
+        let frame = |console: &mut Console, instant, wall, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| console.show_startup_setup(ctx, instant, wall),
+            )
+            .platform_output
+            .accesskit_update
+            .expect("rendered setup accessibility tree")
+        };
+        let click = |target| {
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target,
+                    data: None,
+                },
+            )]
+        };
+        let widget = |tree: &accesskit::TreeUpdate, caption: &str| {
+            tree.nodes.iter().find_map(|(id, node)| {
+                (node.label() == Some(caption)).then_some((*id, node.is_disabled()))
+            })
+        };
+        let text = |tree: &accesskit::TreeUpdate, label: &str| {
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label) || node.value() == Some(label))
+        };
+        frame(&mut console, now, Some(wall), Vec::new());
+        let first = frame(&mut console, now, Some(wall), Vec::new());
+        let (review_button, false) =
+            widget(&first, "Personal testing setup…").ok_or("first-run review")?
+        else {
+            return Err("first-run Personal review disabled".into());
+        };
+        frame(&mut console, now, Some(wall), click(review_button));
+        const OPEN: &str = "Remember this site and open Watch";
+
+        let unavailable = frame(&mut console, now, Some(wall), Vec::new());
+        assert!(widget(&unavailable, OPEN).is_some_and(|(_, disabled)| disabled));
+        assert!(text(
+            &unavailable,
+            "Waiting for a coherent local connection"
+        ));
+        assert!(!text(&unavailable, &site.label));
+
+        console.backend = Arc::new(BackendView {
+            mode: Some(BackendMode::ArchiveReplay),
+            ..live.clone()
+        });
+        let archive = frame(&mut console, now, Some(wall), Vec::new());
+        assert!(widget(&archive, OPEN).is_some_and(|(_, disabled)| disabled));
+        assert!(text(
+            &archive,
+            "A configured regional live feed is required"
+        ));
+        assert!(!text(&archive, &site.label));
+
+        console.backend = Arc::new(live);
+        let stale = frame(&mut console, now + life, Some(wall), Vec::new());
+        assert!(widget(&stale, OPEN).is_some_and(|(_, disabled)| disabled));
+        assert!(text(&stale, "No current regional station receipts"));
+        let missing_clock = frame(&mut console, now, None, Vec::new());
+        assert!(widget(&missing_clock, OPEN).is_some_and(|(_, disabled)| disabled));
+        assert!(text(&missing_clock, "Local publication timing unavailable"));
+
+        let ready = frame(&mut console, now, Some(wall), Vec::new());
+        let (action, false) = widget(&ready, OPEN).ok_or("current selected site action")? else {
+            return Err("applicable site action disabled".into());
+        };
+        assert!(text(&ready, &site.label));
+        assert!(text(&ready, "test.setup.policy"));
+        assert!(text(&ready, "Observed motion · awaiting a site evaluation"));
+        assert!(text(
+            &ready,
+            "Host UTC unqualified · local timing available"
+        ));
+        assert!(!watch_path.exists() && !layout_path.exists());
+        frame(&mut console, now, Some(wall), click(action));
+        assert_eq!(console.view, View::Watch);
+        assert!(!console.setup.is_open());
+        assert!(console.site_ui.selected_site_id().is_none());
+        assert_eq!(
+            console
+                .site_ui
+                .watch_site_id(&console.projected, &console.backend),
+            Some(&site.site_id)
+        );
+        let saved: serde_json::Value = load_preference(&watch_path)?;
+        assert_eq!(saved.as_object().map(serde_json::Map::len), Some(6));
+        assert_eq!(saved["site"], site.site_id.as_str());
+        assert!(!layout_path.exists());
+
+        let original_preferences = fs::read(&watch_path)?;
+        let mut replacement = console.backend.products.to_vec();
+        let policy = replacement
+            .iter_mut()
+            .find(|product| product.product_id.as_str() == current::PRODUCT_ID)
+            .ok_or("configured site policy")?;
+        policy.lineage[0].sha256 = Some(Sha256Hex::from_content_hash(ContentHash::from_bytes(
+            [8; 32],
+        )));
+        Arc::make_mut(&mut console.backend).products = replacement.into();
+        console.projected = Projected::from_envelopes(&console.backend.products);
+        console.setup.open_personal_review();
+        frame(&mut console, now, Some(wall), Vec::new());
+        let mismatch = frame(&mut console, now, Some(wall), Vec::new());
+        assert!(widget(&mismatch, OPEN).is_some_and(|(_, disabled)| disabled));
+        assert!(text(
+            &mismatch,
+            "Remembered site or policy differs. Review it in Sites."
+        ));
+        assert!(
+            console
+                .site_ui
+                .watch_site_id(&console.projected, &console.backend)
+                .is_none()
+        );
+        assert_eq!(fs::read(&watch_path)?, original_preferences);
+        Ok(())
     }
 
     #[test]
@@ -843,7 +1206,7 @@ mod tests {
                             .show(ctx, |ui| ui.button("Details"))
                             .inner,
                     );
-                    setup.show(ctx, None, "Live shadow", "Connected");
+                    setup.show(ctx, None, "Live shadow", "Connected", None);
                 },
             ));
             details.expect("background details was laid out")

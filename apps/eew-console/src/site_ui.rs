@@ -245,6 +245,50 @@ impl State {
         }
     }
 
+    pub(crate) fn configured_watch_site<'a>(
+        &self,
+        projected: &'a Projected,
+        backend: &BackendView,
+    ) -> Result<&'a MonitoredSite, &'static str> {
+        let target = watch::Target::current(projected, backend)
+            .ok_or("No applicable registered site and observed-motion policy")?;
+        if self
+            .watch_site
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved != &target)
+        {
+            return Err("Remembered site or policy differs. Review it in Sites.");
+        }
+        projected
+            .site(&target.site)
+            .map(|site| &site.payload)
+            .ok_or("No applicable registered site and observed-motion policy")
+    }
+
+    pub(crate) fn can_remember_watch_site(&self) -> bool {
+        self.watch_site.enabled()
+    }
+
+    pub(crate) fn watch_preference_error(&self) -> Option<&'static str> {
+        self.watch_site.error
+    }
+
+    pub(crate) fn remember_configured_watch(
+        &mut self,
+        projected: &Projected,
+        backend: &BackendView,
+    ) -> bool {
+        let Some(target) = watch::Target::current(projected, backend) else {
+            return false;
+        };
+        if let Some(saved) = self.watch_site.saved.as_ref() {
+            return saved == &target;
+        }
+        self.watch_site.remember(target.clone());
+        self.watch_site.saved.as_ref() == Some(&target)
+    }
+
     /// A remembered target applies only to the exact current observed policy.
     /// Archive and explicit diagnostic selections remain session-local.
     pub(crate) fn watch_site_id(
