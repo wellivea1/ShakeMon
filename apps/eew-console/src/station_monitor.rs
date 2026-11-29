@@ -504,7 +504,7 @@ mod tests {
             metadata_epoch_sha256: Sha256Hex::parse(&channel.epoch_sha256).unwrap(),
             configuration_sha256: Sha256Hex::parse(&"f".repeat(64)).unwrap(),
             receipt_monotonic: MonotonicTimestamp::from_nanos(10),
-            detector_input_completed_monotonic: MonotonicTimestamp::from_nanos(11),
+            detector_input_completed_monotonic: MonotonicTimestamp::from_nanos(2_000_000_020),
             start_utc: channel.sample_start_utc,
             end_exclusive_utc: channel.sample_end_utc,
             source_first_sample_index: 0,
@@ -560,18 +560,19 @@ mod tests {
         assert!(readable.lines().any(|line| line == "1.0 s"), "{readable}");
         assert!(readable.contains("Offer reason unavailable"), "{readable}");
 
-        let detail_cut = |observation, disposition| {
+        let detail_cut = |observation, disposition, earlier: &[count_window::CompletedWindow]| {
             let details = count_window::Details {
                 schema_version: count_window::DETAILS_SCHEMA.to_owned(),
                 lanes: vec![count_window::Lane {
                     canonical_source: source.clone(),
-                    last_completed: Some(count_window::CompletedBatch::from_windows(
-                        count_window::CompletedWindow {
+                    last_completed: Some(count_window::CompletedBatch {
+                        latest: count_window::CompletedWindow {
                             observation,
                             disposition: Some(disposition),
                         },
-                        std::iter::empty(),
-                    )),
+                        earlier_refusals: earlier.to_vec(),
+                        earlier_refusals_truncated: false,
+                    }),
                 }],
             };
             let mut envelope = detector_cut.clone();
@@ -601,23 +602,19 @@ mod tests {
                 "Input refused · unsupported sample rate",
             ),
         ] {
-            let detail = detail_cut(observation.clone(), disposition);
+            let detail = detail_cut(observation.clone(), disposition, &[]);
             let projected =
                 Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone(), detail]);
             let readable = labels(&projected, now);
             assert!(readable.contains(expected), "{readable}");
             assert!(!readable.contains("Offer reason unavailable"), "{readable}");
         }
-        let mut later_warmup = detail_cut(
-            observation.clone(),
-            Disposition::FilterWarmup {
-                samples_after_frame: 100,
-                required_samples: 150,
-            },
-        );
-        let earlier = |source_first_sample_index| {
+        let earlier = |id: &str| {
             let mut observation = observation.clone();
-            observation.source_first_sample_index = source_first_sample_index;
+            let identity = id.repeat(64);
+            observation.miniseed_sha256 = Sha256Hex::parse(&identity).unwrap();
+            observation.capture_record_id = OpaqueId::new("capture_record_id", identity).unwrap();
+            observation.detector_input_completed_monotonic = MonotonicTimestamp::from_nanos(12);
             count_window::CompletedWindow {
                 observation,
                 disposition: Some(Disposition::InputRefused {
@@ -625,21 +622,102 @@ mod tests {
                 }),
             }
         };
-        let older_refusals = [earlier(3), earlier(5)];
-        later_warmup.payload["lanes"][0]["last_completed"]["earlier_refusals"] =
-            serde_json::to_value(&older_refusals).unwrap();
-        let batch =
-            Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone(), later_warmup]);
+        let warmup_cut = |earlier: &[count_window::CompletedWindow]| {
+            detail_cut(
+                observation.clone(),
+                Disposition::FilterWarmup {
+                    samples_after_frame: 100,
+                    required_samples: 150,
+                },
+                earlier,
+            )
+        };
+        let older_refusals = [earlier("8"), earlier("9")];
+        let batch = Projected::from_envelopes(&[
+            station_cut.clone(),
+            detector_cut.clone(),
+            warmup_cut(&older_refusals),
+        ]);
+        assert_eq!(
+            batch
+                .regional_count_batch(&source, &observation)
+                .unwrap()
+                .earlier_refusals
+                .as_slice(),
+            older_refusals.as_slice()
+        );
         let readable = labels(&batch, now);
         assert!(readable.contains("Earlier refusals · 2"), "{readable}");
         assert!(
             readable.contains("No filter-valid samples · 100/150 warmup"),
             "{readable}"
         );
+
+        let mut rewritten_duplicate = older_refusals[0].clone();
+        rewritten_duplicate
+            .observation
+            .detector_input_completed_monotonic = MonotonicTimestamp::from_nanos(13);
+        let mut reversed_first = older_refusals[1].clone();
+        reversed_first
+            .observation
+            .detector_input_completed_monotonic = MonotonicTimestamp::from_nanos(13);
+        let mut outside_intake = older_refusals[1].clone();
+        outside_intake.observation.receipt_monotonic =
+            MonotonicTimestamp::from_nanos(2_000_000_011);
+        outside_intake
+            .observation
+            .detector_input_completed_monotonic = MonotonicTimestamp::from_nanos(2_000_000_013);
+        let latest_slice_as_earlier = earlier("d");
+        for (case, refusals) in [
+            (
+                "repeated original slice",
+                [older_refusals[0].clone(), rewritten_duplicate],
+            ),
+            (
+                "reversed completion order",
+                [reversed_first, older_refusals[0].clone()],
+            ),
+            (
+                "outside channel intake",
+                [older_refusals[0].clone(), outside_intake],
+            ),
+            (
+                "latest slice repeated earlier",
+                [older_refusals[0].clone(), latest_slice_as_earlier],
+            ),
+        ] {
+            let projected = Projected::from_envelopes(&[
+                station_cut.clone(),
+                detector_cut.clone(),
+                warmup_cut(&refusals),
+            ]);
+            assert!(
+                projected
+                    .regional_count_batch(&source, &observation)
+                    .is_none(),
+                "{case}"
+            );
+            assert_eq!(
+                projected
+                    .regional_count_lane(&source)
+                    .unwrap()
+                    .last_completed
+                    .as_ref(),
+                Some(&observation),
+                "{case}"
+            );
+            let readable = labels(&projected, now);
+            assert!(
+                readable.contains("Offer reason unavailable"),
+                "{case}: {readable}"
+            );
+            assert!(!readable.contains("Earlier refusals"), "{case}: {readable}");
+        }
+
         let mut wrong_origin = observation.clone();
         wrong_origin.source_first_sample_index += 1;
-        let wrong = detail_cut(wrong_origin, Disposition::HealthWithheld);
-        let mut wrong_cut = detail_cut(observation, Disposition::HealthWithheld);
+        let wrong = detail_cut(wrong_origin, Disposition::HealthWithheld, &[]);
+        let mut wrong_cut = detail_cut(observation, Disposition::HealthWithheld, &[]);
         wrong_cut.revision = Revision::new(wrong_cut.revision.get() + 1).unwrap();
         for detail in [wrong, wrong_cut] {
             let projected =

@@ -228,18 +228,42 @@ impl CompletedBatch {
         }
     }
 
+    #[must_use]
+    pub fn matches_channel(&self, channel: &super::view::Channel) -> bool {
+        std::iter::once(&self.latest)
+            .chain(&self.earlier_refusals)
+            .all(|window| window.observation.matches_channel(channel))
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.latest.valid()
             && self.earlier_refusals.len() <= MAX_EARLIER_REFUSALS
-            && self.earlier_refusals.iter().all(|window| {
-                window.is_refusal()
-                    && window.valid()
-                    && same_basis(&window.observation, &self.latest.observation)
-                    && window.observation != self.latest.observation
-                    && window.observation.detector_input_completed_monotonic
-                        <= self.latest.observation.detector_input_completed_monotonic
+            && self.earlier_refusals.windows(2).all(|pair| {
+                pair[0].observation.detector_input_completed_monotonic
+                    <= pair[1].observation.detector_input_completed_monotonic
             })
+            && self
+                .earlier_refusals
+                .iter()
+                .enumerate()
+                .all(|(index, window)| {
+                    window.is_refusal()
+                        && window.valid()
+                        && same_basis(&window.observation, &self.latest.observation)
+                        && !same_owned_slice(&window.observation, &self.latest.observation)
+                        && window.observation.detector_input_completed_monotonic
+                            <= self.latest.observation.detector_input_completed_monotonic
+                        && self.earlier_refusals[..index].iter().all(|earlier| {
+                            !same_owned_slice(&earlier.observation, &window.observation)
+                        })
+                })
     }
+}
+
+fn same_owned_slice(left: &Observation, right: &Observation) -> bool {
+    left.capture_record_id == right.capture_record_id
+        && left.source_first_sample_index == right.source_first_sample_index
+        && left.source_sample_count == right.source_sample_count
 }
 
 fn same_basis(left: &Observation, right: &Observation) -> bool {

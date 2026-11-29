@@ -2461,10 +2461,22 @@ impl Projected {
                                         .as_ref()
                                         .map(|batch| &batch.latest.observation)
                                 && monitor.payload.stations.iter().any(|station| {
-                                    station
+                                    if !station
                                         .health
                                         .configured_sources
                                         .contains(&legacy.canonical_source)
+                                    {
+                                        return false;
+                                    }
+                                    let Some(batch) = &detailed.last_completed else {
+                                        return true;
+                                    };
+                                    station.active_transport_session.as_deref()
+                                        == Some(batch.latest.observation.transport_session.as_str())
+                                        && station.health.channels.iter().any(|channel| {
+                                            channel.canonical_source == legacy.canonical_source
+                                                && batch.matches_channel(channel)
+                                        })
                                 })
                         })
             });
