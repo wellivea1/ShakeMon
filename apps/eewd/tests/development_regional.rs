@@ -2223,6 +2223,13 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
         }
         assert_eq!(result["status"], "stopped");
         assert_eq!(result["warning_capability"], false);
+        let rows = if stage > 0 {
+            verified_cold_journal(result_path.parent().ok_or("run root")?, &result)?
+        } else {
+            Vec::new()
+        };
+        let mut restored_late = 0;
+        let mut deadline_late = 0;
         for station in result["stations"].as_array().ok_or("stations")? {
             let quiet = stage == 1 && station["selected_connection"] == "a";
             assert_eq!(
@@ -2247,10 +2254,9 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
             if stage > 0 {
                 assert_eq!(working["restored_frontiers"], 1);
                 assert_eq!(working["signal_history_restored"], false);
-                assert_eq!(
-                    working["late_or_duplicate_inputs_withheld"],
-                    if quiet { 0 } else { 3 }
-                );
+                let (old, new) = verify_resumed_closed_time(station, &rows, stage, quiet)?;
+                restored_late += old;
+                deadline_late += new;
             }
         }
         if let Some((previous, hash)) = &predecessor {
@@ -2286,24 +2292,14 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
                     json!(root.path().join("runs").join(witness_run).join("raw"))
                 );
             }
-            let journal = fs::read_to_string(
-                result_path
-                    .parent()
-                    .ok_or("run root")?
-                    .join("regional.jsonl"),
-            )?;
-            let lines = journal
-                .lines()
-                .map(serde_json::from_str::<Value>)
-                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(restored_late, if stage == 1 { 9 } else { 18 });
             assert_eq!(
-                lines
-                    .iter()
+                rows.iter()
                     .filter(
                         |line| line["input_observation"]["disposition"]["disposition"] == "late"
                     )
                     .count(),
-                if stage == 1 { 9 } else { 18 }
+                restored_late + deadline_late
             );
         }
         predecessor = if stage == 2 {
@@ -2326,6 +2322,82 @@ async fn separate_daemon_processes_restore_verified_closed_time_without_old_cloc
         previous_prefix = prefix;
     }
     Ok(())
+}
+
+fn verify_resumed_closed_time(
+    station: &Value,
+    rows: &[Value],
+    stage: usize,
+    quiet: bool,
+) -> Result<(usize, usize), Box<dyn Error>> {
+    let name = station["station"]
+        .as_str()
+        .ok_or("restored station identity")?;
+    assert!(STATIONS.contains(&name));
+    let selected_a = STATIONS[..3].contains(&name);
+    let connection = if selected_a { "a" } else { "b" };
+    assert_eq!(station["selected_connection"], connection);
+    let belongs = |row: &Value| row["network"] == "XF" && row["station"] == name;
+    let restored = rows
+        .iter()
+        .find(|row| row["record_type"] == "closed_progress_restored" && belongs(row))
+        .ok_or("restored station frontier")?;
+    let [old] = restored["closed_progress"]
+        .as_array()
+        .ok_or("restored progress")?
+        .as_slice()
+    else {
+        return Err("expected one restored station frontier".into());
+    };
+    // Connection a carried stage 0's frontier unchanged through the quiet
+    // stage 1. Every other active station finalized the preceding stage.
+    let previous_second = u8::try_from(if stage == 2 && selected_a { 1 } else { stage })?;
+    let previous_frontier = cold_fixture_sample_start(previous_second)?;
+    assert_eq!(old["finalized_through_start_utc"], previous_frontier);
+    let working = &station["runtime"]["working_state"];
+    let [closed] = working["closed_progress"]
+        .as_array()
+        .ok_or("current progress")?
+        .as_slice()
+    else {
+        return Err("expected one current station frontier".into());
+    };
+    assert_eq!(closed["group"], old["group"]);
+    let delivered = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row["record_type"] == "station_delivery" && belongs(row))
+        .collect::<Vec<_>>();
+    if quiet {
+        assert_eq!(closed, old);
+        assert!(delivered.is_empty());
+        assert_eq!(working["late_or_duplicate_inputs_withheld"], 0);
+        return Ok((0, 0));
+    }
+    assert_eq!(delivered.len(), CHANNELS.len() * 2);
+    assert!(
+        delivered
+            .iter()
+            .all(|(_, row)| row["connection"] == connection)
+    );
+    let (old_records, new_records) = delivered.split_at(CHANNELS.len());
+    let old_late = verify_cold_window_records(name, 0, 1, old_records, Some(previous_frontier))?;
+    assert_eq!(old_late, CHANNELS.len());
+    let fresh_second = u8::try_from(stage + 1)?;
+    let deadline_late =
+        verify_cold_window_records(name, fresh_second, CHANNELS.len() + 1, new_records, None)?;
+    assert_eq!(
+        closed["finalized_through_start_utc"],
+        cold_fixture_sample_start(fresh_second)?
+    );
+    assert_eq!(
+        working["late_or_duplicate_inputs_withheld"],
+        old_late + deadline_late
+    );
+    if deadline_late > 0 {
+        assert_eq!(station["runtime"]["processing"]["frames_available"], 0);
+    }
+    Ok((old_late, deadline_late))
 }
 
 #[tokio::test]
@@ -6655,16 +6727,7 @@ async fn verify_closed_grant_restart(
         resumed["predecessor"]["old_monotonic_clock_restored"],
         false
     );
-    let journal = fs::read(root.join("runs/cold-grant-a/regional.jsonl"))?;
-    assert_eq!(
-        resumed["journal"]["sha256"],
-        format!("{:x}", Sha256::digest(&journal))
-    );
-    let rows = std::str::from_utf8(&journal)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(resumed["journal"]["lines_written"], rows.len());
+    let rows = verified_cold_journal(&root.join("runs/cold-grant-a"), &resumed)?;
     for station in resumed["stations"].as_array().ok_or("stations")? {
         verify_cold_grant_station_windows(station, &rows)?;
     }
@@ -6692,9 +6755,6 @@ fn verify_cold_grant_station_windows(
     station: &Value,
     rows: &[Value],
 ) -> Result<(), Box<dyn Error>> {
-    use eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS;
-    use eew_protocol::ProtocolTimestamp;
-
     let name = station["station"].as_str().ok_or("cold station identity")?;
     let (connection, old_second, seconds): (&str, u8, &[u8]) = if name == STATIONS[0] {
         ("a", 4, &[4, 7, 8])
@@ -6703,8 +6763,7 @@ fn verify_cold_grant_station_windows(
         ("b", 1, &[1, 7])
     };
     assert_eq!(station["selected_connection"], connection);
-    let origin = ProtocolTimestamp::parse("2017-01-10T00:00:00Z")?.unix_nanos();
-    let sample_start = |second| origin + i64::from(second) * 1_000_000_000;
+    let previous_frontier = cold_fixture_sample_start(old_second)?;
     let belongs = |row: &Value| row["network"] == "XF" && row["station"] == name;
     let restored = rows
         .iter()
@@ -6717,10 +6776,7 @@ fn verify_cold_grant_station_windows(
     else {
         return Err("expected one restored instrument frontier".into());
     };
-    assert_eq!(
-        prior["finalized_through_start_utc"],
-        sample_start(old_second)
-    );
+    assert_eq!(prior["finalized_through_start_utc"], previous_frontier);
 
     let working = &station["runtime"]["working_state"];
     assert_eq!(working["restored_frontiers"], 1);
@@ -6735,67 +6791,25 @@ fn verify_cold_grant_station_windows(
         expected_deliveries
     );
     assert_eq!(delivery_rows.len(), expected_deliveries);
-    let mut deadline_late = 0;
+    let mut late = 0;
     for (window, (&second, cohort)) in seconds
         .iter()
         .zip(delivery_rows.chunks_exact(CHANNELS.len()))
         .enumerate()
     {
-        let first = cohort[0].1["assembly_started_at"]["monotonic"]
-            .as_u64()
-            .ok_or("first cold-window assembly clock")?;
-        let deadline = first
-            .checked_add(DEFAULT_COMPONENT_REORDER_WINDOW_NANOS)
-            .ok_or("cold-window deadline overflow")?;
-        for (axis, (channel, (_, record))) in CHANNELS.iter().zip(cohort).enumerate() {
-            let sequence = u64::try_from(window * CHANNELS.len() + axis + 1)?;
+        for (_, record) in cohort {
             assert_eq!(record["connection"], connection);
             assert_eq!(record["generation"], u64::from(window == 2));
-            assert_eq!(record["normalization"]["transport_sequence"], sequence);
-            assert_eq!(
-                record["capture"]["payload_sha256"],
-                format!(
-                    "{:x}",
-                    Sha256::digest(frame(name, channel, second, sequence, 0)?)
-                )
-            );
-            let input = &record["input_observation"];
-            assert_eq!(input["capture_record_id"], record["capture"]["record_id"]);
-            assert_eq!(input["record_start_utc"], sample_start(second));
-            let disposition = &input["disposition"];
-            if window == 0 {
-                assert_eq!(disposition["disposition"], "late");
-                assert_eq!(
-                    disposition["finalized_through_start_utc"],
-                    sample_start(old_second)
-                );
-            } else {
-                let admitted = record["assembly_started_at"]["monotonic"]
-                    .as_u64()
-                    .ok_or("cold-window assembly clock")?;
-                if disposition["disposition"] == "late" {
-                    assert!(
-                        axis > 0 && admitted >= deadline,
-                        "{name}/{second}/{channel}"
-                    );
-                    assert_eq!(
-                        disposition["finalized_through_start_utc"],
-                        sample_start(second)
-                    );
-                    deadline_late += 1;
-                } else {
-                    assert_eq!(disposition["disposition"], "accepted_pending");
-                    assert!(admitted < deadline, "{name}/{second}/{channel}");
-                }
-            }
         }
+        late += verify_cold_window_records(
+            name,
+            second,
+            window * CHANNELS.len() + 1,
+            cohort,
+            (window == 0).then_some(previous_frontier),
+        )?;
     }
-    // The three restored records are independently exact. Fresh records can
-    // only be withheld at their own observed window's original deadline.
-    assert_eq!(
-        working["late_or_duplicate_inputs_withheld"],
-        3 + deadline_late
-    );
+    assert_eq!(working["late_or_duplicate_inputs_withheld"], late);
     let resets = rows
         .iter()
         .enumerate()
@@ -6834,12 +6848,12 @@ fn verify_cold_grant_station_windows(
         let finalized = closed["finalized_through_start_utc"]
             .as_i64()
             .ok_or("reset sample frontier")?;
-        let finalized_fresh = finalized == sample_start(7);
+        let finalized_fresh = finalized == cold_fixture_sample_start(7)?;
         let frames = u64::from(finalized_fresh);
         if finalized_fresh {
             assert_eq!(cut["working_state"]["discarded_pending_records"], 0);
         } else {
-            assert_eq!(finalized, sample_start(old_second));
+            assert_eq!(finalized, previous_frontier);
             assert_eq!(
                 cut["working_state"]["discarded_pending_records"],
                 CHANNELS.len()
@@ -6861,13 +6875,89 @@ fn verify_cold_grant_station_windows(
     assert_eq!(finalized["group"], prior["group"]);
     assert_eq!(
         finalized["finalized_through_start_utc"],
-        sample_start(if connection == "a" { 8 } else { 7 })
+        cold_fixture_sample_start(if connection == "a" { 8 } else { 7 })?
     );
     assert_eq!(
         station["runtime"]["processing"]["frames_consumed"],
         frames_before_fence + 1
     );
     Ok(())
+}
+
+fn verified_cold_journal(root: &Path, result: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
+    let journal = fs::read(root.join("regional.jsonl"))?;
+    assert_eq!(
+        result["journal"]["sha256"],
+        format!("{:x}", Sha256::digest(&journal))
+    );
+    let rows = std::str::from_utf8(&journal)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(result["journal"]["lines_written"], rows.len());
+    Ok(rows)
+}
+
+fn cold_fixture_sample_start(second: u8) -> Result<i64, Box<dyn Error>> {
+    let origin = eew_protocol::ProtocolTimestamp::parse("2017-01-10T00:00:00Z")?.unix_nanos();
+    Ok(origin + i64::from(second) * 1_000_000_000)
+}
+
+fn verify_cold_window_records(
+    station: &str,
+    second: u8,
+    first_sequence: usize,
+    records: &[(usize, &Value)],
+    restored_frontier: Option<i64>,
+) -> Result<usize, Box<dyn Error>> {
+    use eew_core::DEFAULT_COMPONENT_REORDER_WINDOW_NANOS;
+
+    assert_eq!(records.len(), CHANNELS.len());
+    let first_admission = records[0].1["assembly_started_at"]["monotonic"]
+        .as_u64()
+        .ok_or("first cold-window assembly clock")?;
+    let deadline = first_admission
+        .checked_add(DEFAULT_COMPONENT_REORDER_WINDOW_NANOS)
+        .ok_or("cold-window deadline overflow")?;
+    let sample_start = cold_fixture_sample_start(second)?;
+    let mut late = 0;
+    for (axis, (channel, (_, record))) in CHANNELS.iter().zip(records).enumerate() {
+        let sequence = u64::try_from(first_sequence + axis)?;
+        assert_eq!(record["normalization"]["transport_sequence"], sequence);
+        assert_eq!(
+            record["capture"]["payload_sha256"],
+            format!(
+                "{:x}",
+                Sha256::digest(frame(station, channel, second, sequence, 0)?)
+            )
+        );
+        let input = &record["input_observation"];
+        assert_eq!(input["capture_record_id"], record["capture"]["record_id"]);
+        assert_eq!(input["record_start_utc"], sample_start);
+        let disposition = &input["disposition"];
+        if let Some(frontier) = restored_frontier {
+            assert!(sample_start <= frontier);
+            assert_eq!(disposition["disposition"], "late");
+            assert_eq!(disposition["finalized_through_start_utc"], frontier);
+            late += 1;
+        } else {
+            let admitted = record["assembly_started_at"]["monotonic"]
+                .as_u64()
+                .ok_or("cold-window assembly clock")?;
+            if disposition["disposition"] == "late" {
+                assert!(
+                    axis > 0 && admitted >= deadline,
+                    "{station}/{second}/{channel}"
+                );
+                assert_eq!(disposition["finalized_through_start_utc"], sample_start);
+                late += 1;
+            } else {
+                assert_eq!(disposition["disposition"], "accepted_pending");
+                assert!(admitted < deadline, "{station}/{second}/{channel}");
+            }
+        }
+    }
+    Ok(late)
 }
 
 #[tokio::test]
