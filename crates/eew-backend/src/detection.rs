@@ -33,6 +33,7 @@ use std::sync::Arc;
 use eew_core::{
     ArchiveOrigin, CausalArchiveReplayLimits, NormalizedWaveformRecord, plan_causal_archive_replay,
     run_coverage_watermark_replay_cancellable,
+    run_coverage_watermark_replay_cancellable_with_laf_pdr_response,
     run_coverage_watermark_replay_cancellable_with_pdr_response,
 };
 use eew_detect::recursive_sta_lta::{Config as StaLtaConfig, Detector as StaLtaDetector};
@@ -527,7 +528,26 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
         }
     })?;
     let config = detector_input_config(descriptor.station_processing, record_window_limit)?;
-    let configuration_sha256 = hash_configuration(&config)?;
+    let primary_pipeline = hash_configuration(&config)?;
+    let laf_pdr_joint =
+        descriptor.station_processing == Some(HistoricalStationProcessing::LafPdrJointDevelopment);
+    let joint_pdr_pipeline = laf_pdr_joint
+        .then(|| {
+            hash_configuration(&config.with_response_correction_profile(
+                eew_core::ResponseCorrectionProfile::PdrFixedDevelopment,
+            ))
+        })
+        .transpose()?;
+    let configuration_sha256 = joint_pdr_pipeline.as_ref().map_or_else(
+        || primary_pipeline.clone(),
+        |pdr_pipeline| {
+            let mut hash = Sha256::new();
+            hash.update(b"eew-historical-laf-pdr-joint-pipelines/1\0");
+            hash.update(primary_pipeline.as_bytes());
+            hash.update(pdr_pipeline.as_bytes());
+            eew_domain::ContentHash::from_bytes(hash.finalize().into()).to_hex()
+        },
+    );
     let motion_summary = descriptor
         .station_motion_development
         .as_ref()
@@ -609,13 +629,18 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
     let schedule_sha256 = plan.summary().schedule_sha256.clone();
     let pdr_fixed =
         descriptor.station_processing == Some(HistoricalStationProcessing::PdrFixedDevelopment);
-    let result = if pdr_fixed {
+    let result = if pdr_fixed || laf_pdr_joint {
         let coefficients = archive.pdr_response().cloned().ok_or_else(|| {
             BackendError::HistoricalSessionInvalid {
                 reason: "the verified PDR response coefficients are unavailable".to_owned(),
             }
         })?;
-        run_coverage_watermark_replay_cancellable_with_pdr_response(
+        let run = if laf_pdr_joint {
+            run_coverage_watermark_replay_cancellable_with_laf_pdr_response
+        } else {
+            run_coverage_watermark_replay_cancellable_with_pdr_response
+        };
+        run(
             plan,
             prepared.registry,
             config,
@@ -646,6 +671,8 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
         descriptor,
         archive,
         &context.configuration_sha256,
+        &primary_pipeline,
+        joint_pdr_pipeline.as_deref(),
     )?;
     let mut candidates = 0_u64;
     let mut picks = 0_u64;
@@ -667,6 +694,13 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
         let Some(processor) = &mut processor else {
             continue;
         };
+        if laf_pdr_joint
+            && eew_core::ResponseCorrectionProfile::is_registered_pdr_fixed_group(
+                &frame.component_window().summary().group,
+            )
+        {
+            continue;
+        }
         let created_utc = frame.summary().processing_completed_at_utc;
         let scheduled_at_ns = offset_ns(session_start_nanos, created_utc.unix_nanos());
         // Historical replay has no measured wall-runtime station latency. Its
@@ -795,6 +829,8 @@ fn run_into<S: crate::replay_schedule::PreparationSchedule>(
             warning_capability: false,
             qualification: if pdr_fixed {
                 "Experimental historical station motion. Detection disabled. Warning capability disabled."
+            } else if laf_pdr_joint {
+                "Experimental historical LAF/PDR station motion with the unselected LAF detector only. Warning capability disabled."
             } else {
                 concat!(
                     "experimental historical scientific replay only; no detector selection, ",
@@ -971,9 +1007,10 @@ pub(crate) fn detector_input_config(
         Some(HistoricalStationProcessing::CompensatedAnchorV5Development) => {
             eew_core::ResponseCorrectionProfile::CompensatedAnchorV5
         }
-        Some(HistoricalStationProcessing::NyquistRegularizedV6Development) => {
-            eew_core::ResponseCorrectionProfile::NyquistRegularizedV6
-        }
+        Some(
+            HistoricalStationProcessing::NyquistRegularizedV6Development
+            | HistoricalStationProcessing::LafPdrJointDevelopment,
+        ) => eew_core::ResponseCorrectionProfile::NyquistRegularizedV6,
         Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment) => {
             eew_core::ResponseCorrectionProfile::RpvPhaseSlopeDevelopment
         }

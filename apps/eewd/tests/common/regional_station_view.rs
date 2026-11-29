@@ -18,6 +18,9 @@ use eew_protocol::{
 };
 use tokio::sync::oneshot;
 
+#[path = "regional_scale.rs"]
+mod regional_scale;
+
 const WAVEFORM_SUPPORT_PRODUCT_ID: &str = "development.station.waveform-support";
 
 async fn wait_for_view(
@@ -1490,13 +1493,56 @@ async fn request_local_monitor_viewport(
     .await?
 }
 
+fn start_cold_monitor_daemon(
+    root: &Path,
+    descriptor: &Path,
+    predecessor: &Path,
+    predecessor_sha256: &str,
+) -> Result<(InterruptedDaemon, String), Box<dyn Error>> {
+    use std::{
+        process::{Command as ProcessCommand, Stdio},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    #[cfg(windows)]
+    let endpoint = format!(r"\\.\pipe\eew-cold-monitor-{}-{nonce}", std::process::id());
+    #[cfg(not(windows))]
+    let endpoint = root
+        .join("ipc")
+        .join(format!("cold-{nonce}.sock"))
+        .to_string_lossy()
+        .into_owned();
+    let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_eewd"));
+    command
+        .args([
+            "--serve",
+            "--endpoint",
+            &endpoint,
+            "--regional-station-monitor",
+            "--regional-working-state",
+            "--regional-checkpoint",
+            "--development-regional",
+        ])
+        .arg(descriptor)
+        .arg("--regional-predecessor")
+        .arg(predecessor)
+        .args(["--regional-predecessor-sha256", predecessor_sha256])
+        .stdin(Stdio::null())
+        .stdout(fs::File::create_new(root.join("monitor.stdout"))?)
+        .stderr(fs::File::create_new(root.join("monitor.stderr"))?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    Ok((InterruptedDaemon(command.spawn()?), endpoint))
+}
+
 #[tokio::test]
 async fn localhost_regional_monitor_resumes_a_finalized_predecessor_in_a_new_daemon()
 -> Result<(), Box<dyn Error>> {
-    use std::{
-        process::{Command as ProcessCommand, Stdio},
-        time::{Duration, SystemTime, UNIX_EPOCH},
-    };
+    use std::time::Duration;
 
     let root = TempDir::new()?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -1622,40 +1668,8 @@ async fn localhost_regional_monitor_resumes_a_finalized_predecessor_in_a_new_dae
         ));
     }
 
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    #[cfg(windows)]
-    let endpoint = format!(r"\\.\pipe\eew-cold-monitor-{}-{nonce}", std::process::id());
-    #[cfg(not(windows))]
-    let endpoint = root
-        .path()
-        .join("ipc")
-        .join(format!("cold-{nonce}.sock"))
-        .to_string_lossy()
-        .into_owned();
-    let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_eewd"));
-    command
-        .args([
-            "--serve",
-            "--endpoint",
-            &endpoint,
-            "--regional-station-monitor",
-            "--regional-working-state",
-            "--regional-checkpoint",
-            "--development-regional",
-        ])
-        .arg(&successor)
-        .arg("--regional-predecessor")
-        .arg(&predecessor)
-        .args(["--regional-predecessor-sha256", &previous_pin])
-        .stdin(Stdio::null())
-        .stdout(fs::File::create_new(root.path().join("monitor.stdout"))?)
-        .stderr(fs::File::create_new(root.path().join("monitor.stderr"))?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let _monitor = InterruptedDaemon(command.spawn()?);
+    let (_monitor, endpoint) =
+        start_cold_monitor_daemon(root.path(), &successor, &predecessor, &previous_pin)?;
     let (mut stream, initial, client) = connect_local_monitor(&endpoint).await?;
     let first = initial
         .products

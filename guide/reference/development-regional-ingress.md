@@ -151,11 +151,22 @@ from historical replays with authored record-availability clocks.
 The `qualified_vertical_count_update` journal rows
 carry raw lineage, window release, valid sample counts, threshold tests, and
 experimental count-domain candidates. Each station result records the selected
-configuration, counters and fault state. The count lane resets on a selected
-route generation change, and a cold successor withholds packets overlapping the
-verified native predecessor prefix. These rows support private count-domain
-diagnostics. Physical phases, source and decision products use their own
-admission paths.
+configuration, counters and fault state. A true overlap inside a released
+window preserves both original slices in the diagnostics, withholds their
+count frames from the detector and clears the count filter history. The count
+lane resets on a selected route generation change, and a cold successor
+withholds packets overlapping the verified native predecessor prefix. These
+rows support private count-domain diagnostics. Physical phases, source and
+decision products use their own admission paths.
+
+On an unchanged selected route without verified standby or grant handoff, a
+first or contiguous packet for an exactly subscribed non-count channel can lack
+a StationXML epoch while the registered vertical remains usable. The daemon
+journals the refusal and original capture receipt and records a `station_reset`
+with `scope: native_station`. The native station resets at that packet in queue
+order. Pending count samples and later captured verticals continue under their
+existing coverage and timing rules. A missing epoch for the registered vertical
+or an unplanned selected-route generation change still resets the count lane.
 
 The verified count lane measures waveform-health continuity between the
 actual retained sample boundaries. The health record carries the resulting

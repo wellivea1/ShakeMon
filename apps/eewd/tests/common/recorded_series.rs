@@ -1373,6 +1373,152 @@ fn recorded_source_work_limits_preserve_motion_and_resume_at_declared_clock()
 }
 
 #[test]
+fn declared_triplet_keeps_auxiliary_channels_out_of_the_motion_owner() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    let mut descriptor = fixture(root, 24)?;
+    let storage = Arc::new(FilesystemCaptureStorage::new(root.join("raw"))?);
+    let station = STATIONS[0];
+    let auxiliary_channels = [
+        "HHA", "HHB", "HHC", "HHD", "HHF", "HHG", "HHH", "HHI", "HHJ", "HHK", "HHL", "HHM", "HHO",
+        "HHP",
+    ];
+    let xml_path = PathBuf::from(
+        descriptor["metadata"][0]["path"]
+            .as_str()
+            .ok_or("metadata")?,
+    );
+    let xml = fs::read_to_string(&xml_path)?;
+    let (prefix, channels) = xml
+        .split_once("<Channel code=\"HHZ\"")
+        .ok_or("vertical channel")?;
+    let (vertical, remaining) = channels
+        .split_once("</Channel>")
+        .ok_or("vertical channel end")?;
+    let mut xml = format!("{prefix}<Channel code=\"HHZ\"{vertical}</Channel>");
+    let mut auxiliary = Vec::new();
+    let selectors = descriptor["connections"][0]["subscriptions"][0]["selectors"]
+        .as_array_mut()
+        .ok_or("selectors")?;
+    for (index, channel) in auxiliary_channels.into_iter().enumerate() {
+        xml.push_str(&format!("<Channel code=\"{channel}\"{vertical}</Channel>"));
+        selectors.push(json!(format!("00_H_H_{}.3D", &channel[2..])));
+        let sequence = 73 + u64::try_from(index)?;
+        let original = capture(
+            &storage,
+            "a",
+            station,
+            sequence,
+            frame_at(station, channel, 23, sequence, 0)?,
+            "authored-recorded-series",
+        )?;
+        auxiliary.push(json!({
+            "connection": "a",
+            "manifest_file": original.receipt().manifest_file,
+            "manifest_sha256": original.receipt().manifest_sha256,
+            "metadata_index": 0,
+            "processing_clock": clock(24_000_000_010)?,
+        }));
+    }
+    xml.push_str(remaining);
+    fs::write(xml_path, &xml)?;
+    descriptor["metadata"][0]["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
+    let mut continuation = station_deliveries(&storage, "a", station, 24..30, 14)?;
+    let deliveries = descriptor["deliveries"]
+        .as_array_mut()
+        .ok_or("deliveries")?;
+    for (index, delivery) in deliveries.iter_mut().chain(&mut continuation).enumerate() {
+        let completed_record_second = u64::try_from(index / CHANNELS.len() + 1)?;
+        delivery["processing_clock"] = json!(clock(completed_record_second * 1_000_000_000 + 10)?);
+    }
+
+    let mut motion = Vec::new();
+    let mut frames = Vec::new();
+    for (name, extra) in [
+        ("triplet", &[][..]),
+        ("triplet-with-auxiliary", auxiliary.as_slice()),
+    ] {
+        let mut input = descriptor.clone();
+        input["deliveries"]
+            .as_array_mut()
+            .ok_or("deliveries")?
+            .extend(extra.iter().chain(&continuation).cloned());
+        let segment = pin(&root.join(format!("{name}.json")), &input)?;
+        let index_path = root.join(format!("{name}.jsonl"));
+        index(
+            &index_path,
+            &[
+                segment,
+                json!({"record_type":"finish","processing_clock": input["finish_clock"]}),
+            ],
+            1,
+            64 * 1024 * 1024,
+        )?;
+        let contents = fs::read_to_string(&index_path)?;
+        let (header, tail) = contents.split_once('\n').ok_or("series header")?;
+        let mut header: Value = serde_json::from_str(header)?;
+        header["native_station_diagnostics"] = json!(true);
+        header["native_station_motion"] = json!({"authority":"authored.triplet.channel-isolation"});
+        header["native_station_assembly"] = json!({
+            "release":"complete_triplet_or_deadline","maximum_wait_nanos":5_000_000_000_u64,
+            "triplets":[["FDSN:XF_REG01_00_H_H_Z","FDSN:XF_REG01_00_H_H_N","FDSN:XF_REG01_00_H_H_E"]]
+        });
+        fs::write(&index_path, format!("{header}\n{tail}"))?;
+        let output = root.join(name);
+        let result = run_series(&index_path, &output, producer()?)?;
+        let summary = &result["stations"][0];
+        assert!(summary["runtime_failure"].is_null(), "{summary}");
+        assert_eq!(result["refused"], 0);
+        for measure in ["pga_available", "pgv_available", "expiry_products"] {
+            assert!(
+                summary["motion"][measure]
+                    .as_u64()
+                    .is_some_and(|count| count > 0),
+                "{summary}"
+            );
+        }
+        let mut accepted_auxiliary = Vec::new();
+        let mut products = Vec::new();
+        let mut observed_frames = Vec::new();
+        for file in ["segment-00000000.jsonl", "finalization.jsonl"] {
+            for line in rows(
+                &output.join(file),
+                &["delivery", "station_finished", "station_frame_observed"],
+            )? {
+                let row: Value = serde_json::from_str(&line)?;
+                if row["input_observation"]["disposition"]["disposition"]
+                    == "outside_declared_triplet"
+                {
+                    accepted_auxiliary.push(row["capture"]["manifest_sha256"].clone());
+                }
+                if row["record_type"] == "station_frame_observed" {
+                    observed_frames.push(row["observation"].clone());
+                }
+                if let Some(batch) = row["products"].as_array() {
+                    products.extend(
+                        batch
+                            .iter()
+                            .filter(|product| product["product_kind"] == "station_ground_motion")
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        let expected: Vec<_> = extra
+            .iter()
+            .map(|row| row["manifest_sha256"].clone())
+            .collect();
+        assert_eq!(accepted_auxiliary, expected);
+        motion.push(products);
+        frames.push(observed_frames);
+    }
+    assert_eq!(motion[0], motion[1]);
+    assert_eq!(frames[0], frames[1]);
+    Ok(())
+}
+
+#[test]
 fn declared_physical_triplet_uses_the_normal_station_at_each_release() -> Result<(), Box<dyn Error>>
 {
     let temp = TempDir::new()?;

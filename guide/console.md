@@ -23,6 +23,12 @@ The personal view is a map and one card at the lower left. Read the source line 
 
 **Details** shows the service connection, data source and alert output. For a current live-shadow assessment, **Inspect original motion field** opens the exact parent revision in the Map inspector. That inspection follows the original Watch assessment and lease. A below-threshold result shows the original site score and issue threshold in the decision's motion units. Map inspection shows published grid cells. Acknowledging an available local presentation records that choice on the device. To see more on the same map, expand **Workspaces and map layers** and turn on **Stations and traces** or **Published event and shaking layers**. Both start off for a personal user. Desktop notifications, sound, speech and automated protective actions are disabled.
 
+### Review personal test alerts
+
+Open **Personal testing setup…** from first run, Watch **Details**, or the analytical **Tools** menu. The review reads the currently configured local regional session. It shows whether station receipts and publication timing are current, and whether an observed-motion policy applies to the recorded private site. Host UTC can remain unqualified while the local publication timing is available. A policy can be bound to a site while it awaits its first evaluation.
+
+When the local inputs, publication timing and applicable saved site are available, **Remember this site and open Watch** stores the exact site and policy choice on this machine and opens the personal map for this window. **Save and open** separately saves the starting layout. If the remembered site or policy differs, review it in **Sites**. The Watch card continues to follow the current backend assessment. [Regional development setup](live-development.md)
+
 <a id="find-your-workspace"></a>
 
 ## Station explorer
@@ -33,7 +39,7 @@ On a map with stations enabled, hover over a triangle to inspect its components.
 
 For a regional live-shadow channel, **Waveforms** ends the recent window at the newest retained sample time. **Station array** uses a common endpoint from the retained channels. A late record can fill a gap in either view without moving the endpoint backward. A held trace can remain visible with a stale label. Check transport receipt freshness separately in **Connection and alerts → Station processing**. [Regional station setup](live-development.md)
 
-For a configured regional count detector, **Stations** shows how many samples from the last completed window reached the detector and how many opening tests ran. The window's input receipt age appears separately from the latest channel receipt. The row withholds the window when the channel expires or changes session. Open **Waveforms** for the original window UTC and capture record.
+For a configured regional count detector, **Stations** shows how many samples from the last completed window reached the detector and how many opening tests ran. When the same publication includes the reason, it distinguishes refused input, health withholding and filter warmup. Detector warmup refers to samples that reached the detector. The window's input receipt age appears separately from the latest channel receipt. The row withholds the window when the channel expires or changes session. Open **Waveforms** for the original window UTC and capture record. When one update finishes several slices, the same panel lists up to eight earlier refusals with their original intervals and capture records.
 
 ## Network monitor
 

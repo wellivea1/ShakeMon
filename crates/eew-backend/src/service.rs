@@ -648,9 +648,10 @@ impl BackendService {
                     .push(crate::waveform::LIVE_WAVEFORM_SUPPORT_SCHEMA.to_owned());
             }
             if self.regional_count_windows_configured() {
-                capabilities
-                    .product_schema_versions
-                    .push(crate::live_station::count_window::SCHEMA.to_owned());
+                capabilities.product_schema_versions.extend([
+                    crate::live_station::count_window::SCHEMA.to_owned(),
+                    crate::live_station::count_window::DETAILS_SCHEMA.to_owned(),
+                ]);
             }
             if self
                 .live_station

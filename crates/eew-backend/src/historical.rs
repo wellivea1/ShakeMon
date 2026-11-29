@@ -262,6 +262,7 @@ pub enum HistoricalStationProcessing {
     NyquistRegularizedV6Development,
     RpvPhaseSlopeDevelopment,
     PdrFixedDevelopment,
+    LafPdrJointDevelopment,
 }
 
 /// A validated descriptor registry and the exact core registry it authorizes.
@@ -614,6 +615,10 @@ pub enum SessionError {
     )]
     InvalidPdrFixedSession,
     #[error(
+        "joint LAF/PDR processing requires a schema-6 historical-scientific replay with the exact six registered channels, shared original SCEDC metadata and finite-window station motion"
+    )]
+    InvalidLafPdrJointSession,
+    #[error(
         "PDR fixed development requires the original registered SOS and FIR files exactly once"
     )]
     InvalidPdrFixedCoefficients,
@@ -785,6 +790,50 @@ impl VerifiedFile {
     }
 }
 
+fn valid_laf_pdr_joint_scope(descriptor: &HistoricalSession) -> bool {
+    const CHANNELS: [&str; 6] = [
+        "FDSN:CI_LAF__H_H_E",
+        "FDSN:CI_LAF__H_H_N",
+        "FDSN:CI_LAF__H_H_Z",
+        "FDSN:CI_PDR__H_H_E",
+        "FDSN:CI_PDR__H_H_N",
+        "FDSN:CI_PDR__H_H_Z",
+    ];
+    let mut snapshots = descriptor
+        .files
+        .iter()
+        .filter(|file| file.kind == ReferenceKind::StationMetadata);
+    descriptor.schema_version == HISTORICAL_SESSION_SCHEMA_V6
+        && descriptor.evidence_class == "historical_scientific_replay"
+        && descriptor.metadata_parser_identity.as_deref()
+            == Some(eew_ingest::StationXmlAdmissionProfile::ProviderAsciiLatin1V6.parser_identity())
+        && descriptor.channels.len() == CHANNELS.len()
+        && CHANNELS.iter().all(|channel| {
+            descriptor
+                .channels
+                .iter()
+                .any(|declared| declared.as_str() == *channel)
+        })
+        && snapshots
+            .next()
+            .is_some_and(|file| file.sha256 == eew_core::PDR_FIXED_SNAPSHOT_SHA256)
+        && snapshots.next().is_none()
+        && descriptor
+            .expected_stream_registry
+            .as_ref()
+            .is_some_and(|registry| {
+                registry.streams.len() == CHANNELS.len()
+                    && registry.streams.iter().all(|stream| {
+                        stream.requirement == HistoricalStreamRequirement::Required
+                            && stream.metadata_snapshot_sha256
+                                == eew_core::PDR_FIXED_SNAPSHOT_SHA256
+                    })
+            })
+        && descriptor.station_motion_development.is_some()
+        && descriptor.source_development.is_none()
+        && descriptor.system_source_development.is_none()
+}
+
 /// Reads and verifies a session descriptor.
 ///
 /// # Errors
@@ -876,6 +925,12 @@ fn verify_cancellable(
     {
         return Err(SessionError::InvalidPdrFixedSession);
     }
+    let laf_pdr_joint =
+        descriptor.station_processing == Some(HistoricalStationProcessing::LafPdrJointDevelopment);
+    if laf_pdr_joint && !valid_laf_pdr_joint_scope(&descriptor) {
+        return Err(SessionError::InvalidLafPdrJointSession);
+    }
+    let needs_pdr_response = pdr_fixed || laf_pdr_joint;
     let pdr_parts = [ReferenceKind::PdrResponseSos, ReferenceKind::PdrResponseFir];
     if pdr_parts.map(|kind| {
         descriptor
@@ -883,7 +938,7 @@ fn verify_cancellable(
             .iter()
             .filter(|file| file.kind == kind)
             .count()
-    }) != [usize::from(pdr_fixed); 2]
+    }) != [usize::from(needs_pdr_response); 2]
     {
         return Err(SessionError::InvalidPdrFixedCoefficients);
     }
@@ -916,6 +971,13 @@ fn verify_cancellable(
             return Err(SessionError::InvalidMotionConfig {
                 reason: "PDR fixed development enables finite-window station motion only"
                     .to_owned(),
+            });
+        }
+        if laf_pdr_joint
+            && (derived_motion || config.post_event_review_development || config.maximum_groups < 2)
+        {
+            return Err(SessionError::InvalidMotionConfig {
+                reason: "joint LAF/PDR development enables finite-window station motion for both groups only".to_owned(),
             });
         }
         if config.site_policy_development.is_some()
@@ -1105,7 +1167,7 @@ fn verify_cancellable(
         }
         verified.push(file);
     }
-    let pdr_response = if pdr_fixed {
+    let pdr_response = if needs_pdr_response {
         let original_bytes = |kind| {
             verified
                 .iter()
@@ -1332,6 +1394,88 @@ mod tests {
             // failing a test for.
             drop(fs::remove_dir_all(&self.directory));
         }
+    }
+
+    #[test]
+    fn joint_station_processing_requires_the_exact_archive_scope_before_reference_read() {
+        let snapshot = eew_core::PDR_FIXED_SNAPSHOT_SHA256;
+        let channels = ["LAF", "PDR"]
+            .into_iter()
+            .flat_map(|station| {
+                ["E", "N", "Z"].map(move |component| format!("FDSN:CI_{station}__H_H_{component}"))
+            })
+            .collect();
+        let mut descriptor = session(
+            vec![FileReference {
+                kind: ReferenceKind::StationMetadata,
+                path: PathBuf::from("unused-original-scedc.xml"),
+                sha256: snapshot.to_owned(),
+                canonical_source: None,
+                metadata_source_url: None,
+            }],
+            channels,
+        );
+        descriptor.schema_version = HISTORICAL_SESSION_SCHEMA_V6.to_owned();
+        descriptor.station_processing = Some(HistoricalStationProcessing::LafPdrJointDevelopment);
+        descriptor.station_motion_development =
+            Some(crate::station_motion::HistoricalMotionConfig::default());
+        descriptor.metadata_parser_identity = Some(
+            eew_ingest::StationXmlAdmissionProfile::ProviderAsciiLatin1V6
+                .parser_identity()
+                .to_owned(),
+        );
+        descriptor.expected_stream_registry = Some(HistoricalExpectedStreamRegistry {
+            schema_version: HISTORICAL_EXPECTED_STREAM_REGISTRY_SCHEMA.to_owned(),
+            maximum_windows_per_record: None,
+            streams: ["LAF", "PDR"]
+                .into_iter()
+                .flat_map(|station| {
+                    [
+                        ("HHE", HistoricalComponentRole::EastHorizontal),
+                        ("HHN", HistoricalComponentRole::NorthHorizontal),
+                        ("HHZ", HistoricalComponentRole::Vertical),
+                    ]
+                    .map(move |(channel, component_role)| {
+                        HistoricalExpectedStream {
+                            network: "CI".to_owned(),
+                            station: station.to_owned(),
+                            location: String::new(),
+                            channel: channel.to_owned(),
+                            component_group: format!("CI.{station}.--.HH"),
+                            component_role,
+                            metadata_snapshot_sha256: snapshot.to_owned(),
+                            metadata_epoch_sha256: "ab".repeat(32),
+                            sample_rate_hz: 100,
+                            phase_nanos: 0,
+                            timing_basis: HistoricalTimingBasis::MiniSeed2Blockette1001,
+                            requirement: HistoricalStreamRequirement::Required,
+                        }
+                    })
+                })
+                .collect(),
+        });
+        assert_eq!(
+            verify(descriptor.clone()).unwrap_err(),
+            SessionError::InvalidPdrFixedCoefficients
+        );
+        let mut old_single_station = descriptor.clone();
+        old_single_station.station_processing =
+            Some(HistoricalStationProcessing::PdrFixedDevelopment);
+        assert_eq!(
+            verify(old_single_station).unwrap_err(),
+            SessionError::InvalidPdrFixedSession
+        );
+        let mut wrong_snapshot = descriptor.clone();
+        wrong_snapshot.files[0].sha256 = "aa".repeat(32);
+        assert_eq!(
+            verify(wrong_snapshot).unwrap_err(),
+            SessionError::InvalidLafPdrJointSession
+        );
+        descriptor.channels[0] = "FDSN:CI_RPV__H_H_E".to_owned();
+        assert_eq!(
+            verify(descriptor).unwrap_err(),
+            SessionError::InvalidLafPdrJointSession
+        );
     }
 
     fn session(files: Vec<FileReference>, channels: Vec<String>) -> HistoricalSession {

@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use eew_backend::live_station::DevelopmentStationProcessor;
-use eew_core::{Clock, NormalizedWaveformRecord};
+use eew_core::{Clock, ComponentInputDisposition, NormalizedWaveformRecord};
 use eew_ingest::{AdmittedChannelEpoch, SeedLinkStationKey};
 use eew_protocol::{ProducerIdentity, ProductEnvelope};
 use serde::Serialize;
@@ -630,21 +630,27 @@ impl RegionalStationRuntime {
                     {
                         Ok(retired_groups) => {
                             let observation = station.processor.last_input_observation().cloned();
-                            // An old packet on a new transport sequence cannot replace
-                            // the actually admitted overlap used to authorize handover.
-                            if !self.cold_failover
-                                || (observation.as_ref().is_some_and(|item| {
-                                    matches!(
-                                        item.disposition,
-                                        eew_core::ComponentInputDisposition::AcceptedPending
-                                    )
-                                }) && station.latest.get(&channel).is_none_or(|old| {
-                                    old.admitted_miniseed().expected_next_sample_time_utc()
-                                        <= record
-                                            .admitted_miniseed()
-                                            .expected_next_sample_time_utc()
-                                }))
+                            let retain_latest = match observation
+                                .as_ref()
+                                .map(|input| &input.disposition)
                             {
+                                // Preserve auxiliary capture and timing diagnostics without
+                                // consuming the capacity for selected station inputs.
+                                Some(ComponentInputDisposition::OutsideDeclaredTriplet) => false,
+                                _ if !self.cold_failover => true,
+                                // An old packet on a new transport sequence cannot replace
+                                // the actually admitted overlap used to authorize handover.
+                                Some(ComponentInputDisposition::AcceptedPending) => {
+                                    station.latest.get(&channel).is_none_or(|old| {
+                                        old.admitted_miniseed().expected_next_sample_time_utc()
+                                            <= record
+                                                .admitted_miniseed()
+                                                .expected_next_sample_time_utc()
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if retain_latest {
                                 station.latest.insert(channel, record);
                             }
                             RegionalStationUpdate {

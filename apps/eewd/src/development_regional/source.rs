@@ -204,6 +204,7 @@ pub(super) struct Work {
 #[derive(Clone, Copy)]
 pub(super) enum Reset {
     SelectedGenerationChanged,
+    NativeNormalizationRefused,
     StationProcessingFailed,
 }
 
@@ -444,6 +445,7 @@ impl derived::Input for Work {
         self.reset.map(|reset| {
             let trigger = match reset {
                 Reset::SelectedGenerationChanged => "selected_station_generation_changed",
+                Reset::NativeNormalizationRefused => "station_normalization_refused",
                 Reset::StationProcessingFailed => "station_processing_failure",
             };
             (trigger, &self.station)

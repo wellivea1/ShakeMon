@@ -224,6 +224,6 @@ pub struct View {
     /// Exact negotiated session used to evaluate current delivery. Retained
     /// channels can still witness earlier sessions.
     pub active_transport_session: Option<Arc<str>>,
-    pub count_lane: Option<super::count_window::Lane>,
+    pub count_lane: Option<super::count_window::Lane<super::count_window::CompletedBatch>>,
     pub waveform_support: Vec<crate::waveform::LiveWaveformSupportChannel>,
 }

@@ -312,9 +312,8 @@ impl MotionRunSummary {
 
 pub(crate) struct Publisher {
     config: HistoricalMotionConfig,
-    producer: ProducerIdentity,
-    namespace: ContentHash,
-    observer: StationMotionObserver,
+    primary: StationMotionBasis,
+    joint_pdr: Option<StationMotionBasis>,
     wood_anderson: Option<WoodAndersonObserver>,
     pub magnitude_windows: Vec<MagnitudeWaveformWindow>,
     magnitude_samples: usize,
@@ -323,7 +322,6 @@ pub(crate) struct Publisher {
     pending_expiry: BTreeMap<String, ScheduledProduct>,
     session_start: UtcTimestamp,
     evidence_class: String,
-    pipeline_sha256: String,
     pub summary: MotionRunSummary,
 }
 
@@ -332,17 +330,21 @@ struct MotionLease {
     revision: u64,
 }
 
-impl Publisher {
-    pub fn new(
+struct StationMotionBasis {
+    producer: ProducerIdentity,
+    namespace: ContentHash,
+    observer: StationMotionObserver,
+    pipeline_sha256: String,
+}
+
+impl StationMotionBasis {
+    fn new(
         producer: &ProducerIdentity,
         descriptor: &HistoricalSession,
-        archive: &ArchiveRead,
+        config: &HistoricalMotionConfig,
         pipeline: &str,
-    ) -> Result<Option<Self>, BackendError> {
-        let Some(config) = descriptor.station_motion_development.as_ref() else {
-            return Ok(None);
-        };
-        config.validate().map_err(failed)?;
+        selection: Option<HistoricalStationProcessing>,
+    ) -> Result<Self, BackendError> {
         let config_hash = configuration_hash(config, pipeline)?;
         let mut producer = producer.clone();
         producer.component = "eew-backend/station-motion".to_owned();
@@ -359,6 +361,61 @@ impl Publisher {
             ))
             .map_err(failed)?,
         );
+        let observer = match selection {
+            Some(
+                HistoricalStationProcessing::NyquistRegularizedV6Development
+                | HistoricalStationProcessing::LafPdrJointDevelopment,
+            ) => StationMotionObserver::for_nyquist_regularized_response(config.maximum_groups),
+            Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment) => {
+                StationMotionObserver::for_rpv_phase_slope_response(config.maximum_groups)
+            }
+            Some(HistoricalStationProcessing::PdrFixedDevelopment) => {
+                StationMotionObserver::for_pdr_fixed_response(config.maximum_groups)
+            }
+            _ => StationMotionObserver::new(config.maximum_groups),
+        }
+        .map_err(failed)?;
+        Ok(Self {
+            producer,
+            namespace: ContentHash::from_bytes(namespace.finalize().into()),
+            observer,
+            pipeline_sha256: pipeline.to_owned(),
+        })
+    }
+}
+
+impl Publisher {
+    pub fn new(
+        producer: &ProducerIdentity,
+        descriptor: &HistoricalSession,
+        archive: &ArchiveRead,
+        run_pipeline: &str,
+        primary_pipeline: &str,
+        joint_pdr_pipeline: Option<&str>,
+    ) -> Result<Option<Self>, BackendError> {
+        let Some(config) = descriptor.station_motion_development.as_ref() else {
+            return Ok(None);
+        };
+        config.validate().map_err(failed)?;
+
+        let primary = StationMotionBasis::new(
+            producer,
+            descriptor,
+            config,
+            primary_pipeline,
+            descriptor.station_processing,
+        )?;
+        let joint_pdr = joint_pdr_pipeline
+            .map(|pipeline| {
+                StationMotionBasis::new(
+                    producer,
+                    descriptor,
+                    config,
+                    pipeline,
+                    Some(HistoricalStationProcessing::PdrFixedDevelopment),
+                )
+            })
+            .transpose()?;
         let mut locations = BTreeMap::new();
         for record in archive.normalized() {
             let epoch = record.metadata().epoch();
@@ -381,27 +438,14 @@ impl Publisher {
                 point,
             );
         }
-        let mut summary = MotionRunSummary::unavailable(config, pipeline, "not run".to_owned())?;
+        let mut summary =
+            MotionRunSummary::unavailable(config, run_pipeline, "not run".to_owned())?;
         summary.upstream_available = true;
         summary.unavailable_reason = None;
-        let observer = match descriptor.station_processing {
-            Some(HistoricalStationProcessing::NyquistRegularizedV6Development) => {
-                StationMotionObserver::for_nyquist_regularized_response(config.maximum_groups)
-            }
-            Some(HistoricalStationProcessing::RpvPhaseSlopeDevelopment) => {
-                StationMotionObserver::for_rpv_phase_slope_response(config.maximum_groups)
-            }
-            Some(HistoricalStationProcessing::PdrFixedDevelopment) => {
-                StationMotionObserver::for_pdr_fixed_response(config.maximum_groups)
-            }
-            _ => StationMotionObserver::new(config.maximum_groups),
-        }
-        .map_err(failed)?;
         Ok(Some(Self {
             config: config.clone(),
-            producer,
-            namespace: ContentHash::from_bytes(namespace.finalize().into()),
-            observer,
+            primary,
+            joint_pdr,
             wood_anderson: config
                 .local_magnitude_development
                 .then(|| WoodAndersonObserver::new(config.maximum_groups))
@@ -415,7 +459,6 @@ impl Publisher {
             session_start: UtcTimestamp::from_unix_nanos(descriptor.start_unix_nanos)
                 .map_err(failed)?,
             evidence_class: descriptor.evidence_class.clone(),
-            pipeline_sha256: pipeline.to_owned(),
             summary,
         }))
     }
@@ -444,8 +487,15 @@ impl Publisher {
                 "complete run exceeded the motion product limit; no prefix is adopted",
             ));
         }
-        let motion = self.observer.observe(frame).map_err(failed)?;
         let group = &frame.component_window().summary().group;
+        let basis = if let Some(pdr) = self.joint_pdr.as_mut()
+            && eew_core::ResponseCorrectionProfile::is_registered_pdr_fixed_group(group)
+        {
+            pdr
+        } else {
+            &mut self.primary
+        };
+        let motion = basis.observer.observe(frame).map_err(failed)?;
         let previous = self.leases.get(group);
         let (id, revision) = if let Some(lease) =
             previous.filter(|lease| self.pending_expiry.contains_key(&lease.id))
@@ -457,7 +507,7 @@ impl Publisher {
             (lease.id.clone(), revision)
         } else {
             let mut hash = Sha256::new();
-            hash.update(self.namespace.as_bytes());
+            hash.update(basis.namespace.as_bytes());
             hash.update(serde_json::to_vec(group).map_err(failed)?);
             if previous.is_some() {
                 // Expiry is terminal. Start a distinct lease at the first
@@ -478,13 +528,13 @@ impl Publisher {
             frame,
             &motion,
             WindowContext {
-                producer: &self.producer,
+                producer: &basis.producer,
                 id: &id,
                 revision,
                 location,
                 session_start: self.session_start,
                 evidence_class: &self.evidence_class,
-                pipeline_sha256: &self.pipeline_sha256,
+                pipeline_sha256: &basis.pipeline_sha256,
                 expiry_nanos: self.config.expiry_nanos,
                 qualification: QUALIFICATION,
                 available_at: available,
@@ -571,7 +621,7 @@ impl Publisher {
             model_hash.to_hex(),
         )
         .map_err(failed)?;
-        let mut producer = self.producer.clone();
+        let mut producer = self.primary.producer.clone();
         producer.component = "eew-backend/station-intensity".to_owned();
         let mut input = crate::scenario::lineage(LineageKind::Product, parent.product_id.as_str())?;
         input.sha256 = Some(Sha256Hex::parse(&payload_hash.to_hex()).map_err(failed)?);

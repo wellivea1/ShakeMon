@@ -897,7 +897,7 @@ fn subscription_identity_and_sequence_refusals_do_not_advance_other_stations()
         "two",
     )?;
     assert!(matches!(
-        ingress.admit_verified(&conflict, &[&metadata]),
+        ingress.admit_verified(&conflict, &[]),
         Err(eew_core::SeedLinkIngressError::SequenceConflict)
     ));
     let wrong_provider = capture(

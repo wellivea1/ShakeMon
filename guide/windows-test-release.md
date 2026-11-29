@@ -2,6 +2,8 @@
 
 [ShakeMon guides](README.md) · [Desktop design](design-language.md) · [Local service](reference/local-service.md)
 
+The [branded GUI installer and personal test setup design](windows-gui-installer.md) specifies the full Windows wizard and the first-run flow inside ShakeMon. This guide records the offline developer rehearsal and its evidence.
+
 The first package targets local Windows x64 testing. It pairs the ShakeMon
 console with its exact daemon build and includes two offline station replays.
 A tester can choose a region and examine the station data or stay on the quiet

@@ -701,3 +701,328 @@ async fn archived_pdr_fixed_response_matches_original_triplet_motion() -> Result
     })
     .await?
 }
+
+async fn joint_motion_at_release(
+    endpoint: &str,
+    label: &str,
+    station: &str,
+    window_start: i64,
+    release_ns: u64,
+) -> Result<(ProductEnvelope, Snapshot), Box<dyn Error>> {
+    let seek = |id, position| {
+        command_and_snapshot(
+            endpoint,
+            id,
+            CommandType::Seek,
+            CommandArguments {
+                seek_position_ns: Some(position),
+                ..Default::default()
+            },
+        )
+    };
+    let before_id = format!("{label}-before-release");
+    let release_id = format!("{label}-at-release");
+    let before_release = release_ns
+        .checked_sub(1)
+        .ok_or("positive modeled release")?;
+    let before = seek(&before_id, before_release).await?;
+    let event = |envelope: &ProductEnvelope| {
+        envelope.product_kind == ProductKind::StationGroundMotion
+            && envelope.payload["station_id"] == station
+            && original_window_start(envelope) == Some(window_start)
+    };
+    assert_eq!(before.clock.replay_position_ns, Some(before_release));
+    assert!(
+        !before.products.iter().any(event),
+        "{station} appeared early"
+    );
+    let after = seek(&release_id, release_ns).await?;
+    assert_eq!(after.clock.replay_position_ns, Some(release_ns));
+    assert_eq!(before.stream_epoch, after.stream_epoch);
+    let mut stream = connect(endpoint).await?;
+    let (current, client) = snapshot(&mut stream).await?;
+    assert_eq!(current.stream_epoch, after.stream_epoch);
+    assert_eq!(current.sequence, after.sequence);
+    let delta = send(
+        &mut stream,
+        &current,
+        client,
+        &format!("{label}-release-catch-up"),
+        CommandType::RequestCatchUp,
+        CommandArguments {
+            after_sequence: Some(before.sequence),
+            ..Default::default()
+        },
+    )
+    .await?
+    .ok_or("joint release catch-up")?;
+    assert_eq!(delta.service_instance_id, after.service_instance_id);
+    assert_eq!(delta.stream_epoch, after.stream_epoch);
+    assert_eq!(delta.previous_sequence, before.sequence);
+    assert_eq!(delta.sequence, after.sequence);
+    assert_eq!(delta.clock.replay_position_ns, Some(release_ns));
+    assert!(!delta.coalesced);
+    let mut windows = delta
+        .changes
+        .into_iter()
+        .map(|entry| entry.product)
+        .filter(event);
+    let window = windows
+        .next()
+        .ok_or("original joint station window at release")?;
+    assert!(windows.next().is_none(), "duplicate {station} event window");
+    assert_eq!(Some(window.created_utc), after.clock.data_time_utc);
+    assert_eq!(
+        window
+            .expiry_utc
+            .ok_or("joint station motion lease")?
+            .unix_nanos()
+            - window.created_utc.unix_nanos(),
+        30_000_000_000
+    );
+    Ok((window, after))
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned private LAF/PDR archives and separate original motion references"]
+async fn archived_laf_pdr_joint_preserves_station_release_and_custody() -> Result<(), Box<dyn Error>>
+{
+    let laf_descriptor = private_fixture_json(
+        "EEW_LAF_ARCHIVE_DESCRIPTOR",
+        "EEW_LAF_ARCHIVE_DESCRIPTOR_SHA256",
+    )?;
+    let laf_cuts = private_fixture_json("EEW_LAF_ARCHIVE_CUTS", "EEW_LAF_ARCHIVE_CUTS_SHA256")?;
+    let pdr_descriptor = private_fixture_json(
+        "EEW_PDR_ARCHIVE_DESCRIPTOR",
+        "EEW_PDR_ARCHIVE_DESCRIPTOR_SHA256",
+    )?;
+    let pdr_oracle =
+        private_fixture_json("EEW_PDR_ARCHIVE_ORACLE", "EEW_PDR_ARCHIVE_ORACLE_SHA256")?;
+    let pdr_reference = private_fixture_json(
+        "EEW_PDR_ARCHIVE_REFERENCE",
+        "EEW_PDR_ARCHIVE_REFERENCE_SHA256",
+    )?;
+    let pdr_release: u64 = std::env::var("EEW_PDR_ARCHIVE_RELEASE_NS")?.parse()?;
+    let laf_retained_cut = laf_cuts["cuts"]
+        .as_array()
+        .and_then(|cuts| {
+            cuts.iter()
+                .find(|cut| cut["replay_position_ns"] == 130_000_000_000_u64)
+        })
+        .ok_or("retained LAF original event readback")?;
+    let laf_retained_products: Vec<ProductEnvelope> =
+        serde_json::from_value(laf_retained_cut["products"].clone())?;
+    let laf_expected_envelope = laf_retained_products
+        .iter()
+        .find(|envelope| envelope.product_kind == ProductKind::StationGroundMotion)
+        .ok_or("retained LAF original station motion")?;
+    let laf_expected: StationMotionObservation =
+        serde_json::from_value(laf_expected_envelope.payload.clone())?;
+    let laf_window_start =
+        original_window_start(laf_expected_envelope).ok_or("retained LAF window start")?;
+    let laf_release = u64::try_from(
+        laf_expected_envelope.created_utc.unix_nanos()
+            - laf_expected.session_start_utc.unix_nanos(),
+    )?;
+    assert!(pdr_release < laf_release);
+    let pdr_window_start = pdr_reference["window"]["motion_start_utc_ns"]
+        .as_i64()
+        .ok_or("independent PDR window start")?;
+
+    let mut descriptor = laf_descriptor;
+    assert_eq!(
+        descriptor["start_unix_nanos"],
+        pdr_descriptor["start_unix_nanos"]
+    );
+    assert_eq!(
+        descriptor["end_exclusive_unix_nanos"],
+        pdr_descriptor["end_exclusive_unix_nanos"]
+    );
+    descriptor["station_processing"] = "laf_pdr_joint_development".into();
+    descriptor["station_motion_development"] = serde_json::json!({});
+    for section in ["channels", "files"] {
+        let incoming = pdr_descriptor[section]
+            .as_array()
+            .ok_or("PDR descriptor inputs")?;
+        let target = descriptor[section]
+            .as_array_mut()
+            .ok_or("LAF descriptor inputs")?;
+        for entry in incoming {
+            if entry["kind"] == "station_metadata" {
+                assert!(target.iter().any(|file| {
+                    file["kind"] == "station_metadata" && file["sha256"] == entry["sha256"]
+                }));
+            } else {
+                target.push(entry.clone());
+            }
+        }
+    }
+    let streams = pdr_descriptor["expected_stream_registry"]["streams"]
+        .as_array()
+        .ok_or("PDR stream registry")?;
+    descriptor["expected_stream_registry"]["streams"]
+        .as_array_mut()
+        .ok_or("LAF stream registry")?
+        .extend(streams.iter().cloned());
+    let files = descriptor["files"]
+        .as_array_mut()
+        .ok_or("joint descriptor files")?;
+    for (role, kind) in [("sos", "pdr_response_sos"), ("taps", "pdr_response_fir")] {
+        files.push(serde_json::json!({
+            "kind": kind,
+            "path": pdr_oracle[role]["path"],
+            "sha256": pdr_oracle[role]["sha256"],
+        }));
+    }
+
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("joint.json");
+    fs::write(&path, serde_json::to_vec(&descriptor)?)?;
+    let (_daemon, endpoint) = archive_daemon(temp.path(), "laf-pdr")?;
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let opened = command_and_snapshot(
+            &endpoint,
+            "open-laf-pdr",
+            CommandType::OpenVerifiedReplay,
+            CommandArguments {
+                descriptor_path: Some(path.display().to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let session = opened
+            .products
+            .iter()
+            .find(|entry| entry.product_kind == ProductKind::HistoricalSession)
+            .ok_or("verified joint session")?;
+        let run = &session.payload["scientific_run"];
+        assert_eq!(run["station_processing"], "laf_pdr_joint_development");
+        assert_eq!(run["scientific_path_available"], true);
+        assert_eq!(run["records_normalized"], 92);
+        assert_eq!(run["records_refused"], 0);
+        assert_eq!(run["required_streams"], 6);
+        assert_eq!(run["unregistered_records"], 0);
+        assert_eq!(run["candidates"], 1);
+        assert_eq!(run["picks"], 1);
+        assert_eq!(run["warning_capability"], false);
+
+        let (pdr, pdr_cut) =
+            joint_motion_at_release(&endpoint, "pdr", "CI.PDR.", pdr_window_start, pdr_release)
+                .await?;
+        let (laf, laf_cut) =
+            joint_motion_at_release(&endpoint, "laf", "CI.LAF.", laf_window_start, laf_release)
+                .await?;
+        assert_eq!(opened.stream_epoch, pdr_cut.stream_epoch);
+        assert_eq!(opened.stream_epoch, laf_cut.stream_epoch);
+        assert_ne!(pdr.product_id, laf.product_id);
+        assert_eq!(
+            laf_cut
+                .products
+                .iter()
+                .find(|product| product.product_id == pdr.product_id),
+            Some(&pdr),
+            "the original PDR event window remains present at the common LAF release cut"
+        );
+        let pdr_value: StationMotionObservation = serde_json::from_value(pdr.payload.clone())?;
+        let laf_value: StationMotionObservation = serde_json::from_value(laf.payload.clone())?;
+        for value in [&pdr_value, &laf_value] {
+            value.validate()?;
+            assert_eq!(value.sample_rate_hz, 50);
+            assert_eq!(value.source_clock_accuracy, "unknown");
+            assert!(value.experimental && !value.warning_capability);
+            assert_eq!(value.pgv.valid_sample_count, 50);
+            assert_eq!(value.pga.valid_sample_count, 50);
+        }
+        assert_eq!(pdr_value.available_at_utc, pdr.created_utc.utc());
+        assert_eq!(laf_value.available_at_utc, laf_expected.available_at_utc);
+        assert_eq!(laf_value.inputs, laf_expected.inputs);
+        assert_eq!(
+            laf_value.pipeline_configuration_sha256,
+            laf_expected.pipeline_configuration_sha256
+        );
+        assert_eq!(
+            laf.producer.configuration_sha256,
+            laf_expected_envelope.producer.configuration_sha256
+        );
+        assert_ne!(
+            laf_value.pipeline_configuration_sha256,
+            pdr_value.pipeline_configuration_sha256
+        );
+        assert_eq!(laf_value.pgv, laf_expected.pgv);
+        assert_eq!(laf_value.pga, laf_expected.pga);
+
+        assert_eq!(pdr_value.inputs.len(), 3);
+        for input in &pdr_value.inputs {
+            let reference = &pdr_reference["channel_lineage"][&input.canonical_source];
+            assert_eq!(
+                pdr_reference["stationxml_sha256"],
+                input.metadata_snapshot_sha256
+            );
+            assert_eq!(reference["epoch_sha256"], input.metadata_epoch_sha256);
+            assert_eq!(reference["response_sha256"], input.response_sha256);
+        }
+        for (role, leaf) in [("sos", "sos"), ("taps", "fir")] {
+            let digest = Sha256Hex::parse(
+                pdr_oracle[role]["sha256"]
+                    .as_str()
+                    .ok_or("PDR coefficients")?,
+            )?;
+            let model = format!("eew-core/pdr-fixed-development/1.{leaf}");
+            assert!(pdr.lineage.iter().any(|parent| {
+                parent.kind == LineageKind::Model
+                    && parent.id.as_str() == model
+                    && parent.sha256 == Some(digest)
+            }));
+            assert!(!laf.lineage.iter().any(|parent| parent.id.as_str() == model));
+        }
+        for (measure, key) in [(&pdr_value.pgv, "pgv_m_s"), (&pdr_value.pga, "pga_m_s2")] {
+            assert_eq!(
+                measure.valid_grid_start_utc.map(|utc| utc.unix_nanos()),
+                Some(pdr_window_start)
+            );
+            assert_eq!(
+                measure
+                    .valid_grid_end_exclusive_utc
+                    .map(|utc| utc.unix_nanos()),
+                pdr_reference["window"]["motion_end_exclusive_utc_ns"].as_i64()
+            );
+            compare_peaks(
+                &pdr_reference["motion"]["continuous"][key],
+                measure.peaks.as_ref().ok_or("joint PDR peaks")?,
+            )?;
+        }
+        let candidates: Vec<_> = laf_cut
+            .products
+            .iter()
+            .filter(|entry| entry.product_kind == ProductKind::DetectionObservation)
+            .collect();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].payload["stream"]["station"], "LAF");
+        let pick = laf_cut
+            .products
+            .iter()
+            .find(|entry| entry.product_kind == ProductKind::PhasePick)
+            .ok_or("joint LAF phase pick")?;
+        let laf_pick_expected = laf_retained_products
+            .iter()
+            .find(|entry| entry.product_kind == ProductKind::PhasePick)
+            .ok_or("retained LAF phase pick")?;
+        assert_eq!(
+            pick.payload["candidate_id"],
+            candidates[0].payload["candidate_id"]
+        );
+        assert_eq!(
+            pick.payload["onset_utc"],
+            laf_pick_expected.payload["onset_utc"]
+        );
+        assert!(!laf_cut.products.iter().any(|entry| matches!(
+            entry.product_kind,
+            ProductKind::EventHypothesis
+                | ProductKind::SourceRevision
+                | ProductKind::GroundMotionGrid
+                | ProductKind::ExperimentalDecision
+        )));
+        Ok(())
+    })
+    .await?
+}

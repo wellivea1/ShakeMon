@@ -209,6 +209,22 @@ the 100 Hz input grid. The replay exposes original sample times, modeled
 availability and the separate signal delays. This profile is experimental and
 supports historical station motion only.
 
+### Joint LAF and PDR station motion
+
+For a schema-6 historical-scientific replay of the registered CI.LAF..HH and
+CI.PDR..HH triplets together, set
+`"station_processing": "laf_pdr_joint_development"`. Declare the six required
+streams and their original channel epochs in the expected-stream registry.
+Reference the original SCEDC StationXML once with the preflight/6 parser and
+include both registered PDR coefficient files. Set
+`"station_motion_development": {}` to request finite-window motion.
+
+One historical replay clock releases each station when its own complete records
+support the window. LAF uses its /6 correction and unselected detector. PDR uses
+its fixed correction for motion only. Each observation retains its station's
+configuration and original response lineage. The joint experiment enables no
+source fitting, post-event review, or warning.
+
 ### Long original records
 
 A schema-6 `expected_stream_registry` may declare

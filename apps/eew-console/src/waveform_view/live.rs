@@ -192,13 +192,22 @@ fn show_custody(
     }
 }
 
-fn show_count_window(ui: &mut egui::Ui, lane: &Lane, channel: &Channel, receiving: bool) {
+fn show_count_window(
+    ui: &mut egui::Ui,
+    projected: &crate::projection::Projected,
+    lane: &Lane,
+    channel: &Channel,
+    backend: &BackendView,
+    receiving: bool,
+) {
     egui::CollapsingHeader::new("Count detector").show(ui, |ui| {
-        let Some(frame) = lane
-            .last_completed
-            .as_ref()
-            .filter(|frame| receiving && frame.matches_channel(channel))
-        else {
+        let Some(frame) = lane.last_completed.as_ref().filter(|frame| {
+            receiving
+                && frame.matches_channel(channel)
+                && backend
+                    .latest_publication_monotonic
+                    .is_some_and(|published| frame.detector_input_completed_monotonic <= published)
+        }) else {
             ui.label("No current completed detector window");
             return;
         };
@@ -209,9 +218,16 @@ fn show_count_window(ui: &mut egui::Ui, lane: &Lane, channel: &Channel, receivin
             utc_label(frame.end_exclusive_utc.unix_nanos()),
         ));
         ui.label(format!(
-            "{} samples offered · {} warmup · {} opening tests",
-            frame.samples_offered, frame.warmup_samples, frame.opening_tests
+            "{} samples offered · {} opening tests",
+            frame.samples_offered, frame.opening_tests
         ));
+        let batch = projected.regional_count_batch(&lane.canonical_source, frame);
+        let disposition = batch.and_then(|batch| batch.latest.disposition.as_ref());
+        if let Some(explanation) =
+            crate::station_monitor::count_window_explanation(disposition, frame)
+        {
+            ui.label(explanation);
+        }
         theme::stacked_field(
             ui,
             "Window capture record",
@@ -229,6 +245,34 @@ fn show_count_window(ui: &mut egui::Ui, lane: &Lane, channel: &Channel, receivin
             "Window metadata epoch",
             &frame.metadata_epoch_sha256.to_hex(),
         );
+        if let Some(batch) = batch
+            && (!batch.earlier_refusals.is_empty() || batch.earlier_refusals_truncated)
+        {
+            ui.collapsing("Earlier count refusals in this update", |ui| {
+                for earlier in &batch.earlier_refusals {
+                    let observation = &earlier.observation;
+                    if let Some(explanation) = crate::station_monitor::count_window_explanation(
+                        earlier.disposition.as_ref(),
+                        observation,
+                    ) {
+                        ui.label(explanation);
+                    }
+                    ui.label(format!(
+                        "Sample UTC {} to {} (exclusive)",
+                        utc_label(observation.start_utc.unix_nanos()),
+                        utc_label(observation.end_exclusive_utc.unix_nanos()),
+                    ));
+                    theme::stacked_field(
+                        ui,
+                        "Window capture record",
+                        observation.capture_record_id.as_str(),
+                    );
+                }
+                if batch.earlier_refusals_truncated {
+                    ui.label("Some earlier refusals unavailable in this cut");
+                }
+            });
+        }
     });
 }
 
@@ -353,7 +397,14 @@ pub(crate) fn show(console: &mut Console, ui: &mut egui::Ui, now: Instant) {
         ui.label(unsupported);
     }
     if let Some(lane) = console.projected.regional_count_lane(source) {
-        show_count_window(ui, lane, channel, remaining.is_some());
+        show_count_window(
+            ui,
+            &console.projected,
+            lane,
+            channel,
+            backend,
+            remaining.is_some(),
+        );
     }
     let Some((viewport, capture_parents)) = retained else {
         if backend.waveform_viewport_supported {

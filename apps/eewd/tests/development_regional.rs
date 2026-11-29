@@ -2697,7 +2697,13 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
 -> Result<(), Box<dyn Error>> {
     use std::time::Duration;
 
-    for (conflicting, renew_session) in [(false, false), (true, false), (false, true)] {
+    for (conflicting, renew_session, ahead_first) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let root = TempDir::new()?;
         let primary = TcpListener::bind("127.0.0.1:0").await?;
         let standby = TcpListener::bind("127.0.0.1:0").await?;
@@ -2742,6 +2748,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
 
         let primary_frames = frames(&[primary_station], 2)?;
         let healthy_frames = frames(&[healthy_station], 2)?;
+        let (ahead_sequence, overlap_sequence) = if ahead_first { (1, 2) } else { (4, 1) };
         let overlap = CHANNELS
             .iter()
             .enumerate()
@@ -2751,33 +2758,35 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                     primary_station,
                     channel,
                     1,
-                    u64::try_from(ordinal)? + 1,
+                    u64::try_from(ordinal)? + overlap_sequence,
                     change,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let stale = frame(primary_station, "HHZ", 0, 4, 0)?;
+        // Sample-time order can differ from the strictly increasing wire sequence.
+        let ahead = frame(primary_station, CHANNELS[0], 2, ahead_sequence, 29)?;
+        let stale = frame(primary_station, "HHZ", 0, 5, 0)?;
         let mut future = Vec::new();
         for second in 2..4 {
             for (ordinal, channel) in CHANNELS.iter().enumerate() {
-                let sequence = u64::from(second - 2) * 3 + u64::try_from(ordinal)? + 5;
+                let sequence = u64::from(second - 2) * 3 + u64::try_from(ordinal)? + 6;
                 future.push(frame(primary_station, channel, second, sequence, 0)?);
             }
         }
-        let early_new_session = frame(primary_station, "HHZ", 4, 11, 0)?;
+        let early_new_session = frame(primary_station, "HHZ", 4, 12, 0)?;
         let renewed_overlap = CHANNELS
             .iter()
             .enumerate()
             .map(|(ordinal, channel)| {
-                frame(primary_station, channel, 3, u64::try_from(ordinal)? + 12, 0)
+                frame(primary_station, channel, 3, u64::try_from(ordinal)? + 13, 0)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let renewed_late = frame(primary_station, "HHZ", 2, 15, 0)?;
+        let renewed_late = frame(primary_station, "HHZ", 2, 16, 0)?;
         let renewed_fresh = CHANNELS
             .iter()
             .enumerate()
             .map(|(ordinal, channel)| {
-                frame(primary_station, channel, 4, u64::try_from(ordinal)? + 16, 0)
+                frame(primary_station, channel, 4, u64::try_from(ordinal)? + 17, 0)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let journal = root.path().join("runs/a/regional.jsonl");
@@ -2795,10 +2804,21 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             }
             let mut progress = StationDeliveryProgress::default();
             progress.wait(&observed, 6).await?;
-            for packet in healthy_frames[..3].iter().chain(&overlap) {
+            for packet in &healthy_frames[..3] {
                 b.write_all(packet).await?;
             }
-            progress.wait(&observed, 12).await?;
+            if ahead_first {
+                b.write_all(&ahead).await?;
+                progress.wait(&observed, 10).await?;
+            }
+            for packet in &overlap {
+                b.write_all(packet).await?;
+            }
+            if !ahead_first {
+                progress.wait(&observed, 12).await?;
+                b.write_all(&ahead).await?;
+            }
+            progress.wait(&observed, 13).await?;
             a.shutdown().await?;
             let handover = wait_for_standby_row(&observed, "connection_replacement", None).await?;
             assert_eq!(handover["station"], primary_station);
@@ -2815,7 +2835,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 b.write_all(packet).await?;
             }
             progress
-                .wait(&observed, if conflicting { 22 } else { 21 })
+                .wait(&observed, if conflicting { 23 } else { 22 })
                 .await?;
             if renew_session {
                 // Let the standby close its own native time before the second
@@ -2835,7 +2855,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 for packet in &renewed_fresh {
                     b.write_all(packet).await?;
                 }
-                progress.wait(&observed, 24).await?;
+                progress.wait(&observed, 25).await?;
             }
             stop.send_replace(true);
             if matches!(
@@ -2869,7 +2889,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 .find(|report| report["connection"] == name)
                 .and_then(|report| report["read_back_verified_records"].as_u64())
         };
-        let b_expected = if renew_session { 24 } else { 16 };
+        let b_expected = if renew_session { 25 } else { 17 };
         assert_eq!(verified("a"), Some(6));
         assert_eq!(verified("b"), Some(b_expected));
         let a_capture = verify_capture_directory(&FilesystemCaptureStorage::open_existing(
@@ -2888,11 +2908,11 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
         assert_eq!(
             delivered,
             if renew_session {
-                24
+                25
             } else if conflicting {
-                22
+                23
             } else {
-                21
+                22
             }
         );
         let handover = rows
@@ -2905,6 +2925,7 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
         assert_eq!(event["replacement_connection"], "b");
         assert_eq!(event["sample_loss"], "unknown");
         assert_eq!(event["signal_history_restored"], false);
+        assert_eq!(event["standby_transport_generation"], 0);
         let loss_index = rows[..handover]
             .iter()
             .position(|row| {
@@ -2914,6 +2935,57 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
             })
             .ok_or("selected transport loss observation")?;
         let loss = &rows[loss_index];
+        let standby_delivery = |sequence| {
+            rows[..loss_index].iter().enumerate().find(|(_, row)| {
+                row["record_type"] == "station_delivery"
+                    && row["station"] == primary_station
+                    && row["connection"] == "b"
+                    && row["normalization"]["transport_sequence"] == sequence
+            })
+        };
+        let (ahead_index, ahead) = standby_delivery(ahead_sequence)
+            .ok_or("standby ahead input before selected transport loss")?;
+        assert_eq!(ahead["disposition"], "unproved_redundant");
+        assert_eq!(ahead["generation"], 0);
+        let (overlap_index, overlap_standby) = standby_delivery(overlap_sequence)
+            .ok_or("standby comparison before selected transport loss")?;
+        assert_eq!(ahead_index < overlap_index, ahead_first);
+        if ahead_first {
+            assert_eq!(overlap_standby["sequence"]["kind"], "contiguous");
+            assert_eq!(overlap_standby["sequence"]["previous"], ahead_sequence);
+        }
+        assert_eq!(
+            overlap_standby["disposition"],
+            if conflicting {
+                "conflicting_redundant"
+            } else {
+                "equivalent_redundant"
+            }
+        );
+        for key in [
+            "canonical_source",
+            "provider_id",
+            "endpoint_id",
+            "session_id",
+            "metadata_snapshot_sha256",
+            "metadata_epoch_sha256",
+        ] {
+            assert_eq!(
+                overlap_standby["normalization"][key],
+                ahead["normalization"][key]
+            );
+        }
+        assert_eq!(
+            overlap_standby["normalization"]["record_end_exclusive_utc"],
+            ahead["normalization"]["record_start_utc"]
+        );
+        assert!(
+            !rows[..loss_index].iter().any(|row| row["connection"] == "b"
+                && row["capture_event"]["event"] == "transport_failure")
+        );
+        assert!(b_capture.iter().any(|entry| ahead["capture"]["record_id"]
+            == entry.receipt().record_id
+            && ahead["capture"]["manifest_sha256"] == entry.receipt().manifest_sha256));
         let observed = loss["loss_observed_at"]["monotonic"]
             .as_u64()
             .ok_or("loss clock")?;
@@ -2931,6 +3003,12 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                     .ok_or("processing clock")?
         );
         let after = &rows[handover + 1..];
+        assert!(
+            !after
+                .iter()
+                .any(|row| row["record_type"] == "station_delivery"
+                    && row["capture"]["record_id"] == ahead["capture"]["record_id"])
+        );
         assert!(after.iter().any(|row| {
             row["record_type"] == "station_delivery"
                 && row["station"] == healthy_station
@@ -2967,10 +3045,15 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 verify_standby_witness_receipt(&proof["selected"], &a_capture)?;
                 verify_standby_witness_receipt(&proof["replacement"], &b_capture)?;
             }
+            assert!(proofs.iter().any(|proof| {
+                proof["replacement"]["record_id"] == overlap_standby["capture"]["record_id"]
+                    && proof["replacement"]["manifest_sha256"]
+                        == overlap_standby["capture"]["manifest_sha256"]
+            }));
             assert!(after.iter().any(|row| {
                 row["record_type"] == "standby_input_withheld"
                     && row["connection"] == "b"
-                    && row["normalization"]["transport_sequence"] == 4
+                    && row["normalization"]["transport_sequence"] == 5
                     && row["withheld"]["reason"] == "overlaps_closed_physical_progress"
             }));
             assert_eq!(
@@ -3009,14 +3092,14 @@ async fn verified_standby_recovers_only_after_actual_loss_and_matching_channel_o
                 after[..index]
                     .iter()
                     .any(|row| row["record_type"] == "standby_session_overlap"
-                        && row["normalization"]["transport_sequence"] == 11
+                        && row["normalization"]["transport_sequence"] == 12
                         && row["proof"]["reason"] == "standby_session_overlap_unproved")
             );
             assert!(
                 after[index + 1..]
                     .iter()
                     .any(|row| row["record_type"] == "standby_input_withheld"
-                        && row["normalization"]["transport_sequence"] == 15
+                        && row["normalization"]["transport_sequence"] == 16
                         && row["withheld"]["reason"] == "overlaps_closed_physical_progress")
             );
             assert_eq!(
@@ -3473,6 +3556,181 @@ async fn registered_vertical_count_history_crosses_only_proved_capture_handoffs(
                 after["basis"]["first_sample_anchor"]
             );
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_vertical_count_window_survives_only_an_unrelated_missing_epoch()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let path = descriptor(root.path(), listener.local_addr()?.port(), 1)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["format"] = json!("mini_seed2");
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"] = json!([{"network":"CI","station":"PASC","selected_connection":"a"}]);
+    let profile = &mut config["connections"][0]["profiles"][0];
+    let profile_path = profile["path"].as_str().ok_or("profile path")?;
+    let profile_text = fs::read_to_string(profile_path)?
+        .replace("network = \"XF\"", "network = \"CI\"")
+        .replace("station = \"REG01\"", "station = \"PASC\"")
+        .replace(", \"00_HHE.D\"", "")
+        .replace("max_records = 18", "max_records = 4")
+        .replace("max_duration_millis = 5000", "max_duration_millis = 15000");
+    fs::write(profile_path, &profile_text)?;
+    profile["sha256"] = json!(format!("{:x}", Sha256::digest(profile_text.as_bytes())));
+
+    let xml = metadata("2000", "Authored same-station count isolation");
+    let (prefix, channels) = xml
+        .split_once("<Channel code=\"HHZ\"")
+        .ok_or("vertical channel")?;
+    let (vertical, _) = channels
+        .split_once("</Channel>")
+        .ok_or("vertical epoch end")?;
+    let vertical = vertical.replace(
+        "startDate=\"2016-01-01T00:00:00Z\"",
+        "startDate=\"2016-01-01T00:00:00Z\" endDate=\"2017-01-10T00:00:02Z\"",
+    );
+    let xml = format!(
+        "{prefix}<Channel code=\"HHZ\"{vertical}</Channel></Station></Network></FDSNStationXML>"
+    )
+    .replace("Network code=\"XF\"", "Network code=\"CI\"")
+    .replace("Station code=\"REG01\"", "Station code=\"PASC\"");
+    let metadata = &mut config["metadata"][0];
+    fs::write(metadata["path"].as_str().ok_or("metadata path")?, &xml)?;
+    metadata["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
+    let source = "FDSN:CI_PASC_00_H_H_Z";
+    config["verified_vertical_counts"] = json!({
+        "sources":[source],
+        "assembly":{"release":"precision_aligned_channel_or_deadline","maximum_wait_nanos":5_000_000_000_u64}
+    });
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let wires = [
+        regional_fixture::qualified_count_packet_on_grid("HHZ", 0, 0, 93, 50, 1)?,
+        regional_fixture::qualified_count_packet("HHN", 0, 2)?,
+        regional_fixture::qualified_count_packet_on_grid("HHZ", 0, 500_000_000, 91, 50, 3)?,
+        regional_fixture::qualified_count_packet("HHZ", 3, 4)?,
+    ];
+    let observed = journal.clone();
+    let packets = wires.clone();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let commands = negotiate(&mut stream).await?;
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.starts_with("SELECT "))
+                .collect::<std::collections::BTreeSet<_>>(),
+            [
+                "SELECT 00_H_H_N.2D".to_owned(),
+                "SELECT 00_H_H_Z.2D".to_owned()
+            ]
+            .iter()
+            .collect(),
+        );
+        let mut progress = StationDeliveryProgress::default();
+        stream.write_all(&packets[0]).await?;
+        progress.wait(&observed, 1).await?;
+        // Make the successor available without waiting for the refusal or reset.
+        stream.write_all(&packets[1..3].concat()).await?;
+        progress.wait(&observed, 2).await?;
+        stream.write_all(&packets[3]).await?;
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        eewd::development_regional::run_with_options(
+            &path,
+            &context,
+            producer()?,
+            Arc::new(SystemClock::new()),
+            shutdown,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                ..Default::default()
+            },
+        ),
+    )
+    .await??;
+    peer.await?.map_err(|error| error.to_string())?;
+    assert_eq!(result["status"], "stopped", "{result:#}");
+
+    let storage = FilesystemCaptureStorage::open_existing(root.path().join("runs/a/raw"))?;
+    let mut captures = verify_capture_directory(&storage)?;
+    captures.sort_by_key(|capture| capture.record().metadata().identity().sequence().get());
+    assert_eq!(captures.len(), wires.len());
+    for (capture, wire) in captures.iter().zip(&wires) {
+        assert_eq!(capture.record().payload(), wire);
+    }
+    let rows: Vec<Value> = fs::read_to_string(journal)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let refused = rows
+        .iter()
+        .filter(|row| row["record_type"] == "normalization_refused")
+        .collect::<Vec<_>>();
+    assert_eq!(refused.len(), 2);
+    for (row, (i, channel)) in refused.iter().zip([(1, "N"), (3, "Z")]) {
+        assert_eq!(row["capture"], serde_json::to_value(captures[i].receipt())?);
+        assert!(
+            row["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with(&format!(
+                    "no StationXML epoch covers waveform FDSN:CI_PASC_00_H_H_{channel} interval"
+                ))),
+            "{row:#}"
+        );
+    }
+    let station = &result["stations"][0];
+    assert_eq!(station["counters"]["generation_resets"], 1, "{station:#}");
+    assert_eq!(station["counters"]["stale_generation_withheld"], 0);
+    let resets = rows
+        .iter()
+        .filter(|row| row["record_type"] == "station_reset")
+        .collect::<Vec<_>>();
+    assert_eq!(resets.len(), 2, "{resets:#?}");
+    assert_eq!(resets[0]["scope"], "native_station");
+    assert_eq!(resets[0]["generation"], 0);
+    assert_eq!(
+        resets[0]["closed_progress_snapshot"][0]["working_state"]["discarded_pending_records"],
+        1
+    );
+    assert_eq!(resets[1]["generation"], 1);
+    let counts = &station["qualified_vertical_counts"];
+    assert_eq!(counts["counters"]["resets"], 1, "{counts:#}");
+    let complete = rows
+        .iter()
+        .filter(|row| row["record_type"] == "qualified_vertical_count_update")
+        .flat_map(|row| row["update"]["frames"].as_array().into_iter().flatten())
+        .filter(|frame| frame["window_release"]["emission_reason"] == "complete_channel_coverage")
+        .collect::<Vec<_>>();
+    assert_eq!(complete.len(), 2, "{complete:#?}");
+    for (frame, (i, window_first)) in complete.iter().zip([(0, 0), (2, 50)]) {
+        let ownership = &frame["input"]["source_ownership"];
+        assert_eq!(frame["input"]["availability"]["state"], "available");
+        assert_eq!(ownership["window_first_index"], window_first);
+        assert_eq!(ownership["source_first_index"], 0);
+        assert_eq!(ownership["sample_count"], 50);
+        assert_eq!(
+            ownership["capture_record_id"],
+            serde_json::to_value(&captures[i].receipt().record_id)?
+        );
+        let wire = captures[i].record().payload();
+        assert_eq!(
+            ownership["raw_record_sha256"],
+            format!("{:x}", Sha256::digest(&wire[wire.len() - 512..]))
+        );
     }
     Ok(())
 }

@@ -2,7 +2,7 @@
 //! adapter, inferred position, intensity colour or invented data age.
 
 use crate::{
-    projection::{Projected, StationProduct},
+    projection::{Projected, StationMotionProvenance, StationProduct},
     theme::{self, field, note, section, stacked_field},
     views,
 };
@@ -113,6 +113,7 @@ pub(crate) fn inspector(
         );
         return None;
     };
+    let provenance = projected.station_motion_provenance(item);
     let changed = ui.data_mut(|data| {
         let previous = data.get_temp::<OpaqueId>(selection_key);
         data.insert_temp(selection_key, selected.clone());
@@ -132,7 +133,7 @@ pub(crate) fn inspector(
             identity(ui, item);
             qualified_values(ui, &item.payload, projected.is_live_shadow());
             theme::rule(ui);
-            original_inputs(ui, item, selected)
+            original_inputs(ui, item, provenance, selected)
         });
         theme::keyboard_scroll(ui, &mut output, "Motion observation and original inputs");
         return output.inner;
@@ -164,7 +165,7 @@ pub(crate) fn inspector(
         scroll = scroll.vertical_scroll_offset(0.0);
     }
     scroll
-        .show(ui, |ui| original_inputs(ui, item, selected))
+        .show(ui, |ui| original_inputs(ui, item, provenance, selected))
         .inner
 }
 
@@ -202,6 +203,7 @@ fn qualified_values(ui: &mut egui::Ui, motion: &StationMotionObservation, live_s
 fn original_inputs(
     ui: &mut egui::Ui,
     item: &StationProduct<StationMotionObservation>,
+    provenance: Option<&StationMotionProvenance>,
     selected: &OpaqueId,
 ) -> Option<String> {
     let motion = &item.payload;
@@ -211,6 +213,24 @@ fn original_inputs(
         .show(ui, |ui| {
             stacked_field(ui, "Original observation identity", selected.as_str());
             field(ui, "Producer", &item.producer);
+            stacked_field(
+                ui,
+                "Pipeline configuration SHA-256",
+                &motion.pipeline_configuration_sha256,
+            );
+            if let Some(provenance) = provenance {
+                stacked_field(
+                    ui,
+                    "Producer configuration SHA-256",
+                    &provenance.producer_configuration_sha256.to_hex(),
+                );
+                for model in &provenance.models {
+                    stacked_field(ui, "Original model reference", model.id.as_str());
+                    if let Some(digest) = model.sha256 {
+                        stacked_field(ui, "Model SHA-256", &digest.to_hex());
+                    }
+                }
+            }
             field(ui, "Evidence", &motion.evidence_class);
             field(ui, "Quality", &motion.quality);
             if let Some(location) = motion.location {
@@ -263,6 +283,7 @@ fn original_inputs(
                     "Metadata snapshot SHA-256",
                     &input.metadata_snapshot_sha256,
                 );
+                field(ui, "Response SHA-256", &input.response_sha256);
                 if ui
                     .button(format!("Open waveform {}", input.canonical_source))
                     .clicked()

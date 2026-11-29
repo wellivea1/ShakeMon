@@ -27,6 +27,8 @@ On small windows the body scrolls between the fixed title and actions, above the
 
 The startup preference belongs to the local OS user. It contains the selected layout, workspace and dock placement. Alert policy, delivery, provider connections and scientific configuration remain service responsibilities.
 
+The [Windows GUI installer and personal test setup](windows-gui-installer.md) extends this composition to the region, local site and feed readiness steps. It reuses the first-run sheet over the map and the single Watch card.
+
 ## Workspace model
 
 | Workspace | Primary task | Interaction |

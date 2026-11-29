@@ -717,6 +717,15 @@ pub fn normalize_verified_seedlink_capture(
     snapshots: &[&AdmittedStationXmlSnapshot],
 ) -> Result<NormalizedWaveformRecord, NormalizationError> {
     let admitted = admit_seedlink_input(capture.record(), protocol)?;
+    normalize_admitted_seedlink_capture(capture, admitted, snapshots)
+}
+
+/// The admitted miniSEED must come from decoding this exact verified capture.
+pub(crate) fn normalize_admitted_seedlink_capture(
+    capture: &VerifiedCapture,
+    admitted: AdmittedMiniSeedRecord,
+    snapshots: &[&AdmittedStationXmlSnapshot],
+) -> Result<NormalizedWaveformRecord, NormalizationError> {
     normalize_with_capture_binding(
         admitted,
         capture.record().metadata().clone(),
@@ -745,7 +754,7 @@ pub(crate) fn normalize_uncommitted_seedlink_input(
     )
 }
 
-fn admit_seedlink_input(
+pub(crate) fn admit_seedlink_input(
     record: &RawTransportRecord,
     protocol: SeedLinkProtocol,
 ) -> Result<AdmittedMiniSeedRecord, NormalizationError> {

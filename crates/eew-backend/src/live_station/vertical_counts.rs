@@ -114,7 +114,7 @@ pub struct Frame {
     pub candidates: Vec<ProductEnvelope>,
     pub detector_resets: Vec<eew_station::QualifiedCountStationResetReason>,
     #[serde(skip)]
-    pub count_window: Option<super::count_window::Observation>,
+    pub count_window: Option<super::count_window::CompletedWindow>,
 }
 
 #[derive(Default)]
@@ -438,7 +438,7 @@ impl Station {
         frame: &QualifiedCountDetectorInputFrameSummary,
         offered: u64,
         diagnostics: &QualifiedCountDetectorDiagnostics,
-    ) -> Option<super::count_window::Observation> {
+    ) -> Option<super::count_window::CompletedWindow> {
         let ownership = &frame.source_ownership;
         let record = window
             .slices()
@@ -453,7 +453,7 @@ impl Station {
         let capture = record.capture()?;
         let epoch = record.metadata().epoch();
         let raw = record.raw_transport();
-        Some(super::count_window::Observation {
+        let observation = super::count_window::Observation {
             capture_record_id: OpaqueId::new("capture_record_id", &capture.record_id).ok()?,
             capture_chunk_sha256: Sha256Hex::parse(&capture.chunk_id).ok()?,
             miniseed_sha256: Sha256Hex::from_content_hash(record.admitted_miniseed().raw_sha256()),
@@ -471,7 +471,11 @@ impl Station {
             samples_offered: u32::try_from(offered).ok()?,
             warmup_samples: u32::try_from(diagnostics.warmup_samples_after_step).ok()?,
             opening_tests: u32::try_from(diagnostics.opening_threshold_tests).ok()?,
-        })
+        };
+        Some(super::count_window::CompletedWindow::for_frame(
+            observation,
+            frame,
+        ))
     }
 
     fn observe(

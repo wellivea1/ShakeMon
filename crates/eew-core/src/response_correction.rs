@@ -40,7 +40,7 @@ const RPV_PHASE_SLOPE_SNAPSHOT_SHA256: &str =
     "db777c6c1f2edafb9b595a289b69a74db9a6f762bf16b97eb193c5ea07f211af";
 const RPV_PHASE_SLOPE_RESPONSE_SHA256: &str =
     "0db973660658ef355d0d1693784507d7816e6f7bbf1427060d8c8f2a08160ac8";
-const PDR_FIXED_SNAPSHOT_SHA256: &str =
+pub const PDR_FIXED_SNAPSHOT_SHA256: &str =
     "83881ac0ae046760fafcbc0fa6ce8ad0765bb3d3f1e9e338e8d89788d4225ca6";
 const PDR_FIXED_RESPONSE_SHA256: &str =
     "1f21585a5ded63d2e61109534955c0ee66dd24884bcd9a44857ddc7f0c5f5f7d";
@@ -112,6 +112,15 @@ impl ResponseCorrectionProfile {
     #[must_use]
     pub fn is_registered_pdr_fixed_source(canonical_source: &str) -> bool {
         registered_pdr_fixed_epoch(canonical_source).is_some()
+    }
+
+    /// Identifies the instrument of the registered archive response.
+    #[must_use]
+    pub fn is_registered_pdr_fixed_group(group: &crate::ComponentGroupKey) -> bool {
+        group.network() == "CI"
+            && group.station() == "PDR"
+            && group.location().is_empty()
+            && group.channel_family() == "HH"
     }
 
     #[must_use]
@@ -1317,6 +1326,38 @@ pub struct CausalResponseCorrectionStatistics {
     /// Supported designs reused; cached refusals still count as unavailable records.
     pub design_reuses: u64,
     pub tracked_streams: usize,
+}
+
+impl CausalResponseCorrectionStatistics {
+    pub(crate) fn include(&mut self, other: Self) {
+        self.input_windows = self.input_windows.saturating_add(other.input_windows);
+        self.input_records = self.input_records.saturating_add(other.input_records);
+        self.corrected_records = self
+            .corrected_records
+            .saturating_add(other.corrected_records);
+        self.unavailable_records = self
+            .unavailable_records
+            .saturating_add(other.unavailable_records);
+        self.records_without_valid_samples = self
+            .records_without_valid_samples
+            .saturating_add(other.records_without_valid_samples);
+        self.records_with_valid_samples = self
+            .records_with_valid_samples
+            .saturating_add(other.records_with_valid_samples);
+        self.state_resets = self.state_resets.saturating_add(other.state_resets);
+        self.explicit_resets = self.explicit_resets.saturating_add(other.explicit_resets);
+        self.overload_rejections = self
+            .overload_rejections
+            .saturating_add(other.overload_rejections);
+        self.corrected_samples = self
+            .corrected_samples
+            .saturating_add(other.corrected_samples);
+        self.design_derivations = self
+            .design_derivations
+            .saturating_add(other.design_derivations);
+        self.design_reuses = self.design_reuses.saturating_add(other.design_reuses);
+        self.tracked_streams = self.tracked_streams.saturating_add(other.tracked_streams);
+    }
 }
 
 #[derive(Clone, Debug, Default)]

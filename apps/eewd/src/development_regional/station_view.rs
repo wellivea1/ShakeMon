@@ -13,7 +13,7 @@ use eew_backend::{
     ClockQuality, LinkState,
     live_station::{
         Summary,
-        count_window::{Lane, Observation},
+        count_window::{CompletedBatch, Lane},
         monitor::Subscription,
         nowcast::RegionalNowcastReceiver,
         view::{Channel, Health, InputMode, SCHEMA, View},
@@ -381,7 +381,7 @@ impl Publisher {
 
     pub(super) fn count_window(
         &self,
-        window: Observation,
+        window: CompletedBatch,
         generation: &AtomicU64,
         expected_generation: u64,
     ) {
@@ -389,7 +389,7 @@ impl Publisher {
         self.update(observed, |view| {
             if generation.load(Ordering::Acquire) != expected_generation
                 || view.active_transport_session.as_deref()
-                    != Some(window.transport_session.as_str())
+                    != Some(window.latest.observation.transport_session.as_str())
             {
                 return false;
             }
@@ -599,7 +599,7 @@ impl Publisher {
                     && lane
                         .last_completed
                         .as_ref()
-                        .is_some_and(|frame| !frame.matches_channel(&channel))
+                        .is_some_and(|batch| !batch.latest.observation.matches_channel(&channel))
                 {
                     lane.last_completed = None;
                 }

@@ -165,11 +165,17 @@ fn run_docs(root: &Path) -> Result<(), TaskError> {
 }
 
 fn run_deny(root: &Path) -> Result<(), TaskError> {
-    run_command(root, cargo(), ["deny", "check"], &[])?;
+    run_command(root, cargo(), ["deny", "--locked", "check"], &[])?;
     run_command(
         root,
         cargo(),
-        ["deny", "--manifest-path", "fuzz/Cargo.toml", "check"],
+        [
+            "deny",
+            "--manifest-path",
+            "fuzz/Cargo.toml",
+            "--locked",
+            "check",
+        ],
         &[],
     )
 }

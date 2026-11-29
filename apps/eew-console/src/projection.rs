@@ -38,7 +38,7 @@ use eew_products::{
 };
 use eew_protocol::{
     Lifecycle, LineageKind, LineageReference, MONITORED_SITE_STATE_SCHEMA, MonitoredSite, OpaqueId,
-    ProductEnvelope, ProductKind as EnvelopeKind, ProtocolTimestamp, Revision,
+    ProductEnvelope, ProductKind as EnvelopeKind, ProtocolTimestamp, Revision, Sha256Hex,
 };
 
 /// One product the backend holds, as this console can describe it.
@@ -132,6 +132,14 @@ impl<T> StationProduct<T> {
     }
 }
 
+/// Original envelope details used only by the station motion inspector.
+#[derive(Clone, Debug)]
+pub(crate) struct StationMotionProvenance {
+    revision: Revision,
+    pub producer_configuration_sha256: Sha256Hex,
+    pub models: Vec<LineageReference>,
+}
+
 /// One validated private-site product with its envelope identity and provenance.
 ///
 /// The payload is typed, but remains backend-authored configuration or explicit
@@ -185,6 +193,7 @@ pub struct Projected {
     source_intensities: Vec<StationProduct<eew_products::source_intensity::SourceIntensityField>>,
     stations: Vec<StationObservation>,
     station_motion: Vec<StationProduct<StationMotionObservation>>,
+    station_motion_provenance: std::collections::BTreeMap<OpaqueId, StationMotionProvenance>,
     station_mmi: Vec<StationProduct<StationMmiObservation>>,
     post_event_reviews: Vec<StationProduct<eew_products::post_event::StationMotionReview>>,
     detections: Vec<StationProduct<DetectionCandidate>>,
@@ -218,6 +227,7 @@ pub struct Projected {
     development_station_health: Option<eew_backend::live_station::view::Health>,
     regional_station_monitor: Option<StationProduct<eew_backend::live_station::monitor::Monitor>>,
     regional_count_windows: Option<StationProduct<count_window::Windows>>,
+    regional_count_details: Option<StationProduct<count_window::Details>>,
     live_waveform_support: Option<StationProduct<eew_backend::waveform::LiveWaveformSupport>>,
     /// A reviewed catalogue entry the session supplied, never a detection.
     external: Option<SourceRevision>,
@@ -622,6 +632,7 @@ impl Projected {
                 current
             });
         }
+        projected.bind_count_window_details();
         projected.bind_live_waveform_support(envelopes);
         projected.bind_site_motion(envelopes);
         projected.bind_motion_envelopes(envelopes);
@@ -881,6 +892,19 @@ impl Projected {
                     self.undecodable.push(envelope.product_kind);
                     return false;
                 }
+                let _previous = self.station_motion_provenance.insert(
+                    envelope.product_id.clone(),
+                    StationMotionProvenance {
+                        revision: envelope.revision,
+                        producer_configuration_sha256: envelope.producer.configuration_sha256,
+                        models: envelope
+                            .lineage
+                            .iter()
+                            .filter(|parent| parent.kind == LineageKind::Model)
+                            .cloned()
+                            .collect(),
+                    },
+                );
                 self.station_motion
                     .push(StationProduct::of(envelope, motion));
             }
@@ -1006,6 +1030,43 @@ impl Projected {
                     return false;
                 }
                 self.regional_count_windows = Some(StationProduct::of(envelope, windows));
+            }
+            EnvelopeKind::StationState
+                if envelope.payload_schema_version == count_window::DETAILS_SCHEMA =>
+            {
+                let details = decode!(count_window::Details);
+                let same_cut = [
+                    (
+                        eew_backend::live_station::monitor::PRODUCT_ID,
+                        eew_backend::live_station::monitor::SCHEMA,
+                    ),
+                    (count_window::PRODUCT_ID, count_window::SCHEMA),
+                ]
+                .iter()
+                .all(|(id, schema)| {
+                    envelopes.iter().any(|parent| {
+                        parent.product_id.as_str() == *id
+                            && parent.product_kind == EnvelopeKind::StationState
+                            && parent.payload_schema_version == *schema
+                            && parent.lifecycle.is_current()
+                            && parent.revision == envelope.revision
+                            && parent.created_utc == envelope.created_utc
+                            && parent.effective_utc == envelope.effective_utc
+                            && parent.producer == envelope.producer
+                    })
+                });
+                if envelope.product_id.as_str() != count_window::DETAILS_PRODUCT_ID
+                    || !details.valid()
+                    || details.capture_parents() != envelope.lineage
+                    || !same_cut
+                    || self
+                        .backend_mode
+                        .is_some_and(|mode| mode != eew_protocol::BackendMode::LiveShadow)
+                {
+                    self.undecodable.push(envelope.product_kind);
+                    return false;
+                }
+                self.regional_count_details = Some(StationProduct::of(envelope, details));
             }
             EnvelopeKind::StationState
                 if envelope.payload_schema_version
@@ -1877,6 +1938,15 @@ impl Projected {
         &self.station_motion
     }
 
+    pub(crate) fn station_motion_provenance(
+        &self,
+        motion: &StationProduct<StationMotionObservation>,
+    ) -> Option<&StationMotionProvenance> {
+        self.station_motion_provenance
+            .get(&motion.product_id)
+            .filter(|provenance| provenance.revision == motion.revision)
+    }
+
     pub(crate) fn site_arrival_count(&self) -> usize {
         self.site_arrivals.len()
     }
@@ -2391,6 +2461,88 @@ impl Projected {
             .lanes
             .iter()
             .find(|lane| lane.canonical_source == source)
+    }
+
+    fn bind_count_window_details(&mut self) {
+        let Some(details) = &self.regional_count_details else {
+            return;
+        };
+        let bound = self
+            .regional_station_monitor
+            .as_ref()
+            .zip(self.regional_count_windows.as_ref())
+            .is_some_and(|(monitor, windows)| {
+                monitor.revision == details.revision
+                    && monitor.created_utc == details.created_utc
+                    && monitor.effective_utc == details.effective_utc
+                    && windows.revision == details.revision
+                    && windows.created_utc == details.created_utc
+                    && windows.effective_utc == details.effective_utc
+                    && windows.payload.lanes.len() == details.payload.lanes.len()
+                    && windows
+                        .payload
+                        .lanes
+                        .iter()
+                        .zip(&details.payload.lanes)
+                        .all(|(legacy, detailed)| {
+                            legacy.canonical_source == detailed.canonical_source
+                                && legacy.last_completed.as_ref()
+                                    == detailed
+                                        .last_completed
+                                        .as_ref()
+                                        .map(|batch| &batch.latest.observation)
+                                && monitor.payload.stations.iter().any(|station| {
+                                    if !station
+                                        .health
+                                        .configured_sources
+                                        .contains(&legacy.canonical_source)
+                                    {
+                                        return false;
+                                    }
+                                    let Some(batch) = &detailed.last_completed else {
+                                        return true;
+                                    };
+                                    station.active_transport_session.as_deref()
+                                        == Some(batch.latest.observation.transport_session.as_str())
+                                        && station.health.channels.iter().any(|channel| {
+                                            channel.canonical_source == legacy.canonical_source
+                                                && batch.matches_channel(channel)
+                                        })
+                                })
+                        })
+            });
+        if !bound {
+            let product_id = details.product_id.clone();
+            self.regional_count_details = None;
+            if let Some(held) = self
+                .ledger
+                .iter_mut()
+                .find(|product| product.product_id == product_id)
+            {
+                held.drawn = false;
+                held.display_withheld_reason = Some(
+                    "Count window details do not match the decoded station and observation cut."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn regional_count_batch(
+        &self,
+        source: &str,
+        observation: &count_window::Observation,
+    ) -> Option<&count_window::CompletedBatch> {
+        let batch = self
+            .regional_count_details
+            .as_ref()?
+            .payload
+            .lanes
+            .iter()
+            .find(|lane| lane.canonical_source == source)?
+            .last_completed
+            .as_ref()?;
+        (batch.latest.observation == *observation).then_some(batch)
     }
 
     pub(crate) fn live_station_healths(
@@ -5936,6 +6088,134 @@ mod tests {
             }
         }
         readable
+    }
+
+    #[test]
+    fn same_archive_cut_keeps_selected_station_motion_provenance_separate() {
+        use eew_protocol::{
+            BackendMode, ClockRunState, ClockState, LineageKind, LineageReference, Rate,
+        };
+
+        let authored = |name: &str, seed: u8| {
+            let mut product = motion_fixture();
+            product.product_id = id(&format!("authored.motion.{name}"));
+            product.payload["observation_id"] = product.product_id.as_str().into();
+            product.payload["station_id"] = format!("Authored station {name}").into();
+            let hashes: Vec<_> = (seed..seed + 6)
+                .map(|byte| format!("{byte:02x}").repeat(32))
+                .collect();
+            product.payload["pipeline_configuration_sha256"] = hashes[0].clone().into();
+            product.producer.configuration_sha256 = Sha256Hex::parse(&hashes[1]).unwrap();
+            for (input, response) in product.payload["inputs"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .zip(&hashes[2..5])
+            {
+                input["response_sha256"] = response.clone().into();
+            }
+            let model = id(&format!("authored.model.{name}"));
+            product.lineage = vec![
+                LineageReference {
+                    kind: LineageKind::Model,
+                    id: model.clone(),
+                    sha256: Some(Sha256Hex::parse(&hashes[5]).unwrap()),
+                },
+                LineageReference {
+                    kind: LineageKind::CaptureSegment,
+                    id: id("authored.capture"),
+                    sha256: None,
+                },
+            ];
+            let mut visible = hashes;
+            visible.push(model.as_str().to_owned());
+            (product, visible)
+        };
+        let (first, first_visible) = authored("alpha", 1);
+        let (second, second_visible) = authored("beta", 11);
+        let backend = crate::client::BackendView {
+            mode: Some(BackendMode::ArchiveReplay),
+            connection: crate::client::Connection::Compatible,
+            clock: Some(ClockState {
+                state: ClockRunState::Paused,
+                observed_at_utc: first.created_utc,
+                data_time_utc: Some(first.created_utc),
+                replay_position_ns: Some(0),
+                clock_uncertainty_ns: 0,
+                rate: Rate::ORIGINAL,
+            }),
+            products: vec![first.clone(), second.clone()].into(),
+            ..Default::default()
+        };
+        let view = Projected::from_backend(&backend, std::time::Instant::now());
+        assert_eq!(view.station_motion().len(), 2);
+        for (selected, belongs, other) in [
+            (&first.product_id, &first_visible, &second_visible),
+            (&second.product_id, &second_visible, &first_visible),
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_fonts(&ctx);
+            crate::apply_theme(&ctx);
+            ctx.enable_accesskit();
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let render = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(960.0, 1_800.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            crate::motion_ui::inspector(ui, &view, Some(selected));
+                        });
+                    },
+                )
+            };
+            let collapsed = render(Vec::new()).platform_output.accesskit_update.unwrap();
+            let disclosure = collapsed
+                .nodes
+                .iter()
+                .find_map(|(id, node)| {
+                    (node.label() == Some("Original window and inputs")).then_some(*id)
+                })
+                .expect("accessible original input disclosure");
+            let output = render(vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target: disclosure,
+                    data: None,
+                },
+            )]);
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let readable = tree
+                .nodes
+                .iter()
+                .flat_map(|(_, node)| [node.label(), node.value()])
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                readable.contains("Original window and inputs"),
+                "{readable}"
+            );
+            for expected in belongs {
+                assert!(
+                    readable.contains(expected),
+                    "missing {expected}: {readable}"
+                );
+            }
+            for unrelated in other {
+                assert!(
+                    !readable.contains(unrelated),
+                    "cross-station {unrelated}: {readable}"
+                );
+            }
+            assert!(!readable.contains("authored.capture"), "{readable}");
+        }
     }
 
     #[test]

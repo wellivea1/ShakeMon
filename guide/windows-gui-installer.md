@@ -1,0 +1,94 @@
+# ShakeMon GUI installer and personal test setup
+
+[Windows developer rehearsal](windows-test-release.md) · [Desktop design language](design-language.md) · [Local service](reference/local-service.md)
+
+The proposed Windows x64 installer opens a branded, per-user wizard from `ShakeMon-Setup-x64.exe`. A clean installation includes the desktop console, its paired background daemon and two offline station replays. **Finish** can open ShakeMon, where the user chooses a region and can set up personal live test alerts. **Map + alert** is the default starting layout.
+
+## Installer screens
+
+Use the original outlined wordmark on the welcome panel and the three-trace mark in the window title, taskbar and registered app icon. Use the desktop sage panels, teal accent, Inter controls and JetBrains Mono paths. Use native controls, keyboard focus and the system High Contrast palette. The welcome panel may use the same neutral cartography as the app. Reserve scientific and alert colors for actual status and data. [Identity and palette](design-language.md#identity)
+
+| Screen | Content and actions | Result |
+| --- | --- | --- |
+| Welcome | **Welcome to ShakeMon**, current-user install, and the two included station replays. **Next**, **Cancel**. | Leave region and alert choices for first run. |
+| Installation folder | Current-user program destination. Default to `%LOCALAPPDATA%\Programs\ShakeMon`. **Browse…**, **Back**, **Next**, **Cancel**. | Check rights, destination safety and the actual space requirement. Keep a validation error next to the field. |
+| Review | Show install scope, destination, the two bundled recordings and Start menu registration. **Install**, **Back**, **Cancel**. | Begin one transaction for the paired runtime and offline data. |
+| Progress | Show the current phase and measured progress where available. **Cancel** when the transaction can respond safely. | Check the publisher and payload, stage files, apply registration and verify the resulting installation. Report rollback progress after cancellation or failure. |
+| Finish | Show **ShakeMon is ready** after install verification. **Start ShakeMon** is selected by default. | Exit the installer after the launch request. If launch fails, offer **Retry launch** and the local diagnostic location. The installed program can also open from Start. |
+| Upgrade | Show the installed and incoming versions. Request an orderly stop if the local runtime is busy. | Stage the new CLI, daemon, console and records together. Preserve the prior usable launch target until the new pair is verified. Report whether rollback restored it. |
+| Repair | Accessible from a rerun or Windows app maintenance. Show the installation and the files being checked. | Restore the same version from its verified installer. Preserve settings and user recordings. |
+| Remove | Confirm app, bundled records and shortcuts to be removed. Explain that settings, local sites and user recordings stay on this device. | Drain and stop the owned runtime before removal. A separate explicit data-deletion flow can list what it will delete and allow cancellation. |
+
+The error screen names the failed phase and provides the next action. Signature or integrity failure stops before mutation. A locked runtime or an unwritable destination returns to an actionable choice. Rollback failure reports the filesystem state and diagnostic location from the installer. State readbacks after success or failure determine the visible launch actions.
+
+Give initial installation, maintenance and rollback their own phase labels. During a non-cancellable commit, explain that the operation is finishing and keep the window open. After repair or rollback, launch the previously saved layout and session after re-verifying that session. A new installation opens first-run setup.
+
+### Windows handoff
+
+Use a signed WiX Burn bundle with a fixed per-user Windows Installer payload and a branded native bootstrapper application. The bootstrapper owns the wizard and reports the installer transaction. Include the paired daemon and console, the packaged launcher, exact replay catalog, licenses, notices and build provenance. Keep mutable site, preference, capture and journal data under the current user's ShakeMon data directory. The launcher starts only the installed pair, binds its intended current-user local IPC peer, and waits for readiness before handing over to the console. The daemon owns scientific input, policy and recovery. [WiX bundles and native bootstrapper applications](https://docs.firegiant.com/wix/tools/burn/) · [Per-user installation](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context) · [Verified signed installation](https://learn.microsoft.com/en-us/windows/win32/msi/authoring-a-fully-verified-signed-installation) · [Windows Installer rollback](https://learn.microsoft.com/en-us/windows/win32/msi/rollback-installation)
+
+Closing the map leaves the managed daemon able to finish and persist local processing. The installer and app use an orderly stop for upgrade, repair and remove, with a bounded wait and a retry or exit when ownership cannot be verified. Only an explicit in-app preference can enable launch at sign-in. The install transaction works offline and carries no provider credentials, private locations or retained provider recordings.
+
+### Prepare the native installer payload
+
+Use Python 3.11 or later on the packaging host to stage a verified developer
+rehearsal. Supply both SHA-256 pins from its existing artifact receipt.
+
+```powershell
+python tools/stage-windows-runtime.py VERIFIED_ZIP FRESH_STAGE `
+    --archive-sha256 ZIP_SHA256 --manifest-sha256 MANIFEST_SHA256
+```
+
+The stage's `payload` directory supplies the paired x64 binaries, licenses,
+notices, original build provenance and both authored offline packs to the MSI
+authoring step. Resolve names relative to that directory using
+`payload/package-manifest.json`. Staging checks that the viewport contains every
+listed station and that each position matches the bundled StationXML for all
+three channels. The separate `stage-receipt.json` binds this inventory to the
+original rehearsal ZIP and manifest. The developer setup and
+launcher scripts are excluded from the payload. The native launcher, WiX
+bundle, publisher signing and clean-user installation checks remain pending.
+
+## First run inside ShakeMon
+
+Keep the setup sheet above the map, at the upper right on wide windows. Keep one Watch card at the lower left. The map is useful immediately with either bundled replay. **Use offline replay** closes setup into a saved Map + alert start, or the user can choose a different start from **Startup layout…**. Station explorer and Network monitor use the same admitted region and source. [First-run and workspace rules](design-language.md#first-launch-and-startup-layout)
+
+| Step | User-facing controls | Service and state checks |
+| --- | --- | --- |
+| Region | **Southern California** and **Metropolitan France**. Each card shows **Offline replay included**. **Continue** or **Use offline replay**. | Use the admitted extent, source and complete station identities. Bundled offline files are authored and carry a replay clock. |
+| Mode | **Open station replay** or **Set up personal test alerts**. The user can defer setup. | Personal test mode uses a configured local live-shadow session. Show live profile availability separately from access to each replay. |
+| Live feed | **Choose a live feed** lists profiles provisioned for the selected region. Show the profile name and the kind of test decision it supports. A profile awaiting verification reads **Awaiting verification for this build** and is unavailable to enable. Offer the offline recording when live setup is unavailable. | Resolve profile, provider configuration, allowed scope and local policy from the existing service. An entry in the offline catalog supplies an offline session only. The current live cut establishes availability. |
+| Monitored site | Choose a point on the map or enter exact coordinates, confirm a name and review the private local save. | Reuse the existing site registry, revision and profile. An out-of-scope site needs a supported site or region. A refusal leaves the prior site valid for its prior scope. |
+| Feed checks | Show the test feed profile and one row each for connection, eligible receipts, clock quality and applicable local policy. **Check again** or **Open offline replay** when unavailable. | Use one current coherent cut. Distinguish no configured profile, feed connection loss, unusable or stale data, unavailable clock and unavailable policy. Show the original sample time and receipt age in Details. |
+| Review local alerts | Review the site, the observed or conditional basis supported by the active profile and the in-app presentation. Offer **Try a display test** and **Enable personal test alerts**. | Display the test in a clearly labelled sample card in the sheet. The current Watch card stays visible. A real alert closes the display test. The sample never enters policy or decision history. Enabling binds the site and eligible policy to Watch. The current cut determines the next state. |
+| Watch | Single card with source, local state and **Details**. Include **Personal testing setup…**, **Change region…** and **Startup layout…** in Details and the analytical Tools menu. **Open offline replay** returns directly to the selected region's bundled replay. | Retain the exact mode, site, policy, input lineage, decision identity, revision and lease. Historical terminal records keep their original state and are never shown as a new alert on a fresh connection. |
+
+During a region change, the draft lives in the sheet. Keep the admitted map and its original source label. On submission, mark the change pending and withhold current decisions once their source authority is uncertain. Accept a matching terminal command result and a coherent snapshot for the requested session before saving the new preference. On timeout or refusal, refresh current state and present the actual admitted session. An accepted region transition updates map extent, traces and Watch together. [Session switching contract](windows-test-release.md#region-selection-and-the-quiet-map)
+
+The card has distinct **Insufficient input**, **Policy unavailable**, **Site evaluated below threshold**, and **Alert status unavailable** states. Issue and update include the admitted revision. Cancellation and expiry use explicit terminal text. A disconnect removes the old current decision and its map action. On reconnect use the latest signed admitted state and retain its original clocks. A recovering feed first has to supply usable current evidence for a new evaluation. [Operator parity and acceptance](operator-parity.md#how-to-test-the-milestone)
+
+For a lab profile that allows unqualified host UTC, a usable producer monotonic lease can support the local Watch test. Keep the clock qualification visible. Missing, regressing or unbound lease timing withholds current decisions. Apply any stronger clock checks declared by the live profile. A connection alone supplies no evaluated quiet state.
+
+### Interaction and accessibility
+
+- Use native radio groups for region and mode. Tab follows labels, then secondary and primary commands. Arrow keys stay within a choice group. Escape closes an unsubmitted sheet and restores focus to its opening control. Confirmation dialogs contain focus until closed.
+- Anchor progress and footer controls during compact layout changes. At 640 × 420 logical points the setup body can scroll while its main action and the separate Watch state remain reachable. Validate 125% and 200% Windows scaling, High Contrast and Narrator. Announce current state, faults and completion once per change. Use text alongside color in both themes.
+- Keep coordinates out of setup diagnostics by default. Show provider, station eligibility, age and clocks in Details when needed. Label the display preview and give it a reversible exit. Local presentation acknowledgement does not change the site policy or decision record.
+
+## Personal testing readiness
+
+Current authored localhost validation covers ordinary station motion, an active saved-site decision, cancellation when the contributing station drops before the lease ends, and recovery of that exact cancellation after a fresh signed local IPC connection. The developer kit can open the two bundled offline station replays. A live feed and a paired native installer still need verification on the actual build testers will receive.
+
+| Boundary | Evidence that enables an experimental personal-testing build |
+| --- | --- |
+| One applicable live profile | Match one permitted bounded live station feed to exact identities, current StationXML and eligibility. Confirm applicable feed-use and retention scope for the named testers. Exercise current, stale and recovering input on the configured path. Announce host and sample clock quality explicitly. |
+| One local observable decision path | Follow supported station or source evidence to the chosen private site and Watch. On the integrated build, check issue, update, station loss, cancellation or expiry, reconnect and fresh eligible input using the exact source and lease. Verify that no evaluation is presented as quiet when evidence or policy is unavailable. |
+| Installed runtime | Verify signed setup and the paired binaries on a clean standard-user Windows x64 machine. Check both included offline feeds, runtime startup and isolation, access controls, upgrades, rollback, repair, removal and the compact accessible Watch flow. |
+
+A verified personal-testing build can scope delivery to the in-app Watch card. Qualification for public warning distribution, physical devices and protective action is tracked separately. External warning delivery and automated protective action stay disabled. The experimental installer implements personal live setup once the supported profile and local decision path satisfy the checks above.
+
+### Implementation handoff
+
+1. Package the existing console and daemon as one verified runtime pair. Implement the native installer states above and check install, repair, previous-version launch and removal as a standard user. Keep the two authored sessions available offline throughout setup and recovery.
+2. Extend the existing first-run sheet and Watch Details. Bind the region picker to the local service's session lifecycle. Read the applicable site, policy and feed status through the same projection used by Watch. Use the existing local site registry, startup preferences and display-preview lifecycle. [First-run sheet](../apps/eew-console/src/setup.rs) · [Watch](../apps/eew-console/src/operator.rs) · [Local service](reference/local-service.md)
+3. Repeat the exact station-to-Watch loss and recovery control against the installed pair. Exercise a permitted live profile before offering it as ready for personal testing. Capture the app version, provider scope, input and clock classifications, signed decision identities and clean-host readback in the candidate receipt. [Regional development workflow](live-development.md)
