@@ -3561,6 +3561,181 @@ async fn registered_vertical_count_history_crosses_only_proved_capture_handoffs(
 }
 
 #[tokio::test]
+async fn registered_vertical_count_window_survives_only_an_unrelated_missing_epoch()
+-> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let path = descriptor(root.path(), listener.local_addr()?.port(), 1)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["format"] = json!("mini_seed2");
+    config["connections"].as_array_mut().unwrap().truncate(1);
+    config["connections"][0]["profiles"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    config["stations"] = json!([{"network":"CI","station":"PASC","selected_connection":"a"}]);
+    let profile = &mut config["connections"][0]["profiles"][0];
+    let profile_path = profile["path"].as_str().ok_or("profile path")?;
+    let profile_text = fs::read_to_string(profile_path)?
+        .replace("network = \"XF\"", "network = \"CI\"")
+        .replace("station = \"REG01\"", "station = \"PASC\"")
+        .replace(", \"00_HHE.D\"", "")
+        .replace("max_records = 18", "max_records = 4")
+        .replace("max_duration_millis = 5000", "max_duration_millis = 15000");
+    fs::write(profile_path, &profile_text)?;
+    profile["sha256"] = json!(format!("{:x}", Sha256::digest(profile_text.as_bytes())));
+
+    let xml = metadata("2000", "Authored same-station count isolation");
+    let (prefix, channels) = xml
+        .split_once("<Channel code=\"HHZ\"")
+        .ok_or("vertical channel")?;
+    let (vertical, _) = channels
+        .split_once("</Channel>")
+        .ok_or("vertical epoch end")?;
+    let vertical = vertical.replace(
+        "startDate=\"2016-01-01T00:00:00Z\"",
+        "startDate=\"2016-01-01T00:00:00Z\" endDate=\"2017-01-10T00:00:02Z\"",
+    );
+    let xml = format!(
+        "{prefix}<Channel code=\"HHZ\"{vertical}</Channel></Station></Network></FDSNStationXML>"
+    )
+    .replace("Network code=\"XF\"", "Network code=\"CI\"")
+    .replace("Station code=\"REG01\"", "Station code=\"PASC\"");
+    let metadata = &mut config["metadata"][0];
+    fs::write(metadata["path"].as_str().ok_or("metadata path")?, &xml)?;
+    metadata["sha256"] = json!(format!("{:x}", Sha256::digest(xml.as_bytes())));
+    let source = "FDSN:CI_PASC_00_H_H_Z";
+    config["verified_vertical_counts"] = json!({
+        "sources":[source],
+        "assembly":{"release":"precision_aligned_channel_or_deadline","maximum_wait_nanos":5_000_000_000_u64}
+    });
+    fs::write(&path, serde_json::to_vec(&config)?)?;
+
+    let journal = root.path().join("runs/a/regional.jsonl");
+    let wires = [
+        regional_fixture::qualified_count_packet_on_grid("HHZ", 0, 0, 93, 50, 1)?,
+        regional_fixture::qualified_count_packet("HHN", 0, 2)?,
+        regional_fixture::qualified_count_packet_on_grid("HHZ", 0, 500_000_000, 91, 50, 3)?,
+        regional_fixture::qualified_count_packet("HHZ", 3, 4)?,
+    ];
+    let observed = journal.clone();
+    let packets = wires.clone();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let commands = negotiate(&mut stream).await?;
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.starts_with("SELECT "))
+                .collect::<std::collections::BTreeSet<_>>(),
+            [
+                "SELECT 00_H_H_N.2D".to_owned(),
+                "SELECT 00_H_H_Z.2D".to_owned()
+            ]
+            .iter()
+            .collect(),
+        );
+        let mut progress = StationDeliveryProgress::default();
+        stream.write_all(&packets[0]).await?;
+        progress.wait(&observed, 1).await?;
+        // Make the successor available without waiting for the refusal or reset.
+        stream.write_all(&packets[1..3].concat()).await?;
+        progress.wait(&observed, 2).await?;
+        stream.write_all(&packets[3]).await?;
+        assert_eq!(stream.read(&mut [0]).await?, 0);
+        Ok::<_, PeerError>(())
+    });
+    let context = ConfigValidationContext::new(None, root.path().join("unused-platform"));
+    let (_stop, shutdown) = watch::channel(false);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        eewd::development_regional::run_with_options(
+            &path,
+            &context,
+            producer()?,
+            Arc::new(SystemClock::new()),
+            shutdown,
+            eewd::development_regional::RegionalRunOptions {
+                working_retirement: true,
+                ..Default::default()
+            },
+        ),
+    )
+    .await??;
+    peer.await?.map_err(|error| error.to_string())?;
+    assert_eq!(result["status"], "stopped", "{result:#}");
+
+    let storage = FilesystemCaptureStorage::open_existing(root.path().join("runs/a/raw"))?;
+    let mut captures = verify_capture_directory(&storage)?;
+    captures.sort_by_key(|capture| capture.record().metadata().identity().sequence().get());
+    assert_eq!(captures.len(), wires.len());
+    for (capture, wire) in captures.iter().zip(&wires) {
+        assert_eq!(capture.record().payload(), wire);
+    }
+    let rows: Vec<Value> = fs::read_to_string(journal)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let refused = rows
+        .iter()
+        .filter(|row| row["record_type"] == "normalization_refused")
+        .collect::<Vec<_>>();
+    assert_eq!(refused.len(), 2);
+    for (row, (i, channel)) in refused.iter().zip([(1, "N"), (3, "Z")]) {
+        assert_eq!(row["capture"], serde_json::to_value(captures[i].receipt())?);
+        assert!(
+            row["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with(&format!(
+                    "no StationXML epoch covers waveform FDSN:CI_PASC_00_H_H_{channel} interval"
+                ))),
+            "{row:#}"
+        );
+    }
+    let station = &result["stations"][0];
+    assert_eq!(station["counters"]["generation_resets"], 1, "{station:#}");
+    assert_eq!(station["counters"]["stale_generation_withheld"], 0);
+    let resets = rows
+        .iter()
+        .filter(|row| row["record_type"] == "station_reset")
+        .collect::<Vec<_>>();
+    assert_eq!(resets.len(), 2, "{resets:#?}");
+    assert_eq!(resets[0]["scope"], "native_station");
+    assert_eq!(resets[0]["generation"], 0);
+    assert_eq!(
+        resets[0]["closed_progress_snapshot"][0]["working_state"]["discarded_pending_records"],
+        1
+    );
+    assert_eq!(resets[1]["generation"], 1);
+    let counts = &station["qualified_vertical_counts"];
+    assert_eq!(counts["counters"]["resets"], 1, "{counts:#}");
+    let complete = rows
+        .iter()
+        .filter(|row| row["record_type"] == "qualified_vertical_count_update")
+        .flat_map(|row| row["update"]["frames"].as_array().into_iter().flatten())
+        .filter(|frame| frame["window_release"]["emission_reason"] == "complete_channel_coverage")
+        .collect::<Vec<_>>();
+    assert_eq!(complete.len(), 2, "{complete:#?}");
+    for (frame, (i, window_first)) in complete.iter().zip([(0, 0), (2, 50)]) {
+        let ownership = &frame["input"]["source_ownership"];
+        assert_eq!(frame["input"]["availability"]["state"], "available");
+        assert_eq!(ownership["window_first_index"], window_first);
+        assert_eq!(ownership["source_first_index"], 0);
+        assert_eq!(ownership["sample_count"], 50);
+        assert_eq!(
+            ownership["capture_record_id"],
+            serde_json::to_value(&captures[i].receipt().record_id)?
+        );
+        let wire = captures[i].record().payload();
+        assert_eq!(
+            ownership["raw_record_sha256"],
+            format!("{:x}", Sha256::digest(&wire[wire.len() - 512..]))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn registered_vertical_counts_emit_candidates_and_withhold_cold_overlap()
 -> Result<(), Box<dyn Error>> {
     let root = TempDir::new()?;

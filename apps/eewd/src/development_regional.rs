@@ -51,10 +51,10 @@ use eew_capture::{
 use eew_core::{
     Clock, ClockError, ClockReading, ComponentInputDisposition, ConfigValidationContext,
     DEVELOPMENT_CAPTURE_DRAIN_TIMEOUT, DevelopmentCaptureObservations, DevelopmentSeedLinkFormat,
-    GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizedWaveformRecord,
-    ResponsePreparationCache, SeedLinkCaptureEvent, SeedLinkIngressConnection, ValidatedConfig,
-    ValidatedSeedLinkProvider, run_development_regional_seedlink_capture,
-    run_development_regional_seedlink_capture_buffered,
+    GroundworkPipeline, MAX_CONFIGURATION_BYTES, NormalizationError, NormalizedWaveformRecord,
+    ResponsePreparationCache, SeedLinkCaptureEvent, SeedLinkIngressConnection,
+    SeedLinkIngressError, ValidatedConfig, ValidatedSeedLinkProvider,
+    run_development_regional_seedlink_capture, run_development_regional_seedlink_capture_buffered,
     run_development_regional_seedlink_capture_with_shadow,
 };
 use eew_domain::UtcTimestamp;
@@ -845,6 +845,7 @@ struct Delivery {
     enqueued_at: ClockReading,
     generation: u64,
     standby_generation: Option<u64>,
+    transport_sequence: SequenceDisposition,
 }
 
 struct StationStandby {
@@ -1248,62 +1249,104 @@ impl StationWorker {
 
     fn reset_if_needed(&mut self) -> Result<()> {
         let generation = self.generation.load(Ordering::Acquire);
-        if self.protect_pending_generation(generation)? {
+        if self.protect_pending_generation(generation)? || generation == self.observed_generation {
             return Ok(());
         }
-        if generation != self.observed_generation {
-            self.clear_grant_tails();
-            self.offered_receiver_epochs.clear();
-            self.activity.enter(StationStage::Resetting);
-            if self.station_motion {
-                let withdrawals = self.runtime.withdraw_connection_motion(
-                    &self.selected,
-                    self.clock.as_ref(),
-                    "selected regional input generation changed",
-                )?;
-                if !withdrawals.is_empty() {
-                    self.publish(json!({"record_type":"station_motion_withdrawal","network":self.key.network(),
-                        "station":self.key.station(),"prior_generation":self.observed_generation,"generation":generation,"products":withdrawals}), &withdrawals)?;
-                    if self.authority.failure().is_some() {
-                        return Ok(());
-                    }
+        self.reset_station(generation, false)
+    }
+
+    fn reset_station(&mut self, generation: u64, preserve_counts: bool) -> Result<()> {
+        self.clear_grant_tails();
+        self.offered_receiver_epochs.clear();
+        self.activity.enter(StationStage::Resetting);
+        if self.station_motion {
+            let reason = if preserve_counts {
+                "native station input has no matching StationXML epoch"
+            } else {
+                "selected regional input generation changed"
+            };
+            let withdrawals = self.runtime.withdraw_connection_motion(
+                &self.selected,
+                self.clock.as_ref(),
+                reason,
+            )?;
+            if !withdrawals.is_empty() {
+                self.publish(json!({"record_type":"station_motion_withdrawal","network":self.key.network(),
+                    "station":self.key.station(),"prior_generation":self.observed_generation,"generation":generation,"products":withdrawals}), &withdrawals)?;
+                if self.authority.failure().is_some() {
+                    return Ok(());
                 }
             }
-            let previous = self.selected.clone();
-            if !self.select_verified_standby(generation)? {
-                if let Some(standby) = &mut self.standby {
-                    standby.proof.clear_loss(&self.runtime, &self.selected);
-                }
-                self.runtime.invalidate_connection(&self.selected)?;
-                self.observed_generation = generation;
+        }
+        let previous = self.selected.clone();
+        if preserve_counts || !self.select_verified_standby(generation)? {
+            if let Some(standby) = &mut self.standby {
+                standby.proof.clear_loss(&self.runtime, &self.selected);
             }
-            self.reported_motion_failure = false;
+            self.runtime.invalidate_connection(&self.selected)?;
+            self.observed_generation = generation;
+        }
+        self.reported_motion_failure = false;
+        let mut event = json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":self.observed_generation});
+        if preserve_counts {
+            event["scope"] = json!("native_station");
+        } else {
             self.counters.generation_resets += 1;
-            let mut event = json!({"record_type":"station_reset", "network":self.key.network(), "station":self.key.station(), "generation":self.observed_generation});
             if let Some(lane) = &mut self.vertical_counts {
                 event["qualified_vertical_counts"] = lane.reset(self.selected != previous);
                 if let Some(view) = &self.view {
                     view.clear_count_window();
                 }
             }
-            if self.working_retirement {
-                event["closed_progress_snapshot"] = json!(self.runtime.summaries());
-            }
-            if self.journal.try_emit(event)
-                && let Some(source) = &self.source
-            {
-                source::offer(
-                    source,
-                    &self.key,
-                    None,
-                    &[],
-                    &[],
-                    Some(source::Reset::SelectedGenerationChanged),
-                    source::MagnitudeBatch::default(),
-                );
-            }
+        }
+        if self.working_retirement {
+            event["closed_progress_snapshot"] = json!(self.runtime.summaries());
+        }
+        if self.journal.try_emit(event)
+            && let Some(source) = &self.source
+        {
+            let reset = if preserve_counts {
+                source::Reset::NativeNormalizationRefused
+            } else {
+                source::Reset::SelectedGenerationChanged
+            };
+            source::offer(
+                source,
+                &self.key,
+                None,
+                &[],
+                &[],
+                Some(reset),
+                source::MagnitudeBatch::default(),
+            );
         }
         Ok(())
+    }
+
+    fn is_unrelated_count_epoch_refusal(
+        &self,
+        delivery: &Delivery,
+        error: &SeedLinkIngressError,
+    ) -> bool {
+        // The worker's cursor skips normalization failures. The connector's
+        // durable transport order also detects a sequence reused after one.
+        let on_current_transport = delivery.connection == self.selected
+            && delivery.generation == self.observed_generation
+            && self.generation.load(Ordering::Acquire) == delivery.generation
+            && matches!(
+                delivery.transport_sequence,
+                SequenceDisposition::First { .. } | SequenceDisposition::Contiguous { .. }
+            );
+        on_current_transport
+            && self.standby.is_none()
+            && self.grant_handoff.is_none()
+            && matches!(
+                error,
+                SeedLinkIngressError::Normalization(NormalizationError::MissingEpoch {
+                    canonical_source,
+                    ..
+                }) if self.vertical_counts.as_ref().is_some_and(|lane| lane.source != canonical_source)
+            )
     }
 
     fn withhold_stale_delivery(&mut self, delivery: &Delivery, stage: &str) {
@@ -1380,6 +1423,12 @@ impl StationWorker {
             Err(error) => {
                 self.counters.refused_normalizations += 1;
                 self.journal.emit(json!({"record_type":"normalization_refused", "connection":delivery.connection, "network":self.key.network(), "station":self.key.station(), "capture":delivery.receipt, "reason":error.to_string()}));
+                if self.is_unrelated_count_epoch_refusal(&delivery, &error) {
+                    // This cut is ordered by the station worker. Keep later
+                    // queued packets on their original transport generation.
+                    self.reset_station(delivery.generation, true)?;
+                    return self.reset_if_needed();
+                }
                 if let Some(standby) = &self.standby {
                     standby.route.break_continuity(
                         &self.selected,
@@ -1957,6 +2006,7 @@ fn dispatch(
     if let SeedLinkCaptureEvent::Captured {
         capture,
         wire_station_id: Some(station),
+        sequence,
         ..
     } = event
     {
@@ -1988,6 +2038,7 @@ fn dispatch(
             enqueued_at,
             generation,
             standby_generation,
+            transport_sequence: *sequence,
         };
         if let Err(error) = route.enqueue(delivery) {
             route.queue_drops.fetch_add(1, Ordering::AcqRel);

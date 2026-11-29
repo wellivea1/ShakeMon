@@ -7,12 +7,15 @@ use eew_capture::VerifiedCapture;
 use eew_domain::{ContentHash, EndpointId, ProviderId};
 use eew_ingest::{
     AdmittedStationXmlSnapshot, ResumeState, SeedLinkProtocol, SeedLinkSessionConfig,
-    SeedLinkStationKey, SequenceDisposition, SequenceTracker,
+    SeedLinkStationKey, SequenceDisposition, SequenceTracker, WaveformSourceIdentity,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{NormalizedWaveformRecord, normalize_verified_seedlink_capture};
+use crate::{
+    NormalizedWaveformRecord,
+    normalization::{admit_seedlink_input, normalize_admitted_seedlink_capture},
+};
 
 pub struct SeedLinkIngressConnection {
     provider: ProviderId,
@@ -97,15 +100,15 @@ impl SeedLinkIngressConnection {
 
     /// Consumes a genuinely verified capture. A failed binding, subscription or
     /// normalization does not advance any station's cursor or sequence state.
+    /// An epoch refusal follows exact subscription and sequence conflict checks.
     pub fn admit_verified(
         &mut self,
         capture: &VerifiedCapture,
         snapshots: &[&AdmittedStationXmlSnapshot],
     ) -> Result<SeedLinkIngressAdmission, SeedLinkIngressError> {
         let format = self.bound_frame_format(capture.record())?;
-        let record =
-            normalize_verified_seedlink_capture(capture, self.session.protocol(), snapshots)?;
-        let station = self.subscribed_station(&record, format)?;
+        let admitted = admit_seedlink_input(capture.record(), self.session.protocol())?;
+        let station = self.subscribed_station(admitted.source(), format)?;
         let station_id = format!("{}_{}", station.network(), station.station());
         let sequence_number = capture.record().metadata().identity().sequence().get();
         let payload = ContentHash::from_bytes(Sha256::digest(capture.record().payload()).into());
@@ -115,6 +118,7 @@ impl SeedLinkIngressConnection {
         {
             return Err(SeedLinkIngressError::SequenceConflict);
         }
+        let record = normalize_admitted_seedlink_capture(capture, admitted, snapshots)?;
         if !matches!(
             sequence,
             SequenceDisposition::Duplicate { .. } | SequenceDisposition::Reordered { .. }
@@ -151,7 +155,7 @@ impl SeedLinkIngressConnection {
             self.session.protocol(),
             snapshots,
         )?;
-        self.subscribed_station(&record, format)?;
+        self.subscribed_station(record.admitted_miniseed().source(), format)?;
         Ok(pipeline.ingest_normalized(record, clock)?)
     }
 
@@ -174,10 +178,9 @@ impl SeedLinkIngressConnection {
 
     fn subscribed_station(
         &self,
-        record: &NormalizedWaveformRecord,
+        source: &WaveformSourceIdentity,
         format: eew_ingest::SeedLinkPayloadFormat,
     ) -> Result<SeedLinkStationKey, SeedLinkIngressError> {
-        let source = record.admitted_miniseed().source();
         let station = SeedLinkStationKey::new(source.network(), source.station())?;
         let subscription = self
             .session
