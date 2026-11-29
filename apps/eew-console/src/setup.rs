@@ -155,6 +155,7 @@ impl Draft {
         source: &str,
         connection: &str,
         personal: Option<&PersonalWatchReview<'_>>,
+        display_test_available: bool,
     ) {
         ui.strong(self.layout.profile.title());
         if self.layout.profile != Profile::Personal {
@@ -193,7 +194,9 @@ impl Draft {
             if let Some(personal) = personal {
                 personal.show(ui);
             }
-            display_test(ui, &mut self.preview);
+            if display_test_available {
+                display_test(ui, &mut self.preview);
+            }
         }
     }
 
@@ -420,8 +423,12 @@ impl Setup {
         source: &str,
         connection: &str,
         personal: Option<&PersonalWatchReview<'_>>,
+        display_test_available: bool,
     ) -> Option<Applied> {
         let draft = self.draft.as_mut()?;
+        if !display_test_available {
+            draft.preview = false;
+        }
         let bounds = sheet_bounds(ctx.content_rect(), reserved);
         let mut decision = None;
         let first_run = !self.completed;
@@ -475,7 +482,13 @@ impl Setup {
                     .show(ui, |ui| {
                         match draft.step {
                             Step::Layout => draft.choose_profile(ui),
-                            Step::Review => draft.review(ui, source, connection, personal),
+                            Step::Review => draft.review(
+                                ui,
+                                source,
+                                connection,
+                                personal,
+                                display_test_available,
+                            ),
                         }
                         if let Some(msg) = draft.error.as_deref().or(read_notice) {
                             ui.colored_label(theme::paint(eew_viz::tokens::status::WARN), msg);
@@ -848,9 +861,16 @@ mod tests {
         let mut state = Setup::from_path(None, true);
         state.defer_for_active_alert();
         assert!(!state.is_open());
-        state.open();
+        state.open_personal_review();
+        state.draft.as_mut().expect("manual review").preview = true;
         state.defer_for_active_alert();
-        assert!(state.is_open());
+        let ctx = egui::Context::default();
+        let _frame = ctx.run(egui::RawInput::default(), |ctx| {
+            state.show(ctx, None, "Live shadow", "Connected", None, false);
+        });
+        let draft = state.draft.as_ref().expect("manual review remains open");
+        assert_eq!(draft.step, Step::Review);
+        assert!(!draft.preview);
         assert!(!Setup::from_path(None, false).is_open());
         let capture = Setup::load(false, true);
         assert!(!capture.is_open() && capture.path.is_none());
@@ -1135,7 +1155,10 @@ mod tests {
         };
         assert!(text(&ready, &site.label));
         assert!(text(&ready, "test.setup.policy"));
-        assert!(text(&ready, "Observed motion · awaiting a site evaluation"));
+        assert!(text(
+            &ready,
+            "Observed motion · awaiting a current site evaluation"
+        ));
         assert!(text(
             &ready,
             "Host UTC unqualified · local timing available"
@@ -1206,7 +1229,7 @@ mod tests {
                             .show(ctx, |ui| ui.button("Details"))
                             .inner,
                     );
-                    setup.show(ctx, None, "Live shadow", "Connected", None);
+                    setup.show(ctx, None, "Live shadow", "Connected", None, true);
                 },
             ));
             details.expect("background details was laid out")

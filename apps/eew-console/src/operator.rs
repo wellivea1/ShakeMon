@@ -213,6 +213,10 @@ impl Summary {
     fn unavailable(reason: &'static str) -> Self {
         Self::inactive("Alert status unavailable", reason)
     }
+
+    fn is_active_site_alert(&self) -> bool {
+        self.show_site_evidence && self.level.is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -614,30 +618,30 @@ fn personal_watch_review<'a>(
         }
     };
     review.site = Some(site);
-    let awaiting = projected.current_site_decision().is_some_and(|view| {
-        matches!(
-            &view.status,
-            CurrentSiteDecisionStatus::Unavailable {
-                reason: UnavailableReason::AwaitingDecision
-            }
-        )
-    });
+    let status = projected.current_site_decision().map(|view| &view.status);
+    let awaiting = matches!(
+        status,
+        Some(CurrentSiteDecisionStatus::Unavailable {
+            reason: UnavailableReason::AwaitingDecision,
+        })
+    );
     let summary = current_site_summary(backend, projected, Some(&site.site_id), time);
     let policy_usable = awaiting
         || summary
             .as_ref()
             .is_some_and(|summary| summary.show_site_evidence);
-    review.policy = if awaiting {
-        "Observed motion · awaiting a site evaluation".to_owned()
-    } else if policy_usable {
-        "Observed motion · applicable to this site".to_owned()
-    } else {
-        summary
+    review.policy = match status {
+        _ if awaiting => "Observed motion · awaiting a current site evaluation".to_owned(),
+        Some(CurrentSiteDecisionStatus::Terminal { record, .. }) if policy_usable => {
+            format!("Observed motion · recorded {:?} decision", record.state)
+        }
+        _ if policy_usable => "Observed motion · current site evaluation".to_owned(),
+        _ => summary
             .as_ref()
             .map_or("Site policy evidence unavailable", |summary| {
                 summary.detail.as_ref()
             })
-            .to_owned()
+            .to_owned(),
     };
     review.repaint_after = [
         review.repaint_after,
@@ -1097,6 +1101,10 @@ impl Console {
         let card = (self.view == View::Watch)
             .then_some(self.operator.card_rect)
             .flatten();
+        let active_site_alert = self.alert_state(ctx, now, wall).is_active_site_alert();
+        if active_site_alert {
+            self.operator.monitor_test = false;
+        }
         let site = self.watch_publication_time(now, wall);
         let personal = (!self.capture_omits_private_sites()).then(|| {
             personal_watch_review(
@@ -1116,6 +1124,7 @@ impl Console {
             mode(self.backend.mode),
             self.backend.connection.description(),
             personal.as_ref(),
+            !active_site_alert,
         );
         let layout = match applied {
             Some(Applied::Layout(layout)) => Some(layout),
@@ -1246,6 +1255,9 @@ impl Console {
         if alert.level.is_some() {
             self.setup.defer_for_active_alert();
         }
+        if alert.is_active_site_alert() {
+            self.operator.monitor_test = false;
+        }
         let shareable = self
             .screenshot
             .as_ref()
@@ -1311,7 +1323,7 @@ impl Console {
                             .max_height((pos.y - viewport.top() - 14.).max(80.))
                             .show(ui, |ui| {
                                 if self.setup.current().profile == crate::setup::Profile::Personal {
-                                    self.personal_monitor_details(ui, alert.show_site_evidence);
+                                    self.personal_monitor_details(ui, &alert);
                                     ui.separator();
                                     egui::CollapsingHeader::new("Workspaces and map layers")
                                         .id_salt("optional watch tools")
@@ -1341,14 +1353,14 @@ impl Console {
         }
     }
 
-    fn personal_monitor_details(&mut self, ui: &mut Ui, show_site_evidence: bool) {
+    fn personal_monitor_details(&mut self, ui: &mut Ui, alert: &Summary) {
         ui.strong("Alert monitor");
         crate::setup::service_facts(
             ui,
             mode(self.backend.mode),
             self.backend.connection.description(),
         );
-        if show_site_evidence {
+        if alert.show_site_evidence {
             self.site_decision_details(ui);
         }
         if !self.projected.decision_views().is_empty() {
@@ -1380,7 +1392,9 @@ impl Console {
             self.operator.dismiss();
             self.setup.open_personal_review();
         }
-        crate::setup::display_test(ui, &mut self.operator.monitor_test);
+        if !alert.is_active_site_alert() {
+            crate::setup::display_test(ui, &mut self.operator.monitor_test);
+        }
     }
 
     fn site_decision_details(&mut self, ui: &mut Ui) {
@@ -2894,6 +2908,101 @@ mod tests {
             .preserve(next_cut, Some(wall), Some(time(30, wall)))
             .ok_or("a genuinely new cut")?;
         assert!(next.utc_nanos < expiry);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires original authored regional monitor products and writer clocks"]
+    fn admitted_watch_alert_ends_both_manual_display_tests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let fixture = std::path::PathBuf::from(std::env::var("EEW_WATCH_LIVE_SITE_INPUT")?);
+        let live = retained_live_site_cut(&fixture.join("monitor-issue.json"))?;
+        let projected = Projected::from_envelopes(&live.products);
+        let issue = projected.current_site_decision().ok_or("admitted policy")?;
+        assert!(matches!(
+            &issue.status,
+            CurrentSiteDecisionStatus::Active { .. }
+        ));
+        let (ctx, mut console, now, wall) = watch_card_fixture(
+            root.path(),
+            live.clone(),
+            Some(&issue.site_id),
+            Duration::ZERO,
+            true,
+        );
+        let offline = std::sync::Arc::new(BackendView {
+            connection: crate::client::Connection::Connecting,
+            ..live.clone()
+        });
+        console.backend = offline.clone();
+        console.setup.open_personal_review();
+        console.operator.monitor_test = true;
+        let frame = |console: &mut Console, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    console.watch_card_at(ctx, now, wall);
+                    console.show_startup_setup(ctx, now, wall);
+                },
+            )
+            .platform_output
+            .accesskit_update
+            .expect("native watch and setup tree")
+        };
+        let has_text = |tree: &accesskit::TreeUpdate, text| {
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+        };
+        frame(&mut console, Vec::new());
+        let before = frame(&mut console, Vec::new());
+        let setup_preview = before
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (node.label() == Some("Preview alert card")).then_some(*id))
+            .ok_or("manual setup preview button")?;
+        frame(
+            &mut console,
+            vec![egui::Event::AccessKitActionRequest(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target: setup_preview,
+                    data: None,
+                },
+            )],
+        );
+        let both = frame(&mut console, Vec::new());
+        assert_eq!(
+            both.nodes
+                .iter()
+                .filter(|(_, node)| node.label() == Some("End test"))
+                .count(),
+            2
+        );
+
+        console.backend = std::sync::Arc::new(live);
+        let active = frame(&mut console, Vec::new());
+        assert!(console.setup.is_open() && console.operator.details);
+        assert!(!console.operator.monitor_test);
+        assert!(has_text(&active, "Active site decision"));
+        assert!(has_text(&active, "Personal test alerts"));
+        for sample in ["Example alert", "End test", "Preview alert card"] {
+            assert!(
+                !has_text(&active, sample),
+                "sample control remained active: {sample}"
+            );
+        }
+
+        console.backend = offline;
+        let available_again = frame(&mut console, Vec::new());
+        assert!(console.setup.is_open());
+        assert!(has_text(&available_again, "Preview alert card"));
+        assert!(!has_text(&available_again, "End test"));
         Ok(())
     }
 
