@@ -157,14 +157,27 @@ pub(crate) fn show(
                                 let remaining =
                                     current_receipt_remaining(backend, station, channel, now)?;
                                 let frame = lane.last_completed.as_ref()?;
-                                frame.matches_channel(channel).then_some((frame, remaining))
+                                if !frame.matches_channel(channel)
+                                    || frame.detector_input_completed_monotonic
+                                        > backend.latest_publication_monotonic?
+                                {
+                                    return None;
+                                }
+                                let age = backend
+                                    .publication_monotonic_at(now)?
+                                    .checked_sub(frame.receipt_monotonic.nanos())?;
+                                Some((frame, remaining, Duration::from_nanos(age)))
                             });
-                        if let Some((frame, remaining)) = current {
+                        if let Some((frame, remaining, window_age)) = current {
                             ui.small(format!(
-                                "Count window · {}/{} offered",
+                                "Last count window · {}/{} offered",
                                 frame.samples_offered, frame.source_sample_count
                             ));
-                            ui.small(format!("{} opening tests", frame.opening_tests));
+                            ui.small(format!(
+                                "{} opening tests · {:.1} s since receipt",
+                                frame.opening_tests,
+                                window_age.as_secs_f64(),
+                            ));
                             ui.ctx().request_repaint_after(remaining);
                         } else {
                             ui.small("No current count window");
@@ -409,6 +422,9 @@ mod tests {
         station.station = "PASC".to_owned();
         station.health.configured_sources = vec![source.clone()];
         station.health.channels[0].canonical_source = source.clone();
+        station.health.channels[0].receipt_monotonic =
+            MonotonicTimestamp::from_nanos(2_000_000_010);
+        station.health.observed.monotonic = MonotonicTimestamp::from_nanos(2_000_000_012);
         let channel = &station.health.channels[0];
         let observation = count_window::Observation {
             capture_record_id: OpaqueId::new("capture_record_id", "d".repeat(64)).unwrap(),
@@ -418,7 +434,7 @@ mod tests {
             metadata_snapshot_sha256: Sha256Hex::parse(&channel.snapshot_sha256).unwrap(),
             metadata_epoch_sha256: Sha256Hex::parse(&channel.epoch_sha256).unwrap(),
             configuration_sha256: Sha256Hex::parse(&"f".repeat(64)).unwrap(),
-            receipt_monotonic: channel.receipt_monotonic,
+            receipt_monotonic: MonotonicTimestamp::from_nanos(10),
             detector_input_completed_monotonic: MonotonicTimestamp::from_nanos(11),
             start_utc: channel.sample_start_utc,
             end_exclusive_utc: channel.sample_end_utc,
@@ -465,16 +481,28 @@ mod tests {
         let original = Projected::from_envelopes(&[station_cut.clone(), detector_cut.clone()]);
         let readable = labels(&original, now);
         assert!(
-            readable.contains("Count window · 0/100 offered"),
+            readable.contains("Last count window · 0/100 offered"),
             "{readable}"
         );
-        assert!(readable.contains("0 opening tests"), "{readable}");
+        assert!(
+            readable.contains("0 opening tests · 3.0 s since receipt"),
+            "{readable}"
+        );
+        assert!(readable.lines().any(|line| line == "1.0 s"), "{readable}");
         let stale = labels(
             &original,
             now + Duration::from_nanos(monitor.stations[0].health.receipt_stale_after_nanos),
         );
         assert!(stale.contains("No current count window"), "{stale}");
         assert!(!stale.contains("0/100 offered"), "{stale}");
+
+        let mut future_cut = detector_cut.clone();
+        future_cut.payload["lanes"][0]["last_completed"]["detector_input_completed_monotonic"] =
+            serde_json::to_value(MonotonicTimestamp::from_nanos(3_000_000_011)).unwrap();
+        let future = Projected::from_envelopes(&[station_cut.clone(), future_cut]);
+        let readable = labels(&future, now);
+        assert!(readable.contains("No current count window"), "{readable}");
+        assert!(!readable.contains("0/100 offered"), "{readable}");
 
         monitor.stations[0].active_transport_session = Some("successor".to_owned());
         monitor.stations[0].health.channels[0].transport_session = "successor".to_owned();
