@@ -96,24 +96,20 @@ fn refused_motion(product: &Value) -> bool {
         && product["payload"]["response_eligibility"]["window_start_utc"] == SWITCH_UTC
 }
 
-fn grid_for_motion(product: &Value, motion: &Value, measure: &str) -> bool {
-    product["product_kind"] == "ground_motion_grid"
-        && product["lifecycle"] == "active"
-        && product["payload"]["measure"] == measure
-        && product["payload"]["inputs"]
-            .as_array()
-            .is_some_and(|inputs| {
-                inputs.iter().any(|parent| {
-                    parent["motion"]["observation_id"] == motion["product_id"]
-                        && parent["revision"] == motion["revision"]
-                })
+fn grid_for_motion(grid: &Value, motion: &Value, measure: &str) -> bool {
+    grid["measure"] == measure
+        && grid["inputs"].as_array().is_some_and(|inputs| {
+            inputs.iter().any(|parent| {
+                parent["motion"]["observation_id"] == motion["product_id"]
+                    && parent["revision"] == motion["revision"]
             })
+        })
 }
 
-fn payload_sha256(product: &Value) -> Result<String, serde_json::Error> {
+fn payload_sha256(payload: &Value) -> Result<String, serde_json::Error> {
     Ok(format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&product["payload"])?)
+        Sha256::digest(serde_json::to_vec(payload)?)
     ))
 }
 
@@ -140,6 +136,12 @@ async fn wait_product(
     .map_err(|_| format!("missing {description} in {}", journal.display()).into())
 }
 
+fn read_site_content(publication: &Path, digest: &str) -> Result<Value, Box<dyn Error>> {
+    let body = fs::read(publication.join("content").join(format!("{digest}.bin")))?;
+    assert_eq!(digest, format!("{:x}", Sha256::digest(&body)));
+    Ok(serde_json::from_slice(&body)?)
+}
+
 async fn wait_site(
     publication: &Path,
     description: &str,
@@ -155,10 +157,10 @@ async fn wait_site(
             let digest = cut["evaluation_sha256"]
                 .as_str()
                 .ok_or("site evaluation hash")?;
-            let body = fs::read(publication.join("content").join(format!("{digest}.bin")))?;
-            assert_eq!(digest, format!("{:x}", Sha256::digest(&body)));
-            let assessment: Value = serde_json::from_slice(&body)?;
-            if predicate(&assessment) {
+            let assessment = read_site_content(publication, digest)?;
+            if let Some(parent) = assessment["parent_payload_sha256"].as_str()
+                && predicate(&read_site_content(publication, parent)?)
+            {
                 return Ok((cut, assessment));
             }
         }
@@ -220,15 +222,12 @@ async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_respons
         let earlier = wait_product(&journal, "supported station head", active_motion).await?;
         assert!(earlier["payload"]["pga"]["peaks"].is_object());
         assert!(earlier["payload"]["pgv"]["peaks"].is_object());
-        let prior_grid = wait_product(&grid_journal, "supported PGA grid", |product| {
-            grid_for_motion(product, &earlier, "pga")
-        })
-        .await?;
-        let prior_hash = payload_sha256(&prior_grid)?;
+        // The live policy cut retains its exact PGA payload. The bounded
+        // direct-grid journal itself is read after its segments are sealed.
         let (_, prior_site) = wait_site(
             &policy,
             "numeric site score for the supported head",
-            |assessment| assessment["parent_payload_sha256"] == prior_hash,
+            |grid| grid_for_motion(grid, &earlier, "pga"),
         )
         .await?;
         assert!(prior_site["score"]["value"].is_number());
@@ -250,42 +249,19 @@ async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_respons
         }
         let refused =
             wait_product(&journal, "current refused station head", refused_motion).await?;
-        for measure in ["pga", "pgv"] {
-            let grid = wait_product(&grid_journal, measure, |product| {
-                grid_for_motion(product, &refused, measure)
-            })
-            .await?;
-            let cells = grid["payload"]["cells"].as_array().ok_or("direct cells")?;
-            assert!(!cells.is_empty() && cells.iter().all(|cell| cell["value_si"].is_null()));
-            let inputs = grid["payload"]["inputs"]
-                .as_array()
-                .ok_or("direct inputs")?;
-            assert_eq!(
-                inputs.len(),
-                1,
-                "superseded station is still an input: {inputs:?}"
-            );
-            assert_eq!(inputs[0]["motion"]["inputs"], json!([]));
-            assert_eq!(inputs[0]["payload_sha256"], payload_sha256(&refused)?);
-            if measure == "pga" {
-                let hash = payload_sha256(&grid)?;
-                let (site_cut, site) =
-                    wait_site(&policy, "site cut for refused source", |assessment| {
-                        assessment["parent_payload_sha256"] == hash
-                    })
-                    .await?;
-                assert!(site["score"]["value"].is_null());
-                assert!(site["score"]["unavailable"].is_string());
-                assert!(site["valid_until_monotonic"].is_null());
-                assert_eq!(site["warning_capability"], false);
-                let decision: DecisionView =
-                    serde_json::from_value(site_cut["decision_view"].clone())?;
-                let owner = decision
-                    .recorded_owner()?
-                    .ok_or("refused site's acknowledged lifecycle state")?;
-                assert!(owner.records().all(|record| record.state.is_terminal()));
-            }
-        }
+        let (site_cut, site) = wait_site(&policy, "site cut for refused source", |grid| {
+            grid_for_motion(grid, &refused, "pga")
+        })
+        .await?;
+        assert!(site["score"]["value"].is_null());
+        assert!(site["score"]["unavailable"].is_string());
+        assert!(site["valid_until_monotonic"].is_null());
+        assert_eq!(site["warning_capability"], false);
+        let decision: DecisionView = serde_json::from_value(site_cut["decision_view"].clone())?;
+        let owner = decision
+            .recorded_owner()?
+            .ok_or("refused site's acknowledged lifecycle state")?;
+        assert!(owner.records().all(|record| record.state.is_terminal()));
         stop.send_replace(true);
         Ok::<_, Box<dyn Error>>((earlier, refused))
     };
@@ -308,6 +284,34 @@ async fn complete_regional_triplet_refuses_only_the_admitted_unsupported_respons
         "closed"
     );
 
+    let grid_rows = journal_rows(
+        &grid_journal,
+        &result["verified_direct_motion"]["journal"],
+        Some(8 * 1024 * 1024),
+    )?;
+    let refusal_hash = payload_sha256(&refused["payload"])?;
+    for measure in ["pga", "pgv"] {
+        let grid = grid_rows
+            .iter()
+            .flat_map(products)
+            .find(|grid| {
+                grid["product_kind"] == "ground_motion_grid"
+                    && grid["lifecycle"] == "active"
+                    && grid_for_motion(&grid["payload"], &refused, measure)
+            })
+            .ok_or("sealed grid for the refused station revision")?;
+        let payload = &grid["payload"];
+        let cells = payload["cells"].as_array().ok_or("direct cells")?;
+        assert!(!cells.is_empty() && cells.iter().all(|cell| cell["value_si"].is_null()));
+        let inputs = payload["inputs"].as_array().ok_or("direct inputs")?;
+        assert_eq!(
+            inputs.len(),
+            1,
+            "superseded station is still an input: {inputs:?}"
+        );
+        assert_eq!(inputs[0]["motion"]["inputs"], json!([]));
+        assert_eq!(inputs[0]["payload_sha256"], refusal_hash);
+    }
     let captured = FilesystemCaptureStorage::open_existing(run.join("raw"))?;
     let mut verified = verify_capture_directory(&captured)?;
     verified.sort_by_key(|capture| capture.record().metadata().identity().sequence().get());
