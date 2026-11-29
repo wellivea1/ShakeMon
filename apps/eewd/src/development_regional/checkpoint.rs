@@ -527,15 +527,6 @@ impl Writer {
         );
         let bytes = serde_json::to_vec(&snapshot)?;
         ensure!(bytes.len() <= MAX_RESULT_BYTES, "checkpoint byte bound");
-        // Compare the existing working file before replacing it. Frozen captures,
-        // finalized results and journal bytes never use this mutable path.
-        match &self.previous {
-            Some(previous) => ensure!(
-                hash(&super::read_bounded(&self.path, MAX_RESULT_BYTES)?) == *previous,
-                "checkpoint changed outside its owner"
-            ),
-            None => ensure!(!self.path.try_exists()?, "checkpoint already exists"),
-        }
         let parent = self.path.parent().context("checkpoint parent")?;
         if let Some(minimum_remaining) = minimum_remaining {
             ensure!(
@@ -547,9 +538,10 @@ impl Writer {
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
-        if self.previous.is_some() {
-            temporary.persist(&self.path)?;
+        if let Some(previous) = &self.previous {
+            replace_checkpoint(temporary, &self.path, previous)?;
         } else {
+            ensure!(!self.path.try_exists()?, "checkpoint already exists");
             temporary.persist_noclobber(&self.path)?;
         }
         self.previous = Some(hash(&bytes));
@@ -559,12 +551,68 @@ impl Writer {
     }
 }
 
+fn replace_checkpoint(
+    mut temporary: tempfile::NamedTempFile,
+    path: &Path,
+    previous: &str,
+) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        ensure!(
+            hash(&super::read_bounded(path, MAX_RESULT_BYTES)?) == previous,
+            "checkpoint changed outside its owner"
+        );
+        match temporary.persist(path) {
+            Ok(_) => return Ok(()),
+            // Windows may reject even a delete-sharing reader during atomic replacement.
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.error.raw_os_error(), Some(5 | 32))
+                    && Instant::now() < deadline =>
+            {
+                temporary = error.file;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error).context("replace the current regional checkpoint"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use eew_capture::FilesystemCaptureStorage;
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_can_advance_while_a_windows_reader_closes_the_previous_cut() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("checkpoint.json");
+        let mut writer = Writer::new(path.clone(), json!({}), 1);
+        writer.observe(&json!({"checkpoint_station":{"network":"XF","station":"A"}}))?;
+        let prefix = || Prefix {
+            bytes_written: 1,
+            lines_written: 1,
+            sha256: "0".repeat(64),
+        };
+        writer.publish(prefix())?;
+        let reader = File::open(&path)?;
+        let close = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(reader);
+        });
+
+        let result = writer.publish(prefix());
+        close.join().expect("checkpoint reader panicked");
+        result?;
+        let updated: Value = serde_json::from_reader(File::open(path)?)?;
+        assert_eq!(updated["sequence"], 2);
+        Ok(())
+    }
 
     #[test]
     fn timed_out_storage_work_keeps_its_lease_without_blocking_runtime_shutdown() -> Result<()> {
