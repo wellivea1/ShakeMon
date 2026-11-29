@@ -4309,6 +4309,7 @@ mod tests {
         assert!(
             shown.contains("Displayed source intensity") && shown.contains("Prediction parent")
         );
+        assert!(shown.contains("Cell-centre MMI"), "{shown}");
         assert!(shown.contains(&format!("{estimate:.3} MMI")));
 
         clock.replay_position_ns = Some(10_000_000_000);

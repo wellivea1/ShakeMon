@@ -588,7 +588,7 @@ pub(crate) fn inspect_native_field(
                 if prediction_current(&f.input_prediction, clock, live) {
                     field(
                         ui,
-                        "MMI",
+                        "Cell-centre MMI",
                         &cell.estimate.as_ref().map_or_else(
                             || format!("Unavailable: {:?}", cell.unavailable_reason),
                             |p| format!("{:.3} MMI ({:?})", p.value, p.basis),
