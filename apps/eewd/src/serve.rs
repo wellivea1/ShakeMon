@@ -353,6 +353,8 @@ pub(crate) async fn run_regional_station_view(
         clock.clone(),
     )?;
     let (request, ready) = eewd::development_regional::StationViewRequest::new(station);
+    let history = eew_backend::waveform::LiveWaveformHistory::default();
+    let request = request.with_waveforms(history.clone());
     let (stop, stopped) = tokio::sync::watch::channel(false);
     admission.station_view = Some(request);
     let mut capture = tokio::spawn(async move {
@@ -368,7 +370,7 @@ pub(crate) async fn run_regional_station_view(
     let outcome =
         match startup {
             Ok(Some(receiver)) => async {
-                service.attach_development_live_station(receiver)?;
+                service.attach_development_live_station_with_waveforms(receiver, history)?;
                 let (execution, mut owner) = ExecutionHandle::spawn(service);
                 let mut owner_finished = false;
                 let outcome = tokio::select! {

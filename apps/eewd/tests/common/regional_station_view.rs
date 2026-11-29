@@ -2,11 +2,17 @@
 
 use super::*;
 use eew_backend::{
-    BackendService, ClockQuality, FeedHealth, LatencyBasis, LinkState,
+    BackendService, ClockQuality, CommandOutcome, FeedHealth, LatencyBasis, LinkState, Reduction,
+    Representation, ViewportRequest, WaveformViewport,
     live_station::view::{Channel, Health, SCHEMA, View},
+    waveform::LiveWaveformHistory,
 };
 use eew_core::Clock;
-use eew_protocol::{BackendMode, Limits, ProductKind, ProtocolTimestamp};
+use eew_protocol::{
+    BackendMode, COMMAND_SCHEMA, Command, CommandArguments, CommandStatus, CommandType, Limits,
+    LineageKind, LineageReference, OpaqueId, PROTOCOL_VERSION, ProductKind, ProtocolTimestamp,
+    Sha256Hex, WaveformRepresentation, WaveformViewportRequest,
+};
 use tokio::sync::oneshot;
 
 async fn wait_for_view(
@@ -35,6 +41,7 @@ async fn two_sessions(
     mut stopped: watch::Receiver<bool>,
     successor: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<(), PeerError> {
+    let offset = if station == STATIONS[0] { 0 } else { 20 };
     let (mut first, _) = listener.accept().await?;
     let commands = negotiate(&mut first).await?;
     assert!(
@@ -43,7 +50,7 @@ async fn two_sessions(
             .any(|command| command.starts_with(&format!("STATION XF_{station}")))
     );
     first
-        .write_all(&frame(station, "HHZ", 0, 1, 0).map_err(|error| error.to_string())?)
+        .write_all(&frame(station, "HHZ", 0, 1, offset).map_err(|error| error.to_string())?)
         .await?;
     drop_first.await?;
     drop(first);
@@ -57,7 +64,7 @@ async fn two_sessions(
         successor.notify_one();
     }
     send_successor.await?;
-    next.write_all(&frame(station, "HHZ", 1, 2, 0).map_err(|error| error.to_string())?)
+    next.write_all(&frame(station, "HHZ", 1, 2, offset + 10).map_err(|error| error.to_string())?)
         .await?;
     stopped.wait_for(|stopped| *stopped).await?;
     Ok(())
@@ -86,6 +93,7 @@ fn snapshot(service: &mut BackendService) -> Result<(Health, FeedHealth), Box<dy
 fn backend(
     clock: Arc<SystemClock>,
     receiver: watch::Receiver<Arc<View>>,
+    history: LiveWaveformHistory,
 ) -> Result<BackendService, Box<dyn Error>> {
     let mut service = BackendService::new_with_publication_clock(
         "fixture.regional-view",
@@ -102,15 +110,18 @@ fn backend(
         },
         clock,
     )?;
-    service.attach_development_live_station(receiver)?;
+    service.attach_development_live_station_with_waveforms(receiver, history)?;
     Ok(service)
 }
 
-fn check_original_receipts(root: &Path, channels: [&Channel; 2]) -> Result<(), Box<dyn Error>> {
+fn check_original_receipts(
+    root: &Path,
+    observations: [(&Channel, &PublishedViewport); 2],
+) -> Result<(), Box<dyn Error>> {
     let storage = FilesystemCaptureStorage::new(root.join("runs/a/raw"))?;
     let captures = verify_capture_directory(&storage)?;
-    assert_eq!(captures.len(), channels.len());
-    for channel in channels {
+    assert_eq!(captures.len(), observations.len());
+    for (channel, published) in observations {
         let capture = captures
             .iter()
             .find(|capture| capture.receipt().record_id == channel.capture_record_id)
@@ -123,8 +134,156 @@ fn check_original_receipts(root: &Path, channels: [&Channel; 2]) -> Result<(), B
         );
         assert_eq!(metadata.arrival_monotonic(), channel.receipt_monotonic);
         assert_eq!(metadata.arrival_utc(), channel.receipt_utc);
+        let [lineage] = published.lineage.as_slice() else {
+            return Err("one authored interval needs one verified capture lineage".into());
+        };
+        assert_eq!(lineage.kind, LineageKind::CaptureSegment);
+        assert_eq!(lineage.id.as_str(), capture.receipt().record_id);
+        assert_eq!(
+            lineage.sha256,
+            Some(Sha256Hex::parse(&capture.receipt().chunk_id)?)
+        );
+        let record = decode_original(capture.record().payload())?;
+        let eew_ingest::MiniSeedSamples::Integer(counts) = record.samples() else {
+            return Err("expected original authored integer counts".into());
+        };
+        let originals: Vec<_> = counts.iter().copied().map(f64::from).collect();
+        let viewport = &published.viewport;
+        let first_sample = record.start_time_utc().unix_nanos();
+        let next_sample = record.expected_next_sample_time_utc().unix_nanos();
+        let period = (next_sample - first_sample) / i64::try_from(counts.len())?;
+        assert_eq!(viewport.canonical_source, channel.canonical_source);
+        assert_eq!(viewport.samples, originals);
+        assert_eq!(viewport.returned_start_unix_nanos, first_sample);
+        assert_eq!(viewport.requested_end_exclusive_unix_nanos, next_sample);
+        // The returned interval includes the last sample instant.
+        assert_eq!(
+            viewport.returned_end_exclusive_unix_nanos,
+            next_sample - period + 1
+        );
+        assert_eq!(viewport.reduction, Reduction::ExactSamples);
+        assert_eq!(viewport.units.as_deref(), Some("counts"));
+        assert!(viewport.gaps.is_empty());
     }
     Ok(())
+}
+
+fn decode_original(payload: &[u8]) -> Result<eew_ingest::AdmittedMiniSeedRecord, Box<dyn Error>> {
+    let frame = eew_ingest::parse_exact_frame(
+        eew_ingest::SeedLinkProtocol::V4,
+        payload,
+        eew_ingest::FrameLimits::default(),
+    )?;
+    Ok(eew_ingest::admit_miniseed(
+        frame.payload(),
+        eew_ingest::MiniSeedLimits::default(),
+    )?)
+}
+
+fn check_unselected_capture(
+    root: &Path,
+    service: &mut BackendService,
+) -> Result<(), Box<dyn Error>> {
+    let storage = FilesystemCaptureStorage::new(root.join("runs/b/raw"))?;
+    let captures = verify_capture_directory(&storage)?;
+    let capture = captures.first().ok_or("expected an unrelated original")?;
+    let original = decode_original(capture.record().payload())?;
+    assert_eq!(original.source().station(), STATIONS[1]);
+    let other = ViewportRequest {
+        canonical_source: original.source().source().canonical().to_owned(),
+        representation: Representation::RawCounts,
+        start_utc: original.start_time_utc(),
+        end_exclusive_utc: original.expected_next_sample_time_utc(),
+        maximum_points: 256,
+    };
+    let refused = viewport_command(service, other, "other")?;
+    assert_eq!(refused.result.status, CommandStatus::Rejected);
+    assert!(
+        refused
+            .result
+            .error
+            .is_some_and(|error| error.message.contains("does not carry"))
+    );
+    Ok(())
+}
+
+fn viewport_command(
+    service: &mut BackendService,
+    request: ViewportRequest,
+    label: &str,
+) -> Result<CommandOutcome, Box<dyn Error>> {
+    let snapshot = service.snapshot();
+    Ok(service.handle(&Command {
+        schema_version: COMMAND_SCHEMA.to_owned(),
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        message_id: OpaqueId::new("message_id", format!("message.fixture.{label}"))?,
+        command_id: OpaqueId::new("command_id", format!("command.fixture.{label}"))?,
+        generated_utc: snapshot.generated_utc,
+        client_instance_id: OpaqueId::new("client_instance_id", "console.fixture")?,
+        expected_service_instance_id: snapshot.service_instance_id,
+        expected_stream_epoch: snapshot.stream_epoch,
+        command_type: CommandType::RequestWaveformViewport,
+        arguments: CommandArguments {
+            viewport: Some(WaveformViewportRequest {
+                request_id: OpaqueId::new("request_id", format!("request.fixture.{label}"))?,
+                canonical_source: request.canonical_source,
+                representation: WaveformRepresentation::RawCounts,
+                start_utc: ProtocolTimestamp::from_utc(request.start_utc),
+                end_utc: ProtocolTimestamp::from_utc(request.end_exclusive_utc),
+                maximum_points: request.maximum_points,
+            }),
+            ..CommandArguments::default()
+        },
+    })?)
+}
+
+#[derive(Debug, PartialEq)]
+struct PublishedViewport {
+    viewport: WaveformViewport,
+    lineage: Vec<LineageReference>,
+}
+
+fn request_viewport(
+    service: &mut BackendService,
+    channel: &Channel,
+    label: &str,
+) -> Result<PublishedViewport, Box<dyn Error>> {
+    let outcome = viewport_command(service, viewport_for(channel), label)?;
+    assert_eq!(
+        outcome.result.status,
+        CommandStatus::Completed,
+        "{:?}",
+        outcome.result.error
+    );
+    let is_viewport = |product: &eew_protocol::ProductEnvelope| {
+        product.product_kind == ProductKind::WaveformViewport
+    };
+    let product = outcome
+        .snapshot
+        .and_then(|snapshot| snapshot.products.into_iter().find(is_viewport))
+        .or_else(|| {
+            outcome
+                .delta?
+                .changes
+                .into_iter()
+                .map(|change| change.product)
+                .find(is_viewport)
+        })
+        .ok_or("viewport command did not answer with a raw-count product")?;
+    Ok(PublishedViewport {
+        viewport: serde_json::from_value(product.payload)?,
+        lineage: product.lineage,
+    })
+}
+
+fn viewport_for(channel: &Channel) -> ViewportRequest {
+    ViewportRequest {
+        canonical_source: channel.canonical_source.clone(),
+        representation: Representation::RawCounts,
+        start_utc: channel.sample_start_utc,
+        end_exclusive_utc: channel.sample_end_utc,
+        maximum_points: 256,
+    }
 }
 
 #[tokio::test]
@@ -166,6 +325,8 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
     let (request, ready) = eewd::development_regional::StationViewRequest::new(
         eew_ingest::SeedLinkStationKey::new("XF", STATIONS[0])?,
     );
+    let history = LiveWaveformHistory::default();
+    let request = request.with_waveforms(history.clone());
     let context = ConfigValidationContext::new(None, root.path().to_owned());
     let run_producer = producer()?;
     let run_clock = clock.clone();
@@ -185,7 +346,13 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
         .await
     });
     let mut receiver = tokio::time::timeout(std::time::Duration::from_secs(8), ready).await??;
-    let mut service = backend(clock, receiver.clone())?;
+    let mut service = backend(clock, receiver.clone(), history)?;
+    assert!(
+        service
+            .capabilities()
+            .commands
+            .contains(&CommandType::RequestWaveformViewport)
+    );
     wait_for_view(&mut receiver, |view| !view.health.channels.is_empty()).await?;
     let (first_health, first_feed) = snapshot(&mut service)?;
     assert_eq!(first_health.configured_sources.len(), 3);
@@ -205,6 +372,7 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
         Some(ProtocolTimestamp::from_utc(first.sample_end_utc).render()?)
     );
     assert!(first.receipt_monotonic <= first_health.observed.monotonic);
+    let first_trace = request_viewport(&mut service, first, "initial")?;
 
     drop_b
         .send(())
@@ -215,7 +383,6 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
     assert_eq!(unaffected.known_loss_events, 0);
     assert_eq!(unaffected.channels, first_health.channels);
     assert_eq!(still_active.stations.delivering, 1);
-
     drop_a.send(()).map_err(|()| "selected first peer closed")?;
     wait_for_view(&mut receiver, |view| {
         view.health.known_loss_events == 1
@@ -230,6 +397,10 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
     assert_eq!(waiting.stations.delivering, 0);
     assert_eq!(waiting.newest_data_utc, first_feed.newest_data_utc);
     assert_eq!(reconnected.channels, first_health.channels);
+    assert_eq!(
+        request_viewport(&mut service, first, "retained")?,
+        first_trace
+    );
     send_a.send(()).map_err(|()| "selected successor closed")?;
     wait_for_view(&mut receiver, |view| {
         view.health.channels[0].transport_session != first.transport_session
@@ -247,6 +418,8 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
         active.channels[0].capture_record_id,
         first.capture_record_id
     );
+    let latest_trace = request_viewport(&mut service, &active.channels[0], "fresh")?;
+    assert_ne!(latest_trace.viewport.samples, first_trace.viewport.samples);
 
     stop.send_replace(true);
     let result = run.await??;
@@ -258,6 +431,10 @@ async fn localhost_regional_station_view_uses_only_its_selected_transport_and_re
     assert_eq!(final_health.channels, active.channels);
     assert_eq!(final_feed.link_state, LinkState::Lost);
     assert_eq!(final_feed.stations.delivering, 0);
-    check_original_receipts(root.path(), [first, &active.channels[0]])?;
+    check_original_receipts(
+        root.path(),
+        [(first, &first_trace), (&active.channels[0], &latest_trace)],
+    )?;
+    check_unselected_capture(root.path(), &mut service)?;
     Ok(())
 }

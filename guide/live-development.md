@@ -47,6 +47,11 @@ waits for a fresh receipt from the negotiated session. The last admitted
 receipt stays available for inspection. Events on other regional connections
 remain in the regional journal.
 
+The local service can answer raw-count viewport requests for the selected
+station. Its bounded in-memory history retains admitted integer samples on
+their original sample clock. The Station processing panel reports current
+delivery independently of retained waveform coverage.
+
 ## Configure and run a finite capture
 
 Schema 4 provides explicit bounded development capture through the existing

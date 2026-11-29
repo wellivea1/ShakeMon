@@ -9,6 +9,7 @@ use eew_backend::{
         Summary,
         view::{Channel, Health, InputMode, SCHEMA, View},
     },
+    waveform::LiveWaveformHistory,
 };
 use eew_core::{Clock, ClockReading, NormalizedWaveformRecord, SeedLinkCaptureEvent};
 use eew_ingest::{SeedLinkProtocol, SeedLinkSessionConfig, SeedLinkStationKey};
@@ -19,13 +20,28 @@ type Receiver = watch::Receiver<Arc<View>>;
 pub struct StationViewRequest {
     pub(super) station: SeedLinkStationKey,
     ready: oneshot::Sender<Receiver>,
+    waveforms: Option<LiveWaveformHistory>,
 }
 
 impl StationViewRequest {
     /// Prepare one subscription to the existing regional station owner.
     pub fn new(station: SeedLinkStationKey) -> (Self, oneshot::Receiver<Receiver>) {
         let (ready, receiver) = oneshot::channel();
-        (Self { station, ready }, receiver)
+        (
+            Self {
+                station,
+                ready,
+                waveforms: None,
+            },
+            receiver,
+        )
+    }
+
+    /// Retain the same station's admitted original counts for local viewports.
+    #[must_use]
+    pub fn with_waveforms(mut self, history: LiveWaveformHistory) -> Self {
+        self.waveforms = Some(history);
+        self
     }
 
     pub(super) fn attach(
@@ -98,16 +114,22 @@ impl StationViewRequest {
         self.ready
             .send(receiver)
             .map_err(|_| anyhow::anyhow!("regional station view receiver is unavailable"))?;
-        Ok(Publisher(sender))
+        Ok(Publisher {
+            views: sender,
+            waveforms: self.waveforms,
+        })
     }
 }
 
 #[derive(Clone)]
-pub(super) struct Publisher(watch::Sender<Arc<View>>);
+pub(super) struct Publisher {
+    views: watch::Sender<Arc<View>>,
+    waveforms: Option<LiveWaveformHistory>,
+}
 
 impl Publisher {
     fn update(&self, observed: ClockReading, change: impl FnOnce(&mut View) -> bool) {
-        self.0.send_if_modified(|previous| {
+        self.views.send_if_modified(|previous| {
             if previous.health.finished {
                 return false;
             }
@@ -177,6 +199,20 @@ impl Publisher {
         finished: bool,
         observed: ClockReading,
     ) {
+        let witness = record.and_then(|record| {
+            let channel = Channel::from_record(record);
+            self.views
+                .borrow()
+                .health
+                .configured_sources
+                .contains(&channel.canonical_source)
+                .then_some((record, channel))
+        });
+        if let (Some((record, _)), Some(history)) = (&witness, &self.waveforms)
+            && let Err(reason) = history.retain(record)
+        {
+            tracing::debug!(%reason, "regional station waveform retention refused");
+        }
         self.update(observed, |view| {
             let category = if finished && !failure {
                 view.health.failure_category.clone()
@@ -191,22 +227,15 @@ impl Publisher {
                 view.health.processing = processing.clone();
                 changed = true;
             }
-            if let Some(record) = record {
-                let channel = Channel::from_record(record);
-                if view
-                    .health
-                    .configured_sources
-                    .contains(&channel.canonical_source)
+            if let Some((_, channel)) = witness {
+                let channels = &mut view.health.channels;
+                match channels
+                    .binary_search_by(|old| old.canonical_source.cmp(&channel.canonical_source))
                 {
-                    let channels = &mut view.health.channels;
-                    match channels
-                        .binary_search_by(|old| old.canonical_source.cmp(&channel.canonical_source))
-                    {
-                        Ok(index) => channels[index] = channel,
-                        Err(index) => channels.insert(index, channel),
-                    }
-                    changed = true;
+                    Ok(index) => channels[index] = channel,
+                    Err(index) => channels.insert(index, channel),
                 }
+                changed = true;
             }
             if finished {
                 view.health.finished = true;
