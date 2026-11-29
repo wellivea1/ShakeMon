@@ -1032,7 +1032,7 @@ impl Console {
             &self.backend,
             &self.projected,
             &self.presentations,
-            self.site_ui.selected_site_id(),
+            self.site_ui.watch_site_id(&self.projected, &self.backend),
             shareable,
             self.requests
                 .session_failure()

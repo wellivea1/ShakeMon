@@ -18,6 +18,8 @@ use super::HostObservedPolicy;
 
 pub const SCHEMA: &str = "eew.backend-decision.current-site/1";
 pub const PRODUCT_ID: &str = "site-policy.current";
+/// The opaque, persisted registry identity for the matching private policy target.
+pub const WATCH_REGISTRY_LINEAGE: &str = "site.registry.identity";
 const PENDING_CUTS: usize = 8;
 const HEARTBEAT_INTERVAL_NANOS: u64 = 250_000_000;
 pub const PUBLICATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);

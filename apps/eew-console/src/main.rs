@@ -756,6 +756,7 @@ impl Console {
             session.is_none() && requested_view.is_none(),
         );
         let home = setup.current();
+        let site_ui = site_ui::State::with_watch_preference(setup.watch_site_path());
         Self {
             client: client::BackendClient::connect(
                 endpoint,
@@ -809,7 +810,7 @@ impl Console {
             context_render_cache: ContextRenderCache::default(),
             context_render_error: None,
             map_interactions: map_interaction::Controller::default(),
-            site_ui: site_ui::State::default(),
+            site_ui,
             archive_inspector: archive_inspector::Inspector::default(),
         }
     }

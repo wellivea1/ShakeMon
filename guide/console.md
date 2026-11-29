@@ -60,6 +60,8 @@ In **Sites**, **Arrivals** shows the available conditional P and S references. *
 
 In live shadow mode, **Policy** can show a current conditional source assessment for the matching site revision and configured profile. It displays the original evaluation time, retained checkpoint, and exact input revisions. A successful assessment shows its conditional exceedance score and original lease. The display expires when that lease or any of its four inputs expires. The score includes the source model's aleatory uncertainty. Total uncertainty is unknown.
 
+In a live-shadow session with a configured observed-motion policy, select its locally saved site in **Sites**, then choose **Remember for Personal Watch**. On restart the current service must match the saved registry, site revision and policy before Watch uses that choice. The card still needs current decision evidence. Use **Forget Personal Watch site** to clear the preference. For a legacy registry, the first explicit site save in this version establishes the registry identity used by this control.
+
 ## Use replay controls
 
 In an expanded replay workspace, use the bottom controls to play, pause, step or seek. Publications appear at their recorded or declared availability times. **Last observed** identifies a held replay position when its running clock goes stale. Live shadow uses the station and service clocks. **F1** lists current shortcuts and **F11** toggles fullscreen. [Playback and seeking](historical-replay.md#playback-and-seeking)

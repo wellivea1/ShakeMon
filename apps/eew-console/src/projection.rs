@@ -191,7 +191,7 @@ pub struct Projected {
     picks: Vec<StationProduct<PhasePick>>,
     lifecycle_views: Vec<LifecycleProjection>,
     decision_views: Vec<DecisionProjection>,
-    current_site_decision: Option<eew_backend::site::policy::current::CurrentSiteDecision>,
+    current_site_decision: Option<decision::CurrentSiteProjection>,
     source_inspection: Option<site_policy::SourceInspection>,
     sites: Vec<SiteProduct<MonitoredSite>>,
     site_impacts: Vec<SiteProduct<SiteImpactUnavailable>>,
@@ -532,7 +532,19 @@ impl Projected {
     pub(crate) fn current_site_decision(
         &self,
     ) -> Option<&eew_backend::site::policy::current::CurrentSiteDecision> {
-        self.current_site_decision.as_ref()
+        self.current_site_decision
+            .as_ref()
+            .map(|current| &current.view)
+    }
+
+    pub(crate) fn current_watch_policy(
+        &self,
+    ) -> Option<(
+        &eew_backend::site::policy::current::CurrentSiteDecision,
+        eew_protocol::Sha256Hex,
+    )> {
+        let current = self.current_site_decision.as_ref()?;
+        Some((&current.view, current.registry?))
     }
 
     pub(crate) fn is_live_shadow(&self) -> bool {

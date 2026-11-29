@@ -1,7 +1,8 @@
 use eew_core::ClockReading;
 use eew_domain::MonotonicTimestamp;
 use eew_protocol::{
-    Lifecycle, PRODUCT_ENVELOPE_SCHEMA, ProductEnvelope, ProductKind, ProtocolTimestamp, Revision,
+    Lifecycle, LineageKind, LineageReference, PRODUCT_ENVELOPE_SCHEMA, ProductEnvelope,
+    ProductKind, ProtocolTimestamp, Revision, SitePersistencePolicy,
 };
 
 use super::{BackendError, BackendService, Change, Delta, ProductStore, identity, invalid};
@@ -9,7 +10,8 @@ use crate::{
     live_station::nowcast::RegionalNowcastReceiver,
     site::policy::current::{
         CurrentSiteDecision, CurrentSiteDecisionStatus as Status, DirectMotionParent, PRODUCT_ID,
-        RegionalDecisionReceiver, SCHEMA, UnavailableReason as Reason, below_issue_threshold,
+        RegionalDecisionReceiver, SCHEMA, UnavailableReason as Reason, WATCH_REGISTRY_LINEAGE,
+        below_issue_threshold,
     },
 };
 
@@ -171,9 +173,21 @@ impl BackendService {
             protective_action_capability: false,
         })
         .map_err(|error| invalid(&error.to_string()))?;
+        let lineage = if matches_site
+            && owner.site.persistence == SitePersistencePolicy::LocalFile
+            && let Some(registry) = self.sites.registry_identity()
+        {
+            vec![LineageReference {
+                kind: LineageKind::Configuration,
+                id: identity(WATCH_REGISTRY_LINEAGE)?,
+                sha256: Some(registry),
+            }]
+        } else {
+            Vec::new()
+        };
         let id = identity(PRODUCT_ID)?;
         let previous = store.get(&id);
-        if previous.is_some_and(|p| p.payload == payload) {
+        if previous.is_some_and(|p| p.payload == payload && p.lineage == lineage) {
             return Ok((None, timed));
         }
         let at = ProtocolTimestamp::from_utc(now.utc.utc());
@@ -190,7 +204,7 @@ impl BackendService {
             effective_utc: at,
             expiry_utc: None,
             producer: self.producer.clone(),
-            lineage: Vec::new(),
+            lineage,
             status_reason: None,
             canonical_content: None,
             payload,

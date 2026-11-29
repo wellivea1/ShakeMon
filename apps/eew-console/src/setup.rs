@@ -2,7 +2,7 @@
 use crate::{View, brand, operator, theme};
 use eew_viz::tokens::neutral;
 use egui::{Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -274,6 +274,12 @@ impl Setup {
     pub(super) fn current(&self) -> StartupLayout {
         self.current
     }
+
+    pub(super) fn watch_site_path(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .map(|path| path.with_file_name("watch-site.json"))
+    }
     pub(super) fn is_open(&self) -> bool {
         self.draft.is_some()
     }
@@ -314,7 +320,7 @@ impl Setup {
                         "User settings directory unavailable",
                     )
                 })
-                .and_then(|p| save_layout(p, layout));
+                .and_then(|p| save_preference(p, &layout));
             if let Err(error) = result {
                 if let Some(d) = &mut self.draft {
                     d.error = Some(format!("Could not save the startup layout. {error}"));
@@ -440,26 +446,31 @@ fn preference_path() -> Option<PathBuf> {
 }
 
 fn load_layout(path: &Path) -> io::Result<StartupLayout> {
+    load_preference(path)
+}
+
+pub(crate) fn load_preference<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     let mut bytes = Vec::new();
     fs::File::open(path)?.take(8193).read_to_end(&mut bytes)?;
     if bytes.len() > 8192 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Invalid layout length",
+            "Invalid preference length",
         ));
     }
     serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn save_layout(path: &Path, layout: StartupLayout) -> io::Result<()> {
+pub(crate) fn save_preference(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid layout path"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid preference path"))?;
     fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(tmp.as_file_mut(), &layout)?;
+    serde_json::to_writer_pretty(tmp.as_file_mut(), value)?;
     tmp.write_all(b"\n")?;
     tmp.flush()?;
+    tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }

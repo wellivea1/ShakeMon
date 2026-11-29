@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use eew_domain::ContentHash;
 use eew_products::{
     CLAIM_BOUNDARY,
     site::{
@@ -23,9 +24,11 @@ use eew_protocol::{
     DeleteMonitoredSite, Lifecycle, LineageKind, LineageReference, MONITORED_SITE_STATE_SCHEMA,
     MonitoredSite, MonitoredSiteDraft, OpaqueId, Operation, PRODUCT_ENVELOPE_SCHEMA,
     ProducerIdentity, ProductEnvelope, ProductKind, ProtocolTimestamp, ReplaceMonitoredSite,
-    Revision, SitePersistencePolicy,
+    Revision, Sha256Hex, SitePersistencePolicy,
 };
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::identity;
 
@@ -34,7 +37,7 @@ pub(crate) mod motion;
 pub mod policy;
 pub mod review;
 
-/// Versioned mutable local-file format. It is configuration, not evidence.
+/// Legacy mutable local-file format retained by the current registry reader.
 pub const SITE_REGISTRY_SCHEMA: &str = "eew.monitored-site-registry/1";
 /// Hard ceiling checked before a registry file is allocated or decoded.
 pub const MAX_SITE_REGISTRY_BYTES: u64 = 1_048_576;
@@ -95,6 +98,7 @@ pub enum SiteRegistryError {
 pub struct SiteRegistry {
     maximum_sites: u32,
     next_site_number: u64,
+    registry_identity: Option<Sha256Hex>,
     sites: BTreeMap<OpaqueId, MonitoredSite>,
     persistence_path: Option<PathBuf>,
     recovery_required: bool,
@@ -103,11 +107,19 @@ pub struct SiteRegistry {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredSiteRegistry {
-    schema_version: String,
-    next_site_number: u64,
-    sites: Vec<MonitoredSite>,
+#[serde(tag = "schema_version", deny_unknown_fields)]
+enum StoredSiteRegistry {
+    #[serde(rename = "eew.monitored-site-registry/1")]
+    Legacy {
+        next_site_number: u64,
+        sites: Vec<MonitoredSite>,
+    },
+    #[serde(rename = "eew.monitored-site-registry/2")]
+    Identified {
+        registry_identity: Sha256Hex,
+        next_site_number: u64,
+        sites: Vec<MonitoredSite>,
+    },
 }
 
 impl SiteRegistry {
@@ -129,6 +141,7 @@ impl SiteRegistry {
         Ok(Self {
             maximum_sites,
             next_site_number: FIRST_SITE_NUMBER,
+            registry_identity: None,
             sites: BTreeMap::new(),
             persistence_path: None,
             recovery_required: false,
@@ -184,6 +197,11 @@ impl SiteRegistry {
     #[must_use]
     pub const fn persistence_configured(&self) -> bool {
         self.persistence_path.is_some()
+    }
+
+    #[must_use]
+    pub(crate) const fn registry_identity(&self) -> Option<Sha256Hex> {
+        self.registry_identity
     }
 
     #[must_use]
@@ -389,6 +407,7 @@ impl SiteRegistry {
     pub(crate) fn same_configuration(&self, other: &Self) -> bool {
         self.maximum_sites == other.maximum_sites
             && self.next_site_number == other.next_site_number
+            && self.registry_identity == other.registry_identity
             && self.sites == other.sites
             && self.persistence_path == other.persistence_path
     }
@@ -403,17 +422,30 @@ impl SiteRegistry {
     }
 
     fn admit_stored(&mut self, stored: StoredSiteRegistry) -> Result<(), SiteRegistryError> {
-        if stored.schema_version != SITE_REGISTRY_SCHEMA {
+        let (next_site_number, entries, registry_identity) = match stored {
+            StoredSiteRegistry::Legacy {
+                next_site_number,
+                sites,
+            } => (next_site_number, sites, None),
+            StoredSiteRegistry::Identified {
+                registry_identity,
+                next_site_number,
+                sites,
+            } => (next_site_number, sites, Some(registry_identity)),
+        };
+        if registry_identity
+            .is_some_and(|pin| pin.content_hash() == ContentHash::from_bytes([0; 32]))
+        {
             return Err(SiteRegistryError::InvalidStoredRegistry {
-                reason: format!("unsupported schema {}", stored.schema_version),
+                reason: "registry identity cannot be zero".to_owned(),
             });
         }
-        if stored.next_site_number < FIRST_SITE_NUMBER {
+        if next_site_number < FIRST_SITE_NUMBER {
             return Err(SiteRegistryError::InvalidStoredRegistry {
                 reason: "next_site_number must be positive".to_owned(),
             });
         }
-        if stored.sites.len()
+        if entries.len()
             > usize::try_from(self.maximum_sites).map_err(|_| {
                 SiteRegistryError::CapacityExhausted {
                     maximum: self.maximum_sites,
@@ -427,7 +459,7 @@ impl SiteRegistry {
         let mut identities = BTreeSet::new();
         let mut sites = BTreeMap::new();
         let mut largest_number = 0_u64;
-        for site in stored.sites {
+        for site in entries {
             site.validate_current_persisted()?;
             if site.persistence != SitePersistencePolicy::LocalFile {
                 return Err(SiteRegistryError::InvalidStoredRegistry {
@@ -447,12 +479,13 @@ impl SiteRegistry {
             largest_number = largest_number.max(number);
             sites.insert(site.site_id.clone(), site);
         }
-        if stored.next_site_number <= largest_number {
+        if next_site_number <= largest_number {
             return Err(SiteRegistryError::InvalidStoredRegistry {
                 reason: "next_site_number would reuse an allocated identity".to_owned(),
             });
         }
-        self.next_site_number = stored.next_site_number;
+        self.next_site_number = next_site_number;
+        self.registry_identity = registry_identity;
         self.sites = sites;
         Ok(())
     }
@@ -465,8 +498,21 @@ impl SiteRegistry {
         if path.exists() {
             refuse_symlink(path)?;
         }
-        let stored = StoredSiteRegistry {
-            schema_version: SITE_REGISTRY_SCHEMA.to_owned(),
+        let registry_identity = match self.registry_identity {
+            Some(identity) => identity,
+            None => {
+                let mut nonce = [0; 32];
+                SystemRandom::new()
+                    .fill(&mut nonce)
+                    .map_err(|_| SiteRegistryError::Storage {
+                        operation: "creating registry identity",
+                        reason: "local randomness unavailable".to_owned(),
+                    })?;
+                Sha256Hex::from_content_hash(ContentHash::from_bytes(Sha256::digest(nonce).into()))
+            }
+        };
+        let stored = StoredSiteRegistry::Identified {
+            registry_identity,
             next_site_number: self.next_site_number,
             sites: self
                 .sites
@@ -522,6 +568,7 @@ impl SiteRegistry {
                 reason: "injected lost acknowledgement after actual replacement".to_owned(),
             });
         }
+        self.registry_identity = Some(registry_identity);
         Ok(())
     }
 }
@@ -840,6 +887,53 @@ mod tests {
     }
 
     #[test]
+    fn registry_identity_survives_restart_and_legacy_is_read_without_writing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let legacy = root.path().join("legacy-sites.json");
+        let replacement = root.path().join("other-sites.json");
+        let row = draft(SitePersistencePolicy::LocalFile);
+        let first = site_from_draft(
+            identity("site.local.00000000000000000001")?,
+            Revision::FIRST,
+            row.clone(),
+            at(1),
+            at(1),
+        );
+        let legacy_bytes = serde_json::to_vec(&StoredSiteRegistry::Legacy {
+            next_site_number: 2,
+            sites: vec![first.clone()],
+        })?;
+        fs::write(&legacy, &legacy_bytes)?;
+        let mut registry = SiteRegistry::load_local_file(&legacy, 4)?;
+        assert_eq!(registry.get(&first.site_id), Some(&first));
+        assert_eq!(registry.registry_identity(), None);
+        assert_eq!(fs::read(&legacy)?, legacy_bytes);
+
+        // An explicit registry save updates only its stored namespace and new
+        // row. The original policy target remains the same revision and body.
+        registry.create(row.clone(), at(2))?;
+        let pin = registry
+            .registry_identity()
+            .ok_or("durable registry identity")?;
+        let restarted = SiteRegistry::load_local_file(&legacy, 4)?;
+        assert_eq!(restarted.registry_identity(), Some(pin));
+        assert_eq!(restarted.get(&first.site_id), Some(&first));
+
+        let mut other = SiteRegistry::load_local_file(&replacement, 4)?;
+        assert_eq!(other.create(row, at(1))?, first);
+        let other_pin = other
+            .registry_identity()
+            .ok_or("independent registry identity")?;
+        assert_ne!(pin, other_pin);
+        assert_eq!(
+            SiteRegistry::load_local_file(&replacement, 4)?.registry_identity(),
+            Some(other_pin)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn deletion_removes_exact_configuration_from_disk() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("private-sites.json");
@@ -879,6 +973,7 @@ mod tests {
         let result = valid.create(draft(SitePersistencePolicy::LocalFile), at(1));
         assert!(matches!(result, Err(SiteRegistryError::Storage { .. })));
         assert!(valid.is_empty());
+        assert_eq!(valid.registry_identity(), None);
         // Consume the first error value so the test also checks its redacted
         // representation contains no private input.
         let rendered = registry.to_string();

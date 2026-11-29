@@ -271,14 +271,22 @@ async fn run_authored(
             policy["policy"]["profiles"][0]["levels"][0] =
                 json!({"ordinal": 1, "issue_score": issue, "retain_score": retain});
         }
-        fs::write(
-            &registry,
-            serde_json::to_vec(&json!({
-                "schema_version": eew_backend::site::SITE_REGISTRY_SCHEMA,
-                "next_site_number": 2,
-                "sites": [policy["site"]]
-            }))?,
-        )?;
+        if check == MonitorCheck::Quiet {
+            let configured: eew_protocol::MonitoredSite =
+                serde_json::from_value(policy["site"].clone())?;
+            let mut site_file = eew_backend::SiteRegistry::load_local_file(&registry, 16)?;
+            let saved = site_file.create(configured.as_draft(), configured.created_utc)?;
+            assert_eq!(saved, configured);
+        } else {
+            fs::write(
+                &registry,
+                serde_json::to_vec(&json!({
+                    "schema_version": eew_backend::site::SITE_REGISTRY_SCHEMA,
+                    "next_site_number": 2,
+                    "sites": [policy["site"]]
+                }))?,
+            )?;
+        }
         selection(root, "policy", &policy)?
     } else {
         policy_selection(root)?
@@ -790,10 +798,10 @@ async fn run_monitor(
         DEFAULT_MAX_FRAME_BYTES, read_frame,
         site::policy::current::{
             CurrentSiteDecision, CurrentSiteDecisionStatus as Status, DirectMotionParent,
-            PRODUCT_ID, SCHEMA,
+            PRODUCT_ID, SCHEMA, WATCH_REGISTRY_LINEAGE,
         },
     };
-    use eew_protocol::{ClientReducer, LogicalMessage};
+    use eew_protocol::{ClientReducer, LineageKind, LogicalMessage, Sha256Hex};
 
     #[cfg(windows)]
     let endpoint = format!(
@@ -829,6 +837,10 @@ async fn run_monitor(
     let mut reducer = ClientReducer::new(initial.capabilities.limits);
     reducer.apply_snapshot(&initial)?;
     let root = registry.parent().ok_or("private test directory")?;
+    let registry_file: Value = serde_json::from_slice(&fs::read(registry)?)?;
+    let registry_identity: Option<Sha256Hex> =
+        serde_json::from_value(registry_file["registry_identity"].clone())?;
+    assert_eq!(registry_identity.is_some(), check == MonitorCheck::Quiet);
     fs::write(
         root.join("monitor-initial.json"),
         serde_json::to_vec(&initial)?,
@@ -883,6 +895,18 @@ async fn run_monitor(
         }
         last = Some(envelope.revision);
         let view: CurrentSiteDecision = serde_json::from_value(envelope.payload.clone())?;
+        let mut registry_refs = envelope
+            .lineage
+            .iter()
+            .filter(|reference| reference.id.as_str() == WATCH_REGISTRY_LINEAGE);
+        if let Some(expected) = registry_identity {
+            let marker = registry_refs
+                .next()
+                .ok_or("durable policy target registry identity")?;
+            assert_eq!(marker.kind, LineageKind::Configuration);
+            assert_eq!(marker.sha256, Some(expected));
+        }
+        assert!(registry_refs.next().is_none());
         assert_eq!(view.site_id.as_str(), "site.local.00000000000000000001");
         assert_eq!(view.profile_id, "test.peak");
         assert!(
