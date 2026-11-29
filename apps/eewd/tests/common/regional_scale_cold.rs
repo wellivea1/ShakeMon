@@ -126,7 +126,10 @@ fn verify_frontier_witnesses(
             witness["frontier"]["finalized_through_start_utc"],
             sample_start(second)
         );
-        assert_eq!(witness["raw_directory"], json!(roots[owner]));
+        let raw_directory = witness["raw_directory"]
+            .as_str()
+            .ok_or("witness raw directory")?;
+        assert_eq!(Path::new(raw_directory), roots[owner]);
         let id = witness["capture"]["record_id"]
             .as_str()
             .ok_or("witness original identity")?;
