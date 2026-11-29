@@ -2813,6 +2813,7 @@ mod tests {
         };
         assert_eq!(grid.revision, parent.revision.get());
         let manual_field = field_ui::Selection::product(grid.product_id.clone());
+        let cell = grid.config.grid.cell_center(0, 0)?;
         let only_science = update
             .products
             .iter()
@@ -2841,9 +2842,20 @@ mod tests {
                 .checked_add(silent_ns)
                 .ok_or("wall clock overflow")?,
         )?);
+        console.view = View::Watch;
+        console.operator.watch_science = true;
+        console.field_pinned = Some(cell);
         let _frame = ctx.run(egui::RawInput::default(), |ctx| {
             console.refresh_watch_field(ctx, now + current::PUBLICATION_TIMEOUT, Some(silent_wall));
         });
+        assert!(console.field_pinned.is_none());
+        assert!(
+            console
+                .selected_field
+                .as_ref()
+                .is_some_and(|field| field.resolve(&console.projected).is_none())
+        );
+        console.view = View::Map;
         let after_silence = crate::a11y::tree_of(|ui| console.inspector_panel(ui))
             .nodes
             .into_iter()

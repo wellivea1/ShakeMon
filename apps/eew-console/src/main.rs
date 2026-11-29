@@ -1402,11 +1402,10 @@ impl eframe::App for Console {
         }
         self.reconcile_workspace();
         self.site_ui.reconcile(&self.projected, &self.backend);
-        if self.view == View::Map
-            && self
-                .selected_field
-                .as_ref()
-                .is_some_and(field_ui::Selection::needs_watch_refresh)
+        if self
+            .selected_field
+            .as_ref()
+            .is_some_and(field_ui::Selection::needs_watch_refresh)
         {
             self.refresh_watch_field(ctx, display_now, client::now_timestamp().ok());
         }
