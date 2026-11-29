@@ -28,6 +28,7 @@ impl Target {
             || backend.mode != Some(BackendMode::LiveShadow)
             || backend.service_instance_id.is_none()
             || backend.stream_epoch.is_none()
+            || backend.site_registry_recovery_required()
         {
             return None;
         }

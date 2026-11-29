@@ -361,6 +361,11 @@ fn current_site_summary(
             .any(|product| product.payload_schema_version == current::SCHEMA)
             .then(|| Summary::unavailable("Site decision evidence unavailable"));
     };
+    if backend.site_registry_recovery_required() {
+        return Some(Summary::unavailable(
+            "Monitored-site storage outcome is uncertain",
+        ));
+    }
     if !matches!(&view.status, CurrentSiteDecisionStatus::Unavailable { .. })
         && selected_site != Some(&view.site_id)
     {
@@ -2991,6 +2996,16 @@ mod tests {
             "{missing_clock}"
         );
 
+        // The recovery snapshot retains the original active envelope. Its
+        // storage qualification must withhold the card before the next poll.
+        let mut recovery = update.clone();
+        recovery.qualification = Some(eew_backend::site::STORAGE_RECOVERY_QUALIFICATION.to_owned());
+        let uncertain = watch_card_text(root.path(), recovery, Some(&site), Duration::ZERO);
+        assert!(
+            uncertain.contains("Monitored-site storage outcome is uncertain"),
+            "{uncertain}"
+        );
+
         let mut disconnected = update;
         disconnected.connection = Connection::Disconnected {
             since: disconnected.publication_received_at,
@@ -3007,6 +3022,7 @@ mod tests {
             &altered,
             &rerouted,
             &missing_clock,
+            &uncertain,
             &offline,
         ] {
             assert!(

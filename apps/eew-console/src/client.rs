@@ -355,6 +355,14 @@ impl BackendView {
             .then_some(self.replay_generation)
     }
 
+    /// Site products remain inspectable while the service cannot admit their
+    /// registry after an uncertain local write.
+    pub(crate) fn site_registry_recovery_required(&self) -> bool {
+        self.qualification.as_deref().is_some_and(|qualification| {
+            qualification.contains(eew_backend::site::STORAGE_RECOVERY_QUALIFICATION)
+        })
+    }
+
     /// Estimate elapsed display time in the backend's publication domain.
     /// Used for local lease expiry, without qualifying the host's UTC clock.
     pub(crate) fn publication_monotonic_at(&self, now: Instant) -> Option<u64> {

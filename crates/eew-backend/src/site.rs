@@ -41,6 +41,8 @@ pub mod review;
 pub const SITE_REGISTRY_SCHEMA: &str = "eew.monitored-site-registry/1";
 /// Hard ceiling checked before a registry file is allocated or decoded.
 pub const MAX_SITE_REGISTRY_BYTES: u64 = 1_048_576;
+/// Marks snapshots that retain only the last committed site configuration.
+pub const STORAGE_RECOVERY_QUALIFICATION: &str = "MONITORED-SITE STORAGE OUTCOME UNCERTAIN; SITE PRODUCTS ARE LAST COMMITTED STATE; RESTART AND RELOAD REGISTRY BEFORE CHANGES";
 
 const FIRST_SITE_NUMBER: u64 = 1;
 

@@ -2633,6 +2633,14 @@ mod tests {
         backend.connection = crate::client::Connection::Connecting;
         assert!(restarted.watch_site_id(&same_scope()?, &backend).is_none());
         backend.connection = crate::client::Connection::Compatible;
+        let frozen = same_scope()?;
+        backend.qualification = Some(format!(
+            "experimental fixture; {}",
+            eew_backend::site::STORAGE_RECOVERY_QUALIFICATION
+        ));
+        assert!(restarted.watch_site_id(&frozen, &backend).is_none());
+        assert!(restarted.watch_site.saved.is_some());
+        backend.qualification = Some("experimental fixture".into());
         assert_eq!(
             restarted.watch_site_id(&same_scope()?, &backend),
             Some(&site.site_id)

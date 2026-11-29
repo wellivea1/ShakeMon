@@ -693,8 +693,17 @@ mod tests {
             .last()
             .expect("private bookkeeping payload")
             .clone();
-        current_decision.payload_schema_version =
-            eew_backend::site::policy::current::SCHEMA.to_owned();
+        use eew_backend::site::policy::current::{SCHEMA, WATCH_REGISTRY_LINEAGE};
+        let registry_marker = eew_protocol::LineageReference {
+            kind: eew_protocol::LineageKind::Configuration,
+            id: eew_protocol::OpaqueId::new("registry marker", WATCH_REGISTRY_LINEAGE)
+                .expect("fixture"),
+            sha256: Some(eew_protocol::Sha256Hex::from_content_hash(
+                eew_domain::ContentHash::from_bytes([7; 32]),
+            )),
+        };
+        current_decision.payload_schema_version = SCHEMA.to_owned();
+        current_decision.lineage.push(registry_marker.clone());
         products.push(current_decision);
         let original = Arc::new(BackendView {
             products: products.into(),
@@ -706,6 +715,12 @@ mod tests {
         assert_eq!(shareable.products.as_ref(), science.as_slice());
         assert_eq!(shareable.sequence, 7);
         assert_eq!(original.products.len(), science.len() + 5);
+        assert!(
+            original
+                .products
+                .last()
+                .is_some_and(|product| product.lineage.contains(&registry_marker))
+        );
         let next = Arc::new(BackendView {
             sequence: 8,
             ..original.as_ref().clone()
