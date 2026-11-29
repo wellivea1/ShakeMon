@@ -1,7 +1,13 @@
 //! Production daemon/connector coverage against authored loopback peers only.
 //! Neither the old sample UTC nor the host receipt clock is latency evidence.
 
-use std::{error::Error, fs, path::Path, sync::Arc};
+use std::{
+    error::Error,
+    fs,
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use eew_capture::{CaptureStorage, FilesystemCaptureStorage, verify_capture_directory};
 use eew_core::{ConfigValidationContext, SystemClock, ValidatedConfig};
@@ -1138,6 +1144,45 @@ enum RecoveryJournal {
     GzipCompactEpoch,
 }
 
+const INCOMPLETE_SEGMENT_TAIL: &[u8] = b"{authored incomplete unconfirmed tail";
+
+fn write_incomplete_segment_tail(
+    directory: &Path,
+    first_unconfirmed: usize,
+    suffix: &str,
+) -> io::Result<PathBuf> {
+    let mut ordinal = first_unconfirmed;
+    loop {
+        let path = directory.join(format!("segment-{ordinal:08}.{suffix}"));
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(INCOMPLETE_SEGMENT_TAIL)?;
+                return Ok(path);
+            }
+            // The daemon may already have written a segment beyond the pinned cut.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => ordinal += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[test]
+fn incomplete_segment_fixture_preserves_existing_suffix() -> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let first = root.path().join("segment-00000002.jsonl.gz");
+    let second = root.path().join("segment-00000003.jsonl.gz");
+    fs::write(&first, b"first unconfirmed segment bytes")?;
+    fs::write(&second, b"second unconfirmed segment bytes")?;
+
+    let authored = write_incomplete_segment_tail(root.path(), 2, "jsonl.gz")?;
+
+    assert_eq!(authored, root.path().join("segment-00000004.jsonl.gz"));
+    assert_eq!(fs::read(&authored)?, INCOMPLETE_SEGMENT_TAIL);
+    assert_eq!(fs::read(&first)?, b"first unconfirmed segment bytes");
+    assert_eq!(fs::read(&second)?, b"second unconfirmed segment bytes");
+    Ok(())
+}
+
 async fn interrupted_checkpoint_case(
     confirmed_frames: u64,
     pending_prefix: bool,
@@ -1379,10 +1424,8 @@ async fn interrupted_checkpoint_case(
         } else {
             directory
         };
-        use std::io::Write as _;
         let suffix = if gzip { "jsonl.gz" } else { "jsonl" };
-        fs::File::create_new(directory.join(format!("segment-{:08}.{suffix}", receipts.len())))?
-            .write_all(b"{authored incomplete unconfirmed tail")?;
+        write_incomplete_segment_tail(&directory, receipts.len(), suffix)?;
         segment_path = Some(directory.join(receipts[0]["file"].as_str().ok_or("segment name")?));
         faults.extend(["segment_file", "segment_order", "segment_path"]);
         if gzip {
@@ -1393,11 +1436,10 @@ async fn interrupted_checkpoint_case(
         }
     } else {
         // Only the selected synced prefix can certify progress.
-        use std::io::Write as _;
         fs::OpenOptions::new()
             .append(true)
             .open(original_run.join("regional.jsonl"))?
-            .write_all(b"{authored incomplete unconfirmed tail")?;
+            .write_all(INCOMPLETE_SEGMENT_TAIL)?;
     }
     for fault in faults {
         let mut altered: Value = serde_json::from_slice(&bytes)?;
